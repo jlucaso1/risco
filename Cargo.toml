@@ -15,6 +15,14 @@ required-features = ["wayland"]
 name = "panel"
 required-features = ["wayland"]
 
+[[example]]
+name = "rotate"
+path = "bench/rotate.rs"
+
+[[example]]
+name = "compare"
+path = "bench/compare.rs"
+
 [profile.release]
 panic = "abort"
 strip = true
