@@ -1,3 +1,4 @@
+mod memory;
 use std::{
     env,
     fs::{self, File},
@@ -108,20 +109,7 @@ impl Program {
         if !child.wait()?.success() || copied + 1 != (COUNT * 16) as u64 {
             return Err("invalid memory run".into());
         }
-        let text = snapshot?;
-        let kb = |key: &str| -> Result<u64> {
-            Ok(text
-                .lines()
-                .find_map(|line| line.strip_prefix(key))
-                .and_then(|line| line.split_whitespace().next())
-                .ok_or("missing smaps field")?
-                .parse()?)
-        };
-        Ok([
-            kb("Rss:")?,
-            kb("Pss:")?,
-            kb("Private_Clean:")? + kb("Private_Dirty:")?,
-        ])
+        Ok(memory::kib(&snapshot?)?)
     }
 }
 

@@ -6,6 +6,7 @@ edition = "2024"
 [features]
 default = ["wayland"]
 wayland = []
+vulkan-probe = []
 
 [[example]]
 name = "prism"
@@ -22,6 +23,11 @@ path = "bench/rotate.rs"
 [[example]]
 name = "compare"
 path = "bench/compare.rs"
+
+[[example]]
+name = "vulkan"
+path = "bench/vulkan.rs"
+required-features = ["vulkan-probe"]
 
 [profile.release]
 panic = "abort"
