@@ -328,6 +328,11 @@ impl Connection {
         self.state.size.get()
     }
 
+    #[cfg(all(test, feature = "vulkan"))]
+    pub(super) fn resize_for_test(&self, size: [i32; 2]) {
+        self.state.size.set(size);
+    }
+
     pub fn next(&self, animate: bool) -> Result<Option<bool>, &'static str> {
         let s = &self.state;
         while !s.close.get()

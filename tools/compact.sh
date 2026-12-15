@@ -4,11 +4,16 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 target=x86_64-unknown-linux-gnu
 out=target/compact
+case "${1:-opengl}" in
+    opengl) features=wayland ;;
+    vulkan) features=vulkan; out="$out/vulkan" ;;
+    *) echo "Usage: $0 [opengl|vulkan]" >&2; exit 2 ;;
+esac
 mkdir -p "$out"
 
 for example in panel prism; do
     forge +nightly-2026-11-13 rustc --locked --release --no-llvm-fallback \
-        --target "$target" --example "$example" \
+        --target "$target" --features "$features" --example "$example" \
         -Zbuild-std=std,panic_unwind,panic_abort \
         -Zbuild-std-features=backtrace,panic-unwind,backtrace-trace-only \
         --config 'profile.release.package."*".opt-level="z"' \

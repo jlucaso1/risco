@@ -168,6 +168,11 @@ impl<'a> Gpu<'a> {
         unsafe { CStr::from_ptr(ptr.cast()) }
     }
 
+    pub fn render(&self, scene: &Scene) -> Result<(), &'static str> {
+        self.draw(scene)?;
+        self.present()
+    }
+
     pub fn draw(&self, scene: &Scene) -> Result<(), &'static str> {
         let [w, h] = self.connection.size();
         unsafe {
@@ -186,8 +191,15 @@ impl<'a> Gpu<'a> {
                 glEnable(DEPTH_TEST);
                 glDisable(BLEND);
                 glLoadIdentity();
-                let right = 0.5 * w as f64 / h as f64;
-                glFrustum(-right, right, -0.5, 0.5, 1., 64.);
+                let right = super::half_width(w, h);
+                glFrustum(
+                    -right,
+                    right,
+                    -super::HALF_HEIGHT,
+                    super::HALF_HEIGHT,
+                    super::NEAR,
+                    super::FAR,
+                );
                 glMatrixMode(MODELVIEW);
                 glTranslatef(0., 0., -scene.camera.distance);
                 glRotatef(scene.camera.pitch_degrees, 1., 0., 0.);

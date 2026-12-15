@@ -1,7 +1,22 @@
+#[cfg(not(feature = "vulkan"))]
 mod gl;
+#[cfg(feature = "vulkan")]
+mod vulkan;
 mod wayland;
 use crate::Scene;
+#[cfg(not(feature = "vulkan"))]
+use gl::Gpu;
 use std::ffi::CStr;
+#[cfg(feature = "vulkan")]
+use vulkan::Gpu;
+
+const NEAR: f64 = 1.;
+const FAR: f64 = 64.;
+const HALF_HEIGHT: f64 = 0.5;
+
+fn half_width(w: i32, h: i32) -> f64 {
+    HALF_HEIGHT * w as f64 / h as f64
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Control {
@@ -22,11 +37,16 @@ pub fn run(
     mut paint: impl FnMut(Frame<'_>, &mut Scene) -> Control,
 ) -> Result<(), &'static str> {
     wayland::Connection::with_window(title, size, |window| {
-        let gpu = gl::Gpu::open(window)?;
+        let gpu = Gpu::open(window)?;
+        #[cfg(feature = "vulkan")]
+        let mut gpu = gpu;
+        #[cfg(not(feature = "vulkan"))]
         let renderer = gpu.renderer();
         let mut scene = Scene::default();
         let mut animate = true;
         while let Some(space_pressed) = window.next(animate)? {
+            #[cfg(feature = "vulkan")]
+            let renderer = gpu.renderer();
             let frame = Frame {
                 size: window.size().map(|n| n as f32),
                 space_pressed,
@@ -41,8 +61,7 @@ pub fn run(
             if animate {
                 window.request_frame()?;
             }
-            gpu.draw(&scene)?;
-            gpu.present()?;
+            gpu.render(&scene)?;
         }
         Ok(())
     })

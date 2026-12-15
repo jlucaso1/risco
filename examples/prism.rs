@@ -17,6 +17,9 @@ fn main() -> Result<(), &'static str> {
                 angle = (angle + now.duration_since(previous).as_secs_f32() * 0.7) % TAU;
             }
         } else {
+            #[cfg(feature = "vulkan")]
+            eprintln!("Vulkan {:?}", frame.renderer);
+            #[cfg(not(feature = "vulkan"))]
             eprintln!("OpenGL {:?}", frame.renderer);
         }
         paused ^= frame.space_pressed;

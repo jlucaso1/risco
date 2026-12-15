@@ -1,0 +1,160 @@
+use super::{
+    device::{Context, Result, check, create},
+    ffi as vk,
+};
+use std::ptr::null;
+
+fn allocate(
+    ctx: &Context,
+    requirements: vk::MemoryRequirements,
+    flags: u32,
+) -> Result<vk::DeviceMemory> {
+    let types = &ctx.memory.memory_types[..ctx.memory.memory_type_count as usize];
+    let index = types
+        .iter()
+        .enumerate()
+        .position(|(i, t)| {
+            requirements.memory_type_bits & (1 << i) != 0 && t.property_flags & flags == flags
+        })
+        .ok_or("no compatible Vulkan memory type")?;
+    let info = vk::MemoryAllocateInfo {
+        allocation_size: requirements.size,
+        memory_type_index: index as u32,
+        ..Default::default()
+    };
+    create(|out| unsafe { vk::allocate_memory(ctx.device, &info, null(), out) })
+}
+
+pub(super) fn view(
+    device: vk::Device,
+    image: vk::Image,
+    format: u32,
+    aspect: u32,
+) -> Result<vk::ImageView> {
+    let info = vk::ImageViewCreateInfo {
+        image,
+        format,
+        view_type: vk::IMAGE_VIEW_TYPE_2D,
+        subresource_range: vk::ImageSubresourceRange {
+            aspect_mask: aspect,
+            level_count: 1,
+            layer_count: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    create(|out| unsafe { vk::create_image_view(device, &info, null(), out) })
+}
+
+#[derive(Default)]
+pub(super) struct Depth {
+    device: vk::Device,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    pub view: vk::ImageView,
+}
+
+impl Depth {
+    pub fn new(ctx: &Context, extent: vk::Extent2D) -> Result<Self> {
+        let info = vk::ImageCreateInfo {
+            image_type: vk::IMAGE_TYPE_2D,
+            format: vk::FORMAT_D16_UNORM,
+            extent: vk::Extent3D {
+                width: extent.width,
+                height: extent.height,
+                depth: 1,
+            },
+            mip_levels: 1,
+            array_layers: 1,
+            samples: vk::SAMPLE_COUNT_1_BIT,
+            usage: vk::IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+            ..Default::default()
+        };
+        let device = ctx.device;
+        let mut depth = Self {
+            device,
+            ..Default::default()
+        };
+        unsafe {
+            depth.image = create(|out| vk::create_image(device, &info, null(), out))?;
+            let mut requirements = vk::MemoryRequirements::default();
+            vk::get_image_memory_requirements(device, depth.image, &mut requirements);
+            depth.memory = allocate(ctx, requirements, vk::MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?;
+            check(vk::bind_image_memory(device, depth.image, depth.memory, 0))?;
+        }
+        depth.view = view(device, depth.image, info.format, vk::IMAGE_ASPECT_DEPTH_BIT)?;
+        Ok(depth)
+    }
+}
+
+impl Drop for Depth {
+    fn drop(&mut self) {
+        if self.device.0.is_null() {
+            return;
+        }
+        unsafe {
+            vk::destroy_image_view(self.device, self.view, null());
+            vk::destroy_image(self.device, self.image, null());
+            vk::free_memory(self.device, self.memory, null());
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Buffer {
+    device: vk::Device,
+    pub handle: vk::Buffer,
+    memory: vk::DeviceMemory,
+    pub data: *mut u8,
+    pub bytes: usize,
+}
+
+impl Buffer {
+    pub fn new(ctx: &Context, bytes: usize, usage: u32) -> Result<Self> {
+        let info = vk::BufferCreateInfo {
+            size: bytes as u64,
+            usage,
+            ..Default::default()
+        };
+        let device = ctx.device;
+        let mut buffer = Self {
+            device,
+            bytes,
+            ..Default::default()
+        };
+        unsafe {
+            buffer.handle = create(|out| vk::create_buffer(device, &info, null(), out))?;
+            let mut requirements = vk::MemoryRequirements::default();
+            vk::get_buffer_memory_requirements(device, buffer.handle, &mut requirements);
+            buffer.memory = allocate(
+                ctx,
+                requirements,
+                vk::MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk::MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            )?;
+            check(vk::bind_buffer_memory(
+                device,
+                buffer.handle,
+                buffer.memory,
+                0,
+            ))?;
+            buffer.data =
+                create(|out| vk::map_memory(device, buffer.memory, 0, info.size, 0, out))?.cast();
+        }
+        Ok(buffer)
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if self.device.0.is_null() {
+            return;
+        }
+        unsafe {
+            if !self.data.is_null() {
+                vk::unmap_memory(self.device, self.memory);
+            }
+            vk::destroy_buffer(self.device, self.handle, null());
+            vk::free_memory(self.device, self.memory, null());
+        }
+    }
+}
