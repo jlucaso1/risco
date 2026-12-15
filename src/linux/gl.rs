@@ -148,6 +148,8 @@ impl<'a> Gpu<'a> {
             // Wayland frame callbacks already pace presentation.
             eglSwapInterval(display, 0);
             glViewport(0, 0, size[0], size[1]);
+            orthographic(size[0], size[1]);
+            glEnable(BLEND);
             glEnableClientState(VERTEX_ARRAY);
             glEnableClientState(COLOR_ARRAY);
             glBlendFunc(SRC_ALPHA, ONE_MINUS_SRC_ALPHA);
@@ -172,26 +174,31 @@ impl<'a> Gpu<'a> {
             if self.size.get() != [w, h] {
                 wl_egl_window_resize(self.window, w, h, 0, 0);
                 glViewport(0, 0, w, h);
+                orthographic(w, h);
                 self.size.set([w, h]);
             }
             let [r, g, b, a] = scene.clear.map(|v| v as f32 / 255.);
             glClearColor(r, g, b, a);
+            let has_world = !scene.world.vertices().is_empty();
             glClear(COLOR_BUFFER_BIT | DEPTH_BUFFER_BIT);
-            layer(&scene.background, w, h)?;
-            if !scene.world.vertices().is_empty() {
+            submit(&scene.background)?;
+            if has_world {
                 glEnable(DEPTH_TEST);
                 glDisable(BLEND);
-                glMatrixMode(PROJECTION);
                 glLoadIdentity();
                 let right = 0.5 * w as f64 / h as f64;
                 glFrustum(-right, right, -0.5, 0.5, 1., 64.);
                 glMatrixMode(MODELVIEW);
-                glLoadIdentity();
                 glTranslatef(0., 0., -scene.camera.distance);
                 glRotatef(scene.camera.pitch_degrees, 1., 0., 0.);
-                submit(&scene.world)?;
+                let result = submit(&scene.world);
+                glLoadIdentity();
+                orthographic(w, h);
+                glEnable(BLEND);
+                glDisable(DEPTH_TEST);
+                result?;
             }
-            layer(&scene.overlay, w, h)?;
+            submit(&scene.overlay)?;
             if cfg!(debug_assertions) && glGetError() != 0 {
                 return Err("OpenGL draw failed");
             }
@@ -209,24 +216,23 @@ impl<'a> Gpu<'a> {
     }
 }
 
-unsafe fn layer(batch: &Batch, w: i32, h: i32) -> Result<(), &'static str> {
-    if batch.vertices().is_empty() {
-        return Ok(());
-    }
+// Keep the 2D projection active between frames. Only a resize or a world
+// pass changes it. The modelview matrix is identity outside the world pass.
+#[inline(never)]
+unsafe fn orthographic(w: i32, h: i32) {
     unsafe {
-        glDisable(DEPTH_TEST);
-        glEnable(BLEND);
         glMatrixMode(PROJECTION);
         glLoadIdentity();
         glOrtho(0., w as f64, h as f64, 0., -1., 1.);
-        glMatrixMode(MODELVIEW);
-        glLoadIdentity();
-        submit(batch)
     }
 }
 
+#[inline(never)]
 unsafe fn submit(batch: &Batch) -> Result<(), &'static str> {
     let vertices = batch.vertices();
+    if vertices.is_empty() {
+        return Ok(());
+    }
     let count = i32::try_from(vertices.len()).map_err(|_| "batch too large")?;
     let stride = size_of::<Vertex>() as i32;
     // SAFETY: Both client arrays borrow the same repr(C) slice through glDrawArrays.
@@ -321,6 +327,24 @@ mod tests {
                 .rect(0., 0., w as f32, h as f32, [0, 255, 0, 255]);
             gpu.draw(&scene)?;
             assert_eq!(center(), [0, 255, 0]);
+
+            scene.overlay.clear();
+            gpu.draw(&scene)?;
+            assert_eq!(center(), [255, 0, 0]);
+
+            // The next frame starts with a 2D pass after a world-only ending.
+            scene.reset();
+            scene.clear = [0, 0, 255, 255];
+            scene.background.rect(
+                (w / 2 - 4) as f32,
+                (h / 2 - 4) as f32,
+                8.,
+                8.,
+                [255, 0, 0, 128],
+            );
+            gpu.draw(&scene)?;
+            let [red, green, blue] = center();
+            assert!(red.abs_diff(128) <= 1 && green == 0 && blue.abs_diff(127) <= 1);
             window.request_frame()?;
             gpu.present()?;
             assert!(window.next(true)?.is_some());

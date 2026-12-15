@@ -162,7 +162,10 @@ unsafe extern "C" fn event(
 ) -> i32 {
     unsafe {
         let s = &*data.cast::<State>();
-        if object == s.registry.get() && op == 0 {
+        if object == s.callback.get() {
+            s.callback.set(null_mut());
+            wl_proxy_destroy(object);
+        } else if object == s.registry.get() && op == 0 {
             let name = CStr::from_ptr((*args.add(1)).string);
             let (slot, api) = match name.to_bytes() {
                 b"wl_compositor" => (&s.compositor, &wl_compositor_interface),
@@ -225,9 +228,6 @@ unsafe extern "C" fn event(
             s.size.set(size);
             s.ready.set(true);
             s.dirty.set(true);
-        } else if object == s.callback.get() {
-            s.callback.set(null_mut());
-            wl_proxy_destroy(object);
         }
     }
     0

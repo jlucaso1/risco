@@ -15,6 +15,27 @@ forge run --release --example prism
 
 [Panel](examples/panel.rs) draws a switch and waits for input. [Prism](examples/prism.rs) combines a rotating mesh with a 2D background and controls. Space toggles the switch or pauses the animation. Escape exits.
 
+## Compact example builds
+
+On Linux x86-64 with glibc, the optional [compact build](tools/compact.sh) keeps debug information in separate files. It needs Forge with the `nightly-2026-11-13` backend, the matching `rust-src` component and `llvm-objcopy`. The first build recompiles the standard library. The regular release build keeps its existing toolchain and settings.
+
+```sh
+./tools/compact.sh
+./target/compact/prism
+```
+
+Ship the executable and archive its matching `.debug` file. The compact build prints addresses in panic backtraces. For source locations, put the matching file beside the executable and open the executable and core dump in GDB. Keep both files from the same build, since rebuilding can change addresses.
+
+## EGL on hybrid Linux systems
+
+A system with several EGL vendors may map multiple drivers before selecting a GPU. If Prism already reports a Mesa hardware renderer, compare it with the following per-process setting on a GLVND installation with that manifest.
+
+```sh
+env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json forge run --locked --release --example prism
+```
+
+Check the renderer name again. Omit the setting if the file is absent, the GPU changes or the renderer falls back to software. This setting excludes other EGL vendors for that process. Risco leaves vendor selection to the system. Measure CPU time alongside memory, since a smaller resident set can still cost more CPU per frame.
+
 ## Draw a frame
 
 ```rust
@@ -65,7 +86,7 @@ forge test --locked --all-targets
 forge test --locked --no-default-features
 ```
 
-Run the pixel readback test in a Wayland session with EGL. It verifies depth ordering, the overlay and a compositor frame callback.
+Run the pixel readback test in a Wayland session with EGL. It verifies depth ordering, blending after a 3D pass, the overlay and a compositor frame callback.
 
 ```sh
 forge test --locked --release --lib -- --ignored
