@@ -30,7 +30,9 @@ fn main() -> Result<(), &'static str> {
 }
 ```
 
-The callback rebuilds the batches each frame. Colors are RGBA bytes. The background and overlay use a top-left origin with positive Y down. The world uses Y up, a perspective camera looking toward negative Z and depth testing for opaque triangles. Camera pitch is in degrees. `RotationY::radians` takes radians.
+The callback rebuilds the batches each frame. When the triangle count is known, call `batch.reserve_triangles(count)` before drawing. Each rectangle and quad uses two triangles. The next frame reuses that capacity.
+
+Colors are RGBA bytes. The background and overlay use a top-left origin with positive Y down. The world uses Y up, a perspective camera looking toward negative Z and depth testing for opaque triangles. Camera pitch is in degrees. `RotationY::radians` takes radians.
 
 Return `Control::Animate` to request a compositor frame, `Control::Wait` to redraw on input or configuration changes, or `Control::Exit` to leave the loop. The current keyboard interface covers Space and Escape.
 
@@ -59,7 +61,7 @@ This optional executable needs the system Vulkan loader. It samples memory befor
 ```sh
 forge fmt --check
 forge clippy --all-targets --all-features -- -D warnings
-forge test --locked
+forge test --locked --all-targets
 forge test --locked --no-default-features
 ```
 

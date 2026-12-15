@@ -10,6 +10,7 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const COUNT: usize = 131072;
+const BYTES: usize = COUNT * size_of::<risco::Vertex>();
 const ROUNDS: u32 = 1024;
 const SAMPLES: usize = 5;
 
@@ -106,11 +107,38 @@ impl Program {
             .read_exact(&mut first)
             .and_then(|_| fs::read_to_string(format!("/proc/{}/smaps_rollup", child.id())));
         let copied = io::copy(&mut pipe, &mut io::sink())?;
-        if !child.wait()?.success() || copied + 1 != (COUNT * 16) as u64 {
+        if !child.wait()?.success() || copied + 1 != BYTES as u64 {
             return Err("invalid memory run".into());
         }
         Ok(memory::kib(&snapshot?)?)
     }
+}
+
+fn compare_files(left: &Path, right: &Path) -> Result<()> {
+    compare_output(File::open(left)?, File::open(right)?, right)
+}
+
+fn compare_output(mut a: impl Read, mut b: impl Read, right: &Path) -> Result<()> {
+    const BLOCK: usize = 32 * 1024;
+    const _: () = assert!(BYTES.is_multiple_of(BLOCK));
+    let (mut x, mut y) = ([0; BLOCK], [0; BLOCK]);
+    for start in (0..BYTES).step_by(BLOCK) {
+        a.read_exact(&mut x)?;
+        b.read_exact(&mut y)?;
+        if x != y {
+            let offset = x.iter().zip(&y).position(|(l, r)| l != r).unwrap();
+            return Err(format!(
+                "output mismatch at byte {} in {}",
+                start + offset,
+                right.display()
+            )
+            .into());
+        }
+    }
+    if a.read(&mut [0])? != 0 || b.read(&mut [0])? != 0 {
+        return Err("excess vertex data".into());
+    }
+    Ok(())
 }
 
 fn median(mut xs: Vec<f64>) -> f64 {
@@ -204,9 +232,7 @@ fn main() -> Result<()> {
                     })
                     .collect();
                 if let Ok(row) = values.try_into() {
-                    if fs::read(p.output.with_extension("perf"))? != fs::read(&p.output)? {
-                        return Err("perf output mismatch".into());
-                    }
+                    compare_files(&p.output, &p.output.with_extension("perf"))?;
                     p.counts.push(row);
                 } else {
                     counters = false;
@@ -214,20 +240,11 @@ fn main() -> Result<()> {
                 }
             }
         }
-        let a = fs::read(&programs[0].output)?;
-        let b = fs::read(&programs[1].output)?;
-        if a.len() != COUNT * 16 || a != b {
-            return Err(format!(
-                "output mismatch at byte {:?} in {}",
-                a.iter().zip(&b).position(|(a, b)| a != b),
-                dir.display()
-            )
-            .into());
-        }
+        compare_files(&programs[0].output, &programs[1].output)?;
     }
     println!(
         "{COUNT} vertices x {ROUNDS} passes, {} bytes identical, CPU {cpu}, median of {SAMPLES}",
-        COUNT * 16
+        BYTES
     );
     println!(
         "program   bytes     wall_ms  CPU_ms      instructions       cycles     RSS     PSS     USS (KiB)"
@@ -248,4 +265,29 @@ fn main() -> Result<()> {
     }
     println!("Files in {}", dir.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_the_entire_output_including_length() {
+        let zeros = |n: usize| io::repeat(0).take(n as u64);
+        let path = Path::new("sample");
+        compare_output(zeros(BYTES), zeros(BYTES), path).unwrap();
+        for n in [0, BYTES - 1, BYTES + 1] {
+            assert!(compare_output(zeros(BYTES), zeros(n), path).is_err());
+        }
+        for index in [0, 32767, 32768, BYTES - 1] {
+            let changed = zeros(index)
+                .chain(&[1u8][..])
+                .chain(zeros(BYTES - index - 1));
+            let error = compare_output(zeros(BYTES), changed, path).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("output mismatch at byte {index} in sample")
+            );
+        }
+    }
 }

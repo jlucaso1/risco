@@ -87,6 +87,34 @@ pub struct Batch {
 }
 
 impl Batch {
+    /// Ensures that at least this many more triangles fit without reallocating.
+    /// Each quad or rectangle takes two triangles. Clearing the batch keeps the storage.
+    pub fn reserve_triangles(&mut self, additional: usize) {
+        let free = self.vertices.capacity() - self.vertices.len();
+        if additional > free / 3 {
+            self.grow(additional);
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self, additional: usize) {
+        let len = self.vertices.len();
+        let required = additional
+            .checked_mul(3)
+            .and_then(|n| len.checked_add(n))
+            .expect("vertex capacity overflow");
+        // Use the known initial size, then grow geometrically from the required
+        // count so a small resize cannot double an arbitrary initial allocation.
+        let target = if self.vertices.capacity() == 0 {
+            required
+        } else {
+            required
+                .checked_next_power_of_two()
+                .expect("vertex capacity overflow")
+        };
+        self.vertices.reserve_exact(target - len);
+    }
+
     pub fn triangle(&mut self, points: [Vertex; 3]) {
         self.vertices.extend_from_slice(&points);
     }
@@ -96,23 +124,23 @@ impl Batch {
     }
 
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Color) {
-        self.quad(
-            [
-                [x, y, 0.],
-                [x + w, y, 0.],
-                [x + w, y + h, 0.],
-                [x, y + h, 0.],
-            ]
-            .map(|p| Vertex::new(p, color)),
-        );
+        let corner = |x, y| Vertex::new([x, y, 0.], color);
+        self.quad([
+            corner(x, y),
+            corner(x + w, y),
+            corner(x + w, y + h),
+            corner(x, y + h),
+        ]);
     }
 
     pub fn vertices(&self) -> &[Vertex] {
         &self.vertices
     }
+
     pub fn vertices_mut(&mut self) -> &mut [Vertex] {
         &mut self.vertices
     }
+
     pub fn clear(&mut self) {
         self.vertices.clear();
     }
@@ -182,6 +210,31 @@ mod tests {
                 assert_eq!(a.color, b.color);
             }
         }
+    }
+
+    #[test]
+    fn reserved_space_includes_existing_vertices_and_both_halves_of_a_quad() {
+        let mut batch = Batch::default();
+        let first = [Vertex::default(); 3];
+        batch.triangle(first);
+        batch.reserve_triangles(8);
+        let ptr = batch.vertices().as_ptr();
+        for i in 0..4 {
+            batch.rect(i as f32, 2., -2., 4., [i, 3, 5, 7]);
+        }
+        assert_eq!(batch.vertices().as_ptr(), ptr);
+        assert_eq!(&batch.vertices()[..3], &first);
+        assert_eq!(batch.vertices().len(), 27);
+        let quad = &batch.vertices()[3..9];
+        let expected = [
+            [0., 2., 0.],
+            [-2., 2., 0.],
+            [-2., 6., 0.],
+            [0., 2., 0.],
+            [-2., 6., 0.],
+            [0., 6., 0.],
+        ];
+        assert_eq!(quad, expected.map(|p| Vertex::new(p, [0, 3, 5, 7])));
     }
 
     #[test]

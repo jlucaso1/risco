@@ -1,6 +1,7 @@
 use super::wayland::{Connection, Ptr};
 use crate::{Batch, Scene, Vertex};
 use std::{
+    cell::Cell,
     ffi::{CStr, c_void},
     ptr::{null, null_mut},
 };
@@ -88,7 +89,7 @@ pub(super) struct Gpu<'a> {
     window: Ptr,
     context: Ptr,
     surface: Ptr,
-    size: [i32; 2],
+    size: Cell<[i32; 2]>,
 }
 
 impl<'a> Gpu<'a> {
@@ -105,7 +106,7 @@ impl<'a> Gpu<'a> {
                 window: null_mut(),
                 context: null_mut(),
                 surface: null_mut(),
-                size,
+                size: Cell::new(size),
             };
             let attrs = [
                 EGL_SURFACE_TYPE,
@@ -146,6 +147,7 @@ impl<'a> Gpu<'a> {
             }
             // Wayland frame callbacks already pace presentation.
             eglSwapInterval(display, 0);
+            glViewport(0, 0, size[0], size[1]);
             glEnableClientState(VERTEX_ARRAY);
             glEnableClientState(COLOR_ARRAY);
             glBlendFunc(SRC_ALPHA, ONE_MINUS_SRC_ALPHA);
@@ -164,14 +166,14 @@ impl<'a> Gpu<'a> {
         unsafe { CStr::from_ptr(ptr.cast()) }
     }
 
-    pub fn draw(&mut self, scene: &Scene) -> Result<(), &'static str> {
+    pub fn draw(&self, scene: &Scene) -> Result<(), &'static str> {
         let [w, h] = self.connection.size();
         unsafe {
-            if self.size != [w, h] {
+            if self.size.get() != [w, h] {
                 wl_egl_window_resize(self.window, w, h, 0, 0);
-                self.size = [w, h];
+                glViewport(0, 0, w, h);
+                self.size.set([w, h]);
             }
-            glViewport(0, 0, w, h);
             let [r, g, b, a] = scene.clear.map(|v| v as f32 / 255.);
             glClearColor(r, g, b, a);
             glClear(COLOR_BUFFER_BIT | DEPTH_BUFFER_BIT);
@@ -282,46 +284,47 @@ mod tests {
     #[test]
     #[ignore = "requires a Wayland compositor with EGL"]
     fn depth_and_overlay() -> Result<(), &'static str> {
-        let window = Connection::open(c"Risco test", [320, 240])?;
-        let mut gpu = Gpu::open(&window)?;
-        let [w, h] = window.size();
-        let mut scene = Scene::default();
-        let center = || {
-            let mut pixel = [0u8; 4];
-            // SAFETY: One RGBA8 pixel fills exactly four bytes.
-            unsafe {
-                glReadPixels(
-                    w / 2,
-                    h / 2,
-                    1,
-                    1,
-                    0x1908,
-                    UNSIGNED_BYTE,
-                    pixel.as_mut_ptr().cast(),
+        Connection::with_window(c"Risco test", [320, 240], |window| {
+            let gpu = Gpu::open(window)?;
+            let [w, h] = window.size();
+            let mut scene = Scene::default();
+            let center = || {
+                let mut pixel = [0u8; 4];
+                // SAFETY: One RGBA8 pixel fills exactly four bytes.
+                unsafe {
+                    glReadPixels(
+                        w / 2,
+                        h / 2,
+                        1,
+                        1,
+                        0x1908,
+                        UNSIGNED_BYTE,
+                        pixel.as_mut_ptr().cast(),
+                    );
+                }
+                [pixel[0], pixel[1], pixel[2]]
+            };
+            scene
+                .background
+                .rect(0., 0., w as f32, h as f32, [0, 0, 255, 255]);
+            gpu.draw(&scene)?;
+            assert_eq!(center(), [0, 0, 255]);
+            for (z, color) in [(1., [255, 0, 0, 255]), (-1., [0, 0, 0, 255])] {
+                scene.world.triangle(
+                    [[-1., -1., z], [1., -1., z], [0., 1., z]].map(|p| Vertex::new(p, color)),
                 );
             }
-            [pixel[0], pixel[1], pixel[2]]
-        };
-        scene
-            .background
-            .rect(0., 0., w as f32, h as f32, [0, 0, 255, 255]);
-        gpu.draw(&scene)?;
-        assert_eq!(center(), [0, 0, 255]);
-        for (z, color) in [(1., [255, 0, 0, 255]), (-1., [0, 0, 0, 255])] {
-            scene.world.triangle(
-                [[-1., -1., z], [1., -1., z], [0., 1., z]].map(|p| Vertex::new(p, color)),
-            );
-        }
-        gpu.draw(&scene)?;
-        assert_eq!(center(), [255, 0, 0]);
-        scene
-            .overlay
-            .rect(0., 0., w as f32, h as f32, [0, 255, 0, 255]);
-        gpu.draw(&scene)?;
-        assert_eq!(center(), [0, 255, 0]);
-        window.request_frame()?;
-        gpu.present()?;
-        assert!(window.next(true)?.is_some());
-        Ok(())
+            gpu.draw(&scene)?;
+            assert_eq!(center(), [255, 0, 0]);
+            scene
+                .overlay
+                .rect(0., 0., w as f32, h as f32, [0, 255, 0, 255]);
+            gpu.draw(&scene)?;
+            assert_eq!(center(), [0, 255, 0]);
+            window.request_frame()?;
+            gpu.present()?;
+            assert!(window.next(true)?.is_some());
+            Ok(())
+        })
     }
 }

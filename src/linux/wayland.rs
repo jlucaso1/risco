@@ -236,11 +236,15 @@ unsafe extern "C" fn event(
 pub(super) struct Connection {
     pub display: Ptr,
     pub surface: Ptr,
-    state: std::rc::Rc<State>,
+    state: State,
 }
 
 impl Connection {
-    pub fn open(title: &CStr, [w, h]: [u16; 2]) -> Result<Self, &'static str> {
+    pub fn with_window<T>(
+        title: &CStr,
+        [w, h]: [u16; 2],
+        use_window: impl FnOnce(&Self) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
         if w == 0 || h == 0 || title.to_bytes().len() > 1024 || title.to_str().is_err() {
             return Err("invalid window dimensions or title");
         }
@@ -252,9 +256,11 @@ impl Connection {
             let mut this = Self {
                 display,
                 surface: null_mut(),
-                state: std::rc::Rc::default(),
+                state: State::default(),
             };
-            let s = &*this.state;
+            // The dispatcher stores this address. Keep the owner here until all
+            // proxies have been destroyed and expose only a scoped borrow.
+            let s = &this.state;
             s.size.set([w.into(), h.into()]);
             let registry = wl_proxy_marshal_flags(
                 display,
@@ -307,7 +313,7 @@ impl Connection {
             while !s.ready.get() && !s.close.get() {
                 this.dispatch()?;
             }
-            Ok(this)
+            use_window(&this)
         }
     }
 
