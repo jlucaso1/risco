@@ -1,0 +1,20 @@
+[package]
+name = "risco"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["wayland"]
+wayland = []
+
+[[example]]
+name = "prism"
+required-features = ["wayland"]
+
+[[example]]
+name = "panel"
+required-features = ["wayland"]
+
+[profile.release]
+panic = "abort"
+strip = true
