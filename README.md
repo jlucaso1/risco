@@ -384,6 +384,64 @@ fn main() -> DrawResult {
 
 For animation, call `window.request_frame()?` before presenting. For an external event loop, `window.poll()?` returns `Event::Idle` when there is no work. On Linux this method needs a Wayland client library with `wl_display_dispatch_timeout`. Avoid spinning on idle. Escape closes the window and Space sets `space_pressed`. A failed presentation ends the session. Texture operations also end it on `DeviceLost` or `SurfaceLost`. Later calls return `Presentation` until you reopen the window. `Display` names the cause in one short line per variant.
 
+### Wait with a deadline
+
+Work that becomes due on a schedule, such as a blinking cursor every 500 ms or a clock every minute, does not need a timer thread or the `wake` feature. `window.wait_until(deadline)?` waits like `wait()` but returns `Event::Idle` when the deadline passes with nothing eligible pending. Keep the schedule in absolute time so a late return does not drift the phase:
+
+```rust,no_run
+use risco::{DrawResult, Event, Rect, Scene, with_window};
+use std::time::{Duration, Instant};
+
+fn main() -> DrawResult {
+    with_window(c"Cursor", [420, 240], |window, renderer| {
+        let mut scene = Scene::default();
+        let mut cursor_on = true;
+        let mut next_blink = Instant::now() + Duration::from_millis(500);
+        let mut frame_outstanding = false;
+        loop {
+            match window.wait_until(next_blink)? {
+                Event::Close => break,
+                Event::Redraw { size, .. } => {
+                    frame_outstanding = false;
+                    if size[0] <= 0 || size[1] <= 0 {
+                        continue;
+                    }
+                    // A redraw always presents: resize, restore and
+                    // scale changes need a frame even when the cursor
+                    // state did not change.
+                }
+                Event::Idle => {
+                    cursor_on = !cursor_on;
+                    next_blink += Duration::from_millis(500);
+                    // Expiry does not pierce frame pacing or invent
+                    // a drawable size. While minimized or while a
+                    // frame callback is outstanding, keep the state
+                    // pending and let the restore or callback redraw
+                    // present it.
+                    let size = window.size();
+                    if frame_outstanding || size[0] <= 0 || size[1] <= 0 {
+                        continue;
+                    }
+                }
+            }
+            scene.reset();
+            scene.clear = [9, 16, 33, 255];
+            let color = if cursor_on { [240, 240, 240, 255] } else { [40, 40, 60, 255] };
+            scene.overlay.canvas().rect(Rect::new(20., 20., 8., 40.), color)?;
+            // Request the frame only immediately before presenting.
+            window.request_frame()?;
+            frame_outstanding = true;
+            renderer.present(&scene.composition())?;
+        }
+        Ok(())
+    })
+}
+```
+
+An eligible event that arrives before the deadline returns at once, and close takes precedence over a pending redraw. A deadline that has already passed performs at most one non-blocking dispatch, like `poll()`. Interruptions and irrelevant messages recompute the remainder from the same `Instant`, so they never extend the wait, and a deadline years away still wakes immediately for events instead of becoming an infinite wait. Expiry never fabricates a redraw.
+
+The return can land slightly after the deadline. Native waits take whole milliseconds, rounded up, and the operating system may add its own timer granularity; on Windows the default resolution can add roughly 15 ms and Risco does not change the process-wide resolution. Frame pacing still applies while a callback is outstanding, but the deadline still bounds the call. On Windows the timed wait never blocks in the compositor flush, which has no timeout; it waits until the earlier of the deadline and the nominal frame deadline. Keep using `wait()` with `request_frame()` for continuous animation that wants exact compositor pacing.
+
 Flat layers use pixel coordinates with positive Y down. World layers share a depth buffer and use the composition camera by default, with positive Y up and a view toward negative Z. `Camera::new(distance, pitch_degrees)` takes world units and degrees. It rejects a zero or negative distance and any non-finite value with `InvalidCamera`. Presentation validates the composition camera only when a nonempty layer uses it, meaning a `World` or `TexturedWorld` layer or an indexed layer with instances and indices and no explicit view. Explicit views get separate validation on layers that would draw. Flat-only frames do not consult the camera. `RotationY::radians` takes radians. `RotationY::degrees` takes degrees. Use `scene.composition()` for the default order of background, world and overlay.
 
 ### Redraw from another thread

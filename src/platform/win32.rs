@@ -5,9 +5,9 @@
 //! windows share the thread message queue. Their dispatchers only
 //! touch their own state, so nesting is safe.
 
-use super::Event;
 #[cfg(feature = "input")]
 use super::input::{InputEvent, InputTracker, Key, PointerAxis, PointerButton, wheel_value};
+use super::{Event, FramePacing, frame_pacing, remaining, wait_timeout_ms};
 use crate::{DrawResult, Error};
 #[cfg(feature = "input")]
 use std::cell::RefCell;
@@ -18,6 +18,7 @@ use std::{
     ffi::CStr,
     ptr::{null, null_mut},
     sync::OnceLock,
+    time::Instant,
 };
 
 type Hwnd = *mut std::ffi::c_void;
@@ -80,7 +81,6 @@ const QS_ALLINPUT: u32 = 0x04ff;
 const MWMO_INPUTAVAILABLE: u32 = 0x0004;
 const WAIT_OBJECT_0: u32 = 0;
 const WAIT_FAILED: u32 = u32::MAX;
-#[cfg(test)]
 const WAIT_TIMEOUT: u32 = 258;
 const INFINITE: u32 = u32::MAX;
 #[cfg(feature = "input")]
@@ -888,35 +888,15 @@ impl Connection {
         }
     }
 
-    fn pump(&self, block: bool) -> DrawResult {
+    /// Dispatch at most `limit` queued messages without blocking.
+    /// The timed wait bounds each consultation this way, so a flood
+    /// of messages cannot extend it past its deadline; the rest of
+    /// the queue dispatches on the next turn or the next call.
+    fn drain_messages(&self, limit: usize) -> DrawResult {
+        // SAFETY: Messages dispatch on the thread that created the
+        // window, which is the only thread that pumps here.
         unsafe {
-            if block {
-                #[cfg(feature = "wake")]
-                let signal = self
-                    .state
-                    .wake
-                    .signal()
-                    .filter(|_| self.size().iter().all(|&d| d > 0))
-                    .map(|s| s.0.as_raw_handle());
-                #[cfg(not(feature = "wake"))]
-                let signal: Option<*mut std::ffi::c_void> = None;
-                // SAFETY: The window owns the event throughout the wait.
-                let handles = signal.as_slice();
-                let waited = MsgWaitForMultipleObjectsEx(
-                    handles.len() as u32,
-                    handles.as_ptr(),
-                    INFINITE,
-                    QS_ALLINPUT,
-                    MWMO_INPUTAVAILABLE,
-                );
-                if waited == WAIT_FAILED {
-                    return Err(Error::Disconnected);
-                }
-                if signal.is_some() && waited == WAIT_OBJECT_0 {
-                    self.state.dirty.set(true);
-                }
-            }
-            loop {
+            for _ in 0..limit {
                 let mut msg: Msg = std::mem::zeroed();
                 if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE | PM_NOYIELD) == 0 {
                     break;
@@ -928,6 +908,84 @@ impl Connection {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+        }
+        Ok(())
+    }
+
+    fn pump(&self, block: bool) -> DrawResult {
+        if block {
+            self.msg_wait(INFINITE, true)?;
+        }
+        self.drain_messages(usize::MAX)
+    }
+
+    /// One native wait of at most `timeout_ms` for a message or,
+    /// when `include_wake` and the window is drawable, the wake
+    /// event. Returns after the wait; the caller drains messages
+    /// and recomputes its remainder, so timeout, message and wake
+    /// all take the same path. The wake event is excluded while a
+    /// frame is pending or the window is minimized, so a signaled
+    /// request stays pending instead of busy-looping the wait or
+    /// piercing frame pacing. `INFINITE` is only for the unbounded
+    /// `wait`; timed callers pass a capped finite value, never the
+    /// sentinel. The process timer resolution is left alone, so a
+    /// finite timeout can land late by the system granularity.
+    fn msg_wait(&self, timeout_ms: u32, include_wake: bool) -> DrawResult {
+        #[cfg(feature = "wake")]
+        let signal = include_wake
+            .then(|| self.state.wake.signal())
+            .flatten()
+            .filter(|_| self.size().iter().all(|&d| d > 0))
+            .map(|s| s.0.as_raw_handle());
+        #[cfg(not(feature = "wake"))]
+        let signal: Option<*mut std::ffi::c_void> = {
+            let _ = include_wake;
+            None
+        };
+        // SAFETY: The window owns the event throughout the wait.
+        let handles = signal.as_slice();
+        let waited = unsafe {
+            MsgWaitForMultipleObjectsEx(
+                handles.len() as u32,
+                handles.as_ptr(),
+                timeout_ms,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            )
+        };
+        match waited {
+            WAIT_FAILED => Err(Error::Disconnected),
+            // Timeout and the message result (WAIT_OBJECT_0 plus
+            // the handle count) need no marking here: the caller
+            // drains the queue and checks its deadline either way.
+            WAIT_TIMEOUT => Ok(()),
+            _ => {
+                if signal.is_some() && waited == WAIT_OBJECT_0 {
+                    self.state.dirty.set(true);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The non-blocking consultation of the timed wait: one bounded
+    /// message drain, nominal frame completion and wake delivery,
+    /// in the same order `poll` uses, so close dispatched here
+    /// precedes any redraw the same consultation makes eligible.
+    fn consult(&self) -> DrawResult {
+        self.drain_messages(256)?;
+        if self.state.frame_pending.get()
+            && unsafe { GetTickCount64() } >= self.state.frame_deadline.get()
+        {
+            self.state.frame_pending.set(false);
+            self.state.dirty.set(true);
+        }
+        #[cfg(feature = "wake")]
+        if !self.state.frame_pending.get()
+            && self.size().iter().all(|&d| d > 0)
+            && self.state.wake.poll()?
+        {
+            self.state.dirty.set(true);
         }
         Ok(())
     }
@@ -996,6 +1054,55 @@ impl Connection {
                     self.state.wake.acknowledge()?;
                     return Ok(event);
                 }
+            }
+        }
+    }
+
+    pub fn wait_until(&self, deadline: Instant) -> DrawResult<Event> {
+        loop {
+            // One bounded non-blocking consultation first, so
+            // messages already queued, close included, precede both
+            // the deadline and any redraw state from before the
+            // call. After a timed wait this is also the single
+            // non-blocking consultation an expired deadline gets:
+            // the loop returns Idle below without consulting again.
+            self.consult()?;
+            match self.pending() {
+                Event::Idle => {}
+                event => {
+                    #[cfg(feature = "wake")]
+                    self.state.wake.acknowledge()?;
+                    return Ok(event);
+                }
+            }
+            // Recompute the remainder from the same absolute
+            // deadline after every message batch, wake or capped
+            // native wait. Nothing here extends it.
+            let Some(left) = remaining(deadline, Instant::now()) else {
+                return Ok(Event::Idle);
+            };
+            if self.state.frame_pending.get() {
+                // The compositor flush has no timeout, so it is
+                // never the timed wait. Bound the native wait by
+                // the earlier of the caller's deadline and the
+                // nominal frame deadline instead: expiry before the
+                // frame returns Idle with the frame still pending,
+                // and the frame completes at its nominal deadline
+                // like poll, delivering the redraw before a later
+                // caller deadline. Exact compositor pacing stays
+                // with wait().
+                // SAFETY: GetTickCount64 only reads the tick count.
+                let now_ms = unsafe { GetTickCount64() };
+                match frame_pacing(now_ms, self.state.frame_deadline.get(), left) {
+                    // The consultation above already completed a due
+                    // frame, so this only fires if the tick crossed
+                    // the deadline since. Loop to consult and
+                    // deliver, with messages dispatched first.
+                    FramePacing::Complete => continue,
+                    FramePacing::Wait(ms) => self.msg_wait(ms, false)?,
+                }
+            } else {
+                self.msg_wait(wait_timeout_ms(left), true)?;
             }
         }
     }
@@ -1632,6 +1739,94 @@ mod tests {
         // SAFETY: Only reads the current thread context.
         let after = unsafe { GetThreadDpiAwarenessContext() };
         assert_eq!(after, before, "thread DPI context restored");
+        result
+    }
+
+    #[test]
+    #[ignore = "requires a window station (desktop or Wine on Xvfb)"]
+    fn timed_wait_expires_and_events_precede_the_deadline() -> DrawResult {
+        use std::time::Duration;
+        let private = private_window();
+        assert!(!private.is_null(), "private test window");
+        let result = Connection::with_window(c"timed", [320, 240], |window| {
+            // The initial redraw is eligible, so it beats even a
+            // deadline in the past.
+            let past = Instant::now() - Duration::from_secs(1);
+            assert!(matches!(window.wait_until(past)?, Event::Redraw { .. }));
+            // Nothing pending: past and near deadlines expire as
+            // Idle, never as a fabricated redraw. Bounds are coarse
+            // because the system timer granularity is not ours to
+            // change.
+            assert_eq!(window.wait_until(past)?, Event::Idle);
+            let start = Instant::now();
+            assert_eq!(
+                window.wait_until(start + Duration::from_millis(120))?,
+                Event::Idle
+            );
+            assert!(start.elapsed() >= Duration::from_millis(100));
+            assert!(start.elapsed() < Duration::from_secs(5));
+            // A message flood cannot extend the wait: each
+            // consultation drains a bounded batch and the deadline
+            // still expires as Idle.
+            for _ in 0..1000 {
+                // SAFETY: Post only to the private window this test owns.
+                assert_ne!(unsafe { PostMessageW(private, TEST_MSG, 0, 0) }, 0);
+            }
+            let start = Instant::now();
+            assert_eq!(
+                window.wait_until(start + Duration::from_millis(100))?,
+                Event::Idle
+            );
+            assert!(start.elapsed() < Duration::from_secs(5));
+            // Minimized: expiry is Idle at zero size, a frame
+            // request does not pierce it, and the restore redraws.
+            let hwnd = window.hwnd;
+            // SAFETY: Post only to the live window owned by this test.
+            assert_ne!(unsafe { PostMessageW(hwnd, WM_SIZE, SIZE_MINIMIZED, 0) }, 0);
+            window.request_frame()?;
+            let start = Instant::now();
+            assert_eq!(
+                window.wait_until(start + Duration::from_millis(50))?,
+                Event::Idle
+            );
+            assert_eq!(window.size(), [0, 0]);
+            // SAFETY: Post only to the live window owned by this test.
+            assert_ne!(
+                unsafe { PostMessageW(hwnd, WM_SIZE, 0, (240 << 16) | 320) },
+                0
+            );
+            match window.wait_until(Instant::now() + Duration::from_secs(5))? {
+                Event::Redraw { size, .. } => assert_eq!(size, [320, 240]),
+                other => panic!("expected redraw after restore, got {other:?}"),
+            }
+            #[cfg(feature = "wake")]
+            {
+                // A concurrent wake beats a far deadline, and close
+                // beats both a pending wake and a past deadline.
+                let handle = window.redraw_handle()?;
+                let sender = handle.clone();
+                let worker = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(30));
+                    let _ = sender.request_redraw();
+                });
+                let start = Instant::now();
+                assert!(matches!(
+                    window.wait_until(start + Duration::from_secs(30))?,
+                    Event::Redraw { .. }
+                ));
+                assert!(start.elapsed() < Duration::from_secs(5));
+                worker.join().unwrap();
+                handle.request_redraw()?;
+                // SAFETY: Post only to the live window owned by this test.
+                assert_ne!(unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) }, 0);
+                assert_eq!(window.wait_until(past)?, Event::Close);
+            }
+            Ok(())
+        });
+        // SAFETY: The private window is ours and still alive.
+        unsafe {
+            DestroyWindow(private);
+        }
         result
     }
 
