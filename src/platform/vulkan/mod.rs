@@ -463,6 +463,7 @@ impl<const N: usize> Gpu<'_, N> {
         self.chain.stale = true;
     }
 
+    #[cfg(all(target_os = "linux", feature = "textures"))]
     pub(super) fn instance_address(&self) -> usize {
         self.ctx.instance.0 as usize
     }
