@@ -166,7 +166,12 @@ const _: () = {
     } else {
         0
     };
-    let batch = size_of::<Vec<Vertex>>() + size_of::<usize>() + 8 + journal;
+    let scratch = if cfg!(feature = "mesh3d") {
+        size_of::<Vec<Vertex>>()
+    } else {
+        0
+    };
+    let batch = size_of::<Vec<Vertex>>() + size_of::<usize>() + 8 + journal + scratch;
     assert!(size_of::<Batch>() <= batch);
     assert!(size_of::<Scene>() <= batch * 3 + 16);
 };
@@ -256,6 +261,8 @@ unsafe fn rotate_groups(groups: &mut [[Vertex; 4]], sin: f32, cos: f32) {
 /// batch. Clearing keeps the allocation for reuse.
 pub struct Batch {
     vertices: Vec<Vertex>,
+    #[cfg(feature = "mesh3d")]
+    scratch: Vec<Vertex>,
     retained: Option<NonZeroU32>,
     #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
     upload: platform::RetainedUpload,
@@ -402,18 +409,42 @@ impl Batch {
             transform.validate()?;
         }
         let additional = mesh::checked_expansion(instances.len(), mesh.indices().len())?;
+        let vertices = mesh.vertices();
+        let indices = mesh.indices();
+        let hoist = indices.len() > vertices.len();
+        if additional == 0 {
+            return Ok(());
+        }
+        if hoist && self.scratch.len() < vertices.len() {
+            self.scratch
+                .try_reserve_exact(vertices.len() - self.scratch.len())
+                .map_err(|_| Error::OutOfMemory)?;
+        }
         if additional > self.vertices.capacity() - self.vertices.len() {
             grow_vertices(&mut self.vertices, additional)?;
         }
-        let vertices = mesh.vertices();
+        if !hoist {
+            for transform in instances {
+                self.vertices.extend(indices.iter().map(|&index| {
+                    let source = vertices[index as usize];
+                    Vertex {
+                        position: transform.transform_point(source.position),
+                        color: source.color,
+                    }
+                }));
+            }
+            return Ok(());
+        }
+        self.scratch.resize(vertices.len(), Vertex::default());
         for transform in instances {
-            for &index in mesh.indices() {
-                let source = vertices[index as usize];
-                self.vertices.push(Vertex {
+            for (dst, source) in self.scratch.iter_mut().zip(vertices) {
+                *dst = Vertex {
                     position: transform.transform_point(source.position),
                     color: source.color,
-                });
+                };
             }
+            self.vertices
+                .extend(indices.iter().map(|&index| self.scratch[index as usize]));
         }
         Ok(())
     }

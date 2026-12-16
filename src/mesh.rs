@@ -531,6 +531,141 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    fn naive_expansion(mesh: &Mesh, instances: &[Transform3D]) -> Vec<Vertex> {
+        let mut out = Vec::new();
+        for transform in instances {
+            for &index in mesh.indices() {
+                let source = mesh.vertices()[index as usize];
+                out.push(Vertex {
+                    position: transform.transform_point(source.position),
+                    color: source.color,
+                });
+            }
+        }
+        out
+    }
+
+    fn cube_mesh() -> Mesh {
+        let corners = [
+            [-1., -1., -1.],
+            [1., -1., -1.],
+            [1., 1., -1.],
+            [-1., 1., -1.],
+            [-1., -1., 1.],
+            [1., -1., 1.],
+            [1., 1., 1.],
+            [-1., 1., 1.],
+        ];
+        let vertices: Vec<Vertex> = corners
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| Vertex::new(p, [10 + i as u8 * 30, 200 - i as u8 * 20, 40, 255]))
+            .collect();
+        Mesh::new(
+            &vertices,
+            &[
+                0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6, 0, 4, 5, 0, 5, 1, 1, 5, 6, 1, 6, 2, 2, 6, 7, 2,
+                7, 3, 3, 7, 4, 3, 4, 0,
+            ],
+        )
+        .unwrap()
+    }
+
+    fn varied_instances(count: usize) -> Vec<Transform3D> {
+        (0..count)
+            .map(|k| {
+                let a = k as f32 * 0.37;
+                Transform3D::translation([k as f32 * 0.5, -(k as f32), 0.25 * k as f32])
+                    * Transform3D::rotation_y(a)
+                    * Transform3D::rotation_x(a * 0.5)
+                    * Transform3D::scale([0.5 + k as f32 * 0.01, 1., 2.])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cube_expansion_matches_naive_for_one_and_many_instances() {
+        let mesh = cube_mesh();
+        for count in [1usize, 2, 64] {
+            let instances = varied_instances(count);
+            let mut batch = Batch::default();
+            batch.mesh_instances(&mesh, &instances).unwrap();
+            assert_eq!(
+                batch.vertices(),
+                naive_expansion(&mesh, &instances).as_slice(),
+                "{count} instances"
+            );
+        }
+        let mut batch = Batch::default();
+        batch.mesh_instance(&mesh, varied_instances(1)[0]).unwrap();
+        assert_eq!(
+            batch.vertices(),
+            naive_expansion(&mesh, &varied_instances(1)).as_slice()
+        );
+    }
+
+    #[test]
+    fn unused_vertices_do_not_change_expansion() {
+        let cube = cube_mesh();
+        let mut vertices = cube.vertices().to_vec();
+        for i in 0..100u8 {
+            vertices.push(Vertex::new([i as f32, -(i as f32), 3.], [9, i, 9, 200]));
+        }
+        let mesh = Mesh::new(&vertices, cube.indices()).unwrap();
+        let instances = varied_instances(8);
+        let mut batch = Batch::default();
+        batch.mesh_instances(&mesh, &instances).unwrap();
+        assert_eq!(
+            batch.vertices(),
+            naive_expansion(&mesh, &instances).as_slice()
+        );
+    }
+
+    #[test]
+    fn empty_indices_and_instances_append_nothing() {
+        let vertices = [Vertex::new([1., 2., 3.], [1, 2, 3, 4])];
+        for mesh in [
+            Mesh::new(&vertices, &[]).unwrap(),
+            Mesh::new(&[], &[]).unwrap(),
+            cube_mesh(),
+        ] {
+            let instances = varied_instances(3);
+            let mut batch = Batch::default();
+            batch.rect(0., 0., 1., 1., [255; 4]).unwrap();
+            let before = batch.vertices().to_vec();
+            if mesh.indices().is_empty() {
+                batch.mesh_instances(&mesh, &instances).unwrap();
+                assert_eq!(batch.vertices(), before.as_slice());
+                assert!(naive_expansion(&mesh, &instances).is_empty());
+            }
+            batch.mesh_instances(&mesh, &[]).unwrap();
+            assert_eq!(batch.vertices(), before.as_slice());
+            assert!(naive_expansion(&mesh, &[]).is_empty());
+        }
+    }
+
+    #[test]
+    fn repeated_single_vertex_matches_naive() {
+        let vertices = [
+            Vertex::new([1., 0., 0.], [255, 0, 0, 255]),
+            Vertex::new([0., 1., 0.], [0, 255, 0, 255]),
+            Vertex::new([0., 0., 1.], [0, 0, 255, 255]),
+        ];
+        let mut indices = Vec::new();
+        for _ in 0..100 {
+            indices.extend_from_slice(&[0, 0, 0]);
+        }
+        indices.extend_from_slice(&[1, 2, 0]);
+        let mesh = Mesh::new(&vertices, &indices).unwrap();
+        let instances = varied_instances(4);
+        let mut batch = Batch::default();
+        batch.mesh_instances(&mesh, &instances).unwrap();
+        assert_eq!(
+            batch.vertices(),
+            naive_expansion(&mesh, &instances).as_slice()
+        );
+    }
+
     #[test]
     fn invalid_instance_preserves_the_batch() {
         let mesh = quad_mesh();
