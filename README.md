@@ -116,7 +116,6 @@ The callback returns `DrawResult<Control>`. Return `Ok(Control::Animate)` for an
 
 `Rect::contains(point)` hit-tests the half-open rectangle `[origin, origin + size)` on both axes: origin edges are inside, far edges are outside, and an edge shared by two abutting rectangles belongs to the one that starts there. Zero or negative extents and NaN values contain nothing; nothing is normalized. `Transform2D` builds from `translation`, `scale` and `rotation` (radians, positive turns X toward Y, clockwise where Y points down), composes with `*` like `Transform3D` (`parent * local` applies `local` first), and maps points with `apply`. `inverse()` returns the undoing transform or `None` for a singular, non-finite or unrepresentable one; cache it while the transform is unchanged and map pointer positions through it into local coordinates for hit testing, as [Panel](examples/panel.rs) does for its rotated, zoomed control.
 
-For hit testing, `rect.contains(point)` uses the half-open rectangle `[origin, origin + size)` on both axes, so a point on an edge shared by two abutting rectangles belongs to exactly one of them. Nothing is normalized: a zero or negative extent contains nothing, and neither does a NaN origin, extent or point.
 
 Canvas drawing checks points and rectangle sizes in every build. A non-finite point, a negative width or height, or an overflowing right or bottom edge returns `InvalidGeometry` and appends nothing. Zero width or height stays valid. The raw `Batch` appends take coordinates in the unit of the layer that submits them and store values as given, with the same behavior in debug and release builds. Negative sizes and non-finite coordinates pass through the raw calls. Callers that need checks on those paths validate before appending.
 
@@ -423,11 +422,7 @@ fn main() -> risco::DrawResult {
 fn main() {}
 ```
 
-Coordinates are buffer pixels with positive Y down, matching flat layers and `Frame::size`. Wayland reports surface-local logical coordinates, and Risco scales them to buffer pixels with the current buffer scale. `Key` holds Linux evdev codes on both platforms. Physical keys from either platform translate to those values. The Wayland seat uses version 1. Risco does not interpret keymaps, modifiers, keyboard repeat settings or axis frames. Input waits for any outstanding frame request.
-
-Scroll values use buffer pixels, positive down and right on both platforms. Wayland multiplies the protocol value by the same buffer factor as positions, so one step is whatever the compositor sends. Windows has no pixel length for a wheel detent, so Risco defines 120 raw units as 15 logical pixels times the buffer scale, and converts smaller raw deltas proportionally. Windows reports wheel up as positive, so the dispatcher negates vertical deltas. Positive horizontal already means right and needs no negation.
-
-The queue holds 64 events and coalesces consecutive motion. Under pressure it drops motion and scroll first. If a key or button transition cannot fit, the queue resets. Holding more than 32 keys or 32 buttons also generates `InputEvent::Reset`. Cancel active drags and clear held input on reset. `window.dropped_input()` counts drops and resets. Focus loss normally emits releases before the leave event. Keys already down when focus arrives generate `InputEvent::HeldKey` state events before `KeyboardEnter`, not fresh presses, so they do not trigger press actions.
+Input coordinates, scroll values and the event queue are described under [Pointer and keyboard input](#pointer-and-keyboard-input).
 
 ### Wait with a deadline
 
