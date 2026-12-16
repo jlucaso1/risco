@@ -1,8 +1,6 @@
 use super::Event;
 #[cfg(feature = "input")]
-use super::input::{
-    HeldCodes, INPUT_QUEUE_CAPACITY, InputEvent, InputQueue, Key, PointerAxis, PointerButton,
-};
+use super::input::{InputEvent, InputTracker, Key, PointerAxis, PointerButton};
 use crate::{DrawResult, Error};
 use std::{
     cell::{Cell, RefCell},
@@ -308,17 +306,9 @@ struct State {
     close: Cell<bool>,
     space: Cell<bool>,
     dirty: Cell<bool>,
-    #[cfg(feature = "input")]
-    pointer_focused: Cell<bool>,
-    #[cfg(feature = "input")]
-    keyboard_focused: Cell<bool>,
     failed: Cell<bool>,
     #[cfg(feature = "input")]
-    input: RefCell<InputQueue>,
-    #[cfg(feature = "input")]
-    held_keys: RefCell<HeldCodes>,
-    #[cfg(feature = "input")]
-    held_buttons: RefCell<HeldCodes>,
+    input: RefCell<InputTracker>,
 }
 
 /// Buffer pixels for one logical dimension, where scale 1.0 is 120.
@@ -574,67 +564,10 @@ impl State {
 
 #[cfg(feature = "input")]
 impl State {
-    fn queue(&self, event: InputEvent) {
-        if self.input.borrow_mut().push(event) {
+    fn sync_input_dirty(&self) {
+        if self.input.borrow_mut().take_dirty() {
             self.dirty.set(true);
         }
-    }
-
-    fn queue_reset(&self) {
-        self.held_keys.borrow_mut().clear();
-        self.held_buttons.borrow_mut().clear();
-        self.queue(InputEvent::Reset);
-    }
-
-    fn release_buttons(&self) {
-        let mut codes = [0; INPUT_QUEUE_CAPACITY / 2];
-        let count = self.held_buttons.borrow_mut().take_all(&mut codes);
-        for &code in &codes[..count] {
-            self.queue(InputEvent::PointerButton {
-                button: PointerButton(code),
-                pressed: false,
-            });
-        }
-    }
-
-    fn release_keys(&self) {
-        let mut codes = [0; INPUT_QUEUE_CAPACITY / 2];
-        let count = self.held_keys.borrow_mut().take_all(&mut codes);
-        for &code in &codes[..count] {
-            self.queue(InputEvent::Key {
-                key: Key(code),
-                pressed: false,
-            });
-        }
-    }
-
-    // Synthesized releases come before the leave event that caused them, so
-    // a caller never sees a button or key still held after focus is gone.
-    fn lose_pointer(&self) {
-        self.release_buttons();
-        if self.pointer_focused.replace(false) {
-            self.queue(InputEvent::PointerLeave);
-        }
-    }
-
-    fn lose_keyboard(&self) {
-        self.release_keys();
-        if self.keyboard_focused.replace(false) {
-            self.queue(InputEvent::KeyboardLeave);
-        }
-    }
-
-    // Returns false only when a new code cannot join a full held set. The
-    // caller then queues Reset and clears the set, so no press stays
-    // tracked by the consumer without a matching release path.
-    fn press_key(&self, code: u32) -> bool {
-        let mut held = self.held_keys.borrow_mut();
-        held.contains(code) || held.press(code)
-    }
-
-    fn press_button(&self, code: u32) -> bool {
-        let mut held = self.held_buttons.borrow_mut();
-        held.contains(code) || held.press(code)
     }
 }
 
@@ -669,7 +602,7 @@ unsafe fn seat_capabilities(s: &State, object: Ptr, capabilities: u32) {
                     s.watch(&s.pointer, pointer);
                 }
             } else if !s.pointer.get().is_null() {
-                s.lose_pointer();
+                s.input.borrow_mut().lose_pointer();
                 wl_proxy_destroy(s.pointer.replace(null_mut()));
             }
         }
@@ -686,7 +619,7 @@ unsafe fn seat_capabilities(s: &State, object: Ptr, capabilities: u32) {
         }
         #[cfg(feature = "input")]
         if capabilities & 2 == 0 && !s.keyboard.get().is_null() {
-            s.lose_keyboard();
+            s.input.borrow_mut().lose_keyboard();
             wl_proxy_destroy(s.keyboard.replace(null_mut()));
         }
     }
@@ -702,41 +635,38 @@ unsafe fn pointer_event(s: &State, op: u32, args: *const Argument) {
     unsafe {
         match op {
             0 if (*args.add(1)).object == s.surface.get() => {
-                s.pointer_focused.set(true);
-                s.queue(InputEvent::PointerEnter {
-                    position: s.surface_point([(*args.add(2)).fixed, (*args.add(3)).fixed]),
-                });
+                s.input
+                    .borrow_mut()
+                    .enter_pointer(s.surface_point([(*args.add(2)).fixed, (*args.add(3)).fixed]));
             }
-            1 if (*args.add(1)).object == s.surface.get() => s.lose_pointer(),
-            2 if s.pointer_focused.get() => {
-                s.queue(InputEvent::PointerMotion {
+            1 if (*args.add(1)).object == s.surface.get() => {
+                s.input.borrow_mut().lose_pointer();
+            }
+            2 if s.input.borrow().pointer_focused() => {
+                s.input.borrow_mut().queue(InputEvent::PointerMotion {
                     position: s.surface_point([(*args.add(1)).fixed, (*args.add(2)).fixed]),
                 });
             }
-            3 if s.pointer_focused.get() => {
+            3 if s.input.borrow().pointer_focused() => {
                 let button = (*args.add(2)).uint;
                 match (*args.add(3)).uint {
                     1 => {
-                        if s.press_button(button) {
-                            s.queue(InputEvent::PointerButton {
+                        if s.input.borrow_mut().press_button(button) {
+                            s.input.borrow_mut().queue(InputEvent::PointerButton {
                                 button: PointerButton(button),
                                 pressed: true,
                             });
                         } else {
-                            s.queue_reset();
+                            s.input.borrow_mut().queue_reset();
                         }
                     }
                     0 => {
-                        s.held_buttons.borrow_mut().release(button);
-                        s.queue(InputEvent::PointerButton {
-                            button: PointerButton(button),
-                            pressed: false,
-                        });
+                        s.input.borrow_mut().release_button(button);
                     }
                     _ => {}
                 }
             }
-            4 if s.pointer_focused.get() => {
+            4 if s.input.borrow().pointer_focused() => {
                 let axis = PointerAxis((*args.add(1)).uint);
                 let logical = s.logical.get();
                 let pixels = s.pixels.get();
@@ -744,7 +674,7 @@ unsafe fn pointer_event(s: &State, op: u32, args: *const Argument) {
                     PointerAxis::HORIZONTAL => 0,
                     _ => 1,
                 };
-                s.queue(InputEvent::PointerAxis {
+                s.input.borrow_mut().queue(InputEvent::PointerAxis {
                     axis,
                     value: fixed((*args.add(2)).fixed)
                         * axis_factor(logical[dim], pixels[dim], s.scale120.get().0),
@@ -772,58 +702,38 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
             #[cfg(feature = "input")]
             1 if (*args.add(1)).object == s.surface.get() => {
                 // Seed held keys from the array of keys down at focus time.
-                // libwayland owns the array only for this call. More held
-                // keys than the held set stores queues a counted Reset
-                // instead of silently truncating the set.
+                // libwayland owns the array only for this call. The tracker
+                // queues a counted Reset when distinct keys overflow the
+                // held set. Focus reports a snapshot, so seeding must not
+                // replay presses, which would trigger actions such as
+                // Delete when switching windows.
                 let keys = (*args.add(2)).array;
                 let total = if keys.is_null() {
                     0
                 } else {
                     (*keys).size / size_of::<u32>()
                 };
-                if total > INPUT_QUEUE_CAPACITY / 2 {
-                    s.queue_reset();
+                let data = if keys.is_null() {
+                    null()
                 } else {
-                    let data = if keys.is_null() {
-                        null()
-                    } else {
-                        (*keys).data.cast::<u32>()
-                    };
-                    let held: &[u32] = if total == 0 || data.is_null() {
-                        &[]
-                    } else {
-                        // SAFETY: size and data describe total u32 values
-                        // allocated by libwayland for this event, and total
-                        // is at most the held set capacity here.
-                        std::slice::from_raw_parts(data, total)
-                    };
-                    // Focus reports a snapshot. Replaying presses would trigger
-                    // actions such as Delete when switching windows.
-                    let mut current = HeldCodes::default();
-                    current.seed(held);
-                    let previous = s.held_keys.replace(current);
-                    for &code in previous.codes() {
-                        if !current.contains(code) {
-                            s.queue(InputEvent::Key {
-                                key: Key(code),
-                                pressed: false,
-                            });
-                        }
-                    }
-                    for &code in current.codes() {
-                        if !previous.contains(code) {
-                            s.queue(InputEvent::HeldKey { key: Key(code) });
-                        }
-                    }
-                }
-                s.keyboard_focused.set(true);
-                s.queue(InputEvent::KeyboardEnter);
+                    (*keys).data.cast::<u32>()
+                };
+                let held: &[u32] = if total == 0 || data.is_null() {
+                    &[]
+                } else {
+                    // SAFETY: size and data describe total u32 values
+                    // allocated by libwayland for this event.
+                    std::slice::from_raw_parts(data, total)
+                };
+                s.input.borrow_mut().seed_keyboard(held.iter().copied());
             }
             #[cfg(feature = "input")]
-            2 if (*args.add(1)).object == s.surface.get() => s.lose_keyboard(),
+            2 if (*args.add(1)).object == s.surface.get() => {
+                s.input.borrow_mut().lose_keyboard();
+            }
             3 => {
                 #[cfg(feature = "input")]
-                if !s.keyboard_focused.get() {
+                if !s.input.borrow().keyboard_focused() {
                     return;
                 }
                 let code = (*args.add(2)).uint;
@@ -838,21 +748,17 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
                 #[cfg(feature = "input")]
                 match action {
                     1 | 2 => {
-                        if s.press_key(code) {
-                            s.queue(InputEvent::Key {
+                        if s.input.borrow_mut().press_key(code) {
+                            s.input.borrow_mut().queue(InputEvent::Key {
                                 key: Key(code),
                                 pressed: true,
                             });
                         } else {
-                            s.queue_reset();
+                            s.input.borrow_mut().queue_reset();
                         }
                     }
                     0 => {
-                        s.held_keys.borrow_mut().release(code);
-                        s.queue(InputEvent::Key {
-                            key: Key(code),
-                            pressed: false,
-                        });
+                        s.input.borrow_mut().release_key(code);
                     }
                     _ => {}
                 }
@@ -975,8 +881,8 @@ unsafe extern "C" fn event(
                 #[cfg(feature = "input")]
                 if s.seat_name.get() != 0 && (*args).uint == s.seat_name.get() {
                     s.seat_name.set(0);
-                    s.lose_pointer();
-                    s.lose_keyboard();
+                    s.input.borrow_mut().lose_pointer();
+                    s.input.borrow_mut().lose_keyboard();
                     for slot in [&s.keyboard, &s.pointer, &s.seat] {
                         let proxy = slot.replace(null_mut());
                         if !proxy.is_null() {
@@ -1272,6 +1178,8 @@ impl Connection {
         if s.close.get() {
             return Event::Close;
         }
+        #[cfg(feature = "input")]
+        s.sync_input_dirty();
         // An outstanding frame callback keeps the throttle in both builds.
         // Queued input sets dirty like a configure, so it waits for that
         // callback instead of forcing a redraw.
@@ -1379,6 +1287,8 @@ impl Drop for Connection {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "input")]
+    use super::super::input::INPUT_QUEUE_CAPACITY;
     use super::*;
 
     fn fake(s: &State, offset: usize) -> Ptr {
@@ -1421,7 +1331,7 @@ mod tests {
         let keyboard = fake(&s, 8);
         s.keyboard.set(keyboard);
         #[cfg(feature = "input")]
-        s.keyboard_focused.set(true);
+        s.input.borrow_mut().set_keyboard_focused(true);
         let key = |code, state| {
             let args = [
                 Argument { uint: 0 },
@@ -1526,9 +1436,9 @@ mod tests {
         ];
         // SAFETY: This mirrors wl_keyboard.enter with a two-key array.
         unsafe { send(&s, keyboard, 1, &enter) };
-        assert!(s.keyboard_focused.get());
-        assert!(s.held_keys.borrow().contains(57));
-        assert!(s.held_keys.borrow().contains(30));
+        assert!(s.input.borrow().keyboard_focused());
+        assert!(s.input.borrow().held_keys().contains(57));
+        assert!(s.input.borrow().held_keys().contains(30));
         let other = [
             Argument { uint: 0 },
             Argument {
@@ -1551,7 +1461,7 @@ mod tests {
         let leave = [Argument { uint: 0 }, Argument { object: surface }];
         // SAFETY: This mirrors wl_keyboard.leave.
         unsafe { send(&s, keyboard, 2, &leave) };
-        assert!(!s.keyboard_focused.get());
+        assert!(!s.input.borrow().keyboard_focused());
         assert_eq!(
             queued(&s),
             [
@@ -1576,7 +1486,7 @@ mod tests {
         let surface = fake(&s, 16);
         s.keyboard.set(keyboard);
         s.surface.set(surface);
-        s.held_keys.borrow_mut().seed(&[42, 30]);
+        s.input.borrow_mut().held_keys_mut().seed(&[42, 30]);
         let codes = [30_u32, 57];
         let mut array = WlArray {
             size: codes.len() * 4,
@@ -1604,9 +1514,9 @@ mod tests {
                 InputEvent::KeyboardEnter,
             ]
         );
-        assert!(!s.held_keys.borrow().contains(42));
-        assert!(s.held_keys.borrow().contains(30));
-        assert!(s.held_keys.borrow().contains(57));
+        assert!(!s.input.borrow().held_keys().contains(42));
+        assert!(s.input.borrow().held_keys().contains(30));
+        assert!(s.input.borrow().held_keys().contains(57));
     }
 
     #[cfg(feature = "input")]
@@ -1719,7 +1629,7 @@ mod tests {
         ];
         // SAFETY: This mirrors a wl_pointer.enter for another surface.
         unsafe { send(&s, pointer, 0, &foreign_enter) };
-        assert!(!s.pointer_focused.get());
+        assert!(!s.input.borrow().pointer_focused());
         assert!(queued(&s).is_empty());
     }
 
@@ -1731,8 +1641,8 @@ mod tests {
         let keyboard = fake(&s, 16);
         s.pointer.set(pointer);
         s.keyboard.set(keyboard);
-        s.pointer_focused.set(true);
-        s.keyboard_focused.set(true);
+        s.input.borrow_mut().set_pointer_focused(true);
+        s.input.borrow_mut().set_keyboard_focused(true);
         let button = [
             Argument { uint: 0 },
             Argument { uint: 0 },
@@ -1750,20 +1660,23 @@ mod tests {
         // SAFETY: This mirrors wl_keyboard.key with an unknown state.
         unsafe { send(&s, keyboard, 3, &key) };
         assert!(queued(&s).is_empty());
-        assert!(!s.held_buttons.borrow().contains(0x110));
-        assert!(!s.held_keys.borrow().contains(30));
+        assert!(!s.input.borrow().held_buttons().contains(0x110));
+        assert!(!s.input.borrow().held_keys().contains(30));
     }
 
     #[cfg(feature = "input")]
     #[test]
     fn losing_seat_releases_held_inputs_before_leave_events() {
         let s = State::default();
-        s.pointer_focused.set(true);
-        s.keyboard_focused.set(true);
-        s.held_buttons.borrow_mut().seed(&[0x110, 0x112]);
-        s.held_keys.borrow_mut().seed(&[42, 30]);
-        s.lose_pointer();
-        s.lose_keyboard();
+        s.input.borrow_mut().set_pointer_focused(true);
+        s.input.borrow_mut().set_keyboard_focused(true);
+        s.input
+            .borrow_mut()
+            .held_buttons_mut()
+            .seed(&[0x110, 0x112]);
+        s.input.borrow_mut().held_keys_mut().seed(&[42, 30]);
+        s.input.borrow_mut().lose_pointer();
+        s.input.borrow_mut().lose_keyboard();
         assert_eq!(
             queued(&s),
             [
@@ -1787,8 +1700,8 @@ mod tests {
                 InputEvent::KeyboardLeave,
             ]
         );
-        s.lose_pointer();
-        s.lose_keyboard();
+        s.input.borrow_mut().lose_pointer();
+        s.input.borrow_mut().lose_keyboard();
         assert!(queued(&s).is_empty());
     }
 
@@ -1798,9 +1711,10 @@ mod tests {
         let s = State::default();
         let keyboard = fake(&s, 8);
         s.keyboard.set(keyboard);
-        s.keyboard_focused.set(true);
-        s.held_keys
+        s.input.borrow_mut().set_keyboard_focused(true);
+        s.input
             .borrow_mut()
+            .held_keys_mut()
             .seed(&(0..(INPUT_QUEUE_CAPACITY / 2) as u32).collect::<Vec<_>>());
         let args = [
             Argument { uint: 0 },
@@ -1812,8 +1726,8 @@ mod tests {
         unsafe { send(&s, keyboard, 3, &args) };
         assert_eq!(queued(&s), [InputEvent::Reset]);
         assert_eq!(s.input.borrow().dropped(), 1);
-        assert!(!s.held_keys.borrow().contains(0));
-        assert!(!s.held_keys.borrow().contains(999));
+        assert!(!s.input.borrow().held_keys().contains(0));
+        assert!(!s.input.borrow().held_keys().contains(999));
         let release = [
             Argument { uint: 0 },
             Argument { uint: 0 },
@@ -1856,9 +1770,9 @@ mod tests {
         unsafe { send(&s, keyboard, 1, &enter) };
         assert_eq!(queued(&s), [InputEvent::Reset, InputEvent::KeyboardEnter]);
         assert_eq!(s.input.borrow().dropped(), 1);
-        assert!(s.keyboard_focused.get());
-        assert!(!s.held_keys.borrow().contains(0));
-        assert!(!s.held_keys.borrow().contains(32));
+        assert!(s.input.borrow().keyboard_focused());
+        assert!(!s.input.borrow().held_keys().contains(0));
+        assert!(!s.input.borrow().held_keys().contains(32));
     }
 
     #[cfg(feature = "input")]
@@ -1871,7 +1785,7 @@ mod tests {
         };
         let s = &connection.state;
         s.callback.set(fake(s, 8));
-        s.queue(InputEvent::Key {
+        s.input.borrow_mut().queue(InputEvent::Key {
             key: Key::A,
             pressed: true,
         });

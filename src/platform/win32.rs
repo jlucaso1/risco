@@ -8,7 +8,7 @@
 
 use super::Event;
 #[cfg(feature = "input")]
-use super::input::{HeldCodes, InputEvent, InputQueue, Key, PointerAxis, PointerButton};
+use super::input::{InputEvent, InputTracker, Key, PointerAxis, PointerButton};
 use crate::{DrawResult, Error};
 #[cfg(feature = "input")]
 use std::cell::RefCell;
@@ -502,17 +502,9 @@ struct State {
     frame_pending: Cell<bool>,
     frame_deadline: Cell<u64>,
     #[cfg(feature = "input")]
-    pointer_focused: Cell<bool>,
-    #[cfg(feature = "input")]
     pointer_tracked: Cell<bool>,
     #[cfg(feature = "input")]
-    keyboard_focused: Cell<bool>,
-    #[cfg(feature = "input")]
-    input: RefCell<InputQueue>,
-    #[cfg(feature = "input")]
-    held_keys: RefCell<HeldCodes>,
-    #[cfg(feature = "input")]
-    held_buttons: RefCell<HeldCodes>,
+    input: RefCell<InputTracker>,
 }
 
 impl Default for State {
@@ -529,105 +521,39 @@ impl Default for State {
             frame_pending: Cell::new(false),
             frame_deadline: Cell::new(0),
             #[cfg(feature = "input")]
-            pointer_focused: Cell::new(false),
-            #[cfg(feature = "input")]
             pointer_tracked: Cell::new(false),
             #[cfg(feature = "input")]
-            keyboard_focused: Cell::new(false),
-            #[cfg(feature = "input")]
-            input: RefCell::new(InputQueue::default()),
-            #[cfg(feature = "input")]
-            held_keys: RefCell::new(HeldCodes::default()),
-            #[cfg(feature = "input")]
-            held_buttons: RefCell::new(HeldCodes::default()),
+            input: RefCell::new(InputTracker::default()),
         }
     }
 }
 
 #[cfg(feature = "input")]
 impl State {
-    fn queue(&self, event: InputEvent) {
-        if self.input.borrow_mut().push(event) {
+    fn sync_input_dirty(&self) {
+        if self.input.borrow_mut().take_dirty() {
             self.dirty.set(true);
         }
-    }
-
-    fn queue_reset(&self) {
-        self.held_keys.borrow_mut().clear();
-        self.held_buttons.borrow_mut().clear();
-        self.queue(InputEvent::Reset);
-    }
-
-    fn release_buttons(&self) {
-        let mut codes = [0; 32];
-        let count = self.held_buttons.borrow_mut().take_all(&mut codes);
-        for &code in &codes[..count] {
-            self.queue(InputEvent::PointerButton {
-                button: PointerButton(code),
-                pressed: false,
-            });
-        }
-    }
-
-    fn release_keys(&self) {
-        let mut codes = [0; 32];
-        let count = self.held_keys.borrow_mut().take_all(&mut codes);
-        for &code in &codes[..count] {
-            self.queue(InputEvent::Key {
-                key: Key(code),
-                pressed: false,
-            });
-        }
-    }
-
-    fn lose_pointer(&self) {
-        self.release_buttons();
-        if self.pointer_focused.replace(false) {
-            self.queue(InputEvent::PointerLeave);
-        }
-    }
-
-    fn lose_keyboard(&self) {
-        self.release_keys();
-        if self.keyboard_focused.replace(false) {
-            self.queue(InputEvent::KeyboardLeave);
-        }
-    }
-
-    fn press_key(&self, code: u32) -> bool {
-        let mut held = self.held_keys.borrow_mut();
-        held.contains(code) || held.press(code)
-    }
-
-    fn press_button(&self, code: u32) -> bool {
-        let mut held = self.held_buttons.borrow_mut();
-        held.contains(code) || held.press(code)
     }
 
     // Ordinary and system key messages share this tracking. The
     // system-key arms forward to the default procedure afterwards, so
     // native accelerators keep working.
     fn key_down(&self, code: u32, repeat: bool) {
-        if self.keyboard_focused.get() && !repeat {
-            if self.press_key(code) {
-                self.queue(InputEvent::Key {
+        if self.input.borrow().keyboard_focused() && !repeat {
+            if self.input.borrow_mut().press_key(code) {
+                self.input.borrow_mut().queue(InputEvent::Key {
                     key: Key(code),
                     pressed: true,
                 });
             } else {
-                self.queue_reset();
+                self.input.borrow_mut().queue_reset();
             }
         }
     }
 
     fn key_up(&self, code: u32) {
-        self.held_keys.borrow_mut().release(code);
-        if self.keyboard_focused.get() {
-            self.queue(InputEvent::Key {
-                key: Key(code),
-                pressed: false,
-            });
-        }
+        self.input.borrow_mut().release_key(code);
     }
 
     fn seed_focus(&self) {
@@ -636,44 +562,18 @@ impl State {
         let mut keys = [0u8; 256];
         // SAFETY: GetKeyboardState fills exactly 256 bytes on this thread.
         if unsafe { GetKeyboardState(keys.as_mut_ptr()) } == 0 {
-            self.queue_reset();
+            self.input.borrow_mut().queue_reset();
         }
-        self.focus_codes((8..256u32).filter_map(|vk| {
-            if keys[vk as usize] & 0x80 == 0 || matches!(vk, 0x10..=0x12) {
-                return None;
-            }
-            // SAFETY: MAPVK_VK_TO_VSC_EX returns a scan code and optional prefix.
-            let scan = unsafe { MapVirtualKeyW(vk, 4) };
-            key_code(vk, scan & 0xff, scan >> 8 == 0xe0)
-        }));
-    }
-
-    fn focus_codes(&self, codes: impl IntoIterator<Item = u32>) {
-        let mut current = HeldCodes::default();
-        for code in codes {
-            if !current.contains(code) && !current.press(code) {
-                self.queue_reset();
-                self.keyboard_focused.set(true);
-                self.queue(InputEvent::KeyboardEnter);
-                return;
-            }
-        }
-        let previous = self.held_keys.replace(current);
-        for &code in previous.codes() {
-            if !current.contains(code) {
-                self.queue(InputEvent::Key {
-                    key: Key(code),
-                    pressed: false,
-                });
-            }
-        }
-        for &code in current.codes() {
-            if !previous.contains(code) {
-                self.queue(InputEvent::HeldKey { key: Key(code) });
-            }
-        }
-        self.keyboard_focused.set(true);
-        self.queue(InputEvent::KeyboardEnter);
+        self.input
+            .borrow_mut()
+            .seed_keyboard((8..256u32).filter_map(|vk| {
+                if keys[vk as usize] & 0x80 == 0 || matches!(vk, 0x10..=0x12) {
+                    return None;
+                }
+                // SAFETY: MAPVK_VK_TO_VSC_EX returns a scan code and optional prefix.
+                let scan = unsafe { MapVirtualKeyW(vk, 4) };
+                key_code(vk, scan & 0xff, scan >> 8 == 0xe0)
+            }));
     }
 }
 
@@ -908,6 +808,8 @@ impl Connection {
         if s.close.get() {
             return Event::Close;
         }
+        #[cfg(feature = "input")]
+        s.sync_input_dirty();
         // A minimized or zero-sized window never reports a redraw.
         // The dirty flag survives, so restoring the size redraws at once.
         let size = self.state.pixels.get();
@@ -1219,13 +1121,13 @@ unsafe extern "system" fn window_proc(
                 // A change naming this window is not a loss. Ordinary
                 // ups remove their button first, so they never duplicate.
                 if l_param as Hwnd != hwnd {
-                    state.release_buttons();
+                    state.input.borrow_mut().release_buttons();
                 }
                 0
             }
             #[cfg(feature = "input")]
             WM_CANCELMODE => {
-                state.release_buttons();
+                state.input.borrow_mut().release_buttons();
                 // Forward after the release: the default procedure
                 // cancels any menu and releases capture. No borrow is
                 // live across the call, and the capture change it sends
@@ -1239,7 +1141,7 @@ unsafe extern "system" fn window_proc(
             }
             #[cfg(feature = "input")]
             WM_KILLFOCUS => {
-                state.lose_keyboard();
+                state.input.borrow_mut().lose_keyboard();
                 0
             }
             #[cfg(feature = "input")]
@@ -1253,14 +1155,15 @@ unsafe extern "system" fn window_proc(
                         hwnd_track: hwnd,
                     };
                     track_mouse_event(&mut track);
-                    state.pointer_focused.set(true);
-                    state.queue(InputEvent::PointerEnter { position });
+                    state.input.borrow_mut().enter_pointer(position);
                 } else {
-                    if !state.pointer_focused.get() {
-                        state.pointer_focused.set(true);
-                        state.queue(InputEvent::PointerEnter { position });
+                    if !state.input.borrow().pointer_focused() {
+                        state.input.borrow_mut().enter_pointer(position);
                     } else {
-                        state.queue(InputEvent::PointerMotion { position });
+                        state
+                            .input
+                            .borrow_mut()
+                            .queue(InputEvent::PointerMotion { position });
                     }
                 }
                 0
@@ -1268,7 +1171,7 @@ unsafe extern "system" fn window_proc(
             #[cfg(feature = "input")]
             WM_MOUSELEAVE => {
                 state.pointer_tracked.set(false);
-                state.lose_pointer();
+                state.input.borrow_mut().lose_pointer();
                 0
             }
             #[cfg(feature = "input")]
@@ -1278,20 +1181,20 @@ unsafe extern "system" fn window_proc(
                     WM_RBUTTONDOWN => PointerButton::RIGHT,
                     _ => PointerButton::MIDDLE,
                 };
-                if !state.pointer_focused.get() {
-                    state.pointer_focused.set(true);
-                    state.queue(InputEvent::PointerEnter {
-                        position: point_from_lparam(l_param),
-                    });
+                if !state.input.borrow().pointer_focused() {
+                    state
+                        .input
+                        .borrow_mut()
+                        .enter_pointer(point_from_lparam(l_param));
                 }
                 let _ = SetCapture(hwnd);
-                if state.press_button(button.0) {
-                    state.queue(InputEvent::PointerButton {
+                if state.input.borrow_mut().press_button(button.0) {
+                    state.input.borrow_mut().queue(InputEvent::PointerButton {
                         button,
                         pressed: true,
                     });
                 } else {
-                    state.queue_reset();
+                    state.input.borrow_mut().queue_reset();
                 }
                 0
             }
@@ -1304,17 +1207,12 @@ unsafe extern "system" fn window_proc(
                 };
                 // A physical up after capture loss already synthesized
                 // its release must not dispatch a second one.
-                if state.held_buttons.borrow_mut().release(button.0) {
-                    state.queue(InputEvent::PointerButton {
-                        button,
-                        pressed: false,
-                    });
-                }
-                // The borrow ends with this statement. ReleaseCapture
-                // sends a message synchronously, and its handler may
-                // borrow the held set again. Release only capture this
-                // window owns, never another window's.
-                let none_held = state.held_buttons.borrow().codes().is_empty();
+                state.input.borrow_mut().release_button(button.0);
+                // No tracker borrow is live here. ReleaseCapture sends
+                // a message synchronously, and its handler may borrow
+                // the tracker again. Release only capture this window
+                // owns, never another window's.
+                let none_held = state.input.borrow().held_buttons().codes().is_empty();
                 // GetCapture only reads this thread's capture.
                 if none_held && GetCapture() == hwnd {
                     ReleaseCapture();
@@ -1323,9 +1221,9 @@ unsafe extern "system" fn window_proc(
             }
             #[cfg(feature = "input")]
             WM_MOUSEWHEEL => {
-                if state.pointer_focused.get() {
+                if state.input.borrow().pointer_focused() {
                     let delta = ((w_param >> 16) & 0xffff) as u16 as i16 as f32;
-                    state.queue(InputEvent::PointerAxis {
+                    state.input.borrow_mut().queue(InputEvent::PointerAxis {
                         axis: PointerAxis::VERTICAL,
                         // Windows reports up as positive. Normalize to
                         // the Linux convention, positive down.
@@ -1336,9 +1234,9 @@ unsafe extern "system" fn window_proc(
             }
             #[cfg(feature = "input")]
             WM_MOUSEHWHEEL => {
-                if state.pointer_focused.get() {
+                if state.input.borrow().pointer_focused() {
                     let delta = ((w_param >> 16) & 0xffff) as u16 as i16 as f32;
-                    state.queue(InputEvent::PointerAxis {
+                    state.input.borrow_mut().queue(InputEvent::PointerAxis {
                         axis: PointerAxis::HORIZONTAL,
                         value: delta / 120.,
                     });
@@ -1358,7 +1256,10 @@ mod tests {
     #[test]
     fn focus_snapshot_resets_on_overflow_and_never_fires_actions() {
         let state = State::default();
-        state.focus_codes([Key::SPACE.0, Key::SPACE.0, Key::LEFT_SHIFT.0]);
+        state
+            .input
+            .borrow_mut()
+            .seed_keyboard([Key::SPACE.0, Key::SPACE.0, Key::LEFT_SHIFT.0]);
         let mut events = [InputEvent::Reset; 64];
         let n = state.input.borrow_mut().drain_into(&mut events);
         assert_eq!(
@@ -1372,13 +1273,13 @@ mod tests {
             ]
         );
         assert!(!state.space.get());
-        state.focus_codes(1..=33);
+        state.input.borrow_mut().seed_keyboard(1..=33);
         let n = state.input.borrow_mut().drain_into(&mut events);
         assert_eq!(
             &events[..n],
             &[InputEvent::Reset, InputEvent::KeyboardEnter]
         );
-        assert!(state.held_keys.borrow().codes().is_empty());
+        assert!(state.input.borrow().held_keys().codes().is_empty());
     }
 
     #[cfg(feature = "input")]

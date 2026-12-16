@@ -368,7 +368,7 @@ impl HeldCodes {
     }
 
     /// Replace the set with the codes reported by the compositor.
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(test)]
     pub fn seed(&mut self, codes: &[u32]) {
         self.len = 0;
         for &code in codes {
@@ -383,6 +383,206 @@ impl HeldCodes {
         out[..count].copy_from_slice(&self.codes[..count]);
         self.len = 0;
         count
+    }
+}
+
+/// Held-key, held-button, focus and queue transitions shared by the
+/// platform dispatchers. Platform code owns protocol decoding and
+/// focus snapshots. Accepted events mark the tracker dirty. Callers
+/// fold that into their window state once per pump through
+/// [`InputTracker::take_dirty`].
+#[derive(Clone, Copy, Default)]
+pub(crate) struct InputTracker {
+    queue: InputQueue,
+    held_keys: HeldCodes,
+    held_buttons: HeldCodes,
+    pointer_focused: bool,
+    keyboard_focused: bool,
+    dirty: bool,
+}
+
+impl InputTracker {
+    pub(crate) fn queue(&mut self, event: InputEvent) -> bool {
+        let queued = self.queue.push(event);
+        if queued {
+            self.dirty = true;
+        }
+        queued
+    }
+
+    /// Whether any event was accepted since the last call.
+    pub(crate) fn take_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.dirty, false)
+    }
+
+    pub(crate) fn dropped(&self) -> u32 {
+        self.queue.dropped()
+    }
+
+    pub(crate) fn drain_into(&mut self, out: &mut [InputEvent]) -> usize {
+        self.queue.drain_into(out)
+    }
+
+    pub(crate) fn pointer_focused(&self) -> bool {
+        self.pointer_focused
+    }
+
+    pub(crate) fn keyboard_focused(&self) -> bool {
+        self.keyboard_focused
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pointer_focused(&mut self, focused: bool) {
+        self.pointer_focused = focused;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_keyboard_focused(&mut self, focused: bool) {
+        self.keyboard_focused = focused;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_keys(&self) -> &HeldCodes {
+        &self.held_keys
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn held_buttons(&self) -> &HeldCodes {
+        &self.held_buttons
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_keys_mut(&mut self) -> &mut HeldCodes {
+        &mut self.held_keys
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_buttons_mut(&mut self) -> &mut HeldCodes {
+        &mut self.held_buttons
+    }
+
+    /// Clear every held code and queue [`InputEvent::Reset`].
+    pub(crate) fn queue_reset(&mut self) -> bool {
+        self.held_keys.clear();
+        self.held_buttons.clear();
+        self.queue(InputEvent::Reset)
+    }
+
+    /// Track a press. True when newly or already held, as on repeat.
+    /// False only when a new code cannot join a full held set.
+    pub(crate) fn press_key(&mut self, code: u32) -> bool {
+        self.held_keys.contains(code) || self.held_keys.press(code)
+    }
+
+    pub(crate) fn press_button(&mut self, code: u32) -> bool {
+        self.held_buttons.contains(code) || self.held_buttons.press(code)
+    }
+
+    /// Stop tracking a key and queue its release while keyboard focus
+    /// is held, even when the press left the set through a reset.
+    /// Returns whether a release was queued.
+    pub(crate) fn release_key(&mut self, code: u32) -> bool {
+        self.held_keys.release(code);
+        self.keyboard_focused
+            && self.queue(InputEvent::Key {
+                key: Key(code),
+                pressed: false,
+            })
+    }
+
+    /// Stop tracking a button and queue its release. Returns whether
+    /// the button was held. Buttons are synthesized on capture and
+    /// pointer loss, so a later physical release would duplicate the
+    /// synthesized one and is dropped here.
+    pub(crate) fn release_button(&mut self, code: u32) -> bool {
+        if !self.held_buttons.release(code) {
+            return false;
+        }
+        self.queue(InputEvent::PointerButton {
+            button: PointerButton(code),
+            pressed: false,
+        })
+    }
+
+    pub(crate) fn release_buttons(&mut self) -> bool {
+        let mut codes = [0; INPUT_QUEUE_CAPACITY / 2];
+        let count = self.held_buttons.take_all(&mut codes);
+        let mut queued = false;
+        for &code in &codes[..count] {
+            queued |= self.queue(InputEvent::PointerButton {
+                button: PointerButton(code),
+                pressed: false,
+            });
+        }
+        queued
+    }
+
+    pub(crate) fn release_keys(&mut self) -> bool {
+        let mut codes = [0; INPUT_QUEUE_CAPACITY / 2];
+        let count = self.held_keys.take_all(&mut codes);
+        let mut queued = false;
+        for &code in &codes[..count] {
+            queued |= self.queue(InputEvent::Key {
+                key: Key(code),
+                pressed: false,
+            });
+        }
+        queued
+    }
+
+    /// Synthesized releases precede the leave that caused them, so a
+    /// caller never sees a button still held after the pointer is gone.
+    pub(crate) fn lose_pointer(&mut self) -> bool {
+        let mut queued = self.release_buttons();
+        if std::mem::replace(&mut self.pointer_focused, false) {
+            queued |= self.queue(InputEvent::PointerLeave);
+        }
+        queued
+    }
+
+    pub(crate) fn lose_keyboard(&mut self) -> bool {
+        let mut queued = self.release_keys();
+        if std::mem::replace(&mut self.keyboard_focused, false) {
+            queued |= self.queue(InputEvent::KeyboardLeave);
+        }
+        queued
+    }
+
+    pub(crate) fn enter_pointer(&mut self, position: [f32; 2]) -> bool {
+        self.pointer_focused = true;
+        self.queue(InputEvent::PointerEnter { position })
+    }
+
+    /// Resync held keys with the set reported at focus time. Dropped
+    /// keys get a release, new keys get [`InputEvent::HeldKey`], then
+    /// [`InputEvent::KeyboardEnter`]. More distinct keys than the held
+    /// set stores resets instead of truncating.
+    pub(crate) fn seed_keyboard(&mut self, codes: impl IntoIterator<Item = u32>) -> bool {
+        let mut current = HeldCodes::default();
+        for code in codes {
+            if !current.contains(code) && !current.press(code) {
+                let queued_reset = self.queue_reset();
+                self.keyboard_focused = true;
+                return queued_reset | self.queue(InputEvent::KeyboardEnter);
+            }
+        }
+        let previous = std::mem::replace(&mut self.held_keys, current);
+        let mut queued = false;
+        for &code in previous.codes() {
+            if !current.contains(code) {
+                queued |= self.queue(InputEvent::Key {
+                    key: Key(code),
+                    pressed: false,
+                });
+            }
+        }
+        for &code in current.codes() {
+            if !previous.contains(code) {
+                queued |= self.queue(InputEvent::HeldKey { key: Key(code) });
+            }
+        }
+        self.keyboard_focused = true;
+        queued | self.queue(InputEvent::KeyboardEnter)
     }
 }
 
@@ -682,6 +882,104 @@ mod tests {
             assert_eq!(held.codes(), codes.as_slice());
             assert_eq!(held.contains(code), codes.contains(&code));
         }
+    }
+
+    fn drained(tracker: &mut InputTracker) -> Vec<InputEvent> {
+        let mut out = [InputEvent::PointerLeave; INPUT_QUEUE_CAPACITY];
+        let count = tracker.drain_into(&mut out);
+        out[..count].to_vec()
+    }
+
+    fn btn(button: PointerButton, pressed: bool) -> InputEvent {
+        InputEvent::PointerButton { button, pressed }
+    }
+
+    fn key_ev(code: Key, pressed: bool) -> InputEvent {
+        InputEvent::Key { key: code, pressed }
+    }
+
+    fn held_key(code: Key) -> InputEvent {
+        InputEvent::HeldKey { key: code }
+    }
+
+    #[test]
+    fn tracker_pointer_loss_releases_buttons_once_in_press_order() {
+        let mut tracker = InputTracker::default();
+        tracker.held_buttons_mut().seed(&[PointerButton::MIDDLE.0]);
+        assert!(tracker.release_button(PointerButton::MIDDLE.0));
+        assert_eq!(drained(&mut tracker), [btn(PointerButton::MIDDLE, false)]);
+        assert!(tracker.enter_pointer([1., 2.]));
+        for button in [PointerButton::LEFT, PointerButton::RIGHT] {
+            assert!(tracker.press_button(button.0));
+            assert!(tracker.queue(btn(button, true)));
+        }
+        assert!(tracker.lose_pointer());
+        assert_eq!(
+            drained(&mut tracker),
+            [
+                InputEvent::PointerEnter { position: [1., 2.] },
+                btn(PointerButton::LEFT, true),
+                btn(PointerButton::RIGHT, true),
+                btn(PointerButton::LEFT, false),
+                btn(PointerButton::RIGHT, false),
+                InputEvent::PointerLeave,
+            ]
+        );
+        assert!(!tracker.release_button(PointerButton::LEFT.0));
+        assert!(!tracker.lose_pointer());
+        tracker.set_pointer_focused(true);
+        assert!(tracker.lose_pointer());
+        assert_eq!(drained(&mut tracker), [InputEvent::PointerLeave]);
+        assert!(drained(&mut tracker).is_empty());
+    }
+
+    #[test]
+    fn tracker_keyboard_seed_diffs_overflow_and_partial_drains() {
+        let mut tracker = InputTracker::default();
+        tracker.set_keyboard_focused(true);
+        assert!(tracker.release_key(Key::A.0));
+        assert_eq!(drained(&mut tracker), [key_ev(Key::A, false)]);
+        assert!(tracker.seed_keyboard([Key::A.0, Key::SPACE.0]));
+        assert!(tracker.keyboard_focused());
+        assert_eq!(
+            drained(&mut tracker),
+            [
+                held_key(Key::A),
+                held_key(Key::SPACE),
+                InputEvent::KeyboardEnter
+            ]
+        );
+        assert!(tracker.seed_keyboard([Key::SPACE.0, Key::LEFT_SHIFT.0]));
+        let mut out = [InputEvent::PointerLeave; 2];
+        assert_eq!(tracker.drain_into(&mut out), 2);
+        assert_eq!(out, [key_ev(Key::A, false), held_key(Key::LEFT_SHIFT)]);
+        assert_eq!(drained(&mut tracker), [InputEvent::KeyboardEnter]);
+        assert!(tracker.seed_keyboard([Key::SPACE.0; 40]));
+        assert_eq!(
+            drained(&mut tracker),
+            [key_ev(Key::LEFT_SHIFT, false), InputEvent::KeyboardEnter]
+        );
+        assert!(tracker.seed_keyboard(0..(INPUT_QUEUE_CAPACITY / 2 + 1) as u32));
+        assert_eq!(
+            drained(&mut tracker),
+            [InputEvent::Reset, InputEvent::KeyboardEnter]
+        );
+        assert_eq!(tracker.dropped(), 1);
+        assert!(tracker.held_keys().codes().is_empty());
+        assert!(tracker.keyboard_focused());
+        tracker.held_keys_mut().seed(&[Key::LEFT_SHIFT.0, Key::A.0]);
+        assert!(tracker.lose_keyboard());
+        assert_eq!(
+            drained(&mut tracker),
+            [
+                key_ev(Key::LEFT_SHIFT, false),
+                key_ev(Key::A, false),
+                InputEvent::KeyboardLeave
+            ]
+        );
+        assert!(!tracker.lose_keyboard());
+        assert!(!tracker.release_key(Key::A.0));
+        assert!(drained(&mut tracker).is_empty());
     }
 
     #[test]
