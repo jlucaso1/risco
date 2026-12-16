@@ -1992,6 +1992,80 @@ mod tests {
 
     #[cfg(feature = "input")]
     #[test]
+    fn duplicate_button_releases_drop_and_precision_scroll_stays_fractional() {
+        let s = scaled_state();
+        let pointer = fake(&s, 8);
+        let surface = fake(&s, 16);
+        s.pointer.set(pointer);
+        s.surface.set(surface);
+        assert_eq!(s.preferred_buffer_scale(2), Some(2));
+        let enter = [
+            Argument { uint: 0 },
+            Argument { object: surface },
+            Argument {
+                fixed: fixed_of(10.),
+            },
+            Argument {
+                fixed: fixed_of(10.),
+            },
+        ];
+        // SAFETY: This mirrors wl_pointer.enter.
+        unsafe { send(&s, pointer, 0, &enter) };
+        let button = |state| {
+            [
+                Argument { uint: 0 },
+                Argument { uint: 0 },
+                Argument { uint: 0x110 },
+                Argument { uint: state },
+            ]
+        };
+        // SAFETY: This mirrors wl_pointer.button press, release, release.
+        unsafe { send(&s, pointer, 3, &button(1)) };
+        unsafe { send(&s, pointer, 3, &button(0)) };
+        unsafe { send(&s, pointer, 3, &button(0)) };
+        let axis = |value: f32| {
+            [
+                Argument { uint: 0 },
+                Argument { uint: 0 },
+                Argument {
+                    fixed: fixed_of(value),
+                },
+            ]
+        };
+        // SAFETY: This mirrors wl_pointer.axis from a precision touchpad.
+        unsafe { send(&s, pointer, 4, &axis(0.5)) };
+        unsafe { send(&s, pointer, 4, &axis(0.25)) };
+        // The duplicate release is gone. Each scroll delta remains its
+        // own event scaled to buffer pixels, because consumers see
+        // values per event.
+        assert_eq!(
+            queued(&s),
+            [
+                InputEvent::PointerEnter {
+                    position: [20., 20.]
+                },
+                InputEvent::PointerButton {
+                    button: PointerButton::LEFT,
+                    pressed: true
+                },
+                InputEvent::PointerButton {
+                    button: PointerButton::LEFT,
+                    pressed: false
+                },
+                InputEvent::PointerAxis {
+                    axis: PointerAxis::VERTICAL,
+                    value: 1.
+                },
+                InputEvent::PointerAxis {
+                    axis: PointerAxis::VERTICAL,
+                    value: 0.5
+                },
+            ]
+        );
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
     fn pointer_mapping_uses_the_viewport_ratio_at_fractional_scale() {
         let s = State::default();
         let pointer = fake(&s, 8);

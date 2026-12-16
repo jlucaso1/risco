@@ -152,13 +152,25 @@ impl PointerAxis {
     pub const HORIZONTAL: Self = Self(1);
 }
 
+/// Logical pixels in one Windows wheel detent before buffer scaling.
+#[cfg(target_os = "windows")]
+pub(crate) const WHEEL_DETENT_PIXELS: f32 = 15.;
+
+/// Convert a Windows wheel delta, already divided by 120 and sign
+/// normalized, into buffer pixels at the given buffer scale.
+#[cfg(target_os = "windows")]
+pub(crate) fn wheel_value(detents: f32, buffer_scale: f32) -> f32 {
+    detents * WHEEL_DETENT_PIXELS * buffer_scale
+}
+
 /// One pointer or keyboard event. Coordinates are buffer pixels with
 /// positive Y down, matching flat layers and `Frame::size`. On Wayland
 /// the dispatcher scales surface-local logical coordinates by the buffer
 /// scale, or by the pixel to logical ratio when a viewport applies a
 /// fractional scale. Windows reports client coordinates in physical
-/// pixels, which already match buffer pixels. Scroll values use the
-/// same unit.
+/// pixels, which already match buffer pixels. Scroll values use that
+/// same buffer-pixel unit, subject to the per-platform source notes on
+/// [`InputEvent::PointerAxis`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum InputEvent {
     /// The pointer entered the surface.
@@ -184,10 +196,21 @@ pub enum InputEvent {
     PointerAxis {
         /// Axis that scrolled.
         axis: PointerAxis,
-        /// Scroll delta for this axis. Positive vertical means down
-        /// and positive horizontal means right on both platforms.
-        /// Windows reports wheel up and left as positive, so its
-        /// dispatcher negates vertical deltas.
+        /// Scroll delta in buffer pixels, the same unit as pointer
+        /// positions. Positive vertical means down and positive
+        /// horizontal means right on both platforms. Each event keeps
+        /// its own delta, fractional values included.
+        ///
+        /// On Wayland the protocol value is already in surface-local
+        /// units, so the dispatcher multiplies it by the same buffer
+        /// factor as positions. One wheel step is whatever the
+        /// compositor sends in those units. On Windows a wheel detent
+        /// has no pixel length, so this library defines one detent,
+        /// 120 raw units, as 15 logical pixels times the DPI buffer
+        /// scale. Smaller raw deltas from high-resolution wheels or
+        /// precision touchpads convert proportionally. Windows reports
+        /// wheel up and left as positive, so its dispatcher negates
+        /// vertical deltas.
         value: f32,
     },
     /// Keyboard focus arrived for this surface.

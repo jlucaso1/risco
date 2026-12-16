@@ -8,7 +8,7 @@
 
 use super::Event;
 #[cfg(feature = "input")]
-use super::input::{InputEvent, InputTracker, Key, PointerAxis, PointerButton};
+use super::input::{InputEvent, InputTracker, Key, PointerAxis, PointerButton, wheel_value};
 use crate::{DrawResult, Error};
 #[cfg(feature = "input")]
 use std::cell::RefCell;
@@ -595,6 +595,20 @@ fn logical_dimension(pixels: i32, dpi: u32) -> i32 {
 #[cfg(any(feature = "input", test))]
 fn point_from_lparam(l_param: isize) -> [f32; 2] {
     [(l_param as i16) as f32, ((l_param >> 16) as i16) as f32]
+}
+
+/// Convert one raw wheel delta into buffer pixels at the window DPI.
+/// Windows reports wheel up and left as positive, so vertical is
+/// negated to the shared positive-down convention. Horizontal stays
+/// positive to the right.
+#[cfg(feature = "input")]
+fn wheel_from_raw(delta: i16, dpi: u32, vertical: bool) -> f32 {
+    let signed = if vertical {
+        -(delta as i32)
+    } else {
+        delta as i32
+    };
+    wheel_value(signed as f32 / 120., dpi as f32 / 96.)
 }
 
 pub(super) struct Connection {
@@ -1222,12 +1236,10 @@ unsafe extern "system" fn window_proc(
             #[cfg(feature = "input")]
             WM_MOUSEWHEEL => {
                 if state.input.borrow().pointer_focused() {
-                    let delta = ((w_param >> 16) & 0xffff) as u16 as i16 as f32;
+                    let delta = ((w_param >> 16) & 0xffff) as u16 as i16;
                     state.input.borrow_mut().queue(InputEvent::PointerAxis {
                         axis: PointerAxis::VERTICAL,
-                        // Windows reports up as positive. Normalize to
-                        // the Linux convention, positive down.
-                        value: -delta / 120.,
+                        value: wheel_from_raw(delta, state.dpi.get(), true),
                     });
                 }
                 0
@@ -1235,10 +1247,10 @@ unsafe extern "system" fn window_proc(
             #[cfg(feature = "input")]
             WM_MOUSEHWHEEL => {
                 if state.input.borrow().pointer_focused() {
-                    let delta = ((w_param >> 16) & 0xffff) as u16 as i16 as f32;
+                    let delta = ((w_param >> 16) & 0xffff) as u16 as i16;
                     state.input.borrow_mut().queue(InputEvent::PointerAxis {
                         axis: PointerAxis::HORIZONTAL,
-                        value: delta / 120.,
+                        value: wheel_from_raw(delta, state.dpi.get(), false),
                     });
                 }
                 0
@@ -1691,6 +1703,21 @@ mod tests {
             );
             Ok(())
         })
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn wheel_deltas_use_the_documented_buffer_pixel_unit() {
+        // Windows up is positive raw. Shared vertical is positive down.
+        assert_eq!(wheel_from_raw(120, 96, true), -15.);
+        assert_eq!(wheel_from_raw(-120, 96, true), 15.);
+        assert_eq!(wheel_from_raw(-120, 192, true), 30.);
+        // Horizontal positive is right.
+        assert_eq!(wheel_from_raw(120, 96, false), 15.);
+        assert_eq!(wheel_from_raw(-120, 96, false), -15.);
+        // Fractional deltas stay fractional per event.
+        assert_eq!(wheel_from_raw(30, 96, true), -3.75);
+        assert_eq!(wheel_from_raw(1, 96, false), 15. / 120.);
     }
 
     #[test]
