@@ -24,20 +24,22 @@ impl Samples {
         self.0.push(u64::try_from(ns).unwrap_or(u64::MAX));
     }
 
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn stats(&mut self) -> Stats {
         self.0.sort_unstable();
         let rank = |percent: usize| -> u64 {
-            if self.0.is_empty() {
+            if self.len() == 0 {
                 0
             } else {
-                let r = (percent * self.0.len())
-                    .div_ceil(100)
-                    .clamp(1, self.0.len());
+                let r = (percent * self.len()).div_ceil(100).clamp(1, self.len());
                 self.0[r - 1]
             }
         };
         Stats {
-            n: self.0.len(),
+            n: self.len(),
             p50: rank(50),
             p95: rank(95),
             p99: rank(99),

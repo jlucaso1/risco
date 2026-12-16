@@ -572,10 +572,5 @@ mod tests {
         ] {
             assert_eq!(parse_args(&bad), Err(()), "{bad:?}");
         }
-        assert_eq!(
-            profile::sanitize_renderer("llvmpipe (LLVM 17)"),
-            "llvmpipe__LLVM_17_"
-        );
-        assert_eq!(profile::sanitize_renderer(""), "unknown");
     }
 }

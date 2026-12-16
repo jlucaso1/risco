@@ -122,7 +122,6 @@ pub(crate) fn profile_end(phase: Phase) {
 struct Bucket {
     frames: usize,
     phases: [Samples; 7],
-    counts: [usize; 7],
     draw_calls: usize,
     draw_vertices: usize,
     binds: [usize; 3],
@@ -137,7 +136,6 @@ impl Bucket {
         Self {
             frames: 0,
             phases: std::array::from_fn(|_| Samples::with_capacity(capacity)),
-            counts: [0; 7],
             draw_calls: 0,
             draw_vertices: 0,
             binds: [0; 3],
@@ -149,7 +147,7 @@ impl Bucket {
     }
 
     fn records(&self) -> usize {
-        self.counts[Phase::Record as usize]
+        self.phases[Phase::Record as usize].len()
     }
 
     fn heap_delta_total(&self) -> u64 {
@@ -206,9 +204,7 @@ fn record_frame(
             );
         }
         if let Some(ns) = sample {
-            let index = phase as usize;
-            bucket.counts[index] += 1;
-            bucket.phases[index].push(u128::from(ns));
+            bucket.phases[phase as usize].push(u128::from(ns));
         }
     }
     bucket.frames += 1;
@@ -322,9 +318,7 @@ fn vulkan_frame_profile() -> DrawResult {
         let vertices = batch.vertices().len();
         let full_bytes = size_of_val(batch.vertices());
         let renderer = gpu.renderer().to_string_lossy().into_owned();
-        let software = ["llvmpipe", "softpipe", "swrast", "software"]
-            .iter()
-            .any(|needle| renderer.to_ascii_lowercase().contains(needle));
+        let software = bench_profile::is_software_renderer(&renderer);
         assert!(!software, "software renderer would invalidate the profile");
         let (valid_bits, period_ns) = gpu.timestamp_support();
         let available = gpu.image_count();
@@ -479,7 +473,7 @@ fn vulkan_frame_profile() -> DrawResult {
             assert!(matches!(window.wait()?, Event::Redraw { .. }));
             record_frame(&mut readback, &snapshot, &mut heap_prev);
             assert_eq!(
-                readback.counts[Phase::Readback as usize],
+                readback.phases[Phase::Readback as usize].len(),
                 readback.frames,
                 "readback phase must sample once per readback frame"
             );
@@ -515,10 +509,8 @@ fn vulkan_frame_profile() -> DrawResult {
 
         let evidence = gpu.memory_evidence();
         let heap_now = requested_by_heap();
-        let mut heap_deltas = [0u64; 16];
-        for index in 0..16 {
-            heap_deltas[index] = heap_now[index].saturating_sub(heap_start[index]);
-        }
+        let heap_deltas: [u64; 16] =
+            std::array::from_fn(|i| heap_now[i].saturating_sub(heap_start[i]));
         let mut row = format!(
             "RISCO_FRAME_PROFILE renderer={renderer:?} valid_bits={valid_bits} period_ns={period_ns} framebuffer_width={} framebuffer_height={} window_width={} window_height={} vertices={vertices} images_observed={observed} images_available={available} gpu_supported={} gpu_serialized=1 readback_separate=1 heap_delta_by_heap={heap_deltas:?} memory_evidence={evidence:?}",
             extent0[0],

@@ -5,9 +5,7 @@ use std::cell::Cell;
 thread_local! {
     static DRAWS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     #[cfg(feature = "vulkan")]
-    static UPLOAD: Cell<usize> = const { Cell::new(0) };
-    #[cfg(feature = "vulkan")]
-    static UPLOAD_COPIES: Cell<usize> = const { Cell::new(0) };
+    static UPLOAD: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     #[cfg(feature = "vulkan")]
     static ALLOCATED: Cell<usize> = const { Cell::new(0) };
     #[cfg(feature = "vulkan")]
@@ -44,19 +42,18 @@ pub(super) fn draw(vertices: usize) {
 
 #[cfg(feature = "vulkan")]
 pub(super) fn upload(vertices: usize) {
-    UPLOAD.set(UPLOAD.get() + vertices * size_of::<Vertex>());
-    UPLOAD_COPIES.set(UPLOAD_COPIES.get() + 1);
+    let (bytes, copies) = UPLOAD.get();
+    UPLOAD.set((bytes + vertices * size_of::<Vertex>(), copies + 1));
 }
 
 #[cfg(feature = "vulkan")]
 pub(super) fn take_upload() -> usize {
-    UPLOAD_COPIES.take();
-    UPLOAD.take()
+    UPLOAD.take().0
 }
 
 #[cfg(feature = "vulkan")]
 pub(super) fn take_upload_stats() -> (usize, usize) {
-    (UPLOAD.take(), UPLOAD_COPIES.take())
+    UPLOAD.take()
 }
 
 #[cfg(feature = "vulkan")]
