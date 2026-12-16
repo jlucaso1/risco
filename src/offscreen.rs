@@ -507,10 +507,9 @@ impl Offscreen {
                 if let Some(fg) = uniform_color {
                     let alpha = u32::from(fg[3]);
                     let rest = 255 - alpha;
-                    for channel in 0..3 {
-                        let bg = u32::from(self.pixels[index + channel]);
-                        self.pixels[index + channel] =
-                            ((u32::from(fg[channel]) * alpha + bg * rest + 127) / 255) as u8;
+                    for (dst, &src) in self.pixels[index..index + 3].iter_mut().zip(&fg[..3]) {
+                        let bg = u32::from(*dst);
+                        *dst = ((u32::from(src) * alpha + bg * rest + 127) / 255) as u8;
                     }
                     let bg_alpha = u32::from(self.pixels[index + 3]);
                     self.pixels[index + 3] = ((alpha * 255 + bg_alpha * rest + 127) / 255) as u8;
