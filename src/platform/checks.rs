@@ -945,11 +945,9 @@ fn clipped_external_triangles_match_offscreen() -> DrawResult {
                 vertex(0., 36., 0., [240, 200, 60, 255]),
             ],
         ])?;
-        assert!(flat
-            .vertices()
-            .iter()
-            .all(|v| (15. ..=49.).contains(&v.position[0])
-                && (11. ..=37.).contains(&v.position[1])));
+        assert!(flat.vertices().iter().all(
+            |v| (15. ..=49.).contains(&v.position[0]) && (11. ..=37.).contains(&v.position[1])
+        ));
         let composition = Composition {
             clear: [10, 20, 30, 255],
             camera: Camera::default(),
