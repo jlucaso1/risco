@@ -368,8 +368,8 @@ impl Timeline {
             } => {
                 if let Some(cell) = self.cell_at(self.pointer, size) {
                     self.select(cell, size);
+                    self.cycle_selected(1);
                 }
-                self.cycle_selected(1);
             }
             InputEvent::PointerAxis { axis, value } => {
                 if !value.is_finite() || value == 0. {
@@ -740,6 +740,17 @@ mod tests {
 
     const SIZE: [f32; 2] = [800., 520.];
 
+    fn right_click(app: &mut Timeline, position: [f32; 2], size: [f32; 2]) {
+        app.handle(InputEvent::PointerMotion { position }, size);
+        app.handle(
+            InputEvent::PointerButton {
+                button: PointerButton::RIGHT,
+                pressed: true,
+            },
+            size,
+        );
+    }
+
     fn key(app: &mut Timeline, which: Key, size: [f32; 2]) {
         app.handle(
             InputEvent::Key {
@@ -909,6 +920,50 @@ mod tests {
         }));
         assert_eq!(app.chrome.vertices(), chrome_before.as_slice());
         assert_eq!(app.selection.vertices(), selection_before.as_slice());
+    }
+
+    #[test]
+    fn right_click_edits_only_the_hit_cell() {
+        let lay = layout(SIZE);
+        // Misses: margins, header, scrollbars, footer, corner, NaN and
+        // tiny windows. Nothing is selected, edited or queued.
+        for (size, position) in [
+            (SIZE, [1., 1.]),
+            (SIZE, [4., lay.grid_y + 2.]),
+            (SIZE, [lay.grid_x + 2., 20.]),
+            (SIZE, [790., 100.]),
+            (SIZE, [100., 480.]),
+            (SIZE, [796., SIZE[1] - 4.]),
+            (SIZE, [f32::NAN, lay.grid_y + 2.]),
+            ([24., 18.], [1., 1.]),
+            ([72., 64.], [1., 1.]),
+            ([1., 1.], [1., 1.]),
+            ([0., 0.], [1., 1.]),
+        ] {
+            let mut app = Timeline::new(font());
+            let before = (app.selected, app.selected_value());
+            right_click(&mut app, position, size);
+            assert_eq!(
+                (app.selected, app.selected_value(), app.pending_len),
+                (before.0, before.1, 0),
+                "size {size:?} position {position:?}"
+            );
+        }
+        // Hits: the hit cell cycles, the previous selection does not.
+        let hit = [
+            lay.grid_x + 3. * lay.pitch_x + 2.,
+            lay.grid_y + 2. * lay.pitch_y + 2.,
+        ];
+        for (size, position, cell) in [(SIZE, hit, (3, 2)), ([24., 18.], [9., 9.], (0, 0))] {
+            let mut app = Timeline::new(font());
+            let (prev, prev_value) = (app.selected, app.selected_value());
+            let before = app.values[cell.1 * COLS + cell.0];
+            right_click(&mut app, position, size);
+            assert_eq!(app.selected, cell);
+            assert_eq!(app.selected_value(), (before + 1) % 4);
+            assert_eq!(app.values[prev.1 * COLS + prev.0], prev_value);
+            assert_eq!(app.pending_len, 1);
+        }
     }
 
     #[test]
@@ -1147,6 +1202,10 @@ mod tests {
         assert_same_batches(&app, &fresh);
 
         let before = app.selected_value();
+        right_click(&mut app, [1., 1.], SIZE);
+        assert_eq!(app.selected, selected);
+        assert_eq!(app.selected_value(), before);
+        assert_eq!(app.pending_len, 0);
         key(&mut app, Key::SPACE, SIZE);
         app.render(SIZE).unwrap();
         let edited = app.selected_value();
