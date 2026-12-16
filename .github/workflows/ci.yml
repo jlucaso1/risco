@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, Clippy, tests and docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95.0"
+          components: rustfmt, clippy
+      - name: Install native libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libegl-dev libopengl-dev libvulkan-dev
+      - name: Run checks
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets --no-default-features -- -D warnings
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+          cargo test --locked --release --all-targets --no-default-features
+          cargo test --locked --release --all-targets
+          cargo test --locked --release --all-targets --features vulkan
+          cargo test --locked --release --all-targets --all-features
+          cargo build --locked --release --no-default-features --features vulkan-probe --example vulkan
+          cargo test --locked --doc --no-default-features
+          cargo test --locked --doc
+          cargo test --locked --doc --features vulkan

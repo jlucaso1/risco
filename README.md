@@ -61,7 +61,7 @@ env VK_DRIVER_FILES=/usr/share/vulkan/icd.d/intel_icd.json forge run --locked --
 
 ## Draw a frame
 
-```rust
+```rust,no_run
 use risco::{Control, DrawResult, Rect, run};
 
 fn main() -> DrawResult {
@@ -88,7 +88,8 @@ Risco clears transient batches before each callback and keeps their capacity. Ca
 ```rust
 use risco::{Batch, DrawResult, Rect};
 
-fn progress(ui: &mut Batch) -> DrawResult {
+fn main() -> DrawResult {
+    let mut ui = Batch::default();
     let bar = ui.canvas().track_rect(Rect::new(8., 8., 0., 4.), [87, 248, 206, 255])?;
     let end = ui.mark()?;
     ui.rect(8., 24., 12., 12., [255; 4])?;
@@ -109,7 +110,7 @@ Use `batch.edit(start..end)` to edit raw vertices in place. An invalid range ret
 
 Use `with_window` to control when to process events and present a frame. The window and renderer live inside the callback. The layer count is a const generic. Pick the maximum at compile time and use `Layer::Empty` to leave slots unused. The composition borrows batches, so changing their order needs no vertex copies on the CPU.
 
-```rust
+```rust,no_run
 use risco::{Batch, Camera, Composition, DrawResult, Event, Layer, Rect, with_window};
 
 fn main() -> DrawResult {
@@ -161,13 +162,26 @@ This optional executable needs the system Vulkan loader. It samples memory befor
 
 ## Test
 
+[CI](.github/workflows/ci.yml) runs Cargo with Rust 1.95.0 on Ubuntu. The graphics builds need `libwayland-dev`, `libegl-dev`, `libopengl-dev` and `libvulkan-dev`. The CPU build needs none of them.
+
+Run the same checks locally with Forge.
+
 ```sh
 forge fmt --check
-forge clippy --all-targets --all-features -- -D warnings
-forge test --locked --all-targets
-forge test --locked --all-targets --features vulkan
-forge test --locked --no-default-features
+forge clippy --locked --all-targets --no-default-features -- -D warnings
+forge clippy --locked --all-targets -- -D warnings
+forge clippy --locked --all-targets --all-features -- -D warnings
+forge test --locked --release --all-targets --no-default-features
+forge test --locked --release --all-targets
+forge test --locked --release --all-targets --features vulkan
+forge test --locked --release --all-targets --all-features
+forge build --locked --release --no-default-features --features vulkan-probe --example vulkan
+forge test --locked --doc --no-default-features
+forge test --locked --doc
+forge test --locked --doc --features vulkan
 ```
+
+The Wayland builds use this guide for doctests. Window examples compile with `no_run`. Run the GPU and instruction checks below separately on a machine with the required hardware.
 
 ### Drawing budgets
 

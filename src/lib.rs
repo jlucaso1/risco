@@ -1,4 +1,8 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
+#![cfg_attr(
+    all(target_os = "linux", feature = "wayland"),
+    doc = include_str!("../README.md")
+)]
 
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 mod linux;
