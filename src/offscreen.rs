@@ -1984,7 +1984,8 @@ mod tests {
         let x_start = min_x.floor().clamp(0., f64::from(width)) as u32;
         let x_end = max_x.ceil().clamp(0., f64::from(width)) as u32;
         let _ = height;
-        x_end - x_start >= 8 && area.abs() * 16_777_216. >= (max_x - min_x + 1.) * (max_y - min_y + 1.)
+        x_end - x_start >= 8
+            && area.abs() * 16_777_216. >= (max_x - min_x + 1.) * (max_y - min_y + 1.)
     }
 
     fn assert_stepped_matches_direct(
@@ -2458,6 +2459,73 @@ mod tests {
                 assert_stepped_matches_direct(64, 48, tri, colors);
             }
         }
+    }
+
+    #[test]
+    fn stepped_gradient_matches_direct_scan_on_degenerate_and_constant_alpha() {
+        // Area ratios past the old 4096 guard: these strips used to
+        // fall back to the per-pixel scan with three divisions per
+        // covered pixel. Constant vertex alpha, including opaque,
+        // takes the premultiplied stepped source.
+        let constant: [Color; 3] = [[255, 17, 3, 160], [3, 249, 61, 160], [19, 23, 251, 160]];
+        let opaque: [Color; 3] = [[255, 17, 3, 255], [3, 249, 61, 255], [19, 23, 251, 255]];
+        let cases = [
+            (256, 128, [(0., 0.), (256., 128.), (256.02, 128.)], constant),
+            (512, 256, [(0., 0.), (512., 256.), (512.05, 256.)], opaque),
+            (
+                256,
+                128,
+                [(10., 0.), (246., 128.), (246.08, 128.)],
+                constant,
+            ),
+            (128, 128, [(0., 0.), (128., 0.), (0., 128.)], constant),
+            (128, 128, [(0., 0.), (128., 0.), (0., 128.)], opaque),
+            (128, 64, [(2., 8.), (118., 44.), (118., 48.)], constant),
+        ];
+        for (width, height, tri, colors) in cases {
+            assert!(
+                stepping_eligible(width, height, &tri, &colors),
+                "{tri:?} does not force stepping"
+            );
+            assert_stepped_matches_direct(width, height, tri, colors);
+        }
+    }
+
+    #[test]
+    fn empty_row_span_is_proven_without_scanning() {
+        // The strip crosses this row between pixel centers, so the
+        // interval guess is empty; the margin window proves the row
+        // empty instead of falling back to a full-row scan.
+        let tri = [
+            Node {
+                x: 0.,
+                y: 0.,
+                z: 0.,
+                color: [1., 0., 0., 1.],
+            },
+            Node {
+                x: 256.,
+                y: 128.,
+                z: 0.,
+                color: [0., 1., 0., 1.],
+            },
+            Node {
+                x: 256.08,
+                y: 128.,
+                z: 0.,
+                color: [0., 0., 1., 1.],
+            },
+        ];
+        let top_left = [
+            is_top_left(tri[1], tri[2]),
+            is_top_left(tri[2], tri[0]),
+            is_top_left(tri[0], tri[1]),
+        ];
+        let edges = EdgeData::new(&tri);
+        assert!(matches!(
+            corrected_row_span(&tri, &top_left, &edges, 0, 256, 0.5),
+            RowSpan::Empty
+        ));
     }
 
     #[test]
