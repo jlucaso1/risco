@@ -467,6 +467,13 @@ forge test --locked --release --lib --features input,text,vector,vector-font,mes
 forge test --locked --release --lib --all-features linux::checks -- --ignored --test-threads=1
 ```
 
+If the NVIDIA loader reports `cannot allocate memory in static TLS block` after repeated device creation, run the same Vulkan cases in two fresh processes. These filters split the suite without changing the driver configuration.
+
+```sh
+forge test --locked --release --lib --all-features linux::checks -- --ignored --test-threads=1 --skip linux::checks::textures::
+forge test --locked --release --lib --all-features linux::checks::textures:: -- --ignored --test-threads=1
+```
+
 ### Vulkan timing and memory
 
 This test draws 16,384 rectangles. It records timestamps around the render pass before readback, waits for each image fence and reports the median of 11 samples after five warmups. Queues without usable timestamps still report memory.
