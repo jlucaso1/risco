@@ -10,6 +10,28 @@ without() {
         --args "$@" <<<"$metadata" | tr -d '\r'
 }
 
+# RISCO_FAST_TESTS=1 runs the test binaries through `forge test --fast`
+# (one process per test, in parallel) instead of the libtest harness.
+# --no-fail-fast keeps the whole selection running after a failure, as
+# the harness does across binaries, and no retries are configured, so a
+# flake still fails the job. Doc tests and --no-run compile passes stay
+# on the plain command: --fast does not run doctests, and a compile-only
+# pass has nothing to parallelize.
+test() {
+    if [[ ${RISCO_FAST_TESTS:-} == 1 ]]; then
+        local arg
+        for arg in "$@"; do
+            if [[ $arg == --doc || $arg == --no-run ]]; then
+                "$cargo" test "$@"
+                return
+            fi
+        done
+        "$cargo" test --fast --no-fail-fast --timeout 300 "$@"
+    else
+        "$cargo" test "$@"
+    fi
+}
+
 if [[ ${RUNNER_OS:-$(uname -s)} == Windows* || ${OSTYPE:-} == msys* ]]; then
     # Hosted Windows runners may lack vulkan-1.dll and the FreeType DLL.
     # They link the import stubs, so build every target, but only run
@@ -19,11 +41,11 @@ if [[ ${RUNNER_OS:-$(uname -s)} == Windows* || ${OSTYPE:-} == msys* ]]; then
     "$cargo" clippy --locked --all-targets --no-default-features -- -D warnings
     "$cargo" clippy --locked --all-targets --no-default-features --features "$runtime" -- -D warnings
     "$cargo" clippy --locked --all-targets --all-features -- -D warnings
-    "$cargo" test --locked --release --all-targets --no-default-features --features "$runtime"
+    test --locked --release --all-targets --no-default-features --features "$runtime"
     # --all-targets --no-run compiles every target, including the Win32
     # platform test binaries, linking the import stubs without running
     # them, so no separate build pass is needed.
-    "$cargo" test --locked --release --all-targets --all-features --no-run
+    test --locked --release --all-targets --all-features --no-run
     exit
 fi
 
@@ -34,8 +56,8 @@ cpu=$(without window vulkan-probe)
 
 check() {
     "$cargo" clippy --locked --all-targets "$@" -- -D warnings
-    "$cargo" test --locked --release --all-targets "$@"
-    "$cargo" test --locked --doc "$@"
+    test --locked --release --all-targets "$@"
+    test --locked --doc "$@"
 }
 
 check --no-default-features
@@ -44,7 +66,7 @@ check
 # The aliases only enable window. Small lib-only runs prove each one
 # resolves, without repeating the whole default job for either.
 for alias in vulkan wayland; do
-    "$cargo" test --locked --release --lib --no-default-features --features "$alias"
+    test --locked --release --lib --no-default-features --features "$alias"
 done
 check --all-features
 # Fail-safe: window alone, with neither alias enabled, must really

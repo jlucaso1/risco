@@ -1,7 +1,10 @@
 name: CI
 
 on:
+  # Pushes only on main: a pull-request branch would otherwise run
+  # every job twice, once for the push and once for the pull request.
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -14,6 +17,13 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Forge's backend plugin links against one exact rustc, so both the
+  # Forge release and its toolchain are pinned and part of every store
+  # cache key. The check job above stays on the crate's MSRV with plain
+  # Cargo; the forge job runs the same tools/ci.sh gates on the pinned
+  # toolchain through Forge.
+  FORGE_VERSION: v0.2.1
+  FORGE_TOOLCHAIN: 1.100.1
 
 jobs:
   check:
@@ -45,3 +55,71 @@ jobs:
             glslc spirv-tools
       - name: Run checks
         run: CARGO=cargo ./tools/ci.sh
+
+  forge:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Windows support in Forge is experimental and opt-in, on the
+      # native Windows runner as well as when cross-compiling.
+      FORGE_EXPERIMENTAL_WINDOWS: '1'
+      RUSTUP_TOOLCHAIN: '1.100.1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.FORGE_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - name: Install native libraries and shader tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libvulkan-dev libfreetype-dev fonts-dejavu-core \
+            glslc spirv-tools
+      - name: Install Forge (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://raw.githubusercontent.com/0xtlt/forge/$FORGE_VERSION/install.sh" |
+            sh -s -- --version "$FORGE_VERSION"
+          echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+      - name: Install Forge (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & ([scriptblock]::Create((irm "https://raw.githubusercontent.com/0xtlt/forge/$env:FORGE_VERSION/install.ps1"))) -Version $env:FORGE_VERSION
+          Add-Content $env:GITHUB_PATH "$HOME\.forge\bin"
+      # The store is content-addressed and only reusable with the same
+      # Forge release, toolchain, platform and dependency set, so all
+      # of those are in the key; restore-keys fall back to the closest
+      # older store and miss only the units that changed. Every run
+      # restores, but only pushes to main save: store manifests are
+      # unsigned, so a store written by pull-request code must never be
+      # restored by a later run.
+      - name: Restore the Forge store
+        id: forge-store
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.forge/store
+          key: forge-store-${{ env.FORGE_VERSION }}-${{ env.FORGE_TOOLCHAIN }}-${{ matrix.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'tools/ci.sh', '.github/workflows/ci.yml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            forge-store-${{ env.FORGE_VERSION }}-${{ env.FORGE_TOOLCHAIN }}-${{ matrix.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'tools/ci.sh', '.github/workflows/ci.yml') }}-
+            forge-store-${{ env.FORGE_VERSION }}-${{ env.FORGE_TOOLCHAIN }}-${{ matrix.os }}-${{ runner.arch }}-
+      - name: Run checks through Forge
+        run: CARGO=forge RISCO_FAST_TESTS=1 ./tools/ci.sh
+      - name: Trim the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: forge store gc --max-size 1G
+      - name: Save the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.forge/store
+          key: ${{ steps.forge-store.outputs.cache-primary-key }}
