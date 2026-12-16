@@ -521,7 +521,7 @@ impl Offscreen {
         if uniform.is_none()
             && uniform_color.is_none()
             && area * 4096. >= span_prod
-            && x_end - x_start >= 32
+            && x_end - x_start >= 8
         {
             let info = SteppedSpan {
                 tri: [*v0, *v1, *v2],
@@ -1859,7 +1859,7 @@ mod tests {
         let x_start = min_x.floor().clamp(0., f64::from(width)) as u32;
         let x_end = max_x.ceil().clamp(0., f64::from(width)) as u32;
         let _ = height;
-        x_end - x_start >= 32 && area.abs() * 4096. >= (max_x - min_x + 1.) * (max_y - min_y + 1.)
+        x_end - x_start >= 8 && area.abs() * 4096. >= (max_x - min_x + 1.) * (max_y - min_y + 1.)
     }
 
     fn assert_stepped_matches_direct(
@@ -2018,7 +2018,7 @@ mod tests {
         if uniform.is_none()
             && span.uniform_color.is_none()
             && area * 4096. >= span_prod
-            && x_end - x_start >= 32
+            && x_end - x_start >= 8
         {
             thin_stepped_eligible(&span, span_prod, clipped_height)
         } else {
@@ -2317,6 +2317,25 @@ mod tests {
     }
 
     #[test]
+    fn stepped_gradient_matches_direct_scan_on_narrow_triangles() {
+        // Widths from the stepped gate at 8 up to the old gate at
+        // 32, including fractional edges that put pixel centers on
+        // the shared diagonal of a quad.
+        let colors: [Color; 3] = [[255, 17, 3, 200], [3, 249, 61, 170], [19, 23, 251, 90]];
+        for width in [8., 9.25, 12.5, 16., 24.75, 31.5] {
+            for tri in [
+                [(0., 0.), (width, 0.), (width, 16.)],
+                [(0., 0.), (width, 16.), (0., 16.)],
+                [(0.5, 0.5), (width, 3.25), (2.75, 16.)],
+                [(width, 0.), (0., 8.5), (width, 16.)],
+            ] {
+                assert!(stepping_eligible(64, 48, &tri, &colors), "{tri:?}");
+                assert_stepped_matches_direct(64, 48, tri, colors);
+            }
+        }
+    }
+
+    #[test]
     fn thin_gradient_matches_direct_scan_on_diagonal_strips() {
         let colors: [Color; 3] = [[255, 17, 3, 200], [3, 249, 61, 170], [19, 23, 251, 90]];
         let cases = [
@@ -2329,7 +2348,13 @@ mod tests {
             (128, 128, [(70., 2.), (58., 122.), (62., 122.)]),
         ];
         for (width, height, tri) in cases {
-            assert!(thin_forced(width, height, &tri, &colors), "{tri:?}");
+            // The narrow vertical strips step instead of taking the
+            // thin path since the stepped gate dropped to 8.
+            assert!(
+                thin_forced(width, height, &tri, &colors)
+                    || stepping_eligible(width, height, &tri, &colors),
+                "{tri:?}"
+            );
             assert_thin_matches_direct(width, height, tri, colors);
         }
     }
