@@ -103,6 +103,13 @@ pub struct TexturedBatch {
     revision: u64,
     chunk_epoch: u64,
     id: u64,
+    // Upload journal: the two most recent dirty ranges with the
+    // revision each was recorded at, plus the oldest revision whose
+    // later changes are still fully covered by those ranges. A
+    // consumer older than `covered_from` cannot be planned and
+    // receives a full copy instead.
+    dirty: [(u64, std::ops::Range<u32>); 2],
+    covered_from: u64,
 }
 
 impl TexturedBatch {
@@ -147,8 +154,46 @@ impl TexturedBatch {
         self.chunks.try_reserve(1).map_err(|_| Error::OutOfMemory)
     }
 
-    fn touch(&mut self) {
+    fn touch(&mut self, range: std::ops::Range<u32>) {
         self.revision = self.revision.saturating_add(1);
+        let revision = self.revision;
+        if self.dirty[0].0 == revision {
+            // Only reachable at the saturating ceiling, where the
+            // renderer always full-copies; merge for completeness.
+            let current = &mut self.dirty[0].1;
+            current.start = current.start.min(range.start);
+            current.end = current.end.max(range.end);
+            return;
+        }
+        let previous = std::mem::replace(&mut self.dirty[0], (revision, range));
+        let dropped = std::mem::replace(&mut self.dirty[1], previous).0;
+        // The dropped range's changes are no longer covered, so only
+        // consumers at or past its revision can still be planned.
+        self.covered_from = self.covered_from.max(dropped);
+    }
+
+    /// Dirty vertex ranges recorded after `since`, for partial upload
+    /// into a consumer that already holds the batch at that revision.
+    /// Returns None when the journal no longer covers every change
+    /// after `since` and the consumer must copy the whole batch.
+    pub(crate) fn upload_plan(&self, since: u64) -> Option<[(u32, u32); 2]> {
+        if since < self.covered_from {
+            return None;
+        }
+        let len = self.vertices.len() as u32;
+        let mut plan = [(0, 0); 2];
+        let mut count = 0;
+        for (revision, range) in &self.dirty {
+            if *revision > since && !range.is_empty() {
+                let start = range.start.min(len);
+                let end = range.end.min(len);
+                if start < end {
+                    plan[count] = (start, end);
+                    count += 1;
+                }
+            }
+        }
+        Some(plan)
     }
 
     pub(crate) fn append(&mut self, texture: Texture, vertices: &[TexturedVertex]) -> DrawResult {
@@ -176,7 +221,7 @@ impl TexturedBatch {
             });
         }
         self.chunk_epoch = self.chunk_epoch.wrapping_add(1);
-        self.touch();
+        self.touch(start as u32..(start + vertices.len()) as u32);
         Ok(())
     }
 
@@ -240,11 +285,11 @@ impl TexturedBatch {
     /// edit for upload purposes.
     pub fn edit(&mut self, range: std::ops::Range<usize>) -> Option<&mut [TexturedVertex]> {
         let empty = range.is_empty();
-        let slice = self.vertices.get_mut(range)?;
+        self.vertices.get(range.clone())?;
         if !empty {
-            self.revision = self.revision.saturating_add(1);
+            self.touch(range.start as u32..range.end as u32);
         }
-        Some(slice)
+        Some(self.vertices.get_mut(range).expect("range checked above"))
     }
 
     /// Borrow all textured vertices for in-place edits.
@@ -273,7 +318,7 @@ impl TexturedBatch {
             }
         }
         self.chunk_epoch = self.chunk_epoch.wrapping_add(1);
-        self.touch();
+        self.touch(0..len as u32);
     }
 
     /// Remove every vertex and chunk. The storage stays allocated.
@@ -282,7 +327,7 @@ impl TexturedBatch {
             self.chunks.clear();
             self.vertices.clear();
             self.chunk_epoch = self.chunk_epoch.wrapping_add(1);
-            self.touch();
+            self.touch(0..0);
         }
     }
 }
@@ -294,6 +339,38 @@ mod tests {
 
     fn texture(slot: u32) -> Texture {
         Texture::new(1, slot, 0)
+    }
+
+    #[test]
+    fn upload_plan_covers_recent_ranges_and_expires_old_ones() {
+        let mut batch = TexturedBatch::default();
+        let tex = texture(0);
+        let tri = [TexturedVertex::default(); 3];
+        batch.append(tex, &tri).unwrap();
+        let first = batch.revision();
+        batch.append(tex, &tri).unwrap();
+        let second = batch.revision();
+        // A consumer at the first revision copies only the append.
+        let plan = batch.upload_plan(first).unwrap();
+        assert_eq!(plan, [(3, 6), (0, 0)]);
+        // A consumer at revision zero still gets both appends.
+        let plan = batch.upload_plan(0).unwrap();
+        assert_eq!(plan, [(3, 6), (0, 3)]);
+        // A third append pushes the first out of the journal window.
+        batch.append(tex, &tri).unwrap();
+        assert_eq!(batch.upload_plan(0), None);
+        let plan = batch.upload_plan(first).unwrap();
+        assert_eq!(plan, [(6, 9), (3, 6)]);
+        // An edit journals exactly the borrowed range.
+        batch.edit(1..2);
+        let edited = batch.revision();
+        let plan = batch.upload_plan(second).unwrap();
+        assert_eq!(plan, [(1, 2), (6, 9)]);
+        assert_eq!(batch.upload_plan(edited), Some([(0, 0), (0, 0)]));
+        // Truncation clamps recorded ranges to the surviving prefix.
+        batch.truncate_triangles(1);
+        let plan = batch.upload_plan(edited).unwrap();
+        assert_eq!(plan, [(0, 3), (0, 0)]);
     }
 
     #[test]
