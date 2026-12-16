@@ -494,13 +494,20 @@ impl Offscreen {
         // Stepping keeps byte-identical output only under this guard,
         // and only on rows wide enough to repay the per-row direct
         // initialization at each row start. The ratio keeps each direct
-        // f64 weight within about 2^-38 of the exact barycentric
-        // weight. Stepped edge values then stay within span_prod *
-        // 2^-40 of the direct values for the 128 steps before each
-        // resync, so a stepped weight outside that band has the same
-        // sign as the direct weight. Pixels inside that band recompute
-        // from the direct edge functions. The fixed-point blend in
-        // rasterize_stepped carries its own error band and fallback.
+        // f64 weight within about 2^-26 of the exact barycentric
+        // weight: edge products stay under span_prod, so their few
+        // roundings move a weight by about span_prod * 2^-50 before
+        // the division by area. The stepped source then drifts from
+        // the direct source by under 2^-19 of full scale over the 128
+        // steps before each resync, inside the fixed-point blend's
+        // half-step fallback band in rasterize_stepped. Stepped edge
+        // values stay within span_prod * 2^-40 of the direct values
+        // over the same run, so a stepped weight outside that band
+        // has the same sign as the direct weight, and pixels inside
+        // the band recompute from the direct edge functions. Only
+        // triangles thinner than one part in 2^24 of their box, or
+        // narrower than the row initialization repays, keep the
+        // per-pixel scan below.
         let span_prod = (max_x - min_x + 1.) * (max_y - min_y + 1.);
         let span = ThinSpan {
             tri: [*v0, *v1, *v2],
@@ -520,7 +527,7 @@ impl Offscreen {
         // thin gates keep them on the full row.
         if uniform.is_none()
             && uniform_color.is_none()
-            && area * 4096. >= span_prod
+            && area * 16_777_216. >= span_prod
             && x_end - x_start >= 8
         {
             let info = SteppedSpan {
@@ -698,6 +705,28 @@ impl Offscreen {
     }
     #[inline(never)]
     fn rasterize_stepped(&mut self, span: &SteppedSpan, y_start: u32, y_end: u32) {
+        // One shared vertex alpha makes the direct source alpha that
+        // same value at every pixel, up to the weight-sum rounding
+        // the area guard already bounds, so the stepped source can
+        // carry premultiplied RGB and skip the per-pixel product.
+        // Clipped fan vertices keep a shared alpha exactly, since
+        // interpolation between equal values is exact.
+        if span.tri[0].color[3] == span.tri[1].color[3]
+            && span.tri[1].color[3] == span.tri[2].color[3]
+        {
+            self.rasterize_stepped_inner::<true>(span, y_start, y_end);
+        } else {
+            self.rasterize_stepped_inner::<false>(span, y_start, y_end);
+        }
+    }
+
+    #[inline(never)]
+    fn rasterize_stepped_inner<const CONSTANT_ALPHA: bool>(
+        &mut self,
+        span: &SteppedSpan,
+        y_start: u32,
+        y_end: u32,
+    ) {
         let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
         let top_left = &span.top_left;
         let area = span.area;
@@ -725,22 +754,38 @@ impl Offscreen {
         // half step recompute through the direct f64 path, which
         // keeps every stored byte identical to that path. The area
         // guard bounds each barycentric weight at a bounding-box
-        // pixel by about 4096, so extrapolated sources and steps
-        // stay far inside i64 even outside the triangle; the blend
-        // product only runs on covered pixels, where the source is
-        // in range.
+        // pixel by about 2^24, so extrapolated sources and steps
+        // stay under 2^49 in Q16, far inside i64 even outside the
+        // triangle; the blend product only runs on covered pixels,
+        // where the source is in range. With a constant alpha the
+        // stepped RGB is premultiplied by that alpha instead: the
+        // direct alpha differs from it only by the weight-sum
+        // rounding above, which moves a blended byte by under
+        // 255 * 2^-26, and the premultiplied rounding and drift
+        // stay inside the same 65 Q16 units, so the half-step band
+        // still decides every rounding.
+        let alpha = f64::from(v0.color[3]);
+        let premultiply = if CONSTANT_ALPHA { alpha } else { 1. };
         let step_q = [
-            (step_src[0] * 255. * 65536.).round() as i64,
-            (step_src[1] * 255. * 65536.).round() as i64,
-            (step_src[2] * 255. * 65536.).round() as i64,
-            (step_src[3] * 16777216.).round() as i64,
+            (step_src[0] * premultiply * 255. * 65536.).round() as i64,
+            (step_src[1] * premultiply * 255. * 65536.).round() as i64,
+            (step_src[2] * premultiply * 255. * 65536.).round() as i64,
+            if CONSTANT_ALPHA {
+                0
+            } else {
+                (step_src[3] * 16777216.).round() as i64
+            },
         ];
         let to_q = |src: [f64; 4]| {
             [
-                (src[0] * 255. * 65536.).round() as i64,
-                (src[1] * 255. * 65536.).round() as i64,
-                (src[2] * 255. * 65536.).round() as i64,
-                (src[3] * 16777216.).round() as i64,
+                (src[0] * premultiply * 255. * 65536.).round() as i64,
+                (src[1] * premultiply * 255. * 65536.).round() as i64,
+                (src[2] * premultiply * 255. * 65536.).round() as i64,
+                if CONSTANT_ALPHA {
+                    (alpha * 16777216.).round() as i64
+                } else {
+                    (src[3] * 16777216.).round() as i64
+                },
             ]
         };
         // A spanned row starts stepping from its corrected interval,
@@ -803,7 +848,12 @@ impl Offscreen {
                     let mut fallback = false;
                     for channel in 0..3 {
                         let dst = i64::from(self.pixels[index + channel]);
-                        let value = ((src_q[channel] * alpha_q) >> 24) + ((dst * rest_q) >> 8);
+                        let source = if CONSTANT_ALPHA {
+                            src_q[channel]
+                        } else {
+                            (src_q[channel] * alpha_q) >> 24
+                        };
+                        let value = source + ((dst * rest_q) >> 8);
                         let value = value.clamp(0, 255 << 16);
                         if ((value & 0xffff) - 32768).abs() < 256 {
                             fallback = true;
@@ -910,24 +960,44 @@ struct ThinSpan {
 
 /// The three edges of an ordered triangle with each edge slope `dx/dy`.
 /// Horizontal edges keep a zero slope and are handled by their exact
-/// constant weight in `corrected_row_span`.
+/// constant weight in `corrected_row_span`. Each margin bounds how far
+/// a covered pixel center can sit outside that edge's computed row
+/// bound: the slope, product and sum roundings move the bound by a
+/// few ulps of its terms, and the f64 edge weight can disagree with
+/// the exact sign within a few ulps of the span product divided by
+/// the edge rise. The `2^-44` factor keeps both about 64 times under
+/// the margin, and the added pixel covers the center offset and
+/// top-left ties. A huge or non-finite margin simply never proves a
+/// row empty.
 #[derive(Clone, Copy)]
 struct EdgeData {
     edges: [(Node, Node); 3],
     slopes: [f64; 3],
+    margins: [f64; 3],
 }
 
 impl EdgeData {
     fn new(tri: &[Node; 3]) -> Self {
         let edges = [(tri[1], tri[2]), (tri[2], tri[0]), (tri[0], tri[1])];
+        let x_span = tri[0].x.max(tri[1].x).max(tri[2].x) - tri[0].x.min(tri[1].x).min(tri[2].x);
+        let y_span = tri[0].y.max(tri[1].y).max(tri[2].y) - tri[0].y.min(tri[1].y).min(tri[2].y);
+        let span_prod = (x_span + 1.) * (y_span + 1.);
         let mut slopes = [0.; 3];
-        for (slope, &(a, b)) in slopes.iter_mut().zip(&edges) {
+        let mut margins = [f64::INFINITY; 3];
+        for ((slope, margin), &(a, b)) in slopes.iter_mut().zip(&mut margins).zip(&edges) {
             let dy = b.y - a.y;
             if dy != 0. {
                 *slope = (b.x - a.x) / dy;
+                *margin = (a.x.abs() + slope.abs() * (y_span + 1.) + span_prod / dy.abs())
+                    * (1. / 17_592_186_044_416.)
+                    + 1.;
             }
         }
-        Self { edges, slopes }
+        Self {
+            edges,
+            slopes,
+            margins,
+        }
     }
 }
 
@@ -980,7 +1050,12 @@ fn clamp_f64(value: f64, min: f64, max: f64) -> f64 {
 /// per-pixel scan, so span coverage matches the scan exactly even
 /// where slope rounding is large. A horizontal edge weight is the
 /// same for every pixel in the row, so excluding it proves the row
-/// empty without a scan.
+/// empty without a scan. An interval guess that comes out empty or
+/// narrow with both ends uncovered is settled the same way: the
+/// edge margins bound where a covered center could still sit, so
+/// probing that bounded window with `covered` either finds the span
+/// or proves the row empty instead of scanning the whole row. Rows
+/// whose margins are too large to bound the window keep the scan.
 #[inline(never)]
 fn corrected_row_span(
     tri: &[Node; 3],
@@ -994,6 +1069,10 @@ fn corrected_row_span(
     const MAX_CORRECTION: u32 = 8;
     let mut start = x_start;
     let mut end = x_end;
+    let mut lower = f64::NEG_INFINITY;
+    let mut lower_margin = 0.;
+    let mut upper = f64::INFINITY;
+    let mut upper_margin = 0.;
     let mut fallback = false;
     let mut empty = false;
     for (i, &(a, b)) in edges.edges.iter().enumerate() {
@@ -1012,6 +1091,10 @@ fn corrected_row_span(
         }
         let shifted = bound - 0.5;
         if dy < 0. {
+            if bound > lower {
+                lower = bound;
+                lower_margin = edges.margins[i];
+            }
             let edge_start = if top_left[i] {
                 shifted.ceil()
             } else {
@@ -1022,6 +1105,10 @@ fn corrected_row_span(
                 start = edge_start;
             }
         } else {
+            if bound < upper {
+                upper = bound;
+                upper_margin = edges.margins[i];
+            }
             let edge_end = if top_left[i] {
                 shifted.floor() + 1.
             } else {
@@ -1036,10 +1123,48 @@ fn corrected_row_span(
     if empty {
         return RowSpan::Empty;
     }
-    if fallback || start >= end {
+    if fallback {
         return RowSpan::Fallback;
     }
     let inside = |x: u32| covered(v0, v1, v2, top_left, f64::from(x) + 0.5, py);
+    // A covered center sits at or past `lower - lower_margin` and at
+    // or before `upper + upper_margin`, so when the guess is empty,
+    // or narrow with both ends uncovered, only the centers in that
+    // window can be covered. Small margins keep the window to a few
+    // dozen probes; an empty window proves the row empty outright,
+    // which also covers intervals lying wholly outside the box.
+    if start >= end || (end - start <= 32 && !inside(start) && !inside(end - 1)) {
+        if lower_margin > 16. || upper_margin > 16. {
+            if start >= end {
+                return RowSpan::Fallback;
+            }
+        } else {
+            let lo = clamp_f64(
+                (lower - lower_margin - 0.5).ceil(),
+                f64::from(x_start),
+                f64::from(x_end),
+            ) as u32;
+            let hi = clamp_f64(
+                (upper + upper_margin - 0.5).floor() + 1.,
+                f64::from(x_start),
+                f64::from(x_end),
+            ) as u32;
+            let mut found = None;
+            for x in lo..hi {
+                if inside(x) {
+                    match found {
+                        None => found = Some((x, x + 1)),
+                        Some((_, ref mut last)) => *last = x + 1,
+                    }
+                }
+            }
+            let Some((first, last)) = found else {
+                return RowSpan::Empty;
+            };
+            start = first;
+            end = last;
+        }
+    }
     let mut steps = 0u32;
     let mut failed = false;
     while start > x_start && inside(start - 1) {
@@ -1859,7 +1984,8 @@ mod tests {
         let x_start = min_x.floor().clamp(0., f64::from(width)) as u32;
         let x_end = max_x.ceil().clamp(0., f64::from(width)) as u32;
         let _ = height;
-        x_end - x_start >= 8 && area.abs() * 4096. >= (max_x - min_x + 1.) * (max_y - min_y + 1.)
+        x_end - x_start >= 8
+            && area.abs() * 16_777_216. >= (max_x - min_x + 1.) * (max_y - min_y + 1.)
     }
 
     fn assert_stepped_matches_direct(
@@ -2017,7 +2143,7 @@ mod tests {
         let clipped_height = y_end - y_start;
         if uniform.is_none()
             && span.uniform_color.is_none()
-            && area * 4096. >= span_prod
+            && area * 16_777_216. >= span_prod
             && x_end - x_start >= 8
         {
             thin_stepped_eligible(&span, span_prod, clipped_height)
@@ -2333,6 +2459,73 @@ mod tests {
                 assert_stepped_matches_direct(64, 48, tri, colors);
             }
         }
+    }
+
+    #[test]
+    fn stepped_gradient_matches_direct_scan_on_degenerate_and_constant_alpha() {
+        // Area ratios past the old 4096 guard: these strips used to
+        // fall back to the per-pixel scan with three divisions per
+        // covered pixel. Constant vertex alpha, including opaque,
+        // takes the premultiplied stepped source.
+        let constant: [Color; 3] = [[255, 17, 3, 160], [3, 249, 61, 160], [19, 23, 251, 160]];
+        let opaque: [Color; 3] = [[255, 17, 3, 255], [3, 249, 61, 255], [19, 23, 251, 255]];
+        let cases = [
+            (256, 128, [(0., 0.), (256., 128.), (256.02, 128.)], constant),
+            (512, 256, [(0., 0.), (512., 256.), (512.05, 256.)], opaque),
+            (
+                256,
+                128,
+                [(10., 0.), (246., 128.), (246.08, 128.)],
+                constant,
+            ),
+            (128, 128, [(0., 0.), (128., 0.), (0., 128.)], constant),
+            (128, 128, [(0., 0.), (128., 0.), (0., 128.)], opaque),
+            (128, 64, [(2., 8.), (118., 44.), (118., 48.)], constant),
+        ];
+        for (width, height, tri, colors) in cases {
+            assert!(
+                stepping_eligible(width, height, &tri, &colors),
+                "{tri:?} does not force stepping"
+            );
+            assert_stepped_matches_direct(width, height, tri, colors);
+        }
+    }
+
+    #[test]
+    fn empty_row_span_is_proven_without_scanning() {
+        // The strip crosses this row between pixel centers, so the
+        // interval guess is empty; the margin window proves the row
+        // empty instead of falling back to a full-row scan.
+        let tri = [
+            Node {
+                x: 0.,
+                y: 0.,
+                z: 0.,
+                color: [1., 0., 0., 1.],
+            },
+            Node {
+                x: 256.,
+                y: 128.,
+                z: 0.,
+                color: [0., 1., 0., 1.],
+            },
+            Node {
+                x: 256.08,
+                y: 128.,
+                z: 0.,
+                color: [0., 0., 1., 1.],
+            },
+        ];
+        let top_left = [
+            is_top_left(tri[1], tri[2]),
+            is_top_left(tri[2], tri[0]),
+            is_top_left(tri[0], tri[1]),
+        ];
+        let edges = EdgeData::new(&tri);
+        assert!(matches!(
+            corrected_row_span(&tri, &top_left, &edges, 0, 256, 0.5),
+            RowSpan::Empty
+        ));
     }
 
     #[test]
