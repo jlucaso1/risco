@@ -1,0 +1,590 @@
+use risco::{Color, DrawResult, Error, InputEvent, Key, PointerAxis, PointerButton, Scene, run};
+
+const CLEAR: Color = [9, 16, 33, 255];
+const GRID: Color = [44, 70, 97, 255];
+const OUTLINE: Color = [238, 245, 255, 255];
+const PALETTE: [Color; 6] = [
+    [87, 248, 206, 255],
+    [37, 168, 229, 255],
+    [67, 95, 224, 255],
+    [163, 126, 248, 255],
+    [255, 134, 120, 255],
+    [255, 193, 109, 255],
+];
+const MAX_SHAPES: usize = 64;
+const MIN_SIZE: f32 = 16.;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Shape {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: Color,
+}
+
+struct Editor {
+    shapes: Vec<Shape>,
+    drawn: Vec<Shape>,
+    selected: Option<usize>,
+    drag: Option<[f32; 2]>,
+    pointer: [f32; 2],
+    left_shift: bool,
+    right_shift: bool,
+}
+
+fn main() -> DrawResult {
+    let mut editor = Editor::new();
+    run(c"Risco editor", [640, 400], |frame, scene| {
+        for &event in frame.events {
+            editor.handle(event, frame.size);
+        }
+        editor.draw(scene, frame.size)?;
+        Ok(risco::Control::Wait)
+    })
+}
+
+impl Editor {
+    fn new() -> Self {
+        let mut shapes = Vec::new();
+        for (i, (x, y, w, h)) in [
+            (32., 32., 120., 72.),
+            (200., 48., 96., 96.),
+            (360., 120., 140., 64.),
+            (96., 220., 88., 88.),
+            (420., 260., 120., 72.),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            shapes.push(Shape {
+                x,
+                y,
+                w,
+                h,
+                color: PALETTE[i % PALETTE.len()],
+            });
+        }
+        Self {
+            shapes,
+            drawn: Vec::new(),
+            selected: None,
+            drag: None,
+            pointer: [0.; 2],
+            left_shift: false,
+            right_shift: false,
+        }
+    }
+
+    fn hit(&self, [x, y]: [f32; 2]) -> Option<usize> {
+        self.shapes.iter().rposition(|shape| {
+            x >= shape.x && x < shape.x + shape.w && y >= shape.y && y < shape.y + shape.h
+        })
+    }
+
+    fn clamp(shape: &mut Shape, [w, h]: [f32; 2]) {
+        shape.w = shape.w.clamp(MIN_SIZE, w.max(MIN_SIZE));
+        shape.h = shape.h.clamp(MIN_SIZE, h.max(MIN_SIZE));
+        shape.x = shape.x.clamp(0., (w - shape.w).max(0.));
+        shape.y = shape.y.clamp(0., (h - shape.h).max(0.));
+    }
+
+    fn selected_shape(&mut self) -> Option<&mut Shape> {
+        self.selected.and_then(|i| self.shapes.get_mut(i))
+    }
+
+    fn shift_held(&self) -> bool {
+        self.left_shift || self.right_shift
+    }
+
+    fn cycle_color(shape: &mut Shape) {
+        let next = PALETTE
+            .iter()
+            .position(|&color| color == shape.color)
+            .map_or(0, |i| (i + 1) % PALETTE.len());
+        shape.color = PALETTE[next];
+    }
+
+    fn cycle_selection(&mut self, reverse: bool) {
+        if self.shapes.is_empty() {
+            self.selected = None;
+            return;
+        }
+        let next = match self.selected {
+            None if reverse => self.shapes.len() - 1,
+            None => 0,
+            Some(i) if reverse => (i + self.shapes.len() - 1) % self.shapes.len(),
+            Some(i) => (i + 1) % self.shapes.len(),
+        };
+        self.selected = Some(next);
+    }
+
+    fn remove_selected(&mut self) {
+        let Some(index) = self.selected else {
+            return;
+        };
+        if index >= self.shapes.len() {
+            self.selected = None;
+            return;
+        }
+        self.shapes.remove(index);
+        self.drag = None;
+        self.selected = if self.shapes.is_empty() {
+            None
+        } else {
+            Some(index.min(self.shapes.len() - 1))
+        };
+    }
+
+    fn duplicate_selected(&mut self, size: [f32; 2]) {
+        let Some(index) = self.selected else { return };
+        let Some(mut copy) = self.shapes.get(index).copied() else {
+            return;
+        };
+        if self.shapes.len() >= MAX_SHAPES {
+            return;
+        }
+        copy.x += 16.;
+        copy.y += 16.;
+        Self::clamp(&mut copy, size);
+        self.shapes.insert(index + 1, copy);
+        self.selected = Some(index + 1);
+    }
+
+    fn handle(&mut self, event: InputEvent, size: [f32; 2]) {
+        match event {
+            InputEvent::PointerEnter { position } | InputEvent::PointerMotion { position } => {
+                self.pointer = position;
+                if let (Some(grab), Some(shape)) = (self.drag, self.selected_shape()) {
+                    shape.x = position[0] - grab[0];
+                    shape.y = position[1] - grab[1];
+                    Self::clamp(shape, size);
+                }
+            }
+            InputEvent::PointerLeave => self.drag = None,
+            InputEvent::PointerButton {
+                button: PointerButton::LEFT,
+                pressed: true,
+            } => match self.hit(self.pointer) {
+                Some(index) => {
+                    let shape = self.shapes[index];
+                    self.selected = Some(index);
+                    self.drag = Some([self.pointer[0] - shape.x, self.pointer[1] - shape.y]);
+                }
+                None => {
+                    self.selected = None;
+                    self.drag = None;
+                }
+            },
+            InputEvent::PointerButton {
+                button: PointerButton::LEFT,
+                pressed: false,
+            } => self.drag = None,
+            InputEvent::PointerButton {
+                button: PointerButton::RIGHT,
+                pressed: true,
+            } => {
+                if let Some(index) = self.hit(self.pointer).or(self.selected) {
+                    self.selected = Some(index);
+                    if let Some(shape) = self.shapes.get_mut(index) {
+                        Self::cycle_color(shape);
+                    }
+                }
+            }
+            InputEvent::PointerAxis { axis, value } => {
+                let delta = value.clamp(-16., 16.);
+                if let Some(shape) = self.selected_shape() {
+                    match axis {
+                        PointerAxis::VERTICAL => shape.h += delta,
+                        PointerAxis::HORIZONTAL => shape.w += delta,
+                        _ => {}
+                    }
+                    Self::clamp(shape, size);
+                }
+            }
+            InputEvent::KeyboardEnter => {}
+            InputEvent::KeyboardLeave => {
+                self.drag = None;
+                self.left_shift = false;
+                self.right_shift = false;
+            }
+            InputEvent::Reset => {
+                self.drag = None;
+                self.left_shift = false;
+                self.right_shift = false;
+            }
+            InputEvent::Key { key, pressed } => {
+                match key {
+                    Key::LEFT_SHIFT => self.left_shift = pressed,
+                    Key::RIGHT_SHIFT => self.right_shift = pressed,
+                    _ => {}
+                }
+                if pressed {
+                    self.key_action(key, size);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn key_action(&mut self, key: Key, size: [f32; 2]) {
+        match key {
+            Key::TAB => self.cycle_selection(self.shift_held()),
+            Key::DELETE | Key::BACKSPACE => self.remove_selected(),
+            Key::ENTER => self.duplicate_selected(size),
+            Key::LEFT | Key::RIGHT | Key::UP | Key::DOWN => {
+                let step = if self.shift_held() { 16. } else { 4. };
+                let delta = match key {
+                    Key::LEFT => [-step, 0.],
+                    Key::RIGHT => [step, 0.],
+                    Key::UP => [0., -step],
+                    _ => [0., step],
+                };
+                if let Some(shape) = self.selected_shape() {
+                    shape.x += delta[0];
+                    shape.y += delta[1];
+                    Self::clamp(shape, size);
+                }
+            }
+            Key::LEFT_BRACE | Key::RIGHT_BRACE => {
+                let delta = if key == Key::RIGHT_BRACE { 8. } else { -8. };
+                if let Some(shape) = self.selected_shape() {
+                    shape.w += delta;
+                    Self::clamp(shape, size);
+                }
+            }
+            Key::MINUS | Key::EQUAL => {
+                let delta = if key == Key::EQUAL { 8. } else { -8. };
+                if let Some(shape) = self.selected_shape() {
+                    shape.h += delta;
+                    Self::clamp(shape, size);
+                }
+            }
+            Key::R => {
+                if let Some(shape) = self.selected_shape() {
+                    Self::cycle_color(shape);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn draw(&mut self, scene: &mut Scene, [w, h]: [f32; 2]) -> DrawResult {
+        scene.clear = CLEAR;
+        let background = &mut scene.background;
+        background.rect(8., 8., (w - 16.).max(0.), 2., GRID)?;
+        background.rect(8., h - 10., (w - 16.).max(0.), 2., GRID)?;
+        background.rect(8., 8., 2., (h - 16.).max(0.), GRID)?;
+        background.rect(w - 10., 8., 2., (h - 16.).max(0.), GRID)?;
+        if let Some(shape) = self.selected.and_then(|i| self.shapes.get(i)) {
+            let (x, y) = (shape.x - 4., shape.y - 4.);
+            let (bw, bh) = (shape.w + 8., shape.h + 8.);
+            background.rect(x, y, bw, 3., OUTLINE)?;
+            background.rect(x, y + bh - 3., bw, 3., OUTLINE)?;
+            background.rect(x, y, 3., bh, OUTLINE)?;
+            background.rect(x + bw - 3., y, 3., bh, OUTLINE)?;
+        }
+
+        let overlay = &mut scene.overlay;
+        if self.drawn.len() != self.shapes.len() || overlay.vertices().is_empty() {
+            overlay.clear();
+            for shape in &self.shapes {
+                overlay.rect(shape.x, shape.y, shape.w, shape.h, shape.color)?;
+            }
+            overlay.retain();
+            self.drawn.clone_from(&self.shapes);
+            return Ok(());
+        }
+        for (index, (shape, drawn)) in self.shapes.iter().zip(&self.drawn).enumerate() {
+            if shape == drawn {
+                continue;
+            }
+            let range = index * 6..index * 6 + 6;
+            let vertices = overlay.edit(range).ok_or(Error::InvalidHandle)?;
+            let [x, y] = [shape.x, shape.y];
+            let corners = [
+                [x, y],
+                [x + shape.w, y],
+                [x + shape.w, y + shape.h],
+                [x, y],
+                [x + shape.w, y + shape.h],
+                [x, y + shape.h],
+            ];
+            for (vertex, corner) in vertices.iter_mut().zip(corners) {
+                vertex.position = [corner[0], corner[1], 0.];
+                vertex.color = shape.color;
+            }
+        }
+        self.drawn.clone_from(&self.shapes);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIZE: [f32; 2] = [640., 400.];
+
+    fn enter(editor: &mut Editor, position: [f32; 2]) {
+        editor.handle(InputEvent::PointerEnter { position }, SIZE);
+    }
+
+    fn motion(editor: &mut Editor, position: [f32; 2]) {
+        editor.handle(InputEvent::PointerMotion { position }, SIZE);
+    }
+
+    fn button(editor: &mut Editor, button: PointerButton, pressed: bool) {
+        editor.handle(InputEvent::PointerButton { button, pressed }, SIZE);
+    }
+
+    fn key(editor: &mut Editor, key: Key, pressed: bool) {
+        editor.handle(InputEvent::Key { key, pressed }, SIZE);
+    }
+
+    fn press(editor: &mut Editor, which: Key) {
+        key(editor, which, true);
+        key(editor, which, false);
+    }
+
+    fn fresh_like(editor: &Editor) -> Editor {
+        Editor {
+            shapes: editor.shapes.clone(),
+            drawn: Vec::new(),
+            selected: editor.selected,
+            drag: None,
+            pointer: editor.pointer,
+            left_shift: editor.left_shift,
+            right_shift: editor.right_shift,
+        }
+    }
+
+    #[test]
+    fn dragging_moves_the_shape_and_clamps_to_the_window() {
+        let mut editor = Editor::new();
+        enter(&mut editor, [40., 40.]);
+        button(&mut editor, PointerButton::LEFT, true);
+        assert_eq!(editor.selected, Some(0));
+        motion(&mut editor, [1000., 1000.]);
+        let shape = editor.shapes[0];
+        assert_eq!([shape.x, shape.y], [SIZE[0] - shape.w, SIZE[1] - shape.h]);
+        button(&mut editor, PointerButton::LEFT, false);
+        motion(&mut editor, [40., 40.]);
+        assert_eq!(editor.shapes[0].x, SIZE[0] - shape.w);
+    }
+
+    #[test]
+    fn pointer_leave_cancels_the_drag_but_keeps_the_selection() {
+        let mut editor = Editor::new();
+        enter(&mut editor, [40., 40.]);
+        button(&mut editor, PointerButton::LEFT, true);
+        motion(&mut editor, [100., 90.]);
+        let moved = editor.shapes[0];
+        editor.handle(InputEvent::PointerLeave, SIZE);
+        motion(&mut editor, [300., 300.]);
+        assert_eq!(editor.selected, Some(0));
+        assert_eq!([editor.shapes[0].x, editor.shapes[0].y], [moved.x, moved.y]);
+    }
+
+    #[test]
+    fn clicking_empty_space_deselects() {
+        let mut editor = Editor::new();
+        enter(&mut editor, [40., 40.]);
+        button(&mut editor, PointerButton::LEFT, true);
+        button(&mut editor, PointerButton::LEFT, false);
+        enter(&mut editor, [600., 380.]);
+        button(&mut editor, PointerButton::LEFT, true);
+        assert_eq!(editor.selected, None);
+    }
+
+    #[test]
+    fn the_topmost_shape_wins_and_right_click_cycles_its_color() {
+        let mut editor = Editor::new();
+        editor.shapes.push(Shape {
+            x: 32.,
+            y: 32.,
+            w: 120.,
+            h: 72.,
+            color: PALETTE[0],
+        });
+        enter(&mut editor, [40., 40.]);
+        button(&mut editor, PointerButton::LEFT, true);
+        assert_eq!(editor.selected, Some(5));
+        button(&mut editor, PointerButton::LEFT, false);
+        button(&mut editor, PointerButton::RIGHT, true);
+        assert_eq!(editor.shapes[5].color, PALETTE[1]);
+        assert_eq!(editor.shapes[0].color, PALETTE[0]);
+    }
+
+    #[test]
+    fn tab_cycles_selection_and_shift_reverses_it() {
+        let mut editor = Editor::new();
+        press(&mut editor, Key::TAB);
+        assert_eq!(editor.selected, Some(0));
+        press(&mut editor, Key::TAB);
+        assert_eq!(editor.selected, Some(1));
+        key(&mut editor, Key::LEFT_SHIFT, true);
+        press(&mut editor, Key::TAB);
+        assert_eq!(editor.selected, Some(0));
+        key(&mut editor, Key::LEFT_SHIFT, false);
+        press(&mut editor, Key::TAB);
+        assert_eq!(editor.selected, Some(1));
+        editor.handle(InputEvent::KeyboardLeave, SIZE);
+        assert!(!editor.shift_held());
+    }
+
+    #[test]
+    fn releasing_one_shift_while_holding_the_other_keeps_shift_active() {
+        let mut editor = Editor::new();
+        press(&mut editor, Key::TAB);
+        assert_eq!(editor.selected, Some(0));
+        key(&mut editor, Key::LEFT_SHIFT, true);
+        key(&mut editor, Key::RIGHT_SHIFT, true);
+        key(&mut editor, Key::LEFT_SHIFT, false);
+        assert!(editor.shift_held());
+        press(&mut editor, Key::TAB);
+        assert_eq!(editor.selected, Some(editor.shapes.len() - 1));
+        key(&mut editor, Key::RIGHT_SHIFT, false);
+        assert!(!editor.shift_held());
+        press(&mut editor, Key::TAB);
+        assert_eq!(editor.selected, Some(0));
+    }
+
+    #[test]
+    fn arrows_nudge_resize_keys_and_scroll_respect_the_minimum_size() {
+        let mut editor = Editor::new();
+        press(&mut editor, Key::TAB);
+        let before = editor.shapes[0];
+        press(&mut editor, Key::RIGHT);
+        assert_eq!(editor.shapes[0].x, before.x + 4.);
+        key(&mut editor, Key::LEFT_SHIFT, true);
+        press(&mut editor, Key::DOWN);
+        assert_eq!(editor.shapes[0].y, before.y + 16.);
+        key(&mut editor, Key::LEFT_SHIFT, false);
+        press(&mut editor, Key::RIGHT_BRACE);
+        assert_eq!(editor.shapes[0].w, before.w + 8.);
+        press(&mut editor, Key::MINUS);
+        assert_eq!(editor.shapes[0].h, before.h - 8.);
+        for _ in 0..20 {
+            press(&mut editor, Key::MINUS);
+        }
+        assert_eq!(editor.shapes[0].h, MIN_SIZE);
+        editor.handle(
+            InputEvent::PointerAxis {
+                axis: PointerAxis::VERTICAL,
+                value: -100.,
+            },
+            SIZE,
+        );
+        assert_eq!(editor.shapes[0].h, MIN_SIZE);
+        press(&mut editor, Key::R);
+        assert_eq!(editor.shapes[0].color, PALETTE[1]);
+    }
+
+    #[test]
+    fn delete_removes_the_selection_and_enter_duplicates_it() {
+        let mut editor = Editor::new();
+        press(&mut editor, Key::TAB);
+        press(&mut editor, Key::TAB);
+        let removed_color = editor.shapes[1].color;
+        press(&mut editor, Key::DELETE);
+        assert_eq!(editor.shapes.len(), 4);
+        assert_eq!(editor.selected, Some(1));
+        assert!(editor.shapes.iter().all(|s| s.color != removed_color));
+        press(&mut editor, Key::ENTER);
+        assert_eq!(editor.shapes.len(), 5);
+        assert_eq!(editor.selected, Some(2));
+        assert_eq!(editor.shapes[2].x, editor.shapes[1].x + 16.);
+        press(&mut editor, Key::BACKSPACE);
+        assert_eq!(editor.shapes.len(), 4);
+    }
+
+    #[test]
+    fn duplication_stops_at_the_shape_limit() {
+        let mut editor = Editor::new();
+        while editor.shapes.len() < MAX_SHAPES {
+            let shape = editor.shapes[0];
+            editor.shapes.push(shape);
+        }
+        editor.selected = Some(0);
+        press(&mut editor, Key::ENTER);
+        assert_eq!(editor.shapes.len(), MAX_SHAPES);
+    }
+
+    #[test]
+    fn retained_edits_match_a_fresh_build_after_drag_resize_delete_and_duplicate() {
+        let mut editor = Editor::new();
+        let mut scene = Scene::default();
+        let batches: Vec<Vec<InputEvent>> = vec![
+            vec![
+                InputEvent::PointerEnter {
+                    position: [40., 40.],
+                },
+                InputEvent::PointerButton {
+                    button: PointerButton::LEFT,
+                    pressed: true,
+                },
+                InputEvent::PointerMotion {
+                    position: [90., 80.],
+                },
+                InputEvent::PointerButton {
+                    button: PointerButton::LEFT,
+                    pressed: false,
+                },
+            ],
+            vec![
+                InputEvent::Key {
+                    key: Key::RIGHT_BRACE,
+                    pressed: true,
+                },
+                InputEvent::Key {
+                    key: Key::R,
+                    pressed: true,
+                },
+            ],
+            vec![InputEvent::Key {
+                key: Key::ENTER,
+                pressed: true,
+            }],
+            vec![InputEvent::Key {
+                key: Key::DELETE,
+                pressed: true,
+            }],
+            vec![InputEvent::PointerAxis {
+                axis: PointerAxis::HORIZONTAL,
+                value: 8.,
+            }],
+        ];
+        for batch in &batches {
+            for &event in batch {
+                editor.handle(event, SIZE);
+            }
+            scene.reset();
+            editor.draw(&mut scene, SIZE).unwrap();
+            let mut reference = Scene::default();
+            let mut fresh = fresh_like(&editor);
+            fresh.draw(&mut reference, SIZE).unwrap();
+            assert_eq!(scene.overlay.vertices(), reference.overlay.vertices());
+            assert_eq!(scene.background.vertices(), reference.background.vertices());
+            assert_eq!(editor.drawn, editor.shapes);
+        }
+    }
+
+    #[test]
+    fn reset_cancels_the_drag_and_the_held_shift() {
+        let mut editor = Editor::new();
+        enter(&mut editor, [40., 40.]);
+        button(&mut editor, PointerButton::LEFT, true);
+        key(&mut editor, Key::LEFT_SHIFT, true);
+        let before = editor.shapes[0];
+        editor.handle(InputEvent::Reset, SIZE);
+        assert!(!editor.shift_held());
+        motion(&mut editor, [300., 300.]);
+        assert_eq!(
+            [editor.shapes[0].x, editor.shapes[0].y],
+            [before.x, before.y]
+        );
+        press(&mut editor, Key::RIGHT);
+        assert_eq!(editor.shapes[0].x, before.x + 4.);
+    }
+}

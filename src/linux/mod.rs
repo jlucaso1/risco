@@ -2,12 +2,16 @@
 mod checks;
 #[cfg(not(feature = "vulkan"))]
 mod gl;
+#[cfg(feature = "input")]
+mod input;
 #[cfg(feature = "vulkan")]
 mod vulkan;
 mod wayland;
 use crate::{DrawResult, Scene};
 #[cfg(not(feature = "vulkan"))]
 use gl::Gpu;
+#[cfg(feature = "input")]
+pub use input::{INPUT_QUEUE_CAPACITY, InputEvent, Key, PointerAxis, PointerButton};
 use std::ffi::CStr;
 #[cfg(feature = "vulkan")]
 use vulkan::Gpu;
@@ -33,6 +37,14 @@ pub struct Frame<'a> {
     pub size: [f32; 2],
     pub space_pressed: bool,
     pub renderer: &'a CStr,
+    /// Pointer and keyboard events dispatched before this redraw, in
+    /// arrival order. The slice is drained from the window queue, so each
+    /// event appears in exactly one frame. Escape still closes the window
+    /// and its event is not delivered through `run`. Queued input never
+    /// interrupts an outstanding frame callback, so animation pacing stays
+    /// with the compositor.
+    #[cfg(feature = "input")]
+    pub events: &'a [InputEvent],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +69,21 @@ impl Window<'_> {
     /// Dispatch available Wayland events without blocking the caller's loop.
     pub fn poll(&mut self) -> DrawResult<Event> {
         self.0.poll()
+    }
+
+    /// Remove queued input events in arrival order and return how many
+    /// were copied. Events beyond `out` stay queued. Call this after
+    /// `wait` or `poll` reports a redraw, and also after `Close` to read
+    /// events queued before the close, including Escape. Dropped events
+    /// and resets under queue pressure are counted by `dropped_input`.
+    #[cfg(feature = "input")]
+    pub fn drain_input(&mut self, out: &mut [InputEvent]) -> usize {
+        self.0.drain_input(out)
+    }
+
+    #[cfg(feature = "input")]
+    pub fn dropped_input(&self) -> u32 {
+        self.0.dropped_input()
     }
 
     /// Request one callback before presenting the next frame.
@@ -111,6 +138,8 @@ pub fn run(
 ) -> DrawResult {
     with_window::<3, _>(title, size, |window, renderer| {
         let mut scene = Scene::default();
+        #[cfg(feature = "input")]
+        let mut events = [InputEvent::PointerLeave; INPUT_QUEUE_CAPACITY];
         #[cfg(not(feature = "vulkan"))]
         let name = renderer.name();
         while let Event::Redraw {
@@ -118,12 +147,16 @@ pub fn run(
             space_pressed,
         } = window.wait()?
         {
+            #[cfg(feature = "input")]
+            let count = window.drain_input(&mut events);
             #[cfg(feature = "vulkan")]
             let name = renderer.name();
             let frame = Frame {
                 size: size.map(|n| n as f32),
                 space_pressed,
                 renderer: name,
+                #[cfg(feature = "input")]
+                events: &events[..count],
             };
             scene.reset();
             match paint(frame, &mut scene)? {

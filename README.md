@@ -11,9 +11,10 @@ Use Forge with a Rust 2024 toolchain and the development libraries listed above.
 ```sh
 forge run --release --example panel
 forge run --release --example prism
+forge run --release --features input --example editor
 ```
 
-[Panel](examples/panel.rs) draws a switch and waits for input. [Prism](examples/prism.rs) combines a rotating mesh with a 2D background and controls. Space toggles the switch or pauses the animation. Escape exits.
+[Panel](examples/panel.rs) draws a switch and waits for input. [Prism](examples/prism.rs) combines a rotating mesh with a 2D background and controls. Space toggles the switch or pauses the animation. Escape exits. [Editor](examples/editor.rs) keeps shapes in a retained batch and edits them with the pointer and keyboard. Drag a shape to move it, click empty space to deselect, right-click or press R to cycle color, scroll or use arrow keys to resize and move, Tab cycles the selection, Enter duplicates, Delete removes.
 
 ## Vulkan
 
@@ -22,7 +23,7 @@ forge run --locked --release --features vulkan --example prism
 forge run --locked --release --features vulkan --example panel
 ```
 
-Both builds use the same scene, camera, input and Wayland event loop. The Vulkan backend targets 64-bit Linux with a graphics queue that can present to Wayland. It selects the first compatible device in loader order. It needs a UNORM surface format, D16 depth and coherent host-visible memory for vertex uploads. The renderer prefers mailbox presentation with one image above the surface minimum when available. FIFO is the fallback. The compositor schedules animation through frame callbacks.
+Both builds use the same scene, camera and Wayland event loop. The Vulkan backend targets 64-bit Linux with a graphics queue that can present to Wayland. It selects the first compatible device in loader order. It needs a UNORM surface format, D16 depth and coherent host-visible memory for vertex uploads. The renderer prefers mailbox presentation with one image above the surface minimum when available. FIFO is the fallback. The compositor schedules animation through frame callbacks.
 
 Each swapchain image owns a mapped vertex buffer, a command buffer and synchronization objects. Risco uploads a retained batch in full the first time each image uses it, or when the buffer or batch offset changes. Each image tracks the revision it received. Risco skips unchanged batches and keeps the last two distinct edit ranges. It combines overlapping ranges and copies distant edits separately. An image that misses more history gets a full upload.
 
@@ -227,6 +228,14 @@ fn main() -> DrawResult {
 For animation, call `window.request_frame()?` before presenting. For an external event loop, `window.poll()?` returns `Event::Idle` when there is no work. This method needs a Wayland client library with `wl_display_dispatch_timeout`. Avoid spinning on idle. Escape closes the window and Space sets `space_pressed`. Propagate presentation errors and reopen the window before retrying.
 
 Flat layers use pixel coordinates with positive Y down. World layers share one camera and depth buffer, with positive Y up and a view toward negative Z. `Camera::new(distance, pitch_degrees)` takes world units and degrees. It rejects a zero or negative distance and any non-finite value with `InvalidCamera`. Presenting a nonempty world layer checks the camera in both backends and fails with `InvalidCamera` before presentation. Flat-only frames do not consult the camera. `RotationY::radians` takes radians. `RotationY::degrees` takes degrees. Use `scene.composition()` for the default order of background, world and overlay.
+
+## Pointer and keyboard input
+
+Enable `input` for pointer motion, buttons, scrolling, physical keys and focus events. [Editor](examples/editor.rs) reads `frame.events` on each redraw. The manual loop calls `window.drain_input(&mut events)` until the queue is empty. You can drain remaining events after `Close`. Escape closes the window and Space sets `space_pressed` in both builds.
+
+Coordinates are surface-local pixels with positive Y down. `Key` holds Linux evdev codes. The Wayland seat uses version 1. Risco does not interpret keymaps, modifiers, keyboard repeat settings or axis frames. Input waits for any outstanding frame callback.
+
+The queue holds 64 events and coalesces consecutive motion. Under pressure it drops motion and scroll first. If a key or button transition cannot fit, the queue resets. Holding more than 32 keys or 32 buttons also generates `InputEvent::Reset`. Cancel active drags and clear held input on reset. `window.dropped_input()` counts drops and resets. Focus loss normally emits releases before the leave event.
 
 ## Compare CPU rotation
 

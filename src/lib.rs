@@ -8,6 +8,8 @@
 mod linux;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 pub use linux::{Control, Event, Frame, Renderer, Window, run, with_window};
+#[cfg(all(target_os = "linux", feature = "input"))]
+pub use linux::{INPUT_QUEUE_CAPACITY, InputEvent, Key, PointerAxis, PointerButton};
 
 use std::{
     num::{NonZeroU32, NonZeroUsize},

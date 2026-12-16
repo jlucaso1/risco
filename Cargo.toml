@@ -7,6 +7,7 @@ edition = "2024"
 default = ["wayland"]
 wayland = []
 text = []
+input = ["wayland"]
 vulkan = ["wayland"]
 vulkan-probe = []
 
@@ -18,6 +19,10 @@ required-features = ["wayland"]
 [[example]]
 name = "panel"
 required-features = ["wayland"]
+
+[[example]]
+name = "editor"
+required-features = ["wayland", "input"]
 
 [[example]]
 name = "rotate"
