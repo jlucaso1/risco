@@ -225,3 +225,5 @@ fn animation_uses_callbacks_and_propagates_paint_errors() {
     assert_eq!(result, Err(crate::Error::InvalidHandle));
     assert_eq!(calls, 3);
 }
+
+mod grid;
