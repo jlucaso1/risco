@@ -222,21 +222,36 @@ fn cubic_at(p0: Pt, p1: Pt, p2: Pt, p3: Pt, t: f64) -> Pt {
         .add(p3.scale(t * t * t))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct RingPoint {
+    core: Pt,
+    outer: Pt,
+}
+
 /// Fan from a centre to a boundary, plus the feather ring outside it.
 struct FanRing<'a> {
     batch: &'a mut Batch,
     centre: Vertex,
-    first: Option<(Pt, Pt)>,
-    prev: Option<(Pt, Pt)>,
+    first: Option<RingPoint>,
+    prev: Option<RingPoint>,
+    // Converted vertices for `prev`, filled on the first segment that
+    // uses the point so each boundary point converts once, not once
+    // per adjacent segment.
+    prev_v: Option<(Vertex, Vertex)>,
 }
 
 impl FanRing<'_> {
-    fn segment(&mut self, a: (Pt, Pt), b: (Pt, Pt)) -> DrawResult {
+    fn convert(&self, point: RingPoint) -> DrawResult<(Vertex, Vertex)> {
         let color = self.centre.color;
-        let inner_a = vertex(a.0, color, 1.)?;
-        let inner_b = vertex(b.0, color, 1.)?;
-        let outer_a = vertex(a.1, color, 0.)?;
-        let outer_b = vertex(b.1, color, 0.)?;
+        Ok((
+            vertex(point.core, color, 1.)?,
+            vertex(point.outer, color, 0.)?,
+        ))
+    }
+
+    fn segment(&mut self, a: (Vertex, Vertex), b: (Vertex, Vertex)) -> DrawResult {
+        let (inner_a, outer_a) = a;
+        let (inner_b, outer_b) = b;
         self.batch.triangles(&[
             [self.centre, inner_a, inner_b],
             [inner_a, inner_b, outer_b],
@@ -245,12 +260,22 @@ impl FanRing<'_> {
     }
 
     fn feed(&mut self, core: Pt, outer: Pt) -> DrawResult {
-        let point = (core, outer);
+        let point = RingPoint { core, outer };
         if self.prev == Some(point) {
             return Ok(());
         }
         if let Some(prev) = self.prev {
-            self.segment(prev, point)?;
+            let prev_v = match self.prev_v {
+                Some(vertices) => vertices,
+                None => {
+                    let vertices = self.convert(prev)?;
+                    self.prev_v = Some(vertices);
+                    vertices
+                }
+            };
+            let point_v = self.convert(point)?;
+            self.segment(prev_v, point_v)?;
+            self.prev_v = Some(point_v);
         }
         if self.first.is_none() {
             self.first = Some(point);
@@ -263,7 +288,12 @@ impl FanRing<'_> {
         if let (Some(first), Some(prev)) = (self.first, self.prev)
             && first != prev
         {
-            return self.segment(prev, first);
+            let prev_v = match self.prev_v {
+                Some(vertices) => vertices,
+                None => self.convert(prev)?,
+            };
+            let first_v = self.convert(first)?;
+            return self.segment(prev_v, first_v);
         }
         Ok(())
     }
@@ -291,10 +321,12 @@ fn emit_filled_circle(
         centre: vertex(centre, color, core_scale)?,
         first: None,
         prev: None,
+        prev_v: None,
     };
     for k in 0..segments {
         let angle = TAU * k as f64 / segments as f64;
-        let direction = Pt::new(angle.cos(), angle.sin());
+        let (sin, cos) = angle.sin_cos();
+        let direction = Pt::new(cos, sin);
         ring.feed(
             centre.add(direction.scale(core_radius)),
             centre.add(direction.scale(outer_radius)),
@@ -333,6 +365,7 @@ fn emit_filled_rounded_rect(
         centre: vertex(centre, color, core_scale)?,
         first: None,
         prev: None,
+        prev_v: None,
     };
 
     let feed = |ring: &mut FanRing<'_>, core: Pt, normal: Pt| -> DrawResult {
@@ -363,7 +396,8 @@ fn emit_filled_rounded_rect(
         };
         for step in 1..=last_step {
             let angle = start_angle + (PI / 2.) * step as f64 / segments as f64;
-            let normal = Pt::new(angle.cos(), angle.sin());
+            let (sin, cos) = angle.sin_cos();
+            let normal = Pt::new(cos, sin);
             feed(
                 &mut ring,
                 corner_centre.add(normal.scale(core_radius)),
@@ -495,10 +529,11 @@ impl<'a> Stroke<'a> {
     fn emit_cap(&mut self, centre: Pt, dir: Pt, start: bool) -> DrawResult {
         let left = dir.perp();
         let direction = |angle: f64| {
+            let (sin, cos) = angle.sin_cos();
             if start {
-                left.scale(angle.cos()).sub(dir.scale(angle.sin()))
+                left.scale(cos).sub(dir.scale(sin))
             } else {
-                left.scale(-angle.cos()).add(dir.scale(angle.sin()))
+                left.scale(-cos).add(dir.scale(sin))
             }
         };
         let mut dir0 = direction(PI * 0 as f64 / self.caps as f64);
