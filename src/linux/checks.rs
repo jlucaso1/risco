@@ -227,3 +227,68 @@ fn animation_uses_callbacks_and_propagates_paint_errors() {
 }
 
 mod grid;
+
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn offscreen_matches_gpu_flat_rendering() -> DrawResult {
+    use crate::{Batch, Camera, Composition, Layer, Offscreen};
+    Connection::with_window(c"Offscreen differential", [64, 48], |window| {
+        let gpu = Gpu::open(window)?;
+        #[cfg(feature = "vulkan")]
+        let mut gpu = gpu;
+        let vertex = |x, y, z, color| Vertex::new([x, y, z], color);
+        let mut flat = Batch::default();
+        flat.triangle([
+            vertex(2., 2., 0., [255, 0, 0, 255]),
+            vertex(30., 2., 0., [0, 255, 0, 255]),
+            vertex(2., 22., 0., [0, 0, 255, 255]),
+        ])?;
+        flat.rect(10., 8., 20., 12., [255, 255, 0, 128])?;
+        flat.triangle([
+            vertex(34., 26., 0., [255, 255, 0, 255]),
+            vertex(46., 6., 0., [0, 255, 255, 255]),
+            vertex(58., 26., 0., [255, 0, 255, 255]),
+        ])?;
+        // Translucent quad. Its shared diagonal must blend once.
+        flat.rect(36., 30., 20., 14., [255, 0, 255, 160])?;
+        flat.triangle([
+            vertex(4., 28., 0., [255, 128, 0, 255]),
+            vertex(28., 28., 2., [255, 128, 0, 255]),
+            vertex(4., 44., 0., [255, 128, 0, 255]),
+        ])?;
+        let composition = Composition {
+            clear: [10, 20, 30, 255],
+            camera: Camera::default(),
+            layers: [Layer::Flat(&flat)],
+        };
+        window.request_frame()?;
+        let gpu_pixels = gpu.render_pixels(&composition)?;
+        let [w, h] = window.size();
+        let mut cpu = Offscreen::new(w as u32, h as u32)?;
+        cpu.draw_composition(&composition)?;
+        assert_eq!(gpu_pixels.len(), cpu.pixels().len());
+        // GPU readback starts at the bottom. Vulkan readback forces opaque alpha.
+        let stride = w as usize * 4;
+        let rows = gpu_pixels
+            .rchunks_exact(stride)
+            .zip(cpu.pixels().chunks_exact(stride));
+        for (y, (gpu, cpu)) in rows.enumerate() {
+            for (x, (actual, expected)) in gpu
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(cpu.as_chunks::<4>().0)
+                .enumerate()
+            {
+                assert!(
+                    actual[..3]
+                        .iter()
+                        .zip(expected)
+                        .all(|(&a, &b)| a.abs_diff(b) <= 1),
+                    "GPU {actual:?} and CPU {expected:?} differ at ({x},{y})"
+                );
+            }
+        }
+        Ok(())
+    })
+}

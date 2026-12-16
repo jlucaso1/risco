@@ -18,6 +18,8 @@ mod canvas;
 pub use canvas::{Canvas, Mark, Point, Rect, RectId, Size, Transform2D, Transformed};
 mod error;
 pub use error::Error;
+mod offscreen;
+pub use offscreen::Offscreen;
 
 pub type DrawResult<T = ()> = Result<T, Error>;
 

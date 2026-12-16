@@ -1,0 +1,597 @@
+use crate::{Batch, Color, Composition, DrawResult, Error, Layer, Vertex};
+
+/// A reusable RGBA8 image that draws flat batches on the CPU.
+///
+/// Rows run from the top of the image. Each pixel is four bytes in red,
+/// green, blue, alpha order. The width and height stay fixed until
+/// [`Offscreen::resize`] succeeds, and drawing never allocates.
+pub struct Offscreen {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+fn checked_bytes(width: u32, height: u32) -> DrawResult<usize> {
+    if width == 0 || height == 0 {
+        return Err(Error::InvalidSize);
+    }
+    let bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(Error::CapacityOverflow)?;
+    if bytes > isize::MAX as usize {
+        return Err(Error::CapacityOverflow);
+    }
+    Ok(bytes)
+}
+
+fn allocate(bytes: usize) -> DrawResult<Vec<u8>> {
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(bytes)
+        .map_err(|_| Error::OutOfMemory)?;
+    pixels.resize(bytes, 0);
+    Ok(pixels)
+}
+
+impl Offscreen {
+    /// Create a zero filled target. Zero sizes return
+    /// [`Error::InvalidSize`]. Sizes whose byte count overflows return
+    /// [`Error::CapacityOverflow`] before any allocation is attempted.
+    pub fn new(width: u32, height: u32) -> DrawResult<Self> {
+        let pixels = allocate(checked_bytes(width, height)?)?;
+        Ok(Self {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The RGBA8 bytes, top row first.
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    /// One pixel by coordinates with the origin at the top left.
+    pub fn pixel(&self, x: u32, y: u32) -> Option<Color> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let index = (y as usize)
+            .checked_mul(self.width as usize)?
+            .checked_add(x as usize)?
+            .checked_mul(4)?;
+        let pixel = self.pixels.get(index..index + 4)?;
+        Some([pixel[0], pixel[1], pixel[2], pixel[3]])
+    }
+
+    /// Replace the size and clear to zero, including at the same size.
+    /// Storage is reused when its capacity already fits the new size.
+    /// Growth reserves fallibly before anything changes, so on failure
+    /// the previous size and pixels stay in place.
+    pub fn resize(&mut self, width: u32, height: u32) -> DrawResult {
+        let bytes = checked_bytes(width, height)?;
+        if bytes > self.pixels.capacity() {
+            self.pixels
+                .try_reserve_exact(bytes - self.pixels.len())
+                .map_err(|_| Error::OutOfMemory)?;
+        }
+        self.pixels.clear();
+        self.pixels.resize(bytes, 0);
+        self.width = width;
+        self.height = height;
+        Ok(())
+    }
+
+    /// Fill every pixel with one color.
+    pub fn clear(&mut self, color: Color) {
+        for pixel in self.pixels.as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&color);
+        }
+    }
+
+    /// Draw one batch with the flat GPU semantics described below.
+    ///
+    /// Coordinates are pixel space with positive Y down, matching the
+    /// flat projection of both backends. A pixel is covered when its
+    /// center lies inside a triangle. Centers on an edge follow the
+    /// top-left rule, so the two triangles of a quad never draw the
+    /// shared diagonal twice. Colors interpolate across the triangle
+    /// and then blend as `src * src_alpha + dst * (1 - src_alpha)` for
+    /// every channel, including alpha. That is the blend state both
+    /// backends use for flat layers.
+    ///
+    /// The Z coordinate clips against the flat projection range, so
+    /// vertices need Z in [-1, 1] to draw in full. Triangles touching
+    /// a non-finite coordinate draw nothing. Fully offscreen geometry
+    /// draws nothing and costs no per-pixel work.
+    pub fn draw_batch(&mut self, batch: &Batch) {
+        for tri in batch.vertices().as_chunks::<3>().0 {
+            self.draw_triangle(tri);
+        }
+    }
+
+    /// Clear to the composition color, then draw each flat layer in
+    /// array order.
+    ///
+    /// A world layer with vertices returns
+    /// [`Error::UnsupportedLayer`] without touching the target. The
+    /// CPU path skips empty world layers.
+    pub fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
+        for layer in &scene.layers {
+            match layer {
+                Layer::Flat(_) | Layer::Empty => {}
+                Layer::World(batch) if batch.vertices().is_empty() => {}
+                Layer::World(_) => return Err(Error::UnsupportedLayer),
+            }
+        }
+        self.clear(scene.clear);
+        for layer in &scene.layers {
+            if let Layer::Flat(batch) = layer {
+                self.draw_batch(batch);
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_triangle(&mut self, tri: &[Vertex; 3]) {
+        let mut nodes = [Node::default(); 3];
+        for (node, vertex) in nodes.iter_mut().zip(tri.iter()) {
+            let [x, y, z] = vertex.position;
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                return;
+            }
+            *node = Node {
+                x: f64::from(x),
+                y: f64::from(y),
+                z: f64::from(z),
+                color: vertex.color.map(|c| f32::from(c) / 255.),
+            };
+        }
+        // The common case keeps every Z in range and rasterizes in
+        // place. Only a triangle that crosses a plane pays for clipping,
+        // and only against the planes it actually crosses. A clipped
+        // triangle has at most five vertices, so fixed stack arrays keep
+        // the draw free of allocations.
+        let below = nodes.iter().any(|node| node.z < -1.);
+        let above = nodes.iter().any(|node| node.z > 1.);
+        if !below && !above {
+            self.rasterize(&nodes);
+            return;
+        }
+        let mut first = [Node::default(); 8];
+        first[..3].copy_from_slice(&nodes);
+        let mut second = [Node::default(); 8];
+        if below && above {
+            let kept = clip_z(&first[..3], -1., true, &mut second);
+            let count = clip_z(&second[..kept], 1., false, &mut first);
+            self.rasterize_polygon(&first[..count]);
+        } else if below {
+            let kept = clip_z(&first[..3], -1., true, &mut second);
+            self.rasterize_polygon(&second[..kept]);
+        } else {
+            let kept = clip_z(&first[..3], 1., false, &mut second);
+            self.rasterize_polygon(&second[..kept]);
+        }
+    }
+
+    fn rasterize_polygon(&mut self, polygon: &[Node]) {
+        for i in 1..polygon.len().saturating_sub(1) {
+            self.rasterize(&[polygon[0], polygon[i], polygon[i + 1]]);
+        }
+    }
+
+    fn rasterize(&mut self, tri: &[Node; 3]) {
+        let area = edge(tri[0], tri[1], tri[2].x, tri[2].y);
+        if area == 0. {
+            return;
+        }
+        let mut order = [0, 1, 2];
+        if area < 0. {
+            order.swap(1, 2);
+        }
+        let area = area.abs();
+        let (v0, v1, v2) = (&tri[order[0]], &tri[order[1]], &tri[order[2]]);
+        let width = f64::from(self.width);
+        let height = f64::from(self.height);
+        let min_x = v0.x.min(v1.x).min(v2.x);
+        let max_x = v0.x.max(v1.x).max(v2.x);
+        let min_y = v0.y.min(v1.y).min(v2.y);
+        let max_y = v0.y.max(v1.y).max(v2.y);
+        let x_start = min_x.floor().clamp(0., width) as u32;
+        let x_end = max_x.ceil().clamp(0., width) as u32;
+        let y_start = min_y.floor().clamp(0., height) as u32;
+        let y_end = max_y.ceil().clamp(0., height) as u32;
+        if x_start >= x_end || y_start >= y_end {
+            return;
+        }
+        let top_left = [
+            is_top_left(*v1, *v2),
+            is_top_left(*v2, *v0),
+            is_top_left(*v0, *v1),
+        ];
+        for y in y_start..y_end {
+            let py = f64::from(y) + 0.5;
+            for x in x_start..x_end {
+                let px = f64::from(x) + 0.5;
+                let w0 = edge(*v1, *v2, px, py);
+                let w1 = edge(*v2, *v0, px, py);
+                let w2 = edge(*v0, *v1, px, py);
+                let inside = (w0 > 0. || (w0 == 0. && top_left[0]))
+                    && (w1 > 0. || (w1 == 0. && top_left[1]))
+                    && (w2 > 0. || (w2 == 0. && top_left[2]));
+                if !inside {
+                    continue;
+                }
+                let weights = [w0 / area, w1 / area, w2 / area];
+                let mut src = [0.; 4];
+                for (weight, node) in weights.iter().zip([v0, v1, v2]) {
+                    for (channel, value) in src.iter_mut().zip(node.color) {
+                        *channel += weight * f64::from(value);
+                    }
+                }
+                let alpha = src[3];
+                let rest = 1. - alpha;
+                let index = (y as usize * self.width as usize + x as usize) * 4;
+                for (channel, value) in src.iter().enumerate() {
+                    let dst = f64::from(self.pixels[index + channel]) / 255.;
+                    let blended = (value * alpha + dst * rest).clamp(0., 1.);
+                    self.pixels[index + channel] = (blended * 255.).round() as u8;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Node {
+    x: f64,
+    y: f64,
+    z: f64,
+    color: [f32; 4],
+}
+
+#[inline]
+fn edge(a: Node, b: Node, px: f64, py: f64) -> f64 {
+    (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x)
+}
+
+/// In the positive winding used by the rasterizer, top and left edges
+/// are the ones that include boundary centers. The opposite direction
+/// excludes them, which keeps shared edges drawn exactly once.
+#[inline]
+fn is_top_left(a: Node, b: Node) -> bool {
+    let dy = b.y - a.y;
+    dy < 0. || (dy == 0. && b.x > a.x)
+}
+
+fn clip_z(input: &[Node], plane: f64, above: bool, out: &mut [Node; 8]) -> usize {
+    let distance = |node: &Node| {
+        if above {
+            node.z - plane
+        } else {
+            plane - node.z
+        }
+    };
+    let mut count = 0;
+    for i in 0..input.len() {
+        let current = input[i];
+        let previous = input[(i + input.len() - 1) % input.len()];
+        let (dc, dp) = (distance(&current), distance(&previous));
+        if dc >= 0. {
+            if dp < 0. {
+                out[count] = crossing(previous, current, dp, dc);
+                count += 1;
+            }
+            out[count] = current;
+            count += 1;
+        } else if dp >= 0. {
+            out[count] = crossing(previous, current, dp, dc);
+            count += 1;
+        }
+    }
+    count
+}
+
+fn crossing(previous: Node, current: Node, dp: f64, dc: f64) -> Node {
+    let t = dp / (dp - dc);
+    let mix = |a: f64, b: f64| a + t * (b - a);
+    Node {
+        x: mix(previous.x, current.x),
+        y: mix(previous.y, current.y),
+        z: mix(previous.z, current.z),
+        color: std::array::from_fn(|i| {
+            previous.color[i] + (t as f32) * (current.color[i] - previous.color[i])
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Camera, Scene, Vertex};
+
+    fn target(width: u32, height: u32, clear: Color) -> Offscreen {
+        let mut offscreen = Offscreen::new(width, height).unwrap();
+        offscreen.clear(clear);
+        offscreen
+    }
+
+    fn assert_close(got: Color, want: [i32; 4]) {
+        for (have, expected) in got.iter().zip(want) {
+            assert!(
+                i32::from(*have).abs_diff(expected) <= 1,
+                "got {got:?}, expected about {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_sizes_fail_before_allocation() {
+        assert_eq!(Offscreen::new(0, 4).err(), Some(Error::InvalidSize));
+        assert_eq!(Offscreen::new(4, 0).err(), Some(Error::InvalidSize));
+        // The byte count overflows usize and also exceeds isize::MAX.
+        assert_eq!(
+            Offscreen::new(u32::MAX, u32::MAX).err(),
+            Some(Error::CapacityOverflow)
+        );
+        assert_eq!(
+            Offscreen::new(u32::MAX, 0x4000_0001).err(),
+            Some(Error::CapacityOverflow)
+        );
+        let mut offscreen = target(2, 2, [1, 2, 3, 4]);
+        assert_eq!(offscreen.resize(0, 2), Err(Error::InvalidSize));
+        assert_eq!(
+            offscreen.resize(u32::MAX, u32::MAX),
+            Err(Error::CapacityOverflow)
+        );
+        assert_eq!((offscreen.width(), offscreen.height()), (2, 2));
+        assert_eq!(offscreen.pixel(1, 1), Some([1, 2, 3, 4]));
+        offscreen.resize(1, 3).unwrap();
+        assert_eq!((offscreen.width(), offscreen.height()), (1, 3));
+        assert_eq!(offscreen.pixels(), &[0; 12]);
+        assert_eq!(offscreen.pixel(1, 0), None);
+        assert_eq!(offscreen.pixel(0, 3), None);
+    }
+
+    #[test]
+    fn resize_always_zeroes_and_reuses_capacity_when_it_fits() {
+        let mut offscreen = target(4, 4, [9; 4]);
+        let ptr = offscreen.pixels().as_ptr();
+        // Same size still clears, per the resize contract.
+        offscreen.resize(4, 4).unwrap();
+        assert_eq!(offscreen.pixels(), &[0; 64]);
+        assert_eq!(offscreen.pixels().as_ptr(), ptr);
+        // Shrink, then grow back within the kept capacity. No realloc.
+        offscreen.clear([7; 4]);
+        offscreen.resize(2, 2).unwrap();
+        assert_eq!(offscreen.pixels(), &[0; 16]);
+        assert_eq!(offscreen.pixels().as_ptr(), ptr);
+        offscreen.clear([5; 4]);
+        offscreen.resize(8, 2).unwrap();
+        assert_eq!(offscreen.pixels().len(), 64);
+        assert!(offscreen.pixels().iter().all(|&b| b == 0));
+        assert_eq!(offscreen.pixels().as_ptr(), ptr);
+        // Equal byte count at different dimensions also reuses storage.
+        offscreen.clear([3; 4]);
+        offscreen.resize(2, 8).unwrap();
+        assert_eq!((offscreen.width(), offscreen.height()), (2, 8));
+        assert!(offscreen.pixels().iter().all(|&b| b == 0));
+        assert_eq!(offscreen.pixels().as_ptr(), ptr);
+        // A failed grow keeps the old size, pixels and storage.
+        offscreen.clear([4; 4]);
+        assert_eq!(
+            offscreen.resize(u32::MAX, u32::MAX),
+            Err(Error::CapacityOverflow)
+        );
+        assert_eq!((offscreen.width(), offscreen.height()), (2, 8));
+        assert_eq!(offscreen.pixel(0, 0), Some([4; 4]));
+        assert_eq!(offscreen.pixels().as_ptr(), ptr);
+    }
+
+    #[test]
+    fn rectangles_cover_pixel_centers_in_top_left_coordinates() {
+        let mut batch = Batch::default();
+        batch.rect(1., 1., 2., 2., [255, 0, 0, 255]).unwrap();
+        let mut offscreen = target(4, 4, [0, 0, 255, 255]);
+        offscreen.draw_batch(&batch);
+        for y in 0..4 {
+            for x in 0..4 {
+                let want = if (1..3).contains(&x) && (1..3).contains(&y) {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                };
+                assert_eq!(offscreen.pixel(x, y), Some(want), "at ({x}, {y})");
+            }
+        }
+        // A rectangle that ends between centers covers only the first pixel.
+        let mut batch = Batch::default();
+        batch.rect(0.25, 0.25, 1., 1., [255; 4]).unwrap();
+        let mut offscreen = target(3, 3, [0; 4]);
+        offscreen.draw_batch(&batch);
+        assert_eq!(offscreen.pixel(0, 0), Some([255; 4]));
+        assert_eq!(offscreen.pixel(1, 0), Some([0; 4]));
+        assert_eq!(offscreen.pixel(0, 1), Some([0; 4]));
+    }
+
+    #[test]
+    fn translucent_quad_blends_once_like_the_gpu_fixture() {
+        // The GPU checks expect [128, 127, 0] here within one step. The
+        // diagonal passes through pixel centers, so a second blend on
+        // the shared edge would move the red channel far past that.
+        let mut scene = Scene {
+            clear: [0, 255, 0, 255],
+            ..Scene::default()
+        };
+        scene
+            .background
+            .rect(0., 0., 8., 8., [255, 0, 0, 128])
+            .unwrap();
+        let mut offscreen = Offscreen::new(8, 8).unwrap();
+        offscreen
+            .draw_composition(&Composition {
+                clear: scene.clear,
+                camera: Camera::default(),
+                layers: [Layer::Flat(&scene.background)],
+            })
+            .unwrap();
+        for pixel in offscreen.pixels().as_chunks::<4>().0 {
+            assert_eq!(pixel, &[128, 127, 0, 191]);
+        }
+    }
+
+    #[test]
+    fn vertex_colors_interpolate_to_the_barycentric_average() {
+        let vertex = |x, y, color| Vertex::new([x, y, 0.], color);
+        let mut batch = Batch::default();
+        batch
+            .triangle([
+                vertex(0., 0., [255, 0, 0, 255]),
+                vertex(9., 0., [0, 255, 0, 255]),
+                vertex(0., 9., [0, 0, 255, 255]),
+            ])
+            .unwrap();
+        let mut offscreen = target(9, 9, [9; 4]);
+        offscreen.draw_batch(&batch);
+        // Center (2.5, 2.5) has weights 4/9, 5/18, 5/18.
+        assert_close(offscreen.pixel(2, 2).unwrap(), [113, 71, 71, 255]);
+        // Center (0.5, 0.5) sits close to the red vertex.
+        assert_close(offscreen.pixel(0, 0).unwrap(), [227, 14, 14, 255]);
+        assert_eq!(offscreen.pixel(8, 8), Some([9; 4]));
+    }
+
+    #[test]
+    fn draw_order_and_layers_follow_the_composition() {
+        let mut red = Batch::default();
+        red.rect(0., 0., 4., 2., [255, 0, 0, 255]).unwrap();
+        let mut blue = Batch::default();
+        blue.rect(2., 0., 2., 2., [0, 0, 255, 128]).unwrap();
+        let mut offscreen = Offscreen::new(4, 2).unwrap();
+        offscreen
+            .draw_composition(&Composition {
+                clear: [0, 255, 0, 255],
+                camera: Camera::default(),
+                layers: [Layer::Empty, Layer::Flat(&red), Layer::Flat(&blue)],
+            })
+            .unwrap();
+        assert_eq!(offscreen.pixel(0, 0), Some([255, 0, 0, 255]));
+        assert_close(offscreen.pixel(3, 1).unwrap(), [127, 0, 128, 191]);
+        // Reversing the layers reverses which color lands on top.
+        offscreen
+            .draw_composition(&Composition {
+                clear: [0, 255, 0, 255],
+                camera: Camera::default(),
+                layers: [Layer::Flat(&blue), Layer::Flat(&red)],
+            })
+            .unwrap();
+        assert_eq!(offscreen.pixel(3, 1), Some([255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn nonempty_world_is_rejected_without_touching_pixels() {
+        let flat = Batch::default();
+        let mut world = Batch::default();
+        world
+            .triangle([Vertex::new([0., 0., 0.], [255; 4]); 3])
+            .unwrap();
+        let mut offscreen = target(2, 2, [7, 8, 9, 255]);
+        let before = offscreen.pixels().to_vec();
+        let rejected = offscreen.draw_composition(&Composition {
+            clear: [255; 4],
+            camera: Camera::default(),
+            layers: [Layer::Flat(&flat), Layer::World(&world)],
+        });
+        assert_eq!(rejected, Err(Error::UnsupportedLayer));
+        assert_eq!(offscreen.pixels(), before.as_slice());
+        // An empty world layer draws nothing on either backend.
+        let empty = Batch::default();
+        offscreen
+            .draw_composition(&Composition {
+                clear: [1, 2, 3, 255],
+                camera: Camera::default(),
+                layers: [Layer::World(&empty)],
+            })
+            .unwrap();
+        assert_eq!(offscreen.pixel(0, 0), Some([1, 2, 3, 255]));
+    }
+
+    #[test]
+    fn clipping_covers_bounds_hostile_coordinates_and_the_z_range() {
+        let mut batch = Batch::default();
+        batch.rect(-2., -2., 3., 3., [255, 0, 0, 255]).unwrap();
+        let mut offscreen = target(3, 3, [0; 4]);
+        offscreen.draw_batch(&batch);
+        assert_eq!(offscreen.pixel(0, 0), Some([255, 0, 0, 255]));
+        assert_eq!(offscreen.pixel(1, 0), Some([0; 4]));
+        assert_eq!(offscreen.pixel(0, 1), Some([0; 4]));
+
+        let vertex = |x, y, z, color| Vertex::new([x, y, z], color);
+        let mut hostile = Batch::default();
+        hostile
+            .triangle([
+                vertex(-1e30, -1e30, 0., [0, 255, 0, 255]),
+                vertex(1e30, -1e30, 0., [0, 255, 0, 255]),
+                vertex(0., 1e30, 0., [0, 255, 0, 255]),
+            ])
+            .unwrap();
+        hostile
+            .triangle([
+                vertex(f32::NAN, 0., 0., [255; 4]),
+                vertex(3., 0., 0., [255; 4]),
+                vertex(0., 3., 0., [255; 4]),
+            ])
+            .unwrap();
+        hostile
+            .triangle([
+                vertex(f32::INFINITY, 0., 0., [255; 4]),
+                vertex(3., 0., 0., [255; 4]),
+                vertex(0., 3., 0., [255; 4]),
+            ])
+            .unwrap();
+        // Collinear vertices cover no pixel centers.
+        hostile
+            .triangle([
+                vertex(0., 0., 0., [255; 4]),
+                vertex(1., 1., 0., [255; 4]),
+                vertex(2., 2., 0., [255; 4]),
+            ])
+            .unwrap();
+        offscreen.draw_batch(&hostile);
+        for pixel in offscreen.pixels().as_chunks::<4>().0 {
+            assert_eq!(pixel, &[0, 255, 0, 255]);
+        }
+
+        // Z outside the flat range clips, as the ortho projection does.
+        let mut slanted = Batch::default();
+        slanted
+            .triangle([
+                vertex(0., 0., 0., [255, 0, 0, 255]),
+                vertex(4., 0., 2., [255, 0, 0, 255]),
+                vertex(0., 2., 0., [255, 0, 0, 255]),
+            ])
+            .unwrap();
+        // A full triangle beyond the Z range draws nothing.
+        slanted
+            .triangle([
+                vertex(0., 0., 2., [255; 4]),
+                vertex(2., 0., 2., [255; 4]),
+                vertex(0., 2., 2., [255; 4]),
+            ])
+            .unwrap();
+        let mut offscreen = target(2, 2, [0; 4]);
+        offscreen.draw_batch(&slanted);
+        assert_eq!(offscreen.pixel(0, 0), Some([255, 0, 0, 255]));
+        assert_eq!(offscreen.pixel(1, 0), Some([255, 0, 0, 255]));
+        assert_eq!(offscreen.pixel(0, 1), Some([255, 0, 0, 255]));
+        assert_eq!(offscreen.pixel(1, 1), Some([0; 4]));
+    }
+}

@@ -4,6 +4,8 @@ pub enum Error {
     CapacityOverflow,
     OutOfMemory,
     InvalidHandle,
+    InvalidSize,
+    UnsupportedLayer,
     InvalidWindow,
     WaylandUnavailable,
     MissingProtocol,

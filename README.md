@@ -81,6 +81,30 @@ The callback returns `DrawResult<Control>`. Return `Ok(Control::Animate)` for an
 
 A batch stores triangles with per-vertex RGBA bytes. Two triangles form each quad or rectangle. For a known count, call `batch.reserve_triangles(count)?` before drawing. For a fixed mesh, prepare an array once and use `batch.triangles(&faces)?`. The batch owns its copy. Each batch and the combined Vulkan vertex stream must fit a 32-bit unsigned vertex count. OpenGL accepts at most a signed 32-bit count per batch.
 
+## Draw offscreen
+
+`Offscreen` renders flat batches into reusable RGBA8 memory on the CPU, with no display or driver needed. Rows run from the top. Drawing allocates nothing and reuses the buffer across calls.
+
+```rust
+use risco::{Batch, DrawResult, Offscreen, Rect};
+
+fn main() -> DrawResult {
+    let mut chart = Batch::default();
+    chart.canvas().rect(Rect::new(0., 0., 32., 32.), [87, 248, 206, 255])?;
+    let mut target = Offscreen::new(64, 48)?;
+    target.clear([9, 16, 33, 255]);
+    target.draw_batch(&chart);
+    assert_eq!(target.pixel(0, 0), Some([87, 248, 206, 255]));
+    Ok(())
+}
+```
+
+Coverage follows pixel centers and the top-left rule. Vertex colors interpolate, and blending is `src * src_alpha + dst * (1 - src_alpha)` on every channel, including alpha. Z clips to [-1, 1] and triangles with a non-finite coordinate draw nothing.
+
+`draw_composition` clears to the composition color, then draws flat layers in order. A nonempty world layer returns `Error::UnsupportedLayer` and leaves the target untouched. An empty world layer is accepted, as both backends skip it. `resize` always zeroes the image, reuses storage when capacity fits, and keeps the old target when the new size fails. See the [offscreen example](examples/offscreen.rs).
+
+The GPU comparison allows one step of rounding per RGB channel. It skips alpha because the Vulkan test readback always returns 255 for that channel.
+
 ## Update a retained layer
 
 Risco clears transient batches before each callback and keeps their capacity. Call `retain()` after drawing geometry that should survive frame resets. [Prism](examples/prism.rs) tracks a rectangle for its progress bar and saves a mark before the pause controls.
