@@ -710,18 +710,25 @@ impl Offscreen {
         // the area guard already bounds, so the stepped source can
         // carry premultiplied RGB and skip the per-pixel product.
         // Clipped fan vertices keep a shared alpha exactly, since
-        // interpolation between equal values is exact.
+        // interpolation between equal values is exact. A shared
+        // alpha of one makes source-over the identity, so the
+        // opaque variant also skips loading the destination and
+        // writes alpha 255 directly.
         if span.tri[0].color[3] == span.tri[1].color[3]
             && span.tri[1].color[3] == span.tri[2].color[3]
         {
-            self.rasterize_stepped_inner::<true>(span, y_start, y_end);
+            if span.tri[0].color[3] == 1. {
+                self.rasterize_stepped_inner::<true, true>(span, y_start, y_end);
+            } else {
+                self.rasterize_stepped_inner::<true, false>(span, y_start, y_end);
+            }
         } else {
-            self.rasterize_stepped_inner::<false>(span, y_start, y_end);
+            self.rasterize_stepped_inner::<false, false>(span, y_start, y_end);
         }
     }
 
     #[inline(never)]
-    fn rasterize_stepped_inner<const CONSTANT_ALPHA: bool>(
+    fn rasterize_stepped_inner<const CONSTANT_ALPHA: bool, const OPAQUE: bool>(
         &mut self,
         span: &SteppedSpan,
         y_start: u32,
@@ -763,7 +770,11 @@ impl Offscreen {
         // rounding above, which moves a blended byte by under
         // 255 * 2^-26, and the premultiplied rounding and drift
         // stay inside the same 65 Q16 units, so the half-step band
-        // still decides every rounding.
+        // still decides every rounding. The opaque variant drops
+        // the destination term entirely: the direct blend differs
+        // from the source by that same weight-sum rounding, and
+        // its alpha rounds to 255 from within 255 * 2^-26 of it,
+        // so the band still decides every byte.
         let alpha = f64::from(v0.color[3]);
         let premultiply = if CONSTANT_ALPHA { alpha } else { 1. };
         let step_q = [
@@ -823,6 +834,7 @@ impl Offscreen {
             let (mut w, src) = direct_at(v0, v1, v2, px0, py, area);
             let mut src_q = to_q(src);
             let mut steps = 0u32;
+            let row_base = y as usize * self.width as usize;
             for x in row_start..row_end {
                 if steps >= 128
                     || (!spanned
@@ -841,32 +853,45 @@ impl Offscreen {
                         && (w[1] > 0. || (w[1] == 0. && top_left[1]))
                         && (w[2] > 0. || (w[2] == 0. && top_left[2])));
                 if inside {
-                    let index = (y as usize * self.width as usize + x as usize) * 4;
+                    let index = (row_base + x as usize) * 4;
+                    // SAFETY: x stays inside the clamped row interval
+                    // and y inside the clamped row range, so index
+                    // names a pixel of the width * height * 4 buffer,
+                    // and no other reference aliases it here.
+                    let pixel =
+                        unsafe { &mut *self.pixels.as_mut_ptr().add(index).cast::<[u8; 4]>() };
                     let alpha_q = src_q[3];
                     let rest_q = 16777216 - alpha_q;
                     let mut out = [0u8; 4];
                     let mut fallback = false;
                     for channel in 0..3 {
-                        let dst = i64::from(self.pixels[index + channel]);
                         let source = if CONSTANT_ALPHA {
                             src_q[channel]
                         } else {
                             (src_q[channel] * alpha_q) >> 24
                         };
-                        let value = source + ((dst * rest_q) >> 8);
+                        let value = if OPAQUE {
+                            source
+                        } else {
+                            source + ((i64::from(pixel[channel]) * rest_q) >> 8)
+                        };
                         let value = value.clamp(0, 255 << 16);
                         if ((value & 0xffff) - 32768).abs() < 256 {
                             fallback = true;
                         }
                         out[channel] = ((value + 32768) >> 16) as u8;
                     }
-                    let dst_alpha = i64::from(self.pixels[index + 3]);
-                    let value = ((alpha_q * 255) >> 8) + ((dst_alpha * rest_q) >> 8);
-                    let value = value.clamp(0, 255 << 16);
-                    if ((value & 0xffff) - 32768).abs() < 256 {
-                        fallback = true;
+                    if OPAQUE {
+                        out[3] = 255;
+                    } else {
+                        let dst_alpha = i64::from(pixel[3]);
+                        let value = ((alpha_q * 255) >> 8) + ((dst_alpha * rest_q) >> 8);
+                        let value = value.clamp(0, 255 << 16);
+                        if ((value & 0xffff) - 32768).abs() < 256 {
+                            fallback = true;
+                        }
+                        out[3] = ((value + 32768) >> 16) as u8;
                     }
-                    out[3] = ((value + 32768) >> 16) as u8;
                     if fallback {
                         let px = f64::from(x) + 0.5;
                         let (direct_w, src) = direct_at(v0, v1, v2, px, py, area);
@@ -876,15 +901,15 @@ impl Offscreen {
                         let alpha = src[3];
                         let rest = 1. - alpha;
                         for (channel, &source) in src[..3].iter().enumerate() {
-                            let dst = byte_to_f64(self.pixels[index + channel]);
+                            let dst = byte_to_f64(pixel[channel]);
                             let blended = (source * alpha + dst * rest).clamp(0., 1.);
                             out[channel] = (blended * 255.).round() as u8;
                         }
-                        let dst_alpha = byte_to_f64(self.pixels[index + 3]);
+                        let dst_alpha = byte_to_f64(pixel[3]);
                         let blended = (alpha + dst_alpha * rest).clamp(0., 1.);
                         out[3] = (blended * 255.).round() as u8;
                     }
-                    self.pixels[index..index + 4].copy_from_slice(&out);
+                    *pixel = out;
                 }
                 if !spanned {
                     for i in 0..3 {
@@ -2446,17 +2471,25 @@ mod tests {
     fn stepped_gradient_matches_direct_scan_on_narrow_triangles() {
         // Widths from the stepped gate at 8 up to the old gate at
         // 32, including fractional edges that put pixel centers on
-        // the shared diagonal of a quad.
-        let colors: [Color; 3] = [[255, 17, 3, 200], [3, 249, 61, 170], [19, 23, 251, 90]];
-        for width in [8., 9.25, 12.5, 16., 24.75, 31.5] {
-            for tri in [
-                [(0., 0.), (width, 0.), (width, 16.)],
-                [(0., 0.), (width, 16.), (0., 16.)],
-                [(0.5, 0.5), (width, 3.25), (2.75, 16.)],
-                [(width, 0.), (0., 8.5), (width, 16.)],
-            ] {
-                assert!(stepping_eligible(64, 48, &tri, &colors), "{tri:?}");
-                assert_stepped_matches_direct(64, 48, tri, colors);
+        // the shared diagonal of a quad. The opaque set pins the
+        // destination-free variant against the translucent clear
+        // the helper draws over.
+        let color_sets: [[Color; 3]; 3] = [
+            [[255, 17, 3, 200], [3, 249, 61, 170], [19, 23, 251, 90]],
+            [[255, 17, 3, 160], [3, 249, 61, 160], [19, 23, 251, 160]],
+            [[255, 17, 3, 255], [3, 249, 61, 255], [19, 23, 251, 255]],
+        ];
+        for colors in color_sets {
+            for width in [8., 9.25, 12.5, 16., 24.75, 31.5] {
+                for tri in [
+                    [(0., 0.), (width, 0.), (width, 16.)],
+                    [(0., 0.), (width, 16.), (0., 16.)],
+                    [(0.5, 0.5), (width, 3.25), (2.75, 16.)],
+                    [(width, 0.), (0., 8.5), (width, 16.)],
+                ] {
+                    assert!(stepping_eligible(64, 48, &tri, &colors), "{tri:?}");
+                    assert_stepped_matches_direct(64, 48, tri, colors);
+                }
             }
         }
     }
