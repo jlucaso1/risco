@@ -8,6 +8,8 @@ pub enum Error {
     UnsupportedLayer,
     InvalidGeometry,
     InvalidCamera,
+    #[cfg(feature = "text")]
+    InvalidText,
     InvalidWindow,
     WaylandUnavailable,
     MissingProtocol,

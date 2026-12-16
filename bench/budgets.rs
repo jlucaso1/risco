@@ -254,3 +254,28 @@ fn composing_reserved_layers_does_not_allocate() {
     });
     assert_eq!(scene.overlay.vertices().len(), 6);
 }
+
+#[cfg(feature = "text")]
+#[test]
+fn steady_text_drawing_allocates_nothing() {
+    use risco::{BitmapFont, Glyph};
+    static GLYPHS: [Glyph<'static>; 3] = [
+        Glyph::new('?', 3, &[0b111, 0b001, 0b010]),
+        Glyph::new('a', 3, &[0b010, 0b101, 0b111]),
+        Glyph::new('b', 3, &[0b110, 0b101, 0b110]),
+    ];
+    let font = BitmapFont::new(&GLYPHS, Some('?')).unwrap();
+    assert_eq!(font.height(), 3);
+    let mut batch = Batch::default();
+    batch.reserve_triangles(64).unwrap();
+    font.draw(&mut batch, "ab\nba", 0., 0., 2., ICE).unwrap();
+    batch.clear();
+    budget(0, 0, || {
+        for _ in 0..64 {
+            black_box(font.measure("ab\nba", 2.).unwrap());
+            font.draw(&mut batch, "ab\nba", 0., 0., 2., ICE).unwrap();
+            black_box(batch.vertices());
+            batch.clear();
+        }
+    });
+}

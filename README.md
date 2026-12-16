@@ -159,6 +159,41 @@ A handle follows its batch when the batch moves. Clearing or truncating through 
 
 Use `batch.edit(start..end)` to edit raw vertices in place. An invalid range returns `None`. Calling `vertices_mut()` marks the entire batch for upload. Both methods preserve retention. Keep tracked rectangles axis-aligned when editing their vertices directly.
 
+## Draw text
+
+The opt-in `text` feature adds `BitmapFont` and `Glyph`. Risco ships no font data. You supply a table of glyphs, and each horizontal run of lit cells becomes one `Batch` rectangle, so OpenGL and Vulkan draw the same vertices. The text code also builds without the `wayland` feature. The [text example](examples/text.rs) carries an original 5 by 8 table and draws accented Portuguese lines with it.
+
+```sh
+forge run --release --features text --example text
+```
+
+Each glyph row holds the low `width` bits of a `u32`, with the highest of those bits as the leftmost cell. Widths run from 1 to 32 and every glyph in a font needs the same number of rows. Keep the table in strictly ascending order by character. `BitmapFont::new` checks the table once, rejects out of order characters and stray bits, and takes an optional fallback character. Lookup then uses binary search. Measuring allocates nothing. Drawing allocates only when the batch has to grow, and the Prism budget test counts zero allocations for steady text drawing.
+
+```rust
+#[cfg(feature = "text")]
+fn main() -> risco::DrawResult {
+    use risco::{BitmapFont, Glyph};
+
+    const GLYPHS: [Glyph<'static>; 3] = [
+        Glyph::new('?', 3, &[0b111, 0b001, 0b010]),
+        Glyph::new('a', 3, &[0b010, 0b101, 0b111]),
+        Glyph::new('n', 3, &[0b110, 0b101, 0b101]),
+    ];
+    let font = BitmapFont::new(&GLYPHS, Some('?'))?;
+    assert_eq!(font.measure("banana", 2.)?.width, 46.);
+    let mut batch = risco::Batch::default();
+    font.draw(&mut batch, "banana", 8., 8., 2., [220, 238, 255, 255])?;
+    Ok(())
+}
+
+#[cfg(not(feature = "text"))]
+fn main() {}
+```
+
+Pass `scale` as the pixel size of one cell. It must be positive and finite. `measure` returns the size in pixels without drawing. `draw` emits one rectangle per horizontal run of lit cells, reserves every rectangle before writing the first one, and rejects an origin whose far edge would overflow to infinity, so a failure leaves the batch vertices unchanged. A character with no glyph uses the fallback glyph at the fallback width. Without a fallback the call returns `Error::InvalidText`.
+
+One Unicode scalar maps to one glyph. There is no shaping, combining or grapheme clustering, so supply a glyph for each composed character your text uses. `'\n'` starts a new line and `'\r\n'` counts as one line ending. Glyphs draw in flat batch coordinates at the given origin. There is no clipping, transform or variable cell size in this API.
+
 ## Drive the window yourself
 
 Use `with_window` to control when to process events and present a frame. The window and renderer live inside the callback. The layer count is a const generic. Pick the maximum at compile time and use `Layer::Empty` to leave slots unused. The composition borrows batches, so changing their order needs no vertex copies on the CPU.

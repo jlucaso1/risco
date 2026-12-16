@@ -16,6 +16,10 @@ use std::{
 
 mod canvas;
 pub use canvas::{Canvas, Clipped, Mark, Point, Rect, RectId, Size, Transform2D, Transformed};
+#[cfg(feature = "text")]
+mod text;
+#[cfg(feature = "text")]
+pub use text::{BitmapFont, Glyph};
 mod error;
 pub use error::Error;
 mod offscreen;

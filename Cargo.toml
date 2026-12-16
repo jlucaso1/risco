@@ -6,6 +6,7 @@ edition = "2024"
 [features]
 default = ["wayland"]
 wayland = []
+text = []
 vulkan = ["wayland"]
 vulkan-probe = []
 
@@ -25,6 +26,10 @@ path = "bench/rotate.rs"
 [[example]]
 name = "compare"
 path = "bench/compare.rs"
+
+[[example]]
+name = "text"
+required-features = ["wayland", "text"]
 
 [[example]]
 name = "vulkan"
