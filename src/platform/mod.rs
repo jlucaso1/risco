@@ -74,6 +74,16 @@ fn wait_timeout_ms(left: Duration) -> u32 {
         .clamp(1, MAX_WAIT_MS)
 }
 
+/// Nominal frame period on Windows, in milliseconds. The timed
+/// wait and `poll` complete a frame request this long after it
+/// was made instead of blocking in the compositor flush, which
+/// has no timeout; `wait` still flushes for exact pacing. The
+/// value is a fixed approximation of a 60 Hz refresh, so faster
+/// panels (78 Hz, 120 Hz) are under-served by timed waits, as
+/// the pacing simulation in the tests pins down.
+#[cfg(any(target_os = "windows", test))]
+const NOMINAL_FRAME_MS: u64 = 16;
+
 /// How a timed wait interacts with an outstanding frame request on
 /// Windows, where pacing has a nominal deadline instead of a
 /// compositor callback. `Complete` means the nominal frame period
@@ -102,10 +112,12 @@ fn frame_pacing(now_ms: u64, frame_deadline_ms: u64, left: Duration) -> FramePac
 #[derive(Clone, Copy, PartialEq, Eq)]
 /// Instruction from the paint callback to the `run` loop.
 pub enum Control {
-    /// Present this frame after requesting a frame callback, so the
-    /// compositor paces the next redraw.
+    /// Present this frame and request one more redraw, paced by the
+    /// compositor, for continuous animation.
     Animate,
-    /// Present this frame, then block in `wait` for the next redraw.
+    /// Present this frame without requesting another, then block in
+    /// `wait` until input, a configuration change or an external
+    /// redraw asks for one. This is the resting state.
     Wait,
     /// Stop the loop. The scene built in this call is not presented.
     Exit,
@@ -142,7 +154,10 @@ pub struct Frame<'a> {
 /// Outcome of `Window::wait`, `Window::poll` or `Window::wait_until`.
 pub enum Event {
     /// The window needs a redraw, including after a scale change.
-    /// This is the only outcome that licenses presenting a frame.
+    /// Present one frame for it. Requesting another frame first
+    /// with `Window::request_frame` is only for continuous
+    /// animation; without a request the window rests after the
+    /// present until something asks for a redraw again.
     Redraw {
         /// Window size in pixels as [width, height].
         size: [i32; 2],
@@ -150,12 +165,21 @@ pub enum Event {
         space_pressed: bool,
     },
     /// Nothing eligible is pending. `poll` returns this at once and
-    /// `wait_until` returns it when its deadline passes. `wait` never
-    /// returns it. An outstanding frame callback or a zero-sized
-    /// (minimized) window also reports `Idle` here: expiry does not
-    /// pierce frame pacing and does not invent a drawable size, so
-    /// check `Window::size` and your own frame-request state before
-    /// presenting anything after `Idle`.
+    /// `wait_until` returns it when its deadline passes. `wait`
+    /// never returns it.
+    ///
+    /// What `Idle` licenses depends on the call that returned it.
+    /// From `poll` it licenses nothing: do not present, or an
+    /// external loop spins. From `wait_until` it means the
+    /// scheduled work is due, and that work may present one frame,
+    /// without requesting another, when no frame request is
+    /// outstanding and `Window::size` is nonzero in both
+    /// dimensions. An outstanding frame request or a zero-sized
+    /// (minimized) window also reports `Idle` here: expiry does
+    /// not pierce frame pacing and does not invent a drawable
+    /// size, so in those states keep the work pending and let the
+    /// redraw that the callback or the restore delivers present
+    /// it. See `Window::wait_until` for the full contract.
     Idle,
     /// The window was closed. Close takes precedence over a redraw
     /// that is pending at the same time. With the `input` feature,
@@ -196,12 +220,15 @@ impl Window<'_> {
         self.0.buffer_scale()
     }
 
-    /// Wait for input, a configuration change, a frame callback or an external redraw.
+    /// Block until input, a configuration change, a requested
+    /// frame or an external redraw needs a redraw, or the window
+    /// closes. Never returns [`Event::Idle`].
     pub fn wait(&mut self) -> DrawResult<Event> {
         self.0.wait()
     }
 
-    /// Dispatch available platform events without blocking the caller's loop.
+    /// Dispatch available platform events without blocking.
+    /// [`Event::Idle`] here licenses no present; see [`Event`].
     pub fn poll(&mut self) -> DrawResult<Event> {
         self.0.poll()
     }
@@ -222,12 +249,22 @@ impl Window<'_> {
     ///   it. Close takes precedence over a pending redraw.
     /// - If nothing eligible arrives, the call returns
     ///   [`Event::Idle`] at the deadline. Expiry never fabricates a
-    ///   redraw, so presenting after `Idle` is the caller's decision:
-    ///   only present when no frame callback is outstanding and
-    ///   `Window::size` is nonzero in both dimensions, and call
-    ///   `request_frame` before presenting, as usual. Otherwise mark
-    ///   the work dirty and wait again; the redraw that the callback
-    ///   or the restore eventually delivers presents it legally.
+    ///   redraw, but it does license presenting one frame for the
+    ///   work that became due, provided no frame request is
+    ///   outstanding and `Window::size` is nonzero in both
+    ///   dimensions. Present that frame *without* calling
+    ///   `request_frame`: a request asks for one more redraw at
+    ///   the next refresh, so requesting after every scheduled
+    ///   present turns the blink into a refresh-rate loop and the
+    ///   window never rests. Without a request, the next
+    ///   `wait_until` blocks until its deadline or an eligible
+    ///   event, which is the resting state this method exists for.
+    ///   If a frame request is outstanding or the size is zero,
+    ///   do not present: keep the work dirty and block again with
+    ///   the next future deadline (or `wait`), and the redraw
+    ///   that the callback or the restore eventually delivers
+    ///   presents it. Re-waiting on the same past deadline would
+    ///   spin until that redraw arrives.
     /// - A deadline that has already passed performs at most one
     ///   non-blocking dispatch, like `poll`, and returns whatever it
     ///   finds or `Idle`.
@@ -249,8 +286,8 @@ impl Window<'_> {
     ///   native waits that recompute the remainder, never as an
     ///   infinite wait, so events still interrupt it at once.
     ///
-    /// Frame pacing still applies. While a frame callback requested
-    /// with `request_frame` is outstanding, input and external
+    /// Frame pacing still applies. While a frame request is
+    /// outstanding, input and external
     /// redraw requests wait for it as they do in `wait`, but the
     /// deadline still bounds the call and expiry returns `Idle`
     /// without consuming the pending redraw. On Windows the timed
@@ -326,7 +363,20 @@ impl Window<'_> {
         self.0.set_close_on_escape(enabled);
     }
 
-    /// Request one callback before presenting the next frame.
+    /// Request one more redraw, paced by the compositor.
+    ///
+    /// Call this immediately before presenting a frame only when
+    /// another frame should follow it at the next refresh, as in
+    /// continuous animation: the callback itself delivers that
+    /// next [`Event::Redraw`], even if nothing else changed.
+    /// Presenting never requires a request. An idle or scheduled
+    /// present (after a redraw, or after `wait_until` expiry)
+    /// must not request, or the callback wakes the loop at
+    /// refresh rate and the window never rests. While a request
+    /// is outstanding, input, configuration changes and external
+    /// redraws wait for it, so their redraw coalesces with the
+    /// requested one. A second call while one is outstanding
+    /// coalesces into it and still delivers a single redraw.
     pub fn request_frame(&mut self) -> DrawResult {
         self.0.request_frame()
     }
@@ -485,9 +535,10 @@ pub fn with_window<const N: usize, T>(
 /// Each redraw resets the scene, keeping retained geometry, and calls
 /// `paint` with the frame state. Unless `paint` returns `Exit`, the scene
 /// is presented after the callback returns. `Exit` stops the loop without
-/// presenting that call's scene. [`Control::Animate`] requests a frame
-/// callback before presentation. [`Control::Wait`] presents and lets the
-/// next wait block.
+/// presenting that call's scene. [`Control::Animate`] also requests
+/// one more redraw before presentation, for continuous animation.
+/// [`Control::Wait`] requests nothing, so the window rests until
+/// input, a configuration change or an external redraw.
 ///
 /// An error from `paint`, from waiting, or from presentation stops the
 /// loop and is returned. Closing the window ends the loop with `Ok(())`.
@@ -540,8 +591,8 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::{
-        FramePacing, MAX_WAIT_MS, capped_wait, frame_pacing, remaining, texture_loss,
-        wait_timeout_ms,
+        FramePacing, MAX_WAIT_MS, NOMINAL_FRAME_MS, capped_wait, frame_pacing, remaining,
+        texture_loss, wait_timeout_ms,
     };
     use crate::Error;
     use std::time::{Duration, Instant};

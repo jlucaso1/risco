@@ -35,6 +35,120 @@ fn worker_redraw_wakes_wait_and_poll() -> DrawResult {
     Ok(())
 }
 
+/// The README blink loop as an executable workload: scheduled
+/// presents request no frame, so the window rests between
+/// deadlines instead of waking at refresh rate. One explicit
+/// request afterwards delivers exactly one more redraw, and rest
+/// resumes once requests stop.
+#[test]
+#[ignore = "requires an isolated window system"]
+fn wait_until_blink_rests_between_deadlines() -> DrawResult {
+    use crate::{Event, Rect, with_window};
+    use std::time::{Duration, Instant};
+    with_window(c"Cursor blink", [320, 240], |window, renderer| {
+        let period = Duration::from_millis(250);
+        let start = Instant::now();
+        let mut next_blink = start + period;
+        let mut cursor_on = true;
+        let mut scene = Scene::default();
+        let (mut presents, mut redraws, mut idles) = (0, 0, 0);
+        let mut idle_stamps: Vec<Duration> = Vec::new();
+        // Bounded, so a refresh-rate regression fails the counts
+        // below instead of hanging: with a request after every
+        // present, redraws arrive long before each deadline and
+        // the present cap trips first.
+        while idles < 4 && presents < 40 && start.elapsed() < Duration::from_secs(5) {
+            let deadline = next_blink;
+            let scheduled = match window.wait_until(deadline)? {
+                Event::Close => break,
+                Event::Redraw { size, .. } => {
+                    redraws += 1;
+                    if size[0] <= 0 || size[1] <= 0 {
+                        continue;
+                    }
+                    false
+                }
+                Event::Idle => {
+                    assert!(
+                        Instant::now() + Duration::from_millis(2) >= deadline,
+                        "expiry returned before its deadline"
+                    );
+                    idles += 1;
+                    cursor_on = !cursor_on;
+                    next_blink += period;
+                    let size = window.size();
+                    if size[0] <= 0 || size[1] <= 0 {
+                        continue;
+                    }
+                    true
+                }
+            };
+            scene.reset();
+            scene.clear = [9, 16, 33, 255];
+            let color = if cursor_on {
+                [240, 240, 240, 255]
+            } else {
+                [40, 40, 60, 255]
+            };
+            scene
+                .overlay
+                .canvas()
+                .rect(Rect::new(20., 20., 8., 40.), color)?;
+            // No request_frame: that is what lets the loop rest.
+            renderer.present(&scene.composition())?;
+            presents += 1;
+            if scheduled {
+                idle_stamps.push(start.elapsed());
+            }
+        }
+        eprintln!(
+            "blink: presents={presents} redraws={redraws} idles={idles} \
+             elapsed_ms={} idle_stamps_ms={:?}",
+            start.elapsed().as_millis(),
+            idle_stamps
+                .iter()
+                .map(|stamp| stamp.as_millis())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(idles, 4, "every blink deadline expired as Idle");
+        assert!(
+            redraws <= 4,
+            "only configure-class redraws, not a refresh loop: {redraws}"
+        );
+        assert!(presents >= idles && presents <= redraws + idles);
+        assert!(start.elapsed() >= period * 4 - Duration::from_millis(10));
+        for gap in idle_stamps.windows(2).map(|pair| pair[1] - pair[0]) {
+            assert!(
+                gap >= Duration::from_millis(150),
+                "scheduled presents rest between deadlines, gap {gap:?}"
+            );
+        }
+        // One request delivers one more redraw well before a far
+        // deadline, and presenting that redraw without a new
+        // request restores the rest: the next deadline expires.
+        window.request_frame()?;
+        renderer.present(&scene.composition())?;
+        let requested = Instant::now();
+        assert!(matches!(
+            window.wait_until(requested + Duration::from_secs(2))?,
+            Event::Redraw { .. }
+        ));
+        let delivered = requested.elapsed();
+        assert!(
+            delivered < Duration::from_secs(1),
+            "requested redraw beat the deadline: {delivered:?}"
+        );
+        renderer.present(&scene.composition())?;
+        assert_eq!(
+            window.wait_until(Instant::now() + Duration::from_millis(300))?,
+            Event::Idle,
+            "no second callback without a second request"
+        );
+        eprintln!("blink: requested redraw delivered after {delivered:?}, then Idle");
+        Ok(())
+    })
+}
+
 thread_local! {
     static DRAWS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     // Draws recorded on a blend-disabled opaque world pipeline.

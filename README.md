@@ -388,7 +388,7 @@ fn main() -> DrawResult {
 }
 ```
 
-For animation, call `window.request_frame()?` before presenting. For an external event loop, `window.poll()?` returns `Event::Idle` when there is no work. On Linux this method needs a Wayland client library with `wl_display_dispatch_timeout`. Avoid spinning on idle. Escape closes the window and Space sets `space_pressed`, unless an `input` caller disabled the Escape close with `window.set_close_on_escape(false)`. A failed presentation ends the session. Texture operations also end it on `DeviceLost` or `SurfaceLost`. Later calls return `Presentation` until you reopen the window. `Display` names the cause in one short line per variant.
+Presenting never requires a frame request. Call `window.request_frame()?` immediately before presenting only when another frame should follow at the next refresh, as in continuous animation: the request itself delivers that next `Event::Redraw`. Without a request the window rests after the present until input, a configuration change or an external redraw. For an external event loop, `window.poll()?` returns `Event::Idle` when there is no work, and that `Idle` licenses no present. On Linux this method needs a Wayland client library with `wl_display_dispatch_timeout`. Avoid spinning on idle. Escape closes the window and Space sets `space_pressed`, unless an `input` caller disabled the Escape close with `window.set_close_on_escape(false)`. A failed presentation ends the session. Texture operations also end it on `DeviceLost` or `SurfaceLost`. Later calls return `Presentation` until you reopen the window. `Display` names the cause in one short line per variant.
 
 A manual `with_window` loop can take Escape as ordinary input instead, to cancel a drag or open a pause menu. Call `window.set_close_on_escape(false)` before the first wait. Press, repeat and release then arrive as `InputEvent::Key` with `Key::ESCAPE`, with the same `HeldKey`, focus-loss release and `Reset` behavior as any other key. The policy is per window, applies to presses dispatched after the call, and never cancels a close that was already received. A press dispatched while the window is being created, before the `with_window` body runs, still uses the default. The close button, Alt+F4, `WM_QUIT` and the compositor close still close the window, and Space still sets `space_pressed`. Toggling while Escape is held is safe: repeats and the release never close, only the next fresh press under an enabled policy does. `run` never exposes the window, so its Escape always closes; migrate that loop to `with_window` when Escape should reach the caller.
 
@@ -423,7 +423,7 @@ fn main() -> risco::DrawResult {
 fn main() {}
 ```
 
-Coordinates are buffer pixels with positive Y down, matching flat layers and `Frame::size`. Wayland reports surface-local logical coordinates, and Risco scales them to buffer pixels with the current buffer scale. `Key` holds Linux evdev codes on both platforms. Physical keys from either platform translate to those values. The Wayland seat uses version 1. Risco does not interpret keymaps, modifiers, keyboard repeat settings or axis frames. Input waits for any outstanding frame callback.
+Coordinates are buffer pixels with positive Y down, matching flat layers and `Frame::size`. Wayland reports surface-local logical coordinates, and Risco scales them to buffer pixels with the current buffer scale. `Key` holds Linux evdev codes on both platforms. Physical keys from either platform translate to those values. The Wayland seat uses version 1. Risco does not interpret keymaps, modifiers, keyboard repeat settings or axis frames. Input waits for any outstanding frame request.
 
 Scroll values use buffer pixels, positive down and right on both platforms. Wayland multiplies the protocol value by the same buffer factor as positions, so one step is whatever the compositor sends. Windows has no pixel length for a wheel detent, so Risco defines 120 raw units as 15 logical pixels times the buffer scale, and converts smaller raw deltas proportionally. Windows reports wheel up as positive, so the dispatcher negates vertical deltas. Positive horizontal already means right and needs no negation.
 
@@ -442,12 +442,10 @@ fn main() -> DrawResult {
         let mut scene = Scene::default();
         let mut cursor_on = true;
         let mut next_blink = Instant::now() + Duration::from_millis(500);
-        let mut frame_outstanding = false;
         loop {
             match window.wait_until(next_blink)? {
                 Event::Close => break,
                 Event::Redraw { size, .. } => {
-                    frame_outstanding = false;
                     if size[0] <= 0 || size[1] <= 0 {
                         continue;
                     }
@@ -456,15 +454,15 @@ fn main() -> DrawResult {
                     // state did not change.
                 }
                 Event::Idle => {
+                    // The blink is due. Expiry licenses presenting
+                    // it, unless the window has no drawable size:
+                    // while minimized, keep the state pending and
+                    // let the restore redraw present it. The
+                    // schedule still advances, so the phase holds.
                     cursor_on = !cursor_on;
                     next_blink += Duration::from_millis(500);
-                    // Expiry does not pierce frame pacing or invent
-                    // a drawable size. While minimized or while a
-                    // frame callback is outstanding, keep the state
-                    // pending and let the restore or callback redraw
-                    // present it.
                     let size = window.size();
-                    if frame_outstanding || size[0] <= 0 || size[1] <= 0 {
+                    if size[0] <= 0 || size[1] <= 0 {
                         continue;
                     }
                 }
@@ -473,9 +471,12 @@ fn main() -> DrawResult {
             scene.clear = [9, 16, 33, 255];
             let color = if cursor_on { [240, 240, 240, 255] } else { [40, 40, 60, 255] };
             scene.overlay.canvas().rect(Rect::new(20., 20., 8., 40.), color)?;
-            // Request the frame only immediately before presenting.
-            window.request_frame()?;
-            frame_outstanding = true;
+            // No request_frame here. A request asks for one more
+            // redraw at the next refresh, so requesting after
+            // every present would wake this loop at refresh rate
+            // and it would never rest. Presenting without one
+            // lets the next wait_until block until the blink or
+            // an eligible event.
             renderer.present(&scene.composition())?;
         }
         Ok(())
@@ -483,9 +484,9 @@ fn main() -> DrawResult {
 }
 ```
 
-An eligible event that arrives before the deadline returns at once, and close takes precedence over a pending redraw. A deadline that has already passed performs at most one non-blocking dispatch, like `poll()`. Interruptions and irrelevant messages recompute the remainder from the same `Instant`, so they never extend the wait, and a deadline years away still wakes immediately for events instead of becoming an infinite wait. Expiry never fabricates a redraw.
+An eligible event that arrives before the deadline returns at once, and close takes precedence over a pending redraw. A deadline that has already passed performs at most one non-blocking dispatch, like `poll()`. Interruptions and irrelevant messages recompute the remainder from the same `Instant`, so they never extend the wait, and a deadline years away still wakes immediately for events instead of becoming an infinite wait. Expiry never fabricates a redraw, but it licenses presenting one frame for the due work, without a frame request, when no request is outstanding and the size is nonzero. That is the whole presenting contract: a redraw presents one frame, a `wait_until` expiry presents the due work, a `poll` idle presents nothing, and `request_frame()` is only the way to ask for one more redraw after the frame being presented. A loop that mixes animation with a schedule and lets a deadline expire while a request is outstanding keeps the due work pending instead of presenting, blocks again on the next future deadline rather than the past one, and lets the callback redraw present it.
 
-The return can land slightly after the deadline. Native waits take whole milliseconds, rounded up, and the operating system may add its own timer granularity; on Windows the default resolution can add roughly 15 ms and Risco does not change the process-wide resolution. Frame pacing still applies while a callback is outstanding, but the deadline still bounds the call. On Windows the timed wait never blocks in the compositor flush, which has no timeout; it waits until the earlier of the deadline and the nominal frame deadline. Keep using `wait()` with `request_frame()` for continuous animation that wants exact compositor pacing.
+The return can land slightly after the deadline. Native waits take whole milliseconds, rounded up, and the operating system may add its own timer granularity; on Windows the default resolution can add roughly 15 ms and Risco does not change the process-wide resolution. Frame pacing still applies while a request is outstanding, but the deadline still bounds the call. On Windows the timed wait never blocks in the compositor flush, which has no timeout; it waits until the earlier of the deadline and the nominal frame deadline. Keep using `wait()` with `request_frame()` before each present for continuous animation that wants exact compositor pacing, and stop requesting when the animation stops so the window can rest.
 
 Flat layers use pixel coordinates with positive Y down. World layers share a depth buffer and use the composition camera by default, with positive Y up and a view toward negative Z. `Camera::new(distance, pitch_degrees)` takes world units and degrees. It rejects a zero or negative distance and any non-finite value with `InvalidCamera`. Presentation validates the composition camera only when a nonempty layer uses it, meaning a `World` or `TexturedWorld` layer or an indexed layer with instances and indices and no explicit view. Explicit views get separate validation on layers that would draw. Flat-only frames do not consult the camera. `RotationY::radians` takes radians. `RotationY::degrees` takes degrees. Use `scene.composition()` for the default order of background, world and overlay.
 
@@ -523,7 +524,7 @@ fn main() -> risco::DrawResult {
 fn main() {}
 ```
 
-`wait()` and `poll()` deliver the same redraw event. If the window already awaits an animation callback, the redraw waits for it too. A hidden surface may have to become visible again before that callback arrives. Keep using `request_frame()` before presentation for continuous animation. After `Event::Close` or the end of the window session, outstanding handles return `Error::Disconnected`. A failed signal creation or send returns `Error::Wake`.
+`wait()` and `poll()` deliver the same redraw event. If a frame request is already outstanding, the redraw waits for it too. A hidden surface may have to become visible again before that callback arrives. Request a frame before presenting only for continuous animation; an idle present requests nothing and rests. After `Event::Close` or the end of the window session, outstanding handles return `Error::Disconnected`. A failed signal creation or send returns `Error::Wake`.
 
 ## Window size and scale
 
@@ -552,7 +553,7 @@ Layouts that read `frame.size` on each redraw keep working at every scale, becau
 
 Enable `input` for pointer motion, buttons, scrolling, physical keys and focus events. [Editor](examples/editor.rs) reads `frame.events` on each redraw. The manual loop calls `window.drain_input(&mut events)` until the queue is empty. You can drain remaining events after `Close`. Escape closes the window and Space sets `space_pressed`, unless an `input` caller disabled the Escape close with `window.set_close_on_escape(false)`.
 
-Coordinates are buffer pixels with positive Y down, matching flat layers and `Frame::size`. Wayland reports surface-local logical coordinates, and Risco scales them to buffer pixels with the current buffer scale. `Key` holds Linux evdev codes on both platforms. Physical keys from either platform translate to those values. The Wayland seat uses version 1. Risco does not interpret keymaps, modifiers, keyboard repeat settings or axis frames. Input waits for any outstanding frame callback.
+Coordinates are buffer pixels with positive Y down, matching flat layers and `Frame::size`. Wayland reports surface-local logical coordinates, and Risco scales them to buffer pixels with the current buffer scale. `Key` holds Linux evdev codes on both platforms. Physical keys from either platform translate to those values. The Wayland seat uses version 1. Risco does not interpret keymaps, modifiers, keyboard repeat settings or axis frames. Input waits for any outstanding frame request.
 
 Scroll values use buffer pixels, positive down and right on both platforms. Wayland multiplies the protocol value by the same buffer factor as positions, so one step is whatever the compositor sends. Windows has no pixel length for a wheel detent, so Risco defines 120 raw units as 15 logical pixels times the buffer scale, and converts smaller raw deltas proportionally. Windows reports wheel up as positive, so the dispatcher negates vertical deltas. Positive horizontal already means right and needs no negation.
 
