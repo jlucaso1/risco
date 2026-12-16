@@ -180,8 +180,8 @@ impl Transform3D {
     fn product(self, other: Self) -> Self {
         let mut columns = [[0.; 4]; 4];
         for (col, out) in columns.iter_mut().enumerate() {
-            for row in 0..4 {
-                out[row] = (0..4)
+            for (row, dst) in out.iter_mut().enumerate() {
+                *dst = (0..4)
                     .map(|k| self.columns[k][row] * other.columns[col][k])
                     .sum();
             }

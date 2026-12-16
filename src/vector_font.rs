@@ -525,7 +525,7 @@ impl<'a> Scanner<'a> {
             finished: false,
             // Reported once, on the first step, so a caller that only
             // ever sees items still hears about a bad origin.
-            bad_origin: !(x.is_finite() && y.is_finite()) && !text.is_empty(),
+            bad_origin: !(text.is_empty() || x.is_finite() && y.is_finite()),
         }
     }
 
