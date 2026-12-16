@@ -8,7 +8,7 @@ Migrating from a release with the OpenGL backend: windowed builds now need the s
 
 ## Windows x64
 
-Build on Windows with the Rust MSVC or GNU toolchain. The renderer uses Win32 and loads `vulkan-1.dll` at startup. Install a GPU driver that provides Vulkan. Risco uses the Windows 10 per-monitor DPI APIs. Running a windowed build needs the loader on the machine, while the CPU-only builds and tests need neither it nor FreeType.
+Build on Windows with the Rust MSVC or GNU toolchain. The renderer uses Win32 and links `vulkan-1.dll` as an import, so the operating system resolves it before `main` runs. Install a GPU driver that provides Vulkan. Risco uses the Windows 10 per-monitor DPI APIs. A windowed binary does not start at all without the loader on the machine, while the CPU-only builds and tests need neither it nor FreeType.
 
 ```sh
 cargo run --locked --release --example prism
@@ -621,7 +621,7 @@ Run the same checks locally with Forge, Bash and jq.
 ./tools/ci.sh
 ```
 
-The script reads the Cargo feature graph. Linux checks the bare library, CPU features and the default window build, builds the older `vulkan` and `wayland` aliases without default features, and checks all features. Windows runs the CPU-safe tests without the Vulkan loader and FreeType DLLs and builds all targets with every feature, linking the import stubs without loading them. Cargo discovers examples through `--all-targets`. Declare their `required-features` in `Cargo.toml`. If a new feature needs a separate native runtime, update the exclusions in the script.
+The script reads the Cargo feature graph. Linux checks the bare library, CPU features and the default window build, builds the older `vulkan` and `wayland` aliases without default features, and checks all features. Windows runs the CPU-safe tests without the Vulkan loader and FreeType DLLs, then the ignored Win32 window tests through `tools/windows-window-tests.sh`: those drive a real window station (creation, message pump, paced and timed waits, minimize/restore, DPI, capture, system keys, Escape/close) and never call Vulkan, so the script supplies a generated stub `vulkan-1.dll` whose exports abort, only so the test process can start on a runner without a driver. That proves the Win32 window and event code on Windows; it proves nothing about Vulkan presentation, swapchain or readback on Windows, which no CI job exercises and which needs a machine with a real loader and driver. Windows then builds all targets with every feature, linking the import stubs without loading them, so all-features Windows coverage is compile-and-link only. Cargo discovers examples through `--all-targets`. Declare their `required-features` in `Cargo.toml`. If a new feature needs a separate native runtime, update the exclusions in the script.
 
 The window builds use this guide for doctests. Window examples compile with `no_run`. Run the GPU and instruction checks below separately on a machine with the required hardware.
 
@@ -654,7 +654,7 @@ The graphics paths call native libraries and stay outside Miri. Run those throug
 
 ### GPU checks
 
-Run the GPU tests in a Wayland session on Linux. They cover the callback loop and a five-layer composition. The 48-frame test reads pixels after presentation work. It checks depth, blending, clipping, resize, layer order and draw counts. Vulkan requires transfer-source support. Each reused image in the retained fixture needs one 96-byte update, no new vertex buffer and no command recording. A separate grid test changes the same three cells among 16,384 rectangles in one, two and 64 retained layers. It verifies the rendered colors and checks that Vulkan copies only 288 vertex bytes per reused image when the edits span multiple batches. The checks count application work. The extended checks cover partial texture updates, indexed meshes, camera changes and nested Vulkan devices. The glyph readback test requires a system font such as DejaVu Sans.
+Run the GPU tests in a Wayland session on Linux. This suite is Linux-only in practice: it is not run by CI on either platform, and there is no Windows equivalent in CI beyond the window-only tests above. They cover the callback loop and a five-layer composition. The 48-frame test reads pixels after presentation work. It checks depth, blending, clipping, resize, layer order and draw counts. Vulkan requires transfer-source support. Each reused image in the retained fixture needs one 96-byte update, no new vertex buffer and no command recording. A separate grid test changes the same three cells among 16,384 rectangles in one, two and 64 retained layers. It verifies the rendered colors and checks that Vulkan copies only 288 vertex bytes per reused image when the edits span multiple batches. The checks count application work. The extended checks cover partial texture updates, indexed meshes, camera changes and nested Vulkan devices. The glyph readback test requires a system font such as DejaVu Sans.
 
 ```sh
 forge test --locked --release --lib -- --ignored --test-threads=1

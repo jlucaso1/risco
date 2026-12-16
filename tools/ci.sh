@@ -35,13 +35,19 @@ test() {
 if [[ ${RUNNER_OS:-$(uname -s)} == Windows* || ${OSTYPE:-} == msys* ]]; then
     # Hosted Windows runners may lack vulkan-1.dll and the FreeType DLL.
     # They link the import stubs, so build every target, but only run
-    # the CPU-safe tests that need neither runtime. Windowed tests run
-    # on Linux and on Windows machines with a Vulkan driver installed.
+    # the tests that need neither runtime: the CPU-safe suite, plus the
+    # ignored Win32 window tests, which drive a real window station and
+    # never call Vulkan. That script supplies an aborting stub loader
+    # so the test process can start without a driver; it proves the
+    # Win32 window and event code, not Vulkan presentation, which no
+    # Windows CI job exercises. The GPU readback suite runs on Linux
+    # through tools/graphics.sh, outside CI.
     runtime=$(without window vulkan-probe)
     "$cargo" clippy --locked --all-targets --no-default-features -- -D warnings
     "$cargo" clippy --locked --all-targets --no-default-features --features "$runtime" -- -D warnings
     "$cargo" clippy --locked --all-targets --all-features -- -D warnings
     test --locked --release --all-targets --no-default-features --features "$runtime"
+    CARGO="$cargo" ./tools/windows-window-tests.sh
     # --all-targets --no-run compiles every target, including the Win32
     # platform test binaries, linking the import stubs without running
     # them, so no separate build pass is needed.
