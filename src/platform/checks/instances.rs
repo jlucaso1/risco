@@ -1,4 +1,4 @@
-use super::{Connection, DRAWS, Gpu};
+use super::{Connection, DRAWS, Gpu, take_opaque_draws};
 use crate::{
     Batch, Camera, Composition, DrawResult, Event, Layer, Mesh, Transform3D as Matrix, Vertex,
 };
@@ -244,6 +244,43 @@ fn dense_transforms_refresh_without_recording_the_same_draw() -> DrawResult {
             }
         }
         assert!(reused);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Wayland and GPU readback"]
+fn opaque_meshes_skip_blending_in_both_draw_paths() -> DrawResult {
+    Connection::with_window(c"Opaque instances", [256, 256], |window| {
+        let mut gpu = Gpu::open(window)?;
+        let opaque = tile([46, 224, 134, 255])?;
+        let translucent = tile([252, 48, 66, 160])?;
+        let camera = Camera::new(4., 0.)?;
+        let clear = [4, 9, 16, 255];
+        let few = [Matrix::IDENTITY; 3];
+        let many = [Matrix::IDENTITY; 256];
+        // Below the instancing threshold each instance is a draw on
+        // the plain world pipeline; at the threshold the run is one
+        // instanced draw. Both bind the opaque variant only for a
+        // mesh whose vertices are all alpha 255.
+        for (mesh, instances, want) in [
+            (&opaque, &few[..], 3),
+            (&opaque, &many[..], 1),
+            (&translucent, &few[..], 0),
+            (&translucent, &many[..], 0),
+        ] {
+            let plan = Composition {
+                camera,
+                clear,
+                layers: [Layer::IndexedWorld(mesh, instances, None)],
+            };
+            take_opaque_draws();
+            window.request_frame()?;
+            let pixels = gpu.render_pixels(&plan)?;
+            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            assert_eq!(take_opaque_draws(), want);
+            assert!(pixels.iter().any(|&byte| byte > 120));
+        }
         Ok(())
     })
 }

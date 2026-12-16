@@ -399,9 +399,9 @@ fn nested_gpus_keep_textures_on_their_own_gpu() -> DrawResult {
         // leave the outer device usable after each teardown.
         for _ in 0..3 {
             Connection::with_window(c"Inner churn", [320, 240], |inner_window| {
-                let inner: Gpu<'_, 3> = Gpu::open(inner_window)?;
+                let _inner: Gpu<'_, 3> = Gpu::open(inner_window)?;
                 #[cfg(target_os = "linux")]
-                assert_eq!(inner.instance_address(), outer.instance_address());
+                assert_eq!(_inner.instance_address(), outer.instance_address());
                 Ok(())
             })?;
             assert!(close(

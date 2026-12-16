@@ -4,6 +4,8 @@ use std::cell::Cell;
 
 thread_local! {
     static DRAWS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    // Draws recorded on a blend-disabled opaque world pipeline.
+    static OPAQUE_DRAWS: Cell<usize> = const { Cell::new(0) };
     static UPLOAD: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     static ALLOCATED: Cell<usize> = const { Cell::new(0) };
     static REQUESTED: Cell<[u64; 16]> = const { Cell::new([0; 16]) };
@@ -28,6 +30,14 @@ pub(super) fn take_texture_uploads() -> usize {
 #[cfg(feature = "textures")]
 pub(super) fn take_texture_upload_stats() -> (usize, usize) {
     TEXTURE_UPLOADS.take()
+}
+
+pub(super) fn opaque_draw(draws: usize) {
+    OPAQUE_DRAWS.set(OPAQUE_DRAWS.get() + draws);
+}
+
+pub(super) fn take_opaque_draws() -> usize {
+    OPAQUE_DRAWS.take()
 }
 
 pub(super) fn draw(vertices: usize) {
@@ -273,6 +283,100 @@ fn manual_loop_and_custom_layers() -> DrawResult {
             assert_eq!(pixels[center..center + 3], expected);
             assert!(matches!(window.wait()?, Event::Redraw { .. }));
         }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn opaque_world_draws_skip_blending() -> DrawResult {
+    use crate::{Batch, Camera, Composition, Event, Layer, with_window};
+    with_window::<3, _>(c"Opaque world", [320, 240], |window, renderer| {
+        assert!(matches!(window.wait()?, Event::Redraw { .. }));
+        let [w, h] = window.size();
+        let center = ((h / 2 * w + w / 2) * 4) as usize;
+        let mut background = Batch::default();
+        background.rect(0., 0., w as f32, h as f32, [255, 0, 0, 128])?;
+        background.retain();
+        let triangle =
+            |color| [[-2., -2., 0.], [2., -2., 0.], [0., 2., 0.]].map(|p| Vertex::new(p, color));
+        let mut world = Batch::default();
+        world.triangle(triangle([0, 200, 0, 255]))?;
+        world.retain();
+        let render = |window: &mut crate::Window<'_>,
+                      renderer: &mut crate::Renderer<'_, 3>,
+                      layers: [Layer<'_>; 3]|
+         -> DrawResult<(Vec<u8>, usize)> {
+            let plan = Composition {
+                clear: [0, 0, 255, 255],
+                camera: Camera::default(),
+                layers,
+            };
+            take_opaque_draws();
+            window.request_frame()?;
+            let pixels = renderer.gpu.render_pixels(&plan)?;
+            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            Ok((pixels, take_opaque_draws()))
+        };
+        // An opaque world triangle over a translucent background
+        // writes its color and alpha exactly, on the blend-disabled
+        // pipeline. Each swapchain image records once, so later
+        // frames of the same composition may record nothing.
+        let mut recorded = 0;
+        for _ in 0..8 {
+            let (pixels, opaque) = render(
+                window,
+                renderer,
+                [Layer::Flat(&background), Layer::World(&world), Layer::Empty],
+            )?;
+            recorded += opaque;
+            assert!(
+                pixels[center].abs_diff(0) <= 1,
+                "{:?}",
+                &pixels[center..center + 4]
+            );
+            assert!(pixels[center + 1].abs_diff(200) <= 1);
+            assert!(pixels[center + 2].abs_diff(0) <= 1);
+            assert_eq!(pixels[center + 3], 255);
+        }
+        assert!(recorded >= 1, "opaque pipeline never recorded");
+        // Editing alpha in place keeps every count, so only the
+        // opacity in the draw key can force a recording on the
+        // blending pipeline.
+        for vertex in world.edit(0..3).unwrap() {
+            vertex.color = [0, 200, 0, 128];
+        }
+        for _ in 0..8 {
+            let (pixels, opaque) = render(
+                window,
+                renderer,
+                [Layer::Flat(&background), Layer::World(&world), Layer::Empty],
+            )?;
+            assert_eq!(opaque, 0);
+            assert!(pixels[center + 1] < 150, "translucent world did not blend");
+            assert!(
+                pixels[center] > 20,
+                "background lost under translucent world"
+            );
+        }
+        // One translucent vertex makes the whole batch blend.
+        world.clear();
+        world.triangle(triangle([0, 200, 0, 255]))?;
+        world.triangle(triangle([0, 0, 200, 254]))?;
+        world.retain();
+        let (_, opaque) = render(
+            window,
+            renderer,
+            [Layer::Flat(&background), Layer::World(&world), Layer::Empty],
+        )?;
+        assert_eq!(opaque, 0);
+        // Flat layers keep blending even when fully opaque.
+        let (_, opaque) = render(
+            window,
+            renderer,
+            [Layer::Flat(&background), Layer::Empty, Layer::Empty],
+        )?;
+        assert_eq!(opaque, 0);
         Ok(())
     })
 }
