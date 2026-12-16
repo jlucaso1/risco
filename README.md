@@ -105,7 +105,9 @@ fn main() -> DrawResult {
 }
 ```
 
-Coverage follows pixel centers and the top-left rule. Vertex colors interpolate, and blending is Porter-Duff source-over on premultiplied storage. Straight input colors premultiply per pixel, then color blends as `src * src_alpha + dst_premult * (1 - src_alpha)` and alpha as `src_alpha + dst_alpha * (1 - src_alpha)`. Both GPU backends use the same state for flat and world layers, clear colors included. `Offscreen` exports the stored premultiplied bytes, so opaque pixels match the input exactly, translucent pixels carry their alpha scale in the color channels, and a zero alpha pixel exports as `[0, 0, 0, 0]`. Call `write_straight` to divide back to straight bytes into a caller supplied buffer, which is the form `Image::new` accepts. Z clips to [-1, 1] and triangles with a non-finite coordinate draw nothing.
+Coverage follows pixel centers and the top-left rule. The rasterizer skips non-finite triangles and those that miss every pixel center or lie beyond the Z range [-1, 1]. See the [offscreen benchmark](bench/offscreen.md) for workloads with different visible areas.
+
+All three backends blend straight RGBA input using Porter-Duff source-over. The stored color is `src_rgb * src_alpha + dst_premult * (1 - src_alpha)` and the stored alpha is `src_alpha + dst_alpha * (1 - src_alpha)`. A fully transparent pixel reads back as `[0, 0, 0, 0]`. Call `Offscreen::write_straight` with a buffer of the same length as `pixels()` before passing the result to `Image::new`. Low alpha can cause rounding loss.
 
 `draw_composition` clears to the composition color, then draws flat layers in order. A nonempty world or textured layer returns `Error::UnsupportedLayer` and leaves the target untouched. An empty world layer is accepted, as both backends skip it. `resize` always zeroes the image, reuses storage when capacity fits, and keeps the old target when the new size fails. See the [offscreen example](examples/offscreen.rs).
 

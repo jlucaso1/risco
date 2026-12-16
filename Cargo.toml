@@ -52,6 +52,10 @@ name = "compare"
 path = "bench/compare.rs"
 
 [[example]]
+name = "offscreen-bench"
+path = "bench/offscreen.rs"
+
+[[example]]
 name = "text"
 required-features = ["wayland", "text"]
 

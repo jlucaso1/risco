@@ -194,12 +194,51 @@ impl Offscreen {
     }
 
     fn draw_triangle(&mut self, tri: &[Vertex; 3]) {
-        let mut nodes = [Node::default(); 3];
-        for (node, vertex) in nodes.iter_mut().zip(tri.iter()) {
+        // Z clipping stays within the original bounds. Strict comparisons
+        // keep centers on a top-left edge eligible for coverage.
+        let [x, y, z] = tri[0].position;
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return;
+        }
+        let (mut min_x, mut min_y, mut min_z) = (x, y, z);
+        let (mut max_x, mut max_y, mut max_z) = (x, y, z);
+        for vertex in &tri[1..] {
             let [x, y, z] = vertex.position;
             if !x.is_finite() || !y.is_finite() || !z.is_finite() {
                 return;
             }
+            if x < min_x {
+                min_x = x;
+            }
+            if y < min_y {
+                min_y = y;
+            }
+            if z < min_z {
+                min_z = z;
+            }
+            if x > max_x {
+                max_x = x;
+            }
+            if y > max_y {
+                max_y = y;
+            }
+            if z > max_z {
+                max_z = z;
+            }
+        }
+        if max_z < -1. || min_z > 1. {
+            return;
+        }
+        if f64::from(max_x) < 0.5
+            || f64::from(min_x) > f64::from(self.width) - 0.5
+            || f64::from(max_y) < 0.5
+            || f64::from(min_y) > f64::from(self.height) - 0.5
+        {
+            return;
+        }
+        let mut nodes = [Node::default(); 3];
+        for (node, vertex) in nodes.iter_mut().zip(tri.iter()) {
+            let [x, y, z] = vertex.position;
             *node = Node {
                 x: f64::from(x),
                 y: f64::from(y),
@@ -212,8 +251,8 @@ impl Offscreen {
         // and only against the planes it actually crosses. A clipped
         // triangle has at most five vertices, so fixed stack arrays keep
         // the draw free of allocations.
-        let below = nodes.iter().any(|node| node.z < -1.);
-        let above = nodes.iter().any(|node| node.z > 1.);
+        let below = min_z < -1.;
+        let above = max_z > 1.;
         if !below && !above {
             self.rasterize(&nodes);
             return;
@@ -748,6 +787,63 @@ mod tests {
             })
             .unwrap();
         assert_eq!(offscreen.pixel(0, 0), Some([1, 2, 3, 255]));
+    }
+
+    #[test]
+    fn triangles_past_the_outermost_centers_draw_nothing() {
+        let clear = [7, 8, 9, 255];
+        let red = [255, 0, 0, 255];
+        // Each rectangle stays strictly past every pixel center on one
+        // axis, or wholly beyond one Z plane. The old path reached the
+        // same pixels through the clamped loop and the Z clip.
+        let mut batch = Batch::default();
+        for rect in [
+            crate::Rect::new(-3., -1., 2., 5.),
+            crate::Rect::new(-1., -1., 1.25, 5.),
+            crate::Rect::new(3.6, -1., 2., 5.),
+            crate::Rect::new(-1., -3., 6., 2.),
+            crate::Rect::new(-1., -1., 6., 1.25),
+            crate::Rect::new(-1., 2.6, 6., 2.),
+        ] {
+            batch
+                .rect(
+                    rect.origin.x,
+                    rect.origin.y,
+                    rect.size.width,
+                    rect.size.height,
+                    red,
+                )
+                .unwrap();
+        }
+        for z in [2., -2.] {
+            batch
+                .triangle([
+                    Vertex::new([0., 0., z], red),
+                    Vertex::new([4., 0., z], red),
+                    Vertex::new([0., 3., z], red),
+                ])
+                .unwrap();
+        }
+        let mut offscreen = target(4, 3, clear);
+        offscreen.draw_batch(&batch);
+        for pixel in offscreen.pixels().as_chunks::<4>().0 {
+            assert_eq!(pixel, &clear);
+        }
+        // A center exactly on the near edge is inside under the top-left
+        // rule, so the strict cull keeps these two rectangles whole.
+        let mut batch = Batch::default();
+        batch.rect(0.5, 0., 1., 3., red).unwrap();
+        let mut offscreen = target(4, 3, clear);
+        offscreen.draw_batch(&batch);
+        assert_eq!(offscreen.pixel(0, 1), Some(red));
+        assert_eq!(offscreen.pixel(1, 1), Some(clear));
+        assert_eq!(offscreen.pixel(2, 1), Some(clear));
+        let mut batch = Batch::default();
+        batch.rect(3.5, 0., 4., 3., red).unwrap();
+        let mut offscreen = target(4, 3, clear);
+        offscreen.draw_batch(&batch);
+        assert_eq!(offscreen.pixel(3, 1), Some(red));
+        assert_eq!(offscreen.pixel(2, 1), Some(clear));
     }
 
     #[test]
