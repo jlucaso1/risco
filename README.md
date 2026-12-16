@@ -12,9 +12,12 @@ Use Forge with a Rust 2024 toolchain and the development libraries listed above.
 forge run --release --example panel
 forge run --release --example prism
 forge run --release --features input --example editor
+forge run --release --features input,text --example timeline
 ```
 
 [Panel](examples/panel.rs) draws a switch and waits for input. [Prism](examples/prism.rs) combines a rotating mesh with a 2D background and controls. Space toggles the switch or pauses the animation. Escape exits. [Editor](examples/editor.rs) keeps shapes in a retained batch and edits them with the pointer and keyboard. Drag a shape to move it, click empty space to deselect, right-click or press R to cycle color, scroll or use arrow keys to resize and move, Tab cycles the selection, Enter duplicates, Delete removes.
+
+[Timeline](examples/timeline.rs) displays a scrollable grid of 8,192 cells. Four retained batches hold the panels, visible cells, selection and text. Click or drag to select a cell. Use the wheel to scroll independently. The arrow keys, Tab, Home and End bring the selection back into view. Space and Enter cycle values. Keys 1 through 4 set a value directly.
 
 ## Vulkan
 

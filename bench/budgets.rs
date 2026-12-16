@@ -1,54 +1,14 @@
 use super::*;
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-    hint::black_box,
-};
+#[path = "alloc_meter.rs"]
+mod alloc_meter;
 
-#[global_allocator]
-static ALLOCATOR: Meter = Meter;
-
-struct Meter;
-
-thread_local! {
-    static FAIL_NEXT: Cell<bool> = const { Cell::new(false) };
-    static COST: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
-}
-
-fn charge(size: usize) -> bool {
-    if FAIL_NEXT.replace(false) {
-        return false;
-    }
-    let (calls, bytes) = COST.get();
-    COST.set((calls.saturating_add(1), bytes.saturating_add(size)));
-    true
-}
-
-// SAFETY: The counter has no destructor and never allocates. System owns every block.
-unsafe impl GlobalAlloc for Meter {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if !charge(layout.size()) {
-            return std::ptr::null_mut();
-        }
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        if !charge(size) {
-            return std::ptr::null_mut();
-        }
-        unsafe { System.realloc(ptr, layout, size) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
+use self::alloc_meter::FAIL_NEXT;
+use std::hint::black_box;
 
 fn budget<T>(calls: usize, bytes: usize, work: impl FnOnce() -> T) -> T {
-    COST.set((0, 0));
+    alloc_meter::reset_cost();
     let result = work();
-    let cost = COST.get();
+    let cost = alloc_meter::cost();
     assert!(
         cost.0 <= calls && cost.1 <= bytes,
         "allocation count and bytes {cost:?} exceed ({calls}, {bytes})"
