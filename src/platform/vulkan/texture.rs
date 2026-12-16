@@ -119,6 +119,20 @@ impl Drop for Handles {
     }
 }
 
+// Error precedence for a settled upload. Confirmed device loss wins
+// over the earlier wait error so the renderer ends its session at
+// once. Submit and wait losses keep their existing precedence.
+fn upload_outcome(recorded: Result<()>, wait_error: Option<Error>, idle_lost: bool) -> Result<()> {
+    if idle_lost {
+        return Err(Error::DeviceLost);
+    }
+    match (recorded, wait_error) {
+        (Ok(()), None) => Ok(()),
+        (Ok(()), Some(error)) => Err(error),
+        (Err(error), _) => Err(error),
+    }
+}
+
 impl TextureStore {
     pub fn new(ctx: &Context) -> Result<Self> {
         let device = ctx.device;
@@ -502,20 +516,20 @@ impl TextureStore {
         } else {
             None
         };
+        let mut idle_lost = false;
         if let Some(error) = &wait_error
             && *error != Error::DeviceLost
         {
-            let _ = check(unsafe { vk::device_wait_idle(device) });
+            idle_lost = matches!(
+                check(unsafe { vk::device_wait_idle(device) }),
+                Err(Error::DeviceLost)
+            );
         }
         unsafe {
             vk::destroy_fence(device, fence, null());
             vk::free_command_buffers(device, self.handles.upload_pool, 1, &cmd);
         }
-        match (recorded, wait_error) {
-            (Ok(()), None) => Ok(()),
-            (Ok(()), Some(error)) => Err(error),
-            (Err(error), _) => Err(error),
-        }
+        upload_outcome(recorded, wait_error, idle_lost)
     }
 }
 
@@ -733,5 +747,36 @@ impl<const N: usize> super::Gpu<'_, N> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::upload_outcome;
+    use crate::Error;
+
+    #[test]
+    fn idle_device_loss_overrides_the_wait_error() {
+        assert_eq!(upload_outcome(Ok(()), None, false), Ok(()));
+        assert_eq!(
+            upload_outcome(Ok(()), Some(Error::OutOfMemory), false),
+            Err(Error::OutOfMemory)
+        );
+        assert_eq!(
+            upload_outcome(Ok(()), Some(Error::OutOfMemory), true),
+            Err(Error::DeviceLost)
+        );
+        assert_eq!(
+            upload_outcome(Ok(()), Some(Error::DeviceLost), false),
+            Err(Error::DeviceLost)
+        );
+        assert_eq!(
+            upload_outcome(Err(Error::DeviceLost), Some(Error::DeviceLost), false),
+            Err(Error::DeviceLost)
+        );
+        assert_eq!(
+            upload_outcome(Err(Error::OutOfMemory), None, false),
+            Err(Error::OutOfMemory)
+        );
     }
 }
