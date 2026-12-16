@@ -31,7 +31,7 @@ required-features = ["window"]
 
 [[example]]
 name = "panel"
-required-features = ["window", "input"]
+required-features = ["window"]
 
 [[example]]
 name = "editor"
