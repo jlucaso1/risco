@@ -475,6 +475,22 @@ impl Offscreen {
         // blended byte by under 0.001. Pixels inside either band
         // recompute from the direct edge functions.
         let span_prod = (max_x - min_x + 1.) * (max_y - min_y + 1.);
+        let span = ThinSpan {
+            tri: [*v0, *v1, *v2],
+            top_left,
+            area,
+            x_start,
+            x_end,
+            uniform,
+            uniform_color,
+        };
+        // Edge-slope row intervals skip bounding-box pixels outside the
+        // triangle. corrected_row_span rechecks each boundary with the
+        // exact covered() path and rows off by more than its correction
+        // bound fall back to the full row, so coverage matches the scan
+        // and the stepped path. Huge coordinates quantize slope bounds
+        // far beyond a pixel and would fall back row after row, so the
+        // thin gates keep them on the full row.
         if uniform.is_none()
             && uniform_color.is_none()
             && area * 4096. >= span_prod
@@ -487,179 +503,149 @@ impl Offscreen {
                 span_prod,
                 x_start,
                 x_end,
+                thin: thin_stepped_eligible(&span, span_prod, y_end - y_start),
             };
             self.rasterize_stepped(&info, y_start, y_end);
             return;
         }
+        if thin_eligible(&span, span_prod, y_end - y_start) {
+            self.rasterize_thin(&span, y_start, y_end);
+            return;
+        }
+        self.scan_rows(&span, y_start, y_end);
+    }
+
+    #[inline]
+    fn scan_rows(&mut self, span: &ThinSpan, y_start: u32, y_end: u32) {
+        let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
         for y in y_start..y_end {
             let py = f64::from(y) + 0.5;
-            for x in x_start..x_end {
+            for x in span.x_start..span.x_end {
                 let px = f64::from(x) + 0.5;
-                let [w0, w1, w2] = match covered_weights(v0, v1, v2, &top_left, px, py) {
-                    Some(weights) => weights,
-                    None => continue,
+                let Some(weights) = covered_weights(v0, v1, v2, &span.top_left, px, py) else {
+                    continue;
                 };
                 let index = (y as usize * self.width as usize + x as usize) * 4;
-                if let Some(color) = uniform {
+                if let Some(color) = span.uniform {
                     self.pixels[index..index + 4].copy_from_slice(&color);
                     continue;
                 }
-                if let Some(fg) = uniform_color {
-                    let alpha = u32::from(fg[3]);
-                    let rest = 255 - alpha;
-                    for (dst, &src) in self.pixels[index..index + 3].iter_mut().zip(&fg[..3]) {
-                        let bg = u32::from(*dst);
-                        *dst = ((u32::from(src) * alpha + bg * rest + 127) / 255) as u8;
-                    }
-                    let bg_alpha = u32::from(self.pixels[index + 3]);
-                    self.pixels[index + 3] = ((alpha * 255 + bg_alpha * rest + 127) / 255) as u8;
+                if let Some(fg) = span.uniform_color {
+                    self.blend_uniform_color_at(index, fg);
                     continue;
                 }
-                let weights = [w0 / area, w1 / area, w2 / area];
-                let mut src = [0.; 4];
-                for (weight, node) in weights.iter().zip([v0, v1, v2]) {
-                    for (channel, value) in src.iter_mut().zip(node.color) {
-                        *channel += weight * f64::from(value);
-                    }
+                self.blend_gradient_at(index, weights, span.area, [v0, v1, v2]);
+            }
+        }
+    }
+
+    #[inline]
+    fn blend_uniform_color_at(&mut self, index: usize, fg: Color) {
+        let alpha = u32::from(fg[3]);
+        let rest = 255 - alpha;
+        for (dst, &src) in self.pixels[index..index + 3].iter_mut().zip(&fg[..3]) {
+            let bg = u32::from(*dst);
+            *dst = ((u32::from(src) * alpha + bg * rest + 127) / 255) as u8;
+        }
+        let bg_alpha = u32::from(self.pixels[index + 3]);
+        self.pixels[index + 3] = ((alpha * 255 + bg_alpha * rest + 127) / 255) as u8;
+    }
+
+    #[inline]
+    fn blend_gradient_at(&mut self, index: usize, weights: [f64; 3], area: f64, nodes: [&Node; 3]) {
+        let weights = [weights[0] / area, weights[1] / area, weights[2] / area];
+        let mut src = [0.; 4];
+        for (weight, node) in weights.iter().zip(nodes) {
+            for (channel, value) in src.iter_mut().zip(node.color) {
+                *channel += weight * f64::from(value);
+            }
+        }
+        let alpha = src[3];
+        let rest = 1. - alpha;
+        // Stored destination bytes are premultiplied. Source color
+        // scales by its own alpha before the over step, and result
+        // alpha accumulates instead of scaling.
+        for (channel, &source) in src[..3].iter().enumerate() {
+            let dst = f64::from(self.pixels[index + channel]) / 255.;
+            let blended = (source * alpha + dst * rest).clamp(0., 1.);
+            self.pixels[index + channel] = (blended * 255.).round() as u8;
+        }
+        let dst_alpha = f64::from(self.pixels[index + 3]) / 255.;
+        let blended = (alpha + dst_alpha * rest).clamp(0., 1.);
+        self.pixels[index + 3] = (blended * 255.).round() as u8;
+    }
+
+    #[inline(never)]
+    fn rasterize_uniform_span(&mut self, span: &UniformSpan, y_start: u32, y_end: u32) {
+        let edges = EdgeData::new(&span.tri);
+        for y in y_start..y_end {
+            let py = f64::from(y) + 0.5;
+            match corrected_row_span(
+                &span.tri,
+                &span.top_left,
+                &edges,
+                span.x_start,
+                span.x_end,
+                py,
+            ) {
+                RowSpan::Empty => continue,
+                RowSpan::Fallback => self.fill_uniform_row(span, y),
+                RowSpan::Span(start, end) => {
+                    let stride = self.width as usize;
+                    let row_start = y as usize * stride + start as usize;
+                    let row_end = y as usize * stride + end as usize;
+                    self.pixels.as_chunks_mut::<4>().0[row_start..row_end].fill(span.color);
                 }
-                let alpha = src[3];
-                let rest = 1. - alpha;
-                // Stored destination bytes are premultiplied. Source
-                // color scales by its own alpha before the over step,
-                // and result alpha accumulates instead of scaling.
-                for (channel, &source) in src[..3].iter().enumerate() {
-                    let dst = f64::from(self.pixels[index + channel]) / 255.;
-                    let blended = (source * alpha + dst * rest).clamp(0., 1.);
-                    self.pixels[index + channel] = (blended * 255.).round() as u8;
-                }
-                let dst_alpha = f64::from(self.pixels[index + 3]) / 255.;
-                let blended = (alpha + dst_alpha * rest).clamp(0., 1.);
-                self.pixels[index + 3] = (blended * 255.).round() as u8;
             }
         }
     }
 
     #[inline(never)]
-    fn rasterize_uniform_span(&mut self, span: &UniformSpan, y_start: u32, y_end: u32) {
+    fn rasterize_thin(&mut self, span: &ThinSpan, y_start: u32, y_end: u32) {
         let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
-        let top_left = &span.top_left;
-        let color = span.color;
-        let x_start = span.x_start;
-        let x_end = span.x_end;
-        // The slope intersection for a row is only a starting guess. Each
-        // boundary pixel is rechecked with covered_weights, which is
-        // monotone along a row, and a guess more than a few pixels off
-        // falls back to the per-pixel scan, so span coverage matches the
-        // scan exactly even where slope rounding is large.
-        let edges = [(*v1, *v2), (*v2, *v0), (*v0, *v1)];
-        let mut slopes = [0.; 3];
-        for (slope, &(a, b)) in slopes.iter_mut().zip(&edges) {
-            let dy = b.y - a.y;
-            if dy != 0. {
-                *slope = (b.x - a.x) / dy;
-            }
+        let edges = EdgeData::new(&span.tri);
+        if edges.slopes.iter().any(|slope| !slope.is_finite()) {
+            self.scan_rows(span, y_start, y_end);
+            return;
         }
-        const MAX_CORRECTION: u32 = 8;
         for y in y_start..y_end {
             let py = f64::from(y) + 0.5;
-            let mut start = x_start;
-            let mut end = x_end;
-            let mut fallback = false;
-            let mut empty = false;
-            for (i, &(a, b)) in edges.iter().enumerate() {
-                let dy = b.y - a.y;
-                if dy == 0. {
-                    let w = edge(a, b, a.x, py);
-                    if w < 0. || (w == 0. && !top_left[i]) {
-                        empty = true;
-                    }
+            let (start, end) = match corrected_row_span(
+                &span.tri,
+                &span.top_left,
+                &edges,
+                span.x_start,
+                span.x_end,
+                py,
+            ) {
+                RowSpan::Empty => continue,
+                RowSpan::Fallback => {
+                    self.scan_rows(span, y, y + 1);
                     continue;
                 }
-                let bound = a.x + slopes[i] * (py - a.y);
-                if bound.is_nan() {
-                    fallback = true;
-                    break;
-                }
-                let shifted = bound - 0.5;
-                if dy < 0. {
-                    let edge_start = if top_left[i] {
-                        shifted.ceil()
-                    } else {
-                        shifted.floor() + 1.
-                    };
-                    let edge_start =
-                        clamp_f64(edge_start, f64::from(x_start), f64::from(x_end)) as u32;
-                    if edge_start > start {
-                        start = edge_start;
-                    }
-                } else {
-                    let edge_end = if top_left[i] {
-                        shifted.floor() + 1.
-                    } else {
-                        shifted.ceil()
-                    };
-                    let edge_end = clamp_f64(edge_end, f64::from(x_start), f64::from(x_end)) as u32;
-                    if edge_end < end {
-                        end = edge_end;
-                    }
-                }
-            }
-            if empty {
+                RowSpan::Span(start, end) => (start, end),
+            };
+            if let Some(color) = span.uniform {
+                let stride = self.width as usize;
+                let row_start = y as usize * stride + start as usize;
+                let row_end = y as usize * stride + end as usize;
+                self.pixels.as_chunks_mut::<4>().0[row_start..row_end].fill(color);
                 continue;
             }
-            if fallback || start >= end {
-                self.fill_uniform_row(span, y);
+            if let Some(fg) = span.uniform_color {
+                for x in start..end {
+                    let index = (y as usize * self.width as usize + x as usize) * 4;
+                    self.blend_uniform_color_at(index, fg);
+                }
                 continue;
             }
-            let inside = |x: u32| covered(v0, v1, v2, top_left, f64::from(x) + 0.5, py);
-            let mut steps = 0u32;
-            let mut failed = false;
-            while start > x_start && inside(start - 1) {
-                start -= 1;
-                steps += 1;
-                if steps > MAX_CORRECTION {
-                    failed = true;
-                    break;
+            for x in start..end {
+                let px = f64::from(x) + 0.5;
+                if let Some(weights) = covered_weights(v0, v1, v2, &span.top_left, px, py) {
+                    let index = (y as usize * self.width as usize + x as usize) * 4;
+                    self.blend_gradient_at(index, weights, span.area, [v0, v1, v2]);
                 }
             }
-            while !failed && start < x_end && !inside(start) {
-                start += 1;
-                steps += 1;
-                if steps > MAX_CORRECTION {
-                    failed = true;
-                    break;
-                }
-            }
-            if !failed && start >= x_end {
-                failed = true;
-            }
-            if !failed && end <= start {
-                end = start + 1;
-            }
-            while !failed && end < x_end && inside(end) {
-                end += 1;
-                steps += 1;
-                if steps > MAX_CORRECTION {
-                    failed = true;
-                    break;
-                }
-            }
-            while !failed && end > start && !inside(end - 1) {
-                end -= 1;
-                steps += 1;
-                if steps > MAX_CORRECTION {
-                    failed = true;
-                    break;
-                }
-            }
-            if failed || end <= start {
-                self.fill_uniform_row(span, y);
-                continue;
-            }
-            let stride = self.width as usize;
-            let row_start = y as usize * stride + start as usize;
-            let row_end = y as usize * stride + end as usize;
-            self.pixels.as_chunks_mut::<4>().0[row_start..row_end].fill(color);
         }
     }
 
@@ -693,12 +679,36 @@ impl Offscreen {
                 *channel += coeff * f64::from(value);
             }
         }
+        // A thin row starts stepping from its corrected interval. The
+        // first pixel is a direct evaluation and the 128-step resync
+        // below still bounds every stepped run, so the stepped values
+        // keep the same error band as a run from the box edge.
+        let edges = if span.thin {
+            let data = EdgeData::new(&span.tri);
+            if data.slopes.iter().all(|slope| slope.is_finite()) {
+                Some(data)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         for y in y_start..y_end {
             let py = f64::from(y) + 0.5;
-            let px0 = f64::from(x_start) + 0.5;
+            let (row_start, row_end) = match &edges {
+                Some(data) => {
+                    match corrected_row_span(&span.tri, top_left, data, x_start, x_end, py) {
+                        RowSpan::Empty => continue,
+                        RowSpan::Fallback => (x_start, x_end),
+                        RowSpan::Span(start, end) => (start, end),
+                    }
+                }
+                None => (x_start, x_end),
+            };
+            let px0 = f64::from(row_start) + 0.5;
             let (mut w, mut src) = direct_at(v0, v1, v2, px0, py, area);
             let mut steps = 0u32;
-            for x in x_start..x_end {
+            for x in row_start..row_end {
                 if steps >= 128
                     || w[0].abs() <= w_epsilon
                     || w[1].abs() <= w_epsilon
@@ -806,6 +816,49 @@ struct SteppedSpan {
     span_prod: f64,
     x_start: u32,
     x_end: u32,
+    thin: bool,
+}
+
+/// Ordered triangle and clamped row bounds for the general scan and
+/// the thin row-interval fill over the same bounds.
+#[derive(Clone, Copy)]
+struct ThinSpan {
+    tri: [Node; 3],
+    top_left: [bool; 3],
+    area: f64,
+    x_start: u32,
+    x_end: u32,
+    uniform: Option<Color>,
+    uniform_color: Option<Color>,
+}
+
+/// The three edges of an ordered triangle with each edge slope `dx/dy`.
+/// Horizontal edges keep a zero slope and are handled by their exact
+/// constant weight in `corrected_row_span`.
+#[derive(Clone, Copy)]
+struct EdgeData {
+    edges: [(Node, Node); 3],
+    slopes: [f64; 3],
+}
+
+impl EdgeData {
+    fn new(tri: &[Node; 3]) -> Self {
+        let edges = [(tri[1], tri[2]), (tri[2], tri[0]), (tri[0], tri[1])];
+        let mut slopes = [0.; 3];
+        for (slope, &(a, b)) in slopes.iter_mut().zip(&edges) {
+            let dy = b.y - a.y;
+            if dy != 0. {
+                *slope = (b.x - a.x) / dy;
+            }
+        }
+        Self { edges, slopes }
+    }
+}
+
+enum RowSpan {
+    Empty,
+    Fallback,
+    Span(u32, u32),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -828,6 +881,166 @@ fn clamp_f64(value: f64, min: f64, max: f64) -> f64 {
     } else {
         value
     }
+}
+
+/// The slope intersection for a row is only a starting guess. Each
+/// boundary pixel is rechecked with `covered`, which is monotone along
+/// a row, and a guess more than a few pixels off falls back to the
+/// per-pixel scan, so span coverage matches the scan exactly even
+/// where slope rounding is large. A horizontal edge weight is the
+/// same for every pixel in the row, so excluding it proves the row
+/// empty without a scan.
+#[inline(never)]
+fn corrected_row_span(
+    tri: &[Node; 3],
+    top_left: &[bool; 3],
+    edges: &EdgeData,
+    x_start: u32,
+    x_end: u32,
+    py: f64,
+) -> RowSpan {
+    let (v0, v1, v2) = (&tri[0], &tri[1], &tri[2]);
+    const MAX_CORRECTION: u32 = 8;
+    let mut start = x_start;
+    let mut end = x_end;
+    let mut fallback = false;
+    let mut empty = false;
+    for (i, &(a, b)) in edges.edges.iter().enumerate() {
+        let dy = b.y - a.y;
+        if dy == 0. {
+            let w = edge(a, b, a.x, py);
+            if w < 0. || (w == 0. && !top_left[i]) {
+                empty = true;
+            }
+            continue;
+        }
+        let bound = a.x + edges.slopes[i] * (py - a.y);
+        if bound.is_nan() {
+            fallback = true;
+            break;
+        }
+        let shifted = bound - 0.5;
+        if dy < 0. {
+            let edge_start = if top_left[i] {
+                shifted.ceil()
+            } else {
+                shifted.floor() + 1.
+            };
+            let edge_start = clamp_f64(edge_start, f64::from(x_start), f64::from(x_end)) as u32;
+            if edge_start > start {
+                start = edge_start;
+            }
+        } else {
+            let edge_end = if top_left[i] {
+                shifted.floor() + 1.
+            } else {
+                shifted.ceil()
+            };
+            let edge_end = clamp_f64(edge_end, f64::from(x_start), f64::from(x_end)) as u32;
+            if edge_end < end {
+                end = edge_end;
+            }
+        }
+    }
+    if empty {
+        return RowSpan::Empty;
+    }
+    if fallback || start >= end {
+        return RowSpan::Fallback;
+    }
+    let inside = |x: u32| covered(v0, v1, v2, top_left, f64::from(x) + 0.5, py);
+    let mut steps = 0u32;
+    let mut failed = false;
+    while start > x_start && inside(start - 1) {
+        start -= 1;
+        steps += 1;
+        if steps > MAX_CORRECTION {
+            failed = true;
+            break;
+        }
+    }
+    while !failed && start < x_end && !inside(start) {
+        start += 1;
+        steps += 1;
+        if steps > MAX_CORRECTION {
+            failed = true;
+            break;
+        }
+    }
+    if !failed && start >= x_end {
+        failed = true;
+    }
+    if !failed && end <= start {
+        end = start + 1;
+    }
+    while !failed && end < x_end && inside(end) {
+        end += 1;
+        steps += 1;
+        if steps > MAX_CORRECTION {
+            failed = true;
+            break;
+        }
+    }
+    while !failed && end > start && !inside(end - 1) {
+        end -= 1;
+        steps += 1;
+        if steps > MAX_CORRECTION {
+            failed = true;
+            break;
+        }
+    }
+    if failed || end <= start {
+        RowSpan::Fallback
+    } else {
+        RowSpan::Span(start, end)
+    }
+}
+
+/// Estimated wasted and covered pixels in the clipped box, scaling
+/// the unclipped waste fraction to that box. Coordinates past `1e15`
+/// quantize slope bounds far beyond a pixel, so they return `None`
+/// and keep the full row instead of falling back row after row.
+#[inline]
+fn clipped_waste(span: &ThinSpan, span_prod: f64, clipped_height: u32) -> Option<(f64, f64)> {
+    if !(span_prod > 0. && span_prod.is_finite() && span.area.is_finite()) {
+        return None;
+    }
+    let magnitude = span.tri[0]
+        .x
+        .abs()
+        .max(span.tri[1].x.abs())
+        .max(span.tri[2].x.abs())
+        .max(span.tri[0].y.abs())
+        .max(span.tri[1].y.abs())
+        .max(span.tri[2].y.abs());
+    if magnitude > 1e15 {
+        return None;
+    }
+    let clipped_width = span.x_end - span.x_start;
+    let clipped = f64::from(clipped_width) * f64::from(clipped_height);
+    let covered = (span.area * 0.5).min(span_prod);
+    let wasted = clipped * (1. - covered / span_prod).clamp(0., 1.);
+    Some((wasted, clipped - wasted))
+}
+
+/// Waste gate for replacing the per-pixel scan. Slope setup is three
+/// divisions per triangle and each row pays a few boundary probes, so
+/// the estimate must clear eight scan pixels per row plus a margin.
+#[inline]
+fn thin_eligible(span: &ThinSpan, span_prod: f64, clipped_height: u32) -> bool {
+    clipped_waste(span, span_prod, clipped_height)
+        .is_some_and(|(wasted, _)| wasted > f64::from(clipped_height) * 8. + 64.)
+}
+
+/// Waste gate for replacing stepped rows. A stepped uncovered pixel
+/// is only a few adds, so the interval must skip far more than the
+/// probes cost per row and most of the box must be waste. Fat
+/// triangles keep the full stepped rows.
+#[inline]
+fn thin_stepped_eligible(span: &ThinSpan, span_prod: f64, clipped_height: u32) -> bool {
+    clipped_waste(span, span_prod, clipped_height).is_some_and(|(wasted, covered)| {
+        wasted > f64::from(clipped_height) * 32. + 64. && wasted > covered * 4.
+    })
 }
 
 #[inline(never)]
@@ -1629,6 +1842,262 @@ mod tests {
         );
     }
 
+    fn thin_forced(width: u32, height: u32, tri: &[(f32, f32); 3], colors: &[Color; 3]) -> bool {
+        let nodes: [Node; 3] = std::array::from_fn(|i| {
+            let (x, y) = tri[i];
+            Node {
+                x: f64::from(x),
+                y: f64::from(y),
+                z: 0.,
+                color: colors[i].map(|c| f32::from(c) / 255.),
+            }
+        });
+        let area = edge(nodes[0], nodes[1], nodes[2].x, nodes[2].y);
+        if area == 0. {
+            return false;
+        }
+        let mut order = [0, 1, 2];
+        if area < 0. {
+            order.swap(1, 2);
+        }
+        let area = area.abs();
+        let (v0, v1, v2) = (&nodes[order[0]], &nodes[order[1]], &nodes[order[2]]);
+        let top_left = [
+            is_top_left(*v1, *v2),
+            is_top_left(*v2, *v0),
+            is_top_left(*v0, *v1),
+        ];
+        let (min_x, max_x, min_y, max_y) = (
+            v0.x.min(v1.x).min(v2.x),
+            v0.x.max(v1.x).max(v2.x),
+            v0.y.min(v1.y).min(v2.y),
+            v0.y.max(v1.y).max(v2.y),
+        );
+        let x_start = clamp_f64(min_x.floor(), 0., f64::from(width)) as u32;
+        let x_end = clamp_f64(max_x.ceil(), 0., f64::from(width)) as u32;
+        let y_start = clamp_f64(min_y.floor(), 0., f64::from(height)) as u32;
+        let y_end = clamp_f64(max_y.ceil(), 0., f64::from(height)) as u32;
+        if x_start >= x_end || y_start >= y_end {
+            return false;
+        }
+        let uniform = uniform_opaque(v0, v1, v2, area);
+        if uniform.is_some() && x_end - x_start >= 8 {
+            return false;
+        }
+        let span_prod = (max_x - min_x + 1.) * (max_y - min_y + 1.);
+        let uniform_color: Option<Color> = if uniform.is_none()
+            && v0.color == v1.color
+            && v1.color == v2.color
+            && area * 4096. >= span_prod
+        {
+            let color = std::array::from_fn(|i| (v0.color[i] * 255.).round() as u8);
+            if std::array::from_fn(|i| f32::from(color[i]) / 255.) == v0.color {
+                Some(color)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let span = ThinSpan {
+            tri: [*v0, *v1, *v2],
+            top_left,
+            area,
+            x_start,
+            x_end,
+            uniform,
+            uniform_color,
+        };
+        let clipped_height = y_end - y_start;
+        if uniform.is_none()
+            && span.uniform_color.is_none()
+            && area * 4096. >= span_prod
+            && x_end - x_start >= 32
+        {
+            thin_stepped_eligible(&span, span_prod, clipped_height)
+        } else {
+            thin_eligible(&span, span_prod, clipped_height)
+        }
+    }
+
+    fn assert_thin_matches_direct(
+        width: u32,
+        height: u32,
+        tri: [(f32, f32); 3],
+        colors: [Color; 3],
+    ) {
+        const CLEAR: Color = [58, 109, 85, 55];
+        let nodes: [Node; 3] = std::array::from_fn(|i| {
+            let (x, y) = tri[i];
+            Node {
+                x: f64::from(x),
+                y: f64::from(y),
+                z: 0.,
+                color: colors[i].map(|c| f32::from(c) / 255.),
+            }
+        });
+        let stored = premultiplied_bytes(CLEAR);
+        let mut expected = vec![0u8; width as usize * height as usize * 4];
+        for chunk in expected.as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&stored);
+        }
+        let area = edge(nodes[0], nodes[1], nodes[2].x, nodes[2].y);
+        if area != 0. {
+            let mut order = [0, 1, 2];
+            if area < 0. {
+                order.swap(1, 2);
+            }
+            let area = area.abs();
+            let (v0, v1, v2) = (&nodes[order[0]], &nodes[order[1]], &nodes[order[2]]);
+            let top_left = [
+                is_top_left(*v1, *v2),
+                is_top_left(*v2, *v0),
+                is_top_left(*v0, *v1),
+            ];
+            let (min_x, max_x, min_y, max_y) = (
+                v0.x.min(v1.x).min(v2.x),
+                v0.x.max(v1.x).max(v2.x),
+                v0.y.min(v1.y).min(v2.y),
+                v0.y.max(v1.y).max(v2.y),
+            );
+            let x_start = clamp_f64(min_x.floor(), 0., f64::from(width)) as u32;
+            let x_end = clamp_f64(max_x.ceil(), 0., f64::from(width)) as u32;
+            let y_start = clamp_f64(min_y.floor(), 0., f64::from(height)) as u32;
+            let y_end = clamp_f64(max_y.ceil(), 0., f64::from(height)) as u32;
+            let uniform = uniform_opaque(v0, v1, v2, area);
+            let span_prod = (max_x - min_x + 1.) * (max_y - min_y + 1.);
+            let uniform_color: Option<Color> = if uniform.is_none()
+                && v0.color == v1.color
+                && v1.color == v2.color
+                && area * 4096. >= span_prod
+            {
+                let color = std::array::from_fn(|i| (v0.color[i] * 255.).round() as u8);
+                if std::array::from_fn(|i| f32::from(color[i]) / 255.) == v0.color {
+                    Some(color)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            for y in y_start..y_end {
+                for x in x_start..x_end {
+                    let px = f64::from(x) + 0.5;
+                    let py = f64::from(y) + 0.5;
+                    let Some([w0, w1, w2]) = covered_weights(v0, v1, v2, &top_left, px, py) else {
+                        continue;
+                    };
+                    let index = (y as usize * width as usize + x as usize) * 4;
+                    if let Some(color) = uniform {
+                        expected[index..index + 4].copy_from_slice(&color);
+                        continue;
+                    }
+                    if let Some(fg) = uniform_color {
+                        let alpha = u32::from(fg[3]);
+                        let rest = 255 - alpha;
+                        for (dst, &src) in expected[index..index + 3].iter_mut().zip(&fg[..3]) {
+                            let bg = u32::from(*dst);
+                            *dst = ((u32::from(src) * alpha + bg * rest + 127) / 255) as u8;
+                        }
+                        let bg_alpha = u32::from(expected[index + 3]);
+                        expected[index + 3] = ((alpha * 255 + bg_alpha * rest + 127) / 255) as u8;
+                        continue;
+                    }
+                    let weights = [w0 / area, w1 / area, w2 / area];
+                    let mut src = [0.; 4];
+                    for (weight, node) in weights.iter().zip([v0, v1, v2]) {
+                        for (channel, value) in src.iter_mut().zip(node.color) {
+                            *channel += weight * f64::from(value);
+                        }
+                    }
+                    let alpha = src[3];
+                    let rest = 1. - alpha;
+                    for channel in 0..3 {
+                        let dst = f64::from(expected[index + channel]) / 255.;
+                        let blended = (src[channel] * alpha + dst * rest).clamp(0., 1.);
+                        expected[index + channel] = (blended * 255.).round() as u8;
+                    }
+                    let dst_alpha = f64::from(expected[index + 3]) / 255.;
+                    let blended = (alpha + dst_alpha * rest).clamp(0., 1.);
+                    expected[index + 3] = (blended * 255.).round() as u8;
+                }
+            }
+        }
+        let mut batch = Batch::default();
+        batch
+            .triangle(std::array::from_fn(|i| {
+                let (x, y) = tri[i];
+                Vertex::new([x, y, 0.], colors[i])
+            }))
+            .unwrap();
+        let mut offscreen = target(width, height, CLEAR);
+        offscreen.draw_batch(&batch);
+        assert_eq!(
+            offscreen.pixels(),
+            expected.as_slice(),
+            "{tri:?} {colors:?}"
+        );
+    }
+
+    fn assert_thin_matches_scan(
+        width: u32,
+        height: u32,
+        tri: [(f64, f64); 3],
+        colors: [Color; 3],
+        uniform: Option<Color>,
+        uniform_color: Option<Color>,
+    ) {
+        const CLEAR: Color = [58, 109, 85, 55];
+        let nodes: [Node; 3] = std::array::from_fn(|i| {
+            let (x, y) = tri[i];
+            Node {
+                x,
+                y,
+                z: 0.,
+                color: colors[i].map(|c| f32::from(c) / 255.),
+            }
+        });
+        let area = edge(nodes[0], nodes[1], nodes[2].x, nodes[2].y);
+        if area == 0. {
+            return;
+        }
+        let mut order = [0, 1, 2];
+        if area < 0. {
+            order.swap(1, 2);
+        }
+        let area = area.abs();
+        let (v0, v1, v2) = (&nodes[order[0]], &nodes[order[1]], &nodes[order[2]]);
+        let top_left = [
+            is_top_left(*v1, *v2),
+            is_top_left(*v2, *v0),
+            is_top_left(*v0, *v1),
+        ];
+        let x_start = clamp_f64(v0.x.min(v1.x).min(v2.x).floor(), 0., f64::from(width)) as u32;
+        let x_end = clamp_f64(v0.x.max(v1.x).max(v2.x).ceil(), 0., f64::from(width)) as u32;
+        let y_start = clamp_f64(v0.y.min(v1.y).min(v2.y).floor(), 0., f64::from(height)) as u32;
+        let y_end = clamp_f64(v0.y.max(v1.y).max(v2.y).ceil(), 0., f64::from(height)) as u32;
+        let span = ThinSpan {
+            tri: [*v0, *v1, *v2],
+            top_left,
+            area,
+            x_start,
+            x_end,
+            uniform,
+            uniform_color,
+        };
+        let mut thin = target(width, height, CLEAR);
+        let mut scan = target(width, height, CLEAR);
+        if x_start < x_end && y_start < y_end {
+            thin.rasterize_thin(&span, y_start, y_end);
+            scan.scan_rows(&span, y_start, y_end);
+        }
+        assert_eq!(
+            thin.pixels(),
+            scan.pixels(),
+            "{tri:?} {colors:?} {uniform:?} {uniform_color:?}"
+        );
+    }
+
     #[test]
     fn stepped_gradient_matches_direct_scan_on_random_triangles() {
         const HOSTILE: [f32; 12] = [
@@ -1739,6 +2208,133 @@ mod tests {
             );
             assert_stepped_matches_direct(width, height, tri, colors);
         }
+    }
+
+    #[test]
+    fn thin_gradient_matches_direct_scan_on_diagonal_strips() {
+        let colors: [Color; 3] = [[255, 17, 3, 200], [3, 249, 61, 170], [19, 23, 251, 90]];
+        let cases = [
+            (128, 64, [(2., 8.), (118., 44.), (118., 48.)]),
+            (128, 64, [(2., 10.), (118., 46.), (6., 14.)]),
+            (128, 64, [(2., 56.), (118., 20.), (118., 16.)]),
+            (128, 64, [(2., 54.), (118., 18.), (6., 50.)]),
+            (128, 64, [(118., 8.), (10., 56.), (6., 56.)]),
+            (128, 128, [(58., 2.), (70., 122.), (66., 122.)]),
+            (128, 128, [(70., 2.), (58., 122.), (62., 122.)]),
+        ];
+        for (width, height, tri) in cases {
+            assert!(thin_forced(width, height, &tri, &colors), "{tri:?}");
+            assert_thin_matches_direct(width, height, tri, colors);
+        }
+    }
+
+    #[test]
+    fn thin_uniform_translucent_matches_direct_scan_on_large_triangles() {
+        let colors: [Color; 3] = [[200, 90, 40, 128]; 3];
+        let cases = [
+            (96, 64, [(2., 2.), (94., 4.), (4., 60.)]),
+            (128, 64, [(2., 8.), (118., 44.), (118., 48.)]),
+            (256, 16, [(4., 4.), (252., 8.), (4., 12.)]),
+            (64, 96, [(20., 2.), (44., 94.), (30., 94.)]),
+            (96, 96, [(4., 92.), (92., 4.), (88., 2.)]),
+        ];
+        for (width, height, tri) in cases {
+            assert!(thin_forced(width, height, &tri, &colors), "{tri:?}");
+            assert_thin_matches_direct(width, height, tri, colors);
+        }
+    }
+
+    #[test]
+    fn thin_matches_scan_on_random_and_hostile_triangles() {
+        let mut rng = TestRng::new(0x592a_0005);
+        for _ in 0..300 {
+            let tri =
+                std::array::from_fn(|_| (random_span_coord(&mut rng), random_span_coord(&mut rng)));
+            let colors: [Color; 3] =
+                std::array::from_fn(|_| std::array::from_fn(|_| rng.next() as u8));
+            assert_thin_matches_scan(32, 24, tri, colors, None, None);
+        }
+        for _ in 0..200 {
+            let tri =
+                std::array::from_fn(|_| (random_span_coord(&mut rng), random_span_coord(&mut rng)));
+            assert_thin_matches_scan(
+                32,
+                24,
+                tri,
+                [[200, 90, 40, 128]; 3],
+                None,
+                Some([200, 90, 40, 128]),
+            );
+        }
+        for _ in 0..100 {
+            let tri =
+                std::array::from_fn(|_| (random_span_coord(&mut rng), random_span_coord(&mut rng)));
+            assert_thin_matches_scan(
+                32,
+                24,
+                tri,
+                [[200, 90, 40, 255]; 3],
+                Some([200, 90, 40, 255]),
+                None,
+            );
+        }
+        let colors: [Color; 3] = [[255, 0, 0, 200], [0, 255, 0, 128], [0, 0, 255, 255]];
+        for tri in [
+            [(-1e30, -1e30), (1e30, -1e30), (0., 1e30)],
+            [(1e30, 1e30), (-1e30, -1e30), (-1e30, 1e30)],
+            [(2., 10.), (26., 10.25), (2., 10.5)],
+            [(0.5, 0.5), (19.5, 0.5), (0.5, 15.5)],
+            [(10.5, 10.5), (12.5, 10.5), (10.5, 12.5)],
+            [(0., 0.), (1e300, 1e-300), (0., 10.)],
+            [(f64::NAN, 0.), (10., 0.), (0., 10.)],
+        ] {
+            assert_thin_matches_scan(20, 16, tri, colors, None, None);
+        }
+    }
+
+    #[test]
+    fn thin_gradient_matches_direct_scan_on_quarter_step_triangles() {
+        let mut rng = TestRng::new(0x592a_0006);
+        let mut forced = 0usize;
+        for i in 0..300 {
+            let at =
+                |rng: &mut TestRng, steps: usize, base: f32| rng.below(steps) as f32 * 0.25 + base;
+            let (a, b) = match i % 4 {
+                0 => (
+                    (at(&mut rng, 96, -8.), at(&mut rng, 112, -8.)),
+                    (at(&mut rng, 96, 48.), at(&mut rng, 112, 28.)),
+                ),
+                1 => (
+                    (at(&mut rng, 96, -8.), at(&mut rng, 112, 28.)),
+                    (at(&mut rng, 96, 48.), at(&mut rng, 112, -8.)),
+                ),
+                2 => (
+                    (at(&mut rng, 128, 16.), at(&mut rng, 80, -8.)),
+                    (at(&mut rng, 128, 16.), at(&mut rng, 80, 36.)),
+                ),
+                _ => (
+                    (at(&mut rng, 80, -8.), at(&mut rng, 64, 16.)),
+                    (at(&mut rng, 80, 52.), at(&mut rng, 64, 16.)),
+                ),
+            };
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let len = (dx * dx + dy * dy).sqrt();
+            let off = ((rng.below(13) as i32) - 6) as f32 * 0.5;
+            let mid = ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5);
+            let raw = (mid.0 - dy / len * off, mid.1 + dx / len * off);
+            let c = ((raw.0 * 4.).round() * 0.25, (raw.1 * 4.).round() * 0.25);
+            let tri = [a, b, c];
+            let mut colors: [Color; 3] =
+                std::array::from_fn(|_| std::array::from_fn(|_| rng.next() as u8));
+            if colors[0] == colors[1] && colors[1] == colors[2] {
+                colors[1][0] = colors[1][0].wrapping_add(1);
+            }
+            if thin_forced(64, 48, &tri, &colors) {
+                forced += 1;
+            }
+            assert_thin_matches_direct(64, 48, tri, colors);
+        }
+        assert!(forced >= 80, "thin path forced only {forced} times");
     }
 
     #[test]
