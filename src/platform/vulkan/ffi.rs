@@ -1277,6 +1277,9 @@ unsafe extern "C" {
         p_allocate_info: *const CommandBufferAllocateInfo,
         p_command_buffers: *mut CommandBuffer,
     ) -> i32;
+    #[cfg(feature = "textures")]
+    #[link_name = "vkResetCommandBuffer"]
+    pub fn reset_command_buffer(command_buffer: CommandBuffer, flags: u32) -> i32;
     #[link_name = "vkBeginCommandBuffer"]
     pub fn begin_command_buffer(
         command_buffer: CommandBuffer,
@@ -1457,14 +1460,6 @@ unsafe extern "C" {
         physical_device: PhysicalDevice,
         format: u32,
         p_format_properties: *mut PhysicalDeviceFormatProperties,
-    );
-    #[cfg(feature = "textures")]
-    #[link_name = "vkFreeCommandBuffers"]
-    pub fn free_command_buffers(
-        device: Device,
-        command_pool: CommandPool,
-        command_buffer_count: u32,
-        p_command_buffers: *const CommandBuffer,
     );
     #[cfg(test)]
     #[link_name = "vkCreateQueryPool"]

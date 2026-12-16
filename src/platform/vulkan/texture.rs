@@ -97,6 +97,11 @@ struct Handles {
     sampler: vk::Sampler,
     set_layout: vk::DescriptorSetLayout,
     upload_pool: vk::CommandPool,
+    // One upload command buffer and fence for the store. The fence
+    // starts signaled and every upload waits it after submitting, so
+    // resetting the fence before a submit never meets pending work.
+    upload_command: vk::CommandBuffer,
+    upload_fence: vk::Fence,
     device: vk::Device,
 }
 
@@ -106,6 +111,9 @@ impl Drop for Handles {
             return;
         }
         unsafe {
+            if !self.upload_fence.0.is_null() {
+                vk::destroy_fence(self.device, self.upload_fence, null());
+            }
             if !self.upload_pool.0.is_null() {
                 vk::destroy_command_pool(self.device, self.upload_pool, null());
             }
@@ -176,6 +184,20 @@ impl TextureStore {
         };
         handles.upload_pool =
             create(|out| unsafe { vk::create_command_pool(device, &pool_info, null(), out) })?;
+        let alloc = vk::CommandBufferAllocateInfo {
+            command_pool: handles.upload_pool,
+            level: vk::COMMAND_BUFFER_LEVEL_PRIMARY,
+            command_buffer_count: 1,
+            ..Default::default()
+        };
+        handles.upload_command =
+            create(|out| unsafe { vk::allocate_command_buffers(device, &alloc, out) })?;
+        let signaled = vk::FenceCreateInfo {
+            flags: vk::FENCE_CREATE_SIGNALED_BIT,
+            ..Default::default()
+        };
+        handles.upload_fence =
+            create(|out| unsafe { vk::create_fence(device, &signaled, null(), out) })?;
         Ok(Self {
             slots: Vec::new(),
             handles,
@@ -393,13 +415,8 @@ impl TextureStore {
                 }
             }
         }
-        let alloc = vk::CommandBufferAllocateInfo {
-            command_pool: self.handles.upload_pool,
-            level: vk::COMMAND_BUFFER_LEVEL_PRIMARY,
-            command_buffer_count: 1,
-            ..Default::default()
-        };
-        let cmd = create(|out| unsafe { vk::allocate_command_buffers(device, &alloc, out) })?;
+        let cmd = self.handles.upload_command;
+        let fence = self.handles.upload_fence;
         let subresource = vk::ImageSubresourceRange {
             aspect_mask: vk::IMAGE_ASPECT_COLOR_BIT,
             level_count: 1,
@@ -448,19 +465,9 @@ impl TextureStore {
                 depth: 1,
             },
         };
-        let fence = match create(|out| unsafe {
-            vk::create_fence(device, &Default::default(), null(), out)
-        }) {
-            Ok(fence) => fence,
-            Err(error) => {
-                unsafe {
-                    vk::free_command_buffers(device, self.handles.upload_pool, 1, &cmd);
-                }
-                return Err(error);
-            }
-        };
         let recorded = (|| -> Result<()> {
             unsafe {
+                check(vk::reset_command_buffer(cmd, 0))?;
                 check(vk::begin_command_buffer(cmd, &Default::default()))?;
                 vk::cmd_pipeline_barrier(
                     cmd,
@@ -504,6 +511,7 @@ impl TextureStore {
                     p_command_buffers: &cmd,
                     ..Default::default()
                 };
+                check(vk::reset_fences(device, 1, &fence))?;
                 check(vk::queue_submit(ctx.queue, 1, &submit, fence))
             }
         })();
@@ -524,10 +532,6 @@ impl TextureStore {
                 check(unsafe { vk::device_wait_idle(device) }),
                 Err(Error::DeviceLost)
             );
-        }
-        unsafe {
-            vk::destroy_fence(device, fence, null());
-            vk::free_command_buffers(device, self.handles.upload_pool, 1, &cmd);
         }
         upload_outcome(recorded, wait_error, idle_lost)
     }
