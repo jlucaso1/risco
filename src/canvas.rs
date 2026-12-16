@@ -58,7 +58,7 @@ fn check_points(points: &[Point]) -> DrawResult {
 }
 
 impl Rect {
-    fn checked_corners(self) -> DrawResult<[Point; 4]> {
+    pub(crate) fn checked_corners(self) -> DrawResult<[Point; 4]> {
         check_rect(self)?;
         let Point { x, y } = self.origin;
         let right = x + self.size.width;

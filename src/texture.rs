@@ -138,6 +138,20 @@ const _: () = {
 };
 
 impl TexturedVertex {
+    pub(crate) fn image_quad(
+        points: [crate::Point; 4],
+        [u0, v0, u1, v1]: [f32; 4],
+        tint: Color,
+    ) -> DrawResult<[Self; 4]> {
+        if ![u0, v0, u1, v1].into_iter().all(f32::is_finite) {
+            return Err(Error::InvalidGeometry);
+        }
+        let uv = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+        Ok(std::array::from_fn(|i| {
+            Self::new([points[i].x, points[i].y, 0.], tint, uv[i])
+        }))
+    }
+
     /// Build a textured vertex from a position, a color and UV coordinates.
     pub const fn new(position: [f32; 3], color: Color, uv: [f32; 2]) -> Self {
         Self {
@@ -246,11 +260,11 @@ impl TexturedBatch {
         &mut self,
         texture: Texture,
         dst: Rect,
-        [u0, v0, u1, v1]: [f32; 4],
+        uv: [f32; 4],
         tint: Color,
     ) -> DrawResult {
-        self.canvas()
-            .draw_image_region(texture, dst, [u0, v0, u1, v1], tint)
+        let corners = TexturedVertex::image_quad(dst.checked_corners()?, uv, tint)?;
+        self.quad(texture, corners)
     }
 
     /// Borrow all textured vertices in append order.

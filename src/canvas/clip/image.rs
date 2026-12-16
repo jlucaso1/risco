@@ -1,7 +1,5 @@
 use super::{Bounds, Class, ClipPoint, MAX_PRIMITIVE, classify, clip_triangle_partial};
-use crate::{
-    Color, DrawResult, Error, Point, Rect, Texture, TexturedBatch, TexturedVertex, Transform2D,
-};
+use crate::{Color, DrawResult, Point, Rect, Texture, TexturedBatch, TexturedVertex, Transform2D};
 
 /// A borrowed image drawing context. Clips use pixel coordinates after the local transform.
 pub struct TextureCanvas<'a> {
@@ -60,21 +58,15 @@ impl TextureCanvas<'_> {
         &mut self,
         texture: Texture,
         dst: Rect,
-        [u0, v0, u1, v1]: [f32; 4],
+        uv: [f32; 4],
         tint: Color,
     ) -> DrawResult {
         let points = dst.checked_corners()?.map(|p| self.transform.apply(p));
         super::super::check_points(&points)?;
-        if ![u0, v0, u1, v1].into_iter().all(f32::is_finite) {
-            return Err(Error::InvalidGeometry);
-        }
+        let corners = TexturedVertex::image_quad(points, uv, tint)?;
         let Some(bounds) = self.bounds else {
             return Ok(());
         };
-        let uv = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
-        let corners = std::array::from_fn(|i| {
-            TexturedVertex::new([points[i].x, points[i].y, 0.], tint, uv[i])
-        });
         match classify(&points, bounds) {
             Class::Outside => Ok(()),
             Class::Inside => self.batch.quad(texture, corners),
