@@ -109,7 +109,12 @@ impl Rect {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 /// Affine 2D transform. A point maps to `x_axis * p.x + y_axis * p.y`,
-/// then the translation is added.
+/// then the translation is added. The `*` operator composes like
+/// `Transform3D`: `parent * local` applies
+/// `local` first and `parent` second, so a point maps through
+/// `(parent * local).apply(p) == parent.apply(local.apply(p))` up to
+/// rounding. Builders record their inputs as given, including
+/// non-finite ones; drawing calls check the transformed points.
 pub struct Transform2D {
     /// Image of the local X unit vector before translation.
     pub x_axis: Point,
@@ -149,6 +154,109 @@ impl Transform2D {
             y_axis: self.vector(local.y_axis),
             translation: self.apply(local.translation),
         }
+    }
+
+    /// Translation by `offset`.
+    pub const fn translation(offset: Point) -> Self {
+        Self {
+            translation: offset,
+            ..Self::IDENTITY
+        }
+    }
+
+    /// Axis-aligned scaling. Negative factors mirror that axis and a
+    /// zero factor collapses it; such a transform has no inverse.
+    pub const fn scale(x: f32, y: f32) -> Self {
+        Self {
+            x_axis: Point { x, y: 0. },
+            y_axis: Point { x: 0., y },
+            translation: Point { x: 0., y: 0. },
+        }
+    }
+
+    /// Rotation by `radians`. Positive angles turn the local X axis
+    /// toward the local Y axis, which reads clockwise in the usual
+    /// pixel space where Y points down.
+    pub fn rotation(radians: f32) -> Self {
+        let (sin, cos) = radians.sin_cos();
+        Self {
+            x_axis: Point { x: cos, y: sin },
+            y_axis: Point { x: -sin, y: cos },
+            translation: Point { x: 0., y: 0. },
+        }
+    }
+
+    /// The transform that undoes this one, or `None` when there is
+    /// none to return: a non-finite entry, a zero determinant (the
+    /// axes collapse onto a line or a point), or an inverse entry
+    /// outside the finite `f32` range. Entries that underflow `f32`
+    /// come back as zero or subnormal values, as rounding gives.
+    ///
+    /// The determinant and the division run in `f64`, where products
+    /// of `f32` entries are exact, so a uniformly tiny but valid
+    /// transform still inverts: there is no absolute epsilon. A
+    /// nearly singular transform inverts to large entries whenever
+    /// they fit, and applying that inverse amplifies input error by
+    /// the same factor; conditioning stays the caller's call. Cache
+    /// the result while the transform is unchanged and map pointer
+    /// positions through it into local coordinates for hit testing.
+    pub fn inverse(self) -> Option<Self> {
+        let (a, b, t) = (self.x_axis, self.y_axis, self.translation);
+        let entries = [a.x, a.y, b.x, b.y, t.x, t.y];
+        if !entries.iter().all(|value| value.is_finite()) {
+            return None;
+        }
+        let (ax, ay) = (f64::from(a.x), f64::from(a.y));
+        let (bx, by) = (f64::from(b.x), f64::from(b.y));
+        let determinant = ax * by - ay * bx;
+        if determinant == 0. {
+            return None;
+        }
+        // Inverse axes are the adjugate columns over the determinant;
+        // the inverse translation maps the offset back through them.
+        let x_axis = (by / determinant, -ay / determinant);
+        let y_axis = (-bx / determinant, ax / determinant);
+        let (tx, ty) = (f64::from(t.x), f64::from(t.y));
+        let translation = (
+            -(x_axis.0 * tx + y_axis.0 * ty),
+            -(x_axis.1 * tx + y_axis.1 * ty),
+        );
+        let inverse = Self {
+            x_axis: Point {
+                x: x_axis.0 as f32,
+                y: x_axis.1 as f32,
+            },
+            y_axis: Point {
+                x: y_axis.0 as f32,
+                y: y_axis.1 as f32,
+            },
+            translation: Point {
+                x: translation.0 as f32,
+                y: translation.1 as f32,
+            },
+        };
+        let entries = [
+            inverse.x_axis.x,
+            inverse.x_axis.y,
+            inverse.y_axis.x,
+            inverse.y_axis.y,
+            inverse.translation.x,
+            inverse.translation.y,
+        ];
+        entries
+            .iter()
+            .all(|value| value.is_finite())
+            .then_some(inverse)
+    }
+}
+
+impl std::ops::Mul for Transform2D {
+    type Output = Self;
+
+    /// Compose two transforms. The right operand applies first, as
+    /// with `Transform3D`.
+    fn mul(self, local: Self) -> Self {
+        self.compose(local)
     }
 }
 
@@ -497,10 +605,7 @@ impl Canvas<'_> {
     /// Draw through a translation until the returned borrow drops. The
     /// offset is not checked here. Each draw checks the result.
     pub fn translated(&mut self, x: f32, y: f32) -> Transformed<'_> {
-        self.transformed(Transform2D {
-            translation: Point { x, y },
-            ..Transform2D::IDENTITY
-        })
+        self.transformed(Transform2D::translation(Point { x, y }))
     }
 }
 
@@ -1135,6 +1240,228 @@ mod tests {
                 && oracle(rect.origin.y, rect.size.height, point.y);
             assert_eq!(rect.contains(point), expected, "{rect:?} {point:?}");
         }
+    }
+
+    fn assert_point_close(actual: Point, expected: Point, scale: f32) {
+        let tolerance = 8. * f32::EPSILON * scale.max(1.);
+        assert!(
+            (actual.x - expected.x).abs() <= tolerance
+                && (actual.y - expected.y).abs() <= tolerance,
+            "{actual:?} vs {expected:?} (tolerance {tolerance})"
+        );
+    }
+
+    #[test]
+    fn transform_constructors_match_their_axes() {
+        let at = |x, y| Point { x, y };
+        assert_eq!(
+            Transform2D::translation(at(3., -2.)).apply(at(1., 1.)),
+            at(4., -1.)
+        );
+        assert_eq!(Transform2D::scale(2., -3.).apply(at(1., 1.)), at(2., -3.));
+        // Positive rotation turns X toward Y: a quarter turn maps
+        // (1, 0) to (0, 1), clockwise on screen where Y points down.
+        let turn = Transform2D::rotation(std::f32::consts::FRAC_PI_2);
+        assert_point_close(turn.apply(at(1., 0.)), at(0., 1.), 1.);
+        assert_point_close(turn.apply(at(0., 1.)), at(-1., 0.), 1.);
+        assert_eq!(Transform2D::rotation(0.), Transform2D::IDENTITY);
+        assert_eq!(Transform2D::scale(1., 1.), Transform2D::IDENTITY);
+        assert_eq!(Transform2D::translation(at(0., 0.)), Transform2D::IDENTITY);
+    }
+
+    #[test]
+    fn composition_applies_the_right_operand_first() {
+        let at = |x, y| Point { x, y };
+        let parent = Transform2D::translation(at(10., 0.));
+        let local = Transform2D::rotation(std::f32::consts::FRAC_PI_2);
+        let point = at(1., 0.);
+        // parent * local rotates first, then translates: (10, 1).
+        assert_point_close((parent * local).apply(point), at(10., 1.), 10.);
+        assert_point_close(
+            (parent * local).apply(point),
+            parent.apply(local.apply(point)),
+            10.,
+        );
+        // The other order translates first, then rotates: (0, 11).
+        // Composition does not commute.
+        assert_point_close((local * parent).apply(point), at(0., 11.), 11.);
+        assert_eq!(parent * Transform2D::IDENTITY, parent);
+        assert_eq!(Transform2D::IDENTITY * parent, parent);
+    }
+
+    #[test]
+    fn inverse_undoes_translation_shear_mirror_and_unequal_scale() {
+        let at = |x, y| Point { x, y };
+        let cases = [
+            Transform2D::translation(at(-40., 25.)),
+            // Shear: x' = x + 0.5y.
+            Transform2D {
+                x_axis: at(1., 0.),
+                y_axis: at(0.5, 1.),
+                translation: at(3., -7.),
+            },
+            // Mirror on X.
+            Transform2D::translation(at(100., 0.)) * Transform2D::scale(-1., 1.),
+            Transform2D::scale(0.25, 8.),
+            Transform2D::translation(at(210., 120.))
+                * Transform2D::rotation(-0.12)
+                * Transform2D::scale(1.5, 0.75),
+        ];
+        for transform in cases {
+            let inverse = transform.inverse().expect("invertible case");
+            for point in [at(0., 0.), at(1., -1.), at(-56., 32.), at(123.5, -45.25)] {
+                // Error is relative to the largest intermediate
+                // magnitude, translation included, not to the point.
+                let mapped = transform.apply(point);
+                let scale = point
+                    .x
+                    .abs()
+                    .max(point.y.abs())
+                    .max(mapped.x.abs())
+                    .max(mapped.y.abs())
+                    .max(transform.translation.x.abs())
+                    .max(transform.translation.y.abs());
+                assert_point_close(inverse.apply(transform.apply(point)), point, scale);
+                assert_point_close((inverse * transform).apply(point), point, scale);
+            }
+        }
+        assert_eq!(Transform2D::IDENTITY.inverse(), Some(Transform2D::IDENTITY));
+    }
+
+    #[test]
+    fn inverse_rejects_singular_non_finite_and_unrepresentable() {
+        let at = |x, y| Point { x, y };
+        for transform in [
+            Transform2D::scale(0., 1.),
+            Transform2D::scale(1., 0.),
+            Transform2D::scale(0., 0.),
+            // Parallel axes collapse the plane onto a line.
+            Transform2D {
+                x_axis: at(1., 1.),
+                y_axis: at(2., 2.),
+                translation: at(0., 0.),
+            },
+            Transform2D::scale(f32::NAN, 1.),
+            Transform2D::translation(at(f32::INFINITY, 0.)),
+            Transform2D::rotation(f32::NAN),
+            // Inverse axis 1e40 does not fit f32.
+            Transform2D::scale(1e-40, 1.),
+            // Inverse translation overflows even though axes fit.
+            Transform2D::translation(at(3e38, 0.)) * Transform2D::scale(0.5, 1.),
+        ] {
+            assert_eq!(transform.inverse(), None, "{transform:?}");
+        }
+    }
+
+    #[test]
+    fn inverse_keeps_tiny_valid_and_nearly_singular_transforms() {
+        let at = |x, y| Point { x, y };
+        // No absolute epsilon: a uniformly tiny scale inverts, and
+        // the round trip is exact at its own scale.
+        let tiny = Transform2D::scale(1e-30, 1e-30);
+        let inverse = tiny.inverse().expect("tiny but valid");
+        assert_point_close(inverse.apply(tiny.apply(at(3., -2.))), at(3., -2.), 3.);
+        // Nearly singular shear: determinant 1e-6 against unit axes.
+        // The inverse exists and is large; error stays relative to
+        // the amplified scale, which is the conditioning price.
+        let shear = Transform2D {
+            x_axis: at(1., 0.),
+            y_axis: at(1., 1e-6),
+            translation: at(0., 0.),
+        };
+        let inverse = shear.inverse().expect("nearly singular but valid");
+        let point = at(1., 1.);
+        assert_point_close(inverse.apply(shear.apply(point)), point, 1e6);
+    }
+
+    #[test]
+    fn inverse_and_composition_match_a_seeded_f64_oracle() {
+        // Independent oracle: solve the 2x2 system in f64 by
+        // elimination instead of forming an inverse transform.
+        let solve = |t: Transform2D, p: Point| {
+            let (a, b) = (f64::from(t.x_axis.x), f64::from(t.y_axis.x));
+            let (c, d) = (f64::from(t.x_axis.y), f64::from(t.y_axis.y));
+            let (mut e, mut f) = (
+                f64::from(p.x) - f64::from(t.translation.x),
+                f64::from(p.y) - f64::from(t.translation.y),
+            );
+            // Eliminate with the larger pivot, as a solver would.
+            if a.abs() >= c.abs() {
+                let factor = c / a;
+                f -= factor * e;
+                let y = f / (d - factor * b);
+                e = (e - b * y) / a;
+                (e, y)
+            } else {
+                let factor = a / c;
+                e -= factor * f;
+                let y = e / (b - factor * d);
+                f = (f - d * y) / c;
+                (f, y)
+            }
+        };
+        let mut rng = TestRng::new(0xc2_5eed);
+        let unit = |rng: &mut TestRng| rng.below(2001) as f32 / 1000. - 1.;
+        for _ in 0..5_000 {
+            let angle = unit(&mut rng) * 3.;
+            let sx = unit(&mut rng) * 2. + 2.5;
+            let sy = unit(&mut rng) * 2. + 2.5;
+            let parent = Transform2D::translation(Point {
+                x: unit(&mut rng) * 300.,
+                y: unit(&mut rng) * 300.,
+            }) * Transform2D::rotation(angle)
+                * Transform2D::scale(sx, sy);
+            let local = Transform2D::translation(Point {
+                x: unit(&mut rng) * 50.,
+                y: unit(&mut rng) * 50.,
+            }) * Transform2D::rotation(unit(&mut rng));
+            let point = Point {
+                x: unit(&mut rng) * 100.,
+                y: unit(&mut rng) * 100.,
+            };
+            let composed = parent * local;
+            let scale = point.x.abs().max(point.y.abs()).max(300.);
+            assert_point_close(
+                composed.apply(point),
+                parent.apply(local.apply(point)),
+                scale * 4.,
+            );
+            let inverse = composed.inverse().expect("seeded case inverts");
+            let back = inverse.apply(composed.apply(point));
+            assert_point_close(back, point, scale);
+            let (ox, oy) = solve(composed, composed.apply(point));
+            assert_point_close(
+                back,
+                Point {
+                    x: ox as f32,
+                    y: oy as f32,
+                },
+                scale,
+            );
+        }
+    }
+
+    #[test]
+    fn rotated_zoomed_control_hit_tests_through_the_inverse() {
+        // The panel consumer in miniature: a rotated, zoomed control
+        // hit-tested by mapping the pointer into local coordinates.
+        let control = Rect::new(-56., -32., 112., 64.);
+        let transform = Transform2D::translation(Point { x: 210., y: 120. })
+            * Transform2D::rotation(-0.12)
+            * Transform2D::scale(1.5, 1.5);
+        let inverse = transform.inverse().expect("panel transform inverts");
+        let hit = |pointer: Point| control.contains(inverse.apply(pointer));
+        // Center and a point near the local corner hit; just past
+        // the far edge and far away miss. The axis-aligned bounding
+        // box corner misses even though it is inside the box.
+        assert!(hit(transform.apply(Point { x: 0., y: 0. })));
+        assert!(hit(transform.apply(Point { x: 55., y: 31. })));
+        assert!(!hit(transform.apply(Point { x: 57., y: 0. })));
+        assert!(!hit(Point {
+            x: 210. - 90.,
+            y: 120. - 60.
+        }));
+        assert!(!hit(Point { x: 0., y: 0. }));
     }
 
     #[test]
