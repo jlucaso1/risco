@@ -166,13 +166,18 @@ fn checked_triangles(count: usize, each: usize) -> DrawResult<usize> {
     count.checked_mul(each).ok_or(Error::CapacityOverflow)
 }
 
-fn stroke_triangles(segments: usize, width: f64, dot_only: bool) -> DrawResult<usize> {
+fn stroke_plan(segments: usize, width: f64, dot_only: bool) -> DrawResult<(usize, usize, usize)> {
+    let caps = cap_segments(width);
     if dot_only {
-        return checked_triangles(circle_segments(width / 2.), 3);
+        let dot = circle_segments(width / 2.);
+        return Ok((checked_triangles(dot, 3)?, caps, dot));
     }
     let strip = checked_triangles(segments, 6)?;
-    let caps = checked_triangles(cap_segments(width), 6)?;
-    strip.checked_add(caps).ok_or(Error::CapacityOverflow)
+    let cap_triangles = checked_triangles(caps, 6)?;
+    let triangles = strip
+        .checked_add(cap_triangles)
+        .ok_or(Error::CapacityOverflow)?;
+    Ok((triangles, caps, 0))
 }
 
 fn quadratic_segments(start: Pt, control: Pt, end: Pt) -> usize {
@@ -264,11 +269,16 @@ impl FanRing<'_> {
     }
 }
 
-fn emit_filled_circle(batch: &mut Batch, centre: Pt, radius: f64, color: Color) -> DrawResult {
+fn emit_filled_circle(
+    batch: &mut Batch,
+    centre: Pt,
+    radius: f64,
+    color: Color,
+    segments: usize,
+) -> DrawResult {
     if radius == 0. {
         return Ok(());
     }
-    let segments = circle_segments(radius);
     let core_radius = (radius - HALF_FEATHER).max(0.);
     let outer_radius = radius + HALF_FEATHER;
     let core_scale = if radius >= HALF_FEATHER {
@@ -298,6 +308,7 @@ fn emit_filled_rounded_rect(
     rect: Rect,
     radius: f32,
     color: Color,
+    segments: usize,
 ) -> DrawResult {
     let (x, y) = (f64::from(rect.origin.x), f64::from(rect.origin.y));
     let (w, h) = (f64::from(rect.size.width), f64::from(rect.size.height));
@@ -310,7 +321,6 @@ fn emit_filled_rounded_rect(
         .max(0.)
         .min(iw / 2.)
         .min(ih / 2.);
-    let segments = corner_segments(nominal_radius);
     let core_scale = if iw > 0. && ih > 0. {
         1.
     } else {
@@ -383,15 +393,25 @@ struct Stroke<'a> {
     outer_dist: f64,
     core_scale: f64,
     caps: usize,
+    dot_segments: usize,
     first: Option<Pt>,
     pending: Option<Pt>,
     pending_in: Option<Pt>,
     prev_cross: Option<Cross>,
+    // Colour and scales are fixed for one stroke, so this cache matches
+    // prev_cross until the next joint replaces both.
+    prev_cross_v: Option<[Vertex; 4]>,
     count: usize,
 }
 
 impl<'a> Stroke<'a> {
-    fn new(batch: &'a mut Batch, width: f64, color: Color) -> Self {
+    fn new(
+        batch: &'a mut Batch,
+        width: f64,
+        color: Color,
+        caps: usize,
+        dot_segments: usize,
+    ) -> Self {
         let half = width / 2.;
         Self {
             batch,
@@ -400,11 +420,13 @@ impl<'a> Stroke<'a> {
             core_dist: (half - HALF_FEATHER).max(0.),
             outer_dist: half + HALF_FEATHER,
             core_scale: if width >= 1. { 1. } else { width },
-            caps: cap_segments(width),
+            caps,
+            dot_segments,
             first: None,
             pending: None,
             pending_in: None,
             prev_cross: None,
+            prev_cross_v: None,
             count: 0,
         }
     }
@@ -443,57 +465,54 @@ impl<'a> Stroke<'a> {
         self.cross_at(point, miter, factor)
     }
 
-    fn emit_strip(&mut self, prev: Cross, next: Cross) -> DrawResult {
-        let prev_points = [
-            (prev.left_outer, 0.),
-            (prev.left_core, self.core_scale),
-            (prev.right_core, self.core_scale),
-            (prev.right_outer, 0.),
-        ];
-        let next_points = [
-            (next.left_outer, 0.),
-            (next.left_core, self.core_scale),
-            (next.right_core, self.core_scale),
-            (next.right_outer, 0.),
-        ];
+    fn cross_vertices(&self, cross: &Cross) -> DrawResult<[Vertex; 4]> {
+        Ok([
+            vertex(cross.left_outer, self.color, 0.)?,
+            vertex(cross.left_core, self.color, self.core_scale)?,
+            vertex(cross.right_core, self.color, self.core_scale)?,
+            vertex(cross.right_outer, self.color, 0.)?,
+        ])
+    }
+
+    fn emit_strip(&mut self, prev: Cross, prev_v: Option<[Vertex; 4]>, next: Cross) -> DrawResult {
+        let prev_v = match prev_v {
+            Some(vertices) => vertices,
+            None => self.cross_vertices(&prev)?,
+        };
+        let next_v = self.cross_vertices(&next)?;
+        self.prev_cross_v = Some(next_v);
         for index in 0..3 {
-            quad(
-                self.batch,
-                [
-                    prev_points[index].0,
-                    next_points[index].0,
-                    next_points[index + 1].0,
-                    prev_points[index + 1].0,
-                ],
-                [
-                    prev_points[index].1,
-                    next_points[index].1,
-                    next_points[index + 1].1,
-                    prev_points[index + 1].1,
-                ],
-                self.color,
-            )?;
+            self.batch.quad([
+                prev_v[index],
+                next_v[index],
+                next_v[index + 1],
+                prev_v[index + 1],
+            ])?;
         }
         Ok(())
     }
 
     fn emit_cap(&mut self, centre: Pt, dir: Pt, start: bool) -> DrawResult {
         let left = dir.perp();
+        let direction = |angle: f64| {
+            if start {
+                left.scale(angle.cos()).sub(dir.scale(angle.sin()))
+            } else {
+                left.scale(-angle.cos()).add(dir.scale(angle.sin()))
+            }
+        };
+        let mut dir0 = direction(PI * 0 as f64 / self.caps as f64);
         for step in 0..self.caps {
-            let (a0, a1) = (
-                PI * step as f64 / self.caps as f64,
-                PI * (step + 1) as f64 / self.caps as f64,
+            let a1 = PI * (step + 1) as f64 / self.caps as f64;
+            let dir1 = direction(a1);
+            let (core0, core1) = (
+                centre.add(dir0.scale(self.core_dist)),
+                centre.add(dir1.scale(self.core_dist)),
             );
-            let point = |angle: f64, radius: f64| {
-                let direction = if start {
-                    left.scale(angle.cos()).sub(dir.scale(angle.sin()))
-                } else {
-                    left.scale(-angle.cos()).add(dir.scale(angle.sin()))
-                };
-                centre.add(direction.scale(radius))
-            };
-            let (core0, core1) = (point(a0, self.core_dist), point(a1, self.core_dist));
-            let (outer0, outer1) = (point(a0, self.outer_dist), point(a1, self.outer_dist));
+            let (outer0, outer1) = (
+                centre.add(dir0.scale(self.outer_dist)),
+                centre.add(dir1.scale(self.outer_dist)),
+            );
             tri(
                 self.batch,
                 [centre, core0, core1],
@@ -506,6 +525,7 @@ impl<'a> Stroke<'a> {
                 [self.core_scale, self.core_scale, 0., 0.],
                 self.color,
             )?;
+            dir0 = dir1;
         }
         Ok(())
     }
@@ -530,8 +550,8 @@ impl<'a> Stroke<'a> {
         } else {
             let cross = self.joint(pending, self.pending_in, Some(dir_out));
             if let Some(prev) = self.prev_cross.take() {
-                let next = cross;
-                self.emit_strip(prev, next)?;
+                let prev_v = self.prev_cross_v.take();
+                self.emit_strip(prev, prev_v, cross)?;
             }
             self.prev_cross = Some(cross);
         }
@@ -544,12 +564,19 @@ impl<'a> Stroke<'a> {
     fn finish(&mut self) -> DrawResult {
         if self.count == 1 {
             let centre = self.first.expect("one accepted point");
-            return emit_filled_circle(self.batch, centre, self.half, self.color);
+            return emit_filled_circle(
+                self.batch,
+                centre,
+                self.half,
+                self.color,
+                self.dot_segments,
+            );
         }
         if let (Some(last), Some(dir_in)) = (self.pending, self.pending_in) {
             let cross = self.joint(last, Some(dir_in), None);
             let prev = self.prev_cross.take().expect("second point sets a cross");
-            self.emit_strip(prev, cross)?;
+            let prev_v = self.prev_cross_v.take();
+            self.emit_strip(prev, prev_v, cross)?;
             self.emit_cap(last, dir_in, false)?;
         }
         Ok(())
@@ -560,9 +587,11 @@ fn stroke_points(
     batch: &mut Batch,
     width: f64,
     color: Color,
+    caps: usize,
+    dot_segments: usize,
     points: impl IntoIterator<Item = Pt>,
 ) -> DrawResult {
-    let mut stroke = Stroke::new(batch, width, color);
+    let mut stroke = Stroke::new(batch, width, color, caps, dot_segments);
     for point in points {
         stroke.feed(point)?;
     }
@@ -579,9 +608,9 @@ impl Canvas<'_> {
         let margin = stroke_margin(width);
         check_representable(a, margin)?;
         check_representable(b, margin)?;
-        let triangles = stroke_triangles(1, width, a == b)?;
+        let (triangles, caps, dot_segments) = stroke_plan(1, width, a == b)?;
         append_shape(self.batch, triangles, |batch| {
-            stroke_points(batch, width, color, [a, b])
+            stroke_points(batch, width, color, caps, dot_segments, [a, b])
         })
     }
 
@@ -603,12 +632,14 @@ impl Canvas<'_> {
                 previous = Some(*point);
             }
         }
-        let triangles = stroke_triangles(distinct - 1, width, distinct <= 1)?;
+        let (triangles, caps, dot_segments) = stroke_plan(distinct - 1, width, distinct <= 1)?;
         append_shape(self.batch, triangles, |batch| {
             stroke_points(
                 batch,
                 width,
                 color,
+                caps,
+                dot_segments,
                 points
                     .iter()
                     .map(|point| Pt::new(f64::from(point.x), f64::from(point.y))),
@@ -630,9 +661,10 @@ impl Canvas<'_> {
         }
         let radius = f64::from(radius);
         check_representable(centre, radius + HALF_FEATHER)?;
-        let triangles = checked_triangles(circle_segments(radius), 3)?;
+        let segments = circle_segments(radius);
+        let triangles = checked_triangles(segments, 3)?;
         append_shape(self.batch, triangles, |batch| {
-            emit_filled_circle(batch, centre, radius, color)
+            emit_filled_circle(batch, centre, radius, color, segments)
         })
     }
 
@@ -659,13 +691,14 @@ impl Canvas<'_> {
         let clamped = f64::from(radius)
             .min(f64::from(rect.size.width) / 2.)
             .min(f64::from(rect.size.height) / 2.);
-        let points = corner_segments(clamped)
+        let segments = corner_segments(clamped);
+        let points = segments
             .checked_add(1)
             .and_then(|count| count.checked_mul(4))
             .ok_or(Error::CapacityOverflow)?;
         let triangles = checked_triangles(points, 3)?;
         append_shape(self.batch, triangles, |batch| {
-            emit_filled_rounded_rect(batch, rect, radius, color)
+            emit_filled_rounded_rect(batch, rect, radius, color, segments)
         })
     }
 
@@ -688,12 +721,15 @@ impl Canvas<'_> {
             check_representable(point, margin)?;
         }
         let segments = quadratic_segments(start, control, end);
-        let triangles = stroke_triangles(segments, width, start == control && control == end)?;
+        let (triangles, caps, dot_segments) =
+            stroke_plan(segments, width, start == control && control == end)?;
         append_shape(self.batch, triangles, |batch| {
             stroke_points(
                 batch,
                 width,
                 color,
+                caps,
+                dot_segments,
                 (0..=segments)
                     .map(|index| quadratic_at(start, control, end, index as f64 / segments as f64)),
             )
@@ -724,12 +760,14 @@ impl Canvas<'_> {
         }
         let segments = cubic_segments(start, control1, control2, end);
         let dot_only = start == control1 && control1 == control2 && control2 == end;
-        let triangles = stroke_triangles(segments, width, dot_only)?;
+        let (triangles, caps, dot_segments) = stroke_plan(segments, width, dot_only)?;
         append_shape(self.batch, triangles, |batch| {
             stroke_points(
                 batch,
                 width,
                 color,
+                caps,
+                dot_segments,
                 (0..=segments).map(|index| {
                     cubic_at(
                         start,
