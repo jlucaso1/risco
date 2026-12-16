@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use risco::{
     Batch, BitmapFont, Camera, Color, Composition, DrawResult, Error, Event, Glyph, InputEvent,
-    Key, Layer, PointerAxis, PointerButton, Rect, RectRun, with_window,
+    Key, Layer, Mark, PointerAxis, PointerButton, Rect, RectRun, with_window,
 };
 
 #[cfg(test)]
@@ -161,6 +161,10 @@ struct Timeline {
     chrome: Batch,
     selection: Batch,
     text: Batch,
+    // Boundary before the status line. The title and footer before it
+    // only change with the layout, so an edit rewinds to here and
+    // redraws the status alone.
+    text_status: Option<Mark>,
     built: bool,
     built_layout: Layout,
     built_origin: (usize, usize),
@@ -217,6 +221,7 @@ impl Timeline {
             chrome: Batch::default(),
             selection: Batch::default(),
             text: Batch::default(),
+            text_status: None,
             built: false,
             built_layout: Layout::default(),
             built_origin: (0, 0),
@@ -245,6 +250,7 @@ impl Timeline {
             chrome: Batch::default(),
             selection: Batch::default(),
             text: Batch::default(),
+            text_status: None,
             built: false,
             built_layout: Layout::default(),
             built_origin: (0, 0),
@@ -556,45 +562,24 @@ impl Timeline {
 
     fn rebuild_text(&mut self, lay: Layout) -> DrawResult {
         self.text.clear();
+        self.text_status = None;
         self.text.reserve_triangles(1024)?;
         let font = self.font;
         let avail = (lay.width - 2. * MARGIN - 12.).max(0.);
         let line_h = font.height() as f32 * lay.scale;
-        if lay.header_h >= 16. && avail > 0. {
-            let mut y = MARGIN + ((lay.header_h - line_h) / 2.).max(0.);
-            if lay.header_h >= 38. {
-                draw_fit(
-                    &mut self.text,
-                    font,
-                    "Cronograma",
-                    Fit {
-                        x: MARGIN + 6.,
-                        y: MARGIN + 3.,
-                        scale: lay.scale,
-                        color: MINT,
-                        max_width: avail,
-                    },
-                )?;
-                y = MARGIN + 3. + line_h + 2.;
-            }
-            self.status.clear();
-            write!(
-                self.status,
-                "Seleção C{:03} L{:03} {}",
-                self.selected.0,
-                self.selected.1,
-                NAMES[self.selected_value() as usize]
-            )
-            .expect("writing to a String cannot fail");
+        // Static lines first, status last: the three lines never
+        // overlap, so drawing the status after the footer keeps every
+        // pixel and lets edits rewind past the static prefix.
+        if lay.header_h >= 38. && avail > 0. {
             draw_fit(
                 &mut self.text,
                 font,
-                &self.status,
+                "Cronograma",
                 Fit {
                     x: MARGIN + 6.,
-                    y,
+                    y: MARGIN + 3.,
                     scale: lay.scale,
-                    color: ICE,
+                    color: MINT,
                     max_width: avail,
                 },
             )?;
@@ -614,6 +599,59 @@ impl Timeline {
                 },
             )?;
         }
+        self.text_status = Some(self.text.mark()?);
+        self.draw_status(lay)?;
+        self.text.retain();
+        Ok(())
+    }
+
+    fn draw_status(&mut self, lay: Layout) -> DrawResult {
+        let font = self.font;
+        let avail = (lay.width - 2. * MARGIN - 12.).max(0.);
+        if lay.header_h < 16. || avail <= 0. {
+            return Ok(());
+        }
+        let line_h = font.height() as f32 * lay.scale;
+        let y = if lay.header_h >= 38. {
+            MARGIN + 3. + line_h + 2.
+        } else {
+            MARGIN + ((lay.header_h - line_h) / 2.).max(0.)
+        };
+        self.status.clear();
+        write!(
+            self.status,
+            "Seleção C{:03} L{:03} {}",
+            self.selected.0,
+            self.selected.1,
+            NAMES[self.selected_value() as usize]
+        )
+        .expect("writing to a String cannot fail");
+        draw_fit(
+            &mut self.text,
+            font,
+            &self.status,
+            Fit {
+                x: MARGIN + 6.,
+                y,
+                scale: lay.scale,
+                color: ICE,
+                max_width: avail,
+            },
+        )
+    }
+
+    fn rebuild_status(&mut self, lay: Layout) -> DrawResult {
+        let Some(mark) = self.text_status else {
+            return self.rebuild_text(lay);
+        };
+        self.text.rewind(mark)?;
+        if self.text.vertices().is_empty() {
+            // Rewinding to an empty prefix invalidates the batch key,
+            // so the saved mark is stale for the next edit.
+            self.text_status = Some(self.text.mark()?);
+        }
+        self.text.reserve_triangles(512)?;
+        self.draw_status(lay)?;
         self.text.retain();
         Ok(())
     }
@@ -662,7 +700,7 @@ impl Timeline {
             }
             let value = self.selected_value();
             if self.selected != self.built_selected || value != self.built_value {
-                self.rebuild_text(lay)?;
+                self.rebuild_status(lay)?;
             }
         }
         self.built = true;
@@ -1310,5 +1348,45 @@ mod tests {
             (0, 0),
             "steady selection, cell edits, scroll and status text allocated"
         );
+    }
+
+    #[test]
+    fn tiny_window_status_edits_keep_working() {
+        // No static text fits, so the status mark sits at vertex zero
+        // and every rewind invalidates it.
+        let mut app = Timeline::new(font());
+        app.render([24., 18.]).unwrap();
+        for _ in 0..3 {
+            key(&mut app, Key::SPACE, [24., 18.]);
+            app.render([24., 18.]).unwrap();
+        }
+        let mut fresh = app.fresh_like();
+        fresh.render([24., 18.]).unwrap();
+        assert_same_batches(&app, &fresh);
+    }
+
+    #[test]
+    fn status_edit_keeps_the_static_text_prefix() {
+        let mut app = Timeline::new(font());
+        app.render(SIZE).unwrap();
+        let before = app.text.vertices().to_vec();
+        let ptr = app.text.vertices().as_ptr();
+        key(&mut app, Key::RIGHT, SIZE);
+        key(&mut app, Key::SPACE, SIZE);
+        app.render(SIZE).unwrap();
+        assert_eq!(app.text.vertices().as_ptr(), ptr);
+        let common = before
+            .iter()
+            .zip(app.text.vertices())
+            .take_while(|(a, b)| a == b)
+            .count();
+        assert!(
+            common * 2 > before.len(),
+            "only {common} of {} text vertices survived a status edit",
+            before.len()
+        );
+        let mut fresh = app.fresh_like();
+        fresh.render(SIZE).unwrap();
+        assert_same_batches(&app, &fresh);
     }
 }
