@@ -366,15 +366,33 @@ fn checked_total(counts: &[usize]) -> Result<usize> {
         .ok_or(Error::CapacityOverflow)
 }
 
-/// Grow to the next power of two for `bytes`. True on replacement.
+/// Compute the allocation size for `bytes` with bounded 25% headroom above 64 KiB.
+fn buffer_capacity(bytes: usize) -> Result<usize> {
+    const THRESHOLD: usize = 64 * 1024;
+    const GRAIN: usize = 4096;
+    if bytes <= THRESHOLD {
+        return bytes
+            .checked_next_power_of_two()
+            .ok_or(Error::CapacityOverflow);
+    }
+    let target = bytes
+        .checked_add(bytes / 4)
+        .ok_or(Error::CapacityOverflow)?;
+    let aligned = target
+        .checked_add(GRAIN - 1)
+        .ok_or(Error::CapacityOverflow)?
+        / GRAIN
+        * GRAIN;
+    Ok(aligned.max(bytes))
+}
+
+/// Grow to `buffer_capacity(bytes)`. True on replacement.
 #[inline(never)]
 fn grow(buffer: &mut Buffer, ctx: &Context, bytes: usize, kind: BufferKind) -> Result<bool> {
     if bytes <= buffer.bytes {
         return Ok(false);
     }
-    let capacity = bytes
-        .checked_next_power_of_two()
-        .ok_or(Error::CapacityOverflow)?;
+    let capacity = buffer_capacity(bytes)?;
     #[cfg(test)]
     crate::platform::checks::allocated(capacity);
     let replacement = match kind {
@@ -1269,6 +1287,21 @@ mod tests {
         lagging.write(&mut lagging_dst, 0, &batch);
         assert_eq!(take_upload(), 60000 * 16);
         assert_matches(&lagging_dst, 0, &batch, 9999, 0);
+    }
+
+    #[test]
+    fn buffer_capacity_uses_power_of_two_up_to_64k_and_bounded_headroom_above() {
+        assert_eq!(buffer_capacity(0).unwrap(), 1);
+        assert_eq!(buffer_capacity(1920).unwrap(), 2048);
+        assert_eq!(buffer_capacity(53244).unwrap(), 65536);
+        assert_eq!(buffer_capacity(65536).unwrap(), 65536);
+        assert_eq!(buffer_capacity(65537).unwrap(), 86016);
+        assert_eq!(buffer_capacity(132_992).unwrap(), 167_936);
+        assert_eq!(buffer_capacity(162_720).unwrap(), 204_800);
+        assert!(matches!(
+            buffer_capacity(usize::MAX),
+            Err(Error::CapacityOverflow)
+        ));
     }
 
     #[test]
