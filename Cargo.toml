@@ -2,7 +2,7 @@
 name = "risco"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100.1"
 description = "Retained 2D and 3D drawing with native windows, Vulkan and CPU rasterization"
 license = "MIT"
 readme = "README.md"
