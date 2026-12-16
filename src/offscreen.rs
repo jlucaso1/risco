@@ -395,6 +395,7 @@ impl Offscreen {
         }
     }
 
+    #[inline(never)]
     fn rasterize(&mut self, tri: &[Node; 3]) {
         let area = edge(tri[0], tri[1], tri[2].x, tri[2].y);
         if area == 0. {
