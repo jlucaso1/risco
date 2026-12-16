@@ -549,11 +549,10 @@ impl Offscreen {
                 self.fill_uniform_row(span, y);
                 continue;
             }
-            let covered =
-                |x: u32| covered_weights(v0, v1, v2, top_left, f64::from(x) + 0.5, py).is_some();
+            let inside = |x: u32| covered(v0, v1, v2, top_left, f64::from(x) + 0.5, py);
             let mut steps = 0u32;
             let mut failed = false;
-            while start > x_start && covered(start - 1) {
+            while start > x_start && inside(start - 1) {
                 start -= 1;
                 steps += 1;
                 if steps > MAX_CORRECTION {
@@ -561,7 +560,7 @@ impl Offscreen {
                     break;
                 }
             }
-            while !failed && start < x_end && !covered(start) {
+            while !failed && start < x_end && !inside(start) {
                 start += 1;
                 steps += 1;
                 if steps > MAX_CORRECTION {
@@ -575,7 +574,7 @@ impl Offscreen {
             if !failed && end <= start {
                 end = start + 1;
             }
-            while !failed && end < x_end && covered(end) {
+            while !failed && end < x_end && inside(end) {
                 end += 1;
                 steps += 1;
                 if steps > MAX_CORRECTION {
@@ -583,7 +582,7 @@ impl Offscreen {
                     break;
                 }
             }
-            while !failed && end > start && !covered(end - 1) {
+            while !failed && end > start && !inside(end - 1) {
                 end -= 1;
                 steps += 1;
                 if steps > MAX_CORRECTION {
@@ -607,7 +606,7 @@ impl Offscreen {
         let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
         let py = f64::from(y) + 0.5;
         for x in span.x_start..span.x_end {
-            if covered_weights(v0, v1, v2, &span.top_left, f64::from(x) + 0.5, py).is_none() {
+            if !covered(v0, v1, v2, &span.top_left, f64::from(x) + 0.5, py) {
                 continue;
             }
             let index = (y as usize * self.width as usize + x as usize) * 4;
@@ -633,6 +632,11 @@ struct Node {
     y: f64,
     z: f64,
     color: [f32; 4],
+}
+
+#[inline(never)]
+fn covered(v0: &Node, v1: &Node, v2: &Node, top_left: &[bool; 3], px: f64, py: f64) -> bool {
+    covered_weights(v0, v1, v2, top_left, px, py).is_some()
 }
 
 /// Edge weights for a covered pixel center, or `None` outside.
