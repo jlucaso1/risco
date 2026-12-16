@@ -19,6 +19,7 @@ vulkan = ["wayland"]
 vulkan-probe = []
 textures = ["wayland"]
 vector-font = ["textures"]
+vector = []
 
 [[example]]
 name = "prism"
@@ -58,6 +59,10 @@ required-features = ["wayland", "text"]
 name = "vector-text"
 test = true
 required-features = ["wayland", "vector-font"]
+
+[[example]]
+name = "vector"
+required-features = ["vector"]
 
 [[example]]
 name = "vulkan"

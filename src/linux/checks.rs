@@ -657,6 +657,17 @@ fn offscreen_matches_gpu_flat_rendering() -> DrawResult {
             .clipped(crate::Rect::new(35., 31., 16., 10.))
             .translated(32., 29.)
             .rect(crate::Rect::new(0., 0., 30., 16.), [80, 40, 70, 128])?;
+        #[cfg(feature = "vector")]
+        {
+            let mut canvas = flat.canvas();
+            canvas.line(
+                crate::Point { x: 6., y: 24. },
+                crate::Point { x: 19., y: 24. },
+                3.,
+                [180, 40, 90, 128],
+            )?;
+            canvas.fill_circle(crate::Point { x: 32., y: 36. }, 3., [80, 170, 90, 200])?;
+        }
         let composition = Composition {
             clear: [10, 20, 30, 255],
             camera: Camera::default(),

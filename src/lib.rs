@@ -35,6 +35,8 @@ mod offscreen;
 pub use offscreen::Offscreen;
 #[cfg(feature = "textures")]
 mod texture;
+#[cfg(feature = "vector")]
+mod vector;
 #[cfg(feature = "textures")]
 pub use canvas::TextureCanvas;
 #[cfg(feature = "textures")]

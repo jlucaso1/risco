@@ -192,7 +192,7 @@ impl RectRun {
 /// points and rectangle sizes here, then delegate to the raw batch
 /// appends. The raw batch calls store values as given in every build.
 pub struct Canvas<'a> {
-    batch: &'a mut Batch,
+    pub(crate) batch: &'a mut Batch,
 }
 
 impl Batch {

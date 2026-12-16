@@ -138,6 +138,48 @@ Nested clips intersect in pixel coordinates. Local transforms apply before clipp
 
 A clipped triangle can produce up to five triangles, a quad up to ten. The clipped view omits `track_rect` because clipping can change the vertex count.
 
+## Draw antialiased shapes
+
+The opt-in `vector` feature adds `line`, `polyline`, `fill_circle`, `fill_rounded_rect`, `quadratic_bezier` and `cubic_bezier` methods to `Canvas`. The feature needs no renderer, so the same calls work with `--no-default-features` and `Offscreen`. Shapes emit ordinary packed vertices into the batch, and both backends draw them with no shader change.
+
+```sh
+forge run --locked --release --no-default-features --features vector --example vector
+```
+
+```rust
+#[cfg(feature = "vector")]
+fn main() -> risco::DrawResult {
+    use risco::{Batch, Offscreen, Point, Rect};
+
+    let mut batch = Batch::default();
+    let mut canvas = batch.canvas();
+    canvas.line(Point { x: 4., y: 20. }, Point { x: 60., y: 20. }, 3., [238, 245, 255, 255])?;
+    canvas.fill_circle(Point { x: 32., y: 44. }, 10., [87, 248, 206, 255])?;
+    canvas.fill_rounded_rect(Rect::new(48., 34., 32., 20.), 6., [178, 132, 255, 255])?;
+    canvas.quadratic_bezier(
+        Point { x: 4., y: 66. },
+        Point { x: 32., y: 50. },
+        Point { x: 60., y: 66. },
+        3.,
+        [255, 214, 64, 255],
+    )?;
+    let mut target = Offscreen::new(84, 76)?;
+    target.clear([9, 16, 33, 255]);
+    target.draw_batch(&batch);
+    assert_eq!(target.pixel(32, 44), Some([87, 248, 206, 255]));
+    Ok(())
+}
+
+#[cfg(not(feature = "vector"))]
+fn main() {}
+```
+
+Each edge gets a one pixel feather centred on the nominal edge. Alpha reaches the input value half a pixel inside the edge and zero half a pixel outside it. Feather vertices carry the input RGB with zero alpha. Both backends blend with straight source-over, so the feather keeps the input colour instead of darkening toward black.
+
+Line, polyline and Bezier strokes have round caps. Adjacent segments share one cross section at each join, so a translucent stroke blends once there instead of twice. Self-intersections and exact reversals can blend the retraced area twice. Miter joins stop at four times the half width. Tessellation targets a 0.125 pixel edge tolerance under fixed caps. A filled circle uses at most 512 segments, a rounded corner or a stroke cap at most 64, and a Bezier stroke at most 512 segments. Past those caps the error can exceed 0.125 pixels.
+
+Points must be finite, stroke widths must be positive and finite, and radii must be finite and non-negative. Invalid calls return `Error::InvalidGeometry` and leave the batch unchanged. An empty polyline, a zero circle radius and a zero-area rounded rectangle draw nothing. Duplicate points collapse. A zero-length line draws a dot. Each call reserves its triangles before writing the first vertex and streams points without a scratch buffer, so a reserved batch redraws with no new allocation in the vector code. The methods live on `Canvas` itself. Clipped and transformed views do not expose them, so compute pixel coordinates before the call when a view transform is in use.
+
 ## Update a retained layer
 
 Risco clears transient batches before each callback and keeps their capacity. Call `retain()` after drawing geometry that should survive frame resets. [Prism](examples/prism.rs) tracks a rectangle for its progress bar and saves a mark before the pause controls.
