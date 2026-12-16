@@ -420,6 +420,19 @@ The limits cover 32,000 rectangles, 64 rotations of 3,000 vertices, 256 animated
 
 See the [Vulkan scale benchmark](bench/scale.md) for a deterministic comparison of sparse and dense edits across up to 8,192 batches.
 
+### Miri checks
+
+Miri covers the CPU-only paths. It needs a nightly toolchain with the `miri` component installed through rustup. The normal test suite keeps the same deterministic property tests for the batch, canvas, clipping, offscreen and text arithmetic, so the native commands above cover them without Miri.
+
+```sh
+cargo +nightly miri test --locked --no-default-features --lib
+cargo +nightly miri test --locked --no-default-features --features text --lib
+```
+
+One coverage test samples 40 by 40 pixel centers for every case, which dominates an interpreted run. Under `cfg(miri)` it runs 2 cases instead of the full 400 cases the native suite runs.
+
+The graphics paths call native libraries and stay outside Miri. Run those through the native and GPU checks instead. The native suite compares the scalar and SIMD rotation paths bit for bit on finite and infinite results. It only requires both sides to produce a NaN where the result is NaN, because packed and scalar operations may choose different NaN payloads.
+
 ### GPU checks
 
 Run the GPU tests in a Wayland session. They cover the callback loop and a five-layer composition. The 48-frame test reads pixels after presentation work. It checks depth, blending, clipping, resize, layer order and draw counts. Vulkan requires transfer-source support. Each reused image in the retained fixture needs one 96-byte update, no new vertex buffer and no command recording. A separate grid test changes the same three cells among 16,384 rectangles in one, two and 64 retained layers. It verifies the rendered colors and checks that Vulkan copies only 288 vertex bytes per reused image when the edits span multiple batches. The checks count application work. Run them with optional features to cover textured layers and nested OpenGL contexts.

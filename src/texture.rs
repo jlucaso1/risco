@@ -579,6 +579,7 @@ impl TexturedBatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TestRng;
 
     fn texture(slot: u32) -> Texture {
         Texture::new(1, slot, 0)
@@ -961,6 +962,124 @@ mod tests {
         assert_eq!(image.revision(), u64::MAX);
         assert_eq!(image.dirty_rect_since(0), None);
         assert_eq!(image.dirty_rect_since(u64::MAX), None);
+    }
+
+    #[test]
+    fn random_append_and_truncate_sequences_keep_chunks_tiled() {
+        let mut rng = TestRng::new(0x7e22);
+        for _ in 0..150 {
+            let mut batch = TexturedBatch::default();
+            let mut model: Vec<Chunk> = Vec::new();
+            let mut vertices = 0usize;
+            let mut revision = 0u64;
+            for _ in 0..40 {
+                let before = batch.vertices().to_vec();
+                let before_chunks = batch.chunks().to_vec();
+                match rng.below(8) {
+                    0 | 1 => {
+                        let tex = texture(rng.below(3) as u32);
+                        batch.triangle(tex, [TexturedVertex::default(); 3]).unwrap();
+                        revision += 1;
+                        if let Some(last) = model
+                            .last_mut()
+                            .filter(|c| c.texture == tex && c.first + c.count == vertices as u32)
+                        {
+                            last.count += 3;
+                        } else {
+                            model.push(Chunk {
+                                texture: tex,
+                                first: vertices as u32,
+                                count: 3,
+                            });
+                        }
+                        vertices += 3;
+                    }
+                    2 => {
+                        let tex = texture(rng.below(3) as u32);
+                        batch
+                            .draw_image(tex, Rect::new(0., 0., 2., 2.), [255; 4])
+                            .unwrap();
+                        revision += 1;
+                        if let Some(last) = model
+                            .last_mut()
+                            .filter(|c| c.texture == tex && c.first + c.count == vertices as u32)
+                        {
+                            last.count += 6;
+                        } else {
+                            model.push(Chunk {
+                                texture: tex,
+                                first: vertices as u32,
+                                count: 6,
+                            });
+                        }
+                        vertices += 6;
+                    }
+                    3 => {
+                        let n = rng.below(vertices / 3 + 2);
+                        batch.truncate_triangles(n);
+                        let len = n * 3;
+                        if len < vertices {
+                            revision += 1;
+                            vertices = len;
+                            model.retain(|c| (c.first as usize) < len);
+                            if let Some(last) = model.last_mut()
+                                && (last.first + last.count) as usize > len
+                            {
+                                last.count = (len - last.first as usize) as u32;
+                            }
+                        }
+                    }
+                    4 => {
+                        batch.clear();
+                        if vertices > 0 {
+                            revision += 1;
+                        }
+                        vertices = 0;
+                        model.clear();
+                    }
+                    5 => {
+                        let start = rng.below(vertices + 2);
+                        let end = start + rng.below(3);
+                        let result = batch.edit(start..end).is_some();
+                        assert_eq!(result, end <= vertices);
+                        if result && end > start {
+                            revision += 1;
+                        }
+                    }
+                    6 => {
+                        assert!(batch.reserve_triangles(usize::MAX).is_err());
+                        assert_eq!(batch.vertices(), before.as_slice());
+                        assert_eq!(batch.chunks(), before_chunks.as_slice());
+                        assert_eq!(batch.revision(), revision);
+                    }
+                    _ => {
+                        let uv = [0., 0., f32::NAN, 1.];
+                        assert_eq!(
+                            batch.draw_image_region(
+                                texture(0),
+                                Rect::new(0., 0., 1., 1.),
+                                uv,
+                                [255; 4]
+                            ),
+                            Err(Error::InvalidGeometry)
+                        );
+                        assert_eq!(batch.vertices(), before.as_slice());
+                        assert_eq!(batch.chunks(), before_chunks.as_slice());
+                        assert_eq!(batch.revision(), revision);
+                    }
+                }
+                assert_eq!(batch.vertices().len(), vertices);
+                assert_eq!(batch.chunks(), model.as_slice());
+                assert_eq!(batch.revision(), revision);
+                let mut first = 0u32;
+                for chunk in batch.chunks() {
+                    assert_eq!(chunk.first, first);
+                    assert_eq!(chunk.count % 3, 0);
+                    first += chunk.count;
+                }
+                assert_eq!(first as usize, vertices);
+            }
+        }
     }
 
     #[test]

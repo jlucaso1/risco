@@ -529,6 +529,7 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TestRng;
 
     #[test]
     fn handles_follow_the_batch_but_never_recycled_vertices() -> DrawResult {
@@ -707,6 +708,112 @@ mod tests {
             assert_eq!(b.set_rect(forged, rect), Err(Error::InvalidHandle));
             assert_eq!(b.translate(forged, 1., 0.), Err(Error::InvalidHandle));
             assert_eq!(b.set_width(forged, 1.), Err(Error::InvalidHandle));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn random_handle_sequences_never_edit_the_wrong_vertices() -> DrawResult {
+        let mut rng = TestRng::new(0xabcd);
+        for _ in 0..120 {
+            let mut batch = Batch::default();
+            // Handle, end offset, invalidated by a removal rule.
+            let mut rects: Vec<(RectId, usize, bool)> = Vec::new();
+            let mut marks: Vec<(Mark, usize, bool)> = Vec::new();
+            for _ in 0..50 {
+                let before = batch.vertices().to_vec();
+                match rng.below(10) {
+                    0 => {
+                        batch.clear();
+                        for r in rects.iter_mut() {
+                            r.2 = true;
+                        }
+                        for m in marks.iter_mut() {
+                            m.2 = true;
+                        }
+                    }
+                    1 => {
+                        let n = rng.below(6);
+                        batch.truncate_triangles(n);
+                        for r in rects.iter_mut() {
+                            if n * 3 < r.1 {
+                                r.2 = true;
+                            }
+                        }
+                        for m in marks.iter_mut() {
+                            if n * 3 < m.1 {
+                                m.2 = true;
+                            }
+                        }
+                    }
+                    2 => {
+                        let mark = batch.mark()?;
+                        let end = batch.vertices().len();
+                        marks.push((mark, end, false));
+                    }
+                    3 => {
+                        let id = batch
+                            .canvas()
+                            .track_rect(Rect::new(1., 2., 3., 4.), [7; 4])?;
+                        let end = batch.vertices().len();
+                        rects.push((id, end, false));
+                    }
+                    4 => {
+                        if !rects.is_empty() {
+                            let i = rng.below(rects.len());
+                            let (id, end, dead) = rects[i];
+                            let width = rng.below(5) as f32;
+                            let result = batch.set_width(id, width);
+                            if dead {
+                                assert_eq!(result, Err(Error::InvalidHandle));
+                                assert_eq!(batch.vertices(), before.as_slice());
+                            } else if result.is_ok() {
+                                assert_eq!(batch.vertices().len(), before.len());
+                                let right = before[end - 6].position[0] + width;
+                                for (j, (a, c)) in
+                                    batch.vertices().iter().zip(before.iter()).enumerate()
+                                {
+                                    if j >= end - 6 && [1, 2, 4].contains(&(j + 6 - end)) {
+                                        assert_eq!(a.position[0], right);
+                                        assert_eq!(a.position[1..], c.position[1..]);
+                                        assert_eq!(a.color, c.color);
+                                    } else {
+                                        assert_eq!(a, c);
+                                    }
+                                }
+                            } else {
+                                assert_eq!(batch.vertices(), before.as_slice());
+                            }
+                        }
+                    }
+                    5 => {
+                        if !marks.is_empty() {
+                            let i = rng.below(marks.len());
+                            let (mark, end, dead) = marks[i];
+                            let result = batch.rewind(mark);
+                            if dead {
+                                assert_eq!(result, Err(Error::InvalidHandle));
+                                assert_eq!(batch.vertices(), before.as_slice());
+                            } else if result.is_ok() {
+                                assert_eq!(batch.vertices().len(), end);
+                                assert_eq!(batch.vertices(), before[..end].as_ref());
+                                for r in rects.iter_mut() {
+                                    if r.1 > end {
+                                        r.2 = true;
+                                    }
+                                }
+                            } else {
+                                assert_eq!(batch.vertices(), before.as_slice());
+                            }
+                        }
+                    }
+                    6 => batch.rect(0., 0., 1., 1., [1; 4])?,
+                    7 => batch.retain(),
+                    8 => batch.triangle([Vertex::new([9., 9., 9.], [3; 4]); 3])?,
+                    _ => batch.canvas().rect(Rect::new(0., 0., 2., 1.), [5; 4])?,
+                }
+                assert_eq!(batch.vertices().len() % 3, 0);
+            }
         }
         Ok(())
     }

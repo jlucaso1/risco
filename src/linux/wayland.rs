@@ -8,7 +8,7 @@ use crate::{DrawResult, Error};
 use std::cell::RefCell;
 use std::{
     cell::Cell,
-    ffi::{CStr, c_char, c_void},
+    ffi::{CStr, c_char, c_long, c_void},
     os::fd::{FromRawFd, OwnedFd},
     ptr::{null, null_mut},
 };
@@ -54,6 +54,37 @@ struct Interface {
 // SAFETY: Protocol descriptors only reference immutable static data.
 unsafe impl Sync for Interface {}
 unsafe impl Sync for Message {}
+
+#[repr(C)]
+struct Timespec {
+    sec: c_long,
+    nsec: c_long,
+}
+
+// Layouts follow wayland-util.h and wayland-client-core.h on the 64-bit
+// Linux target this backend builds for.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<WlArray>() == 24);
+    assert!(std::mem::offset_of!(WlArray, size) == 0);
+    assert!(std::mem::offset_of!(WlArray, alloc) == 8);
+    assert!(std::mem::offset_of!(WlArray, data) == 16);
+    assert!(size_of::<Argument>() == 8 && align_of::<Argument>() == 8);
+    assert!(size_of::<Message>() == 24);
+    assert!(std::mem::offset_of!(Message, name) == 0);
+    assert!(std::mem::offset_of!(Message, signature) == 8);
+    assert!(std::mem::offset_of!(Message, types) == 16);
+    assert!(size_of::<Interface>() == 40);
+    assert!(std::mem::offset_of!(Interface, name) == 0);
+    assert!(std::mem::offset_of!(Interface, version) == 8);
+    assert!(std::mem::offset_of!(Interface, methods_len) == 12);
+    assert!(std::mem::offset_of!(Interface, methods) == 16);
+    assert!(std::mem::offset_of!(Interface, events_len) == 24);
+    assert!(std::mem::offset_of!(Interface, events) == 32);
+    assert!(size_of::<Timespec>() == 16 && align_of::<Timespec>() == 8);
+    assert!(std::mem::offset_of!(Timespec, sec) == 0);
+    assert!(std::mem::offset_of!(Timespec, nsec) == 8);
+};
 
 #[link(name = "wayland-client")]
 unsafe extern "C" {
@@ -716,12 +747,9 @@ impl Connection {
     pub fn poll(&self) -> DrawResult<Event> {
         #[link(name = "wayland-client")]
         unsafe extern "C" {
-            fn wl_display_dispatch_timeout(
-                display: Ptr,
-                timeout: *const [std::ffi::c_long; 2],
-            ) -> i32;
+            fn wl_display_dispatch_timeout(display: Ptr, timeout: *const Timespec) -> i32;
         }
-        if unsafe { wl_display_dispatch_timeout(self.display, &[0, 0]) } < 0
+        if unsafe { wl_display_dispatch_timeout(self.display, &Timespec { sec: 0, nsec: 0 }) } < 0
             || self.state.failed.get()
         {
             return Err(Error::Disconnected);

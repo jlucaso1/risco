@@ -463,7 +463,7 @@ fn degenerate([a, b, c]: [Point; 3]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Batch, Scene};
+    use crate::{Batch, Scene, TestRng};
 
     const RED: Color = [255, 0, 0, 255];
     const CLIP: Rect = Rect::new(10., 10., 20., 20.);
@@ -845,24 +845,64 @@ mod tests {
         Ok(())
     }
 
-    struct Lcg(u64);
-
-    impl Lcg {
-        fn next(&mut self) -> u64 {
-            self.0 = self
-                .0
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            self.0 >> 33
+    #[test]
+    fn random_triangles_stay_finite_inside_the_clip_and_never_grow() -> DrawResult {
+        let coords = [
+            -1e30, -80., -10., 0., 0.5, 10., 20., 30., 40., 80., 1e30, -0., 1e-30,
+        ];
+        let clips = [
+            Rect::new(10., 10., 20., 20.),
+            Rect::new(0., 0., 40., 40.),
+            Rect::new(30., 30., -20., -20.),
+            Rect::new(10., 10., 0., 20.),
+            Rect::new(-5., -5., 15., 15.),
+            Rect::new(f32::NAN, 0., 10., 10.),
+        ];
+        let mut rng = TestRng::new(0xc11b);
+        for _ in 0..400 {
+            let tri = [
+                pt(*rng.pick(&coords), *rng.pick(&coords)),
+                pt(*rng.pick(&coords), *rng.pick(&coords)),
+                pt(*rng.pick(&coords), *rng.pick(&coords)),
+            ];
+            let clip_rect = *rng.pick(&clips);
+            let mut batch = Batch::default();
+            batch.canvas().clipped(clip_rect).triangle(tri, RED)?;
+            let new = batch.vertices();
+            assert_eq!(new.len() % 3, 0);
+            assert!(new.len() <= 15);
+            assert!(
+                new.iter().all(|v| v.position.iter().all(|n| n.is_finite())),
+                "{new:?}"
+            );
+            match Bounds::from_rect(clip_rect) {
+                Some(bounds) => {
+                    for v in new {
+                        assert!(
+                            bounds.contains(pt(v.position[0], v.position[1])),
+                            "vertex outside clip: {v:?}"
+                        );
+                    }
+                    let clip_area = f64::from(bounds.right - bounds.left)
+                        * f64::from(bounds.bottom - bounds.top);
+                    assert!(
+                        area(new) <= clip_area + 1e-6,
+                        "area {} clip {clip_rect:?}",
+                        area(new)
+                    );
+                }
+                None => assert!(new.is_empty()),
+            }
+            let mut bad = tri;
+            bad[rng.below(3)].x = f32::NAN;
+            let before = batch.vertices().to_vec();
+            assert_eq!(
+                batch.canvas().clipped(clip_rect).triangle(bad, RED),
+                Err(crate::Error::InvalidGeometry)
+            );
+            assert_eq!(batch.vertices(), before.as_slice());
         }
-
-        fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
-            &xs[(self.next() % xs.len() as u64) as usize]
-        }
-
-        fn int_in(&mut self, lo: i32, hi: i32) -> i32 {
-            lo + (self.next() % (hi - lo) as u64) as i32
-        }
+        Ok(())
     }
 
     #[test]
@@ -899,8 +939,9 @@ mod tests {
         // would double-blend.
         const FAINT: Color = [200, 40, 90, 128];
         let clip_rect = Rect::new(0., 0., 40., 40.);
-        let mut rng = Lcg(0xc0ffee);
-        for _ in 0..400 {
+        let mut rng = TestRng::new(0xc0ffee);
+        let cases = if cfg!(miri) { 2 } else { 400 };
+        for _ in 0..cases {
             let rect = Rect::new(
                 rng.int_in(-20, 60) as f32,
                 rng.int_in(-20, 60) as f32,

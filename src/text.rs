@@ -356,7 +356,7 @@ impl<'a, 'g> Iterator for Steps<'a, 'g> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Vertex;
+    use crate::{TestRng, Vertex};
 
     // Strictly ascending by scalar value, as `BitmapFont::new` requires.
     static GLYPHS: [Glyph<'static>; 6] = [
@@ -638,6 +638,90 @@ mod tests {
                 .map(|v| v.position[0])
                 .fold(f32::INFINITY, f32::min);
         assert_eq!(width, 16.);
+    }
+
+    #[test]
+    fn random_text_draws_match_measure_and_fail_without_touching() {
+        let alphabet = [
+            'a',
+            'b',
+            'e',
+            ' ',
+            '?',
+            '\n',
+            '\r',
+            'é',
+            '\u{1f642}',
+            'Á',
+            'x',
+        ];
+        let scales = [
+            0.5,
+            1.,
+            2.,
+            0.1,
+            1e20,
+            0.,
+            -1.,
+            f32::NAN,
+            f32::INFINITY,
+            f32::MAX,
+        ];
+        let mut rng = TestRng::new(0x7e57);
+        let f = font();
+        for _ in 0..300 {
+            let len = (rng.next() % 9) as usize;
+            let text: String = (0..len).map(|_| *rng.pick(&alphabet)).collect();
+            let scale = *rng.pick(&scales);
+            let measured = f.measure(&text, scale);
+            let mut batch = Batch::default();
+            batch.rect(0., 0., 1., 1., [9; 4]).unwrap();
+            let before = batch.vertices().to_vec();
+            let drawn = f.draw(&mut batch, &text, 3., 4., scale, [5; 4]);
+            match (measured, drawn) {
+                (Err(measure_error), Err(draw_error)) => {
+                    assert_eq!(
+                        batch.vertices(),
+                        before.as_slice(),
+                        "text {text:?} scale {scale}"
+                    );
+                    // Measure rejects before draw plans runs, except for a
+                    // far edge overflow that only draw can see.
+                    assert!(
+                        matches!(
+                            (measure_error, draw_error),
+                            (Error::InvalidText, Error::InvalidText) | (Error::CapacityOverflow, _)
+                        ),
+                        "text {text:?} scale {scale}: {measure_error:?} vs {draw_error:?}"
+                    );
+                }
+                (Ok(size), Ok(drawn_size)) => {
+                    assert_eq!(size, drawn_size);
+                    let new = &batch.vertices()[before.len()..];
+                    assert_eq!(new.len() % 6, 0);
+                    for v in new {
+                        assert_eq!(v.color, [5; 4]);
+                        assert!(v.position.iter().all(|n| n.is_finite()), "{text:?} {v:?}");
+                        // Separate roundings can pass the far edge by a few ulps.
+                        let slack_x = (3. + size.width).abs() * 1e-6 + 1e-4;
+                        let slack_y = (4. + size.height).abs() * 1e-6 + 1e-4;
+                        assert!(
+                            v.position[0] >= 3. && v.position[0] <= 3. + size.width + slack_x,
+                            "{text:?} scale {scale} size {size:?} vertex {v:?} x"
+                        );
+                        assert!(
+                            v.position[1] >= 4. && v.position[1] <= 4. + size.height + slack_y,
+                            "{text:?} scale {scale} size {size:?} vertex {v:?} y"
+                        );
+                    }
+                }
+                (measured, drawn) => {
+                    panic!(
+                        "measure and draw disagree on {text:?} scale {scale}: {measured:?} vs {drawn:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

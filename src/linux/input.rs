@@ -377,6 +377,7 @@ impl HeldCodes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TestRng;
 
     fn motion(x: f32) -> InputEvent {
         InputEvent::PointerMotion { position: [x, 0.] }
@@ -532,6 +533,143 @@ mod tests {
         assert_eq!(out, [key(30), key(31)]);
         assert_eq!(queue.pop(), Some(key(32)));
         assert_eq!(queue.pop(), None);
+    }
+
+    #[test]
+    fn random_queue_and_held_sequences_match_simple_models() {
+        fn model_push(model: &mut Vec<InputEvent>, dropped: &mut u32, event: InputEvent) -> bool {
+            if matches!(event, InputEvent::PointerMotion { .. })
+                && model
+                    .last()
+                    .is_some_and(|e| matches!(e, InputEvent::PointerMotion { .. }))
+            {
+                *model.last_mut().unwrap() = event;
+                return true;
+            }
+            let mut next = event;
+            if model.len() == INPUT_QUEUE_CAPACITY {
+                *dropped = dropped.saturating_add(1);
+                if matches!(
+                    event,
+                    InputEvent::PointerMotion { .. } | InputEvent::PointerAxis { .. }
+                ) {
+                    return false;
+                }
+                if let Some(index) = model.iter().position(|e| {
+                    matches!(
+                        e,
+                        InputEvent::PointerMotion { .. } | InputEvent::PointerAxis { .. }
+                    )
+                }) {
+                    model.remove(index);
+                } else {
+                    model.clear();
+                    next = InputEvent::Reset;
+                }
+            } else if event == InputEvent::Reset {
+                *dropped = dropped.saturating_add(1);
+            }
+            model.push(next);
+            true
+        }
+
+        fn queued(queue: &InputQueue) -> Vec<InputEvent> {
+            let mut copy = *queue;
+            let mut out = Vec::new();
+            while let Some(event) = copy.pop() {
+                out.push(event);
+            }
+            out
+        }
+
+        let mut rng = TestRng::new(0x1a07);
+        let mut sequence = 0u32;
+        for _ in 0..40 {
+            let mut queue = InputQueue::default();
+            let mut model: Vec<InputEvent> = Vec::new();
+            let mut dropped = 0u32;
+            for _ in 0..120 {
+                sequence += 1;
+                let event = match rng.below(6) {
+                    0 => InputEvent::PointerMotion {
+                        position: [sequence as f32, 0.],
+                    },
+                    1 => InputEvent::PointerAxis {
+                        axis: PointerAxis::VERTICAL,
+                        value: sequence as f32,
+                    },
+                    2 => InputEvent::Key {
+                        key: Key(sequence),
+                        pressed: true,
+                    },
+                    3 => InputEvent::PointerButton {
+                        button: PointerButton(sequence),
+                        pressed: sequence.is_multiple_of(2),
+                    },
+                    4 => InputEvent::Reset,
+                    _ => InputEvent::PointerLeave,
+                };
+                assert_eq!(
+                    queue.push(event),
+                    model_push(&mut model, &mut dropped, event),
+                    "event {event:?}"
+                );
+                assert_eq!(queue.dropped(), dropped);
+                assert_eq!(queued(&queue), model);
+                if rng.below(4) == 0 {
+                    let expected = if model.is_empty() {
+                        None
+                    } else {
+                        Some(model.remove(0))
+                    };
+                    assert_eq!(queue.pop(), expected);
+                    assert_eq!(queued(&queue), model);
+                }
+            }
+        }
+
+        let mut held = HeldCodes::default();
+        let mut codes: Vec<u32> = Vec::new();
+        for _ in 0..500 {
+            let code = rng.below(40) as u32;
+            match rng.below(5) {
+                0 => {
+                    let expected = !codes.contains(&code) && codes.len() < 32;
+                    assert_eq!(held.press(code), expected);
+                    if expected {
+                        codes.push(code);
+                    }
+                }
+                1 => {
+                    let expected = codes.contains(&code);
+                    assert_eq!(held.release(code), expected);
+                    codes.retain(|&held_code| held_code != code);
+                }
+                2 => {
+                    held.clear();
+                    codes.clear();
+                }
+                3 => {
+                    let seed: Vec<u32> = (0..rng.below(36)).map(|_| rng.below(40) as u32).collect();
+                    held.seed(&seed);
+                    codes.clear();
+                    for &seeded in &seed {
+                        if !codes.contains(&seeded) && codes.len() < 32 {
+                            codes.push(seeded);
+                        }
+                    }
+                }
+                _ => {
+                    let mut out = [0u32; 4];
+                    let count = held.take_all(&mut out);
+                    assert_eq!(count, codes.len().min(4));
+                    assert_eq!(&out[..count], &codes[..count]);
+                    codes.clear();
+                }
+            }
+            assert_eq!(held.codes(), codes.as_slice());
+            assert_eq!(held.contains(code), codes.contains(&code));
+        }
     }
 
     #[test]

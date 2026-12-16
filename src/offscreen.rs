@@ -469,7 +469,7 @@ fn crossing(previous: Node, current: Node, dp: f64, dc: f64) -> Node {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Camera, Scene, Vertex};
+    use crate::{Camera, Scene, TestRng, Vertex};
 
     fn target(width: u32, height: u32, clear: Color) -> Offscreen {
         let mut offscreen = Offscreen::new(width, height).unwrap();
@@ -549,6 +549,118 @@ mod tests {
         assert_eq!((offscreen.width(), offscreen.height()), (2, 8));
         assert_eq!(offscreen.pixel(0, 0), Some([0, 0, 0, 4]));
         assert_eq!(offscreen.pixels().as_ptr(), ptr);
+    }
+
+    #[test]
+    fn random_opaque_rectangles_cover_exactly_the_pixel_centers() {
+        let mut rng = TestRng::new(0x0ff5);
+        for _ in 0..200 {
+            let (w, h) = (1 + rng.below(9), 1 + rng.below(9));
+            let mut offscreen = Offscreen::new(w as u32, h as u32).unwrap();
+            offscreen.clear([1, 2, 3, 255]);
+            let x = rng.below(w + 5) as i32 - 2;
+            let y = rng.below(h + 5) as i32 - 2;
+            let rw = rng.below(w + 5) as i32 - 2;
+            let rh = rng.below(h + 5) as i32 - 2;
+            let mut batch = Batch::default();
+            batch
+                .rect(
+                    x as f32,
+                    y as f32,
+                    rw as f32,
+                    rh as f32,
+                    [200, 100, 50, 255],
+                )
+                .unwrap();
+            offscreen.draw_batch(&batch);
+            let (lo_x, hi_x) = (x.min(x + rw), x.max(x + rw));
+            let (lo_y, hi_y) = (y.min(y + rh), y.max(y + rh));
+            for py in 0..h as i32 {
+                for px in 0..w as i32 {
+                    let want = if px >= lo_x && px < hi_x && py >= lo_y && py < hi_y {
+                        [200, 100, 50, 255]
+                    } else {
+                        [1, 2, 3, 255]
+                    };
+                    assert_eq!(
+                        offscreen.pixel(px as u32, py as u32),
+                        Some(want),
+                        "rect ({x}, {y}, {rw}, {rh}) at ({px}, {py})"
+                    );
+                    let index = (py as usize * w + px as usize) * 4;
+                    assert_eq!(&offscreen.pixels()[index..index + 4], &want);
+                }
+            }
+            assert_eq!(offscreen.pixel(w as u32, 0), None);
+            assert_eq!(offscreen.pixel(0, h as u32), None);
+        }
+    }
+
+    #[test]
+    fn random_hostile_triangles_never_panic_or_leak_outside() {
+        let coords = [
+            -1e30,
+            -20.,
+            -1.,
+            -0.,
+            0.,
+            0.5,
+            3.,
+            7.,
+            20.,
+            1e30,
+            f32::MIN_POSITIVE,
+            -0.5,
+        ];
+        let zs = [-2., -1., -0.5, 0., 0.5, 1., 2., f32::NAN, f32::INFINITY];
+        let mut rng = TestRng::new(0xdead);
+        for _ in 0..200 {
+            let mut offscreen = Offscreen::new(8, 6).unwrap();
+            offscreen.clear([9, 8, 7, 255]);
+            let before = offscreen.pixels().to_vec();
+            let mut batch = Batch::default();
+            for _ in 0..4 {
+                let tri = [*rng.pick(&coords), *rng.pick(&coords), *rng.pick(&coords)].map(|x| {
+                    Vertex::new(
+                        [x, *rng.pick(&coords), *rng.pick(&zs)],
+                        [rng.next() as u8; 4],
+                    )
+                });
+                batch.triangle(tri).unwrap();
+            }
+            offscreen.draw_batch(&batch);
+            assert_eq!(offscreen.pixels().len(), 8 * 6 * 4);
+            // A triangle with a non-finite vertex draws nothing at all.
+            let mut bad = Offscreen::new(8, 6).unwrap();
+            bad.clear([9, 8, 7, 255]);
+            let mut hostile = Batch::default();
+            for bad_coord in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                hostile
+                    .triangle([
+                        Vertex::new([bad_coord, 0., 0.], [255; 4]),
+                        Vertex::new([3., 0., 0.], [255; 4]),
+                        Vertex::new([0., 3., 0.], [255; 4]),
+                    ])
+                    .unwrap();
+                hostile
+                    .triangle([
+                        Vertex::new([0., 0., bad_coord], [255; 4]),
+                        Vertex::new([3., 0., 0.], [255; 4]),
+                        Vertex::new([0., 3., 0.], [255; 4]),
+                    ])
+                    .unwrap();
+            }
+            // Fully offscreen geometry also draws nothing.
+            hostile
+                .triangle([
+                    Vertex::new([-30., -30., 0.], [255; 4]),
+                    Vertex::new([-10., -30., 0.], [255; 4]),
+                    Vertex::new([-30., -10., 0.], [255; 4]),
+                ])
+                .unwrap();
+            bad.draw_batch(&hostile);
+            assert_eq!(bad.pixels(), before.as_slice());
+        }
     }
 
     #[test]

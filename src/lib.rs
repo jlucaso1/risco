@@ -50,6 +50,45 @@ mod vector_font;
 #[cfg(all(target_os = "linux", feature = "vector-font"))]
 pub use vector_font::{GlyphPlacement, GlyphPlacements, VectorFont, VectorGlyphInfo};
 
+#[cfg(test)]
+pub(crate) struct TestRng(u64);
+
+#[cfg(test)]
+impl TestRng {
+    pub(crate) fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    pub(crate) fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0 >> 32
+    }
+
+    pub(crate) fn below(&mut self, bound: usize) -> usize {
+        (self.next() >> 1) as usize % bound
+    }
+
+    pub(crate) fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
+        &xs[self.below(xs.len())]
+    }
+
+    pub(crate) fn finite(&mut self) -> f32 {
+        loop {
+            let value = f32::from_bits(self.next() as u32);
+            if value.is_finite() {
+                return value;
+            }
+        }
+    }
+
+    pub(crate) fn int_in(&mut self, lo: i32, hi: i32) -> i32 {
+        lo + self.below((hi - lo) as usize) as i32
+    }
+}
+
 /// Result type returned by drawing, window and renderer calls.
 pub type DrawResult<T = ()> = Result<T, Error>;
 
@@ -757,6 +796,166 @@ mod tests {
         assert_eq!(batch.vertices(), &[Vertex::default(); 3]);
         assert_eq!(ptr, batch.vertices().as_ptr());
         assert!(batch.retained());
+    }
+
+    #[test]
+    fn rotation_matches_scalar_for_random_bit_patterns() {
+        // Sin and cos stay finite. Positions and colors carry any bits.
+        let mut rng = TestRng::new(0x5eed_1234);
+        for case in 0..400 {
+            let n = rng.below(18);
+            let verts: Vec<Vertex> = (0..n)
+                .map(|_| {
+                    Vertex::new(
+                        [
+                            f32::from_bits(rng.next() as u32),
+                            f32::from_bits(rng.next() as u32),
+                            f32::from_bits(rng.next() as u32),
+                        ],
+                        [
+                            rng.next() as u8,
+                            rng.next() as u8,
+                            rng.next() as u8,
+                            rng.next() as u8,
+                        ],
+                    )
+                })
+                .collect();
+            let rot = RotationY::from_sin_cos(rng.finite(), rng.finite());
+            let mut batch = verts.clone();
+            let mut expected = verts;
+            for v in &mut expected {
+                rot.apply(std::slice::from_mut(v));
+            }
+            rot.apply(&mut batch);
+            for (i, (a, b)) in batch.iter().zip(expected.iter()).enumerate() {
+                // NaN payloads may differ between packed and scalar ops.
+                assert_eq!(
+                    a.position[1].to_bits(),
+                    b.position[1].to_bits(),
+                    "case {case} vertex {i}"
+                );
+                for component in [0, 2] {
+                    let (x, y) = (a.position[component], b.position[component]);
+                    if x.is_nan() || y.is_nan() {
+                        assert!(
+                            x.is_nan() && y.is_nan(),
+                            "case {case} vertex {i} component {component}: {x:?} vs {y:?}"
+                        );
+                    } else {
+                        assert_eq!(
+                            x.to_bits(),
+                            y.to_bits(),
+                            "case {case} vertex {i} component {component}"
+                        );
+                    }
+                }
+                assert_eq!(a.color, b.color, "case {case} vertex {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn batch_random_sequences_match_a_vertex_model() {
+        let mut rng = TestRng::new(0xba7c4);
+        for _ in 0..150 {
+            let mut batch = Batch::default();
+            let mut model: Vec<Vertex> = Vec::new();
+            let mut retained_len: Option<usize> = None;
+            for _ in 0..50 {
+                match rng.below(9) {
+                    0 => {
+                        let tri = [Vertex::new(
+                            [rng.finite(), rng.finite(), rng.finite()],
+                            [rng.next() as u8; 4],
+                        ); 3];
+                        batch.triangle(tri).unwrap();
+                        model.extend_from_slice(&tri);
+                    }
+                    1 => {
+                        let p: [Vertex; 4] = std::array::from_fn(|_| {
+                            Vertex::new([rng.finite(), rng.finite(), 1.], [9; 4])
+                        });
+                        batch.quad(p).unwrap();
+                        model.extend_from_slice(&[p[0], p[1], p[2], p[0], p[2], p[3]]);
+                    }
+                    2 => {
+                        let (x, y, w, h) = (
+                            rng.below(7) as f32 - 3.,
+                            rng.below(7) as f32 - 3.,
+                            rng.below(5) as f32 - 2.,
+                            rng.below(5) as f32 - 2.,
+                        );
+                        batch.rect(x, y, w, h, [1, 2, 3, 4]).unwrap();
+                        let c = |x, y| Vertex::new([x, y, 0.], [1, 2, 3, 4]);
+                        model.extend_from_slice(&[
+                            c(x, y),
+                            c(x + w, y),
+                            c(x + w, y + h),
+                            c(x, y),
+                            c(x + w, y + h),
+                            c(x, y + h),
+                        ]);
+                    }
+                    3 => {
+                        batch.retain();
+                        if !model.is_empty() {
+                            retained_len = Some(model.len());
+                        }
+                    }
+                    4 => {
+                        let kept = rng.below(model.len() / 3 + 2);
+                        batch.truncate_triangles(kept);
+                        if kept * 3 < model.len() {
+                            retained_len = None;
+                        }
+                        model.truncate(kept * 3);
+                    }
+                    5 => {
+                        batch.clear();
+                        retained_len = None;
+                        model.clear();
+                    }
+                    6 => {
+                        let before = model.clone();
+                        let ptr = batch.vertices().as_ptr();
+                        assert!(batch.reserve_triangles(usize::MAX).is_err());
+                        assert_eq!(batch.vertices(), before.as_slice());
+                        assert_eq!(batch.vertices().as_ptr(), ptr);
+                    }
+                    7 => {
+                        let start = rng.below(model.len() + 2);
+                        let end = start + rng.below(3);
+                        let before = model.clone();
+                        match batch.edit(start..end) {
+                            Some(slice) => {
+                                assert!(start <= model.len() && end <= model.len());
+                                for v in slice.iter_mut() {
+                                    v.color[0] = 77;
+                                    v.position[1] = -0.;
+                                }
+                                for (slot, orig) in
+                                    model[start..end].iter_mut().zip(before[start..end].iter())
+                                {
+                                    slot.color = [77, orig.color[1], orig.color[2], orig.color[3]];
+                                    slot.position[1] = -0.;
+                                }
+                            }
+                            None => assert!(start > model.len() || end > model.len()),
+                        }
+                    }
+                    _ => {
+                        batch.triangles(&[]).unwrap();
+                    }
+                }
+                assert_eq!(batch.vertices(), model.as_slice());
+                assert_eq!(batch.vertices().len() % 3, 0);
+                assert_eq!(
+                    batch.retained(),
+                    retained_len == Some(model.len()) && !model.is_empty()
+                );
+            }
+        }
     }
 
     #[test]
