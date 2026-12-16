@@ -23,7 +23,7 @@ pub(super) fn allocate(
         })
         .ok_or(Error::UnsupportedMemory)?;
     #[cfg(test)]
-    crate::linux::checks::requested(requirements.size, types[index].heap_index);
+    crate::platform::checks::requested(requirements.size, types[index].heap_index);
     let info = vk::MemoryAllocateInfo {
         allocation_size: requirements.size,
         memory_type_index: index as u32,

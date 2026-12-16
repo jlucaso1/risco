@@ -3,21 +3,22 @@ name = "risco"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-description = "Retained 2D and 3D drawing with Wayland, OpenGL, Vulkan and CPU rasterization"
+description = "Retained 2D and 3D drawing with native windows, OpenGL, Vulkan and CPU rasterization"
 license = "MIT"
 readme = "README.md"
-keywords = ["graphics", "drawing", "wayland", "opengl", "vulkan"]
+keywords = ["graphics", "wayland", "windows", "opengl", "vulkan"]
 categories = ["graphics", "rendering"]
 include = ["/src/**", "/examples/**", "/bench/**", "/tools/**", "/README.md", "/LICENSE"]
 
 [features]
-default = ["wayland"]
-wayland = []
+default = ["window"]
+window = []
+wayland = ["window"]
 text = []
-input = ["wayland"]
-vulkan = ["wayland"]
+input = ["window"]
+vulkan = ["window"]
 vulkan-probe = []
-textures = ["wayland"]
+textures = ["window"]
 vector-font = ["textures"]
 vector = []
 mesh3d = []
@@ -25,24 +26,24 @@ mesh3d = []
 [[example]]
 name = "prism"
 test = true
-required-features = ["wayland"]
+required-features = ["window"]
 
 [[example]]
 name = "panel"
-required-features = ["wayland"]
+required-features = ["window"]
 
 [[example]]
 name = "editor"
-required-features = ["wayland", "input"]
+required-features = ["window", "input"]
 
 [[example]]
 name = "timeline"
 test = true
-required-features = ["wayland", "input", "text"]
+required-features = ["window", "input", "text"]
 
 [[example]]
 name = "textures"
-required-features = ["wayland", "textures"]
+required-features = ["window", "textures"]
 
 [[example]]
 name = "sunward"
@@ -51,7 +52,7 @@ required-features = ["input", "mesh3d", "text", "vector"]
 
 [[example]]
 name = "mesh"
-required-features = ["wayland", "mesh3d"]
+required-features = ["window", "mesh3d"]
 
 [[example]]
 name = "rotate"
@@ -67,12 +68,12 @@ path = "bench/offscreen.rs"
 
 [[example]]
 name = "text"
-required-features = ["wayland", "text"]
+required-features = ["window", "text"]
 
 [[example]]
 name = "vector-text"
 test = true
-required-features = ["wayland", "vector-font"]
+required-features = ["window", "vector-font"]
 
 [[example]]
 name = "vector"

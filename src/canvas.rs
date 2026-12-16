@@ -252,11 +252,11 @@ impl Batch {
     }
 
     fn mark_upload(&mut self, range: std::ops::Range<usize>) {
-        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "vulkan"))]
         if self.retained.is_some() {
             self.upload.mark(range);
         }
-        #[cfg(not(all(target_os = "linux", feature = "vulkan")))]
+        #[cfg(not(all(any(target_os = "linux", target_os = "windows"), feature = "vulkan")))]
         let _ = range;
     }
 
@@ -282,7 +282,7 @@ impl Batch {
             return Err(Error::InvalidGeometry);
         }
         // B and both copies of C form the right edge in ABC, ACD order.
-        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "vulkan"))]
         if self.retained.is_some() {
             self.upload.mark(range.start..range.end);
         }
@@ -962,7 +962,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "vulkan"))]
     #[test]
     fn vulkan_journal_skips_noops_and_failed_edits() -> DrawResult {
         let mut batch = Batch::default();

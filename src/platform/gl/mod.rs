@@ -1,45 +1,24 @@
-use super::wayland::{Connection, Ptr};
+//! Shared OpenGL drawing over EGL on Linux and WGL on Windows.
+
+#[cfg(target_os = "linux")]
+mod egl;
+#[cfg(target_os = "linux")]
+use egl::Context;
+#[cfg(target_os = "windows")]
+mod wgl;
+use super::Connection;
 use crate::{Batch, Composition, DrawResult, Error, Layer, Vertex};
 #[cfg(feature = "textures")]
 use crate::{Image, ImageRect, Texture, TexturedBatch, TexturedVertex, texture::UploadPlan};
 use std::{
     cell::Cell,
     ffi::{CStr, c_void},
-    ptr::{null, null_mut},
 };
+#[cfg(target_os = "windows")]
+use wgl::Context;
 
-#[link(name = "wayland-egl")]
-unsafe extern "C" {
-    fn wl_egl_window_create(surface: Ptr, width: i32, height: i32) -> Ptr;
-    fn wl_egl_window_destroy(window: Ptr);
-    fn wl_egl_window_resize(window: Ptr, w: i32, h: i32, dx: i32, dy: i32);
-}
-
-#[link(name = "EGL")]
-unsafe extern "C" {
-    fn eglGetPlatformDisplay(platform: u32, native: Ptr, attribs: *const isize) -> Ptr;
-    fn eglInitialize(display: Ptr, major: *mut i32, minor: *mut i32) -> u32;
-    fn eglBindAPI(api: u32) -> u32;
-    fn eglChooseConfig(
-        display: Ptr,
-        attrs: *const i32,
-        config: *mut Ptr,
-        count: i32,
-        found: *mut i32,
-    ) -> u32;
-    fn eglCreateContext(display: Ptr, config: Ptr, share: Ptr, attrs: *const i32) -> Ptr;
-    fn eglCreateWindowSurface(display: Ptr, config: Ptr, window: Ptr, attrs: *const i32) -> Ptr;
-    fn eglMakeCurrent(display: Ptr, draw: Ptr, read: Ptr, context: Ptr) -> u32;
-    fn eglGetCurrentContext() -> Ptr;
-    fn eglSwapInterval(display: Ptr, interval: i32) -> u32;
-    fn eglSwapBuffers(display: Ptr, surface: Ptr) -> u32;
-    fn eglGetError() -> i32;
-    fn eglDestroySurface(display: Ptr, surface: Ptr) -> u32;
-    fn eglDestroyContext(display: Ptr, context: Ptr) -> u32;
-    fn eglTerminate(display: Ptr) -> u32;
-}
-
-#[link(name = "OpenGL")]
+#[cfg_attr(target_os = "linux", link(name = "OpenGL"))]
+#[cfg_attr(target_os = "windows", link(name = "opengl32"))]
 unsafe extern "C" {
     fn glGetString(key: u32) -> *const u8;
     fn glGetError() -> u32;
@@ -66,7 +45,6 @@ unsafe extern "C" {
     fn glFrustum(l: f64, r: f64, b: f64, t: f64, n: f64, f: f64);
     fn glTranslatef(x: f32, y: f32, z: f32);
     fn glRotatef(angle: f32, x: f32, y: f32, z: f32);
-    fn glBlendFuncSeparate(src_rgb: u32, dst_rgb: u32, src_alpha: u32, dst_alpha: u32);
     #[cfg(feature = "textures")]
     fn glDisableClientState(array: u32);
     #[cfg(feature = "textures")]
@@ -109,18 +87,6 @@ unsafe extern "C" {
     fn glGetIntegerv(name: u32, params: *mut i32);
 }
 
-const EGL_WAYLAND: u32 = 0x31d8;
-const EGL_OPENGL: u32 = 0x30a2;
-const EGL_SURFACE_TYPE: i32 = 0x3033;
-const EGL_RENDERABLE_TYPE: i32 = 0x3040;
-const EGL_DEPTH_SIZE: i32 = 0x3025;
-const EGL_NONE: i32 = 0x3038;
-const EGL_WINDOW_BIT: i32 = 4;
-const EGL_OPENGL_BIT: i32 = 8;
-const EGL_RED_SIZE: i32 = 0x3024;
-const EGL_ALPHA_SIZE: i32 = 0x3021;
-const EGL_GREEN_SIZE: i32 = 0x3023;
-const EGL_BLUE_SIZE: i32 = 0x3022;
 const VERTEX_ARRAY: u32 = 0x8074;
 const COLOR_ARRAY: u32 = 0x8076;
 const ONE: u32 = 1;
@@ -134,9 +100,6 @@ const UNSIGNED_BYTE: u32 = 0x1401;
 #[cfg(feature = "mesh3d")]
 const UNSIGNED_INT: u32 = 0x1405;
 const TRIANGLES: u32 = 4;
-const EGL_BAD_SURFACE: i32 = 0x300d;
-const EGL_CONTEXT_LOST: i32 = 0x300e;
-const EGL_BAD_CONTEXT: i32 = 0x3006;
 #[cfg(any(feature = "textures", test, debug_assertions))]
 const GL_CONTEXT_LOST: u32 = 0x0507;
 const PROJECTION: u32 = 0x1701;
@@ -204,10 +167,7 @@ enum View {
 
 pub(super) struct Gpu<'a> {
     connection: &'a Connection,
-    display: Ptr,
-    window: Ptr,
-    context: Ptr,
-    surface: Ptr,
+    ctx: Context,
     size: Cell<[i32; 2]>,
     #[cfg(test)]
     fail_next: Cell<Option<Error>>,
@@ -217,32 +177,6 @@ pub(super) struct Gpu<'a> {
     textures: Vec<GlTexture>,
     #[cfg(feature = "textures")]
     max_texture: i32,
-}
-
-const EGL_ATTRS: [i32; 15] = [
-    EGL_ALPHA_SIZE,
-    8,
-    EGL_SURFACE_TYPE,
-    EGL_WINDOW_BIT,
-    EGL_RENDERABLE_TYPE,
-    EGL_OPENGL_BIT,
-    EGL_RED_SIZE,
-    8,
-    EGL_GREEN_SIZE,
-    8,
-    EGL_BLUE_SIZE,
-    8,
-    EGL_DEPTH_SIZE,
-    16,
-    EGL_NONE,
-];
-
-fn egl_failure(code: i32) -> Error {
-    match code {
-        EGL_CONTEXT_LOST | EGL_BAD_CONTEXT => Error::DeviceLost,
-        EGL_BAD_SURFACE => Error::SurfaceLost,
-        _ => Error::Presentation,
-    }
 }
 
 #[cfg(any(feature = "textures", test, debug_assertions))]
@@ -259,59 +193,29 @@ impl<'a> Gpu<'a> {
         #[cfg(feature = "textures")]
         let session = crate::texture::next_id()?;
         let size = connection.size();
+        let ctx = Context::create(connection, size)?;
+        #[cfg(feature = "textures")]
+        let max_texture = {
+            let mut limit = 0;
+            // SAFETY: The new context is current and the output is one integer.
+            unsafe { glGetIntegerv(MAX_TEXTURE_SIZE, &mut limit) };
+            limit
+        };
+        let gpu = Self {
+            connection,
+            ctx,
+            size: Cell::new(size),
+            #[cfg(test)]
+            fail_next: Cell::new(None),
+            #[cfg(feature = "textures")]
+            session,
+            #[cfg(feature = "textures")]
+            textures: Vec::new(),
+            #[cfg(feature = "textures")]
+            max_texture,
+        };
+        // SAFETY: create made this context current on this thread.
         unsafe {
-            let display = eglGetPlatformDisplay(EGL_WAYLAND, connection.display, null());
-            if display.is_null() || eglInitialize(display, null_mut(), null_mut()) == 0 {
-                return Err(Error::EglUnavailable);
-            }
-            let mut gpu = Self {
-                connection,
-                display,
-                window: null_mut(),
-                context: null_mut(),
-                surface: null_mut(),
-                size: Cell::new(size),
-                #[cfg(test)]
-                fail_next: Cell::new(None),
-                #[cfg(feature = "textures")]
-                session,
-                #[cfg(feature = "textures")]
-                textures: Vec::new(),
-                #[cfg(feature = "textures")]
-                max_texture: 0,
-            };
-            let mut config = null_mut();
-            let mut found = 0;
-            if eglBindAPI(EGL_OPENGL) == 0 {
-                return Err(Error::UnsupportedFormat);
-            }
-            if eglChooseConfig(display, EGL_ATTRS.as_ptr(), &mut config, 1, &mut found) == 0 {
-                return Err(Error::UnsupportedFormat);
-            }
-            if found == 0 {
-                let attrs = &EGL_ATTRS[2..];
-                if eglChooseConfig(display, attrs.as_ptr(), &mut config, 1, &mut found) == 0
-                    || found != 1
-                {
-                    return Err(Error::UnsupportedFormat);
-                }
-            }
-            gpu.window = wl_egl_window_create(connection.surface, size[0], size[1]);
-            if gpu.window.is_null() {
-                return Err(Error::SurfaceCreation);
-            }
-            gpu.context = eglCreateContext(display, config, null_mut(), null());
-            if gpu.context.is_null() {
-                return Err(Error::ContextCreation);
-            }
-            gpu.surface = eglCreateWindowSurface(display, config, gpu.window, null());
-            if gpu.surface.is_null()
-                || eglMakeCurrent(display, gpu.surface, gpu.surface, gpu.context) == 0
-            {
-                return Err(Error::SurfaceCreation);
-            }
-            // Wayland frame callbacks already pace presentation.
-            eglSwapInterval(display, 0);
             glViewport(0, 0, size[0], size[1]);
             orthographic(size[0], size[1]);
             glEnable(BLEND);
@@ -320,12 +224,11 @@ impl<'a> Gpu<'a> {
             // Source-over into premultiplied storage. Color scales
             // the straight source by its alpha, while alpha adds the
             // source alpha to the surviving destination share.
-            glBlendFuncSeparate(SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA);
+            gpu.ctx
+                .apply_blend(SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA);
             if glGetError() != 0 {
                 return Err(Error::UnsupportedProfile);
             }
-            #[cfg(feature = "textures")]
-            glGetIntegerv(MAX_TEXTURE_SIZE, &mut gpu.max_texture);
             Ok(gpu)
         }
     }
@@ -344,15 +247,7 @@ impl<'a> Gpu<'a> {
         if let Some(error) = self.fail_next.take() {
             return Err(error);
         }
-        unsafe {
-            if eglGetCurrentContext() == self.context {
-                return Ok(());
-            }
-            if eglMakeCurrent(self.display, self.surface, self.surface, self.context) == 0 {
-                return Err(egl_failure(eglGetError()));
-            }
-        }
-        Ok(())
+        self.ctx.make_current()
     }
 
     pub fn renderer(&self) -> &CStr {
@@ -381,7 +276,7 @@ impl<'a> Gpu<'a> {
         self.make_current()?;
         unsafe {
             if self.size.get() != [w, h] {
-                wl_egl_window_resize(self.window, w, h, 0, 0);
+                self.ctx.resize(w, h);
                 glViewport(0, 0, w, h);
                 orthographic(w, h);
                 self.size.set([w, h]);
@@ -443,12 +338,7 @@ impl<'a> Gpu<'a> {
     }
 
     pub fn present(&self) -> DrawResult {
-        unsafe {
-            if eglSwapBuffers(self.display, self.surface) == 0 {
-                return Err(egl_failure(eglGetError()));
-            }
-        }
-        Ok(())
+        self.ctx.present()
     }
 
     fn world_pass(
@@ -973,35 +863,14 @@ unsafe fn submit(batch: &Batch) -> DrawResult {
     Ok(())
 }
 
-impl Drop for Gpu<'_> {
-    fn drop(&mut self) {
-        unsafe {
-            // This unshared context owns its texture names. Deleting names
-            // here could affect another window that is still current.
-            if !self.context.is_null() && eglGetCurrentContext() == self.context {
-                eglMakeCurrent(self.display, null_mut(), null_mut(), null_mut());
-            }
-            if !self.surface.is_null() {
-                eglDestroySurface(self.display, self.surface);
-            }
-            if !self.context.is_null() {
-                eglDestroyContext(self.display, self.context);
-            }
-            if !self.window.is_null() {
-                wl_egl_window_destroy(self.window);
-            }
-            eglTerminate(self.display);
-        }
-    }
-}
-
 #[cfg(test)]
 impl Gpu<'_> {
     pub(super) fn render_pixels<const N: usize>(
         &self,
         scene: &Composition<'_, N>,
     ) -> DrawResult<Vec<u8>> {
-        #[link(name = "OpenGL")]
+        #[cfg_attr(target_os = "linux", link(name = "OpenGL"))]
+        #[cfg_attr(target_os = "windows", link(name = "opengl32"))]
         unsafe extern "C" {
             fn glReadPixels(
                 x: i32,
@@ -1029,36 +898,6 @@ impl Gpu<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn egl_failures_map_to_typed_errors() {
-        assert_eq!(egl_failure(EGL_CONTEXT_LOST), Error::DeviceLost);
-        assert_eq!(egl_failure(EGL_BAD_CONTEXT), Error::DeviceLost);
-        assert_eq!(egl_failure(EGL_BAD_SURFACE), Error::SurfaceLost);
-        assert_eq!(egl_failure(0x3000), Error::Presentation);
-        assert_eq!(egl_failure(0), Error::Presentation);
-    }
-
-    #[test]
-    fn dropping_alpha_size_keeps_rgb_and_depth_requests() {
-        let attrs = &EGL_ATTRS;
-        let pair = |attrs: &[i32], key: i32| {
-            attrs
-                .windows(2)
-                .find(|pair| pair[0] == key)
-                .map(|pair| pair[1])
-        };
-        assert_eq!(pair(attrs, EGL_ALPHA_SIZE), Some(8));
-        let attrs = &EGL_ATTRS[2..];
-        assert_eq!(pair(attrs, EGL_ALPHA_SIZE), None);
-        assert_eq!(pair(attrs, EGL_RED_SIZE), Some(8));
-        assert_eq!(pair(attrs, EGL_GREEN_SIZE), Some(8));
-        assert_eq!(pair(attrs, EGL_BLUE_SIZE), Some(8));
-        assert_eq!(pair(attrs, EGL_DEPTH_SIZE), Some(16));
-        assert_eq!(pair(attrs, EGL_SURFACE_TYPE), Some(EGL_WINDOW_BIT));
-        assert_eq!(pair(attrs, EGL_RENDERABLE_TYPE), Some(EGL_OPENGL_BIT));
-        assert!(attrs.contains(&EGL_NONE));
-    }
 
     #[test]
     fn gl_context_loss_maps_to_device_lost() {

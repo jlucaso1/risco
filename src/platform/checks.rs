@@ -1,4 +1,4 @@
-use super::{Gpu, wayland::Connection};
+use super::{Connection, Gpu};
 use crate::{DrawResult, Scene, Vertex};
 use std::cell::Cell;
 
@@ -897,7 +897,7 @@ fn indexed_world_matches_expanded_world() -> DrawResult {
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn custom_view_transitions_do_not_reuse_recorded_commands() -> DrawResult {
-    use crate::linux::Event;
+    use crate::platform::Event;
     use crate::{Batch, Camera, Composition, Layer, Mesh, Transform3D};
     Connection::with_window(c"Custom transitions", [320, 240], |window| {
         let gpu = Gpu::open(window)?;

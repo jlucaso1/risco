@@ -19,6 +19,16 @@ fn font_path() -> DrawResult<PathBuf> {
     if let Some(arg) = std::env::args().nth(1) {
         return Ok(PathBuf::from(arg));
     }
+    #[cfg(windows)]
+    if let Some(windows) = std::env::var_os("WINDIR") {
+        let fonts = PathBuf::from(windows).join("Fonts");
+        for name in ["DejaVuSans.ttf", "arial.ttf", "segoeui.ttf"] {
+            let path = fonts.join(name);
+            if path.is_file() {
+                return Ok(path);
+            }
+        }
+    }
     for candidate in [
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",

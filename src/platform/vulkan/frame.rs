@@ -182,7 +182,7 @@ impl Binder {
                 vk::cmd_bind_vertex_buffers(self.cmd, 0, 1, &buffer, &0);
             }
             #[cfg(test)]
-            crate::linux::checks::bind_vertex();
+            crate::platform::checks::bind_vertex();
             self.buffer = buffer;
         }
     }
@@ -201,7 +201,7 @@ impl Binder {
             );
         }
         #[cfg(test)]
-        crate::linux::checks::push_matrix();
+        crate::platform::checks::push_matrix();
     }
 
     fn bind_pipeline(&mut self, pipeline: vk::Pipeline) {
@@ -210,7 +210,7 @@ impl Binder {
             vk::cmd_bind_pipeline(self.cmd, vk::PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         }
         #[cfg(test)]
-        crate::linux::checks::bind_pipeline();
+        crate::platform::checks::bind_pipeline();
     }
 
     fn plain(
@@ -253,7 +253,7 @@ impl Upload {
         let vertices = batch.vertices();
         let mut copy = |range: std::ops::Range<usize>| {
             #[cfg(test)]
-            crate::linux::checks::upload(range.len());
+            crate::platform::checks::upload(range.len());
             dst[offset + range.start..offset + range.end].write_copy_of_slice(&vertices[range]);
         };
         let r = &batch.upload;
@@ -392,7 +392,7 @@ impl<const N: usize> Frame<N> {
                 extent.width as usize * extent.height as usize * 4,
                 vk::BUFFER_USAGE_TRANSFER_DST_BIT,
             )?;
-            if crate::linux::checks::measuring()
+            if crate::platform::checks::measuring()
                 && ctx.timestamp_valid_bits > 0
                 && ctx.properties.limits.timestamp_period > 0.
             {
@@ -442,7 +442,7 @@ impl<const N: usize> Frame<N> {
                 .checked_next_power_of_two()
                 .ok_or(Error::CapacityOverflow)?;
             #[cfg(test)]
-            crate::linux::checks::allocated(capacity);
+            crate::platform::checks::allocated(capacity);
             self.upload = Buffer::new(ctx, capacity, vk::BUFFER_USAGE_VERTEX_BUFFER_BIT)?;
             self.recorded = None;
             self.uploaded = std::array::from_fn(|_| Upload::default());
@@ -498,7 +498,7 @@ impl<const N: usize> Frame<N> {
                         .checked_next_power_of_two()
                         .ok_or(Error::CapacityOverflow)?;
                     #[cfg(test)]
-                    crate::linux::checks::allocated(capacity);
+                    crate::platform::checks::allocated(capacity);
                     self.mesh_upload =
                         Buffer::new(ctx, capacity, vk::BUFFER_USAGE_VERTEX_BUFFER_BIT)?;
                     self.recorded = None;
@@ -512,7 +512,7 @@ impl<const N: usize> Frame<N> {
                         .checked_next_power_of_two()
                         .ok_or(Error::CapacityOverflow)?;
                     #[cfg(test)]
-                    crate::linux::checks::allocated(capacity);
+                    crate::platform::checks::allocated(capacity);
                     self.mesh_index =
                         Buffer::new(ctx, capacity, vk::BUFFER_USAGE_INDEX_BUFFER_BIT)?;
                     self.recorded = None;
@@ -548,7 +548,7 @@ impl<const N: usize> Frame<N> {
                             };
                             if *slot != want {
                                 #[cfg(test)]
-                                crate::linux::checks::upload(mesh.vertices().len());
+                                crate::platform::checks::upload(mesh.vertices().len());
                                 vertex_dst[voff..voff + mesh.vertices().len()]
                                     .write_copy_of_slice(mesh.vertices());
                                 index_dst[ioff..ioff + mesh.indices().len()]
@@ -580,7 +580,7 @@ impl<const N: usize> Frame<N> {
                     .checked_next_power_of_two()
                     .ok_or(Error::CapacityOverflow)?;
                 #[cfg(test)]
-                crate::linux::checks::allocated(capacity);
+                crate::platform::checks::allocated(capacity);
                 self.tex_upload = Buffer::new(ctx, capacity, vk::BUFFER_USAGE_VERTEX_BUFFER_BIT)?;
                 self.recorded = None;
                 self.tex_uploaded = std::array::from_fn(|_| TexSlot::default());
@@ -774,7 +774,7 @@ impl<const N: usize> Frame<N> {
                                 null(),
                             );
                             #[cfg(test)]
-                            crate::linux::checks::draw(chunk.count as usize);
+                            crate::platform::checks::draw(chunk.count as usize);
                             vk::cmd_draw(cmd, chunk.count, 1, tex_first + chunk.first, 0);
                         }
                         tex_first += tex_count;
@@ -806,7 +806,7 @@ impl<const N: usize> Frame<N> {
                                 self.mesh_upload.handle,
                             );
                             #[cfg(test)]
-                            crate::linux::checks::draw(mesh.indices().len());
+                            crate::platform::checks::draw(mesh.indices().len());
                             vk::cmd_draw_indexed(
                                 cmd,
                                 mesh.indices().len() as u32,
@@ -843,7 +843,7 @@ impl<const N: usize> Frame<N> {
                 #[cfg(not(feature = "mesh3d"))]
                 binder.plain(pipeline, pipes.layout, key.world[i], self.upload.handle);
                 #[cfg(test)]
-                crate::linux::checks::draw(count as usize);
+                crate::platform::checks::draw(count as usize);
                 vk::cmd_draw(cmd, count, 1, first, 0);
                 first += count;
             }
@@ -904,18 +904,18 @@ mod tests {
         let mut a = [blank; 12];
         let mut b = [blank; 12];
         first.write(&mut a, 0, &batch);
-        assert_eq!(crate::linux::checks::take_upload(), 96);
+        assert_eq!(crate::platform::checks::take_upload(), 96);
         first.write(&mut a, 0, &batch);
-        assert_eq!(crate::linux::checks::take_upload(), 0);
+        assert_eq!(crate::platform::checks::take_upload(), 0);
         second.write(&mut b, 0, &batch);
-        assert_eq!(crate::linux::checks::take_upload(), 96);
+        assert_eq!(crate::platform::checks::take_upload(), 96);
         batch.edit(1..2).unwrap()[0].color = [1; 4];
         first.write(&mut a, 0, &batch);
-        assert_eq!(crate::linux::checks::take_upload(), 16);
+        assert_eq!(crate::platform::checks::take_upload(), 16);
         batch.edit(4..5).unwrap()[0].color = [2; 4];
         batch.retain();
         second.write(&mut b, 0, &batch);
-        assert_eq!(crate::linux::checks::take_upload(), 32);
+        assert_eq!(crate::platform::checks::take_upload(), 32);
         assert_eq!(batch.upload.edits, [4..5, 1..2]);
         let read = |v: &[MaybeUninit<Vertex>]| {
             // Both arrays start initialized, and every subsequent write is a full vertex.
@@ -945,7 +945,7 @@ mod tests {
 
     #[test]
     fn distant_edits_and_stale_images() {
-        use crate::linux::checks::take_upload;
+        use crate::platform::checks::take_upload;
         let mut batch = Batch::default();
         batch
             .triangles(&vec![[Vertex::default(); 3]; 33334])
@@ -992,7 +992,7 @@ mod tests {
         let mut memory = [blank; 6];
         let mut slot = Upload::default();
         slot.write(&mut memory, 0, &batch);
-        crate::linux::checks::take_upload();
+        crate::platform::checks::take_upload();
         let upload = (
             batch.upload.version,
             batch.upload.floor,
@@ -1012,7 +1012,7 @@ mod tests {
         );
         assert_eq!(batch.vertices(), vertices.as_slice());
         slot.write(&mut memory, 0, &batch);
-        assert_eq!(crate::linux::checks::take_upload(), 0);
+        assert_eq!(crate::platform::checks::take_upload(), 0);
         Ok(())
     }
 
@@ -1096,7 +1096,7 @@ mod tests {
 
     #[test]
     fn offset_replacement_and_non_retained_writes_force_full_copy() {
-        use crate::linux::checks::take_upload;
+        use crate::platform::checks::take_upload;
         let mut a = retained_batch(4, 5000);
         let b = retained_batch(4, 9000);
         let mut slot = Upload::default();
@@ -1128,7 +1128,7 @@ mod tests {
 
     #[test]
     fn truncation_refill_and_saturation_match_full_copy() {
-        use crate::{Rect, linux::checks::take_upload};
+        use crate::{Rect, platform::checks::take_upload};
         // Truncation above every tracked handle keeps the key, so the revision
         // floor is what forces the full copy after a same-length refill.
         let mut batch = retained_batch(4, 20000);
@@ -1203,7 +1203,7 @@ mod tests {
 
     #[test]
     fn shuffled_history_matches_full_copy_oracle() {
-        use crate::linux::checks::take_upload;
+        use crate::platform::checks::take_upload;
         let mut slots: [Upload; 5] = Default::default();
         let mut dsts: [Vec<MaybeUninit<Vertex>>; 5] = std::array::from_fn(|_| blank_dst(192));
         let mut batches: [Batch; 3] = Default::default();

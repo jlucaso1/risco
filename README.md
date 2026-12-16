@@ -1,8 +1,19 @@
 # Risco
 
-Risco is a small Rust drawing library for Linux games and applications. Its default scene draws two pixel-space layers around a 3D scene. You can also choose your own layer order. Each nonempty plain layer submits one triangle batch. A textured layer submits one draw per run of matching texture handles. The renderer reuses its vertex storage across frames.
+Risco is a small Rust drawing library for Linux and Windows games and applications. Its default scene draws two pixel-space layers around a 3D scene. You can also choose your own layer order. Each nonempty plain layer submits one triangle batch. A textured layer submits one draw per run of matching texture handles. The renderer reuses its vertex storage across frames.
 
-Risco uses no third-party Rust crates. Both renderers use native Wayland, xdg-shell and the system `wayland-client` library. OpenGL is the default. It uses `wayland-egl`, `EGL` and desktop `OpenGL` with a compatibility profile. Enable `vulkan` to link the system Vulkan loader instead. Prism prints the active backend and renderer.
+Risco uses no third-party Rust crates. Both renderers use the native window system of the target platform. On Linux that is Wayland with xdg-shell and the system `wayland-client` library while OpenGL uses `wayland-egl`, `EGL` and desktop `OpenGL` with a compatibility profile. On Windows the renderer uses Win32 and WGL. Enable `vulkan` to use the system Vulkan loader instead, `libvulkan` on Linux and `vulkan-1.dll` on Windows. Prism prints the active backend and renderer. The default feature is `window`. The older `wayland` feature remains as an alias for `window`.
+
+## Windows x64
+
+Build on Windows with the Rust MSVC or GNU toolchain. The default renderer uses Win32 and a WGL compatibility context with separate blend factors. The Vulkan build loads `vulkan-1.dll` at startup. Install a GPU driver that provides the selected API. Risco uses the Windows 10 per-monitor DPI APIs.
+
+```sh
+cargo run --locked --release --example prism
+cargo run --locked --release --features vulkan,input,text,mesh3d,vector --example sunward
+```
+
+Only the optional `vector-font` feature needs a FreeType DLL on Windows. Put the matching x64 `freetype.dll` beside the executable. The font example accepts a path as its first argument. The Vulkan probe reports working set and private commit on Windows. The CPU rotation comparison uses Linux-specific tools.
 
 ## Run the examples
 
@@ -49,13 +60,13 @@ forge run --locked --release --features vulkan --example prism
 forge run --locked --release --features vulkan --example panel
 ```
 
-Both builds use the same scene, camera and Wayland event loop. The Vulkan backend targets 64-bit Linux with a graphics queue that can present to Wayland. It selects the first compatible device in loader order. It needs a UNORM surface format, D16 depth and coherent host-visible memory for vertex uploads. The renderer prefers mailbox presentation with one image above the surface minimum when available. FIFO is the fallback. The compositor schedules animation through frame callbacks.
+Both builds use the same scene, camera and platform event loop. The Vulkan backend targets 64-bit Linux with a graphics queue that can present to Wayland and 64-bit Windows with a graphics queue that can present to a Win32 window through `VK_KHR_win32_surface`. It selects the first compatible device in loader order. It needs a UNORM surface format, D16 depth and coherent host-visible memory for vertex uploads. The renderer prefers mailbox presentation with one image above the surface minimum when available. FIFO is the fallback. The compositor schedules animation through frame callbacks.
 
 Each swapchain image owns a mapped vertex buffer, a command buffer and synchronization objects. Risco uploads a retained batch in full the first time each image uses it, or when the buffer or batch offset changes. Each image tracks the revision it received. Risco skips unchanged batches and keeps the last two distinct edit ranges. It combines overlapping ranges and copies distant edits separately. An image that misses more history gets a full upload.
 
 Risco reuses recorded commands while the layer counts, clear color, camera and buffer binding stay the same. A resize rebuilds the swapchain. Readback buffers exist only in test builds.
 
-The checked-in SPIR-V files let ordinary builds run without a shader compiler. After editing the GLSL sources in `src/linux/vulkan`, run `./tools/shaders.sh` with `glslc` and `spirv-val` installed.
+The checked-in SPIR-V files let ordinary builds run without a shader compiler. After editing the GLSL sources in `src/platform/vulkan`, run `./tools/shaders.sh` with `glslc` and `spirv-val` installed.
 
 ## Compact example builds
 
@@ -275,7 +286,7 @@ Two CPU paths expand the same mesh into a `Batch`. `batch.mesh_instance(mesh, tr
 
 ## Draw text
 
-The opt-in `text` feature adds `BitmapFont` and `Glyph`. Risco ships no font data. You supply a table of glyphs, and each horizontal run of lit cells becomes one `Batch` rectangle, so OpenGL and Vulkan draw the same vertices. The text code also builds without the `wayland` feature. The [text example](examples/text.rs) carries an original 5 by 8 table and draws accented Portuguese lines with it.
+The opt-in `text` feature adds `BitmapFont` and `Glyph`. Risco ships no font data. You supply a table of glyphs, and each horizontal run of lit cells becomes one `Batch` rectangle, so OpenGL and Vulkan draw the same vertices. The text code also builds without the `window` feature. The [text example](examples/text.rs) carries an original 5 by 8 table and draws accented Portuguese lines with it.
 
 ```sh
 forge run --release --features text --example text
@@ -353,7 +364,7 @@ fn main() -> DrawResult {
 }
 ```
 
-For animation, call `window.request_frame()?` before presenting. For an external event loop, `window.poll()?` returns `Event::Idle` when there is no work. This method needs a Wayland client library with `wl_display_dispatch_timeout`. Avoid spinning on idle. Escape closes the window and Space sets `space_pressed`. A failed presentation ends the session. Texture operations also end it on `DeviceLost` or `SurfaceLost`. Later calls return `Presentation` until you reopen the window.
+For animation, call `window.request_frame()?` before presenting. For an external event loop, `window.poll()?` returns `Event::Idle` when there is no work. On Linux this method needs a Wayland client library with `wl_display_dispatch_timeout`. Avoid spinning on idle. Escape closes the window and Space sets `space_pressed`. A failed presentation ends the session. Texture operations also end it on `DeviceLost` or `SurfaceLost`. Later calls return `Presentation` until you reopen the window.
 
 Flat layers use pixel coordinates with positive Y down. World layers share a depth buffer and use the composition camera by default, with positive Y up and a view toward negative Z. `Camera::new(distance, pitch_degrees)` takes world units and degrees. It rejects a zero or negative distance and any non-finite value with `InvalidCamera`. Presenting a nonempty world layer that uses this camera checks its values in both backends and fails with `InvalidCamera` before presentation. Flat-only frames do not consult the camera. `RotationY::radians` takes radians. `RotationY::degrees` takes degrees. Use `scene.composition()` for the default order of background, world and overlay.
 
@@ -361,7 +372,7 @@ Flat layers use pixel coordinates with positive Y down. World layers share a dep
 
 Drawing coordinates are buffer pixels. `Frame::size`, `Window::size` and the `size` in `Event::Redraw` all report the buffer size in pixels, and both backends present at that size. `Frame::logical_size` and `Window::logical_size` report the surface size in logical coordinates. `Frame::buffer_scale` and `Window::buffer_scale` report buffer pixels per logical unit. At scale 1 the logical and pixel sizes are equal.
 
-The initial size passed to `run` or `with_window` uses logical units. With fractional scaling and the viewporter protocol, Risco rounds the buffer dimensions and maps them to the logical window. Otherwise it uses the preferred integer scale on compositor version 6. On versions 3 to 5, Risco tracks up to eight outputs and follows the last output the surface entered. The first frame can appear at 1× before the enter event. Versions 1 and 2 stay at 1×.
+The initial size passed to `run` or `with_window` uses logical units. On Windows the window thread requests per-monitor DPI awareness while the window is open. A DPI change resizes the client area and schedules a redraw. With fractional scaling and the viewporter protocol, Risco rounds the buffer dimensions and maps them to the logical window. Otherwise it uses the preferred integer scale on compositor version 6. On versions 3 to 5, Risco tracks up to eight outputs and follows the last output the surface entered. The first frame can appear at 1× before the enter event. Versions 1 and 2 stay at 1×.
 
 Moving the window to a display with a different preferred scale marks the window dirty. The next redraw reports the new pixel size, and the next present uses it on both backends. The logical size does not change in that redraw. Callbacks still pace animation, so a scale change does not spin the loop.
 
@@ -384,7 +395,7 @@ Layouts that read `frame.size` on each redraw keep working at every scale, becau
 
 Enable `input` for pointer motion, buttons, scrolling, physical keys and focus events. [Editor](examples/editor.rs) reads `frame.events` on each redraw. The manual loop calls `window.drain_input(&mut events)` until the queue is empty. You can drain remaining events after `Close`. Escape closes the window and Space sets `space_pressed` in both builds.
 
-Coordinates are buffer pixels with positive Y down, matching flat layers and `Frame::size`. Wayland reports surface-local logical coordinates, and Risco scales them to buffer pixels with the current buffer scale. `Key` holds Linux evdev codes. The Wayland seat uses version 1. Risco does not interpret keymaps, modifiers, keyboard repeat settings or axis frames. Input waits for any outstanding frame callback.
+Coordinates are buffer pixels with positive Y down, matching flat layers and `Frame::size`. Wayland reports surface-local logical coordinates, and Risco scales them to buffer pixels with the current buffer scale. `Key` holds Linux evdev codes on both platforms. Physical keys from either platform translate to those values. The Wayland seat uses version 1. Risco does not interpret keymaps, modifiers, keyboard repeat settings or axis frames. Input waits for any outstanding frame callback.
 
 The queue holds 64 events and coalesces consecutive motion. Under pressure it drops motion and scroll first. If a key or button transition cannot fit, the queue resets. Holding more than 32 keys or 32 buttons also generates `InputEvent::Reset`. Cancel active drags and clear held input on reset. `window.dropped_input()` counts drops and resets. Focus loss normally emits releases before the leave event. Keys already down when focus arrives generate `InputEvent::HeldKey` state events before `KeyboardEnter`, not fresh presses, so they do not trigger press actions.
 
@@ -470,7 +481,7 @@ forge rustdoc --locked --lib --all-features -- -D warnings -D missing-docs
 forge package --offline --locked --all-features
 ```
 
-The Wayland builds use this guide for doctests. Window examples compile with `no_run`. Run the GPU and instruction checks below separately on a machine with the required hardware.
+The window builds use this guide for doctests. Window examples compile with `no_run`. Run the GPU and instruction checks below separately on a machine with the required hardware.
 
 ### Drawing budgets
 
@@ -502,20 +513,20 @@ The graphics paths call native libraries and stay outside Miri. Run those throug
 
 ### GPU checks
 
-Run the GPU tests in a Wayland session. They cover the callback loop and a five-layer composition. The 48-frame test reads pixels after presentation work. It checks depth, blending, clipping, resize, layer order and draw counts. Vulkan requires transfer-source support. Each reused image in the retained fixture needs one 96-byte update, no new vertex buffer and no command recording. A separate grid test changes the same three cells among 16,384 rectangles in one, two and 64 retained layers. It verifies the rendered colors and checks that Vulkan copies only 288 vertex bytes per reused image when the edits span multiple batches. The checks count application work. The extended checks cover partial texture updates, indexed meshes, camera changes and nested OpenGL contexts. The glyph readback test requires a system font such as DejaVu Sans.
+Run the GPU tests in a Wayland session on Linux. They cover the callback loop and a five-layer composition. The 48-frame test reads pixels after presentation work. It checks depth, blending, clipping, resize, layer order and draw counts. Vulkan requires transfer-source support. Each reused image in the retained fixture needs one 96-byte update, no new vertex buffer and no command recording. A separate grid test changes the same three cells among 16,384 rectangles in one, two and 64 retained layers. It verifies the rendered colors and checks that Vulkan copies only 288 vertex bytes per reused image when the edits span multiple batches. The checks count application work. The extended checks cover partial texture updates, indexed meshes, camera changes and nested OpenGL contexts. The glyph readback test requires a system font such as DejaVu Sans.
 
 ```sh
 forge test --locked --release --lib -- --ignored --test-threads=1
 forge test --locked --release --lib --features vulkan -- --ignored --test-threads=1
-forge test --locked --release --lib --features input,text,vector,vector-font,mesh3d linux::checks -- --ignored --test-threads=1
-forge test --locked --release --lib --all-features linux::checks -- --ignored --test-threads=1
+forge test --locked --release --lib --features input,text,vector,vector-font,mesh3d platform::checks -- --ignored --test-threads=1
+forge test --locked --release --lib --all-features platform::checks -- --ignored --test-threads=1
 ```
 
 If the NVIDIA loader reports `cannot allocate memory in static TLS block` after repeated device creation, run the same Vulkan cases in two fresh processes. These filters split the suite without changing the driver configuration.
 
 ```sh
-forge test --locked --release --lib --all-features linux::checks -- --ignored --test-threads=1 --skip linux::checks::textures::
-forge test --locked --release --lib --all-features linux::checks::textures:: -- --ignored --test-threads=1
+forge test --locked --release --lib --all-features platform::checks -- --ignored --test-threads=1 --skip platform::checks::textures::
+forge test --locked --release --lib --all-features platform::checks::textures:: -- --ignored --test-threads=1
 ```
 
 ### Vulkan timing and memory

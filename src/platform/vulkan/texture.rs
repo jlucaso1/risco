@@ -331,7 +331,7 @@ impl TextureStore {
         let offset_x = i32::try_from(rect.x).map_err(|_| Error::InvalidImage)?;
         let offset_y = i32::try_from(rect.y).map_err(|_| Error::InvalidImage)?;
         #[cfg(test)]
-        crate::linux::checks::texture_upload(bytes);
+        crate::platform::checks::texture_upload(bytes);
         let device = ctx.device;
         let mut temp = Buffer::default();
         if bytes > self.staging.bytes {

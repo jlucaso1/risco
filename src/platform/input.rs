@@ -1,4 +1,4 @@
-//! Pointer and keyboard events plus the bounded queue between the Wayland
+//! Pointer and keyboard events plus the bounded queue between the platform
 //! dispatcher and callers. This module is compiled only with the `input`
 //! feature, so the default build keeps the Space and Escape handling that
 //! predates it.
@@ -18,8 +18,10 @@
 /// Fixed number of events the input queue can hold.
 pub const INPUT_QUEUE_CAPACITY: usize = 64;
 
-/// A key by its raw Linux evdev code from `linux/input-event-codes.h`.
-/// Codes without a named constant stay usable as `Key(code)`.
+/// A key by its Linux evdev code from `linux/input-event-codes.h`. Both
+/// platform dispatchers translate physical keys to these values, so the
+/// constants mean the same key on Linux and Windows. Codes without a
+/// named constant stay usable as `Key(code)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Key(pub u32);
 
@@ -125,7 +127,7 @@ impl Key {
     }
 }
 
-/// A pointer button by its raw evdev button code.
+/// A pointer button by its evdev button code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PointerButton(pub u32);
 
@@ -138,7 +140,8 @@ impl PointerButton {
     pub const MIDDLE: Self = Self(0x112);
 }
 
-/// A scroll axis by its raw `wl_pointer.axis` code.
+/// A scroll axis by its `wl_pointer.axis` code. Windows wheel axes use
+/// the same values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PointerAxis(pub u32);
 
@@ -150,10 +153,12 @@ impl PointerAxis {
 }
 
 /// One pointer or keyboard event. Coordinates are buffer pixels with
-/// positive Y down, matching flat layers and `Frame::size`. Wayland
-/// reports surface-local logical coordinates. The dispatcher scales
-/// them by the buffer scale, or by the pixel to logical ratio when a
-/// viewport applies a fractional scale. Scroll values use the same unit.
+/// positive Y down, matching flat layers and `Frame::size`. On Wayland
+/// the dispatcher scales surface-local logical coordinates by the buffer
+/// scale, or by the pixel to logical ratio when a viewport applies a
+/// fractional scale. Windows reports client coordinates in physical
+/// pixels, which already match buffer pixels. Scroll values use the
+/// same unit.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum InputEvent {
     /// The pointer entered the surface.
@@ -179,7 +184,10 @@ pub enum InputEvent {
     PointerAxis {
         /// Axis that scrolled.
         axis: PointerAxis,
-        /// Scroll delta for this axis.
+        /// Scroll delta for this axis. Positive vertical means down
+        /// and positive horizontal means right on both platforms.
+        /// Windows reports wheel up and left as positive, so its
+        /// dispatcher negates vertical deltas.
         value: f32,
     },
     /// Keyboard focus arrived for this surface.

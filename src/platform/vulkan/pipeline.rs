@@ -6,7 +6,7 @@ use super::{
 use crate::TexturedVertex;
 use crate::{
     Camera, Vertex,
-    linux::{FAR, HALF_HEIGHT, NEAR, half_width},
+    platform::{FAR, HALF_HEIGHT, NEAR, half_width},
 };
 use std::ptr::null;
 

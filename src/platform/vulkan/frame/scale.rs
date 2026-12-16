@@ -173,7 +173,7 @@ fn median(mut values: [u128; 5]) -> u128 {
 // ones included, is checked against a full copy outside the timed windows and
 // on the same live buffers.
 fn scale_row(sweep: &'static str, count: usize, per_batch: usize, pattern: Pattern) {
-    use crate::linux::checks::take_upload;
+    use crate::platform::checks::take_upload;
     let total = count * per_batch;
     SETUP.set(Some(Setup::default()));
     let mut batches: Vec<Batch> = Vec::with_capacity(count);

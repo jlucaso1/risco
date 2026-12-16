@@ -6,7 +6,12 @@ mod gl;
 mod input;
 #[cfg(feature = "vulkan")]
 mod vulkan;
+#[cfg(target_os = "linux")]
 mod wayland;
+#[cfg(target_os = "linux")]
+use wayland::Connection;
+#[cfg(target_os = "windows")]
+mod win32;
 use crate::{DrawResult, Scene};
 #[cfg(not(feature = "vulkan"))]
 use gl::Gpu;
@@ -17,6 +22,8 @@ use std::ffi::CStr;
 use vulkan::Gpu;
 #[cfg(feature = "vulkan")]
 pub(crate) use vulkan::RetainedUpload;
+#[cfg(target_os = "windows")]
+use win32::Connection;
 
 const NEAR: f64 = 1.;
 const FAR: f64 = 64.;
@@ -82,7 +89,7 @@ pub enum Event {
 
 /// Handle to the open window. Callers get it inside the `with_window`
 /// callback, and it stays valid only for that call.
-pub struct Window<'a>(&'a wayland::Connection);
+pub struct Window<'a>(&'a Connection);
 
 impl Window<'_> {
     /// Buffer size in pixels. This is the drawing size, and both
@@ -117,7 +124,7 @@ impl Window<'_> {
         self.0.wait()
     }
 
-    /// Dispatch available Wayland events without blocking the caller's loop.
+    /// Dispatch available platform events without blocking the caller's loop.
     pub fn poll(&mut self) -> DrawResult<Event> {
         self.0.poll()
     }
@@ -280,13 +287,13 @@ impl<const N: usize> Renderer<'_, N> {
     }
 }
 
-/// The scoped borrow keeps the Wayland dispatch state stable until the GPU drops.
+/// The scoped borrow keeps the platform dispatch state stable until the GPU drops.
 pub fn with_window<const N: usize, T>(
     title: &CStr,
     size: [u16; 2],
     body: impl FnOnce(&mut Window<'_>, &mut Renderer<'_, N>) -> DrawResult<T>,
 ) -> DrawResult<T> {
-    wayland::Connection::with_window(title, size, |connection| {
+    Connection::with_window(title, size, |connection| {
         let mut renderer = Renderer {
             gpu: Gpu::open(connection)?,
             failed: false,

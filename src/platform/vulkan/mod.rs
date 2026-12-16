@@ -10,7 +10,7 @@ mod readback;
 #[cfg(feature = "textures")]
 mod texture;
 
-use super::wayland::Connection;
+use super::Connection;
 use crate::{Composition, Error};
 use device::{Context, Result, check, create, enumerate};
 use ffi as vk;
@@ -22,7 +22,7 @@ use std::{ffi::CStr, ptr::null};
 
 pub(super) struct Gpu<'a, const N: usize = 3> {
     // The chain and textures must drop before the device, and the surface
-    // before the Wayland connection.
+    // before the platform connection.
     chain: Chain<N>,
     #[cfg(feature = "textures")]
     textures: texture::TextureStore,
@@ -34,14 +34,30 @@ pub(super) struct Gpu<'a, const N: usize = 3> {
 
 impl<'a, const N: usize> Gpu<'a, N> {
     pub fn open(window: &'a Connection) -> Result<Self> {
-        let mut ctx = Context::new([c"VK_KHR_surface", c"VK_KHR_wayland_surface"])?;
-        let info = vk::WaylandSurfaceCreateInfo {
-            display: window.display,
-            surface: window.surface,
-            ..Default::default()
+        #[cfg(target_os = "windows")]
+        let surface_ext = c"VK_KHR_win32_surface";
+        #[cfg(target_os = "linux")]
+        let surface_ext = c"VK_KHR_wayland_surface";
+        let mut ctx = Context::new([c"VK_KHR_surface", surface_ext])?;
+        #[cfg(target_os = "linux")]
+        let surface = {
+            let info = vk::WaylandSurfaceCreateInfo {
+                display: window.display,
+                surface: window.surface,
+                ..Default::default()
+            };
+            create(|out| unsafe { vk::create_wayland_surface(ctx.instance, &info, null(), out) })?
         };
-        ctx.surface =
-            create(|out| unsafe { vk::create_wayland_surface(ctx.instance, &info, null(), out) })?;
+        #[cfg(target_os = "windows")]
+        let surface = {
+            let info = vk::Win32SurfaceCreateInfo {
+                hinstance: window.hinstance,
+                hwnd: window.hwnd,
+                ..Default::default()
+            };
+            create(|out| unsafe { vk::create_win32_surface(ctx.instance, &info, null(), out) })?
+        };
+        ctx.surface = surface;
         for physical in ctx.devices()? {
             if ctx.connect(physical)? {
                 #[cfg(feature = "textures")]

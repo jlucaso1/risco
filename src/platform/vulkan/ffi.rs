@@ -327,10 +327,18 @@ info! { DeviceQueueCreateInfo, size = 40, align = 8, s_type = 2;
     p_queue_priorities: *const f32,
 }
 
+#[cfg(target_os = "linux")]
 info! { WaylandSurfaceCreateInfo, size = 40, align = 8, s_type = 1000006000;
     flags: u32,
     display: *mut c_void,
     surface: *mut c_void,
+}
+
+#[cfg(target_os = "windows")]
+info! { Win32SurfaceCreateInfo, size = 40, align = 8, s_type = 1000009000;
+    flags: u32,
+    hinstance: *mut c_void,
+    hwnd: *mut c_void,
 }
 
 #[repr(C)]
@@ -952,7 +960,8 @@ info! { PhysicalDeviceMemoryBudgetPropertiesEXT, size = 272, align = 8, s_type =
     heap_usage: [u64; 16],
 }
 
-#[link(name = "vulkan")]
+#[cfg_attr(target_os = "linux", link(name = "vulkan"))]
+#[cfg_attr(target_os = "windows", link(name = "vulkan-1", kind = "raw-dylib"))]
 unsafe extern "C" {
     #[link_name = "vkCreateInstance"]
     pub fn create_instance(
@@ -1002,10 +1011,19 @@ unsafe extern "C" {
     );
     #[link_name = "vkDeviceWaitIdle"]
     pub fn device_wait_idle(device: Device) -> i32;
+    #[cfg(target_os = "linux")]
     #[link_name = "vkCreateWaylandSurfaceKHR"]
     pub fn create_wayland_surface(
         instance: Instance,
         p_create_info: *const WaylandSurfaceCreateInfo,
+        p_allocator: *const c_void,
+        p_surface: *mut Surface,
+    ) -> i32;
+    #[cfg(target_os = "windows")]
+    #[link_name = "vkCreateWin32SurfaceKHR"]
+    pub fn create_win32_surface(
+        instance: Instance,
+        p_create_info: *const Win32SurfaceCreateInfo,
         p_allocator: *const c_void,
         p_surface: *mut Surface,
     ) -> i32;

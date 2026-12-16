@@ -420,7 +420,10 @@ impl TexturedBatch {
         Ok(())
     }
 
-    #[cfg(all(target_os = "linux", feature = "vector-font"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "windows"),
+        feature = "vector-font"
+    ))]
     pub(crate) fn reserve_glyphs(&mut self, count: usize) -> DrawResult {
         if count == 0 {
             return Ok(());

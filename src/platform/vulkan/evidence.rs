@@ -97,7 +97,7 @@ impl<const N: usize> Gpu<'_, N> {
 
     pub(crate) fn memory_evidence(&self) -> MemoryEvidence {
         let budget = self.memory_budget();
-        let requested = crate::linux::checks::requested_by_heap();
+        let requested = crate::platform::checks::requested_by_heap();
         let heap_count = self.ctx.memory.memory_heap_count.min(16) as usize;
         let mut heaps = Vec::with_capacity(heap_count);
         for (index, heap) in self

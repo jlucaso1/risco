@@ -1,20 +1,20 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![cfg_attr(
-    all(target_os = "linux", feature = "wayland"),
+    all(any(target_os = "linux", target_os = "windows"), feature = "window"),
     doc = include_str!("../README.md")
 )]
 #![cfg_attr(
-    not(all(target_os = "linux", feature = "wayland")),
-    doc = "Retained 2D and 3D drawing batches, with optional Wayland windows \
+    not(all(any(target_os = "linux", target_os = "windows"), feature = "window")),
+    doc = "Retained 2D and 3D drawing batches, with optional native windows \
            and GPU backends."
 )]
 
-#[cfg(all(target_os = "linux", feature = "wayland"))]
-mod linux;
-#[cfg(all(target_os = "linux", feature = "wayland"))]
-pub use linux::{Control, Event, Frame, Renderer, Window, run, with_window};
-#[cfg(all(target_os = "linux", feature = "input"))]
-pub use linux::{INPUT_QUEUE_CAPACITY, InputEvent, Key, PointerAxis, PointerButton};
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+mod platform;
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+pub use platform::{Control, Event, Frame, Renderer, Window, run, with_window};
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "input"))]
+pub use platform::{INPUT_QUEUE_CAPACITY, InputEvent, Key, PointerAxis, PointerButton};
 
 use std::{
     num::{NonZeroU32, NonZeroUsize},
@@ -45,9 +45,15 @@ mod vector;
 pub use canvas::TextureCanvas;
 #[cfg(feature = "textures")]
 pub use texture::{Image, ImageRect, Texture, TexturedBatch, TexturedVertex};
-#[cfg(all(target_os = "linux", feature = "vector-font"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    feature = "vector-font"
+))]
 mod vector_font;
-#[cfg(all(target_os = "linux", feature = "vector-font"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    feature = "vector-font"
+))]
 pub use vector_font::{FontCoverage, GlyphPlacement, GlyphPlacements, VectorFont, VectorGlyphInfo};
 
 #[cfg(test)]
@@ -99,7 +105,7 @@ pub type DrawResult<T = ()> = Result<T, Error>;
 pub type Color = [u8; 4];
 
 /// Premultiply one straight color into unit float channels.
-#[cfg(all(target_os = "linux", feature = "wayland"))]
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
 pub(crate) fn premultiplied(color: Color) -> [f32; 4] {
     let alpha = f32::from(color[3]) / 255.;
     [
@@ -152,7 +158,10 @@ pub struct Vertex {
 const _: () = {
     assert!(size_of::<Vertex>() == 16);
     assert!(std::mem::offset_of!(Vertex, color) == 12);
-    let journal = if cfg!(all(target_os = "linux", feature = "vulkan")) {
+    let journal = if cfg!(all(
+        any(target_os = "linux", target_os = "windows"),
+        feature = "vulkan"
+    )) {
         24
     } else {
         0
@@ -248,8 +257,8 @@ unsafe fn rotate_groups(groups: &mut [[Vertex; 4]], sin: f32, cos: f32) {
 pub struct Batch {
     vertices: Vec<Vertex>,
     retained: Option<NonZeroU32>,
-    #[cfg(all(target_os = "linux", feature = "vulkan"))]
-    upload: linux::RetainedUpload,
+    #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "vulkan"))]
+    upload: platform::RetainedUpload,
     key: Option<NonZeroUsize>,
     tracked: u32,
 }
@@ -308,7 +317,7 @@ impl Batch {
             && self.retained != Some(len)
         {
             self.retained = Some(len);
-            #[cfg(all(target_os = "linux", feature = "vulkan"))]
+            #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "vulkan"))]
             {
                 // A missing key after exhaustion forces a full copy on each draw.
                 let fresh = self.key.is_none();
@@ -419,7 +428,7 @@ impl Batch {
     #[inline]
     pub fn edit(&mut self, range: Range<usize>) -> Option<&mut [Vertex]> {
         let slice = self.vertices.get_mut(range.clone())?;
-        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "vulkan"))]
         if self.retained.is_some() {
             self.upload.mark(range);
         }
@@ -547,7 +556,7 @@ pub enum Layer<'a> {
     IndexedWorld(&'a Mesh, &'a [Transform3D], Option<&'a Transform3D>),
 }
 
-#[cfg(all(target_os = "linux", feature = "vulkan"))]
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "vulkan"))]
 impl<'a> Layer<'a> {
     fn batch(self) -> Option<&'a Batch> {
         match self {

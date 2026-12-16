@@ -159,7 +159,8 @@ impl VectorFont {
     /// [`Error::InvalidFont`] for a missing or unreadable file, a font
     /// FreeType cannot rasterize to grey coverage, or any size outside
     /// the limits above. FreeType keeps the font stream open and may
-    /// read the file again during later kerning queries. Keep the file
+    /// read the file again during later kerning queries. On Windows a non-ASCII
+    /// path requires keeping the font file in memory. Keep the file
     /// in place while the font lives. No pair table is built.
     pub fn load(
         path: &Path,
@@ -190,20 +191,18 @@ impl VectorFont {
                     .map_err(|_| Error::InvalidFont)?,
             ),
         };
-        let path =
-            CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| Error::InvalidFont)?;
 
         let library = Library::init()?;
-        let face = Face::new(&library, &path)?;
+        let face = Face::new(&library, path)?;
         // SAFETY: the face was just created by FreeType and is still owned.
-        let status = unsafe { FT_Set_Pixel_Sizes(face.0, 0, pixel_size) };
+        let status = unsafe { FT_Set_Pixel_Sizes(face.raw, 0, pixel_size) };
         if status != 0 {
             return Err(Error::InvalidFont);
         }
         // SAFETY: a usable face always carries its size and glyph slot.
         let (ascent, descent, line_height) = unsafe {
-            let size = (*face.0).size;
-            if size.is_null() || (*face.0).glyph.is_null() {
+            let size = (*face.raw).size;
+            if size.is_null() || (*face.raw).glyph.is_null() {
                 return Err(Error::InvalidFont);
             }
             let metrics = (*size).metrics;
@@ -433,7 +432,7 @@ impl VectorFont {
         // borrow of the face is live while a scan runs.
         let status = unsafe {
             FT_Get_Kerning(
-                self.face.0,
+                self.face.raw,
                 self.glyphs[left].glyph_index,
                 self.glyphs[right].glyph_index,
                 0,
@@ -666,18 +665,18 @@ struct StagedGlyph {
 fn load_glyph(face: &Face, ch: char, area_left: &mut usize) -> DrawResult<StagedGlyph> {
     // SAFETY: the face stays alive for the whole call, and each load is
     // finished before the slot is read again for the next character.
-    let index = unsafe { FT_Get_Char_Index(face.0, c_ulong::from(u32::from(ch))) };
+    let index = unsafe { FT_Get_Char_Index(face.raw, ch as c_ulong) };
     if index == 0 {
         return Err(Error::InvalidFont);
     }
-    let status = unsafe { FT_Load_Char(face.0, c_ulong::from(u32::from(ch)), FT_LOAD_RENDER) };
+    let status = unsafe { FT_Load_Char(face.raw, ch as c_ulong, FT_LOAD_RENDER) };
     if status != 0 {
         return Err(Error::InvalidFont);
     }
     // SAFETY: the slot pointer is owned by the face. The fields copied
     // here stay valid until the next load on this face.
     let (advance_raw, bearing_x, bearing_top, bitmap) = unsafe {
-        let slot = (*face.0).glyph;
+        let slot = (*face.raw).glyph;
         if slot.is_null() {
             return Err(Error::InvalidFont);
         }
@@ -1092,24 +1091,27 @@ struct FtFaceRec {
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     use std::mem::{offset_of, size_of};
-    assert!(size_of::<FtVector>() == 16 && offset_of!(FtVector, y) == 8);
+    // FT_Long follows C long, which stays 32 bits on Win64.
+    let long = size_of::<c_long>();
+    assert!(size_of::<FtVector>() == 2 * long && offset_of!(FtVector, y) == long);
     assert!(size_of::<FtBitmap>() == 40);
     assert!(offset_of!(FtBitmap, pitch) == 8);
     assert!(offset_of!(FtBitmap, buffer) == 16);
     assert!(offset_of!(FtBitmap, pixel_mode) == 26);
-    assert!(size_of::<FtGlyphMetrics>() == 64);
-    assert!(offset_of!(FtGlyphMetrics, hori_advance) == 32);
+    assert!(size_of::<FtGlyphMetrics>() == 8 * long);
+    assert!(offset_of!(FtGlyphMetrics, hori_advance) == 4 * long);
     assert!(offset_of!(FtGlyphSlotRec, metrics) == 48);
-    assert!(offset_of!(FtGlyphSlotRec, bitmap) == 152);
-    assert!(offset_of!(FtGlyphSlotRec, bitmap_left) == 192);
-    assert!(size_of::<FtSizeMetrics>() == 56);
-    assert!(offset_of!(FtSizeMetrics, ascender) == 24);
+    assert!(offset_of!(FtGlyphSlotRec, bitmap) == if cfg!(windows) { 104 } else { 152 });
+    assert!(offset_of!(FtGlyphSlotRec, bitmap_left) == offset_of!(FtGlyphSlotRec, bitmap) + 40);
+    assert!(size_of::<FtSizeMetrics>() == 7 * long);
+    assert!(offset_of!(FtSizeMetrics, ascender) == 3 * long);
     assert!(offset_of!(FtSizeRec, metrics) == 24);
-    assert!(offset_of!(FtFaceRec, glyph) == 152);
-    assert!(offset_of!(FtFaceRec, size) == 160);
+    assert!(offset_of!(FtFaceRec, glyph) == if cfg!(windows) { 120 } else { 152 });
+    assert!(offset_of!(FtFaceRec, size) == offset_of!(FtFaceRec, glyph) + 8);
 };
 
-#[link(name = "freetype")]
+#[cfg_attr(windows, link(name = "freetype", kind = "raw-dylib"))]
+#[cfg_attr(not(windows), link(name = "freetype"))]
 unsafe extern "C" {
     fn FT_Init_FreeType(library: *mut *mut c_void) -> c_int;
     fn FT_Done_FreeType(library: *mut c_void) -> c_int;
@@ -1118,6 +1120,14 @@ unsafe extern "C" {
         filepathname: *const c_char,
         face_index: c_long,
         aface: *mut *mut FtFaceRec,
+    ) -> c_int;
+    #[cfg(windows)]
+    fn FT_New_Memory_Face(
+        library: *mut c_void,
+        data: *const u8,
+        size: c_long,
+        face_index: c_long,
+        out: *mut *mut FtFaceRec,
     ) -> c_int;
     fn FT_Done_Face(face: *mut FtFaceRec) -> c_int;
     fn FT_Set_Pixel_Sizes(face: *mut FtFaceRec, width: u32, height: u32) -> c_int;
@@ -1158,34 +1168,76 @@ impl Drop for Library {
     }
 }
 
-struct Face(*mut FtFaceRec);
+struct Face {
+    raw: *mut FtFaceRec,
+    #[cfg(windows)]
+    _data: Option<Vec<u8>>,
+}
 
 impl Face {
-    fn new(library: &Library, path: &CString) -> DrawResult<Self> {
-        let mut ptr: *mut FtFaceRec = std::ptr::null_mut();
-        // SAFETY: `path` is a valid NUL terminated string owned by the
-        // caller of `load`, and `ptr` is a valid out slot.
+    fn new(library: &Library, path: &Path) -> DrawResult<Self> {
+        let mut ptr = std::ptr::null_mut();
+        #[cfg(windows)]
+        if !path.as_os_str().as_encoded_bytes().is_ascii() {
+            // FreeType's Windows stream opens ANSI paths. Rust opens Unicode
+            // paths natively and the face must own the bytes until FT_Done_Face.
+            use std::io::Read;
+            let mut file = std::fs::File::open(path).map_err(|_| Error::InvalidFont)?;
+            let len = file.metadata().map_err(|_| Error::InvalidFont)?.len();
+            let len = c_long::try_from(len).map_err(|_| Error::InvalidFont)?;
+            let mut data = Vec::new();
+            data.try_reserve_exact(len as usize)
+                .map_err(|_| Error::OutOfMemory)?;
+            data.resize(len as usize, 0);
+            file.read_exact(&mut data).map_err(|_| Error::InvalidFont)?;
+            // SAFETY: The live library and boxed face share a lifetime. Moving
+            // the Vec into the guard leaves its allocation at a stable address.
+            let status = unsafe { FT_New_Memory_Face(library.0, data.as_ptr(), len, 0, &mut ptr) };
+            if status != 0 || ptr.is_null() {
+                return Err(Error::InvalidFont);
+            }
+            return Ok(Self {
+                raw: ptr,
+                _data: Some(data),
+            });
+        }
+        let path =
+            CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| Error::InvalidFont)?;
+        // SAFETY: The NUL-terminated path stays live through opening the face.
         let status = unsafe { FT_New_Face(library.0, path.as_ptr(), 0, &mut ptr) };
         if status != 0 || ptr.is_null() {
             return Err(Error::InvalidFont);
         }
-        Ok(Self(ptr))
+        Ok(Self {
+            raw: ptr,
+            #[cfg(windows)]
+            _data: None,
+        })
     }
 }
 
 impl Drop for Face {
     fn drop(&mut self) {
-        if !self.0.is_null() {
+        if !self.raw.is_null() {
             // SAFETY: the handle was created by FT_New_Face and is owned
             // by this guard alone.
             unsafe {
-                FT_Done_Face(self.0);
+                FT_Done_Face(self.raw);
             }
         }
     }
 }
 #[cfg(test)]
 pub(crate) fn system_font() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("WINDIR") {
+        for name in ["DejaVuSans.ttf", "arial.ttf", "segoeui.ttf"] {
+            let file = std::path::Path::new(&root).join("Fonts").join(name);
+            if file.is_file() {
+                return Some(file);
+            }
+        }
+    }
     for candidate in [
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",

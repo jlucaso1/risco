@@ -1,0 +1,1566 @@
+//! Win32 window, message pump and input translation.
+//!
+//! The window is created on the calling thread and every message is
+//! pumped by that same thread, which WGL contexts and HWND affinity
+//! require. Nested windows share the thread message queue. Their
+//! dispatchers only touch their own state, and the GL backend makes
+//! its own context current before drawing, so nesting is safe.
+
+use super::Event;
+#[cfg(feature = "input")]
+use super::input::{HeldCodes, InputEvent, InputQueue, Key, PointerAxis, PointerButton};
+use crate::{DrawResult, Error};
+#[cfg(feature = "input")]
+use std::cell::RefCell;
+use std::{
+    cell::Cell,
+    ffi::CStr,
+    ptr::{null, null_mut},
+    sync::OnceLock,
+};
+
+type Hwnd = *mut std::ffi::c_void;
+type Hinstance = *mut std::ffi::c_void;
+
+const WM_CREATE: u32 = 0x0001;
+const WM_DESTROY: u32 = 0x0002;
+const WM_SIZE: u32 = 0x0005;
+const WM_PAINT: u32 = 0x000f;
+const WM_CLOSE: u32 = 0x0010;
+const WM_QUIT: u32 = 0x0012;
+const WM_ERASEBKGND: u32 = 0x0014;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_KEYUP: u32 = 0x0101;
+#[cfg(feature = "input")]
+const WM_SETFOCUS: u32 = 0x0007;
+#[cfg(feature = "input")]
+const WM_KILLFOCUS: u32 = 0x0008;
+#[cfg(feature = "input")]
+const WM_MOUSEMOVE: u32 = 0x0200;
+#[cfg(feature = "input")]
+const WM_LBUTTONDOWN: u32 = 0x0201;
+#[cfg(feature = "input")]
+const WM_LBUTTONUP: u32 = 0x0202;
+#[cfg(feature = "input")]
+const WM_RBUTTONDOWN: u32 = 0x0204;
+#[cfg(feature = "input")]
+const WM_RBUTTONUP: u32 = 0x0205;
+#[cfg(feature = "input")]
+const WM_MBUTTONDOWN: u32 = 0x0207;
+#[cfg(feature = "input")]
+const WM_MBUTTONUP: u32 = 0x0208;
+#[cfg(feature = "input")]
+const WM_MOUSEWHEEL: u32 = 0x020a;
+#[cfg(feature = "input")]
+const WM_MOUSEHWHEEL: u32 = 0x020e;
+#[cfg(feature = "input")]
+const WM_MOUSELEAVE: u32 = 0x02a3;
+const WM_DPICHANGED: u32 = 0x02e0;
+const SIZE_MINIMIZED: usize = 1;
+const WS_OVERLAPPEDWINDOW: u32 = 0x00cf_0000;
+const GWLP_USERDATA: i32 = -21;
+const CW_USEDEFAULT: i32 = i32::MIN;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_FRAMECHANGED: u32 = 0x0020;
+const SW_SHOWNORMAL: i32 = 1;
+const PM_REMOVE: u32 = 0x0001;
+const PM_NOYIELD: u32 = 0x0002;
+const QS_ALLINPUT: u32 = 0x04ff;
+const MWMO_INPUTAVAILABLE: u32 = 0x0004;
+const WAIT_OBJECT_0: u32 = 0;
+const WAIT_FAILED: u32 = u32::MAX;
+const INFINITE: u32 = u32::MAX;
+#[cfg(feature = "input")]
+const TME_LEAVE: u32 = 0x0000_0002;
+const WM_NCDESTROY: u32 = 0x0082;
+const CS_HREDRAW: u32 = 0x0002;
+const CS_VREDRAW: u32 = 0x0001;
+const CS_OWNDC: u32 = 0x0020;
+// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2.
+const DPI_PER_MONITOR_V2: isize = -4;
+const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
+
+#[repr(C)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+const _: () = assert!(size_of::<Rect>() == 16);
+
+#[repr(C)]
+#[derive(Default)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+const _: () = assert!(size_of::<Point>() == 8);
+
+#[repr(C)]
+struct Msg {
+    hwnd: Hwnd,
+    message: u32,
+    w_param: usize,
+    l_param: isize,
+    time: u32,
+    pt: Point,
+    l_private: u32,
+}
+const _: () = {
+    assert!(size_of::<Msg>() == 48);
+    assert!(core::mem::offset_of!(Msg, w_param) == 16);
+    assert!(core::mem::offset_of!(Msg, l_param) == 24);
+};
+
+type WndProc = unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize;
+
+#[repr(C)]
+struct WndClassEx {
+    cb_size: u32,
+    style: u32,
+    wnd_proc: WndProc,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: Hinstance,
+    h_icon: *mut std::ffi::c_void,
+    h_cursor: *mut std::ffi::c_void,
+    hbr_background: *mut std::ffi::c_void,
+    menu_name: *const u16,
+    class_name: *const u16,
+    h_icon_sm: *mut std::ffi::c_void,
+}
+const _: () = {
+    assert!(size_of::<WndClassEx>() == 80);
+    assert!(core::mem::offset_of!(WndClassEx, wnd_proc) == 8);
+    assert!(core::mem::offset_of!(WndClassEx, class_name) == 64);
+};
+
+#[repr(C)]
+struct CreateStruct {
+    create_params: *const std::ffi::c_void,
+    h_instance: Hinstance,
+    h_menu: *mut std::ffi::c_void,
+    hwnd_parent: Hwnd,
+    cy: i32,
+    cx: i32,
+    y: i32,
+    x: i32,
+    style: u32,
+    name: *const u16,
+    class_name: *const u16,
+    win32_style: u32,
+}
+const _: () = {
+    assert!(size_of::<CreateStruct>() == 80);
+    assert!(core::mem::offset_of!(CreateStruct, create_params) == 0);
+};
+
+#[cfg(feature = "input")]
+#[repr(C)]
+struct TrackMouseEvent {
+    cb_size: u32,
+    flags: u32,
+    hwnd_track: Hwnd,
+}
+#[cfg(feature = "input")]
+const _: () = assert!(size_of::<TrackMouseEvent>() == 16);
+
+#[repr(C)]
+struct PaintStruct {
+    hdc: *mut std::ffi::c_void,
+    erase: i32,
+    rc_paint: Rect,
+    restore: i32,
+    update: i32,
+    reserved: [u8; 32],
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn RegisterClassExW(class: *const WndClassEx) -> u16;
+    fn CreateWindowExW(
+        ex_style: u32,
+        class_name: *const u16,
+        window_name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: Hwnd,
+        menu: *mut std::ffi::c_void,
+        instance: Hinstance,
+        params: *const std::ffi::c_void,
+    ) -> Hwnd;
+    fn DestroyWindow(hwnd: Hwnd) -> i32;
+    fn DefWindowProcW(hwnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> isize;
+    fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+    fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    fn AdjustWindowRectExForDpi(
+        rect: *mut Rect,
+        style: u32,
+        has_menu: i32,
+        ex_style: u32,
+        dpi: u32,
+    ) -> i32;
+    fn AdjustWindowRectEx(rect: *mut Rect, style: u32, has_menu: i32, ex_style: u32) -> i32;
+    fn GetDpiForWindow(hwnd: Hwnd) -> u32;
+    fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    #[cfg(test)]
+    fn GetThreadDpiAwarenessContext() -> isize;
+    fn LoadCursorW(instance: Hinstance, name: *const u16) -> *mut std::ffi::c_void;
+    #[cfg(test)]
+    fn PostMessageW(hwnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> i32;
+    fn PeekMessageW(
+        msg: *mut Msg,
+        hwnd: Hwnd,
+        min_filter: u32,
+        max_filter: u32,
+        remove: u32,
+    ) -> i32;
+    fn MsgWaitForMultipleObjectsEx(
+        count: u32,
+        handles: *const *mut std::ffi::c_void,
+        timeout: u32,
+        mask: u32,
+        flags: u32,
+    ) -> u32;
+    fn DispatchMessageW(msg: *const Msg) -> isize;
+    fn TranslateMessage(msg: *const Msg) -> i32;
+    fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
+    fn UpdateWindow(hwnd: Hwnd) -> i32;
+    fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
+    fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
+    #[cfg(feature = "input")]
+    #[link_name = "TrackMouseEvent"]
+    fn track_mouse_event(event: *mut TrackMouseEvent) -> i32;
+    fn BeginPaint(hwnd: Hwnd, paint: *mut PaintStruct) -> *mut std::ffi::c_void;
+    fn EndPaint(hwnd: Hwnd, paint: *const PaintStruct) -> i32;
+    #[cfg(feature = "input")]
+    fn GetAsyncKeyState(v_key: i32) -> i16;
+    #[cfg(feature = "input")]
+    fn SetCapture(hwnd: Hwnd) -> Hwnd;
+    #[cfg(feature = "input")]
+    fn ReleaseCapture() -> i32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> Hinstance;
+    fn GetLastError() -> u32;
+    fn GetTickCount64() -> u64;
+}
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmFlush() -> i32;
+}
+
+static CLASS_NAME: [u16; 12] = [
+    b'R' as u16,
+    b'i' as u16,
+    b's' as u16,
+    b'c' as u16,
+    b'o' as u16,
+    b'W' as u16,
+    b'i' as u16,
+    b'n' as u16,
+    b'd' as u16,
+    b'o' as u16,
+    b'w' as u16,
+    0,
+];
+
+static CLASS_OK: OnceLock<bool> = OnceLock::new();
+
+fn ensure_class(instance: Hinstance) -> bool {
+    *CLASS_OK.get_or_init(|| {
+        // SAFETY: The class struct outlives the call. RegisterClassExW copies it.
+        let class = WndClassEx {
+            cb_size: size_of::<WndClassEx>() as u32,
+            // CS_OWNDC gives each window a private device context, which
+            // WGL pixel formats require when windows nest.
+            style: CS_HREDRAW | CS_VREDRAW | CS_OWNDC,
+            wnd_proc: window_proc,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: instance,
+            h_icon: null_mut(),
+            // IDC_ARROW as a resource identifier pointer.
+            h_cursor: unsafe { LoadCursorW(null_mut(), 32512usize as *const u16) },
+            hbr_background: null_mut(),
+            menu_name: null(),
+            class_name: CLASS_NAME.as_ptr(),
+            h_icon_sm: null_mut(),
+        };
+        let atom = unsafe { RegisterClassExW(&class) };
+        atom != 0 || unsafe { GetLastError() } == ERROR_CLASS_ALREADY_EXISTS
+    })
+}
+
+/// Scoped per-thread DPI awareness. The window is created and pumped
+/// under per-monitor-aware-v2 on this thread only. The previous thread
+/// context returns when the guard drops, after the connection and its
+/// window are gone. The process-wide context never changes.
+struct DpiGuard {
+    previous: isize,
+}
+
+impl DpiGuard {
+    fn new() -> Self {
+        // SAFETY: The value is a documented DPI_AWARENESS_CONTEXT. The
+        // call returns the previous context, or null on failure, and
+        // null means there is nothing to restore.
+        let previous = unsafe { SetThreadDpiAwarenessContext(DPI_PER_MONITOR_V2) };
+        Self { previous }
+    }
+}
+
+impl Drop for DpiGuard {
+    fn drop(&mut self) {
+        if self.previous != 0 {
+            // SAFETY: previous came from the matching setter on this
+            // thread and is restored exactly once here.
+            unsafe {
+                SetThreadDpiAwarenessContext(self.previous);
+            }
+        }
+    }
+}
+
+/// Physical key translation to the evdev codes `Key` constants carry.
+/// Letter, digit and punctuation keys map by scan code, which names a
+/// physical position and does not depend on the active layout. The
+/// generic shift, control and menu virtual keys resolve their left
+/// and right sides from the scan code and the extended flag in
+/// `lParam`. Extended keys cover the navigation cluster, keypad
+/// enter and divide, the Windows keys and right control and alt.
+/// Unmapped keys return None.
+const fn key_code(vk: u32, scan: u32, extended: bool) -> Option<u32> {
+    match vk {
+        0x13 => return Some(119),
+        0x2c => return Some(99),
+        _ => {}
+    }
+    if extended {
+        match scan {
+            0x1c => return Some(96),
+            0x35 => return Some(98),
+            0x37 => return Some(99),
+            0x47 => return Some(102),
+            0x48 => return Some(103),
+            0x49 => return Some(104),
+            0x4b => return Some(105),
+            0x4d => return Some(106),
+            0x4f => return Some(107),
+            0x50 => return Some(108),
+            0x51 => return Some(109),
+            0x52 => return Some(110),
+            0x53 => return Some(111),
+            0x1d => return Some(97),
+            0x38 => return Some(100),
+            0x5b => return Some(125),
+            0x5c => return Some(126),
+            0x5d => return Some(127),
+            _ => {}
+        }
+    }
+    match vk {
+        0x10 => match scan {
+            0x2a => return Some(42),
+            0x36 => return Some(54),
+            _ => return None,
+        },
+        0x11 => match scan {
+            0x1d => return Some(29),
+            _ => return None,
+        },
+        0x12 => match scan {
+            0x38 => return Some(56),
+            _ => return None,
+        },
+        _ => {}
+    }
+    if scan != 0 {
+        match scan {
+            0x01 => return Some(1),
+            0x02..=0x0b => return Some(scan),
+            0x0c => return Some(12),
+            0x0d => return Some(13),
+            0x0e => return Some(14),
+            0x0f => return Some(15),
+            0x10 => return Some(16),
+            0x11 => return Some(17),
+            0x12 => return Some(18),
+            0x13 => return Some(19),
+            0x14 => return Some(20),
+            0x15 => return Some(21),
+            0x16 => return Some(22),
+            0x17 => return Some(23),
+            0x18 => return Some(24),
+            0x19 => return Some(25),
+            0x1a => return Some(26),
+            0x1b => return Some(27),
+            0x1c => return Some(28),
+            0x1d => return Some(29),
+            0x1e => return Some(30),
+            0x1f => return Some(31),
+            0x20 => return Some(32),
+            0x21 => return Some(33),
+            0x22 => return Some(34),
+            0x23 => return Some(35),
+            0x24 => return Some(36),
+            0x25 => return Some(37),
+            0x26 => return Some(38),
+            0x27 => return Some(39),
+            0x28 => return Some(40),
+            0x29 => return Some(41),
+            0x2a => return Some(42),
+            0x2b => return Some(43),
+            0x2c => return Some(44),
+            0x2d => return Some(45),
+            0x2e => return Some(46),
+            0x2f => return Some(47),
+            0x30 => return Some(48),
+            0x31 => return Some(49),
+            0x32 => return Some(50),
+            0x33 => return Some(51),
+            0x34 => return Some(52),
+            0x35 => return Some(53),
+            0x36 => return Some(54),
+            0x37 => return Some(55),
+            0x38 => return Some(56),
+            0x39 => return Some(57),
+            0x3a => return Some(58),
+            0x3b..=0x44 => return Some(scan - 0x3b + 59),
+            0x45 => return Some(69),
+            0x46 => return Some(70),
+            0x47 => return Some(71),
+            0x48 => return Some(72),
+            0x49 => return Some(73),
+            0x4a => return Some(74),
+            0x4b => return Some(75),
+            0x4c => return Some(76),
+            0x4d => return Some(77),
+            0x4e => return Some(78),
+            0x4f => return Some(79),
+            0x50 => return Some(80),
+            0x51 => return Some(81),
+            0x52 => return Some(82),
+            0x53 => return Some(83),
+            0x57 => return Some(87),
+            0x58 => return Some(88),
+            _ => {}
+        }
+    }
+    Some(match vk {
+        0x1b => 1,
+        0x31..=0x39 => vk - 0x31 + 2,
+        0x30 => 11,
+        0xbd => 12,
+        0xbb => 13,
+        0x08 => 14,
+        0x09 => 15,
+        0x51 => 16,
+        0x57 => 17,
+        0x45 => 18,
+        0x52 => 19,
+        0x54 => 20,
+        0x59 => 21,
+        0x55 => 22,
+        0x49 => 23,
+        0x4f => 24,
+        0x50 => 25,
+        0xdb => 26,
+        0xdd => 27,
+        0x0d => 28,
+        0xa2 => 29,
+        0x41 => 30,
+        0x53 => 31,
+        0x44 => 32,
+        0x46 => 33,
+        0x47 => 34,
+        0x48 => 35,
+        0x4a => 36,
+        0x4b => 37,
+        0x4c => 38,
+        0xba => 39,
+        0xde => 40,
+        0xc0 => 41,
+        0xa0 => 42,
+        0xdc => 43,
+        0x5a => 44,
+        0x58 => 45,
+        0x43 => 46,
+        0x56 => 47,
+        0x42 => 48,
+        0x4e => 49,
+        0x4d => 50,
+        0xbc => 51,
+        0xbe => 52,
+        0xbf => 53,
+        0xa1 => 54,
+        0x6a => 55,
+        0xa4 => 56,
+        0x20 => 57,
+        0x14 => 58,
+        0x70..=0x79 => vk - 0x70 + 59,
+        0x90 => 69,
+        0x91 => 70,
+        0x7a => 87,
+        0x7b => 88,
+        0xa5 => 100,
+        0xa3 => 97,
+        0x24 => 102,
+        0x26 => 103,
+        0x21 => 104,
+        0x25 => 105,
+        0x27 => 106,
+        0x23 => 107,
+        0x28 => 108,
+        0x22 => 109,
+        0x2d => 110,
+        0x2e => 111,
+        0x60 => 82,
+        0x61 => 79,
+        0x62 => 80,
+        0x63 => 81,
+        0x64 => 75,
+        0x65 => 76,
+        0x66 => 77,
+        0x67 => 71,
+        0x68 => 72,
+        0x69 => 73,
+        0x6b => 78,
+        0x6d => 74,
+        0x6e => 83,
+        0x6f => 98,
+        0x5b => 125,
+        0x5c => 126,
+        _ => return None,
+    })
+}
+
+#[cfg(feature = "input")]
+const ALL_VKS: &[u32] = &[
+    0x1b, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30, 0xbd, 0xbb, 0x08, 0x09, 0x51,
+    0x57, 0x45, 0x52, 0x54, 0x59, 0x55, 0x49, 0x4f, 0x50, 0xdb, 0xdd, 0x0d, 0xa2, 0x41, 0x53, 0x44,
+    0x46, 0x47, 0x48, 0x4a, 0x4b, 0x4c, 0xba, 0xde, 0xc0, 0xa0, 0xdc, 0x5a, 0x58, 0x43, 0x56, 0x42,
+    0x4e, 0x4d, 0xbc, 0xbe, 0xbf, 0xa1, 0xa4, 0x20, 0x14, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76,
+    0x77, 0x78, 0x79, 0x90, 0x91, 0x7a, 0x7b, 0xa3, 0xa5, 0x24, 0x26, 0x21, 0x25, 0x27, 0x23, 0x28,
+    0x22, 0x2d, 0x2e, 0x13, 0x5b, 0x5c,
+];
+
+struct State {
+    logical: Cell<[i32; 2]>,
+    pixels: Cell<[i32; 2]>,
+    dpi: Cell<u32>,
+    dirty: Cell<bool>,
+    close: Cell<bool>,
+    space: Cell<bool>,
+    frame_pending: Cell<bool>,
+    frame_deadline: Cell<u64>,
+    #[cfg(feature = "input")]
+    pointer_focused: Cell<bool>,
+    #[cfg(feature = "input")]
+    pointer_tracked: Cell<bool>,
+    #[cfg(feature = "input")]
+    keyboard_focused: Cell<bool>,
+    #[cfg(feature = "input")]
+    input: RefCell<InputQueue>,
+    #[cfg(feature = "input")]
+    held_keys: RefCell<HeldCodes>,
+    #[cfg(feature = "input")]
+    held_buttons: RefCell<HeldCodes>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            logical: Cell::new([0, 0]),
+            pixels: Cell::new([0, 0]),
+            dpi: Cell::new(96),
+            dirty: Cell::new(true),
+            close: Cell::new(false),
+            space: Cell::new(false),
+            frame_pending: Cell::new(false),
+            frame_deadline: Cell::new(0),
+            #[cfg(feature = "input")]
+            pointer_focused: Cell::new(false),
+            #[cfg(feature = "input")]
+            pointer_tracked: Cell::new(false),
+            #[cfg(feature = "input")]
+            keyboard_focused: Cell::new(false),
+            #[cfg(feature = "input")]
+            input: RefCell::new(InputQueue::default()),
+            #[cfg(feature = "input")]
+            held_keys: RefCell::new(HeldCodes::default()),
+            #[cfg(feature = "input")]
+            held_buttons: RefCell::new(HeldCodes::default()),
+        }
+    }
+}
+
+#[cfg(feature = "input")]
+impl State {
+    fn queue(&self, event: InputEvent) {
+        if self.input.borrow_mut().push(event) {
+            self.dirty.set(true);
+        }
+    }
+
+    fn queue_reset(&self) {
+        self.held_keys.borrow_mut().clear();
+        self.held_buttons.borrow_mut().clear();
+        self.queue(InputEvent::Reset);
+    }
+
+    fn release_buttons(&self) {
+        let mut codes = [0; 32];
+        let count = self.held_buttons.borrow_mut().take_all(&mut codes);
+        for &code in &codes[..count] {
+            self.queue(InputEvent::PointerButton {
+                button: PointerButton(code),
+                pressed: false,
+            });
+        }
+    }
+
+    fn release_keys(&self) {
+        let mut codes = [0; 32];
+        let count = self.held_keys.borrow_mut().take_all(&mut codes);
+        for &code in &codes[..count] {
+            self.queue(InputEvent::Key {
+                key: Key(code),
+                pressed: false,
+            });
+        }
+    }
+
+    fn lose_pointer(&self) {
+        self.release_buttons();
+        if self.pointer_focused.replace(false) {
+            self.queue(InputEvent::PointerLeave);
+        }
+    }
+
+    fn lose_keyboard(&self) {
+        self.release_keys();
+        if self.keyboard_focused.replace(false) {
+            self.queue(InputEvent::KeyboardLeave);
+        }
+    }
+
+    fn press_key(&self, code: u32) -> bool {
+        let mut held = self.held_keys.borrow_mut();
+        held.contains(code) || held.press(code)
+    }
+
+    fn press_button(&self, code: u32) -> bool {
+        let mut held = self.held_buttons.borrow_mut();
+        held.contains(code) || held.press(code)
+    }
+
+    fn seed_focus(&self) {
+        // SAFETY: GetAsyncKeyState takes only a virtual key code. Bit
+        // 0x8000 reports current held state, same snapshot wayland takes
+        // from its enter event array.
+        let mut current = HeldCodes::default();
+        let mut total = 0usize;
+        for &vk in ALL_VKS {
+            if unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0 {
+                total += 1;
+            }
+        }
+        if total > 32 {
+            self.queue_reset();
+            self.keyboard_focused.set(true);
+            self.queue(InputEvent::KeyboardEnter);
+            return;
+        }
+        let mut codes = [0u32; 32];
+        let mut count = 0usize;
+        for &vk in ALL_VKS {
+            if unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0
+                && let Some(code) = key_code(vk, 0, false)
+            {
+                codes[count] = code;
+                count += 1;
+            }
+        }
+        current.seed(&codes[..count]);
+        let previous = self.held_keys.replace(current);
+        for &code in previous.codes() {
+            if !current.contains(code) {
+                self.queue(InputEvent::Key {
+                    key: Key(code),
+                    pressed: false,
+                });
+            }
+        }
+        for &code in current.codes() {
+            if !previous.contains(code) {
+                self.queue(InputEvent::HeldKey { key: Key(code) });
+            }
+        }
+        self.keyboard_focused.set(true);
+        self.queue(InputEvent::KeyboardEnter);
+    }
+}
+
+fn pixel_dimension(logical: i32, dpi: u32) -> i32 {
+    if logical <= 0 || dpi == 0 {
+        return logical;
+    }
+    let rounded = (logical as i64 * dpi as i64 + 48) / 96;
+    i32::try_from(rounded).map_or(0, |p| p.max(1))
+}
+
+fn logical_dimension(pixels: i32, dpi: u32) -> i32 {
+    if pixels <= 0 || dpi == 0 {
+        return pixels;
+    }
+    ((pixels as i64 * 96 + dpi as i64 / 2) / dpi as i64) as i32
+}
+
+#[cfg(any(feature = "input", test))]
+fn point_from_lparam(l_param: isize) -> [f32; 2] {
+    [(l_param as i16) as f32, ((l_param >> 16) as i16) as f32]
+}
+
+pub(super) struct Connection {
+    #[allow(dead_code)]
+    pub hinstance: Hinstance,
+    pub hwnd: Hwnd,
+    state: Box<State>,
+}
+
+impl Connection {
+    pub fn with_window<T>(
+        title: &CStr,
+        [w, h]: [u16; 2],
+        use_window: impl FnOnce(&Self) -> DrawResult<T>,
+    ) -> DrawResult<T> {
+        if w == 0 || h == 0 || title.to_bytes().len() > 1024 || title.to_str().is_err() {
+            return Err(Error::InvalidWindow);
+        }
+        // Declared first so it drops last, after the connection below
+        // has destroyed its window.
+        let _dpi_guard = DpiGuard::new();
+        // SAFETY: A null module name returns this process image handle.
+        let instance = unsafe { GetModuleHandleW(null()) };
+        if instance.is_null() || !ensure_class(instance) {
+            return Err(Error::SurfaceCreation);
+        }
+        let mut wide: Vec<u16> = title.to_str().unwrap().encode_utf16().collect();
+        wide.push(0);
+        let state = Box::new(State::default());
+        state.logical.set([i32::from(w), i32::from(h)]);
+        state.pixels.set([i32::from(w), i32::from(h)]);
+        // SAFETY: All pointers are valid for the call. The state pointer
+        // passed as create params is heap stable in its Box, and the
+        // window proc only dereferences it after WM_NCCREATE stores it.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                CLASS_NAME.as_ptr(),
+                wide.as_ptr(),
+                WS_OVERLAPPEDWINDOW | 0x1000_0000,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                null_mut(),
+                null_mut(),
+                instance,
+                std::ptr::from_ref(state.as_ref()).cast(),
+            )
+        };
+        if hwnd.is_null() {
+            return Err(Error::SurfaceCreation);
+        }
+        let this = Self {
+            hinstance: instance,
+            hwnd,
+            state,
+        };
+        // SAFETY: The window exists and its proc read the same pointer.
+        this.state.dpi.set(unsafe { GetDpiForWindow(hwnd) }.max(1));
+        this.fit_client([i32::from(w), i32::from(h)]);
+        // SAFETY: Plain visibility calls on our own live window.
+        unsafe {
+            ShowWindow(hwnd, SW_SHOWNORMAL);
+            UpdateWindow(hwnd);
+        }
+        use_window(&this)
+    }
+
+    fn fit_client(&self, logical: [i32; 2]) {
+        let dpi = self.state.dpi.get();
+        let client = [
+            pixel_dimension(logical[0], dpi),
+            pixel_dimension(logical[1], dpi),
+        ];
+        let mut rect = Rect {
+            left: 0,
+            top: 0,
+            right: client[0],
+            bottom: client[1],
+        };
+        // SAFETY: rect is a valid client-size rect we fully own.
+        let ok = unsafe {
+            AdjustWindowRectExForDpi(&mut rect, WS_OVERLAPPEDWINDOW | 0x1000_0000, 0, 0, dpi)
+        } != 0
+            || unsafe { AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW | 0x1000_0000, 0, 0) }
+                != 0;
+        if ok {
+            // SAFETY: Our live window, no parent or z-order change wanted.
+            unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+        self.sync_client();
+        self.state.logical.set(logical);
+    }
+
+    fn sync_client(&self) {
+        let mut rect = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: rect is valid owned storage for GetClientRect.
+        if unsafe { GetClientRect(self.hwnd, &mut rect) } != 0 {
+            let pixels = [rect.right - rect.left, rect.bottom - rect.top];
+            self.state.pixels.set(pixels);
+            let dpi = self.state.dpi.get();
+            self.state.logical.set([
+                logical_dimension(pixels[0], dpi),
+                logical_dimension(pixels[1], dpi),
+            ]);
+        }
+    }
+
+    pub fn size(&self) -> [i32; 2] {
+        self.state.pixels.get()
+    }
+
+    pub fn logical_size(&self) -> [i32; 2] {
+        self.state.logical.get()
+    }
+
+    pub fn pixel_size(&self) -> [i32; 2] {
+        self.size()
+    }
+
+    pub fn buffer_scale(&self) -> f32 {
+        self.state.dpi.get() as f32 / 96.
+    }
+
+    #[cfg(test)]
+    pub(super) fn resize_for_test(&self, size: [i32; 2]) {
+        self.state.logical.set(size);
+        self.state.pixels.set([
+            pixel_dimension(size[0], self.state.dpi.get()),
+            pixel_dimension(size[1], self.state.dpi.get()),
+        ]);
+        self.fit_client(size);
+        self.state.pixels.set([
+            pixel_dimension(size[0], self.state.dpi.get()),
+            pixel_dimension(size[1], self.state.dpi.get()),
+        ]);
+        self.state.logical.set(size);
+    }
+
+    fn pending(&self) -> Event {
+        let s = &self.state;
+        if s.close.get() {
+            return Event::Close;
+        }
+        // A minimized or zero-sized window never reports a redraw.
+        // The dirty flag survives, so restoring the size redraws at once.
+        let size = self.state.pixels.get();
+        if size[0] <= 0 || size[1] <= 0 {
+            return Event::Idle;
+        }
+        if s.frame_pending.get() || !(s.space.get() || s.dirty.get()) {
+            return Event::Idle;
+        }
+        s.dirty.set(false);
+        Event::Redraw {
+            size: self.size(),
+            space_pressed: s.space.replace(false),
+        }
+    }
+
+    fn pump(&self, block: bool) -> DrawResult {
+        unsafe {
+            if block {
+                let waited = MsgWaitForMultipleObjectsEx(
+                    0,
+                    null(),
+                    INFINITE,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
+                if waited == WAIT_FAILED {
+                    return Err(Error::Disconnected);
+                }
+                let _ = WAIT_OBJECT_0;
+            }
+            loop {
+                let mut msg: Msg = std::mem::zeroed();
+                if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE | PM_NOYIELD) == 0 {
+                    break;
+                }
+                if msg.message == WM_QUIT {
+                    self.state.close.set(true);
+                    break;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        Ok(())
+    }
+
+    fn pace(&self) -> DrawResult {
+        // DwmFlush blocks until the compositor presents the next frame.
+        // It is the Windows counterpart of a Wayland frame callback.
+        // SAFETY: No arguments, documented to block until flush.
+        if unsafe { DwmFlush() } == 0 {
+            self.state.frame_pending.set(false);
+            self.state.dirty.set(true);
+            return Ok(());
+        }
+        // Fallback where DWM is unavailable. Wait one nominal frame in
+        // the kernel instead of spinning. Messages arriving during the
+        // wait stay queued and pump on the next wait loop turn.
+        // SAFETY: MsgWait with a finite timeout is a documented block.
+        let start = unsafe { GetTickCount64() };
+        loop {
+            let elapsed = unsafe { GetTickCount64() }.saturating_sub(start);
+            if elapsed >= 16 {
+                break;
+            }
+            let waited = unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    0,
+                    null(),
+                    (16 - elapsed) as u32,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                )
+            };
+            if waited == WAIT_FAILED {
+                return Err(Error::Disconnected);
+            }
+            if waited == WAIT_OBJECT_0 {
+                // A message arrived. Pump it, then keep waiting out the
+                // remainder so pacing still holds without busy waiting.
+                self.pump(false)?;
+                if self.state.close.get() {
+                    break;
+                }
+            }
+        }
+        self.state.frame_pending.set(false);
+        self.state.dirty.set(true);
+        Ok(())
+    }
+
+    pub fn wait(&self) -> DrawResult<Event> {
+        loop {
+            match self.pending() {
+                Event::Idle => {
+                    if self.state.frame_pending.get() {
+                        self.pace()?;
+                        // Messages queued during the flush block must
+                        // dispatch before the redraw they may cancel,
+                        // or an animated loop would starve input forever.
+                        self.pump(false)?;
+                    } else {
+                        self.pump(true)?;
+                    }
+                }
+                event => return Ok(event),
+            }
+        }
+    }
+
+    pub fn poll(&self) -> DrawResult<Event> {
+        self.pump(false)?;
+        // Poll never blocks on the compositor. A frame request whose
+        // nominal period has passed completes here, so a poll-only
+        // loop still receives redraws at frame cadence.
+        if self.state.frame_pending.get()
+            && unsafe { GetTickCount64() } >= self.state.frame_deadline.get()
+        {
+            self.state.frame_pending.set(false);
+            self.state.dirty.set(true);
+        }
+        Ok(self.pending())
+    }
+
+    pub fn request_frame(&self) -> DrawResult {
+        if !self.state.frame_pending.get() {
+            self.state.frame_pending.set(true);
+            // SAFETY: GetTickCount64 only reads the tick count.
+            let now = unsafe { GetTickCount64() };
+            self.state.frame_deadline.set(now.saturating_add(16));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "input")]
+    pub fn drain_input(&self, out: &mut [super::InputEvent]) -> usize {
+        self.state.input.borrow_mut().drain_into(out)
+    }
+
+    #[cfg(feature = "input")]
+    pub fn dropped_input(&self) -> u32 {
+        self.state.input.borrow().dropped()
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        // Take the handle first so destruction happens exactly once,
+        // here, after the renderer has dropped in with_window.
+        let hwnd = std::mem::replace(&mut self.hwnd, null_mut());
+        if !hwnd.is_null() {
+            // SAFETY: This connection owns the window. Destroying sends
+            // WM_DESTROY and WM_NCDESTROY to our proc while the boxed
+            // state is still alive, and NCDESTROY clears the userdata.
+            unsafe {
+                DestroyWindow(hwnd);
+            }
+        }
+    }
+}
+
+// SAFETY: Runs on the thread that created the window, during that
+// thread's pump. The userdata pointer is the boxed State from
+// with_window, stored at WM_NCCREATE and never moved afterwards.
+unsafe extern "system" fn window_proc(
+    hwnd: Hwnd,
+    msg: u32,
+    w_param: usize,
+    l_param: isize,
+) -> isize {
+    unsafe {
+        if msg == WM_CREATE {
+            let create = &*(l_param as *const CreateStruct);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.create_params as isize);
+            return 0;
+        }
+        // WM_NCCREATE carries the same CREATESTRUCT pointer. Handle
+        // both spellings so early size messages still find the state.
+        let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        if raw == 0 {
+            if msg == 0x0081 {
+                let create = &*(l_param as *const CreateStruct);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.create_params as isize);
+                return DefWindowProcW(hwnd, msg, w_param, l_param);
+            }
+            return DefWindowProcW(hwnd, msg, w_param, l_param);
+        }
+        let state: &State = &*(raw as *const State);
+        match msg {
+            WM_SIZE => {
+                if w_param == SIZE_MINIMIZED {
+                    // No redraw fires at zero size. pending gates on
+                    // the pixel size, and the restore size message
+                    // marks the window dirty again.
+                    state.pixels.set([0, 0]);
+                } else {
+                    let pixels = [(l_param & 0xffff) as i32, ((l_param >> 16) & 0xffff) as i32];
+                    state.pixels.set(pixels);
+                    let dpi = state.dpi.get();
+                    state.logical.set([
+                        logical_dimension(pixels[0], dpi),
+                        logical_dimension(pixels[1], dpi),
+                    ]);
+                    if pixels[0] > 0 && pixels[1] > 0 {
+                        state.dirty.set(true);
+                    }
+                }
+                0
+            }
+            WM_DPICHANGED => {
+                let dpi = (w_param & 0xffff) as u32;
+                if dpi > 0 {
+                    state.dpi.set(dpi);
+                }
+                let suggested = &*(l_param as *const Rect);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                state.dirty.set(true);
+                0
+            }
+            WM_CLOSE => {
+                // Only mark the close. The window itself destroys in
+                // Connection::drop, after the renderer that owns GPU
+                // resources on this HWND has already dropped.
+                state.close.set(true);
+                0
+            }
+            WM_DESTROY => {
+                state.close.set(true);
+                0
+            }
+            WM_NCDESTROY => {
+                // Last message this window receives. Clear the userdata
+                // pointer so nothing can chase the soon-dead state.
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                state.close.set(true);
+                DefWindowProcW(hwnd, msg, w_param, l_param)
+            }
+            WM_ERASEBKGND => 1,
+            WM_PAINT => {
+                let mut paint: PaintStruct = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut paint);
+                if !hdc.is_null() {
+                    EndPaint(hwnd, &paint);
+                }
+                state.dirty.set(true);
+                0
+            }
+            WM_KEYDOWN => {
+                let vk = w_param as u32;
+                let repeat = l_param & (1 << 30) != 0;
+                let scan = ((l_param >> 16) & 0xff) as u32;
+                let extended = l_param >> 24 & 1 != 0;
+                if let Some(code) = key_code(vk, scan, extended) {
+                    if !repeat {
+                        match code {
+                            1 => state.close.set(true),
+                            57 => state.space.set(true),
+                            _ => {}
+                        }
+                    }
+                    #[cfg(feature = "input")]
+                    if state.keyboard_focused.get() {
+                        // A repeated keydown does not refire the press
+                        // action. Only a first press queues an event.
+                        let already_held = repeat && state.held_keys.borrow().contains(code);
+                        if already_held {
+                        } else if state.press_key(code) {
+                            state.queue(InputEvent::Key {
+                                key: Key(code),
+                                pressed: true,
+                            });
+                        } else {
+                            state.queue_reset();
+                        }
+                    }
+                }
+                0
+            }
+            WM_KEYUP => {
+                #[cfg(feature = "input")]
+                {
+                    let scan = ((l_param >> 16) & 0xff) as u32;
+                    let extended = l_param >> 24 & 1 != 0;
+                    if let Some(code) = key_code(w_param as u32, scan, extended) {
+                        state.held_keys.borrow_mut().release(code);
+                        if state.keyboard_focused.get() {
+                            state.queue(InputEvent::Key {
+                                key: Key(code),
+                                pressed: false,
+                            });
+                        }
+                    }
+                }
+                0
+            }
+            #[cfg(feature = "input")]
+            WM_SETFOCUS => {
+                state.seed_focus();
+                0
+            }
+            #[cfg(feature = "input")]
+            WM_KILLFOCUS => {
+                state.lose_keyboard();
+                0
+            }
+            #[cfg(feature = "input")]
+            WM_MOUSEMOVE => {
+                let position = point_from_lparam(l_param);
+                if !state.pointer_tracked.get() {
+                    state.pointer_tracked.set(true);
+                    let mut track = TrackMouseEvent {
+                        cb_size: size_of::<TrackMouseEvent>() as u32,
+                        flags: TME_LEAVE,
+                        hwnd_track: hwnd,
+                    };
+                    track_mouse_event(&mut track);
+                    state.pointer_focused.set(true);
+                    state.queue(InputEvent::PointerEnter { position });
+                } else {
+                    if !state.pointer_focused.get() {
+                        state.pointer_focused.set(true);
+                        state.queue(InputEvent::PointerEnter { position });
+                    } else {
+                        state.queue(InputEvent::PointerMotion { position });
+                    }
+                }
+                0
+            }
+            #[cfg(feature = "input")]
+            WM_MOUSELEAVE => {
+                state.pointer_tracked.set(false);
+                state.lose_pointer();
+                0
+            }
+            #[cfg(feature = "input")]
+            m @ (WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) => {
+                let button = match m {
+                    WM_LBUTTONDOWN => PointerButton::LEFT,
+                    WM_RBUTTONDOWN => PointerButton::RIGHT,
+                    _ => PointerButton::MIDDLE,
+                };
+                if !state.pointer_focused.get() {
+                    state.pointer_focused.set(true);
+                    state.queue(InputEvent::PointerEnter {
+                        position: point_from_lparam(l_param),
+                    });
+                }
+                let _ = SetCapture(hwnd);
+                if state.press_button(button.0) {
+                    state.queue(InputEvent::PointerButton {
+                        button,
+                        pressed: true,
+                    });
+                } else {
+                    state.queue_reset();
+                }
+                0
+            }
+            #[cfg(feature = "input")]
+            m @ (WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP) => {
+                let button = match m {
+                    WM_LBUTTONUP => PointerButton::LEFT,
+                    WM_RBUTTONUP => PointerButton::RIGHT,
+                    _ => PointerButton::MIDDLE,
+                };
+                state.held_buttons.borrow_mut().release(button.0);
+                state.queue(InputEvent::PointerButton {
+                    button,
+                    pressed: false,
+                });
+                // The borrow ends with this statement. ReleaseCapture
+                // sends a message synchronously, and its handler may
+                // borrow the held set again.
+                let none_held = state.held_buttons.borrow().codes().is_empty();
+                if none_held {
+                    ReleaseCapture();
+                }
+                0
+            }
+            #[cfg(feature = "input")]
+            WM_MOUSEWHEEL => {
+                if state.pointer_focused.get() {
+                    let delta = ((w_param >> 16) & 0xffff) as u16 as i16 as f32;
+                    state.queue(InputEvent::PointerAxis {
+                        axis: PointerAxis::VERTICAL,
+                        // Windows reports up as positive. Normalize to
+                        // the Linux convention, positive down.
+                        value: -delta / 120.,
+                    });
+                }
+                0
+            }
+            #[cfg(feature = "input")]
+            WM_MOUSEHWHEEL => {
+                if state.pointer_focused.get() {
+                    let delta = ((w_param >> 16) & 0xffff) as u16 as i16 as f32;
+                    state.queue(InputEvent::PointerAxis {
+                        axis: PointerAxis::HORIZONTAL,
+                        value: delta / 120.,
+                    });
+                }
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn virtual_keys_translate_to_current_evdev_values() {
+        for (vk, key) in [
+            (0x1b, Key::ESCAPE),
+            (0x31, Key::DIGIT_1),
+            (0x35, Key::DIGIT_5),
+            (0x30, Key::DIGIT_0),
+            (0xbd, Key::MINUS),
+            (0xbb, Key::EQUAL),
+            (0x08, Key::BACKSPACE),
+            (0x09, Key::TAB),
+            (0x51, Key::Q),
+            (0x57, Key::W),
+            (0x45, Key::E),
+            (0x50, Key::P),
+            (0xdb, Key::LEFT_BRACE),
+            (0xdd, Key::RIGHT_BRACE),
+            (0x0d, Key::ENTER),
+            (0xa2, Key::LEFT_CONTROL),
+            (0x41, Key::A),
+            (0x53, Key::S),
+            (0x44, Key::D),
+            (0x4c, Key::L),
+            (0xba, Key::SEMICOLON),
+            (0xde, Key::APOSTROPHE),
+            (0xc0, Key::GRAVE),
+            (0xa0, Key::LEFT_SHIFT),
+            (0xdc, Key::BACKSLASH),
+            (0x5a, Key::Z),
+            (0x4d, Key::M),
+            (0xbc, Key::COMMA),
+            (0xbe, Key::PERIOD),
+            (0xbf, Key::SLASH),
+            (0xa1, Key::RIGHT_SHIFT),
+            (0xa4, Key::LEFT_ALT),
+            (0x20, Key::SPACE),
+            (0x14, Key::CAPS_LOCK),
+            (0x70, Key::F1),
+            (0x79, Key::F10),
+            (0x90, Key::NUM_LOCK),
+            (0x91, Key::SCROLL_LOCK),
+            (0x7a, Key::F11),
+            (0x7b, Key::F12),
+            (0xa3, Key::RIGHT_CONTROL),
+            (0xa5, Key::RIGHT_ALT),
+            (0x24, Key::HOME),
+            (0x26, Key::UP),
+            (0x21, Key::PAGE_UP),
+            (0x25, Key::LEFT),
+            (0x27, Key::RIGHT),
+            (0x23, Key::END),
+            (0x28, Key::DOWN),
+            (0x22, Key::PAGE_DOWN),
+            (0x2d, Key::INSERT),
+            (0x2e, Key::DELETE),
+            (0x13, Key::PAUSE),
+            (0x5b, Key::LEFT_META),
+            (0x5c, Key::RIGHT_META),
+        ] {
+            assert_eq!(key_code(vk, 0, false), Some(key.0), "vk {vk:#x}");
+        }
+        // Generic modifiers resolve by scan code.
+        assert_eq!(key_code(0x10, 0x2a, false), Some(Key::LEFT_SHIFT.0));
+        assert_eq!(key_code(0x10, 0x36, false), Some(Key::RIGHT_SHIFT.0));
+        assert_eq!(key_code(0x11, 0x1d, true), Some(Key::RIGHT_CONTROL.0));
+        assert_eq!(key_code(0x12, 0x38, true), Some(Key::RIGHT_ALT.0));
+        // Scan codes name physical positions, not layout glyphs. The
+        // key in the US Q position sends a different virtual key on an
+        // AZERTY layout and still means the Q position here.
+        assert_eq!(key_code(0x41, 0x10, false), Some(Key::Q.0));
+        assert_eq!(key_code(0x0d, 0x1c, true), Some(96));
+        assert_eq!(key_code(0x26, 0x48, true), Some(Key::UP.0));
+        assert_eq!(key_code(0x00, 0, false), None);
+        assert_eq!(key_code(0xffff, 0, false), None);
+    }
+
+    #[test]
+    fn ffi_layouts_match_the_windows_x64_abi() {
+        assert_eq!(size_of::<Rect>(), 16);
+        assert_eq!(size_of::<Point>(), 8);
+        assert_eq!(size_of::<Msg>(), 48);
+        assert_eq!(size_of::<WndClassEx>(), 80);
+        assert_eq!(size_of::<CreateStruct>(), 80);
+        assert_eq!(align_of::<Msg>(), 8);
+        assert_eq!(align_of::<WndClassEx>(), 8);
+    }
+
+    #[test]
+    fn dpi_pixel_rounding_matches_half_up() {
+        assert_eq!(pixel_dimension(320, 96), 320);
+        assert_eq!(pixel_dimension(320, 144), 480);
+        assert_eq!(pixel_dimension(321, 144), 482);
+        assert_eq!(pixel_dimension(0, 144), 0);
+        assert_eq!(logical_dimension(480, 144), 320);
+        assert_eq!(logical_dimension(0, 144), 0);
+    }
+
+    const TEST_MSG: u32 = 0x0401;
+    static SAW_MESSAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static PRIVATE_CLASS: OnceLock<bool> = OnceLock::new();
+
+    // SAFETY: Test proc. Only records TEST_MSG and forwards the rest.
+    unsafe extern "system" fn private_proc(
+        hwnd: Hwnd,
+        msg: u32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize {
+        if msg == TEST_MSG {
+            SAW_MESSAGE.store(true, std::sync::atomic::Ordering::SeqCst);
+            return 0;
+        }
+        unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+    }
+
+    fn private_window() -> Hwnd {
+        // SAFETY: A null module name returns this process image handle.
+        let instance = unsafe { GetModuleHandleW(null()) };
+        let mut name: Vec<u16> = "RiscoPrivateTest".encode_utf16().collect();
+        name.push(0);
+        let registered = *PRIVATE_CLASS.get_or_init(|| {
+            let class = WndClassEx {
+                cb_size: size_of::<WndClassEx>() as u32,
+                style: 0,
+                wnd_proc: private_proc,
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: instance,
+                h_icon: null_mut(),
+                h_cursor: null_mut(),
+                hbr_background: null_mut(),
+                menu_name: null(),
+                class_name: name.as_ptr(),
+                h_icon_sm: null_mut(),
+            };
+            // SAFETY: The class struct and name outlive the call.
+            let atom = unsafe { RegisterClassExW(&class) };
+            atom != 0 || unsafe { GetLastError() } == ERROR_CLASS_ALREADY_EXISTS
+        });
+        assert!(registered, "private test class registration");
+        // SAFETY: All pointers are valid for the call.
+        unsafe {
+            CreateWindowExW(
+                0,
+                name.as_ptr(),
+                name.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                100,
+                100,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            )
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a window station (desktop or Wine on Xvfb)"]
+    fn paced_frames_pump_messages_and_poll_completes_frames() -> DrawResult {
+        // SAFETY: These calls only read or post to our own windows on
+        // this thread. No host input is synthesized.
+        let before = unsafe { GetThreadDpiAwarenessContext() };
+        let private = private_window();
+        assert!(!private.is_null(), "private test window");
+        let result = Connection::with_window(c"pacing", [320, 240], |window| {
+            let inside = unsafe { GetThreadDpiAwarenessContext() };
+            // The scoped context differs from the thread context at
+            // entry. Real Windows reports the -4 handle here, Wine
+            // reports its translated context object instead.
+            assert_ne!(inside, before, "scoped thread DPI applied");
+            // Paced wait loop, shaped like run with Control::Animate.
+            // The private window message must dispatch during the
+            // flush block, before the redraw it races with.
+            SAW_MESSAGE.store(false, std::sync::atomic::Ordering::SeqCst);
+            let mut frames = 0;
+            while !SAW_MESSAGE.load(std::sync::atomic::Ordering::SeqCst) {
+                window.request_frame()?;
+                assert_ne!(
+                    unsafe { PostMessageW(private, TEST_MSG, 0, 0) },
+                    0,
+                    "post to private window"
+                );
+                match window.wait()? {
+                    Event::Redraw { .. } => frames += 1,
+                    Event::Close => panic!("window closed during pacing"),
+                    Event::Idle => panic!("wait returned Idle"),
+                }
+                assert!(frames <= 20, "message starved for {frames} frames");
+            }
+            // Poll-only loop. Poll must dispatch the posted message
+            // and complete the frame request when its period passes.
+            SAW_MESSAGE.store(false, std::sync::atomic::Ordering::SeqCst);
+            window.request_frame()?;
+            assert_ne!(
+                unsafe { PostMessageW(private, TEST_MSG, 0, 0) },
+                0,
+                "post to private window"
+            );
+            let mut polls = 0u32;
+            loop {
+                polls += 1;
+                assert!(polls < 1_000_000, "poll loop never completed a frame");
+                match window.poll()? {
+                    Event::Redraw { .. } => break,
+                    Event::Close => panic!("window closed during poll loop"),
+                    Event::Idle => {}
+                }
+            }
+            assert!(
+                SAW_MESSAGE.load(std::sync::atomic::Ordering::SeqCst),
+                "poll loop dispatched the posted message"
+            );
+            // Minimized recovery. A zero size reports Idle, never a
+            // zero redraw, and restoring the size redraws again.
+            let hwnd = window.hwnd;
+            assert_ne!(
+                unsafe { PostMessageW(hwnd, WM_SIZE, SIZE_MINIMIZED, 0) },
+                0,
+                "post minimize"
+            );
+            assert_eq!(window.poll()?, Event::Idle);
+            assert_eq!(window.size(), [0, 0]);
+            assert_eq!(window.poll()?, Event::Idle);
+            assert_ne!(
+                unsafe { PostMessageW(hwnd, WM_SIZE, 0, (240 << 16) | 320) },
+                0,
+                "post restore"
+            );
+            match window.poll()? {
+                Event::Redraw { size, .. } => assert_eq!(size, [320, 240]),
+                other => panic!("expected redraw after restore, got {other:?}"),
+            }
+            Ok(())
+        });
+        // SAFETY: The private window is ours and still alive.
+        unsafe {
+            DestroyWindow(private);
+        }
+        // SAFETY: Only reads the current thread context.
+        let after = unsafe { GetThreadDpiAwarenessContext() };
+        assert_eq!(after, before, "thread DPI context restored");
+        result
+    }
+
+    #[test]
+    fn mouse_point_sign_extends_both_axes() {
+        let packed = ((-5i32) as u16 as isize) | (((300i32) as u16 as isize) << 16);
+        assert_eq!(point_from_lparam(packed), [-5., 300.]);
+    }
+}

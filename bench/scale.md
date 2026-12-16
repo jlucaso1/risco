@@ -1,6 +1,6 @@
 # Vulkan scale benchmark
 
-This benchmark asks where the two-range retained upload history in `src/linux/vulkan/frame.rs` stops paying off as object counts grow. It is an ignored test in the private `frame::scale` submodule, and it also checks an environment switch before doing any work. Normal test runs and the ignored GPU checks skip it. It needs no display and no GPU.
+This benchmark asks where the two-range retained upload history in `src/platform/vulkan/frame.rs` stops paying off as object counts grow. It is an ignored test in the private `frame::scale` submodule, and it also checks an environment switch before doing any work. Normal test runs and the ignored GPU checks skip it. It needs no display and no GPU.
 
 ## Run
 
@@ -8,7 +8,7 @@ Run the release benchmark from the repository root.
 
 ```sh
 mkdir -p target
-env RISCO_SCALE_BENCH=1 forge test --locked --release --features vulkan --lib linux::vulkan::frame::scale::scale_benchmark -- --ignored --nocapture --test-threads=1 > target/scale-output.txt
+env RISCO_SCALE_BENCH=1 forge test --locked --release --features vulkan --lib platform::vulkan::frame::scale::scale_benchmark -- --ignored --nocapture --test-threads=1 > target/scale-output.txt
 grep -E '^(sweep|equal,|objects,)' target/scale-output.txt > target/scale.csv
 ```
 

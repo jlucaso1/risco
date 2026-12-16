@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")/../src/linux/vulkan"
+cd "$(dirname "$0")/../src/platform/vulkan"
 
 out=.
 if [[ $# == 1 && $1 == --check ]]; then

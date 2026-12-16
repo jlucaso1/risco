@@ -1,7 +1,7 @@
 use super::{Connection, DrawResult, Gpu};
 #[cfg(feature = "textures")]
 use crate::Texture;
-use crate::linux::Event;
+use crate::platform::Event;
 
 #[cfg(feature = "textures")]
 fn render_texture(gpu: &mut Gpu, window: &Connection, texture: Texture) -> DrawResult<Vec<u8>> {
@@ -626,7 +626,10 @@ fn partial_texture_updates_upload_only_the_dirty_rect() -> DrawResult {
     })
 }
 
-#[cfg(feature = "vector-font")]
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    feature = "vector-font"
+))]
 #[test]
 #[ignore = "requires a Wayland compositor, a system font and GPU readback"]
 fn font_coverage_matches_the_rgba_reference() -> DrawResult {
