@@ -8,7 +8,7 @@ Run the release benchmark from the repository root.
 
 ```sh
 mkdir -p target
-env RISCO_SCALE_BENCH=1 forge test --locked --release --features vulkan --lib platform::vulkan::frame::scale::scale_benchmark -- --ignored --nocapture --test-threads=1 > target/scale-output.txt
+env RISCO_SCALE_BENCH=1 forge test --locked --release --lib platform::vulkan::frame::scale::scale_benchmark -- --ignored --nocapture --test-threads=1 > target/scale-output.txt
 grep -E '^(sweep|equal,|objects,)' target/scale-output.txt > target/scale.csv
 ```
 

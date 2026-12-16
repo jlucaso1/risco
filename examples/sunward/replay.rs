@@ -38,7 +38,7 @@ fn route_complete(
     )
 }
 
-/// FNV-1a over the final simulation state. Identical route, backend or
+/// FNV-1a over the final simulation state. Identical route or
 /// revision must end in an identical state.
 fn state_checksum(game: &Game) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
@@ -188,9 +188,8 @@ pub(super) fn replay(
     } else {
         "wrong_outcome"
     };
-    let backend = "vulkan";
     let mut row = format!(
-        "sunward-replay-v1 renderer={backend} renderer_name={renderer_name} commit={} outcome={outcome} complete={} resized={} early_close={} software={} width={} height={} phase={} hearts={} shards={} warmup={REPLAY_WARMUP} warmup_presented={warmup_presented} presented={presented} frames_total={total} cold_build_ns={cold_build_ns} cold_present_ns={cold_present_ns}",
+        "sunward-replay-v1 renderer=vulkan renderer_name={renderer_name} commit={} outcome={outcome} complete={} resized={} early_close={} software={} width={} height={} phase={} hearts={} shards={} warmup={REPLAY_WARMUP} warmup_presented={warmup_presented} presented={presented} frames_total={total} cold_build_ns={cold_build_ns} cold_present_ns={cold_present_ns}",
         profile::commit_id(),
         u8::from(complete),
         u8::from(resized),

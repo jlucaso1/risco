@@ -180,16 +180,16 @@ impl Offscreen {
     /// Draw one batch with the flat GPU semantics described below.
     ///
     /// Coordinates are pixel space with positive Y down, matching the
-    /// flat projection of both backends. A pixel is covered when its
+    /// flat projection of the Vulkan renderer. A pixel is covered when its
     /// center lies inside a triangle. Centers on an edge follow the
     /// top-left rule, so the two triangles of a quad never draw the
     /// shared diagonal twice. Straight vertex colors interpolate
     /// across the triangle, each pixel premultiplies, and the result
     /// blends source-over: color `src * src_alpha + dst_premult *
     /// (1 - src_alpha)` and alpha `src_alpha + dst_alpha *
-    /// (1 - src_alpha)`. Both GPU backends use the same blend state
+    /// (1 - src_alpha)`. The Vulkan renderer uses the same blend state
     /// for flat and world layers, so translucent destinations layer
-    /// the same way everywhere.
+    /// the same way in both targets.
     ///
     /// The Z coordinate clips against the flat projection range, so
     /// vertices need Z in [-1, 1] to draw in full. Triangles touching
@@ -935,7 +935,7 @@ mod tests {
         });
         assert_eq!(rejected, Err(Error::UnsupportedLayer));
         assert_eq!(offscreen.pixels(), before.as_slice());
-        // An empty world layer draws nothing on either backend.
+        // An empty world layer draws nothing.
         let empty = Batch::default();
         offscreen
             .draw_composition(&Composition {

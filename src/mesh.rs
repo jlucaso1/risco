@@ -16,7 +16,8 @@ pub struct Transform3D {
     columns: [[f32; 4]; 4],
 }
 
-// The Vulkan instance stream reads four contiguous float columns directly.
+// Column-major 64-byte layout. Vulkan uploads the projected product
+// (view-projection times each instance), built from these columns.
 const _: () = {
     assert!(size_of::<Transform3D>() == 64);
     assert!(align_of::<Transform3D>() == align_of::<f32>());
@@ -146,8 +147,8 @@ impl Transform3D {
         self.columns
     }
 
-    /// Column-major flat form, matching the native matrix layout
-    /// the Vulkan backend consumes.
+    /// Column-major flat form, matching the layout of the projected
+    /// matrices Vulkan uploads.
     pub fn to_array(&self) -> [f32; 16] {
         std::array::from_fn(|i| self.columns[i / 4][i % 4])
     }

@@ -137,7 +137,7 @@ impl FontCoverage {
     }
 }
 
-/// Expand coverage bytes to the white RGBA shape the backends fall
+/// Expand coverage bytes to the white RGBA shape the renderer falls
 /// back to when a device cannot sample a single channel texture with
 /// linear filtering. Callers build it per upload. Nothing stores it.
 pub(crate) fn coverage_to_rgba(coverage: &[u8]) -> DrawResult<Vec<u8>> {

@@ -1,6 +1,6 @@
 # Indexed instance benchmark
 
-The example submits one `Layer::IndexedWorld` with a fixed number of transforms at 800 by 520. The renderer chooses individual draws or hardware instancing for each layer. Use the same count in both builds when comparing revisions.
+The example submits one `Layer::IndexedWorld` with a fixed number of transforms at 800 by 520. The renderer chooses individual draws or hardware instancing for each layer.
 
 The mesh is an octahedron subdivided once. It has 18 shared vertices
 and 32 triangles. Vertex colors come from the normalized position, so
@@ -15,12 +15,11 @@ same arguments.
 
 ```sh
 forge run --locked --release --features mesh3d --example instances -- --count 1024
-forge run --locked --release --features vulkan,mesh3d --example instances -- --count 1024
 ```
 
 Pass `--count` with 1, 4, 16, 48, 256, 1024 or 4096. The default is 256. The optional `--warmup` accepts 0 to 600 frames and defaults to 20. The measured `--frames` accepts 1 to 3600 and defaults to 120. Invalid arguments exit with code 2.
 
-For an external profiler, build once and run the executable directly. Measure application CPU time separately from time spent waiting in the driver. Compare each backend to its own control.
+For an external profiler, build once and run the executable directly. Measure application CPU time separately from time spent waiting in the driver. Compare against its own control runs.
 
 ## Output
 
@@ -121,7 +120,7 @@ Signature work runs before the window opens and costs at most three
 frames of transform generation. It never covers pixels, present
 results or wall time.
 
-Check that the signature matches across backends and revisions before comparing any timing. The signature pins
+Check that the signature matches across revisions before comparing any timing. The signature pins
 the config, the mesh and the sampled animation frames including the
 last one. Pixels need separate readback outside this binary.
 
@@ -187,8 +186,8 @@ even when the wrapper succeeds. Set driver variables such as
 them. Validate every row before comparing timings. A usable row has
 `complete=1`, the expected `outcome` and `presented` count, matching
 `commit`, `mem_source=proc_self_status`, a hardware renderer, and a
-16-hex `checksum` or `state_checksum`. Across backends at one config,
-checksums and the Sunward measured count must match exactly. Record
+16-hex `checksum` or `state_checksum`. At one config,
+checksums and the Sunward measured count must match exactly across revisions. Record
 load average. No competitive timing claims under concurrent load.
 
 ## Not measured here
@@ -208,8 +207,8 @@ binaries.
 
 ## Reading the results
 
-Compare identical count, warmup and frame budgets, alternate backend
-order between runs, and keep the same machine, driver and display
+Compare identical count, warmup and frame budgets, alternate run
+order between repetitions, and keep the same machine, driver and display
 setup. Small counts such as 16 and 48 stand in for Sunward-sized
 instance groups. The 96-index mesh here is still denser than
 Sunward's smallest groups, so read small-count rows as submission

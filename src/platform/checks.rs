@@ -118,8 +118,7 @@ fn requested_bytes_accumulate_per_heap() {
 #[ignore = "requires Wayland and GPU readback"]
 fn layer_order_and_frame_cost() -> DrawResult {
     Connection::with_window(c"Risco test", [320, 240], |window| {
-        let gpu = Gpu::open(window)?;
-        let mut gpu = gpu;
+        let mut gpu = Gpu::open(window)?;
         let mut images = std::collections::BTreeSet::new();
         let mut scene = Scene::default();
         for i in 0..48 {
@@ -616,8 +615,7 @@ fn assert_readback_matches(
 fn offscreen_matches_gpu_flat_rendering() -> DrawResult {
     use crate::{Batch, Camera, Composition, Layer, Offscreen};
     Connection::with_window(c"Offscreen differential", [64, 48], |window| {
-        let gpu = Gpu::open(window)?;
-        let mut gpu = gpu;
+        let mut gpu = Gpu::open(window)?;
         let vertex = |x, y, z, color| Vertex::new([x, y, z], color);
         let mut flat = Batch::default();
         flat.triangle([
@@ -679,8 +677,7 @@ fn offscreen_matches_gpu_flat_rendering() -> DrawResult {
 fn transparent_destination_layers_match_offscreen() -> DrawResult {
     use crate::{Batch, Camera, Composition, Layer, Offscreen};
     Connection::with_window(c"Transparent destination", [64, 48], |window| {
-        let gpu = Gpu::open(window)?;
-        let mut gpu = gpu;
+        let mut gpu = Gpu::open(window)?;
         // A transparent clear, translucent layers over it, and a
         // zero alpha layer on top. Straight inputs composite
         // source-over into premultiplied storage on both paths.
@@ -723,8 +720,7 @@ fn transparent_destination_layers_match_offscreen() -> DrawResult {
 fn two_bit_alpha_matches_per_step_quantization() -> DrawResult {
     use crate::{Batch, Camera, Composition, Layer, Offscreen};
     Connection::with_window(c"Two bit alpha", [64, 48], |window| {
-        let gpu = Gpu::open(window)?;
-        let mut gpu = gpu;
+        let mut gpu = Gpu::open(window)?;
         // Alphas 85 and 170 are exact in two bits. Their blend lands
         // at 198 on the CPU, far from every two-bit rounding boundary,
         // and quantizes to 170 after the second layer. The first
@@ -773,8 +769,7 @@ fn two_bit_alpha_matches_per_step_quantization() -> DrawResult {
 fn indexed_world_matches_expanded_world() -> DrawResult {
     use crate::{Batch, Camera, Composition, Error, Layer, Mesh, Transform3D};
     Connection::with_window(c"Indexed mesh", [320, 240], |window| {
-        let gpu = Gpu::open(window)?;
-        let mut gpu = gpu;
+        let mut gpu = Gpu::open(window)?;
         let vertex = |p: [f32; 3], c: [u8; 4]| Vertex::new(p, c);
         let vertices = [
             vertex([1., 0., 0.], [255, 0, 0, 255]),
@@ -870,8 +865,7 @@ fn custom_view_transitions_do_not_reuse_recorded_commands() -> DrawResult {
     use crate::platform::Event;
     use crate::{Batch, Camera, Composition, Layer, Mesh, Transform3D};
     Connection::with_window(c"Custom transitions", [320, 240], |window| {
-        let gpu = Gpu::open(window)?;
-        let mut gpu = gpu;
+        let mut gpu = Gpu::open(window)?;
         let same = |a: &[u8], b: &[u8]| {
             a.as_chunks::<4>()
                 .0
@@ -994,8 +988,7 @@ fn custom_view_transitions_do_not_reuse_recorded_commands() -> DrawResult {
 fn indexed_world_with_explicit_view_matches_expanded() -> DrawResult {
     use crate::{Batch, Camera, Composition, Layer, Mesh, Transform3D};
     Connection::with_window(c"Mixed views", [320, 240], |window| {
-        let gpu = Gpu::open(window)?;
-        let mut gpu = gpu;
+        let mut gpu = Gpu::open(window)?;
         let vertex = |p: [f32; 3], c: [u8; 4]| Vertex::new(p, c);
         let vertices = [
             vertex([1., 0., 0.], [255, 0, 0, 255]),

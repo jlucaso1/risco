@@ -465,7 +465,7 @@ fn clipped_image_samples_the_same_texels_after_rotation() -> DrawResult {
             y_axis: Point { x: -1., y: 0. },
             translation: Point { x: 160., y: 32. },
         };
-        let render = |clip: Rect| -> DrawResult<Vec<u8>> {
+        let mut render = |clip: Rect| -> DrawResult<Vec<u8>> {
             assert!(matches!(window.wait()?, Event::Redraw { .. }));
             let mut batch = TexturedBatch::default();
             batch.canvas().clipped(clip).transformed(turn).draw_image(
@@ -480,7 +480,6 @@ fn clipped_image_samples_the_same_texels_after_rotation() -> DrawResult {
                 layers: [Layer::TexturedFlat(&batch)],
             })
         };
-        let mut render = render;
         let full = render(Rect::new(0., 0., 320., 240.))?;
         let cropped = render(Rect::new(64., 64., 64., 64.))?;
         let [w, h] = window.size().map(|n| n as usize);

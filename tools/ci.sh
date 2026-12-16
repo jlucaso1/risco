@@ -17,7 +17,10 @@ if [[ ${RUNNER_OS:-$(uname -s)} == Windows* || ${OSTYPE:-} == msys* ]]; then
     # on Linux and on Windows machines with a Vulkan driver installed.
     runtime=$(without window vulkan-probe)
     "$cargo" test --locked --release --all-targets --no-default-features --features "$runtime"
-    "$cargo" build --locked --release --all-targets --all-features
+    # --all-targets --no-run compiles every target, including the Win32
+    # platform test binaries, linking the import stubs without running
+    # them, so no separate build pass is needed.
+    "$cargo" test --locked --release --all-targets --all-features --no-run
     exit
 fi
 
@@ -35,8 +38,20 @@ check() {
 check --no-default-features
 check --no-default-features --features "$cpu"
 check
-check --features vulkan
+# The aliases only enable window. Small lib-only runs prove each one
+# resolves, without repeating the whole default job for either.
+for alias in vulkan wayland; do
+    "$cargo" test --locked --release --lib --no-default-features --features "$alias"
+done
 check --all-features
+# Fail-safe: window alone, with neither alias enabled, must really
+# link the Vulkan loader and no GL library.
+"$cargo" build --locked --release --no-default-features --features window --example panel
+if command -v readelf >/dev/null 2>&1; then
+    needed=$(readelf -d target/release/examples/panel)
+    grep -q 'libvulkan\.so' <<<"$needed" || { echo "window-only panel does not link libvulkan" >&2; exit 1; }
+    ! grep -Eq 'libEGL|libGL|libOpenGL|opengl' <<<"$needed" || { echo "window-only panel linked a GL library" >&2; exit 1; }
+fi
 "$cargo" build --locked --release --no-default-features --features vulkan-probe --examples
 for mode in --no-default-features --all-features; do
     "$cargo" rustdoc --locked --lib "$mode" -- -D warnings -D missing-docs

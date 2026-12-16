@@ -51,7 +51,7 @@ pub struct Frame<'a> {
     pub buffer_scale: f32,
     /// True once when Space was pressed since the previous redraw.
     pub space_pressed: bool,
-    /// Name of the backend presenting this frame.
+    /// Name of the Vulkan device presenting this frame.
     pub renderer: &'a CStr,
     /// Pointer and keyboard events dispatched before this redraw, in
     /// arrival order. The slice is drained from the window queue, so each

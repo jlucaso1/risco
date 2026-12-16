@@ -317,7 +317,7 @@ struct State {
 /// never round a positive dimension down to zero. Non-positive
 /// dimensions and a zero scale pass through unchanged. A product
 /// beyond `i32::MAX` returns zero instead. Zero is not a usable size,
-/// so both backends reject it with `InvalidWindow` before allocating,
+/// so the renderer rejects it with `InvalidWindow` before allocating,
 /// rather than presenting a buffer whose size is not the logical size
 /// times the integer scale.
 fn pixel_dimension(logical: i32, scale120: u64) -> i32 {
@@ -579,7 +579,7 @@ impl State {
 
 /// Binds pointer and keyboard objects for the reported seat capabilities.
 /// The keyboard binding and the Space and Escape key actions are common to
-/// both builds. Pointer binding and the focus loss handling for a removed
+/// both feature builds. Pointer binding and the focus loss handling for a removed
 /// capability exist only with the `input` feature.
 ///
 /// # Safety
@@ -686,8 +686,8 @@ unsafe fn pointer_event(s: &State, op: u32, args: *const Argument) {
 }
 
 /// Handles one `wl_keyboard` event. Keymap file descriptors are closed in
-/// both builds. Escape closes and Space sets the legacy flag in both
-/// builds. Focus tracking, enter seeding and queued key events exist only
+/// both feature builds. Escape closes and Space sets the legacy flag in both
+/// feature builds. Focus tracking, enter seeding and queued key events exist only
 /// with the `input` feature.
 ///
 /// # Safety
@@ -1145,7 +1145,7 @@ impl Connection {
         Ok(())
     }
 
-    /// Buffer size in pixels. Both backends draw and present at this
+    /// Buffer size in pixels. The renderer draws and presents at this
     /// size. At scale 1 it equals the logical size. A dimension is 0
     /// when the logical size times the scale does not fit, and
     /// presentation then fails with `InvalidWindow`.
@@ -1180,7 +1180,7 @@ impl Connection {
         }
         #[cfg(feature = "input")]
         s.sync_input_dirty();
-        // An outstanding frame callback keeps the throttle in both builds.
+        // An outstanding frame callback keeps the throttle in both feature builds.
         // Queued input sets dirty like a configure, so it waits for that
         // callback instead of forcing a redraw.
         if !s.callback.get().is_null() || !(s.space.get() || s.dirty.get()) {

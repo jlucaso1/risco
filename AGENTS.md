@@ -36,6 +36,6 @@ forge test --locked --release --all-targets --all-features
 - For performance changes, run the [instruction and allocation checks](README.md#drawing-budgets). For rotation changes, also run the [independent LLVM comparison](README.md#compare-cpu-rotation). Report any checks you could not run and why.
 - Compare identical inputs and outputs before measuring speed. Use the same build profile, device, driver, frame count and warmup. Alternate the order of runs. Report native CPU time alongside instructions, allocation counts, memory and release bytes. Distinguish submission throughput from display FPS.
 - On Windows machines without the Vulkan loader DLL, run the CPU-safe tests and build all targets so the full Windows code still compiles and links. Do not silently drop that coverage.
-- Keep existing budgets meaningful. Investigate a failing limit before changing it. Explain any revised limit with measurements, including the cost to other workloads. Reject optimizations that change output or hide a regression in startup, memory or another backend.
+- Keep existing budgets meaningful. Investigate a failing limit before changing it. Explain any revised limit with measurements, including the cost to other workloads. Reject optimizations that change output or hide a regression in startup or memory.
 
 Write code, documentation and commit titles in English. Follow the recent Git history. Use one concise imperative title without trailers.

@@ -4,6 +4,8 @@ Risco is a small Rust drawing library for Linux and Windows games and applicatio
 
 Risco uses no third-party Rust crates. The renderer uses the native window system of the target platform and the system Vulkan loader, `libvulkan` on Linux and `vulkan-1.dll` on Windows. On Linux the window is Wayland with xdg-shell and the system `wayland-client` library, presented through a direct Vulkan Wayland surface. On Windows the window is Win32, presented through a direct Vulkan Win32 surface. Prism prints the renderer name. The default feature is `window`, and it selects Vulkan with no separate backend choice. The older `wayland` and `vulkan` features remain as aliases for `window`.
 
+Migrating from a release with the OpenGL backend: windowed builds now need the system Vulkan loader (`libvulkan` on Linux, `vulkan-1.dll` on Windows), the `Error` variants `EglUnavailable`, `UnsupportedProfile`, `ContextCreation` and `DrawFailed` were removed, and `tools/compact.sh` takes no backend argument and always writes to `target/compact/`.
+
 ## Windows x64
 
 Build on Windows with the Rust MSVC or GNU toolchain. The renderer uses Win32 and loads `vulkan-1.dll` at startup. Install a GPU driver that provides Vulkan. Risco uses the Windows 10 per-monitor DPI APIs. Running a windowed build needs the loader on the machine, while the CPU-only builds and tests need neither it nor FreeType.
@@ -59,7 +61,7 @@ forge run --locked --release --example prism
 forge run --locked --release --example panel
 ```
 
-Both builds use the same scene, camera and platform event loop. The Vulkan renderer targets 64-bit Linux with a graphics queue that can present to Wayland and 64-bit Windows with a graphics queue that can present to a Win32 window through `VK_KHR_win32_surface`. It selects the first compatible device in loader order. It needs a UNORM surface format, D16 depth and coherent host-visible memory for vertex uploads. The renderer prefers mailbox presentation with one image above the surface minimum when available. FIFO is the fallback. The compositor schedules animation through frame callbacks.
+Both examples run on the same platform event loop, with different scenes. The Vulkan renderer targets 64-bit Linux with a graphics queue that can present to Wayland and 64-bit Windows with a graphics queue that can present to a Win32 window through `VK_KHR_win32_surface`. It selects the first compatible device in loader order. It needs a UNORM surface format, D16 depth and coherent host-visible memory for vertex uploads. The renderer prefers mailbox presentation with one image above the surface minimum when available. FIFO is the fallback. The compositor schedules animation through frame callbacks.
 
 Each swapchain image owns a mapped vertex buffer, a command buffer and synchronization objects. Risco uploads a retained batch in full the first time each image uses it, or when the buffer or batch offset changes. Each image tracks the revision it received. Risco skips unchanged batches and keeps the last two distinct edit ranges. It combines overlapping ranges and copies distant edits separately. An image that misses more history gets a full upload.
 
@@ -458,7 +460,7 @@ Run the same checks locally with Forge, Bash and jq.
 ./tools/ci.sh
 ```
 
-The script reads the Cargo feature graph. Linux checks the bare library, CPU features, the default window build, the older `vulkan` alias invocation and all features. Windows runs the CPU-safe tests without the Vulkan loader and FreeType DLLs and builds all targets with every feature, linking the import stubs without loading them. Cargo discovers examples through `--all-targets`. Declare their `required-features` in `Cargo.toml`. If a new feature needs a separate native runtime, update the exclusions in the script.
+The script reads the Cargo feature graph. Linux checks the bare library, CPU features and the default window build, builds the older `vulkan` and `wayland` aliases without default features, and checks all features. Windows runs the CPU-safe tests without the Vulkan loader and FreeType DLLs and builds all targets with every feature, linking the import stubs without loading them. Cargo discovers examples through `--all-targets`. Declare their `required-features` in `Cargo.toml`. If a new feature needs a separate native runtime, update the exclusions in the script.
 
 The window builds use this guide for doctests. Window examples compile with `no_run`. Run the GPU and instruction checks below separately on a machine with the required hardware.
 
@@ -495,7 +497,6 @@ Run the GPU tests in a Wayland session on Linux. They cover the callback loop an
 
 ```sh
 forge test --locked --release --lib -- --ignored --test-threads=1
-forge test --locked --release --lib --features vulkan -- --ignored --test-threads=1
 forge test --locked --release --lib --all-features platform::checks -- --ignored --test-threads=1
 ```
 

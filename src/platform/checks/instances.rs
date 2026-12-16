@@ -16,8 +16,7 @@ pub(super) fn calls(count: usize) -> usize {
 #[ignore = "requires Wayland and GPU readback"]
 fn instance_ranges_survive_growth_reordering_and_reuse() -> DrawResult {
     Connection::with_window(c"Instance ranges", [256, 256], |window| {
-        let gpu = Gpu::open(window)?;
-        let mut gpu = gpu;
+        let mut gpu = Gpu::open(window)?;
         let red = tile([252, 48, 66, 160])?;
         let green = tile([46, 224, 134, 255])?;
         let camera = Camera::new(4., 0.)?;
