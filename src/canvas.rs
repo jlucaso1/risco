@@ -150,7 +150,6 @@ impl Transform2D {
             translation: self.apply(local.translation),
         }
     }
-
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
