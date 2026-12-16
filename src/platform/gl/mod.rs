@@ -2,6 +2,8 @@
 
 #[cfg(target_os = "linux")]
 mod egl;
+#[cfg(feature = "instancing")]
+mod instances;
 #[cfg(target_os = "linux")]
 use egl::Context;
 #[cfg(target_os = "windows")]
@@ -100,7 +102,7 @@ const UNSIGNED_BYTE: u32 = 0x1401;
 #[cfg(feature = "mesh3d")]
 const UNSIGNED_INT: u32 = 0x1405;
 const TRIANGLES: u32 = 4;
-#[cfg(any(feature = "textures", test, debug_assertions))]
+#[cfg(any(feature = "textures", feature = "instancing", test, debug_assertions))]
 const GL_CONTEXT_LOST: u32 = 0x0507;
 const PROJECTION: u32 = 0x1701;
 const MODELVIEW: u32 = 0x1700;
@@ -168,6 +170,8 @@ enum View {
 pub(super) struct Gpu<'a> {
     connection: &'a Connection,
     ctx: Context,
+    #[cfg(feature = "instancing")]
+    instances: instances::Instances,
     size: Cell<[i32; 2]>,
     #[cfg(test)]
     fail_next: Cell<Option<Error>>,
@@ -179,7 +183,7 @@ pub(super) struct Gpu<'a> {
     max_texture: i32,
 }
 
-#[cfg(any(feature = "textures", test, debug_assertions))]
+#[cfg(any(feature = "textures", feature = "instancing", test, debug_assertions))]
 fn gl_failure(code: u32) -> Error {
     if code == GL_CONTEXT_LOST {
         Error::DeviceLost
@@ -204,6 +208,8 @@ impl<'a> Gpu<'a> {
         let gpu = Self {
             connection,
             ctx,
+            #[cfg(feature = "instancing")]
+            instances: instances::Instances::default(),
             size: Cell::new(size),
             #[cfg(test)]
             fail_next: Cell::new(None),
@@ -250,6 +256,11 @@ impl<'a> Gpu<'a> {
         self.ctx.make_current()
     }
 
+    #[cfg(all(test, feature = "instancing"))]
+    pub(super) fn instancing_active(&self) -> bool {
+        self.instances.active()
+    }
+
     pub fn renderer(&self) -> &CStr {
         if self.make_current().is_err() {
             return c"unknown";
@@ -276,7 +287,7 @@ impl<'a> Gpu<'a> {
         self.make_current()?;
         unsafe {
             if self.size.get() != [w, h] {
-                self.ctx.resize(w, h);
+                self.ctx.resize(w, h)?;
                 glViewport(0, 0, w, h);
                 orthographic(w, h);
                 self.size.set([w, h]);
@@ -309,7 +320,16 @@ impl<'a> Gpu<'a> {
                         let view = view
                             .copied()
                             .map_or(View::Camera(scene.camera), View::Explicit);
-                        self.world_pass(view, w, h, |_| submit_indexed(mesh, instances))?
+                        self.world_pass(view, w, h, |_| {
+                            #[cfg(feature = "instancing")]
+                            {
+                                self.instances.draw(&self.ctx, mesh, instances)
+                            }
+                            #[cfg(not(feature = "instancing"))]
+                            {
+                                submit_indexed(mesh, instances)
+                            }
+                        })?
                     }
                     #[cfg(feature = "textures")]
                     Layer::TexturedWorld(batch) if !batch.vertices().is_empty() => self

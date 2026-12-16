@@ -529,6 +529,8 @@ fn animation_uses_callbacks_and_propagates_paint_errors() {
 #[cfg(feature = "vulkan")]
 mod bindings;
 mod grid;
+#[cfg(feature = "mesh3d")]
+mod instances;
 
 #[cfg(feature = "vulkan")]
 #[test]
@@ -853,7 +855,10 @@ fn indexed_world_matches_expanded_world() -> DrawResult {
         let indexed_pixels = gpu.render_pixels(&indexed)?;
         assert_eq!(
             DRAWS.take(),
-            (instances.len(), instances.len() * indices.len())
+            (
+                instances::calls(instances.len()),
+                instances.len() * indices.len()
+            )
         );
         window.request_frame()?;
         let expanded_pixels = gpu.render_pixels(&expanded)?;
@@ -1076,12 +1081,15 @@ fn indexed_world_with_explicit_view_matches_expanded() -> DrawResult {
         let mixed_pixels = gpu.render_pixels(&mixed)?;
         assert_eq!(
             DRAWS.take(),
-            (1 + 2 * instances.len(), 3 * instances.len() * indices.len())
+            (
+                1 + 2 * instances::calls(instances.len()),
+                3 * instances.len() * indices.len()
+            )
         );
-        // One vertex buffer switch to the mesh buffer, one pipeline
-        // bind for the whole recording, one push per custom draw.
         #[cfg(feature = "vulkan")]
-        assert_eq!(BINDS.take(), [2, 1, 5]);
+        {
+            assert_eq!(BINDS.take(), [2, 1, 5]);
+        }
         window.request_frame()?;
         let expected_pixels = gpu.render_pixels(&expected_mixed)?;
         let same = mixed_pixels

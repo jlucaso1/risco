@@ -545,12 +545,12 @@ pub enum Layer<'a> {
     /// the composition camera. The projection matches `World`.
     #[cfg(feature = "mesh3d")]
     WorldView(&'a Batch, &'a Transform3D),
-    /// Checked indexed mesh drawn once per instance transform in
+    /// Checked indexed mesh repeated for each transform in
     /// world space. `None` uses the composition camera view. `Some`
     /// supplies an explicit view like `WorldView`, so indexed
     /// geometry can share a rig with plain batches in one frame.
-    /// Each instance submits one indexed draw with its transform
-    /// applied on the GPU. An empty instance slice or index list
+    /// The optional `instancing` feature groups large instance slices
+    /// into one indexed GPU draw. An empty instance slice or index list
     /// draws nothing. Instances keep slice order.
     #[cfg(feature = "mesh3d")]
     IndexedWorld(&'a Mesh, &'a [Transform3D], Option<&'a Transform3D>),

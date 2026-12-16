@@ -173,11 +173,12 @@ impl Context {
         Ok(())
     }
 
-    pub(super) fn resize(&self, w: i32, h: i32) {
+    pub(super) fn resize(&self, w: i32, h: i32) -> DrawResult {
         // SAFETY: window came from wl_egl_window_create in create.
         unsafe {
             wl_egl_window_resize(self.window, w, h, 0, 0);
         }
+        Ok(())
     }
 
     pub(super) fn apply_blend(&self, src_rgb: u32, dst_rgb: u32, src_alpha: u32, dst_alpha: u32) {

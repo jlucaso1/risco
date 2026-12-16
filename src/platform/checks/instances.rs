@@ -1,0 +1,201 @@
+use super::{Connection, DRAWS, Gpu};
+use crate::{
+    Batch, Camera, Composition, DrawResult, Event, Layer, Mesh, Transform3D as Matrix, Vertex,
+};
+
+fn tile(color: [u8; 4]) -> DrawResult<Mesh> {
+    let corners = [[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]];
+    Mesh::new(&corners.map(|p| Vertex::new(p, color)), &[0, 1, 2, 2, 3, 0])
+}
+
+pub(super) fn calls(count: usize) -> usize {
+    let threshold = if cfg!(feature = "vulkan") { 256 } else { 32 };
+    if cfg!(feature = "instancing") && count >= threshold {
+        1
+    } else {
+        count
+    }
+}
+
+#[test]
+#[ignore = "requires Wayland and GPU readback"]
+fn instance_ranges_survive_growth_reordering_and_reuse() -> DrawResult {
+    Connection::with_window(c"Instance ranges", [256, 256], |window| {
+        let gpu = Gpu::open(window)?;
+        #[cfg(feature = "vulkan")]
+        let mut gpu = gpu;
+        let red = tile([252, 48, 66, 160])?;
+        let green = tile([46, 224, 134, 255])?;
+        let camera = Camera::new(4., 0.)?;
+        let shifted = camera.view() * Matrix::translation([0.25, 0., 0.]);
+        let clear = [4, 9, 16, 255];
+        let mut overlay = Batch::default();
+        overlay.rect(20., 30., 14., 8., [80, 136, 229, 160])?;
+        let mut expanded = Batch::default();
+        let mut markers = Batch::default();
+        let mut grid = Vec::with_capacity(4096);
+        // At z=0 the projection maps 1/64 unit to one pixel. The translation
+        // changes on consecutive equal counts without moving the source slice.
+        for (phase, n) in [
+            0, 1, 2, 31, 32, 48, 48, 255, 256, 257, 4096, 4096, 7, 1, 0, 128, 3, 3,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            grid.clear();
+            for i in 0..n {
+                let x = (i % 64) as f32 * 4. + 1. + (phase % 2) as f32;
+                let y = (i / 64) as f32 * 4. + 2.;
+                grid.push(
+                    Matrix::translation([x / 64. - 2., y / 64. - 2., 0.])
+                        * Matrix::scale([1. / 64.; 3]),
+                );
+            }
+            let marker = |x| Matrix::translation([x, 0., 1.]) * Matrix::scale([0.1875; 3]);
+            let mut fixed = [marker(100.); 256];
+            fixed[..3].copy_from_slice(&[marker(-1.), marker(0.), marker(1.)]);
+            let (a, b) = if phase % 3 == 0 {
+                (&green, &red)
+            } else {
+                (&red, &green)
+            };
+            let indexed = Composition {
+                camera,
+                clear,
+                layers: [
+                    Layer::IndexedWorld(a, &grid, None),
+                    Layer::Flat(&overlay),
+                    Layer::IndexedWorld(b, &fixed, Some(&shifted)),
+                ],
+            };
+            #[cfg(feature = "vulkan")]
+            if phase == 8 {
+                gpu.invalidate();
+            }
+            DRAWS.take();
+            window.request_frame()?;
+            let got = gpu.render_pixels(&indexed)?;
+            #[cfg(all(feature = "instancing", not(feature = "vulkan")))]
+            if n >= 256 {
+                assert!(gpu.instancing_active());
+            }
+            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            assert_eq!(
+                DRAWS.take(),
+                (calls(n) + 1 + calls(fixed.len()), 6 * (n + 1 + fixed.len())),
+                "phase {phase}"
+            );
+            expanded.clear();
+            markers.clear();
+            expanded.mesh_instances(a, &grid)?;
+            markers.mesh_instances(b, &fixed)?;
+            let reference = Composition {
+                camera,
+                clear,
+                layers: [
+                    Layer::World(&expanded),
+                    Layer::Flat(&overlay),
+                    Layer::WorldView(&markers, &shifted),
+                ],
+            };
+            window.request_frame()?;
+            let wanted = gpu.render_pixels(&reference)?;
+            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            assert_eq!(got.len(), wanted.len());
+            let diff = got
+                .iter()
+                .zip(&wanted)
+                .position(|(&x, &y)| x.abs_diff(y) > 1);
+            assert_eq!(diff, None, "phase {phase}, {n} instances");
+            assert!(
+                wanted
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|p| p[0] > 120 || p[1] > 120)
+            );
+        }
+        Ok(())
+    })
+}
+
+#[cfg(feature = "textures")]
+#[test]
+#[ignore = "requires Wayland and GPU readback"]
+fn mixed_instances_preserve_depth_blending_and_texture_bindings() -> DrawResult {
+    use crate::{Image, Rect, TexturedBatch};
+    Connection::with_window(c"Instance overlap", [256, 256], |window| {
+        let mut gpu = Gpu::open(window)?;
+        let texture = gpu.create_texture(&Image::new(1, 1, &[237, 95, 50, 255])?)?;
+        let mut overlay = TexturedBatch::default();
+        overlay.draw_image(texture, Rect::new(80., 70., 88., 84.), [255, 255, 255, 128])?;
+        let camera = Camera::new(4., 0.)?;
+        let clear = [11, 32, 43, 255];
+        let mut expanded = Batch::default();
+        let mut foreground = Batch::default();
+        let vertex = |x, y, r| Vertex::new([x, y, 0.], [r, 64, 255 - r, 144]);
+        let gradient = Mesh::new(
+            &[
+                vertex(-1., -1., 0),
+                vertex(1., -1., 255),
+                vertex(1., 1., 255),
+                vertex(-1., 1., 0),
+            ],
+            &[0, 1, 2, 2, 3, 0],
+        )?;
+        let front = tile([97, 230, 201, 192])?;
+        let model = |x, z| Matrix::translation([x, 0., z]) * Matrix::scale([0.5, 0.75, 1.]);
+        let near = [model(0., 2.)];
+        foreground.mesh_instances(&front, &near)?;
+        let mut transforms = [model(100., 0.); 256];
+        transforms[..3].copy_from_slice(&[model(-0.25, 0.), model(0.25, 0.), model(0., 1.)]);
+        let mut previous = None;
+        for _ in 0..3 {
+            let plan = Composition {
+                clear,
+                camera,
+                layers: [
+                    Layer::IndexedWorld(&gradient, &transforms, None),
+                    Layer::TexturedFlat(&overlay),
+                    Layer::IndexedWorld(&front, &near, None),
+                    Layer::TexturedFlat(&overlay),
+                ],
+            };
+            window.request_frame()?;
+            let pixels = gpu.render_pixels(&plan)?;
+            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            expanded.clear();
+            expanded.mesh_instances(&gradient, &transforms)?;
+            let reference = Composition {
+                clear,
+                camera,
+                layers: [
+                    Layer::World(&expanded),
+                    Layer::TexturedFlat(&overlay),
+                    Layer::World(&foreground),
+                    Layer::TexturedFlat(&overlay),
+                ],
+            };
+            window.request_frame()?;
+            let expected = gpu.render_pixels(&reference)?;
+            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            assert_eq!(pixels.len(), expected.len());
+            assert!(
+                pixels
+                    .iter()
+                    .zip(expected)
+                    .all(|(&p, q)| p.abs_diff(q) <= 1)
+            );
+            if let Some(last) = previous.replace(pixels) {
+                assert_ne!(
+                    previous.as_deref(),
+                    Some(last.as_slice()),
+                    "depth order should change the image"
+                );
+            }
+            transforms[..3].rotate_left(1);
+        }
+        gpu.destroy_texture(texture)?;
+        Ok(())
+    })
+}

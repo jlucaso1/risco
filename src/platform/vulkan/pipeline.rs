@@ -65,6 +65,8 @@ pub(super) struct Pipelines {
     pub layout: vk::PipelineLayout,
     pub flat: vk::Pipeline,
     pub world: vk::Pipeline,
+    #[cfg(feature = "instancing")]
+    pub instanced: vk::Pipeline,
     #[cfg(feature = "textures")]
     pub tex_layout: vk::PipelineLayout,
     #[cfg(feature = "textures")]
@@ -115,21 +117,25 @@ impl Pipelines {
                 ..Default::default()
             },
         ];
+        let binding = [vk::VertexInputBindingDescription {
+            stride: size_of::<Vertex>() as u32,
+            ..Default::default()
+        }];
         pipelines.flat = pipelines.build(
             &stages,
             extent,
             false,
             pipelines.layout,
+            &binding,
             &attributes,
-            size_of::<Vertex>() as u32,
         )?;
         pipelines.world = pipelines.build(
             &stages,
             extent,
             true,
             pipelines.layout,
+            &binding,
             &attributes,
-            size_of::<Vertex>() as u32,
         )?;
         #[cfg(feature = "textures")]
         {
@@ -169,24 +175,72 @@ impl Pipelines {
                     ..Default::default()
                 },
             ];
+            let binding = [vk::VertexInputBindingDescription {
+                stride: size_of::<TexturedVertex>() as u32,
+                ..Default::default()
+            }];
             pipelines.tex_flat = pipelines.build(
                 &stages,
                 extent,
                 false,
                 pipelines.tex_layout,
+                &binding,
                 &attributes,
-                size_of::<TexturedVertex>() as u32,
             )?;
             pipelines.tex_world = pipelines.build(
                 &stages,
                 extent,
                 true,
                 pipelines.tex_layout,
+                &binding,
                 &attributes,
-                size_of::<TexturedVertex>() as u32,
             )?;
         }
         Ok(pipelines)
+    }
+
+    #[cfg(feature = "instancing")]
+    pub(super) fn ensure_instanced(&mut self, extent: vk::Extent2D) -> Result<vk::Pipeline> {
+        if !self.instanced.0.is_null() {
+            return Ok(self.instanced);
+        }
+        let vertex = Shader::new(self.device, include_bytes!("scene_instanced.vert.spv"))?;
+        let fragment = Shader::new(self.device, include_bytes!("scene.frag.spv"))?;
+        let stages = [
+            vertex.stage(vk::SHADER_STAGE_VERTEX_BIT),
+            fragment.stage(vk::SHADER_STAGE_FRAGMENT_BIT),
+        ];
+        let bindings = [
+            vk::VertexInputBindingDescription {
+                stride: size_of::<Vertex>() as u32,
+                ..Default::default()
+            },
+            vk::VertexInputBindingDescription {
+                binding: 1,
+                stride: size_of::<Matrix>() as u32,
+                input_rate: vk::VERTEX_INPUT_RATE_INSTANCE,
+            },
+        ];
+        let mut attributes = [vk::VertexInputAttributeDescription {
+            format: vk::FORMAT_R32G32B32_SFLOAT,
+            ..Default::default()
+        }; 6];
+        attributes[1] = vk::VertexInputAttributeDescription {
+            location: 1,
+            offset: std::mem::offset_of!(Vertex, color) as u32,
+            format: vk::FORMAT_R8G8B8A8_UNORM,
+            ..Default::default()
+        };
+        for (i, attribute) in attributes[2..].iter_mut().enumerate() {
+            *attribute = vk::VertexInputAttributeDescription {
+                location: 2 + i as u32,
+                binding: 1,
+                format: vk::FORMAT_R32G32B32A32_SFLOAT,
+                offset: (i * 16) as u32,
+            };
+        }
+        self.instanced = self.build(&stages, extent, true, self.layout, &bindings, &attributes)?;
+        Ok(self.instanced)
     }
 
     fn build(
@@ -195,16 +249,12 @@ impl Pipelines {
         extent: vk::Extent2D,
         world: bool,
         layout: vk::PipelineLayout,
+        bindings: &[vk::VertexInputBindingDescription],
         attributes: &[vk::VertexInputAttributeDescription],
-        stride: u32,
     ) -> Result<vk::Pipeline> {
-        let binding = vk::VertexInputBindingDescription {
-            stride,
-            ..Default::default()
-        };
         let input = vk::PipelineVertexInputStateCreateInfo {
-            vertex_binding_description_count: 1,
-            p_vertex_binding_descriptions: &binding,
+            vertex_binding_description_count: bindings.len() as u32,
+            p_vertex_binding_descriptions: bindings.as_ptr(),
             vertex_attribute_description_count: attributes.len() as u32,
             p_vertex_attribute_descriptions: attributes.as_ptr(),
             ..Default::default()
@@ -286,6 +336,10 @@ impl Drop for Pipelines {
             return;
         }
         unsafe {
+            #[cfg(feature = "instancing")]
+            if !self.instanced.0.is_null() {
+                vk::destroy_pipeline(self.device, self.instanced, null());
+            }
             vk::destroy_pipeline(self.device, self.world, null());
             vk::destroy_pipeline(self.device, self.flat, null());
             #[cfg(feature = "textures")]

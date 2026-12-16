@@ -1,7 +1,7 @@
 //! Opt-in 3D object transforms and checked indexed meshes.
 
 use crate::{DrawResult, Error, Vertex};
-#[cfg(any(feature = "vulkan", test))]
+#[cfg(any(feature = "vulkan", feature = "instancing", test))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A 4 by 4 affine transform stored in column-major order.
@@ -11,10 +11,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Call [`Transform3D::validate`] on values from input or storage.
 /// Presenting a world layer that uses a transform validates it in
 /// both backends.
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transform3D {
     columns: [[f32; 4]; 4],
 }
+
+// The GL instance stream reads four contiguous float columns directly.
+const _: () = {
+    assert!(size_of::<Transform3D>() == 64);
+    assert!(align_of::<Transform3D>() == align_of::<f32>());
+};
 
 impl Transform3D {
     /// The identity transform.
@@ -205,13 +212,13 @@ pub(crate) fn checked_expansion(instances: usize, indices: usize) -> DrawResult<
         .ok_or(Error::CapacityOverflow)
 }
 
-#[cfg(any(feature = "vulkan", test))]
+#[cfg(any(feature = "vulkan", feature = "instancing", test))]
 static NEXT_MESH: AtomicU64 = AtomicU64::new(1);
 
 /// Mint the next mesh id. Zero stays reserved for "no mesh", and
 /// exhaustion returns `CapacityOverflow` without wrapping the
 /// counter, so ids can never repeat or become zero.
-#[cfg(any(feature = "vulkan", test))]
+#[cfg(any(feature = "vulkan", feature = "instancing", test))]
 fn next_mesh_id(counter: &AtomicU64) -> DrawResult<u64> {
     counter
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
@@ -224,8 +231,8 @@ fn next_mesh_id(counter: &AtomicU64) -> DrawResult<u64> {
 /// copy. Later draws through a mesh allocate nothing.
 #[derive(Debug)]
 pub struct Mesh {
-    // Only the Vulkan upload cache and tests read mesh identity.
-    #[cfg(any(feature = "vulkan", test))]
+    // Cached GPU buffers use identity rather than the address of a movable mesh.
+    #[cfg(any(feature = "vulkan", feature = "instancing", test))]
     id: u64,
     vertices: Vec<Vertex>,
     indices: Vec<u32>,
@@ -250,7 +257,7 @@ impl Mesh {
         if vertices.len() > u32::MAX as usize || indices.len() > i32::MAX as usize {
             return Err(Error::CapacityOverflow);
         }
-        #[cfg(any(feature = "vulkan", test))]
+        #[cfg(any(feature = "vulkan", feature = "instancing", test))]
         let id = next_mesh_id(&NEXT_MESH)?;
         let mut owned_vertices = Vec::new();
         owned_vertices
@@ -263,7 +270,7 @@ impl Mesh {
             .map_err(|_| Error::OutOfMemory)?;
         owned_indices.extend_from_slice(indices);
         Ok(Self {
-            #[cfg(any(feature = "vulkan", test))]
+            #[cfg(any(feature = "vulkan", feature = "instancing", test))]
             id,
             vertices: owned_vertices,
             indices: owned_indices,
@@ -280,7 +287,7 @@ impl Mesh {
         &self.indices
     }
 
-    #[cfg(any(feature = "vulkan", test))]
+    #[cfg(any(feature = "vulkan", feature = "instancing", test))]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }

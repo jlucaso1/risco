@@ -361,7 +361,7 @@ impl<const N: usize> Chain<N> {
         let frame = &mut self.frames[index as usize];
         frame.prepare(
             ctx,
-            &self.pipes,
+            &mut self.pipes,
             self.extent,
             scene,
             uses_camera,

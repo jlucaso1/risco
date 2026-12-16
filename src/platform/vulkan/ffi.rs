@@ -1,4 +1,4 @@
-// Vulkan 1.4.363 header subset for the Linux x86-64 ABI. The size and alignment
+// Vulkan 1.4.363 header subset for the Linux and Windows x86-64 ABIs. The size and alignment
 // assertions come from libclang. Every field admits zero. Defaults also set sType.
 use std::ffi::{c_char, c_void};
 
@@ -70,6 +70,8 @@ pub const FORMAT_FEATURE_TRANSFER_DST_BIT: u32 = 0x8000;
 pub const IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT: u32 = 32;
 pub const FORMAT_D16_UNORM: u32 = 124;
 pub const FORMAT_R32G32B32_SFLOAT: u32 = 106;
+#[cfg(feature = "instancing")]
+pub const FORMAT_R32G32B32A32_SFLOAT: u32 = 109;
 #[cfg(feature = "textures")]
 pub const FORMAT_R32G32_SFLOAT: u32 = 103;
 pub const IMAGE_LAYOUT_UNDEFINED: u32 = 0;
@@ -127,6 +129,8 @@ pub const BUFFER_USAGE_VERTEX_BUFFER_BIT: u32 = 128;
 pub const BUFFER_USAGE_INDEX_BUFFER_BIT: u32 = 64;
 #[cfg(feature = "mesh3d")]
 pub const INDEX_TYPE_UINT32: u32 = 1;
+#[cfg(feature = "instancing")]
+pub const VERTEX_INPUT_RATE_INSTANCE: u32 = 1;
 #[cfg(test)]
 pub const BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 2;
 pub const FENCE_CREATE_SIGNALED_BIT: u32 = 1;

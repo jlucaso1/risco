@@ -11,7 +11,7 @@ elif [[ $# != 0 ]]; then
     exit 2
 fi
 
-for shader in scene.vert scene.frag texture.vert texture.frag; do
+for shader in scene.vert scene.frag scene_instanced.vert texture.vert texture.frag; do
     # Compiler versions can emit different valid SPIR-V for the same GLSL.
     if [[ $out != . ]]; then
         spirv-val --target-env vulkan1.0 "$shader.spv"
