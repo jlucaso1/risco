@@ -494,13 +494,20 @@ impl Offscreen {
         // Stepping keeps byte-identical output only under this guard,
         // and only on rows wide enough to repay the per-row direct
         // initialization at each row start. The ratio keeps each direct
-        // f64 weight within about 2^-38 of the exact barycentric
-        // weight. Stepped edge values then stay within span_prod *
-        // 2^-40 of the direct values for the 128 steps before each
-        // resync, so a stepped weight outside that band has the same
-        // sign as the direct weight. Pixels inside that band recompute
-        // from the direct edge functions. The fixed-point blend in
-        // rasterize_stepped carries its own error band and fallback.
+        // f64 weight within about 2^-26 of the exact barycentric
+        // weight: edge products stay under span_prod, so their few
+        // roundings move a weight by about span_prod * 2^-50 before
+        // the division by area. The stepped source then drifts from
+        // the direct source by under 2^-19 of full scale over the 128
+        // steps before each resync, inside the fixed-point blend's
+        // half-step fallback band in rasterize_stepped. Stepped edge
+        // values stay within span_prod * 2^-40 of the direct values
+        // over the same run, so a stepped weight outside that band
+        // has the same sign as the direct weight, and pixels inside
+        // the band recompute from the direct edge functions. Only
+        // triangles thinner than one part in 2^24 of their box, or
+        // narrower than the row initialization repays, keep the
+        // per-pixel scan below.
         let span_prod = (max_x - min_x + 1.) * (max_y - min_y + 1.);
         let span = ThinSpan {
             tri: [*v0, *v1, *v2],
@@ -520,7 +527,7 @@ impl Offscreen {
         // thin gates keep them on the full row.
         if uniform.is_none()
             && uniform_color.is_none()
-            && area * 4096. >= span_prod
+            && area * 16_777_216. >= span_prod
             && x_end - x_start >= 8
         {
             let info = SteppedSpan {
@@ -725,10 +732,10 @@ impl Offscreen {
         // half step recompute through the direct f64 path, which
         // keeps every stored byte identical to that path. The area
         // guard bounds each barycentric weight at a bounding-box
-        // pixel by about 4096, so extrapolated sources and steps
-        // stay far inside i64 even outside the triangle; the blend
-        // product only runs on covered pixels, where the source is
-        // in range.
+        // pixel by about 2^24, so extrapolated sources and steps
+        // stay under 2^49 in Q16, far inside i64 even outside the
+        // triangle; the blend product only runs on covered pixels,
+        // where the source is in range.
         let step_q = [
             (step_src[0] * 255. * 65536.).round() as i64,
             (step_src[1] * 255. * 65536.).round() as i64,
@@ -1934,7 +1941,7 @@ mod tests {
         let x_start = min_x.floor().clamp(0., f64::from(width)) as u32;
         let x_end = max_x.ceil().clamp(0., f64::from(width)) as u32;
         let _ = height;
-        x_end - x_start >= 8 && area.abs() * 4096. >= (max_x - min_x + 1.) * (max_y - min_y + 1.)
+        x_end - x_start >= 8 && area.abs() * 16_777_216. >= (max_x - min_x + 1.) * (max_y - min_y + 1.)
     }
 
     fn assert_stepped_matches_direct(
@@ -2092,7 +2099,7 @@ mod tests {
         let clipped_height = y_end - y_start;
         if uniform.is_none()
             && span.uniform_color.is_none()
-            && area * 4096. >= span_prod
+            && area * 16_777_216. >= span_prod
             && x_end - x_start >= 8
         {
             thin_stepped_eligible(&span, span_prod, clipped_height)
