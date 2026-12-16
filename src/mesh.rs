@@ -246,6 +246,11 @@ pub struct Mesh {
     // Cached GPU buffers use identity rather than the address of a movable mesh.
     #[cfg(any(feature = "window", test))]
     id: u64,
+    // Every vertex alpha is 255, checked once here because a mesh
+    // never changes after construction. The renderer draws such a
+    // mesh without blending, where source-over is the identity.
+    #[cfg(feature = "window")]
+    opaque: bool,
     vertices: Vec<Vertex>,
     indices: Vec<u32>,
 }
@@ -284,6 +289,8 @@ impl Mesh {
         Ok(Self {
             #[cfg(any(feature = "window", test))]
             id,
+            #[cfg(feature = "window")]
+            opaque: vertices.iter().all(|v| v.color[3] == 255),
             vertices: owned_vertices,
             indices: owned_indices,
         })
@@ -302,6 +309,11 @@ impl Mesh {
     #[cfg(any(feature = "window", test))]
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    #[cfg(feature = "window")]
+    pub(crate) fn opaque(&self) -> bool {
+        self.opaque
     }
 }
 

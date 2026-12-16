@@ -17,6 +17,11 @@ struct DrawKey<const N: usize> {
     #[cfg(feature = "mesh3d")]
     instance_counts: [u32; N],
     world: [bool; N],
+    // The layer draws only alpha-255 vertices, so its recording
+    // binds the blend-disabled world pipeline. Part of the key
+    // because an in-place alpha edit changes the pipeline without
+    // changing any count.
+    opaque: [bool; N],
     #[cfg(feature = "textures")]
     tex_counts: [u32; N],
     #[cfg(feature = "textures")]
@@ -145,6 +150,32 @@ fn drawing_mesh<'a>(layer: &crate::Layer<'a>) -> Option<&'a crate::Mesh> {
             Some(mesh)
         }
         _ => None,
+    }
+}
+
+/// Every vertex alpha is 255. Interpolated fragment alpha is then
+/// exactly one, where source-over writes the source unchanged.
+fn opaque(vertices: &[Vertex]) -> bool {
+    vertices.iter().all(|v| v.color[3] == 255)
+}
+
+/// Whether the layer's draw is proven opaque. Only world draws are
+/// checked: flat layers keep blending, and a textured draw's texel
+/// alpha is unknown, so neither is ever proven opaque. A batch is
+/// scanned on every prepare because appends and in-place edits can
+/// change any alpha between frames; the scan reads one byte per
+/// vertex and allocates nothing. A mixed batch falls back to the
+/// blending pipeline as a whole, preserving draw order and depth.
+fn layer_opaque(layer: &Layer<'_>) -> bool {
+    match layer {
+        Layer::World(batch) => !batch.vertices().is_empty() && opaque(batch.vertices()),
+        #[cfg(feature = "mesh3d")]
+        Layer::WorldView(batch, _) => !batch.vertices().is_empty() && opaque(batch.vertices()),
+        #[cfg(feature = "mesh3d")]
+        Layer::IndexedWorld(mesh, instances, _) => {
+            !instances.is_empty() && !mesh.indices().is_empty() && mesh.opaque()
+        }
+        _ => false,
     }
 }
 
@@ -690,7 +721,12 @@ impl<const N: usize> Frame<N> {
         }
         let total_instances = total_instances as usize;
         if total_instances != 0 {
-            pipes.ensure_instanced()?;
+            for layer in scene.layers.iter() {
+                if instance_run(layer).is_some() {
+                    let opaque = drawing_mesh(layer).is_some_and(|mesh| mesh.opaque());
+                    pipes.ensure_instanced(opaque)?;
+                }
+            }
             let bytes = total_instances
                 .checked_mul(size_of::<Matrix>())
                 .ok_or(Error::CapacityOverflow)?;
@@ -850,6 +886,7 @@ impl<const N: usize> Frame<N> {
                 Layer::TexturedWorld(_) => true,
                 _ => false,
             }),
+            opaque: scene.layers.map(|layer| layer_opaque(&layer)),
             clear: scene.clear,
             camera: if uses_camera {
                 [
@@ -868,6 +905,20 @@ impl<const N: usize> Frame<N> {
                     .map_or((0, 0), |batch| (batch.id(), batch.chunk_epoch()))
             }),
         };
+        // An opaque instanced run binds its own variant, ensured in
+        // prepare_indexed. Every other opaque draw binds the plain
+        // world variant.
+        #[cfg(feature = "mesh3d")]
+        let need_world_opaque = key
+            .opaque
+            .iter()
+            .zip(&instance_counts)
+            .any(|(&opaque, &run)| opaque && run == 0);
+        #[cfg(not(feature = "mesh3d"))]
+        let need_world_opaque = key.opaque.iter().any(|&opaque| opaque);
+        if need_world_opaque {
+            pipes.ensure_world_opaque()?;
+        }
         let record_needed = self.recorded != Some(key);
         // Only pushed matrices are baked into commands. Instanced draws
         // read fresh matrices from this image's mapping on every submission.
@@ -1029,8 +1080,16 @@ impl<const N: usize> Frame<N> {
                         mesh_ioff += mesh.indices().len() as u32;
                         let run = key.instance_counts[i];
                         if run != 0 {
+                            #[cfg(test)]
+                            if key.opaque[i] {
+                                crate::platform::checks::opaque_draw(1);
+                            }
                             binder.instanced(
-                                pipes.instanced,
+                                if key.opaque[i] {
+                                    pipes.instanced_opaque
+                                } else {
+                                    pipes.instanced
+                                },
                                 self.mesh_upload.handle,
                                 self.instance_upload.handle,
                             );
@@ -1055,10 +1114,18 @@ impl<const N: usize> Frame<N> {
                             Some(view) => pipeline::projected(size, view),
                             None => world,
                         };
+                        #[cfg(test)]
+                        if key.opaque[i] {
+                            crate::platform::checks::opaque_draw(instances.len());
+                        }
                         for instance in instances {
                             let matrix = pipeline::multiply(&view_matrix, &instance.columns());
                             binder.custom(
-                                pipes.world,
+                                if key.opaque[i] {
+                                    pipes.world_opaque
+                                } else {
+                                    pipes.world
+                                },
                                 pipes.layout,
                                 &matrix,
                                 self.mesh_upload.handle,
@@ -1080,7 +1147,13 @@ impl<const N: usize> Frame<N> {
                 if count == 0 {
                     continue;
                 }
-                let pipeline = if key.world[i] {
+                #[cfg(test)]
+                if key.opaque[i] {
+                    crate::platform::checks::opaque_draw(1);
+                }
+                let pipeline = if key.opaque[i] {
+                    pipes.world_opaque
+                } else if key.world[i] {
                     pipes.world
                 } else {
                     pipes.flat
@@ -1146,6 +1219,49 @@ mod scale;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_world_layers_with_full_alpha_are_opaque() {
+        let batch = |alpha: u8| {
+            let mut batch = Batch::default();
+            batch
+                .triangle([Vertex::new([0.; 3], [1, 2, 3, alpha]); 3])
+                .unwrap();
+            batch
+        };
+        let full = batch(255);
+        let partial = batch(254);
+        let empty = Batch::default();
+        assert!(layer_opaque(&Layer::World(&full)));
+        assert!(!layer_opaque(&Layer::World(&partial)));
+        assert!(!layer_opaque(&Layer::World(&empty)));
+        assert!(!layer_opaque(&Layer::Flat(&full)));
+        assert!(!layer_opaque(&Layer::Empty));
+        // A single translucent vertex anywhere keeps the batch on
+        // the blending pipeline.
+        let mut mixed = batch(255);
+        mixed
+            .triangle([Vertex::new([0.; 3], [1, 2, 3, 0]); 3])
+            .unwrap();
+        assert!(!layer_opaque(&Layer::World(&mixed)));
+        #[cfg(feature = "mesh3d")]
+        {
+            let view = crate::Transform3D::IDENTITY;
+            assert!(layer_opaque(&Layer::WorldView(&full, &view)));
+            assert!(!layer_opaque(&Layer::WorldView(&partial, &view)));
+            let mesh = crate::Mesh::new(&full.vertices()[..3], &[0, 1, 2]).unwrap();
+            assert!(mesh.opaque());
+            assert!(layer_opaque(&Layer::IndexedWorld(&mesh, &[view], None)));
+            assert!(!layer_opaque(&Layer::IndexedWorld(&mesh, &[], None)));
+            let translucent = crate::Mesh::new(&partial.vertices()[..3], &[0, 1, 2]).unwrap();
+            assert!(!translucent.opaque());
+            assert!(!layer_opaque(&Layer::IndexedWorld(
+                &translucent,
+                &[view],
+                None
+            )));
+        }
+    }
 
     #[test]
     fn each_image_catches_up_after_missing_edits_moves_and_rebuilds() {

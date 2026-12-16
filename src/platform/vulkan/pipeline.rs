@@ -58,6 +58,29 @@ pub(super) fn projected(size: [i32; 2], view: &crate::Transform3D) -> Matrix {
     multiply(&projection, &view.columns())
 }
 
+/// Depth and blend state for one pipeline variant. `OpaqueWorld`
+/// keeps the world depth test and write but disables blending, for
+/// draws whose fragments all have alpha one: source-over with a
+/// source alpha of one writes the source color and alpha unchanged,
+/// so skipping the blend is pixel-identical and avoids the
+/// framebuffer read-modify-write.
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Flat,
+    World,
+    OpaqueWorld,
+}
+
+impl State {
+    fn world(self) -> bool {
+        self != State::Flat
+    }
+
+    fn blend(self) -> bool {
+        self != State::OpaqueWorld
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Pipelines {
     device: vk::Device,
@@ -66,8 +89,13 @@ pub(super) struct Pipelines {
     pub layout: vk::PipelineLayout,
     pub flat: vk::Pipeline,
     pub world: vk::Pipeline,
+    // Built on first use, like the instanced pipelines, so scenes
+    // without an opaque world draw never pay for the variant.
+    pub world_opaque: vk::Pipeline,
     #[cfg(feature = "mesh3d")]
     pub instanced: vk::Pipeline,
+    #[cfg(feature = "mesh3d")]
+    pub instanced_opaque: vk::Pipeline,
     #[cfg(feature = "textures")]
     pub tex_layout: vk::PipelineLayout,
     #[cfg(feature = "textures")]
@@ -100,32 +128,8 @@ impl Pipelines {
         };
         pipelines.layout =
             create(|out| unsafe { vk::create_pipeline_layout(device, &info, null(), out) })?;
-        let vertex = Shader::new(device, include_bytes!("scene.vert.spv"))?;
-        let fragment = Shader::new(device, include_bytes!("scene.frag.spv"))?;
-        let stages = [
-            vertex.stage(vk::SHADER_STAGE_VERTEX_BIT),
-            fragment.stage(vk::SHADER_STAGE_FRAGMENT_BIT),
-        ];
-        let attributes = [
-            vk::VertexInputAttributeDescription {
-                format: vk::FORMAT_R32G32B32_SFLOAT,
-                ..Default::default()
-            },
-            vk::VertexInputAttributeDescription {
-                location: 1,
-                offset: std::mem::offset_of!(Vertex, color) as u32,
-                format: vk::FORMAT_R8G8B8A8_UNORM,
-                ..Default::default()
-            },
-        ];
-        let binding = [vk::VertexInputBindingDescription {
-            stride: size_of::<Vertex>() as u32,
-            ..Default::default()
-        }];
-        pipelines.flat =
-            pipelines.build(&stages, false, pipelines.layout, &binding, &attributes)?;
-        pipelines.world =
-            pipelines.build(&stages, true, pipelines.layout, &binding, &attributes)?;
+        pipelines.flat = pipelines.scene_pipeline(State::Flat)?;
+        pipelines.world = pipelines.scene_pipeline(State::World)?;
         #[cfg(feature = "textures")]
         {
             // The descriptor set layout lives in the texture store, not
@@ -168,18 +172,68 @@ impl Pipelines {
                 stride: size_of::<TexturedVertex>() as u32,
                 ..Default::default()
             }];
-            pipelines.tex_flat =
-                pipelines.build(&stages, false, pipelines.tex_layout, &binding, &attributes)?;
-            pipelines.tex_world =
-                pipelines.build(&stages, true, pipelines.tex_layout, &binding, &attributes)?;
+            // Textured draws always blend: the texel alpha is not
+            // known here, so a textured draw is never proven opaque.
+            pipelines.tex_flat = pipelines.build(
+                &stages,
+                State::Flat,
+                pipelines.tex_layout,
+                &binding,
+                &attributes,
+            )?;
+            pipelines.tex_world = pipelines.build(
+                &stages,
+                State::World,
+                pipelines.tex_layout,
+                &binding,
+                &attributes,
+            )?;
         }
         Ok(pipelines)
     }
 
+    pub(super) fn ensure_world_opaque(&mut self) -> Result<vk::Pipeline> {
+        if self.world_opaque.0.is_null() {
+            self.world_opaque = self.scene_pipeline(State::OpaqueWorld)?;
+        }
+        Ok(self.world_opaque)
+    }
+
+    fn scene_pipeline(&self, state: State) -> Result<vk::Pipeline> {
+        let vertex = Shader::new(self.device, include_bytes!("scene.vert.spv"))?;
+        let fragment = Shader::new(self.device, include_bytes!("scene.frag.spv"))?;
+        let stages = [
+            vertex.stage(vk::SHADER_STAGE_VERTEX_BIT),
+            fragment.stage(vk::SHADER_STAGE_FRAGMENT_BIT),
+        ];
+        let attributes = [
+            vk::VertexInputAttributeDescription {
+                format: vk::FORMAT_R32G32B32_SFLOAT,
+                ..Default::default()
+            },
+            vk::VertexInputAttributeDescription {
+                location: 1,
+                offset: std::mem::offset_of!(Vertex, color) as u32,
+                format: vk::FORMAT_R8G8B8A8_UNORM,
+                ..Default::default()
+            },
+        ];
+        let binding = [vk::VertexInputBindingDescription {
+            stride: size_of::<Vertex>() as u32,
+            ..Default::default()
+        }];
+        self.build(&stages, state, self.layout, &binding, &attributes)
+    }
+
     #[cfg(feature = "mesh3d")]
-    pub(super) fn ensure_instanced(&mut self) -> Result<vk::Pipeline> {
-        if !self.instanced.0.is_null() {
-            return Ok(self.instanced);
+    pub(super) fn ensure_instanced(&mut self, opaque: bool) -> Result<vk::Pipeline> {
+        let slot = if opaque {
+            &mut self.instanced_opaque
+        } else {
+            &mut self.instanced
+        };
+        if !slot.0.is_null() {
+            return Ok(*slot);
         }
         let vertex = Shader::new(self.device, include_bytes!("scene_instanced.vert.spv"))?;
         let fragment = Shader::new(self.device, include_bytes!("scene.frag.spv"))?;
@@ -216,14 +270,24 @@ impl Pipelines {
                 offset: (i * 16) as u32,
             };
         }
-        self.instanced = self.build(&stages, true, self.layout, &bindings, &attributes)?;
-        Ok(self.instanced)
+        let state = if opaque {
+            State::OpaqueWorld
+        } else {
+            State::World
+        };
+        let pipeline = self.build(&stages, state, self.layout, &bindings, &attributes)?;
+        if opaque {
+            self.instanced_opaque = pipeline;
+        } else {
+            self.instanced = pipeline;
+        }
+        Ok(pipeline)
     }
 
     fn build(
         &self,
         stages: &[vk::PipelineShaderStageCreateInfo; 2],
-        world: bool,
+        state: State,
         layout: vk::PipelineLayout,
         bindings: &[vk::VertexInputBindingDescription],
         attributes: &[vk::VertexInputAttributeDescription],
@@ -259,15 +323,16 @@ impl Pipelines {
             ..Default::default()
         };
         let depth = vk::PipelineDepthStencilStateCreateInfo {
-            depth_test_enable: world as u32,
-            depth_write_enable: world as u32,
+            depth_test_enable: state.world() as u32,
+            depth_write_enable: state.world() as u32,
             depth_compare_op: vk::COMPARE_OP_LESS,
             ..Default::default()
         };
-        // Source-over into premultiplied storage for flat and world
-        // alike. The world pipelines keep their depth test and write.
+        // Source-over into premultiplied storage. The opaque world
+        // variant disables blending; every fragment it draws has
+        // alpha one, where source-over is the identity.
         let blend = vk::PipelineColorBlendAttachmentState {
-            blend_enable: 1,
+            blend_enable: state.blend() as u32,
             src_color_blend_factor: vk::BLEND_FACTOR_SRC_ALPHA,
             dst_color_blend_factor: vk::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
             src_alpha_blend_factor: vk::BLEND_FACTOR_ONE,
@@ -308,8 +373,16 @@ impl Drop for Pipelines {
         }
         unsafe {
             #[cfg(feature = "mesh3d")]
-            if !self.instanced.0.is_null() {
-                vk::destroy_pipeline(self.device, self.instanced, null());
+            {
+                if !self.instanced.0.is_null() {
+                    vk::destroy_pipeline(self.device, self.instanced, null());
+                }
+                if !self.instanced_opaque.0.is_null() {
+                    vk::destroy_pipeline(self.device, self.instanced_opaque, null());
+                }
+            }
+            if !self.world_opaque.0.is_null() {
+                vk::destroy_pipeline(self.device, self.world_opaque, null());
             }
             vk::destroy_pipeline(self.device, self.world, null());
             vk::destroy_pipeline(self.device, self.flat, null());
