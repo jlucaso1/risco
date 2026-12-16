@@ -1,0 +1,40 @@
+# Working on Risco
+
+Risco is a Linux-first Rust drawing library for games and applications. Prioritize correct pixels, low CPU and GPU cost, minimal RAM use and small release binaries. Keep the core small. Callers should pay only for the capabilities they use. Verify that claim with measurements.
+
+## Design rules
+
+- Keep the crate free of third-party Rust dependencies. Isolate native calls in the platform backends. Keep the geometry API usable with `--no-default-features`.
+- Trace the existing call path and ownership before changing it. Start with a concrete caller. [Panel](examples/panel.rs) exercises idle drawing and [Prism](examples/prism.rs) exercises animation, retention and partial edits. Check both when changing shared code. Add a workload when neither represents the problem.
+- Share drawing semantics across OpenGL and Vulkan. Keep driver decisions inside each backend. The default build uses OpenGL. Enabling `vulkan` selects a different code path, so test both.
+- Prefer borrowed data, reusable storage and bounded metadata. Account for the cost of a new field across many batches and every swapchain image. Keep steady drawing allocation-free after warmup. Keep test counters and pixel readback out of shipping builds.
+- Reproduce bugs with a focused test before fixing them. Use typed errors for recoverable failures. Validate sizes before allocation and preserve the previous batch on failure. For API changes, update callers, tests and the [public guide](README.md) together.
+
+## Invariants worth testing
+
+- Preserve the 16-byte vertex layout and RGBA bytes through scalar and SIMD transforms. Verify native layouts and pointer lifetimes when changing FFI. Document the safety argument for unsafe code.
+- Handles follow a batch across moves. Clearing or removing tracked geometry must prevent a stale handle from editing replacement vertices. Test a rewind followed by a refill to the same length.
+- Preserve layer order, projection and depth behavior. Changing a layer between flat and world space can invalidate recorded commands even when vertex counts match.
+- A Vulkan image can miss edits. Wait for its fence before writing mapped memory. Fall back to a full upload when history cannot prove the image is current.
+- Let idle windows block. Request animation callbacks before presentation. Keep Wayland state alive until native resources are released.
+
+## Verification
+
+Use Forge from the repository root. For changes to the core or renderers, run the following checks.
+
+```sh
+forge fmt --check
+forge clippy --locked --all-targets --no-default-features -- -D warnings
+forge clippy --locked --all-targets -- -D warnings
+forge clippy --locked --all-targets --all-features -- -D warnings
+forge test --locked --release --all-targets --no-default-features
+forge test --locked --release --all-targets
+forge test --locked --release --all-targets --all-features
+```
+
+- For rendering changes, run the [GPU checks](README.md#gpu-checks) on both backends. Ordinary tests skip them. After changing GLSL, run [tools/shaders.sh](tools/shaders.sh) and include the matching SPIR-V.
+- For performance changes, run the [instruction and allocation checks](README.md#drawing-budgets). For rotation changes, also run the [independent LLVM comparison](README.md#compare-cpu-rotation). Report any checks you could not run and why.
+- Compare identical inputs and outputs before measuring speed. Use the same build profile, device, driver, frame count and warmup. Alternate the order of runs. Report native CPU time alongside instructions, allocation counts, memory and release bytes. Distinguish submission throughput from display FPS.
+- Keep existing budgets meaningful. Investigate a failing limit before changing it. Explain any revised limit with measurements, including the cost to other workloads. Reject optimizations that change output or hide a regression in startup, memory or another backend.
+
+Write code, documentation and commit titles in English. Follow the recent Git history. Use one concise imperative title without trailers.
