@@ -1,10 +1,9 @@
 //! Win32 window, message pump and input translation.
 //!
 //! The window is created on the calling thread and every message is
-//! pumped by that same thread, which WGL contexts and HWND affinity
-//! require. Nested windows share the thread message queue. Their
-//! dispatchers only touch their own state, and the GL backend makes
-//! its own context current before drawing, so nesting is safe.
+//! pumped by that same thread, which HWND affinity requires. Nested
+//! windows share the thread message queue. Their dispatchers only
+//! touch their own state, so nesting is safe.
 
 use super::Event;
 #[cfg(feature = "input")]
@@ -87,7 +86,6 @@ const TME_LEAVE: u32 = 0x0000_0002;
 const WM_NCDESTROY: u32 = 0x0082;
 const CS_HREDRAW: u32 = 0x0002;
 const CS_VREDRAW: u32 = 0x0001;
-const CS_OWNDC: u32 = 0x0020;
 // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2.
 const DPI_PER_MONITOR_V2: isize = -4;
 const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
@@ -295,9 +293,7 @@ fn ensure_class(instance: Hinstance) -> bool {
         // SAFETY: The class struct outlives the call. RegisterClassExW copies it.
         let class = WndClassEx {
             cb_size: size_of::<WndClassEx>() as u32,
-            // CS_OWNDC gives each window a private device context, which
-            // WGL pixel formats require when windows nest.
-            style: CS_HREDRAW | CS_VREDRAW | CS_OWNDC,
+            style: CS_HREDRAW | CS_VREDRAW,
             wnd_proc: window_proc,
             cb_cls_extra: 0,
             cb_wnd_extra: 0,

@@ -54,7 +54,7 @@ if command -v ldd >/dev/null 2>&1; then
 elif command -v readelf >/dev/null 2>&1; then
     deps=$(readelf -d "$binary")
 fi
-if grep -Eiq 'vulkan|wayland|libEGL|libGL|freetype' <<<"$deps"; then
+if grep -Eiq 'vulkan|wayland|freetype' <<<"$deps"; then
     echo "package smoke linked native graphics or font libraries" >&2
     exit 1
 fi

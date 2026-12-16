@@ -46,13 +46,12 @@ Measured frames are `warmup + 1` to `warmup + frames`. The preamble
 sits outside warmup and measured totals even when warmup is zero.
 
 ```text
-instances-v1 renderer=opengl renderer_name=... count=256 warmup=20 frames=120 presented=120 warmup_presented=20 complete=1 resized=0 width=800 height=520 vertices=18 indices=96 prep_ns=... cold_ns=... first_present_ns=... geometry_ns=... present_ns=... geometry_ns_per_frame=... present_ns_per_frame=... checksum=016x
+instances-v1 renderer=vulkan renderer_name=... count=256 warmup=20 frames=120 presented=120 warmup_presented=20 complete=1 resized=0 width=800 height=520 vertices=18 indices=96 prep_ns=... cold_ns=... first_present_ns=... geometry_ns=... present_ns=... geometry_ns_per_frame=... present_ns_per_frame=... checksum=016x
 ```
 
 Field meanings follow.
 
-- `renderer` is `opengl` or `vulkan`, chosen at compile time by the
-  `vulkan` feature. `renderer_name` is the backend string from
+- `renderer` is always `vulkan`. `renderer_name` is the device name from
   `Renderer::name`, with every byte outside `[A-Za-z0-9._-]` replaced
   by an underscore so the line stays one whitespace separated record.
 - `count`, `warmup` and `frames` echo the request. `presented` counts

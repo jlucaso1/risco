@@ -76,39 +76,20 @@ pub enum Error {
     /// a failed state. Treat it like [`Error::Disconnected`]. End the
     /// session and open a new window if possible.
     FrameCallback,
-    /// EGL display setup failed while opening the renderer. No renderer
-    /// was created. Fix the driver setup or retry on a working device.
-    EglUnavailable,
     /// No usable surface or texture format was offered. This covers
-    /// pixel and surface format choice on EGL, WGL, and Vulkan,
-    /// composite alpha choice, and a texture format without the
-    /// features drawing needs. Use a device and driver that offer a
-    /// supported format and open again.
+    /// pixel and surface format choice on Vulkan, composite alpha
+    /// choice, and a texture format without the features drawing
+    /// needs. Use a device and driver that offer a supported format
+    /// and open again.
     UnsupportedFormat,
-    /// The OpenGL context lacks a capability the default backend
-    /// requires. This is checked during and after context creation
-    /// and covers a missing required extension such as separate
-    /// blending. No renderer was created. Use a driver that provides
-    /// the desktop OpenGL features the default backend requires, then
-    /// open again.
-    UnsupportedProfile,
     /// Vulkan offered no memory type that fits a required allocation.
     /// Retry on a different device or driver. The same device will offer
     /// the same types.
     UnsupportedMemory,
-    /// The window, surface, or device context needed during open
-    /// could not be created or made current. No renderer was created.
-    /// Fix the compositor or driver state and open again.
-    SurfaceCreation,
-    /// The graphics context could not be created while opening the
-    /// renderer. No renderer was created. Fix the driver state and
+    /// The window or surface needed during open could not be created.
+    /// No renderer was created. Fix the compositor or driver state and
     /// open again.
-    ContextCreation,
-    /// OpenGL reported an error during drawing or texture operations
-    /// that is neither a context loss nor a capability the caller can
-    /// fix. If this comes from presentation, the renderer session has
-    /// ended. Drop the renderer and open a new window to recover.
-    DrawFailed,
+    SurfaceCreation,
     /// Presentation failed, or the renderer session already ended after an
     /// earlier failure. A renderer in this state does not touch the
     /// backend again. Drop it, open a new window, and recreate any texture
@@ -130,7 +111,7 @@ pub enum Error {
     /// Reopening may work on another driver. The failed call created no
     /// usable object.
     InvalidDeviceData,
-    /// The GPU device or OpenGL context was lost. The renderer session is
+    /// The GPU device was lost. The renderer session is
     /// over. Drop the renderer, open a new window, and create new texture
     /// handles there. Handles from the lost session stay invalid.
     DeviceLost,
@@ -190,13 +171,9 @@ impl std::fmt::Display for Error {
             Self::MissingProtocol => "a required Wayland protocol is unavailable",
             Self::Disconnected => "disconnected during event dispatch. The window is not usable",
             Self::FrameCallback => "frame callback creation failed after a connection failure",
-            Self::EglUnavailable => "EGL display setup failed",
             Self::UnsupportedFormat => "no supported pixel, surface, or texture format was offered",
-            Self::UnsupportedProfile => "the OpenGL context lacks a required capability",
             Self::UnsupportedMemory => "no Vulkan memory type fits the required allocation",
             Self::SurfaceCreation => "window or surface creation failed",
-            Self::ContextCreation => "the graphics context could not be created",
-            Self::DrawFailed => "an OpenGL operation reported an error",
             Self::Presentation => {
                 "presentation failed or the session has ended. Reopen the window to recover"
             }
@@ -205,7 +182,7 @@ impl std::fmt::Display for Error {
                 "the swapchain stayed out of date. Reopen at the current window size"
             }
             Self::InvalidDeviceData => "the driver returned inconsistent device data",
-            Self::DeviceLost => "device or context lost. Reopen the window and recreate textures",
+            Self::DeviceLost => "device lost. Reopen the window and recreate textures",
             Self::SurfaceLost => "window surface lost. Reopen the window and recreate textures",
             Self::Vulkan(code) => return write!(f, "unmapped Vulkan result {code}"),
             #[cfg(feature = "textures")]
@@ -251,12 +228,6 @@ mod tests {
         assert!(
             Error::InvalidText.to_string().contains("bitmap font"),
             "bitmap font"
-        );
-        let context = Error::ContextCreation.to_string();
-        assert!(!context.contains("EGL"), "{context}");
-        assert!(
-            Error::DrawFailed.to_string().contains("operation"),
-            "draw failed"
         );
         assert!(
             Error::Presentation

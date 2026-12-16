@@ -3,7 +3,7 @@
 # platform::checks under an isolated headless compositor: no host display,
 # audio server or input, and no Vulkan validation layer unless the caller
 # requests one for the child only (VK_INSTANCE_LAYERS etc. in the env).
-# Usage: tools/graphics.sh [gl-basic|vk-basic|gl-extended|vk-extended ...]
+# Usage: tools/graphics.sh [basic|extended ...]
 # Env: RISCO_GRAPHICS_TIMEOUT (seconds, default 120),
 #      RISCO_GRAPHICS_DISPLAY (compositor command, default gamescope headless)
 set -euo pipefail
@@ -21,11 +21,11 @@ without() {
     jq -er -L tools 'include "features"; .packages[0] | without($ARGS.positional)' \
         --args "$@" <<<"$metadata" | tr -d '\r'
 }
-labels=(gl-basic vk-basic gl-extended vk-extended)
+labels=(basic extended)
 [[ $# -eq 0 ]] || labels=("$@")
 for label in "${labels[@]}"; do
-    case $label in gl-basic|vk-basic|gl-extended|vk-extended) ;;
-        *) echo "Usage: $0 [gl-basic vk-basic gl-extended vk-extended]" >&2; exit 2;; esac
+    case $label in basic|extended) ;;
+        *) echo "Usage: $0 [basic|extended]" >&2; exit 2;; esac
 done
 
 display_cmd=(gamescope --backend headless --expose-wayland -w 800 -h 520 -W 800 -H 520 -r 60 --)
@@ -57,10 +57,8 @@ mkdir -p target/graphics
 
 for label in "${labels[@]}"; do
     case $label in
-        gl-basic) extra=();;
-        vk-basic) extra=(--no-default-features --features vulkan);;
-        gl-extended) extra=(--no-default-features --features "$(without vulkan vulkan-probe)");;
-        vk-extended) extra=(--no-default-features --features "$(without vulkan-probe)");;
+        basic) extra=();;
+        extended) extra=(--no-default-features --features "$(without vulkan-probe)");;
     esac
     log="target/graphics/$label.log"
     status_file="$runtime/status"
@@ -94,9 +92,9 @@ for label in "${labels[@]}"; do
     [[ $child_status == 0 ]] || fail "child exit $child_status despite printed summary"
     [[ $status == 0 ]] || fail "compositor exit $status despite child success"
     ! grep -Eq 'Validation Error|VUID-' "$log" || fail "Vulkan validation errors reported"
-    # Only Khronos validation on vk-* configs counts, and only actual
-    # device insertion (not manifest discovery) proves it was active.
-    if [[ $label == vk-* && $layer_requested == *VK_LAYER_KHRONOS_validation* ]]; then
+    # Only actual device insertion (not manifest discovery) proves
+    # the requested validation layer was active.
+    if [[ $layer_requested == *VK_LAYER_KHRONOS_validation* ]]; then
         grep -Fq 'Inserted device layer "VK_LAYER_KHRONOS_validation"' "$log" \
             || fail "validation layer requested but not inserted into a device"
     fi

@@ -81,7 +81,7 @@ impl DirtyEntry {
 }
 
 /// What a renderer should upload to bring one texture to an image's
-/// current revision. Both backends share this decision.
+/// current revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UploadPlan {
     /// The texture already holds the current revision. Upload nothing.
@@ -280,7 +280,7 @@ impl Image {
         rect
     }
 
-    // The one upload decision both backends use. An unchanged texture
+    // The one upload decision. An unchanged texture
     // uploads nothing, a provably stale texture uploads only the smallest
     // rectangle covering its missed edits, and anything else uploads the
     // whole image.
@@ -393,7 +393,7 @@ pub(crate) struct Chunk {
 
 /// Triangles tagged with the texture each chunk samples. Consecutive draws
 /// with the same texture merge into one chunk, so a batch of one image stays
-/// a single draw call per layer on both backends.
+/// a single draw call per layer.
 #[derive(Default)]
 pub struct TexturedBatch {
     vertices: Vec<TexturedVertex>,
@@ -518,14 +518,11 @@ impl TexturedBatch {
         &self.chunks
     }
 
-    // Only the Vulkan backend compares these. The GL backend resubmits
-    // the vertices it is handed on every draw.
-    #[cfg(any(feature = "vulkan", test))]
+    // Only the Vulkan backend compares these.
     pub(crate) fn revision(&self) -> u64 {
         self.revision
     }
 
-    #[cfg(feature = "vulkan")]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }

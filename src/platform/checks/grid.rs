@@ -20,7 +20,6 @@ fn sparse_grid() -> DrawResult {
                 batch.retain();
             }
 
-            #[cfg(feature = "vulkan")]
             let mut images = std::collections::BTreeSet::new();
             const FRAMES: u8 = 24;
             for frame in 0..FRAMES {
@@ -52,7 +51,6 @@ fn sparse_grid() -> DrawResult {
                     }),
                 })?;
                 let draws = DRAWS.take();
-                #[cfg(feature = "vulkan")]
                 {
                     let allocated = super::ALLOCATED.take();
                     let upload = super::take_upload();
@@ -74,8 +72,6 @@ fn sparse_grid() -> DrawResult {
                         assert_eq!(upload, CELLS * 6 * size_of::<crate::Vertex>());
                     }
                 }
-                #[cfg(not(feature = "vulkan"))]
-                assert_eq!(draws, (count, CELLS * 6));
                 assert_eq!(pixels.len(), w * h * 4);
                 for (n, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
                     let (x, y) = (n % w, h - 1 - n / w);
@@ -96,7 +92,6 @@ fn sparse_grid() -> DrawResult {
                     );
                 }
             }
-            #[cfg(feature = "vulkan")]
             assert!(images.len() < usize::from(FRAMES));
         }
         Ok(())

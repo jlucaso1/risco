@@ -11,8 +11,11 @@ without() {
 }
 
 if [[ ${RUNNER_OS:-$(uname -s)} == Windows* || ${OSTYPE:-} == msys* ]]; then
-    # Hosted Windows runners can link the import stubs without the runtime DLLs.
-    runtime=$(without vulkan vulkan-probe vector-font)
+    # Hosted Windows runners may lack vulkan-1.dll and the FreeType DLL.
+    # They link the import stubs, so build every target, but only run
+    # the CPU-safe tests that need neither runtime. Windowed tests run
+    # on Linux and on Windows machines with a Vulkan driver installed.
+    runtime=$(without window vulkan-probe)
     "$cargo" test --locked --release --all-targets --no-default-features --features "$runtime"
     "$cargo" build --locked --release --all-targets --all-features
     exit
@@ -22,7 +25,6 @@ fi
 ./tools/shaders.sh --check
 ./tools/shaders-test.sh
 cpu=$(without window vulkan-probe)
-gl=$(without vulkan vulkan-probe)
 
 check() {
     "$cargo" clippy --locked --all-targets "$@" -- -D warnings
@@ -33,7 +35,6 @@ check() {
 check --no-default-features
 check --no-default-features --features "$cpu"
 check
-check --no-default-features --features "$gl"
 check --features vulkan
 check --all-features
 "$cargo" build --locked --release --no-default-features --features vulkan-probe --examples

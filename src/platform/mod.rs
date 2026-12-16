@@ -1,10 +1,7 @@
 #[cfg(test)]
 mod checks;
-#[cfg(not(feature = "vulkan"))]
-mod gl;
 #[cfg(feature = "input")]
 mod input;
-#[cfg(feature = "vulkan")]
 mod vulkan;
 #[cfg(target_os = "linux")]
 mod wayland;
@@ -13,14 +10,10 @@ use wayland::Connection;
 #[cfg(target_os = "windows")]
 mod win32;
 use crate::{DrawResult, Scene};
-#[cfg(not(feature = "vulkan"))]
-use gl::Gpu;
 #[cfg(feature = "input")]
 pub use input::{INPUT_QUEUE_CAPACITY, InputEvent, Key, PointerAxis, PointerButton};
 use std::ffi::CStr;
-#[cfg(feature = "vulkan")]
 use vulkan::Gpu;
-#[cfg(feature = "vulkan")]
 pub(crate) use vulkan::RetainedUpload;
 #[cfg(target_os = "windows")]
 use win32::Connection;
@@ -92,8 +85,8 @@ pub enum Event {
 pub struct Window<'a>(&'a Connection);
 
 impl Window<'_> {
-    /// Buffer size in pixels. This is the drawing size, and both
-    /// backends present at this size. A dimension is 0 when the
+    /// Buffer size in pixels. This is the drawing size, and the
+    /// renderer presents at this size. A dimension is 0 when the
     /// logical size times the scale does not fit, and presentation
     /// then fails with `InvalidWindow` before allocating.
     pub fn size(&self) -> [i32; 2] {
@@ -156,10 +149,7 @@ impl Window<'_> {
 /// `with_window` callback. Dropping it ends the session and releases
 /// every texture it owns.
 pub struct Renderer<'a, const N: usize = 3> {
-    #[cfg(feature = "vulkan")]
     gpu: Gpu<'a, N>,
-    #[cfg(not(feature = "vulkan"))]
-    gpu: Gpu<'a>,
     failed: bool,
 }
 
@@ -172,7 +162,7 @@ fn texture_loss(error: crate::Error) -> bool {
 }
 
 /// Validate explicit views and instance transforms for layers that
-/// would draw. Both backends call this before clearing, so a bad
+/// would draw. The renderer calls this before clearing, so a bad
 /// transform fails before any layer is submitted.
 #[cfg(feature = "mesh3d")]
 pub(super) fn validate_mesh_layers<const N: usize>(
@@ -325,8 +315,6 @@ pub fn run(
         let mut scene = Scene::default();
         #[cfg(feature = "input")]
         let mut events = [InputEvent::PointerLeave; INPUT_QUEUE_CAPACITY];
-        #[cfg(not(feature = "vulkan"))]
-        let name = renderer.name();
         while let Event::Redraw {
             size,
             space_pressed,
@@ -334,7 +322,6 @@ pub fn run(
         {
             #[cfg(feature = "input")]
             let count = window.drain_input(&mut events);
-            #[cfg(feature = "vulkan")]
             let name = renderer.name();
             let frame = Frame {
                 size: size.map(|n| n as f32),
@@ -369,7 +356,7 @@ mod tests {
     fn only_loss_ends_the_session_from_a_texture_operation() {
         assert!(texture_loss(Error::DeviceLost));
         assert!(texture_loss(Error::SurfaceLost));
-        for error in [Error::OutOfMemory, Error::DrawFailed, Error::Presentation] {
+        for error in [Error::OutOfMemory, Error::Vulkan(-1), Error::Presentation] {
             assert!(!texture_loss(error), "{error:?}");
         }
         #[cfg(feature = "textures")]

@@ -214,14 +214,7 @@ fn instructions() {
     for (name, limit) in [
         ("risco_rects", 2_180_000),
         ("risco_rotate", 735_000),
-        (
-            "risco_frames",
-            if cfg!(feature = "vulkan") {
-                186_000
-            } else {
-                181_000
-            },
-        ),
+        ("risco_frames", 186_000),
         ("risco_pause", 302_000),
     ] {
         let output = Command::new("valgrind")

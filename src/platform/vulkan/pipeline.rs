@@ -32,7 +32,7 @@ pub(super) fn multiply(a: &Matrix, b: &Matrix) -> Matrix {
 pub(super) fn perspective([w, h]: [i32; 2], camera: Camera) -> Matrix {
     let (s, c) = camera.pitch_degrees.to_radians().sin_cos();
     let d = camera.distance;
-    // Match the GL frustum at near 1 and far 64. Vulkan flips Y and clips Z to [0,w].
+    // Near 1 and far 64. Vulkan flips Y and clips Z to [0,w].
     let z = (FAR / (FAR - NEAR)) as f32;
     let y = (NEAR / HALF_HEIGHT) as f32;
     [

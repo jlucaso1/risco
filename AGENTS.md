@@ -6,7 +6,7 @@ Risco is a Linux-first Rust drawing library for games and applications. Prioriti
 
 - Keep the crate free of third-party Rust dependencies. Isolate native calls in the platform backends. Keep the geometry API usable with `--no-default-features`.
 - Trace the existing call path and ownership before changing it. Start with a concrete caller. [Panel](examples/panel.rs) exercises idle drawing and [Prism](examples/prism.rs) exercises animation, retention and partial edits. Check both when changing shared code. Add a workload when neither represents the problem.
-- Share drawing semantics across OpenGL and Vulkan. Keep driver decisions inside each backend. The default build uses OpenGL. Enabling `vulkan` selects a different code path, so test both.
+- The only GPU backend is Vulkan, selected by the `window` feature with no separate backend choice. The `wayland` and `vulkan` features are aliases for `window` and must never branch code. Keep native Win32 and Wayland window code around the direct Vulkan surfaces, and keep `vulkan-probe` independent of `window`.
 - Prefer borrowed data, reusable storage and bounded metadata. Account for the cost of a new field across many batches and every swapchain image. Keep steady drawing allocation-free after warmup. Keep test counters and pixel readback out of shipping builds.
 - Reproduce bugs with a focused test before fixing them. Use typed errors for recoverable failures. Validate sizes before allocation and preserve the previous batch on failure. For API changes, update callers, tests and the [public guide](README.md) together.
 
@@ -32,9 +32,10 @@ forge test --locked --release --all-targets
 forge test --locked --release --all-targets --all-features
 ```
 
-- For rendering changes, run the [GPU checks](README.md#gpu-checks) on both backends. Ordinary tests skip them. After changing GLSL, run [tools/shaders.sh](tools/shaders.sh) and include the matching SPIR-V.
+- For rendering changes, run the [GPU checks](README.md#gpu-checks) through [tools/graphics.sh](tools/graphics.sh). Ordinary tests skip them. After changing GLSL, run [tools/shaders.sh](tools/shaders.sh) and include the matching SPIR-V.
 - For performance changes, run the [instruction and allocation checks](README.md#drawing-budgets). For rotation changes, also run the [independent LLVM comparison](README.md#compare-cpu-rotation). Report any checks you could not run and why.
 - Compare identical inputs and outputs before measuring speed. Use the same build profile, device, driver, frame count and warmup. Alternate the order of runs. Report native CPU time alongside instructions, allocation counts, memory and release bytes. Distinguish submission throughput from display FPS.
+- On Windows machines without the Vulkan loader DLL, run the CPU-safe tests and build all targets so the full Windows code still compiles and links. Do not silently drop that coverage.
 - Keep existing budgets meaningful. Investigate a failing limit before changing it. Explain any revised limit with measurements, including the cost to other workloads. Reject optimizations that change output or hide a regression in startup, memory or another backend.
 
 Write code, documentation and commit titles in English. Follow the recent Git history. Use one concise imperative title without trailers.

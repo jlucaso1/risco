@@ -9,16 +9,14 @@ fn tile(color: [u8; 4]) -> DrawResult<Mesh> {
 }
 
 pub(super) fn calls(count: usize) -> usize {
-    let threshold = if cfg!(feature = "vulkan") { 256 } else { 32 };
-    if count >= threshold { 1 } else { count }
+    if count >= 256 { 1 } else { count }
 }
 
 #[test]
-#[ignore = "requires Wayland and GPU readback. GL only: pin one path per invocation with RISCO_GL_INSTANCING_MODE=required or =legacy"]
+#[ignore = "requires Wayland and GPU readback"]
 fn instance_ranges_survive_growth_reordering_and_reuse() -> DrawResult {
     Connection::with_window(c"Instance ranges", [256, 256], |window| {
         let gpu = Gpu::open(window)?;
-        #[cfg(feature = "vulkan")]
         let mut gpu = gpu;
         let red = tile([252, 48, 66, 160])?;
         let green = tile([46, 224, 134, 255])?;
@@ -64,21 +62,12 @@ fn instance_ranges_survive_growth_reordering_and_reuse() -> DrawResult {
                     Layer::IndexedWorld(b, &fixed, Some(&shifted)),
                 ],
             };
-            #[cfg(feature = "vulkan")]
             if phase == 8 {
                 gpu.invalidate();
             }
             DRAWS.take();
             window.request_frame()?;
             let got = gpu.render_pixels(&indexed)?;
-            #[cfg(not(feature = "vulkan"))]
-            let calls = |len| {
-                if gpu.instancing_active() {
-                    calls(len)
-                } else {
-                    len
-                }
-            };
             assert!(matches!(window.wait()?, Event::Redraw { .. }));
             assert_eq!(
                 DRAWS.take(),
@@ -200,7 +189,6 @@ fn mixed_instances_preserve_depth_blending_and_texture_bindings() -> DrawResult 
     })
 }
 
-#[cfg(feature = "vulkan")]
 #[test]
 #[ignore = "requires Vulkan readback"]
 fn dense_transforms_refresh_without_recording_the_same_draw() -> DrawResult {

@@ -6,7 +6,7 @@
 #![cfg_attr(
     not(all(any(target_os = "linux", target_os = "windows"), feature = "window")),
     doc = "Retained 2D and 3D drawing batches, with optional native windows \
-           and GPU backends."
+           and a Vulkan renderer."
 )]
 
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
@@ -160,7 +160,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Vertex, color) == 12);
     let journal = if cfg!(all(
         any(target_os = "linux", target_os = "windows"),
-        feature = "vulkan"
+        feature = "window"
     )) {
         24
     } else {
@@ -257,7 +257,7 @@ unsafe fn rotate_groups(groups: &mut [[Vertex; 4]], sin: f32, cos: f32) {
 pub struct Batch {
     vertices: Vec<Vertex>,
     retained: Option<NonZeroU32>,
-    #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "vulkan"))]
+    #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
     upload: platform::RetainedUpload,
     key: Option<NonZeroUsize>,
     tracked: u32,
@@ -317,7 +317,7 @@ impl Batch {
             && self.retained != Some(len)
         {
             self.retained = Some(len);
-            #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "vulkan"))]
+            #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
             {
                 // A missing key after exhaustion forces a full copy on each draw.
                 let fresh = self.key.is_none();
@@ -392,7 +392,7 @@ impl Batch {
     }
 
     /// Append indexed mesh instances in slice order, expanding each
-    /// snapshot into the plain triangle soup both backends draw.
+    /// snapshot into the plain triangle soup the renderer draws.
     /// Every transform is checked before space is reserved, so a
     /// rejected call leaves the batch unchanged. Growth happens at
     /// most once, before the first vertex is written.
@@ -428,7 +428,7 @@ impl Batch {
     #[inline]
     pub fn edit(&mut self, range: Range<usize>) -> Option<&mut [Vertex]> {
         let slice = self.vertices.get_mut(range.clone())?;
-        #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "vulkan"))]
+        #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
         if self.retained.is_some() {
             self.upload.mark(range);
         }
@@ -468,14 +468,14 @@ impl Batch {
 /// positive distance on the Z axis. Fields stay public for direct setup.
 /// Use [`Camera::new`] or call [`Camera::validate`] after changing a field
 /// when the values come from input or saved state. Presenting a composition
-/// with a nonempty world layer also validates in both backends.
+/// with a nonempty world layer also validates when presented.
 #[derive(Debug, Clone, Copy)]
 pub struct Camera {
     /// Distance from the world origin in world units. Must be finite and
     /// greater than zero. Larger values than the far plane clip the scene.
     pub distance: f32,
     /// Pitch around the X axis in degrees. Must be finite. Values past a
-    /// full turn wrap through the sine and cosine in each backend.
+    /// full turn wrap through the sine and cosine when projected.
     pub pitch_degrees: f32,
 }
 
@@ -489,7 +489,7 @@ impl Default for Camera {
 }
 
 impl Camera {
-    /// Build a camera and reject values the backends cannot project with.
+    /// Build a camera and reject values the projection cannot use.
     /// Returns [`Error::InvalidCamera`] and builds nothing on bad input.
     pub fn new(distance: f32, pitch_degrees: f32) -> DrawResult<Self> {
         let camera = Self {
@@ -556,7 +556,7 @@ pub enum Layer<'a> {
     IndexedWorld(&'a Mesh, &'a [Transform3D], Option<&'a Transform3D>),
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "vulkan"))]
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
 impl<'a> Layer<'a> {
     fn batch(self) -> Option<&'a Batch> {
         match self {

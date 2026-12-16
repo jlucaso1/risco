@@ -13,4 +13,4 @@ jq -er -L tools 'include "features";
   def absent($names): . as $set | all($names[]; . as $n | ($set | split(",") | index($n)) == null);
   (without(["text"]) | absent(["ink", "brushes"])) and
   (without(["window"]) | absent(["painter", "x", "y"])) and
-  ([examples("vulkan") | select(.[0] == "future")] == [["future", "painter,vulkan"]])'
+  ([examples | select(.[0] == "future")] == [["future", "painter"]])'

@@ -4,18 +4,16 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 target=x86_64-unknown-linux-gnu
 out=target/compact
-backend=${1:-opengl}
-if [[ $# -gt 1 || ( $backend != opengl && $backend != vulkan ) ]]; then
-    echo "Usage: $0 [opengl|vulkan]" >&2
+if [[ $# -gt 0 ]]; then
+    echo "Usage: $0" >&2
     exit 2
 fi
-if [[ $backend == vulkan ]]; then out="$out/vulkan"; fi
 mkdir -p "$out"
 stage=$(mktemp -d "$out/.compact.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 
 forge metadata --locked --no-deps --format-version 1 |
-    jq -er -L tools --arg backend "$backend" 'include "features"; .packages[] | examples($backend) | @tsv' |
+    jq -er -L tools 'include "features"; .packages[] | examples | @tsv' |
 while IFS=$'\t' read -r example features; do
     forge +nightly-2026-11-13 rustc --locked --release --no-llvm-fallback \
         --target "$target" --no-default-features --features "$features" --example "$example" \
@@ -26,7 +24,6 @@ while IFS=$'\t' read -r example features; do
         -- -C link-arg=-Wl,--exclude-libs,ALL
 
     elf="target/$target/release/examples/$example"
-    # target/compact/vulkan is the directory for Vulkan builds.
     name=$example
     if [[ $example == vulkan ]]; then name=vulkan-probe; fi
     llvm-objcopy --only-keep-debug "$elf" "$stage/$name.debug"

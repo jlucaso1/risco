@@ -3,10 +3,10 @@ name = "risco"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-description = "Retained 2D and 3D drawing with native windows, OpenGL, Vulkan and CPU rasterization"
+description = "Retained 2D and 3D drawing with native windows, Vulkan and CPU rasterization"
 license = "MIT"
 readme = "README.md"
-keywords = ["graphics", "wayland", "windows", "opengl", "vulkan"]
+keywords = ["graphics", "wayland", "windows", "vulkan"]
 categories = ["graphics", "rendering"]
 include = ["/src/**", "/examples/**", "/bench/**", "/tools/**", "/README.md", "/LICENSE"]
 

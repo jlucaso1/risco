@@ -19,15 +19,15 @@ profile. It fails on a software renderer.
 Reuse the tracked runner instead of duplicating its wrapper.
 `tools/graphics.sh` runs the ignored checks under an isolated
 headless compositor and fails on a nonzero child exit or a timeout.
-The `vk-basic` label also runs the rest of the basic Vulkan checks.
+The `basic` label also runs the rest of the basic Vulkan checks.
 Driver variables such as `VK_DRIVER_FILES` stay in the calling
 environment and reach the test child.
 
 ```sh
 (
   set -eu
-  RISCO_FRAME_PROFILE=1 ./tools/graphics.sh vk-basic
-  log=target/graphics/vk-basic.log
+  RISCO_FRAME_PROFILE=1 ./tools/graphics.sh basic
+  log=target/graphics/basic.log
   grep -q 'RISCO_FRAME_PROFILE renderer=' "$log"
   ! grep -q 'RISCO_FRAME_PROFILE_SKIPPED' "$log"
   ! grep -q 'RISCO_FRAME_PROFILE_INCOMPLETE' "$log"

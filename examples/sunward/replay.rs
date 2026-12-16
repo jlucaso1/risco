@@ -188,11 +188,7 @@ pub(super) fn replay(
     } else {
         "wrong_outcome"
     };
-    let backend = if cfg!(feature = "vulkan") {
-        "vulkan"
-    } else {
-        "opengl"
-    };
+    let backend = "vulkan";
     let mut row = format!(
         "sunward-replay-v1 renderer={backend} renderer_name={renderer_name} commit={} outcome={outcome} complete={} resized={} early_close={} software={} width={} height={} phase={} hearts={} shards={} warmup={REPLAY_WARMUP} warmup_presented={warmup_presented} presented={presented} frames_total={total} cold_build_ns={cold_build_ns} cold_present_ns={cold_present_ns}",
         profile::commit_id(),

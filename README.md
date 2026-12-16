@@ -2,15 +2,15 @@
 
 Risco is a small Rust drawing library for Linux and Windows games and applications. Its default scene draws two pixel-space layers around a 3D scene. You can also choose your own layer order. Each nonempty plain layer submits one triangle batch. A textured layer submits one draw per run of matching texture handles. The renderer reuses its vertex storage across frames.
 
-Risco uses no third-party Rust crates. Both renderers use the native window system of the target platform. On Linux that is Wayland with xdg-shell and the system `wayland-client` library while OpenGL uses `wayland-egl`, `EGL` and desktop `OpenGL` with a compatibility profile. On Windows the renderer uses Win32 and WGL. Enable `vulkan` to use the system Vulkan loader instead, `libvulkan` on Linux and `vulkan-1.dll` on Windows. Prism prints the active backend and renderer. The default feature is `window`. The older `wayland` feature remains as an alias for `window`.
+Risco uses no third-party Rust crates. The renderer uses the native window system of the target platform and the system Vulkan loader, `libvulkan` on Linux and `vulkan-1.dll` on Windows. On Linux the window is Wayland with xdg-shell and the system `wayland-client` library, presented through a direct Vulkan Wayland surface. On Windows the window is Win32, presented through a direct Vulkan Win32 surface. Prism prints the renderer name. The default feature is `window`, and it selects Vulkan with no separate backend choice. The older `wayland` and `vulkan` features remain as aliases for `window`.
 
 ## Windows x64
 
-Build on Windows with the Rust MSVC or GNU toolchain. The default renderer uses Win32 and a WGL compatibility context with separate blend factors. The Vulkan build loads `vulkan-1.dll` at startup. Install a GPU driver that provides the selected API. Risco uses the Windows 10 per-monitor DPI APIs.
+Build on Windows with the Rust MSVC or GNU toolchain. The renderer uses Win32 and loads `vulkan-1.dll` at startup. Install a GPU driver that provides Vulkan. Risco uses the Windows 10 per-monitor DPI APIs. Running a windowed build needs the loader on the machine, while the CPU-only builds and tests need neither it nor FreeType.
 
 ```sh
 cargo run --locked --release --example prism
-cargo run --locked --release --features vulkan,input,text,mesh3d,vector --example sunward
+cargo run --locked --release --features input,text,mesh3d,vector --example sunward
 ```
 
 Only the optional `vector-font` feature needs a FreeType DLL on Windows. Put the matching x64 `freetype.dll` beside the executable. The font example accepts a path as its first argument. The Vulkan probe reports working set and private commit on Windows. The CPU rotation comparison uses Linux-specific tools.
@@ -36,7 +36,6 @@ forge run --release --features input,text --example timeline
 
 ```sh
 forge run --locked --release --features input,text,vector,mesh3d --example sunward
-forge run --locked --release --features vulkan,input,text,vector,mesh3d --example sunward
 ```
 
 | Action | Controls |
@@ -51,16 +50,16 @@ forge run --locked --release --features vulkan,input,text,vector,mesh3d --exampl
 
 The [simulation](examples/sunward/sim.rs) advances at 120 ticks per second. It owns collision, pursuit, health and pickup rules. The [environment](examples/sunward/art.rs) uses indexed terrain and repeated mesh instances. The [HUD](examples/sunward/ui.rs) retains the panels and labels separately from moving markers. The game uses the public drawing and input APIs without extra dependencies.
 
-Append `-- --replay` to either command to run a deterministic route and exit. The replay advances two ticks per redraw. It prints the legacy summary line with mean microseconds per frame for simulation and geometry together (`build_us`) and the call to `Renderer::present` (`present_us`) over all presented frames, followed by a `sunward-replay-v1` row with cold, warmup and measured frame distributions and a strict completeness gate for the known route. Window waits and initial asset construction are outside both legacy timers. Presentation can include driver waits. Use GPU timestamps to measure GPU execution separately.
+Append `-- --replay` to the command to run a deterministic route and exit. The replay advances two ticks per redraw. It prints the legacy summary line with mean microseconds per frame for simulation and geometry together (`build_us`) and the call to `Renderer::present` (`present_us`) over all presented frames, followed by a `sunward-replay-v1` row with cold, warmup and measured frame distributions and a strict completeness gate for the known route. Window waits and initial asset construction are outside both legacy timers. Presentation can include driver waits. Use GPU timestamps to measure GPU execution separately.
 
 ## Vulkan
 
 ```sh
-forge run --locked --release --features vulkan --example prism
-forge run --locked --release --features vulkan --example panel
+forge run --locked --release --example prism
+forge run --locked --release --example panel
 ```
 
-Both builds use the same scene, camera and platform event loop. The Vulkan backend targets 64-bit Linux with a graphics queue that can present to Wayland and 64-bit Windows with a graphics queue that can present to a Win32 window through `VK_KHR_win32_surface`. It selects the first compatible device in loader order. It needs a UNORM surface format, D16 depth and coherent host-visible memory for vertex uploads. The renderer prefers mailbox presentation with one image above the surface minimum when available. FIFO is the fallback. The compositor schedules animation through frame callbacks.
+Both builds use the same scene, camera and platform event loop. The Vulkan renderer targets 64-bit Linux with a graphics queue that can present to Wayland and 64-bit Windows with a graphics queue that can present to a Win32 window through `VK_KHR_win32_surface`. It selects the first compatible device in loader order. It needs a UNORM surface format, D16 depth and coherent host-visible memory for vertex uploads. The renderer prefers mailbox presentation with one image above the surface minimum when available. FIFO is the fallback. The compositor schedules animation through frame callbacks.
 
 Each swapchain image owns a mapped vertex buffer, a command buffer and synchronization objects. Risco uploads a retained batch in full the first time each image uses it, or when the buffer or batch offset changes. Each image tracks the revision it received. Risco skips unchanged batches and keeps the last two distinct edit ranges. It combines overlapping ranges and copies distant edits separately. An image that misses more history gets a full upload.
 
@@ -75,28 +74,18 @@ On Linux x86-64 with glibc, the optional [compact build](tools/compact.sh) keeps
 ```sh
 ./tools/compact.sh
 ./target/compact/prism
-./tools/compact.sh vulkan
-./target/compact/vulkan/prism
 ```
 
-The script discovers executable examples through Cargo metadata, including targets under `bench/`. It enables each example's required features and selects the requested backend for windowed applications. OpenGL builds go to `target/compact/` and Vulkan builds to `target/compact/vulkan/`. The standalone `vulkan` diagnostic is named `vulkan-probe` in both directories so its name stays distinct from the directory.
+The script discovers executable examples through Cargo metadata, including targets under `bench/`. It enables each example's required features and writes every build to `target/compact/`. The standalone `vulkan` diagnostic is named `vulkan-probe` there so its name stays distinct from the directory name of its source target.
 
 Ship the executable and archive its matching `.debug` file. The compact build prints addresses in panic backtraces. For source locations, put the matching file beside the executable and open the executable and core dump in GDB. Keep both files from the same build, since rebuilding can change addresses.
 
 ## Driver selection on hybrid Linux systems
 
-A system with several EGL vendors may map multiple drivers before selecting a GPU. If Prism already reports a Mesa hardware renderer, compare it with the following per-process setting on a GLVND installation with that manifest.
+For a controlled comparison on Intel, check that the Intel Vulkan manifest exists and that both programs report the same physical GPU. The following command limits Vulkan enumeration to that driver for one run. Omit the override for normal device selection. Risco leaves vendor selection to the system. Measure CPU time alongside memory, since a smaller resident set can still cost more CPU per frame.
 
 ```sh
-env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json forge run --locked --release --example prism
-```
-
-Check the renderer name again. Omit the setting if the file is absent, the GPU changes or the renderer falls back to software. This setting excludes other EGL vendors for that process. Risco leaves vendor selection to the system. Measure CPU time alongside memory, since a smaller resident set can still cost more CPU per frame.
-
-For a controlled comparison on Intel, check that the Intel Vulkan manifest exists and that both programs report the same physical GPU. The following command limits Vulkan enumeration to that driver for one run. Omit the override for normal device selection.
-
-```sh
-env VK_DRIVER_FILES=/usr/share/vulkan/icd.d/intel_icd.json forge run --locked --release --features vulkan --example prism
+env VK_DRIVER_FILES=/usr/share/vulkan/icd.d/intel_icd.json forge run --locked --release --example prism
 ```
 
 ## Draw a frame
@@ -121,7 +110,7 @@ The callback returns `DrawResult<Control>`. Return `Ok(Control::Animate)` for an
 
 Canvas drawing checks points and rectangle sizes in every build. A non-finite point, a negative width or height, or an overflowing right or bottom edge returns `InvalidGeometry` and appends nothing. Zero width or height stays valid. The raw `Batch` appends take coordinates in the unit of the layer that submits them and store values as given, with the same behavior in debug and release builds. Negative sizes and non-finite coordinates pass through the raw calls. Callers that need checks on those paths validate before appending.
 
-A batch stores triangles with per-vertex RGBA bytes. Two triangles form each quad or rectangle. For a known count, call `batch.reserve_triangles(count)?` before drawing. For a fixed mesh, prepare an array once and use `batch.triangles(&faces)?`. The batch owns its copy. Each batch and the combined Vulkan vertex stream must fit a 32-bit unsigned vertex count. OpenGL accepts at most a signed 32-bit count per batch.
+A batch stores triangles with per-vertex RGBA bytes. Two triangles form each quad or rectangle. For a known count, call `batch.reserve_triangles(count)?` before drawing. For a fixed mesh, prepare an array once and use `batch.triangles(&faces)?`. The batch owns its copy. Each batch and the combined Vulkan vertex stream must fit a 32-bit unsigned vertex count.
 
 ## Draw offscreen
 
@@ -160,9 +149,9 @@ fn main() -> DrawResult {
 }
 ```
 
-All three backends blend straight RGBA input using Porter-Duff source-over. The stored color is `src_rgb * src_alpha + dst_premult * (1 - src_alpha)` and the stored alpha is `src_alpha + dst_alpha * (1 - src_alpha)`. A fully transparent pixel reads back as `[0, 0, 0, 0]`. Call `Offscreen::write_straight` with a buffer of the same length as `pixels()` before passing the result to `Image::new`. Low alpha can cause rounding loss.
+The Vulkan renderer and `Offscreen` both blend straight RGBA input using Porter-Duff source-over. The stored color is `src_rgb * src_alpha + dst_premult * (1 - src_alpha)` and the stored alpha is `src_alpha + dst_alpha * (1 - src_alpha)`. A fully transparent pixel reads back as `[0, 0, 0, 0]`. Call `Offscreen::write_straight` with a buffer of the same length as `pixels()` before passing the result to `Image::new`. Low alpha can cause rounding loss.
 
-`draw_composition` clears to the composition color, then draws flat layers in order. A nonempty world or textured layer returns `Error::UnsupportedLayer` and leaves the target untouched. An empty world layer is accepted, as both backends skip it. `resize` always zeroes the image, reuses storage when capacity fits, and keeps the old target when the new size fails. See the [offscreen example](examples/offscreen.rs).
+`draw_composition` clears to the composition color, then draws flat layers in order. A nonempty world or textured layer returns `Error::UnsupportedLayer` and leaves the target untouched. An empty world layer is accepted, as the renderer skips it. `resize` always zeroes the image, reuses storage when capacity fits, and keeps the old target when the new size fails. See the [offscreen example](examples/offscreen.rs).
 
 Vulkan A2 swapchain formats store four alpha levels. Each layer rounds to one of those levels, so differences from the CPU result can accumulate. Window transparency also depends on the compositor and the surface format.
 
@@ -195,7 +184,7 @@ A clipped triangle can produce up to five triangles, a quad up to ten. The clipp
 
 ## Draw antialiased shapes
 
-The opt-in `vector` feature adds `line`, `polyline`, `fill_circle`, `fill_rounded_rect`, `quadratic_bezier` and `cubic_bezier` methods to `Canvas`. The feature needs no renderer, so the same calls work with `--no-default-features` and `Offscreen`. Shapes emit ordinary packed vertices into the batch, and both backends draw them with no shader change.
+The opt-in `vector` feature adds `line`, `polyline`, `fill_circle`, `fill_rounded_rect`, `quadratic_bezier` and `cubic_bezier` methods to `Canvas`. The feature needs no renderer, so the same calls work with `--no-default-features` and `Offscreen`. Shapes emit ordinary packed vertices into the batch, and the renderer draws them with no shader change.
 
 ```sh
 forge run --locked --release --no-default-features --features vector --example vector
@@ -229,7 +218,7 @@ fn main() -> risco::DrawResult {
 fn main() {}
 ```
 
-Each edge gets a one pixel feather centred on the nominal edge. Alpha reaches the input value half a pixel inside the edge and zero half a pixel outside it. Feather vertices carry the input RGB with zero alpha. Both backends blend with straight source-over, so the feather keeps the input colour instead of darkening toward black.
+Each edge gets a one pixel feather centred on the nominal edge. Alpha reaches the input value half a pixel inside the edge and zero half a pixel outside it. Feather vertices carry the input RGB with zero alpha. Blending uses straight source-over, so the feather keeps the input colour instead of darkening toward black.
 
 Line, polyline and Bezier strokes have round caps. Adjacent segments share one cross section at each join, so a translucent stroke blends once there instead of twice. Self-intersections and exact reversals can blend the retraced area twice. Miter joins stop at four times the half width. Tessellation targets a 0.125 pixel edge tolerance under fixed caps. A filled circle uses at most 512 segments, a rounded corner or a stroke cap at most 64, and a Bezier stroke at most 512 segments. Past those caps the error can exceed 0.125 pixels.
 
@@ -271,22 +260,20 @@ The opt-in `mesh3d` feature adds `Transform3D` and `Mesh`. No extra crates appea
 
 ```sh
 forge run --locked --release --features mesh3d --example mesh
-forge run --locked --release --features vulkan,mesh3d --example mesh
 ```
 
 [Mesh](examples/mesh.rs) draws 48 instances of one octahedron over a floor grid. Space pauses the motion.
 
-`Mesh::new(vertices, indices)` copies packed `Vertex` values and `u32` indexes, three per triangle. It checks the index count, every index and every vertex position once. A bad count, an out-of-range index or a non-finite position returns `InvalidGeometry` and builds nothing. Counts past the backend draw limits return `CapacityOverflow`. The mesh is immutable after construction, so one mesh serves every instance and every frame. Transforms must be affine. `validate` and `checked` reject a bottom row other than exactly `(0, 0, 0, 1)`, so the CPU expansion and GPU indexed paths cannot disagree through the homogeneous divide.
+`Mesh::new(vertices, indices)` copies packed `Vertex` values and `u32` indexes, three per triangle. It checks the index count, every index and every vertex position once. A bad count, an out-of-range index or a non-finite position returns `InvalidGeometry` and builds nothing. Counts past the renderer draw limits return `CapacityOverflow`. The mesh is immutable after construction, so one mesh serves every instance and every frame. Transforms must be affine. `validate` and `checked` reject a bottom row other than exactly `(0, 0, 0, 1)`, so the CPU expansion and GPU indexed paths cannot disagree through the homogeneous divide.
 
 `Layer::IndexedWorld(&mesh, &instances, None)` draws the mesh in world space under the composition camera. `Some(view)` supplies an explicit view instead, so indexed geometry can share a rig with plain batches in one frame. Draw order follows the instance slice and depth testing matches `Layer::World`. Each swapchain image holds one mesh slot per layer position, keyed by mesh id and vertex and index offsets. A matching slot skips the vertex and index copy. A different mesh, a changed offset, a grown mesh or index buffer, or an empty slot rewrites that layer and records again. Instance matrices are not part of the slot. Vulkan rewrites the streamed matrices every frame for an instanced layer.
 
-The renderer automatically submits a large group in one GPU draw per layer. Vulkan groups 256 or more instances. OpenGL groups 32 or more on compatible drivers with instanced attributes and `GL_ARB_vertex_program`. Other OpenGL contexts use individual draws. Smaller groups retain the per-instance path to avoid buffer setup overhead. The thresholds are implementation choices based on the [instances benchmark](bench/instances.md).
+The renderer automatically submits a large group in one GPU draw per layer. Vulkan groups 256 or more instances. Smaller groups retain the per-instance path to avoid buffer setup overhead. The threshold is an implementation choice based on the [instances benchmark](bench/instances.md).
 
-Both backends stream a 64-byte matrix per instance. OpenGL caches the most recent mesh in the current context. Vulkan reuses a mapped buffer per swapchain image after its fence completes. Streams up to 1 MiB per image prefer host-visible device memory. When only the streamed transforms change, Vulkan can reuse the recorded draw. The instanced shader and buffers are created on first use, which can increase first-frame time and memory.
+The renderer streams a 64-byte matrix per instance. Vulkan reuses a mapped buffer per swapchain image after its fence completes. Streams up to 1 MiB per image prefer host-visible device memory. When only the streamed transforms change, Vulkan can reuse the recorded draw. The instanced shader and buffers are created on first use, which can increase first-frame time and memory.
 
 ```sh
 forge run --locked --release --features mesh3d --example instances -- --count 1024
-forge run --locked --release --features vulkan,mesh3d --example instances -- --count 1024
 ```
 
 `Layer::WorldView(&batch, &view)` draws a plain batch with an explicit view transform in place of the composition camera, with the same projection as `World`. Views are borrowed, which keeps layers small. `Camera::view()` returns the transform for the existing `distance` and `pitch_degrees` fields, so existing `Camera` and `Scene` literals keep working. Use `look_at` views there for yaw, roll or target-driven rigs. A non-finite view returns `InvalidCamera` at present time, and a non-finite instance returns `InvalidGeometry`.
@@ -295,7 +282,7 @@ Two CPU paths expand the same mesh into a `Batch`. `batch.mesh_instance(mesh, tr
 
 ## Draw text
 
-The opt-in `text` feature adds `BitmapFont` and `Glyph`. Risco ships no font data. You supply a table of glyphs, and each horizontal run of lit cells becomes one `Batch` rectangle, so OpenGL and Vulkan draw the same vertices. The text code also builds without the `window` feature. The [text example](examples/text.rs) carries an original 5 by 8 table and draws accented Portuguese lines with it.
+The opt-in `text` feature adds `BitmapFont` and `Glyph`. Risco ships no font data. You supply a table of glyphs, and each horizontal run of lit cells becomes one `Batch` rectangle, so the renderer draws the same vertices. The text code also builds without the `window` feature. The [text example](examples/text.rs) carries an original 5 by 8 table and draws accented Portuguese lines with it.
 
 ```sh
 forge run --release --features text --example text
@@ -333,8 +320,7 @@ One Unicode scalar maps to one glyph. There is no shaping, combining or grapheme
 The optional `vector-font` feature uses the system FreeType library on Linux and enables `textures`. Supply a font path or let [vector-text](examples/vector-text.rs) look for a system font.
 
 ```sh
-forge run --locked --release --features vector-font --example vector-text
-forge run --locked --release --features vulkan,vector-font --example vector-text /path/to/font.ttf
+forge run --locked --release --features vector-font --example vector-text /path/to/font.ttf
 ```
 
 `VectorFont::load(path, pixel_size, charset, fallback)` rasterizes up to 1,024 characters at a size of 1 to 256 pixels. The atlas uses one coverage byte per texel and leaves a one-pixel margin around each glyph. Each side is limited to 4,096 pixels. Read its dimensions and bytes with `font.coverage()`.
@@ -379,11 +365,11 @@ Flat layers use pixel coordinates with positive Y down. World layers share a dep
 
 ## Window size and scale
 
-Drawing coordinates are buffer pixels. `Frame::size`, `Window::size` and the `size` in `Event::Redraw` all report the buffer size in pixels, and both backends present at that size. `Frame::logical_size` and `Window::logical_size` report the surface size in logical coordinates. `Frame::buffer_scale` and `Window::buffer_scale` report buffer pixels per logical unit. At scale 1 the logical and pixel sizes are equal.
+Drawing coordinates are buffer pixels. `Frame::size`, `Window::size` and the `size` in `Event::Redraw` all report the buffer size in pixels, and the renderer presents at that size. `Frame::logical_size` and `Window::logical_size` report the surface size in logical coordinates. `Frame::buffer_scale` and `Window::buffer_scale` report buffer pixels per logical unit. At scale 1 the logical and pixel sizes are equal.
 
 The initial size passed to `run` or `with_window` uses logical units. On Windows the window thread requests per-monitor DPI awareness while the window is open. A DPI change resizes the client area and schedules a redraw. With fractional scaling and the viewporter protocol, Risco rounds the buffer dimensions and maps them to the logical window. Otherwise it uses the preferred integer scale on compositor version 6. On versions 3 to 5, Risco tracks up to eight outputs and follows the last output the surface entered. The first frame can appear at 1× before the enter event. Versions 1 and 2 stay at 1×.
 
-Moving the window to a display with a different preferred scale marks the window dirty. The next redraw reports the new pixel size, and the next present uses it on both backends. The logical size does not change in that redraw. Callbacks still pace animation, so a scale change does not spin the loop.
+Moving the window to a display with a different preferred scale marks the window dirty. The next redraw reports the new pixel size, and the next present uses it. The logical size does not change in that redraw. Callbacks still pace animation, so a scale change does not spin the loop.
 
 ```rust,no_run
 use risco::{Control, DrawResult, run};
@@ -402,7 +388,7 @@ Layouts that read `frame.size` on each redraw keep working at every scale, becau
 
 ## Pointer and keyboard input
 
-Enable `input` for pointer motion, buttons, scrolling, physical keys and focus events. [Editor](examples/editor.rs) reads `frame.events` on each redraw. The manual loop calls `window.drain_input(&mut events)` until the queue is empty. You can drain remaining events after `Close`. Escape closes the window and Space sets `space_pressed` in both builds.
+Enable `input` for pointer motion, buttons, scrolling, physical keys and focus events. [Editor](examples/editor.rs) reads `frame.events` on each redraw. The manual loop calls `window.drain_input(&mut events)` until the queue is empty. You can drain remaining events after `Close`. Escape closes the window and Space sets `space_pressed`.
 
 Coordinates are buffer pixels with positive Y down, matching flat layers and `Frame::size`. Wayland reports surface-local logical coordinates, and Risco scales them to buffer pixels with the current buffer scale. `Key` holds Linux evdev codes on both platforms. Physical keys from either platform translate to those values. The Wayland seat uses version 1. Risco does not interpret keymaps, modifiers, keyboard repeat settings or axis frames. Input waits for any outstanding frame callback.
 
@@ -416,12 +402,11 @@ The [textures example](examples/textures.rs) uploads an RGBA image, draws it und
 
 ```sh
 forge run --locked --release --features textures --example textures
-forge run --locked --release --features vulkan,textures --example textures
 ```
 
 `Image::new(width, height, pixels)` copies packed RGBA bytes with the top row first. The dimensions must be nonzero and the slice must contain exactly four bytes per pixel. Use `with_window` and call `renderer.create_texture(&image)` once. The renderer checks the device size limit.
 
-Add the handle to a `TexturedBatch` with `draw_image` or `draw_image_region`. Each vertex stores a position, tint and UV in 24 bytes. Consecutive draws using the same texture share one draw call. Both backends use linear sampling with clamped edges. UV coordinates run from (0, 0) at the top left to (1, 1) at the bottom right. Use `Layer::TexturedFlat` for blended images or `Layer::TexturedWorld` for depth testing.
+Add the handle to a `TexturedBatch` with `draw_image` or `draw_image_region`. Each vertex stores a position, tint and UV in 24 bytes. Consecutive draws using the same texture share one draw call. Sampling is linear with clamped edges. UV coordinates run from (0, 0) at the top left to (1, 1) at the bottom right. Use `Layer::TexturedFlat` for blended images or `Layer::TexturedWorld` for depth testing.
 
 After editing `image.pixels_mut()`, call `renderer.update_texture(texture, &image)`. Unchanged images skip the upload. A different image returns `Error::InvalidImage`. Vulkan waits for the upload fence on update and waits for device idle on explicit destruction. `renderer.destroy_texture(texture)` invalidates the handle. A stale handle or one belonging to another renderer returns `Error::InvalidTexture`.
 
@@ -459,11 +444,11 @@ The driver checks every output byte before reporting timing. It alternates the o
 forge run --locked --release --no-default-features --features vulkan-probe --example vulkan
 ```
 
-This optional executable needs the system Vulkan loader. It samples memory before creating an instance, after enumerating physical devices and after opening one graphics queue on the first device. It creates no swapchain and draws no frames. Use Prism with `--features vulkan` to measure the complete renderer.
+This optional executable needs the system Vulkan loader. It samples memory before creating an instance, after enumerating physical devices and after opening one graphics queue on the first device. It creates no swapchain and draws no frames. Use Prism to measure the complete renderer.
 
 ## Test
 
-[CI](.github/workflows/ci.yml) reads the minimum Rust version from `Cargo.toml` and checks Ubuntu 26.04 and Windows. The graphics tests link `wl_display_dispatch_timeout`, which Ubuntu 26.04 provides through Wayland 1.24. Install `libwayland-dev`, `libegl-dev`, `libopengl-dev` and `libvulkan-dev` for the graphics builds. The `vector-font` feature also needs `libfreetype-dev`. CPU-only builds need none of them. CI installs `fonts-dejavu-core`. Local tests that load fonts skip when no supported system font is present. Run the package check from a clean checkout.
+[CI](.github/workflows/ci.yml) reads the minimum Rust version from `Cargo.toml` and checks Ubuntu 26.04 and Windows. The graphics tests link `wl_display_dispatch_timeout`, which Ubuntu 26.04 provides through Wayland 1.24. Install `libwayland-dev` and `libvulkan-dev` for the graphics builds. The `vector-font` feature also needs `libfreetype-dev`. CPU-only builds need none of them. CI installs `fonts-dejavu-core`. Local tests that load fonts skip when no supported system font is present. Run the package check from a clean checkout.
 
 Run `./tools/shaders.sh --check` with `glslc` and `spirv-tools`. It diffs the sources and checked-in artifacts against `shaders.manifest`, so a swapped or stale binary fails. It validates a fresh compilation without comparing bytes, since glslc versions differ. This leaves the working tree unchanged.
 
@@ -473,7 +458,7 @@ Run the same checks locally with Forge, Bash and jq.
 ./tools/ci.sh
 ```
 
-The script reads the Cargo feature graph. Linux checks the bare library, CPU features, default and extended OpenGL, Vulkan and all features. Windows runs tests without Vulkan and FreeType DLLs and builds all targets with every feature. Cargo discovers examples through `--all-targets`. Declare their `required-features` in `Cargo.toml`. If a new feature needs a separate native runtime, update the exclusions in the script.
+The script reads the Cargo feature graph. Linux checks the bare library, CPU features, the default window build, the older `vulkan` alias invocation and all features. Windows runs the CPU-safe tests without the Vulkan loader and FreeType DLLs and builds all targets with every feature, linking the import stubs without loading them. Cargo discovers examples through `--all-targets`. Declare their `required-features` in `Cargo.toml`. If a new feature needs a separate native runtime, update the exclusions in the script.
 
 The window builds use this guide for doctests. Window examples compile with `no_run`. Run the GPU and instruction checks below separately on a machine with the required hardware.
 
@@ -485,7 +470,6 @@ On Linux x86-64 with AVX, use Valgrind Callgrind to check instruction counts. Th
 
 ```sh
 forge test --locked --release --example prism --config profile.release.strip=false -- --ignored --nocapture
-forge test --locked --release --features vulkan --example prism --config profile.release.strip=false -- --ignored --nocapture
 ```
 
 The limits cover 32,000 rectangles, 64 rotations of 3,000 vertices, 256 animated frames and 64 pause changes. They were measured with Forge 0.2.1 and Valgrind 3.26. Compiler changes can affect these counts. Compare both revisions with the same tools before changing a limit.
@@ -507,13 +491,11 @@ The graphics paths call native libraries and stay outside Miri. Run those throug
 
 ### GPU checks
 
-Run the GPU tests in a Wayland session on Linux. They cover the callback loop and a five-layer composition. The 48-frame test reads pixels after presentation work. It checks depth, blending, clipping, resize, layer order and draw counts. Vulkan requires transfer-source support. Each reused image in the retained fixture needs one 96-byte update, no new vertex buffer and no command recording. A separate grid test changes the same three cells among 16,384 rectangles in one, two and 64 retained layers. It verifies the rendered colors and checks that Vulkan copies only 288 vertex bytes per reused image when the edits span multiple batches. The checks count application work. The extended checks cover partial texture updates, indexed meshes, camera changes and nested OpenGL contexts. The glyph readback test requires a system font such as DejaVu Sans.
+Run the GPU tests in a Wayland session on Linux. They cover the callback loop and a five-layer composition. The 48-frame test reads pixels after presentation work. It checks depth, blending, clipping, resize, layer order and draw counts. Vulkan requires transfer-source support. Each reused image in the retained fixture needs one 96-byte update, no new vertex buffer and no command recording. A separate grid test changes the same three cells among 16,384 rectangles in one, two and 64 retained layers. It verifies the rendered colors and checks that Vulkan copies only 288 vertex bytes per reused image when the edits span multiple batches. The checks count application work. The extended checks cover partial texture updates, indexed meshes, camera changes and nested Vulkan devices. The glyph readback test requires a system font such as DejaVu Sans.
 
 ```sh
 forge test --locked --release --lib -- --ignored --test-threads=1
 forge test --locked --release --lib --features vulkan -- --ignored --test-threads=1
-gl=$(forge metadata --locked --no-deps --format-version 1 | jq -r -L tools 'include "features"; .packages[0] | without(["vulkan","vulkan-probe"])')
-forge test --locked --release --lib --features "$gl" platform::checks -- --ignored --test-threads=1
 forge test --locked --release --lib --all-features platform::checks -- --ignored --test-threads=1
 ```
 
@@ -521,8 +503,8 @@ forge test --locked --release --lib --all-features platform::checks -- --ignored
 
 ```sh
 ./tools/graphics.sh
-./tools/graphics.sh vk-basic
-RISCO_GRAPHICS_TIMEOUT=300 ./tools/graphics.sh vk-extended
+./tools/graphics.sh basic
+RISCO_GRAPHICS_TIMEOUT=300 ./tools/graphics.sh extended
 ```
 
 For per-phase Vulkan timing, use the opt-in profile in [bench/frame-profile.md](bench/frame-profile.md). It runs only with `RISCO_FRAME_PROFILE=1` and splits acquire, fence, prepare, record, submit and present for one retained grid workload.
@@ -541,7 +523,7 @@ This test draws 16,384 rectangles. It records timestamps around the render pass 
 The allocator total counts cumulative requests per heap, including test readback buffers and excluding driver-owned swapchain images. The optional `VK_EXT_memory_budget` figures estimate current usage and budget. A discrete GPU can also expose host-visible device memory.
 
 ```sh
-forge test --locked --release --lib --features vulkan vulkan_gpu_timing_and_memory_evidence -- --ignored --nocapture --test-threads=1
+forge test --locked --release --lib vulkan_gpu_timing_and_memory_evidence -- --ignored --nocapture --test-threads=1
 ```
 
 ## License

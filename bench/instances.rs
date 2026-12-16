@@ -397,11 +397,7 @@ fn main() -> DrawResult {
     } else {
         "incomplete"
     };
-    let backend = if cfg!(feature = "vulkan") {
-        "vulkan"
-    } else {
-        "opengl"
-    };
+    let backend = "vulkan";
     let mut row = format!(
         "instances-v1 renderer={backend} renderer_name={} commit={} count={} warmup={} frames={} presented={} warmup_presented={} complete={} outcome={outcome} resized={} early_close={} software={} width={} height={} vertices={} indices={} prep_ns={prep_ns} cold_ns={} first_present_ns={} geometry_ns={} present_ns={} geometry_ns_per_frame={} present_ns_per_frame={}",
         summary.renderer_name,

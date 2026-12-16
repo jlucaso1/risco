@@ -4,16 +4,11 @@ use std::cell::Cell;
 
 thread_local! {
     static DRAWS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
-    #[cfg(feature = "vulkan")]
     static UPLOAD: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
-    #[cfg(feature = "vulkan")]
     static ALLOCATED: Cell<usize> = const { Cell::new(0) };
-    #[cfg(feature = "vulkan")]
     static REQUESTED: Cell<[u64; 16]> = const { Cell::new([0; 16]) };
-    #[cfg(feature = "vulkan")]
     // Vertex buffer binds, pipeline binds and matrix pushes per recording.
     static BINDS: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
-    #[cfg(feature = "vulkan")]
     static MEASURING: Cell<bool> = const { Cell::new(false) };
     #[cfg(feature = "textures")]
     static TEXTURE_UPLOADS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
@@ -40,54 +35,44 @@ pub(super) fn draw(vertices: usize) {
     DRAWS.set((calls + 1, total + vertices));
 }
 
-#[cfg(feature = "vulkan")]
 pub(super) fn upload(vertices: usize) {
     let (bytes, copies) = UPLOAD.get();
     UPLOAD.set((bytes + vertices * size_of::<Vertex>(), copies + 1));
 }
 
-#[cfg(feature = "vulkan")]
 pub(super) fn take_upload() -> usize {
     UPLOAD.take().0
 }
 
-#[cfg(feature = "vulkan")]
 pub(super) fn take_upload_stats() -> (usize, usize) {
     UPLOAD.take()
 }
 
-#[cfg(feature = "vulkan")]
 pub(super) fn allocated(bytes: usize) {
     ALLOCATED.set(ALLOCATED.get() + bytes);
 }
 
-#[cfg(feature = "vulkan")]
 pub(super) fn bind_vertex() {
     let [v, p, m] = BINDS.get();
     BINDS.set([v + 1, p, m]);
 }
 
-#[cfg(feature = "vulkan")]
 pub(super) fn bind_pipeline() {
     let [v, p, m] = BINDS.get();
     BINDS.set([v, p + 1, m]);
 }
 
-#[cfg(feature = "vulkan")]
 pub(super) fn push_matrix() {
     let [v, p, m] = BINDS.get();
     BINDS.set([v, p, m + 1]);
 }
 
-#[cfg(feature = "vulkan")]
 pub(super) fn measuring() -> bool {
     MEASURING.get()
 }
 
-#[cfg(feature = "vulkan")]
 pub(super) struct MeasuringGuard;
 
-#[cfg(feature = "vulkan")]
 impl MeasuringGuard {
     pub(super) fn new() -> Self {
         assert!(!MEASURING.replace(true));
@@ -96,7 +81,6 @@ impl MeasuringGuard {
     }
 }
 
-#[cfg(feature = "vulkan")]
 impl Drop for MeasuringGuard {
     fn drop(&mut self) {
         MEASURING.set(false);
@@ -106,19 +90,16 @@ impl Drop for MeasuringGuard {
 /// Cumulative exact bytes passed as allocationSize to vkAllocateMemory,
 /// summed per heap. This counts every allocation on the thread since it
 /// last reset, including test readback buffers. It is not live memory.
-#[cfg(feature = "vulkan")]
 pub(super) fn requested(bytes: u64, heap: u32) {
     let mut heaps = REQUESTED.get();
     heaps[heap as usize] += bytes;
     REQUESTED.set(heaps);
 }
 
-#[cfg(feature = "vulkan")]
 pub(super) fn requested_by_heap() -> [u64; 16] {
     REQUESTED.get()
 }
 
-#[cfg(feature = "vulkan")]
 #[test]
 fn requested_bytes_accumulate_per_heap() {
     REQUESTED.take();
@@ -138,16 +119,13 @@ fn requested_bytes_accumulate_per_heap() {
 fn layer_order_and_frame_cost() -> DrawResult {
     Connection::with_window(c"Risco test", [320, 240], |window| {
         let gpu = Gpu::open(window)?;
-        #[cfg(feature = "vulkan")]
         let mut gpu = gpu;
-        #[cfg(feature = "vulkan")]
         let mut images = std::collections::BTreeSet::new();
         let mut scene = Scene::default();
         for i in 0..48 {
             if i == 15 {
                 window.resize_for_test([416, 272]);
             }
-            #[cfg(feature = "vulkan")]
             if i == 10 {
                 gpu.invalidate();
             }
@@ -210,11 +188,9 @@ fn layer_order_and_frame_cost() -> DrawResult {
             window.request_frame()?;
             let pixels = gpu.render_pixels(&scene.composition())?;
             let draws = DRAWS.take();
-            #[cfg(feature = "vulkan")]
             let cost = (take_upload(), ALLOCATED.take());
             assert_eq!(pixels.len(), w as usize * h as usize * 4);
             if i >= 30 {
-                #[cfg(feature = "vulkan")]
                 if images.insert(gpu.image_index()) {
                     assert_eq!(draws, (2, 18));
                     assert_eq!(cost, (288, 512));
@@ -222,11 +198,9 @@ fn layer_order_and_frame_cost() -> DrawResult {
                     assert_eq!(draws, (0, 0));
                     assert_eq!(cost, (96, 0));
                 }
-                #[cfg(not(feature = "vulkan"))]
-                assert_eq!(draws, (2, 18));
             } else {
                 let expected = [(0, 0), (1, 6), (2, 12), (3, 15), (1, 6)][i as usize % 5];
-                if !cfg!(feature = "vulkan") || draws.0 != 0 {
+                if draws.0 != 0 {
                     assert_eq!(draws, expected);
                 }
             }
@@ -322,7 +296,6 @@ fn repeated_resize_and_restart_after_failure() -> DrawResult {
                 assert!(matches!(window.wait()?, super::Event::Redraw { .. }));
                 let size = if i % 2 == 0 { [320, 240] } else { [416, 272] };
                 window.0.resize_for_test(size);
-                #[cfg(feature = "vulkan")]
                 if i == 7 {
                     renderer.gpu.invalidate();
                 }
@@ -532,15 +505,12 @@ fn animation_uses_callbacks_and_propagates_paint_errors() {
     assert_eq!(calls, 3);
 }
 
-#[cfg(feature = "vulkan")]
 mod bindings;
 mod grid;
 #[cfg(feature = "mesh3d")]
 mod instances;
-#[cfg(feature = "vulkan")]
 pub(super) mod profile;
 
-#[cfg(feature = "vulkan")]
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn vulkan_gpu_timing_and_memory_evidence() -> DrawResult {
@@ -647,7 +617,6 @@ fn offscreen_matches_gpu_flat_rendering() -> DrawResult {
     use crate::{Batch, Camera, Composition, Layer, Offscreen};
     Connection::with_window(c"Offscreen differential", [64, 48], |window| {
         let gpu = Gpu::open(window)?;
-        #[cfg(feature = "vulkan")]
         let mut gpu = gpu;
         let vertex = |x, y, z, color| Vertex::new([x, y, z], color);
         let mut flat = Batch::default();
@@ -699,10 +668,7 @@ fn offscreen_matches_gpu_flat_rendering() -> DrawResult {
         // GPU readback starts at the bottom and carries the same
         // premultiplied bytes as the CPU target. A2 swapchain formats
         // quantize alpha to two bits, so only that channel loosens.
-        #[cfg(feature = "vulkan")]
         let alpha_tolerance = if gpu.two_bit_alpha() { 43 } else { 1 };
-        #[cfg(not(feature = "vulkan"))]
-        let alpha_tolerance = 1;
         assert_readback_matches(&gpu_pixels, cpu.pixels(), w, 1, alpha_tolerance);
         Ok(())
     })
@@ -714,7 +680,6 @@ fn transparent_destination_layers_match_offscreen() -> DrawResult {
     use crate::{Batch, Camera, Composition, Layer, Offscreen};
     Connection::with_window(c"Transparent destination", [64, 48], |window| {
         let gpu = Gpu::open(window)?;
-        #[cfg(feature = "vulkan")]
         let mut gpu = gpu;
         // A transparent clear, translucent layers over it, and a
         // zero alpha layer on top. Straight inputs composite
@@ -743,10 +708,7 @@ fn transparent_destination_layers_match_offscreen() -> DrawResult {
         // Two alpha bits quantize each layer. The stored alpha read
         // back into the next blend can push the result one full
         // two-bit step from the CPU byte, while RGB stays exact.
-        #[cfg(feature = "vulkan")]
         let alpha_tolerance = if gpu.two_bit_alpha() { 85 } else { 1 };
-        #[cfg(not(feature = "vulkan"))]
-        let alpha_tolerance = 1;
         assert_readback_matches(&gpu_pixels, cpu.pixels(), w, 2, alpha_tolerance);
         // The zero alpha layer leaves the far right fully transparent.
         let [w, h] = window.size();
@@ -762,7 +724,6 @@ fn two_bit_alpha_matches_per_step_quantization() -> DrawResult {
     use crate::{Batch, Camera, Composition, Layer, Offscreen};
     Connection::with_window(c"Two bit alpha", [64, 48], |window| {
         let gpu = Gpu::open(window)?;
-        #[cfg(feature = "vulkan")]
         let mut gpu = gpu;
         // Alphas 85 and 170 are exact in two bits. Their blend lands
         // at 198 on the CPU, far from every two-bit rounding boundary,
@@ -793,10 +754,7 @@ fn two_bit_alpha_matches_per_step_quantization() -> DrawResult {
         assert!(gpu_pixels[index].abs_diff(0) <= 1);
         assert!(gpu_pixels[index + 1].abs_diff(0) <= 1);
         assert!(gpu_pixels[index + 2].abs_diff(255) <= 1);
-        #[cfg(feature = "vulkan")]
         let two_bit = gpu.two_bit_alpha();
-        #[cfg(not(feature = "vulkan"))]
-        let two_bit = false;
         let mut expected = cpu.pixels().to_vec();
         if two_bit {
             for pixel in expected.as_chunks_mut::<4>().0 {
@@ -816,7 +774,6 @@ fn indexed_world_matches_expanded_world() -> DrawResult {
     use crate::{Batch, Camera, Composition, Error, Layer, Mesh, Transform3D};
     Connection::with_window(c"Indexed mesh", [320, 240], |window| {
         let gpu = Gpu::open(window)?;
-        #[cfg(feature = "vulkan")]
         let mut gpu = gpu;
         let vertex = |p: [f32; 3], c: [u8; 4]| Vertex::new(p, c);
         let vertices = [
@@ -914,7 +871,6 @@ fn custom_view_transitions_do_not_reuse_recorded_commands() -> DrawResult {
     use crate::{Batch, Camera, Composition, Layer, Mesh, Transform3D};
     Connection::with_window(c"Custom transitions", [320, 240], |window| {
         let gpu = Gpu::open(window)?;
-        #[cfg(feature = "vulkan")]
         let mut gpu = gpu;
         let same = |a: &[u8], b: &[u8]| {
             a.as_chunks::<4>()
@@ -1039,7 +995,6 @@ fn indexed_world_with_explicit_view_matches_expanded() -> DrawResult {
     use crate::{Batch, Camera, Composition, Layer, Mesh, Transform3D};
     Connection::with_window(c"Mixed views", [320, 240], |window| {
         let gpu = Gpu::open(window)?;
-        #[cfg(feature = "vulkan")]
         let mut gpu = gpu;
         let vertex = |p: [f32; 3], c: [u8; 4]| Vertex::new(p, c);
         let vertices = [
@@ -1094,7 +1049,6 @@ fn indexed_world_with_explicit_view_matches_expanded() -> DrawResult {
                 3 * instances.len() * indices.len()
             )
         );
-        #[cfg(feature = "vulkan")]
         {
             assert_eq!(BINDS.take(), [2, 1, 5]);
         }

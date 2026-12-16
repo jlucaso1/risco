@@ -334,10 +334,7 @@ fn textured_layer_over_a_transparent_destination() -> DrawResult {
                 pixels[index + 3],
             ]
         };
-        #[cfg(feature = "vulkan")]
         let alpha_tolerance = if gpu.two_bit_alpha() { 43 } else { 2 };
-        #[cfg(not(feature = "vulkan"))]
-        let alpha_tolerance = 2;
         let left = sample(80, 120);
         assert!(
             left[0].abs_diff(64) <= 2
@@ -359,21 +356,22 @@ fn textured_layer_over_a_transparent_destination() -> DrawResult {
     })
 }
 
-#[cfg(not(feature = "vulkan"))]
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
-fn nested_gl_contexts_keep_textures_on_their_own_gpu() -> DrawResult {
+fn nested_gpus_keep_textures_on_their_own_gpu() -> DrawResult {
     use crate::{Composition, Image, Layer, Rect, TexturedBatch};
-    // Two live GPUs, interleaved operations. Opening the inner GPU makes
-    // its context current. Each GPU must rebind its own context before
-    // texture and draw calls, the renderer name must stay valid
-    // with no context guarantee, and dropping the inner GPU while the
-    // outer context is current must not disturb the outer one.
-    fn render_center(gpu: &Gpu, window: &Connection, batch: &TexturedBatch) -> DrawResult<[u8; 3]> {
+    // Two live GPUs, interleaved operations. Each GPU owns its device,
+    // swapchain and textures, and dropping the inner GPU must not
+    // disturb the outer one.
+    fn render_center(
+        gpu: &mut Gpu,
+        window: &Connection,
+        batch: &TexturedBatch,
+    ) -> DrawResult<[u8; 3]> {
         let plan = Composition {
             clear: [0, 0, 0, 255],
             camera: crate::Camera::default(),
-            layers: [Layer::TexturedFlat(batch)],
+            layers: [Layer::TexturedFlat(batch), Layer::Empty, Layer::Empty],
         };
         window.request_frame()?;
         let pixels = gpu.render_pixels(&plan)?;
@@ -394,7 +392,7 @@ fn nested_gl_contexts_keep_textures_on_their_own_gpu() -> DrawResult {
         let mut outer_batch = TexturedBatch::default();
         outer_batch.draw_image(outer_texture, Rect::new(0., 0., 320., 240.), [255; 4])?;
         assert!(close(
-            render_center(&outer, outer_window, &outer_batch)?,
+            render_center(&mut outer, outer_window, &outer_batch)?,
             [255, 0, 0]
         ));
         Connection::with_window(c"Inner", [320, 240], |inner_window| {
@@ -405,7 +403,7 @@ fn nested_gl_contexts_keep_textures_on_their_own_gpu() -> DrawResult {
             let mut inner_batch = TexturedBatch::default();
             inner_batch.draw_image(inner_texture, Rect::new(0., 0., 320., 240.), [255; 4])?;
             assert!(close(
-                render_center(&inner, inner_window, &inner_batch)?,
+                render_center(&mut inner, inner_window, &inner_batch)?,
                 [0, 255, 0]
             ));
             // Outer update and render while the inner GPU is still alive.
@@ -414,7 +412,7 @@ fn nested_gl_contexts_keep_textures_on_their_own_gpu() -> DrawResult {
             }
             outer.update_texture(outer_texture, &outer_image)?;
             assert!(close(
-                render_center(&outer, outer_window, &outer_batch)?,
+                render_center(&mut outer, outer_window, &outer_batch)?,
                 [0, 0, 255]
             ));
             // Inner again after the outer context took over.
@@ -423,14 +421,13 @@ fn nested_gl_contexts_keep_textures_on_their_own_gpu() -> DrawResult {
             }
             inner.update_texture(inner_texture, &inner_image)?;
             assert!(close(
-                render_center(&inner, inner_window, &inner_batch)?,
+                render_center(&mut inner, inner_window, &inner_batch)?,
                 [255, 255, 0]
             ));
-            // Outer once more, so its context is current, then drop the
-            // inner GPU. Its drop must not unbind the outer context or
-            // delete names through it.
+            // Outer once more, then drop the inner GPU. Its drop must
+            // not disturb the outer device or its textures.
             assert!(close(
-                render_center(&outer, outer_window, &outer_batch)?,
+                render_center(&mut outer, outer_window, &outer_batch)?,
                 [0, 0, 255]
             ));
             drop(inner);
@@ -440,7 +437,7 @@ fn nested_gl_contexts_keep_textures_on_their_own_gpu() -> DrawResult {
             }
             outer.update_texture(outer_texture, &outer_image)?;
             assert!(close(
-                render_center(&outer, outer_window, &outer_batch)?,
+                render_center(&mut outer, outer_window, &outer_batch)?,
                 [255, 0, 255]
             ));
             Ok(())
@@ -483,7 +480,6 @@ fn clipped_image_samples_the_same_texels_after_rotation() -> DrawResult {
                 layers: [Layer::TexturedFlat(&batch)],
             })
         };
-        #[cfg(feature = "vulkan")]
         let mut render = render;
         let full = render(Rect::new(0., 0., 320., 240.))?;
         let cropped = render(Rect::new(64., 64., 64., 64.))?;
@@ -525,7 +521,6 @@ fn partial_texture_updates_upload_only_the_dirty_rect() -> DrawResult {
         let mut image = Image::new(8, 8, &pixels)?;
         let tex_a = gpu.create_texture(&image)?;
         assert_eq!(super::take_texture_upload_stats(), (1, 256));
-        #[cfg(feature = "vulkan")]
         assert_eq!(
             gpu.texture_staging_bytes(),
             0,
@@ -536,7 +531,6 @@ fn partial_texture_updates_upload_only_the_dirty_rect() -> DrawResult {
         image.write_rect(ImageRect::new(2, 2, 2, 2), &[255, 0, 0, 255].repeat(4))?;
         gpu.update_texture(tex_a, &image)?;
         assert_eq!(super::take_texture_upload_stats(), (1, 16));
-        #[cfg(feature = "vulkan")]
         assert_eq!(gpu.texture_staging_bytes(), 16);
         gpu.update_texture(tex_a, &image)?;
         assert_eq!(super::take_texture_upload_stats(), (0, 0));
@@ -564,7 +558,6 @@ fn partial_texture_updates_upload_only_the_dirty_rect() -> DrawResult {
         // bounding rect of 6 by 3 texels.
         let tex_b = gpu.create_texture(&image)?;
         assert_eq!(super::take_texture_upload_stats(), (1, 256));
-        #[cfg(feature = "vulkan")]
         assert_eq!(
             gpu.texture_staging_bytes(),
             16,
@@ -598,12 +591,10 @@ fn partial_texture_updates_upload_only_the_dirty_rect() -> DrawResult {
         assert!(close_texel(texel(&shown, window, 3, 3), [0, 255, 255]));
         assert!(close_texel(texel(&shown, window, 2, 2), [255, 0, 0]));
 
-        #[cfg(feature = "vulkan")]
         let requested_before: u64 = super::requested_by_heap().iter().sum();
         image.write_rect(ImageRect::new(1, 5, 2, 1), &[9, 9, 9, 255].repeat(2))?;
         gpu.update_texture(tex_a, &image)?;
         assert_eq!(super::take_texture_upload_stats(), (1, 8));
-        #[cfg(feature = "vulkan")]
         assert_eq!(
             super::requested_by_heap().iter().sum::<u64>(),
             requested_before,
@@ -661,29 +652,20 @@ fn font_coverage_matches_the_rgba_reference() -> DrawResult {
         for size in [16u32, 24, 48, 64] {
             let sized = VectorFont::load(&path, size, &charset, Some('?'))?;
             super::take_texture_upload_stats();
-            #[cfg(feature = "vulkan")]
             let size_before: u64 = super::requested_by_heap().iter().sum();
             let sized_texture = gpu.create_font_texture(sized.coverage())?;
             let (_, sized_uploaded) = super::take_texture_upload_stats();
-            #[cfg(feature = "vulkan")]
             eprintln!(
                 "FONT_GPU_SIZE backend=vulkan px={size} dims={}x{} upload={sized_uploaded} requested_delta={}",
                 sized.coverage().width(),
                 sized.coverage().height(),
                 super::requested_by_heap().iter().sum::<u64>() - size_before
             );
-            #[cfg(not(feature = "vulkan"))]
-            eprintln!(
-                "FONT_GPU_SIZE backend=gl px={size} dims={}x{} upload={sized_uploaded}",
-                sized.coverage().width(),
-                sized.coverage().height()
-            );
             gpu.destroy_texture(sized_texture)?;
         }
         // A coverage slot uploads one byte per texel on the supported
         // single channel path and accepts no regular image update.
         super::take_texture_upload_stats();
-        #[cfg(feature = "vulkan")]
         let requested_before: u64 = super::requested_by_heap().iter().sum();
         let font_texture = gpu.create_font_texture(font.coverage())?;
         let (_, uploaded) = super::take_texture_upload_stats();
@@ -691,14 +673,9 @@ fn font_coverage_matches_the_rgba_reference() -> DrawResult {
             uploaded, texels,
             "font upload bytes for {atlas_w}x{atlas_h}"
         );
-        #[cfg(feature = "vulkan")]
         eprintln!(
             "FONT_GPU backend=vulkan dims={atlas_w}x{atlas_h} payload={texels} upload={uploaded} requested_delta={}",
             super::requested_by_heap().iter().sum::<u64>() - requested_before
-        );
-        #[cfg(not(feature = "vulkan"))]
-        eprintln!(
-            "FONT_GPU backend=gl dims={atlas_w}x{atlas_h} payload={texels} upload={uploaded}"
         );
         let plain = Image::new(1, 1, &[255; 4])?;
         assert_eq!(
@@ -706,10 +683,8 @@ fn font_coverage_matches_the_rgba_reference() -> DrawResult {
             Err(crate::Error::InvalidImage),
             "regular image update of a font slot"
         );
-        #[cfg(feature = "vulkan")]
         let reference_before: u64 = super::requested_by_heap().iter().sum();
         let reference_texture = gpu.create_texture(&reference)?;
-        #[cfg(feature = "vulkan")]
         eprintln!(
             "FONT_GPU_REF backend=vulkan dims={atlas_w}x{atlas_h} upload={} requested_delta={}",
             texels * 4,

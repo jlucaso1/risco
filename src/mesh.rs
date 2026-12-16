@@ -9,15 +9,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// operand first, so `a * b` transforms by `b` and then by `a`.
 /// Builders record their inputs as given, including non-finite ones.
 /// Call [`Transform3D::validate`] on values from input or storage.
-/// Presenting a world layer that uses a transform validates it in
-/// both backends.
+/// Presenting a world layer that uses a transform validates it.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transform3D {
     columns: [[f32; 4]; 4],
 }
 
-// The GL instance stream reads four contiguous float columns directly.
+// The Vulkan instance stream reads four contiguous float columns directly.
 const _: () = {
     assert!(size_of::<Transform3D>() == 64);
     assert!(align_of::<Transform3D>() == align_of::<f32>());
@@ -148,7 +147,7 @@ impl Transform3D {
     }
 
     /// Column-major flat form, matching the native matrix layout
-    /// both backends consume.
+    /// the Vulkan backend consumes.
     pub fn to_array(&self) -> [f32; 16] {
         std::array::from_fn(|i| self.columns[i / 4][i % 4])
     }
@@ -242,7 +241,7 @@ impl Mesh {
     /// Copy and check a mesh. An index count that is not a multiple
     /// of three, an index past the last vertex, or a non-finite
     /// vertex position returns [`Error::InvalidGeometry`] and
-    /// builds nothing. Counts past the backend draw limits return
+    /// builds nothing. Counts past the renderer draw limits return
     /// [`Error::CapacityOverflow`] before any allocation. An empty
     /// mesh draws nothing.
     pub fn new(vertices: &[Vertex], indices: &[u32]) -> DrawResult<Self> {

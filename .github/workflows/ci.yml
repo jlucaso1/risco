@@ -41,7 +41,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libwayland-dev libegl-dev libopengl-dev libvulkan-dev libfreetype-dev fonts-dejavu-core \
+            libwayland-dev libvulkan-dev libfreetype-dev fonts-dejavu-core \
             glslc spirv-tools
       - name: Run checks
         run: CARGO=cargo ./tools/ci.sh
