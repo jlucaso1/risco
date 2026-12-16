@@ -154,11 +154,18 @@ impl Image {
         Self::from_validated(width, height, owned)
     }
 
-    /// Adopt packed straight RGBA bytes with the first row at the top,
-    /// without copying them. The length must be exactly
-    /// `width * height * 4` and both dimensions must be nonzero. On a
-    /// bad length the vector is dropped and `Error::InvalidImage` is
-    /// returned.
+    /// Adopt packed straight RGBA bytes with the first row at the top.
+    /// The length must be exactly `width * height * 4` and both
+    /// dimensions must be nonzero. On a bad length the vector is
+    /// dropped and `Error::InvalidImage` is returned.
+    ///
+    /// Adoption is copy-free only when the vector's capacity equals
+    /// its length, as with `vec![...]` or a buffer reserved exactly.
+    /// Excess capacity is released when the vector becomes the
+    /// image's boxed slice, and that shrink may reallocate and copy
+    /// the pixels once. Callers that need the no-copy path should
+    /// hand over an exact-capacity vector; callers that only need
+    /// correct pixels may pass any capacity.
     pub fn from_vec(width: u32, height: u32, pixels: Vec<u8>) -> DrawResult<Self> {
         Self::validate_len(width, height, pixels.len())?;
         Self::from_validated(width, height, pixels)
@@ -374,7 +381,7 @@ mod tests {
     }
 
     #[test]
-    fn image_from_vec_validates_without_copying() {
+    fn image_from_vec_adopts_exact_capacity_without_copying() {
         let bytes = vec![1, 2, 3, 4, 5, 6, 7, 8];
         let adopted = bytes.as_ptr();
         let image = Image::from_vec(2, 1, bytes).unwrap();
@@ -393,6 +400,19 @@ mod tests {
             Image::from_vec(u32::MAX, u32::MAX, vec![0; 4]).err(),
             Some(Error::InvalidImage)
         );
+    }
+
+    #[test]
+    fn image_from_vec_accepts_excess_capacity() {
+        // Excess capacity is released on adoption and the shrink may
+        // reallocate, so only the pixels and dimensions are pinned,
+        // never the pointer.
+        let mut bytes = Vec::with_capacity(64);
+        bytes.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(bytes.capacity() > bytes.len());
+        let image = Image::from_vec(2, 1, bytes).unwrap();
+        assert_eq!((image.width(), image.height()), (2, 1));
+        assert_eq!(image.pixels(), &[1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]

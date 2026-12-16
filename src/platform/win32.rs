@@ -7,7 +7,7 @@
 
 #[cfg(feature = "input")]
 use super::input::{InputEvent, InputTracker, Key, PointerAxis, PointerButton, wheel_value};
-use super::{Event, FramePacing, frame_pacing, remaining, wait_timeout_ms};
+use super::{Event, FramePacing, NOMINAL_FRAME_MS, frame_pacing, remaining, wait_timeout_ms};
 use crate::{DrawResult, Error};
 #[cfg(feature = "input")]
 use std::cell::RefCell;
@@ -1040,14 +1040,14 @@ impl Connection {
         let start = unsafe { GetTickCount64() };
         loop {
             let elapsed = unsafe { GetTickCount64() }.saturating_sub(start);
-            if elapsed >= 16 {
+            if elapsed >= NOMINAL_FRAME_MS {
                 break;
             }
             let waited = unsafe {
                 MsgWaitForMultipleObjectsEx(
                     0,
                     null(),
-                    (16 - elapsed) as u32,
+                    (NOMINAL_FRAME_MS - elapsed) as u32,
                     QS_ALLINPUT,
                     MWMO_INPUTAVAILABLE,
                 )
@@ -1175,7 +1175,9 @@ impl Connection {
             self.state.frame_pending.set(true);
             // SAFETY: GetTickCount64 only reads the tick count.
             let now = unsafe { GetTickCount64() };
-            self.state.frame_deadline.set(now.saturating_add(16));
+            self.state
+                .frame_deadline
+                .set(now.saturating_add(NOMINAL_FRAME_MS));
         }
         Ok(())
     }

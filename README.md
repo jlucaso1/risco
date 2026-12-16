@@ -8,7 +8,7 @@ Migrating from a release with the OpenGL backend: windowed builds now need the s
 
 ## Windows x64
 
-Build on Windows with the Rust MSVC or GNU toolchain. The renderer uses Win32 and loads `vulkan-1.dll` at startup. Install a GPU driver that provides Vulkan. Risco uses the Windows 10 per-monitor DPI APIs. Running a windowed build needs the loader on the machine, while the CPU-only builds and tests need neither it nor FreeType.
+Build on Windows with the Rust MSVC or GNU toolchain. The renderer uses Win32 and links `vulkan-1.dll` as an import, so the operating system resolves it before `main` runs. Install a GPU driver that provides Vulkan. Risco uses the Windows 10 per-monitor DPI APIs. A windowed binary does not start at all without the loader on the machine, while the CPU-only builds and tests need neither it nor FreeType.
 
 ```sh
 cargo run --locked --release --example prism
@@ -116,7 +116,6 @@ The callback returns `DrawResult<Control>`. Return `Ok(Control::Animate)` for an
 
 `Rect::contains(point)` hit-tests the half-open rectangle `[origin, origin + size)` on both axes: origin edges are inside, far edges are outside, and an edge shared by two abutting rectangles belongs to the one that starts there. Zero or negative extents and NaN values contain nothing; nothing is normalized. `Transform2D` builds from `translation`, `scale` and `rotation` (radians, positive turns X toward Y, clockwise where Y points down), composes with `*` like `Transform3D` (`parent * local` applies `local` first), and maps points with `apply`. `inverse()` returns the undoing transform or `None` for a singular, non-finite or unrepresentable one; cache it while the transform is unchanged and map pointer positions through it into local coordinates for hit testing, as [Panel](examples/panel.rs) does for its rotated, zoomed control.
 
-For hit testing, `rect.contains(point)` uses the half-open rectangle `[origin, origin + size)` on both axes, so a point on an edge shared by two abutting rectangles belongs to exactly one of them. Nothing is normalized: a zero or negative extent contains nothing, and neither does a NaN origin, extent or point.
 
 Canvas drawing checks points and rectangle sizes in every build. A non-finite point, a negative width or height, or an overflowing right or bottom edge returns `InvalidGeometry` and appends nothing. Zero width or height stays valid. The raw `Batch` appends take coordinates in the unit of the layer that submits them and store values as given, with the same behavior in debug and release builds. Negative sizes and non-finite coordinates pass through the raw calls. Callers that need checks on those paths validate before appending.
 
@@ -209,7 +208,7 @@ Nested clips intersect in pixel coordinates. Local transforms apply before clipp
 
 A clipped triangle can produce up to five triangles, a quad up to ten. The clipped view omits `track_rect` because clipping can change the vertex count.
 
-Triangles tessellated outside the library, with per-vertex color, enter through `clipped.triangles(&faces)`. This is the checked, clipped counterpart of the raw `Batch::triangles`, which stores values as given. The view transform applies to X and Y before clipping in pixel space; Z is carried through and interpolated at crossings, so the depth field survives the cut. Colors are straight RGBA: a vertex created at a crossing stores the interpolated straight color rounded to the nearest byte, within one byte step of the exact field, while uniform colors stay exact. Triangles fully inside keep their attributes, triangles fully outside are dropped, and only emitted vertices can grow the allocation. A non-finite vertex anywhere in the slice, or an allocation failure partway through, returns an error and leaves the batch, its marks, tracked handles and retention unchanged.
+Triangles tessellated outside the library, with per-vertex color, enter through `clipped.triangles(&faces)`. This is the checked, clipped counterpart of the raw `Batch::triangles`, which stores values as given. The view transform applies to X and Y before clipping in pixel space; Z is carried through and interpolated at crossings, so the depth field survives the cut. Colors are straight RGBA: color and Z stay in f64 through every clip plane and round only when the final vertex is emitted, so a vertex created at a crossing stores the exact field value at that crossing rounded to the nearest byte, however many planes produced it, while uniform colors stay exact. Triangles fully inside keep their attributes, triangles fully outside are dropped, and only emitted vertices can grow the allocation. A non-finite vertex anywhere in the slice, or an allocation failure partway through, returns an error and leaves the batch, its marks, tracked handles and retention unchanged.
 
 ## Draw antialiased shapes
 
@@ -388,7 +387,7 @@ fn main() -> DrawResult {
 }
 ```
 
-For animation, call `window.request_frame()?` before presenting. For an external event loop, `window.poll()?` returns `Event::Idle` when there is no work. On Linux this method needs a Wayland client library with `wl_display_dispatch_timeout`. Avoid spinning on idle. Escape closes the window and Space sets `space_pressed`, unless an `input` caller disabled the Escape close with `window.set_close_on_escape(false)`. A failed presentation ends the session. Texture operations also end it on `DeviceLost` or `SurfaceLost`. Later calls return `Presentation` until you reopen the window. `Display` names the cause in one short line per variant.
+Presenting never requires a frame request. Call `window.request_frame()?` immediately before presenting only when another frame should follow at the next refresh, as in continuous animation: the request itself delivers that next `Event::Redraw`. Without a request the window rests after the present until input, a configuration change or an external redraw. For an external event loop, `window.poll()?` returns `Event::Idle` when there is no work, and that `Idle` licenses no present. On Linux this method needs a Wayland client library with `wl_display_dispatch_timeout`. Avoid spinning on idle. Escape closes the window and Space sets `space_pressed`, unless an `input` caller disabled the Escape close with `window.set_close_on_escape(false)`. A failed presentation ends the session. Texture operations also end it on `DeviceLost` or `SurfaceLost`. Later calls return `Presentation` until you reopen the window. `Display` names the cause in one short line per variant.
 
 A manual `with_window` loop can take Escape as ordinary input instead, to cancel a drag or open a pause menu. Call `window.set_close_on_escape(false)` before the first wait. Press, repeat and release then arrive as `InputEvent::Key` with `Key::ESCAPE`, with the same `HeldKey`, focus-loss release and `Reset` behavior as any other key. The policy is per window, applies to presses dispatched after the call, and never cancels a close that was already received. A press dispatched while the window is being created, before the `with_window` body runs, still uses the default. The close button, Alt+F4, `WM_QUIT` and the compositor close still close the window, and Space still sets `space_pressed`. Toggling while Escape is held is safe: repeats and the release never close, only the next fresh press under an enabled policy does. `run` never exposes the window, so its Escape always closes; migrate that loop to `with_window` when Escape should reach the caller.
 
@@ -423,11 +422,7 @@ fn main() -> risco::DrawResult {
 fn main() {}
 ```
 
-Coordinates are buffer pixels with positive Y down, matching flat layers and `Frame::size`. Wayland reports surface-local logical coordinates, and Risco scales them to buffer pixels with the current buffer scale. `Key` holds Linux evdev codes on both platforms. Physical keys from either platform translate to those values. The Wayland seat uses version 1. Risco does not interpret keymaps, modifiers, keyboard repeat settings or axis frames. Input waits for any outstanding frame callback.
-
-Scroll values use buffer pixels, positive down and right on both platforms. Wayland multiplies the protocol value by the same buffer factor as positions, so one step is whatever the compositor sends. Windows has no pixel length for a wheel detent, so Risco defines 120 raw units as 15 logical pixels times the buffer scale, and converts smaller raw deltas proportionally. Windows reports wheel up as positive, so the dispatcher negates vertical deltas. Positive horizontal already means right and needs no negation.
-
-The queue holds 64 events and coalesces consecutive motion. Under pressure it drops motion and scroll first. If a key or button transition cannot fit, the queue resets. Holding more than 32 keys or 32 buttons also generates `InputEvent::Reset`. Cancel active drags and clear held input on reset. `window.dropped_input()` counts drops and resets. Focus loss normally emits releases before the leave event. Keys already down when focus arrives generate `InputEvent::HeldKey` state events before `KeyboardEnter`, not fresh presses, so they do not trigger press actions.
+Input coordinates, scroll values and the event queue are described under [Pointer and keyboard input](#pointer-and-keyboard-input).
 
 ### Wait with a deadline
 
@@ -442,12 +437,10 @@ fn main() -> DrawResult {
         let mut scene = Scene::default();
         let mut cursor_on = true;
         let mut next_blink = Instant::now() + Duration::from_millis(500);
-        let mut frame_outstanding = false;
         loop {
             match window.wait_until(next_blink)? {
                 Event::Close => break,
                 Event::Redraw { size, .. } => {
-                    frame_outstanding = false;
                     if size[0] <= 0 || size[1] <= 0 {
                         continue;
                     }
@@ -456,15 +449,15 @@ fn main() -> DrawResult {
                     // state did not change.
                 }
                 Event::Idle => {
+                    // The blink is due. Expiry licenses presenting
+                    // it, unless the window has no drawable size:
+                    // while minimized, keep the state pending and
+                    // let the restore redraw present it. The
+                    // schedule still advances, so the phase holds.
                     cursor_on = !cursor_on;
                     next_blink += Duration::from_millis(500);
-                    // Expiry does not pierce frame pacing or invent
-                    // a drawable size. While minimized or while a
-                    // frame callback is outstanding, keep the state
-                    // pending and let the restore or callback redraw
-                    // present it.
                     let size = window.size();
-                    if frame_outstanding || size[0] <= 0 || size[1] <= 0 {
+                    if size[0] <= 0 || size[1] <= 0 {
                         continue;
                     }
                 }
@@ -473,9 +466,12 @@ fn main() -> DrawResult {
             scene.clear = [9, 16, 33, 255];
             let color = if cursor_on { [240, 240, 240, 255] } else { [40, 40, 60, 255] };
             scene.overlay.canvas().rect(Rect::new(20., 20., 8., 40.), color)?;
-            // Request the frame only immediately before presenting.
-            window.request_frame()?;
-            frame_outstanding = true;
+            // No request_frame here. A request asks for one more
+            // redraw at the next refresh, so requesting after
+            // every present would wake this loop at refresh rate
+            // and it would never rest. Presenting without one
+            // lets the next wait_until block until the blink or
+            // an eligible event.
             renderer.present(&scene.composition())?;
         }
         Ok(())
@@ -483,9 +479,9 @@ fn main() -> DrawResult {
 }
 ```
 
-An eligible event that arrives before the deadline returns at once, and close takes precedence over a pending redraw. A deadline that has already passed performs at most one non-blocking dispatch, like `poll()`. Interruptions and irrelevant messages recompute the remainder from the same `Instant`, so they never extend the wait, and a deadline years away still wakes immediately for events instead of becoming an infinite wait. Expiry never fabricates a redraw.
+An eligible event that arrives before the deadline returns at once, and close takes precedence over a pending redraw. A deadline that has already passed performs at most one non-blocking dispatch, like `poll()`. Interruptions and irrelevant messages recompute the remainder from the same `Instant`, so they never extend the wait, and a deadline years away still wakes immediately for events instead of becoming an infinite wait. Expiry never fabricates a redraw, but it licenses presenting one frame for the due work, without a frame request, when no request is outstanding and the size is nonzero. That is the whole presenting contract: a redraw presents one frame, a `wait_until` expiry presents the due work, a `poll` idle presents nothing, and `request_frame()` is only the way to ask for one more redraw after the frame being presented. A loop that mixes animation with a schedule and lets a deadline expire while a request is outstanding keeps the due work pending instead of presenting, blocks again on the next future deadline rather than the past one, and lets the callback redraw present it.
 
-The return can land slightly after the deadline. Native waits take whole milliseconds, rounded up, and the operating system may add its own timer granularity; on Windows the default resolution can add roughly 15 ms and Risco does not change the process-wide resolution. Frame pacing still applies while a callback is outstanding, but the deadline still bounds the call. On Windows the timed wait never blocks in the compositor flush, which has no timeout; it waits until the earlier of the deadline and the nominal frame deadline. Keep using `wait()` with `request_frame()` for continuous animation that wants exact compositor pacing.
+The return can land slightly after the deadline. Native waits take whole milliseconds, rounded up, and the operating system may add its own timer granularity; on Windows the default resolution can add roughly 15 ms and Risco does not change the process-wide resolution. Frame pacing still applies while a request is outstanding, but the deadline still bounds the call. On Windows the timed wait never blocks in the compositor flush, which has no timeout; it waits until the earlier of the deadline and the nominal frame deadline. Keep using `wait()` with `request_frame()` before each present for continuous animation that wants exact compositor pacing, and stop requesting when the animation stops so the window can rest.
 
 Flat layers use pixel coordinates with positive Y down. World layers share a depth buffer and use the composition camera by default, with positive Y up and a view toward negative Z. `Camera::new(distance, pitch_degrees)` takes world units and degrees. It rejects a zero or negative distance and any non-finite value with `InvalidCamera`. Presentation validates the composition camera only when a nonempty layer uses it, meaning a `World` or `TexturedWorld` layer or an indexed layer with instances and indices and no explicit view. Explicit views get separate validation on layers that would draw. Flat-only frames do not consult the camera. `RotationY::radians` takes radians. `RotationY::degrees` takes degrees. Use `scene.composition()` for the default order of background, world and overlay.
 
@@ -523,7 +519,7 @@ fn main() -> risco::DrawResult {
 fn main() {}
 ```
 
-`wait()` and `poll()` deliver the same redraw event. If the window already awaits an animation callback, the redraw waits for it too. A hidden surface may have to become visible again before that callback arrives. Keep using `request_frame()` before presentation for continuous animation. After `Event::Close` or the end of the window session, outstanding handles return `Error::Disconnected`. A failed signal creation or send returns `Error::Wake`.
+`wait()` and `poll()` deliver the same redraw event. If a frame request is already outstanding, the redraw waits for it too. A hidden surface may have to become visible again before that callback arrives. Request a frame before presenting only for continuous animation; an idle present requests nothing and rests. After `Event::Close` or the end of the window session, outstanding handles return `Error::Disconnected`. A failed signal creation or send returns `Error::Wake`.
 
 ## Window size and scale
 
@@ -552,7 +548,7 @@ Layouts that read `frame.size` on each redraw keep working at every scale, becau
 
 Enable `input` for pointer motion, buttons, scrolling, physical keys and focus events. [Editor](examples/editor.rs) reads `frame.events` on each redraw. The manual loop calls `window.drain_input(&mut events)` until the queue is empty. You can drain remaining events after `Close`. Escape closes the window and Space sets `space_pressed`, unless an `input` caller disabled the Escape close with `window.set_close_on_escape(false)`.
 
-Coordinates are buffer pixels with positive Y down, matching flat layers and `Frame::size`. Wayland reports surface-local logical coordinates, and Risco scales them to buffer pixels with the current buffer scale. `Key` holds Linux evdev codes on both platforms. Physical keys from either platform translate to those values. The Wayland seat uses version 1. Risco does not interpret keymaps, modifiers, keyboard repeat settings or axis frames. Input waits for any outstanding frame callback.
+Coordinates are buffer pixels with positive Y down, matching flat layers and `Frame::size`. Wayland reports surface-local logical coordinates, and Risco scales them to buffer pixels with the current buffer scale. `Key` holds Linux evdev codes on both platforms. Physical keys from either platform translate to those values. The Wayland seat uses version 1. Risco does not interpret keymaps, modifiers, keyboard repeat settings or axis frames. Input waits for any outstanding frame request.
 
 Scroll values use buffer pixels, positive down and right on both platforms. Wayland multiplies the protocol value by the same buffer factor as positions, so one step is whatever the compositor sends. Windows has no pixel length for a wheel detent, so Risco defines 120 raw units as 15 logical pixels times the buffer scale, and converts smaller raw deltas proportionally. Windows reports wheel up as positive, so the dispatcher negates vertical deltas. Positive horizontal already means right and needs no negation.
 
@@ -566,7 +562,7 @@ The [textures example](examples/textures.rs) uploads an RGBA image, draws it und
 forge run --locked --release --features textures --example textures
 ```
 
-`Image::new(width, height, pixels)` copies packed straight RGBA bytes with the top row first, and `Image::from_vec` adopts a `Vec<u8>` without copying. Straight bytes are not premultiplied like the `Offscreen` storage; convert with `Offscreen::write_straight` first. The dimensions must be nonzero and the bytes must contain exactly four bytes per pixel. This ownership and the rectangle edits below need only the `image` feature and run on the CPU. For a GPU texture, enable `textures`, use `with_window` and call `renderer.create_texture(&image)` once. The renderer checks the device size limit.
+`Image::new(width, height, pixels)` copies packed straight RGBA bytes with the top row first, and `Image::from_vec` adopts a `Vec<u8>` without copying when its capacity equals its length; excess capacity is released on adoption and that shrink may reallocate and copy once, so reserve exactly for the no-copy path. Straight bytes are not premultiplied like the `Offscreen` storage; convert with `Offscreen::write_straight` first. The dimensions must be nonzero and the bytes must contain exactly four bytes per pixel. This ownership and the rectangle edits below need only the `image` feature and run on the CPU. For a GPU texture, enable `textures`, use `with_window` and call `renderer.create_texture(&image)` once. The renderer checks the device size limit.
 
 Add the handle to a `TexturedBatch` with `draw_image` or `draw_image_region`. Each vertex stores a position, tint and UV in 24 bytes. Consecutive draws using the same texture share one draw call. Sampling is linear with clamped edges. UV coordinates run from (0, 0) at the top left to (1, 1) at the bottom right. Use `Layer::TexturedFlat` for blended images or `Layer::TexturedWorld` for depth testing.
 
@@ -620,7 +616,7 @@ Run the same checks locally with Forge, Bash and jq.
 ./tools/ci.sh
 ```
 
-The script reads the Cargo feature graph. Linux checks the bare library, CPU features and the default window build, builds the older `vulkan` and `wayland` aliases without default features, and checks all features. Windows runs the CPU-safe tests without the Vulkan loader and FreeType DLLs and builds all targets with every feature, linking the import stubs without loading them. Cargo discovers examples through `--all-targets`. Declare their `required-features` in `Cargo.toml`. If a new feature needs a separate native runtime, update the exclusions in the script.
+The script reads the Cargo feature graph. Linux checks the bare library, CPU features and the default window build, builds the older `vulkan` and `wayland` aliases without default features, and checks all features. Windows runs the CPU-safe tests without the Vulkan loader and FreeType DLLs, then the ignored Win32 window tests through `tools/windows-window-tests.sh`: those drive a real window station (creation, message pump, paced and timed waits, minimize/restore, DPI, capture, system keys, Escape/close) and never call Vulkan, so the script supplies a generated stub `vulkan-1.dll` whose exports abort, only so the test process can start on a runner without a driver. That proves the Win32 window and event code on Windows; it proves nothing about Vulkan presentation, swapchain or readback on Windows, which no CI job exercises and which needs a machine with a real loader and driver. Windows then builds all targets with every feature, linking the import stubs without loading them, so all-features Windows coverage is compile-and-link only. Cargo discovers examples through `--all-targets`. Declare their `required-features` in `Cargo.toml`. If a new feature needs a separate native runtime, update the exclusions in the script.
 
 The window builds use this guide for doctests. Window examples compile with `no_run`. Run the GPU and instruction checks below separately on a machine with the required hardware.
 
@@ -653,7 +649,7 @@ The graphics paths call native libraries and stay outside Miri. Run those throug
 
 ### GPU checks
 
-Run the GPU tests in a Wayland session on Linux. They cover the callback loop and a five-layer composition. The 48-frame test reads pixels after presentation work. It checks depth, blending, clipping, resize, layer order and draw counts. Vulkan requires transfer-source support. Each reused image in the retained fixture needs one 96-byte update, no new vertex buffer and no command recording. A separate grid test changes the same three cells among 16,384 rectangles in one, two and 64 retained layers. It verifies the rendered colors and checks that Vulkan copies only 288 vertex bytes per reused image when the edits span multiple batches. The checks count application work. The extended checks cover partial texture updates, indexed meshes, camera changes and nested Vulkan devices. The glyph readback test requires a system font such as DejaVu Sans.
+Run the GPU tests in a Wayland session on Linux. This suite is Linux-only in practice: it is not run by CI on either platform, and there is no Windows equivalent in CI beyond the window-only tests above. They cover the callback loop and a five-layer composition. The 48-frame test reads pixels after presentation work. It checks depth, blending, clipping, resize, layer order and draw counts. Vulkan requires transfer-source support. Each reused image in the retained fixture needs one 96-byte update, no new vertex buffer and no command recording. A separate grid test changes the same three cells among 16,384 rectangles in one, two and 64 retained layers. It verifies the rendered colors and checks that Vulkan copies only 288 vertex bytes per reused image when the edits span multiple batches. The checks count application work. The extended checks cover partial texture updates, indexed meshes, camera changes and nested Vulkan devices. The glyph readback test requires a system font such as DejaVu Sans.
 
 ```sh
 forge test --locked --release --lib -- --ignored --test-threads=1

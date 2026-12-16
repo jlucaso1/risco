@@ -74,6 +74,16 @@ fn wait_timeout_ms(left: Duration) -> u32 {
         .clamp(1, MAX_WAIT_MS)
 }
 
+/// Nominal frame period on Windows, in milliseconds. The timed
+/// wait and `poll` complete a frame request this long after it
+/// was made instead of blocking in the compositor flush, which
+/// has no timeout; `wait` still flushes for exact pacing. The
+/// value is a fixed approximation of a 60 Hz refresh, so faster
+/// panels (78 Hz, 120 Hz) are under-served by timed waits, as
+/// the pacing simulation in the tests pins down.
+#[cfg(any(target_os = "windows", test))]
+const NOMINAL_FRAME_MS: u64 = 16;
+
 /// How a timed wait interacts with an outstanding frame request on
 /// Windows, where pacing has a nominal deadline instead of a
 /// compositor callback. `Complete` means the nominal frame period
@@ -102,10 +112,12 @@ fn frame_pacing(now_ms: u64, frame_deadline_ms: u64, left: Duration) -> FramePac
 #[derive(Clone, Copy, PartialEq, Eq)]
 /// Instruction from the paint callback to the `run` loop.
 pub enum Control {
-    /// Present this frame after requesting a frame callback, so the
-    /// compositor paces the next redraw.
+    /// Present this frame and request one more redraw, paced by the
+    /// compositor, for continuous animation.
     Animate,
-    /// Present this frame, then block in `wait` for the next redraw.
+    /// Present this frame without requesting another, then block in
+    /// `wait` until input, a configuration change or an external
+    /// redraw asks for one. This is the resting state.
     Wait,
     /// Stop the loop. The scene built in this call is not presented.
     Exit,
@@ -142,7 +154,10 @@ pub struct Frame<'a> {
 /// Outcome of `Window::wait`, `Window::poll` or `Window::wait_until`.
 pub enum Event {
     /// The window needs a redraw, including after a scale change.
-    /// This is the only outcome that licenses presenting a frame.
+    /// Present one frame for it. Requesting another frame first
+    /// with `Window::request_frame` is only for continuous
+    /// animation; without a request the window rests after the
+    /// present until something asks for a redraw again.
     Redraw {
         /// Window size in pixels as [width, height].
         size: [i32; 2],
@@ -150,12 +165,21 @@ pub enum Event {
         space_pressed: bool,
     },
     /// Nothing eligible is pending. `poll` returns this at once and
-    /// `wait_until` returns it when its deadline passes. `wait` never
-    /// returns it. An outstanding frame callback or a zero-sized
-    /// (minimized) window also reports `Idle` here: expiry does not
-    /// pierce frame pacing and does not invent a drawable size, so
-    /// check `Window::size` and your own frame-request state before
-    /// presenting anything after `Idle`.
+    /// `wait_until` returns it when its deadline passes. `wait`
+    /// never returns it.
+    ///
+    /// What `Idle` licenses depends on the call that returned it.
+    /// From `poll` it licenses nothing: do not present, or an
+    /// external loop spins. From `wait_until` it means the
+    /// scheduled work is due, and that work may present one frame,
+    /// without requesting another, when no frame request is
+    /// outstanding and `Window::size` is nonzero in both
+    /// dimensions. An outstanding frame request or a zero-sized
+    /// (minimized) window also reports `Idle` here: expiry does
+    /// not pierce frame pacing and does not invent a drawable
+    /// size, so in those states keep the work pending and let the
+    /// redraw that the callback or the restore delivers present
+    /// it. See `Window::wait_until` for the full contract.
     Idle,
     /// The window was closed. Close takes precedence over a redraw
     /// that is pending at the same time. With the `input` feature,
@@ -196,12 +220,15 @@ impl Window<'_> {
         self.0.buffer_scale()
     }
 
-    /// Wait for input, a configuration change, a frame callback or an external redraw.
+    /// Block until input, a configuration change, a requested
+    /// frame or an external redraw needs a redraw, or the window
+    /// closes. Never returns [`Event::Idle`].
     pub fn wait(&mut self) -> DrawResult<Event> {
         self.0.wait()
     }
 
-    /// Dispatch available platform events without blocking the caller's loop.
+    /// Dispatch available platform events without blocking.
+    /// [`Event::Idle`] here licenses no present; see [`Event`].
     pub fn poll(&mut self) -> DrawResult<Event> {
         self.0.poll()
     }
@@ -222,12 +249,22 @@ impl Window<'_> {
     ///   it. Close takes precedence over a pending redraw.
     /// - If nothing eligible arrives, the call returns
     ///   [`Event::Idle`] at the deadline. Expiry never fabricates a
-    ///   redraw, so presenting after `Idle` is the caller's decision:
-    ///   only present when no frame callback is outstanding and
-    ///   `Window::size` is nonzero in both dimensions, and call
-    ///   `request_frame` before presenting, as usual. Otherwise mark
-    ///   the work dirty and wait again; the redraw that the callback
-    ///   or the restore eventually delivers presents it legally.
+    ///   redraw, but it does license presenting one frame for the
+    ///   work that became due, provided no frame request is
+    ///   outstanding and `Window::size` is nonzero in both
+    ///   dimensions. Present that frame *without* calling
+    ///   `request_frame`: a request asks for one more redraw at
+    ///   the next refresh, so requesting after every scheduled
+    ///   present turns the blink into a refresh-rate loop and the
+    ///   window never rests. Without a request, the next
+    ///   `wait_until` blocks until its deadline or an eligible
+    ///   event, which is the resting state this method exists for.
+    ///   If a frame request is outstanding or the size is zero,
+    ///   do not present: keep the work dirty and block again with
+    ///   the next future deadline (or `wait`), and the redraw
+    ///   that the callback or the restore eventually delivers
+    ///   presents it. Re-waiting on the same past deadline would
+    ///   spin until that redraw arrives.
     /// - A deadline that has already passed performs at most one
     ///   non-blocking dispatch, like `poll`, and returns whatever it
     ///   finds or `Idle`.
@@ -249,8 +286,8 @@ impl Window<'_> {
     ///   native waits that recompute the remainder, never as an
     ///   infinite wait, so events still interrupt it at once.
     ///
-    /// Frame pacing still applies. While a frame callback requested
-    /// with `request_frame` is outstanding, input and external
+    /// Frame pacing still applies. While a frame request is
+    /// outstanding, input and external
     /// redraw requests wait for it as they do in `wait`, but the
     /// deadline still bounds the call and expiry returns `Idle`
     /// without consuming the pending redraw. On Windows the timed
@@ -326,7 +363,20 @@ impl Window<'_> {
         self.0.set_close_on_escape(enabled);
     }
 
-    /// Request one callback before presenting the next frame.
+    /// Request one more redraw, paced by the compositor.
+    ///
+    /// Call this immediately before presenting a frame only when
+    /// another frame should follow it at the next refresh, as in
+    /// continuous animation: the callback itself delivers that
+    /// next [`Event::Redraw`], even if nothing else changed.
+    /// Presenting never requires a request. An idle or scheduled
+    /// present (after a redraw, or after `wait_until` expiry)
+    /// must not request, or the callback wakes the loop at
+    /// refresh rate and the window never rests. While a request
+    /// is outstanding, input, configuration changes and external
+    /// redraws wait for it, so their redraw coalesces with the
+    /// requested one. A second call while one is outstanding
+    /// coalesces into it and still delivers a single redraw.
     pub fn request_frame(&mut self) -> DrawResult {
         self.0.request_frame()
     }
@@ -485,9 +535,10 @@ pub fn with_window<const N: usize, T>(
 /// Each redraw resets the scene, keeping retained geometry, and calls
 /// `paint` with the frame state. Unless `paint` returns `Exit`, the scene
 /// is presented after the callback returns. `Exit` stops the loop without
-/// presenting that call's scene. [`Control::Animate`] requests a frame
-/// callback before presentation. [`Control::Wait`] presents and lets the
-/// next wait block.
+/// presenting that call's scene. [`Control::Animate`] also requests
+/// one more redraw before presentation, for continuous animation.
+/// [`Control::Wait`] requests nothing, so the window rests until
+/// input, a configuration change or an external redraw.
 ///
 /// An error from `paint`, from waiting, or from presentation stops the
 /// loop and is returned. Closing the window ends the loop with `Ok(())`.
@@ -540,8 +591,8 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::{
-        FramePacing, MAX_WAIT_MS, capped_wait, frame_pacing, remaining, texture_loss,
-        wait_timeout_ms,
+        FramePacing, MAX_WAIT_MS, NOMINAL_FRAME_MS, capped_wait, frame_pacing, remaining,
+        texture_loss, wait_timeout_ms,
     };
     use crate::Error;
     use std::time::{Duration, Instant};
@@ -589,60 +640,28 @@ mod tests {
 
     #[test]
     fn frame_pacing_bounds_the_wait_by_deadline_and_frame() {
-        // request_frame stamps a nominal deadline 16 ms out. The
-        // timed wait must wake at the earlier of the caller's
-        // deadline and that frame deadline, and complete the frame
-        // only once the nominal period has passed. Simulated
-        // refresh periods: 60 Hz = 16.67 ms, 78 Hz = 12.82 ms,
-        // 120 Hz = 8.33 ms. The nominal 16 ms therefore delivers
-        // slightly early at 60 Hz, one partial period late at 78 Hz
-        // and every other frame at 120 Hz, exactly like poll. That
-        // is the price of a bounded wait: the compositor flush has
-        // no timeout, so exact pacing stays with wait().
-        for (hz, period_ms) in [(60, 16.67), (78, 12.82), (120, 8.33)] {
-            let frame_deadline = 1_016;
-            // Cursor deadline far beyond the frame: wake for the
-            // frame, not for the cursor.
-            assert_eq!(
-                frame_pacing(1_000, frame_deadline, Duration::from_millis(500)),
-                FramePacing::Wait(16),
-                "{hz} Hz"
-            );
-            // Deadline inside the frame period: wake for the
-            // deadline and leave the frame pending.
-            assert_eq!(
-                frame_pacing(1_000, frame_deadline, Duration::from_millis(8)),
-                FramePacing::Wait(8),
-                "{hz} Hz"
-            );
-            // Deadline exactly at the frame deadline.
-            assert_eq!(
-                frame_pacing(1_000, frame_deadline, Duration::from_millis(16)),
-                FramePacing::Wait(16),
-                "{hz} Hz"
-            );
-            // Sub-millisecond deadline still waits a whole
-            // millisecond rather than spinning.
-            assert_eq!(
-                frame_pacing(1_000, frame_deadline, Duration::from_micros(400)),
-                FramePacing::Wait(1),
-                "{hz} Hz"
-            );
-            // Once the nominal period has passed the frame completes
-            // at once, however far the caller's deadline is. The
-            // offset from the true period is the pacing error.
-            assert_eq!(
-                frame_pacing(frame_deadline, frame_deadline, Duration::from_secs(60)),
-                FramePacing::Complete,
-                "{hz} Hz"
-            );
-            assert_eq!(
-                frame_pacing(frame_deadline + 5, frame_deadline, Duration::from_millis(1)),
-                FramePacing::Complete,
-                "{hz} Hz"
-            );
-            let _ = period_ms;
-        }
+        // The generic bounds, once: a far caller deadline wakes
+        // for the frame, a near one wakes for the deadline and
+        // leaves the frame pending, a sub-millisecond remainder
+        // still waits a whole millisecond instead of spinning,
+        // and a passed nominal deadline completes at once.
+        let frame_deadline = 1_000 + NOMINAL_FRAME_MS;
+        assert_eq!(
+            frame_pacing(1_000, frame_deadline, Duration::from_millis(500)),
+            FramePacing::Wait(16)
+        );
+        assert_eq!(
+            frame_pacing(1_000, frame_deadline, Duration::from_millis(8)),
+            FramePacing::Wait(8)
+        );
+        assert_eq!(
+            frame_pacing(1_000, frame_deadline, Duration::from_micros(400)),
+            FramePacing::Wait(1)
+        );
+        assert_eq!(
+            frame_pacing(frame_deadline, frame_deadline, Duration::from_secs(60)),
+            FramePacing::Complete
+        );
         // A tick count near wraparound with a saturated frame
         // deadline still bounds the wait instead of overflowing.
         assert_eq!(
@@ -653,6 +672,109 @@ mod tests {
             frame_pacing(0, u64::MAX, Duration::MAX),
             FramePacing::Wait(MAX_WAIT_MS)
         );
+    }
+
+    /// One simulated timed wait on Windows: a frame was requested
+    /// at tick 1000 ms, aligned with a display refresh, and the
+    /// caller's deadline is exactly one refresh period later.
+    /// Returns the event sequence (`Idle` for expiry, `Redraw`
+    /// for frame completion; after an expiry the caller waits
+    /// again with a far deadline, as the blink loop does), the
+    /// tick at which expiry fired, and how many refreshes had
+    /// already passed when the frame completed. The clock only
+    /// advances by the waits `frame_pacing` prescribes, in whole
+    /// milliseconds like the native tick.
+    fn simulate_one_period(hz: u64) -> (Vec<&'static str>, Option<u64>, u64) {
+        let period = Duration::from_micros(1_000_000 / hz);
+        let frame_deadline = 1_000 + NOMINAL_FRAME_MS;
+        let mut now_ms = 1_000;
+        let mut elapsed = Duration::ZERO;
+        let mut deadline = period;
+        let mut events = Vec::new();
+        let mut idle_at = None;
+        for _ in 0..8 {
+            if elapsed >= deadline && idle_at.is_none() {
+                events.push("Idle");
+                idle_at = Some(now_ms);
+                deadline = Duration::from_millis(500);
+            }
+            match frame_pacing(now_ms, frame_deadline, deadline - elapsed) {
+                FramePacing::Complete => {
+                    events.push("Redraw");
+                    let refreshes = elapsed.as_micros() as u64 / period.as_micros() as u64;
+                    return (events, idle_at, refreshes);
+                }
+                FramePacing::Wait(ms) => {
+                    now_ms += u64::from(ms);
+                    elapsed += Duration::from_millis(u64::from(ms));
+                }
+            }
+        }
+        panic!("{hz} Hz simulation did not complete: {events:?}");
+    }
+
+    #[test]
+    fn frame_pacing_simulation_distinguishes_refresh_rates() {
+        // The nominal 16 ms is a fixed 60 Hz approximation, so a
+        // deadline one refresh period out races the frame
+        // differently per panel. Assertions are on event order,
+        // whole-millisecond ticks and refresh counts, never on
+        // sub-millisecond phase.
+        //
+        // 60 Hz (16.7 ms period): the nominal deadline lands
+        // before the first refresh and before the caller's
+        // deadline, so the frame wins and no expiry fires.
+        let (events, idle_at, refreshes) = simulate_one_period(60);
+        assert_eq!(events, ["Redraw"]);
+        assert_eq!(idle_at, None);
+        assert_eq!(refreshes, 0, "delivered before the first refresh");
+        //
+        // 78 Hz (12.8 ms period, R36S-class panel): the caller's
+        // deadline expires first, rounded up to the 13 ms tick,
+        // with the frame still pending; the frame then completes
+        // after that refresh has passed, so it can only appear
+        // at the following one.
+        let (events, idle_at, refreshes) = simulate_one_period(78);
+        assert_eq!(events, ["Idle", "Redraw"]);
+        assert_eq!(idle_at, Some(1_013));
+        assert_eq!(refreshes, 1, "one refresh missed");
+        //
+        // 120 Hz (8.3 ms period): expiry fires a tick earlier
+        // still, and completion at 16 ms lands just before the
+        // second refresh, so timed animation runs at every
+        // other refresh.
+        let (events, idle_at, refreshes) = simulate_one_period(120);
+        assert_eq!(events, ["Idle", "Redraw"]);
+        assert_eq!(idle_at, Some(1_009));
+        assert_eq!(refreshes, 1, "every other refresh");
+
+        // Sustained timed animation: ten back-to-back requests,
+        // each completed by the nominal deadline, span the same
+        // 160 ms at every rate, while the display refreshes a
+        // rate-dependent number of times in that span. At 60 Hz
+        // delivery slightly outruns the panel; at 78 Hz and
+        // 120 Hz it falls behind, which is the documented price
+        // of a bounded wait. Exact pacing stays with `wait`,
+        // which blocks in the compositor flush.
+        for (hz, expected_refreshes) in [(60, 9), (78, 12), (120, 19)] {
+            let period_us = 1_000_000 / hz;
+            let mut now_ms = 1_000;
+            for _ in 0..10 {
+                let frame_deadline = now_ms + NOMINAL_FRAME_MS;
+                match frame_pacing(now_ms, frame_deadline, Duration::from_millis(500)) {
+                    FramePacing::Wait(ms) => now_ms += u64::from(ms),
+                    FramePacing::Complete => panic!("{hz} Hz completed without waiting"),
+                }
+                assert_eq!(
+                    frame_pacing(now_ms, frame_deadline, Duration::from_millis(500)),
+                    FramePacing::Complete,
+                    "{hz} Hz"
+                );
+            }
+            assert_eq!(now_ms, 1_160, "{hz} Hz: ten nominal periods");
+            let refreshes = (now_ms - 1_000) * 1_000 / period_us;
+            assert_eq!(refreshes, expected_refreshes, "{hz} Hz");
+        }
     }
 
     #[test]
