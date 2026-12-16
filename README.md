@@ -66,7 +66,7 @@ Each swapchain image owns a mapped vertex buffer, a command buffer and synchroni
 
 Risco can reuse recorded commands when the layers, bindings, clear color and camera stay compatible. Nonempty indexed layers and explicit views record again because their transforms can change each frame. A resize rebuilds the swapchain. Readback buffers exist only in test builds.
 
-The checked-in SPIR-V files let ordinary builds run without a shader compiler. After editing the GLSL sources in `src/platform/vulkan`, run `./tools/shaders.sh` with `glslc` and `spirv-val` installed.
+The checked-in SPIR-V files let ordinary builds run without a shader compiler. After editing the GLSL sources in `src/platform/vulkan`, run `./tools/shaders.sh` with `glslc` and `spirv-val` installed. This updates `shaders.manifest` too.
 
 ## Compact example builds
 
@@ -463,7 +463,7 @@ This optional executable needs the system Vulkan loader. It samples memory befor
 
 [CI](.github/workflows/ci.yml) reads the minimum Rust version from `Cargo.toml` and checks Ubuntu 26.04 and Windows. The graphics tests link `wl_display_dispatch_timeout`, which Ubuntu 26.04 provides through Wayland 1.24. Install `libwayland-dev`, `libegl-dev`, `libopengl-dev` and `libvulkan-dev` for the graphics builds. The `vector-font` feature also needs `libfreetype-dev`. CPU-only builds need none of them. CI installs `fonts-dejavu-core`. Local tests that load fonts skip when no supported system font is present. Run the package check from a clean checkout.
 
-Run `./tools/shaders.sh --check` with `glslc` and `spirv-tools` to validate both the checked-in shaders and a fresh compilation. This leaves the working tree unchanged.
+Run `./tools/shaders.sh --check` with `glslc` and `spirv-tools`. It diffs the sources and checked-in artifacts against `shaders.manifest`, so a swapped or stale binary fails. It validates a fresh compilation without comparing bytes, since glslc versions differ. This leaves the working tree unchanged.
 
 Run the same checks locally with Forge, Bash and jq.
 
