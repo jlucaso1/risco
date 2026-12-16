@@ -469,10 +469,38 @@ impl<const N: usize> Frame<N> {
                 vk::cmd_write_timestamp(cmd, vk::PIPELINE_STAGE_TOP_OF_PIPE_BIT, self.queries, 0);
             }
             vk::cmd_begin_render_pass(cmd, &begin, vk::SUBPASS_CONTENTS_INLINE);
-            #[cfg(not(feature = "textures"))]
-            if !self.upload.handle.0.is_null() {
-                vk::cmd_bind_vertex_buffers(cmd, 0, 1, &self.upload.handle, &0);
-            }
+            // Each pipeline uses one layout and matrix throughout this pass.
+            // Flat and world pipelines share their vertex buffer.
+            let mut bound_pipeline = None;
+            let mut bound_buffer = vk::Buffer::default();
+            let mut bind = |pipeline: vk::Pipeline,
+                            layout: vk::PipelineLayout,
+                            world_space: bool,
+                            buffer: vk::Buffer| {
+                if bound_buffer != buffer {
+                    vk::cmd_bind_vertex_buffers(cmd, 0, 1, &buffer, &0);
+                    #[cfg(test)]
+                    crate::linux::checks::bind_vertex();
+                    bound_buffer = buffer;
+                }
+                if bound_pipeline != Some((pipeline, world_space)) {
+                    vk::cmd_bind_pipeline(cmd, vk::PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+                    #[cfg(test)]
+                    crate::linux::checks::bind_pipeline();
+                    let matrix = if world_space { &world } else { &flat };
+                    vk::cmd_push_constants(
+                        cmd,
+                        layout,
+                        vk::SHADER_STAGE_VERTEX_BIT,
+                        0,
+                        size_of::<Matrix>() as u32,
+                        std::ptr::from_ref(matrix).cast(),
+                    );
+                    #[cfg(test)]
+                    crate::linux::checks::push_matrix();
+                    bound_pipeline = Some((pipeline, world_space));
+                }
+            };
             let mut first = 0;
             #[cfg(feature = "textures")]
             let mut tex_first = 0u32;
@@ -482,22 +510,16 @@ impl<const N: usize> Frame<N> {
                     let tex_count = key.tex_counts[i];
                     if tex_count != 0 {
                         let batch = scene.layers[i].textured().ok_or(Error::InvalidTexture)?;
-                        let (pipeline, matrix) = if key.world[i] {
-                            (pipes.tex_world, &world)
+                        let pipeline = if key.world[i] {
+                            pipes.tex_world
                         } else {
-                            (pipes.tex_flat, &flat)
+                            pipes.tex_flat
                         };
-                        if !self.tex_upload.handle.0.is_null() {
-                            vk::cmd_bind_vertex_buffers(cmd, 0, 1, &self.tex_upload.handle, &0);
-                        }
-                        vk::cmd_bind_pipeline(cmd, vk::PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-                        vk::cmd_push_constants(
-                            cmd,
+                        bind(
+                            pipeline,
                             pipes.tex_layout,
-                            vk::SHADER_STAGE_VERTEX_BIT,
-                            0,
-                            size_of::<Matrix>() as u32,
-                            std::ptr::from_ref(matrix).cast(),
+                            key.world[i],
+                            self.tex_upload.handle,
                         );
                         for chunk in batch.chunks() {
                             let slot = textures.slot(chunk.texture)?;
@@ -522,24 +544,12 @@ impl<const N: usize> Frame<N> {
                 if count == 0 {
                     continue;
                 }
-                let (pipeline, matrix) = if key.world[i] {
-                    (pipes.world, &world)
+                let pipeline = if key.world[i] {
+                    pipes.world
                 } else {
-                    (pipes.flat, &flat)
+                    pipes.flat
                 };
-                #[cfg(feature = "textures")]
-                if !self.upload.handle.0.is_null() {
-                    vk::cmd_bind_vertex_buffers(cmd, 0, 1, &self.upload.handle, &0);
-                }
-                vk::cmd_bind_pipeline(cmd, vk::PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-                vk::cmd_push_constants(
-                    cmd,
-                    pipes.layout,
-                    vk::SHADER_STAGE_VERTEX_BIT,
-                    0,
-                    size_of::<Matrix>() as u32,
-                    std::ptr::from_ref(matrix).cast(),
-                );
+                bind(pipeline, pipes.layout, key.world[i], self.upload.handle);
                 #[cfg(test)]
                 crate::linux::checks::draw(count as usize);
                 vk::cmd_draw(cmd, count, 1, first, 0);

@@ -11,6 +11,9 @@ thread_local! {
     #[cfg(feature = "vulkan")]
     static REQUESTED: Cell<[u64; 16]> = const { Cell::new([0; 16]) };
     #[cfg(feature = "vulkan")]
+    // Vertex buffer binds, pipeline binds and matrix pushes per recording.
+    static BINDS: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
+    #[cfg(feature = "vulkan")]
     static MEASURING: Cell<bool> = const { Cell::new(false) };
     #[cfg(feature = "textures")]
     static TEXTURE_UPLOADS: Cell<usize> = const { Cell::new(0) };
@@ -44,6 +47,24 @@ pub(super) fn take_upload() -> usize {
 #[cfg(feature = "vulkan")]
 pub(super) fn allocated(bytes: usize) {
     ALLOCATED.set(ALLOCATED.get() + bytes);
+}
+
+#[cfg(feature = "vulkan")]
+pub(super) fn bind_vertex() {
+    let [v, p, m] = BINDS.get();
+    BINDS.set([v + 1, p, m]);
+}
+
+#[cfg(feature = "vulkan")]
+pub(super) fn bind_pipeline() {
+    let [v, p, m] = BINDS.get();
+    BINDS.set([v, p + 1, m]);
+}
+
+#[cfg(feature = "vulkan")]
+pub(super) fn push_matrix() {
+    let [v, p, m] = BINDS.get();
+    BINDS.set([v, p, m + 1]);
 }
 
 #[cfg(feature = "vulkan")]
@@ -499,6 +520,8 @@ fn animation_uses_callbacks_and_propagates_paint_errors() {
     assert_eq!(calls, 3);
 }
 
+#[cfg(feature = "vulkan")]
+mod bindings;
 mod grid;
 
 #[cfg(feature = "vulkan")]
