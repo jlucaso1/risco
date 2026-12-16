@@ -65,8 +65,7 @@ struct GlyphRecord {
     bearing_top: i32,
     bitmap_width: u32,
     bitmap_height: u32,
-    atlas_x: u32,
-    atlas_y: u32,
+    uv: [f32; 4],
     cell_width: u32,
     cell_height: u32,
 }
@@ -174,8 +173,6 @@ pub struct VectorFont {
     ascent: f32,
     descent: f32,
     line_height: f32,
-    atlas_width: u32,
-    atlas_height: u32,
 }
 
 impl VectorFont {
@@ -307,6 +304,16 @@ impl VectorFont {
         reserve_exact(&mut glyphs, staged.len())?;
         for (glyph, &(cell_x, cell_y)) in staged.iter().zip(positions.iter()) {
             let (cell_width, cell_height) = cell_size(glyph);
+            let uv = if cell_width == 0 || cell_height == 0 {
+                [0.; 4]
+            } else {
+                [
+                    cell_x as f32 / atlas_width as f32,
+                    cell_y as f32 / atlas_height as f32,
+                    (cell_x + cell_width) as f32 / atlas_width as f32,
+                    (cell_y + cell_height) as f32 / atlas_height as f32,
+                ]
+            };
             glyphs.push(GlyphRecord {
                 ch: glyph.ch,
                 glyph_index: glyph.index,
@@ -315,8 +322,7 @@ impl VectorFont {
                 bearing_top: glyph.bearing_top,
                 bitmap_width: glyph.width,
                 bitmap_height: glyph.height,
-                atlas_x: cell_x,
-                atlas_y: cell_y,
+                uv,
                 cell_width,
                 cell_height,
             });
@@ -342,8 +348,6 @@ impl VectorFont {
             ascent,
             descent,
             line_height,
-            atlas_width,
-            atlas_height,
         })
     }
 
@@ -389,7 +393,7 @@ impl VectorFont {
     /// returns `None`, even when a fallback exists for drawing.
     pub fn glyph(&self, ch: char) -> Option<VectorGlyphInfo> {
         let record = self.find(ch)?.1;
-        Some(record.info(self.atlas_width, self.atlas_height))
+        Some(record.info())
     }
 
     /// Size of `text` at the atlas pixel size, without drawing.
@@ -503,7 +507,6 @@ impl VectorFont {
         mut visible: impl FnMut(Rect) -> bool,
     ) -> DrawResult<(Size, usize, usize)> {
         let mut scanner = Scanner::new(self, text, x, y);
-        scanner.want_uv = false;
         let (mut quads, mut counted) = (0usize, 0usize);
         while let Some(step) = scanner.next_step() {
             let placement = step?;
@@ -573,17 +576,7 @@ impl crate::TextureCanvas<'_> {
 }
 
 impl GlyphRecord {
-    fn info(&self, atlas_width: u32, atlas_height: u32) -> VectorGlyphInfo {
-        let uv = if self.cell_width == 0 || self.cell_height == 0 {
-            [0.; 4]
-        } else {
-            [
-                self.atlas_x as f32 / atlas_width as f32,
-                self.atlas_y as f32 / atlas_height as f32,
-                (self.atlas_x + self.cell_width) as f32 / atlas_width as f32,
-                (self.atlas_y + self.cell_height) as f32 / atlas_height as f32,
-            ]
-        };
+    fn info(&self) -> VectorGlyphInfo {
         VectorGlyphInfo {
             ch: self.ch,
             advance: self.advance,
@@ -593,7 +586,7 @@ impl GlyphRecord {
                 width: self.bitmap_width as f32,
                 height: self.bitmap_height as f32,
             },
-            uv,
+            uv: self.uv,
         }
     }
 }
@@ -626,7 +619,6 @@ struct Scanner<'a> {
     previous: Option<usize>,
     finished: bool,
     bad_origin: bool,
-    want_uv: bool,
 }
 
 impl<'a> Scanner<'a> {
@@ -645,7 +637,6 @@ impl<'a> Scanner<'a> {
             // Reported once, on the first step, so a caller that only
             // ever sees items still hears about a bad origin.
             bad_origin: !(text.is_empty() || x.is_finite() && y.is_finite()),
-            want_uv: true,
         }
     }
 
@@ -708,13 +699,7 @@ impl<'a> Scanner<'a> {
                 record.cell_width as f32,
                 record.cell_height as f32,
             );
-            let uv = if self.want_uv {
-                record
-                    .info(self.font.atlas_width, self.font.atlas_height)
-                    .uv
-            } else {
-                [0.; 4]
-            };
+            let uv = record.uv;
             self.pen += record.advance;
             return Some(Ok(GlyphPlacement {
                 ch,
@@ -965,7 +950,7 @@ mod tests {
                 ch,
                 glyph: record.ch,
                 dst,
-                uv: record.info(font.atlas_width, font.atlas_height).uv,
+                uv: record.uv,
             });
             pen += record.advance;
         }
