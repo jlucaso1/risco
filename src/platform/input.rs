@@ -410,11 +410,12 @@ impl HeldCodes {
 }
 
 /// Held-key, held-button, focus and queue transitions shared by the
-/// platform dispatchers. Platform code owns protocol decoding and
-/// focus snapshots. Accepted events mark the tracker dirty. Callers
-/// fold that into their window state once per pump through
-/// [`InputTracker::take_dirty`].
-#[derive(Clone, Copy, Default)]
+/// platform dispatchers, plus the per-window Escape policy both
+/// dispatchers consult on a fresh press. Platform code owns protocol
+/// decoding and focus snapshots. Accepted events mark the tracker
+/// dirty. Callers fold that into their window state once per pump
+/// through [`InputTracker::take_dirty`].
+#[derive(Clone, Copy)]
 pub(crate) struct InputTracker {
     queue: InputQueue,
     held_keys: HeldCodes,
@@ -422,6 +423,25 @@ pub(crate) struct InputTracker {
     pointer_focused: bool,
     keyboard_focused: bool,
     dirty: bool,
+    // In the tracker beside the other input booleans, where layout
+    // padding absorbs it: the window state grows by zero bytes on
+    // both platforms. The manual Default below is what keeps a
+    // default-constructed window closing on Escape, as before.
+    close_on_escape: bool,
+}
+
+impl Default for InputTracker {
+    fn default() -> Self {
+        Self {
+            queue: InputQueue::default(),
+            held_keys: HeldCodes::default(),
+            held_buttons: HeldCodes::default(),
+            pointer_focused: false,
+            keyboard_focused: false,
+            dirty: false,
+            close_on_escape: true,
+        }
+    }
 }
 
 impl InputTracker {
@@ -440,6 +460,21 @@ impl InputTracker {
 
     pub(crate) fn dropped(&self) -> u32 {
         self.queue.dropped()
+    }
+
+    /// Whether a fresh Escape press closes this window. Only a
+    /// fresh press consults the policy: repeats, releases, held
+    /// keys reported at focus time and every other close source
+    /// ignore it, and changing it never cancels a close that was
+    /// already received. Each window owns its tracker, so nested
+    /// or successive windows cannot leak the policy into each
+    /// other.
+    pub(crate) fn close_on_escape(&self) -> bool {
+        self.close_on_escape
+    }
+
+    pub(crate) fn set_close_on_escape(&mut self, enabled: bool) {
+        self.close_on_escape = enabled;
     }
 
     pub(crate) fn drain_into(&mut self, out: &mut [InputEvent]) -> usize {
@@ -623,6 +658,18 @@ mod tests {
             key: Key(code),
             pressed: true,
         }
+    }
+
+    #[test]
+    fn close_on_escape_defaults_to_closing_and_is_per_tracker() {
+        let mut tracker = InputTracker::default();
+        assert!(tracker.close_on_escape());
+        tracker.set_close_on_escape(false);
+        assert!(!tracker.close_on_escape());
+        // A second default tracker is unaffected by the first.
+        assert!(InputTracker::default().close_on_escape());
+        tracker.set_close_on_escape(true);
+        assert!(tracker.close_on_escape());
     }
 
     #[test]

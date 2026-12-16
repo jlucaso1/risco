@@ -592,6 +592,19 @@ impl State {
         (proxy, factor)
     }
 
+    /// A fresh Escape press closes unless the caller disabled that
+    /// with the `input` feature. Without the feature there is no
+    /// policy to consult and Escape always closes, as before. The
+    /// queued key event is the caller's either way, and a close
+    /// already received is never undone here.
+    fn escape_pressed(&self) {
+        #[cfg(feature = "input")]
+        if !self.input.borrow().close_on_escape() {
+            return;
+        }
+        self.close.set(true);
+    }
+
     #[cfg(feature = "input")]
     fn surface_point(&self, point: [i32; 2]) -> [f32; 2] {
         map_position(
@@ -727,8 +740,9 @@ unsafe fn pointer_event(s: &State, op: u32, args: *const Argument) {
 }
 
 /// Handles one `wl_keyboard` event. Keymap file descriptors are closed in
-/// both feature builds. Escape closes and Space sets the legacy flag in both
-/// feature builds. Focus tracking, enter seeding and queued key events exist only
+/// both feature builds. A fresh Escape press closes subject to the
+/// per-window policy and Space sets the legacy flag in both feature
+/// builds. Focus tracking, enter seeding and queued key events exist only
 /// with the `input` feature.
 ///
 /// # Safety
@@ -781,7 +795,7 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
                 let action = (*args.add(3)).uint;
                 if action == 1 {
                     match code {
-                        1 => s.close.set(true),
+                        1 => s.escape_pressed(),
                         57 => s.space.set(true),
                         _ => {}
                     }
@@ -1361,6 +1375,13 @@ impl Connection {
         self.state.input.borrow().dropped()
     }
 
+    /// Set whether a fresh Escape press dispatched after this call
+    /// closes the window. A close already received stands.
+    #[cfg(feature = "input")]
+    pub fn set_close_on_escape(&self, enabled: bool) {
+        self.state.input.borrow_mut().set_close_on_escape(enabled);
+    }
+
     pub fn wait(&self) -> DrawResult<Event> {
         loop {
             match self.pending() {
@@ -1523,6 +1544,34 @@ mod tests {
         (whole * 256.) as i32
     }
 
+    #[cfg(feature = "input")]
+    fn focused_keyboard(s: &State) -> Ptr {
+        let keyboard = fake(s, 8);
+        s.keyboard.set(keyboard);
+        s.input.borrow_mut().set_keyboard_focused(true);
+        keyboard
+    }
+
+    #[cfg(feature = "input")]
+    fn key(s: &State, keyboard: Ptr, code: u32, action: u32) {
+        let args = [
+            Argument { uint: 0 },
+            Argument { uint: 0 },
+            Argument { uint: code },
+            Argument { uint: action },
+        ];
+        // SAFETY: This mirrors the four uint arguments of wl_keyboard.key.
+        unsafe { send(s, keyboard, 3, &args) };
+    }
+
+    #[cfg(feature = "input")]
+    fn escape(pressed: bool) -> InputEvent {
+        InputEvent::Key {
+            key: Key::ESCAPE,
+            pressed,
+        }
+    }
+
     #[test]
     fn keyboard_actions_only_fire_on_press() {
         let s = State::default();
@@ -1591,6 +1640,189 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn disabled_escape_is_an_ordinary_key_and_space_still_fires() {
+        let s = State::default();
+        let keyboard = focused_keyboard(&s);
+        s.input.borrow_mut().set_close_on_escape(false);
+        key(&s, keyboard, 1, 1);
+        key(&s, keyboard, 1, 2);
+        key(&s, keyboard, 1, 0);
+        assert!(!s.close.get());
+        assert_eq!(queued(&s), [escape(true), escape(true), escape(false)]);
+        key(&s, keyboard, 57, 1);
+        assert!(s.space.get());
+        assert!(!s.close.get());
+        assert_eq!(
+            queued(&s),
+            [InputEvent::Key {
+                key: Key::SPACE,
+                pressed: true
+            }]
+        );
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn toggling_escape_policy_while_held_never_closes_on_repeat() {
+        let s = State::default();
+        let keyboard = focused_keyboard(&s);
+        // Press under the disabled policy, enable while held: the
+        // repeat and the release are ordinary, only a fresh press
+        // under the enabled policy closes.
+        s.input.borrow_mut().set_close_on_escape(false);
+        key(&s, keyboard, 1, 1);
+        s.input.borrow_mut().set_close_on_escape(true);
+        key(&s, keyboard, 1, 2);
+        key(&s, keyboard, 1, 0);
+        assert!(!s.close.get());
+        assert_eq!(queued(&s), [escape(true), escape(true), escape(false)]);
+        key(&s, keyboard, 1, 1);
+        assert!(s.close.get());
+        // Disabling after the close was received does not cancel it,
+        // and the release still queues for draining after Close.
+        s.input.borrow_mut().set_close_on_escape(false);
+        assert!(s.close.get());
+        key(&s, keyboard, 1, 0);
+        assert_eq!(queued(&s), [escape(true), escape(false)]);
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn held_escape_at_focus_never_closes_under_either_policy() {
+        for enabled in [true, false] {
+            let s = State::default();
+            let keyboard = fake(&s, 8);
+            let surface = fake(&s, 16);
+            s.keyboard.set(keyboard);
+            s.surface.set(surface);
+            s.input.borrow_mut().set_close_on_escape(enabled);
+            let codes = [1_u32];
+            let mut array = WlArray {
+                size: codes.len() * 4,
+                alloc: codes.len() * 4,
+                data: codes.as_ptr().cast(),
+            };
+            let enter = [
+                Argument { uint: 0 },
+                Argument { object: surface },
+                Argument {
+                    array: std::ptr::from_mut(&mut array),
+                },
+            ];
+            // SAFETY: This mirrors wl_keyboard.enter with Escape held.
+            unsafe { send(&s, keyboard, 1, &enter) };
+            assert!(!s.close.get(), "enabled={enabled}");
+            assert_eq!(
+                queued(&s),
+                [
+                    InputEvent::HeldKey { key: Key::ESCAPE },
+                    InputEvent::KeyboardEnter,
+                ],
+                "enabled={enabled}"
+            );
+            // A repeat of the held key is not a fresh press either.
+            key(&s, keyboard, 1, 2);
+            assert!(!s.close.get(), "enabled={enabled}");
+            // Focus loss synthesizes the release before the leave.
+            let leave = [Argument { uint: 0 }, Argument { object: surface }];
+            // SAFETY: This mirrors wl_keyboard.leave.
+            unsafe { send(&s, keyboard, 2, &leave) };
+            assert!(!s.close.get(), "enabled={enabled}");
+            assert_eq!(
+                queued(&s),
+                [escape(true), escape(false), InputEvent::KeyboardLeave],
+                "enabled={enabled}"
+            );
+            // Without focus a fresh press is dropped whole, policy
+            // or not: no close, no event.
+            s.input.borrow_mut().set_close_on_escape(true);
+            key(&s, keyboard, 1, 1);
+            assert!(!s.close.get(), "enabled={enabled}");
+            assert!(queued(&s).is_empty(), "enabled={enabled}");
+        }
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn full_queue_escape_resets_and_only_closes_when_enabled() {
+        for enabled in [false, true] {
+            let s = State::default();
+            let keyboard = focused_keyboard(&s);
+            s.input.borrow_mut().set_close_on_escape(enabled);
+            for _ in 0..INPUT_QUEUE_CAPACITY {
+                s.input.borrow_mut().queue(InputEvent::Key {
+                    key: Key::A,
+                    pressed: true,
+                });
+            }
+            key(&s, keyboard, 1, 1);
+            assert_eq!(s.close.get(), enabled, "enabled={enabled}");
+            assert_eq!(queued(&s), [InputEvent::Reset], "enabled={enabled}");
+            assert_eq!(s.input.borrow().dropped(), 1, "enabled={enabled}");
+        }
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn escape_policy_is_per_window_and_compositor_close_ignores_it() {
+        let disabled = State::default();
+        let disabled_keyboard = focused_keyboard(&disabled);
+        disabled.input.borrow_mut().set_close_on_escape(false);
+        let plain = State::default();
+        let plain_keyboard = focused_keyboard(&plain);
+        key(&disabled, disabled_keyboard, 1, 1);
+        key(&plain, plain_keyboard, 1, 1);
+        assert!(!disabled.close.get());
+        assert!(plain.close.get());
+        assert_eq!(queued(&disabled), [escape(true)]);
+        assert_eq!(queued(&plain), [escape(true)]);
+        // The compositor close request closes even the window that
+        // disabled Escape, exactly like the close button does.
+        let top = fake(&disabled, 24);
+        disabled.top.set(top);
+        let args = [Argument { uint: 0 }];
+        // SAFETY: This mirrors xdg_toplevel.close with no arguments
+        // the handler reads.
+        unsafe { send(&disabled, top, 1, &args) };
+        assert!(disabled.close.get());
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn escape_and_redraw_together_deliver_by_policy() {
+        // Disabled: the pending redraw is delivered and Escape is
+        // in its events, so the caller can cancel an action and
+        // present the result in the same frame.
+        let connection = Connection {
+            display: null_mut(),
+            surface: null_mut(),
+            state: State::default(),
+        };
+        let s = &connection.state;
+        s.set_logical([320, 240]);
+        connection.set_close_on_escape(false);
+        let keyboard = focused_keyboard(s);
+        s.dirty.set(true);
+        key(s, keyboard, 1, 1);
+        assert!(matches!(connection.pending(), Event::Redraw { .. }));
+        let mut events = [InputEvent::PointerLeave; 4];
+        let count = connection.drain_input(&mut events);
+        assert_eq!(&events[..count], [escape(true)]);
+        // Enabled: close precedes the same pending redraw, and the
+        // Escape event remains drainable after Close.
+        connection.set_close_on_escape(true);
+        key(s, keyboard, 1, 0);
+        s.dirty.set(true);
+        key(s, keyboard, 1, 1);
+        assert_eq!(connection.pending(), Event::Close);
+        let count = connection.drain_input(&mut events);
+        assert_eq!(&events[..count], [escape(false), escape(true)]);
+        // The null display was never connected, so Drop must not run.
+        std::mem::forget(connection);
     }
 
     #[cfg(feature = "input")]

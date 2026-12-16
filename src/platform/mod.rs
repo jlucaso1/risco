@@ -129,9 +129,11 @@ pub struct Frame<'a> {
     /// Pointer and keyboard events dispatched before this redraw, in
     /// arrival order. The slice is drained from the window queue, so each
     /// event appears in exactly one frame. Escape still closes the window
-    /// and its event is not delivered through `run`. Queued input never
-    /// interrupts an outstanding frame callback, so animation pacing stays
-    /// with the compositor.
+    /// and its event is not delivered through `run`, because `run` never
+    /// exposes the window to change that. Use `with_window` and
+    /// `Window::set_close_on_escape` when Escape should reach the
+    /// caller instead. Queued input never interrupts an outstanding
+    /// frame callback, so animation pacing stays with the compositor.
     #[cfg(feature = "input")]
     pub events: &'a [InputEvent],
 }
@@ -285,6 +287,43 @@ impl Window<'_> {
     /// window opened. Drops and resets count together.
     pub fn dropped_input(&self) -> u32 {
         self.0.dropped_input()
+    }
+
+    /// Choose whether a fresh Escape press closes this window.
+    ///
+    /// The default is `true`, which is the behavior without this
+    /// call and without the `input` feature: the press closes the
+    /// window, and its key event stays queued for `drain_input`
+    /// after `Close`. Pass `false` to receive Escape as an ordinary
+    /// key instead, for example to cancel a drag or open a pause
+    /// menu: press, repeat and release arrive as `InputEvent::Key`
+    /// like any other key, including `HeldKey` when Escape is
+    /// already down as focus arrives, a synthesized release when
+    /// focus leaves, and `Reset` under queue pressure. Repeat
+    /// delivery follows each platform's rule for every key, so
+    /// Wayland queues repeats as further presses and Windows
+    /// suppresses them.
+    ///
+    /// The policy is per window, never global, and applies to
+    /// Escape presses dispatched after the call. Call it before the
+    /// first `wait`, `poll` or `wait_until` in the `with_window`
+    /// body to cover the first press the loop dispatches. A press
+    /// dispatched while the window is being created, before the
+    /// body runs, still uses the default. It does
+    /// not cancel a close that was already received, from Escape
+    /// under the old policy, the close button, Alt+F4, `WM_QUIT` or
+    /// the compositor, and those sources close the window under
+    /// either policy. Toggling while Escape is held is safe:
+    /// repeats and the release never close, only the next fresh
+    /// press under an enabled policy does. Space and its
+    /// `space_pressed` flag are unaffected.
+    ///
+    /// `run` does not expose the window, so its Escape always
+    /// closes. A caller that needs Escape as input drives the
+    /// manual `with_window` loop and sets the policy there.
+    #[cfg(feature = "input")]
+    pub fn set_close_on_escape(&mut self, enabled: bool) {
+        self.0.set_close_on_escape(enabled);
     }
 
     /// Request one callback before presenting the next frame.
@@ -452,8 +491,11 @@ pub fn with_window<const N: usize, T>(
 ///
 /// An error from `paint`, from waiting, or from presentation stops the
 /// loop and is returned. Closing the window ends the loop with `Ok(())`.
-/// Title and size are checked before connecting. See [`Window::wait`]
-/// and the `Error` variants for the failures that opening can return.
+/// Escape closes here, because the callback never sees the window;
+/// `with_window` plus `Window::set_close_on_escape` is the route to
+/// Escape as ordinary input. Title and size are checked before
+/// connecting. See [`Window::wait`] and the `Error` variants for the
+/// failures that opening can return.
 pub fn run(
     title: &CStr,
     size: [u16; 2],
