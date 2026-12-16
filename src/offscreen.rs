@@ -1181,22 +1181,28 @@ struct ThinSpan {
     uniform_color: Option<Color>,
 }
 
-/// The three edges of an ordered triangle with each edge slope `dx/dy`.
-/// Horizontal edges keep a zero slope and are handled by their exact
-/// constant weight in `corrected_row_span`. Each margin bounds how far
-/// a covered pixel center can sit outside that edge's computed row
-/// bound: the slope, product and sum roundings move the bound by a
-/// few ulps of its terms, and the f64 edge weight can disagree with
-/// the exact sign within a few ulps of the span product divided by
-/// the edge rise. The `2^-44` factor keeps both about 64 times under
-/// the margin, and the added pixel covers the center offset and
-/// top-left ties. A huge or non-finite margin simply never proves a
-/// row empty.
+/// The three edges of an ordered triangle with each edge slope `dx/dy`
+/// and rise. Horizontal edges keep a zero slope and are handled by
+/// their exact constant weight in `corrected_row_span`. Each margin
+/// bounds how far a covered pixel center can sit outside that edge's
+/// computed row bound. The slope, product and sum roundings move the
+/// bound by a few ulps of `|a.x|` and `|slope| * (y_span + 1)`, since
+/// a row center sits within `y_span + 1` of either endpoint, and the
+/// f64 edge weight can disagree with the exact sign only within a few
+/// ulps of the span product, which the rise turns into a displacement
+/// of a few ulps of `span_prod / |dy|`. The `2^-44` factor, 512 ulps,
+/// keeps both far under the margin, and the epsilon floor covers
+/// subnormal-scale absolute errors. Pixel centers and top-left ties
+/// need no extra pixel: the use sites shift bounds by the half pixel
+/// to center coordinates, and a center exactly on a bound sits inside
+/// the margin. A huge or non-finite margin simply never proves a row
+/// empty.
 #[derive(Clone, Copy)]
 struct EdgeData {
     edges: [(Node, Node); 3],
     slopes: [f64; 3],
     margins: [f64; 3],
+    dys: [f64; 3],
 }
 
 impl EdgeData {
@@ -1207,19 +1213,27 @@ impl EdgeData {
         let span_prod = (x_span + 1.) * (y_span + 1.);
         let mut slopes = [0.; 3];
         let mut margins = [f64::INFINITY; 3];
-        for ((slope, margin), &(a, b)) in slopes.iter_mut().zip(&mut margins).zip(&edges) {
+        let mut dys = [0.; 3];
+        for (((slope, margin), stored_dy), &(a, b)) in slopes
+            .iter_mut()
+            .zip(&mut margins)
+            .zip(&mut dys)
+            .zip(&edges)
+        {
             let dy = b.y - a.y;
+            *stored_dy = dy;
             if dy != 0. {
                 *slope = (b.x - a.x) / dy;
                 *margin = (a.x.abs() + slope.abs() * (y_span + 1.) + span_prod / dy.abs())
                     * (1. / 17_592_186_044_416.)
-                    + 1.;
+                    + f64::EPSILON;
             }
         }
         Self {
             edges,
             slopes,
             margins,
+            dys,
         }
     }
 }
@@ -1273,7 +1287,11 @@ fn clamp_f64(value: f64, min: f64, max: f64) -> f64 {
 /// per-pixel scan, so span coverage matches the scan exactly even
 /// where slope rounding is large. A horizontal edge weight is the
 /// same for every pixel in the row, so excluding it proves the row
-/// empty without a scan. An interval guess that comes out empty or
+/// empty without a scan. A sub-pixel interval whose margin window
+/// holds no pixel center proves the row empty the same way, before
+/// any boundary guess is computed; an interval at least one pixel
+/// wide always holds a center, so it skips that proof. An interval
+/// guess that comes out empty or
 /// narrow with both ends uncovered is settled the same way: the
 /// edge margins bound where a covered center could still sit, so
 /// probing that bounded window with `covered` either finds the span
@@ -1290,34 +1308,49 @@ fn corrected_row_span(
 ) -> RowSpan {
     let (v0, v1, v2) = (&tri[0], &tri[1], &tri[2]);
     const MAX_CORRECTION: u32 = 8;
-    let mut start = x_start;
-    let mut end = x_end;
     let mut lower = f64::NEG_INFINITY;
     let mut lower_margin = 0.;
     let mut upper = f64::INFINITY;
     let mut upper_margin = 0.;
-    let mut fallback = false;
-    let mut empty = false;
+    let mut bounds = [0.; 3];
     for (i, &(a, b)) in edges.edges.iter().enumerate() {
-        let dy = b.y - a.y;
+        let dy = edges.dys[i];
         if dy == 0. {
             let w = edge(a, b, a.x, py);
             if w < 0. || (w == 0. && !top_left[i]) {
-                empty = true;
+                return RowSpan::Empty;
             }
             continue;
         }
         let bound = a.x + edges.slopes[i] * (py - a.y);
         if bound.is_nan() {
-            fallback = true;
-            break;
+            return RowSpan::Fallback;
         }
-        let shifted = bound - 0.5;
+        bounds[i] = bound;
         if dy < 0. {
             if bound > lower {
                 lower = bound;
                 lower_margin = edges.margins[i];
             }
+        } else if bound < upper {
+            upper = bound;
+            upper_margin = edges.margins[i];
+        }
+    }
+    if upper - lower < 1.
+        && (lower - lower_margin - 0.5).ceil() > (upper + upper_margin - 0.5).floor()
+    {
+        return RowSpan::Empty;
+    }
+    let mut start = x_start;
+    let mut end = x_end;
+    for i in 0..3 {
+        let dy = edges.dys[i];
+        if dy == 0. {
+            continue;
+        }
+        let shifted = bounds[i] - 0.5;
+        if dy < 0. {
             let edge_start = if top_left[i] {
                 shifted.ceil()
             } else {
@@ -1328,10 +1361,6 @@ fn corrected_row_span(
                 start = edge_start;
             }
         } else {
-            if bound < upper {
-                upper = bound;
-                upper_margin = edges.margins[i];
-            }
             let edge_end = if top_left[i] {
                 shifted.floor() + 1.
             } else {
@@ -1342,12 +1371,6 @@ fn corrected_row_span(
                 end = edge_end;
             }
         }
-    }
-    if empty {
-        return RowSpan::Empty;
-    }
-    if fallback {
-        return RowSpan::Fallback;
     }
     let inside = |x: u32| covered(v0, v1, v2, top_left, f64::from(x) + 0.5, py);
     // A covered center sits at or past `lower - lower_margin` and at
