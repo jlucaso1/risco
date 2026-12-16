@@ -330,6 +330,45 @@ impl Upload {
     }
 }
 
+#[derive(Clone, Copy)]
+enum BufferKind {
+    Vertex,
+    #[cfg(feature = "mesh3d")]
+    Index,
+    #[cfg(feature = "mesh3d")]
+    Instances,
+}
+
+fn checked_total(counts: &[usize]) -> Result<usize> {
+    counts
+        .iter()
+        .try_fold(0usize, |n, &len| n.checked_add(len))
+        .filter(|&n| n <= u32::MAX as usize)
+        .ok_or(Error::CapacityOverflow)
+}
+
+/// Grow to the next power of two for `bytes`. True on replacement.
+#[inline(never)]
+fn grow(buffer: &mut Buffer, ctx: &Context, bytes: usize, kind: BufferKind) -> Result<bool> {
+    if bytes <= buffer.bytes {
+        return Ok(false);
+    }
+    let capacity = bytes
+        .checked_next_power_of_two()
+        .ok_or(Error::CapacityOverflow)?;
+    #[cfg(test)]
+    crate::platform::checks::allocated(capacity);
+    let replacement = match kind {
+        BufferKind::Vertex => Buffer::new(ctx, capacity, vk::BUFFER_USAGE_VERTEX_BUFFER_BIT)?,
+        #[cfg(feature = "mesh3d")]
+        BufferKind::Index => Buffer::new(ctx, capacity, vk::BUFFER_USAGE_INDEX_BUFFER_BIT)?,
+        #[cfg(feature = "mesh3d")]
+        BufferKind::Instances => Buffer::instances(ctx, capacity)?,
+    };
+    *buffer = replacement;
+    Ok(true)
+}
+
 pub(super) struct Frame<const N: usize> {
     device: vk::Device,
     pub command: vk::CommandBuffer,
@@ -468,6 +507,152 @@ impl<const N: usize> Frame<N> {
         }
     }
 
+    #[cfg(feature = "mesh3d")]
+    fn prepare_indexed(
+        &mut self,
+        ctx: &Context,
+        pipes: &mut Pipelines,
+        extent: vk::Extent2D,
+        scene: &Composition<'_, N>,
+    ) -> Result<[u32; N]> {
+        let (total_vertices, total_indices) =
+            scene
+                .layers
+                .iter()
+                .try_fold((0usize, 0usize), |(v, i), layer| {
+                    Ok(match drawing_mesh(layer) {
+                        Some(mesh) => (
+                            // Vertex offsets feed an i32 command
+                            // argument. Index offsets feed a u32.
+                            v.checked_add(mesh.vertices().len())
+                                .filter(|&n| n <= i32::MAX as usize)
+                                .ok_or(Error::CapacityOverflow)?,
+                            i.checked_add(mesh.indices().len())
+                                .filter(|&n| n <= u32::MAX as usize)
+                                .ok_or(Error::CapacityOverflow)?,
+                        ),
+                        None => (v, i),
+                    })
+                })?;
+        if total_vertices == 0 {
+            self.mesh_slots = std::array::from_fn(|_| MeshSlot::default());
+        } else {
+            let vertex_bytes = total_vertices
+                .checked_mul(size_of::<Vertex>())
+                .ok_or(Error::CapacityOverflow)?;
+            if grow(&mut self.mesh_upload, ctx, vertex_bytes, BufferKind::Vertex)? {
+                self.recorded = None;
+                self.mesh_slots = std::array::from_fn(|_| MeshSlot::default());
+            }
+            let index_bytes = total_indices
+                .checked_mul(size_of::<u32>())
+                .ok_or(Error::CapacityOverflow)?;
+            if grow(&mut self.mesh_index, ctx, index_bytes, BufferKind::Index)? {
+                self.recorded = None;
+                self.mesh_slots = std::array::from_fn(|_| MeshSlot::default());
+            }
+            // SAFETY: The fence completed in prepare's wait(). Buffer
+            // capacities cover both totals and the mappings are
+            // aligned for Vertex and u32. Meshes are immutable and
+            // keyed by their construction id, so a matching slot
+            // still holds the same bytes at the same offset.
+            let vertex_dst = unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.mesh_upload.data.cast::<MaybeUninit<Vertex>>(),
+                    total_vertices,
+                )
+            };
+            let index_dst = unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.mesh_index.data.cast::<MaybeUninit<u32>>(),
+                    total_indices,
+                )
+            };
+            let (mut voff, mut ioff) = (0usize, 0usize);
+            for (slot, layer) in self.mesh_slots.iter_mut().zip(scene.layers.iter()) {
+                match drawing_mesh(layer) {
+                    Some(mesh) => {
+                        let want = MeshSlot {
+                            id: mesh.id(),
+                            vertex_offset: voff as u32,
+                            index_offset: ioff as u32,
+                        };
+                        if *slot != want {
+                            // Immutable mesh ids also identify the vertex and index counts.
+                            self.recorded = None;
+                            #[cfg(test)]
+                            crate::platform::checks::upload(mesh.vertices().len());
+                            vertex_dst[voff..voff + mesh.vertices().len()]
+                                .write_copy_of_slice(mesh.vertices());
+                            index_dst[ioff..ioff + mesh.indices().len()]
+                                .write_copy_of_slice(mesh.indices());
+                            *slot = want;
+                        }
+                        voff += mesh.vertices().len();
+                        ioff += mesh.indices().len();
+                    }
+                    None => *slot = MeshSlot::default(),
+                }
+            }
+        }
+        let mut instance_counts = [0u32; N];
+        let mut total_instances = 0u32;
+        for (count, layer) in instance_counts.iter_mut().zip(&scene.layers) {
+            if let Some(run) = instance_run(layer) {
+                *count = u32::try_from(run.len()).map_err(|_| Error::CapacityOverflow)?;
+                total_instances = total_instances
+                    .checked_add(*count)
+                    .ok_or(Error::CapacityOverflow)?;
+            }
+        }
+        let total_instances = total_instances as usize;
+        if total_instances != 0 {
+            pipes.ensure_instanced(extent)?;
+            let bytes = total_instances
+                .checked_mul(size_of::<Matrix>())
+                .ok_or(Error::CapacityOverflow)?;
+            if grow(&mut self.instance_upload, ctx, bytes, BufferKind::Instances)? {
+                self.recorded = None;
+            }
+            // SAFETY: The fence completed in prepare's wait(), so no
+            // submission reads the buffer. Its capacity covers
+            // `total_instances` matrices, and the destination
+            // borrows the mapped memory only until the end of this
+            // block, after every element has been written with
+            // `MaybeUninit::write`. The buffer is owned by this
+            // frame, outliving the submissions that read it. Each
+            // matrix is the same view-projection times instance
+            // product the per-instance draws pushed before.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.instance_upload.data.cast::<MaybeUninit<Matrix>>(),
+                    total_instances,
+                )
+            };
+            let size = [extent.width as i32, extent.height as i32];
+            let mut world: Option<Matrix> = None;
+            let mut first = 0usize;
+            for layer in scene.layers.iter() {
+                if let Some(instances) = instance_run(layer) {
+                    let view_matrix = match layer {
+                        crate::Layer::IndexedWorld(_, _, Some(view)) => {
+                            pipeline::projected(size, view)
+                        }
+                        _ => {
+                            *world.get_or_insert_with(|| pipeline::perspective(size, scene.camera))
+                        }
+                    };
+                    for (j, instance) in instances.iter().enumerate() {
+                        dst[first + j].write(pipeline::multiply(&view_matrix, &instance.columns()));
+                    }
+                    first += instances.len();
+                }
+            }
+            debug_assert_eq!(first, total_instances);
+        }
+        Ok(instance_counts)
+    }
+
     #[inline(always)]
     pub fn prepare(
         &mut self,
@@ -494,19 +679,9 @@ impl<const N: usize> Frame<N> {
         let counts = scene
             .layers
             .map(|layer| layer.batch().map_or(0, |b| b.vertices().len()));
-        let total = counts
-            .iter()
-            .try_fold(0usize, |n, &len| n.checked_add(len))
-            .filter(|&n| n <= u32::MAX as usize)
-            .ok_or(Error::CapacityOverflow)?;
+        let total = checked_total(&counts)?;
         let bytes = total * size_of::<Vertex>();
-        if bytes > self.upload.bytes {
-            let capacity = bytes
-                .checked_next_power_of_two()
-                .ok_or(Error::CapacityOverflow)?;
-            #[cfg(test)]
-            crate::platform::checks::allocated(capacity);
-            self.upload = Buffer::new(ctx, capacity, vk::BUFFER_USAGE_VERTEX_BUFFER_BIT)?;
+        if grow(&mut self.upload, ctx, bytes, BufferKind::Vertex)? {
             self.recorded = None;
             self.uploaded = std::array::from_fn(|_| Upload::default());
         }
@@ -530,191 +705,21 @@ impl<const N: usize> Frame<N> {
             }
         }
         #[cfg(feature = "mesh3d")]
-        {
-            let (total_vertices, total_indices) =
-                scene
-                    .layers
-                    .iter()
-                    .try_fold((0usize, 0usize), |(v, i), layer| {
-                        Ok(match drawing_mesh(layer) {
-                            Some(mesh) => (
-                                // Vertex offsets feed an i32 command
-                                // argument. Index offsets feed a u32.
-                                v.checked_add(mesh.vertices().len())
-                                    .filter(|&n| n <= i32::MAX as usize)
-                                    .ok_or(Error::CapacityOverflow)?,
-                                i.checked_add(mesh.indices().len())
-                                    .filter(|&n| n <= u32::MAX as usize)
-                                    .ok_or(Error::CapacityOverflow)?,
-                            ),
-                            None => (v, i),
-                        })
-                    })?;
-            if total_vertices == 0 {
-                self.mesh_slots = std::array::from_fn(|_| MeshSlot::default());
-            } else {
-                let vertex_bytes = total_vertices
-                    .checked_mul(size_of::<Vertex>())
-                    .ok_or(Error::CapacityOverflow)?;
-                if vertex_bytes > self.mesh_upload.bytes {
-                    let capacity = vertex_bytes
-                        .checked_next_power_of_two()
-                        .ok_or(Error::CapacityOverflow)?;
-                    #[cfg(test)]
-                    crate::platform::checks::allocated(capacity);
-                    self.mesh_upload =
-                        Buffer::new(ctx, capacity, vk::BUFFER_USAGE_VERTEX_BUFFER_BIT)?;
-                    self.recorded = None;
-                    self.mesh_slots = std::array::from_fn(|_| MeshSlot::default());
-                }
-                let index_bytes = total_indices
-                    .checked_mul(size_of::<u32>())
-                    .ok_or(Error::CapacityOverflow)?;
-                if index_bytes > self.mesh_index.bytes {
-                    let capacity = index_bytes
-                        .checked_next_power_of_two()
-                        .ok_or(Error::CapacityOverflow)?;
-                    #[cfg(test)]
-                    crate::platform::checks::allocated(capacity);
-                    self.mesh_index =
-                        Buffer::new(ctx, capacity, vk::BUFFER_USAGE_INDEX_BUFFER_BIT)?;
-                    self.recorded = None;
-                    self.mesh_slots = std::array::from_fn(|_| MeshSlot::default());
-                }
-                // SAFETY: The fence completed in wait() above. Buffer
-                // capacities cover both totals and the mappings are
-                // aligned for Vertex and u32. Meshes are immutable and
-                // keyed by their construction id, so a matching slot
-                // still holds the same bytes at the same offset.
-                let vertex_dst = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        self.mesh_upload.data.cast::<MaybeUninit<Vertex>>(),
-                        total_vertices,
-                    )
-                };
-                let index_dst = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        self.mesh_index.data.cast::<MaybeUninit<u32>>(),
-                        total_indices,
-                    )
-                };
-                let (mut voff, mut ioff) = (0usize, 0usize);
-                for (slot, layer) in self.mesh_slots.iter_mut().zip(scene.layers.iter()) {
-                    match drawing_mesh(layer) {
-                        Some(mesh) => {
-                            let want = MeshSlot {
-                                id: mesh.id(),
-                                vertex_offset: voff as u32,
-                                index_offset: ioff as u32,
-                            };
-                            if *slot != want {
-                                // Immutable mesh ids also identify the vertex and index counts.
-                                self.recorded = None;
-                                #[cfg(test)]
-                                crate::platform::checks::upload(mesh.vertices().len());
-                                vertex_dst[voff..voff + mesh.vertices().len()]
-                                    .write_copy_of_slice(mesh.vertices());
-                                index_dst[ioff..ioff + mesh.indices().len()]
-                                    .write_copy_of_slice(mesh.indices());
-                                *slot = want;
-                            }
-                            voff += mesh.vertices().len();
-                            ioff += mesh.indices().len();
-                        }
-                        None => *slot = MeshSlot::default(),
-                    }
-                }
-            }
-        }
-        #[cfg(feature = "mesh3d")]
-        let mut instance_counts = [0u32; N];
-        #[cfg(feature = "mesh3d")]
-        {
-            let mut total_instances = 0u32;
-            for (count, layer) in instance_counts.iter_mut().zip(&scene.layers) {
-                if let Some(run) = instance_run(layer) {
-                    *count = u32::try_from(run.len()).map_err(|_| Error::CapacityOverflow)?;
-                    total_instances = total_instances
-                        .checked_add(*count)
-                        .ok_or(Error::CapacityOverflow)?;
-                }
-            }
-            let total_instances = total_instances as usize;
-            if total_instances != 0 {
-                pipes.ensure_instanced(extent)?;
-                let bytes = total_instances
-                    .checked_mul(size_of::<Matrix>())
-                    .ok_or(Error::CapacityOverflow)?;
-                if bytes > self.instance_upload.bytes {
-                    let capacity = bytes
-                        .checked_next_power_of_two()
-                        .ok_or(Error::CapacityOverflow)?;
-                    #[cfg(test)]
-                    crate::platform::checks::allocated(capacity);
-                    self.instance_upload = Buffer::instances(ctx, capacity)?;
-                    self.recorded = None;
-                }
-                // SAFETY: The fence completed in wait() above, so no
-                // submission reads the buffer. Its capacity covers
-                // `total_instances` matrices, and the destination
-                // borrows the mapped memory only until the end of this
-                // block, after every element has been written with
-                // `MaybeUninit::write`. The buffer is owned by this
-                // frame, outliving the submissions that read it. Each
-                // matrix is the same view-projection times instance
-                // product the per-instance draws pushed before.
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        self.instance_upload.data.cast::<MaybeUninit<Matrix>>(),
-                        total_instances,
-                    )
-                };
-                let size = [extent.width as i32, extent.height as i32];
-                let mut world: Option<Matrix> = None;
-                let mut first = 0usize;
-                for layer in scene.layers.iter() {
-                    if let Some(instances) = instance_run(layer) {
-                        let view_matrix = match layer {
-                            crate::Layer::IndexedWorld(_, _, Some(view)) => {
-                                pipeline::projected(size, view)
-                            }
-                            _ => *world
-                                .get_or_insert_with(|| pipeline::perspective(size, scene.camera)),
-                        };
-                        for (j, instance) in instances.iter().enumerate() {
-                            dst[first + j]
-                                .write(pipeline::multiply(&view_matrix, &instance.columns()));
-                        }
-                        first += instances.len();
-                    }
-                }
-                debug_assert_eq!(first, total_instances);
-            }
-        }
+        let instance_counts = self.prepare_indexed(ctx, pipes, extent, scene)?;
         #[cfg(feature = "textures")]
         let tex_counts = scene
             .layers
             .map(|layer| layer.textured().map_or(0, |b| b.vertices().len()));
         #[cfg(feature = "textures")]
         {
-            let total_tex = tex_counts
-                .iter()
-                .try_fold(0usize, |n, &len| n.checked_add(len))
-                .filter(|&n| n <= u32::MAX as usize)
-                .ok_or(Error::CapacityOverflow)?;
+            let total_tex = checked_total(&tex_counts)?;
             let bytes = total_tex * size_of::<TexturedVertex>();
-            if bytes > self.tex_upload.bytes {
-                let capacity = bytes
-                    .checked_next_power_of_two()
-                    .ok_or(Error::CapacityOverflow)?;
-                #[cfg(test)]
-                crate::platform::checks::allocated(capacity);
-                self.tex_upload = Buffer::new(ctx, capacity, vk::BUFFER_USAGE_VERTEX_BUFFER_BIT)?;
+            if grow(&mut self.tex_upload, ctx, bytes, BufferKind::Vertex)? {
                 self.recorded = None;
                 self.tex_uploaded = std::array::from_fn(|_| TexSlot::default());
             }
             if total_tex != 0 {
-                // SAFETY: The fence completed in wait() above, and the
+                // SAFETY: The fence completed in prepare's wait(), and the
                 // mapping capacity covers every textured vertex.
                 let dst = unsafe {
                     std::slice::from_raw_parts_mut(
