@@ -337,8 +337,8 @@ impl VectorFont {
     }
 
     /// Draw `text` with its first line top at (`x`, `y`) and return its
-    /// measured size. `tint` multiplies every texel, alpha included, so
-    /// white at rest alpha turns the grey coverage into text colour.
+    /// measured size. The atlas stores glyph coverage in the alpha channel.
+    /// The tint supplies the color and scales that coverage.
     ///
     /// Reserves every quad before writing any. Failure leaves the batch
     /// intact. Repeated draws allocate nothing after the reservation.
@@ -351,24 +351,9 @@ impl VectorFont {
         y: f32,
         tint: crate::Color,
     ) -> DrawResult<Size> {
-        let (size, quads) = self.scan(text, x, y)?;
-        if !(x + size.width).is_finite() || !(y + size.height).is_finite() {
-            return Err(Error::CapacityOverflow);
-        }
-        batch.reserve_triangles(quads.checked_mul(2).ok_or(Error::CapacityOverflow)?)?;
-        let start_triangles = batch.vertices().len() / 3;
-        let mut scanner = Scanner::new(self, text, x, y);
-        let drawn = (|| {
-            while let Some(step) = scanner.next_step() {
-                let placement = step?;
-                batch.draw_image_region(texture, placement.dst, placement.uv, tint)?;
-            }
-            Ok(())
-        })();
-        if drawn.is_err() {
-            batch.truncate_triangles(start_triangles);
-        }
-        drawn.map(|()| size)
+        batch
+            .canvas()
+            .draw_text(self, texture, text, crate::Point { x, y }, tint)
     }
 
     fn find(&self, ch: char) -> Option<(usize, &GlyphRecord)> {
@@ -437,6 +422,35 @@ impl VectorFont {
         } else {
             Err(Error::CapacityOverflow)
         }
+    }
+}
+
+impl crate::TextureCanvas<'_> {
+    /// Draw glyphs from the uploaded font atlas with the current transform and clip.
+    /// The returned size is in local pixels. A failed draw preserves prior geometry.
+    pub fn draw_text(
+        &mut self,
+        font: &VectorFont,
+        texture: Texture,
+        text: &str,
+        origin: crate::Point,
+        tint: crate::Color,
+    ) -> DrawResult<Size> {
+        let crate::Point { x, y } = origin;
+        let (size, quads) = font.scan(text, x, y)?;
+        if !(x + size.width).is_finite() || !(y + size.height).is_finite() {
+            return Err(Error::CapacityOverflow);
+        }
+        self.batch.reserve_glyphs(quads)?;
+        let start = self.batch.vertices().len() / 3;
+        let drawn = font.placements(text, x, y).try_for_each(|item| {
+            let glyph = item?;
+            self.draw_image_region(texture, glyph.dst, glyph.uv, tint)
+        });
+        if drawn.is_err() {
+            self.batch.truncate_triangles(start);
+        }
+        drawn.map(|()| size)
     }
 }
 
@@ -733,31 +747,15 @@ fn unpack_gray(
     if width == 0 || height == 0 || !(2..=256).contains(&num_grays) {
         return Err(Error::InvalidFont);
     }
-    let (pitch, stride) = checked_stride(pitch, width)?;
+    let (_, stride) = checked_stride(pitch, width)?;
     if physical.len() < row_span(width, height, stride)? {
         return Err(Error::InvalidFont);
     }
-    let mut gray: Vec<u8> = Vec::new();
-    gray.try_reserve_exact(
-        (width as usize)
-            .checked_mul(height as usize)
-            .ok_or(Error::InvalidFont)?,
-    )
-    .map_err(|_| Error::OutOfMemory)?;
-    for row in 0..height as usize {
-        let start = physical_row(row, height, pitch)
-            .checked_mul(stride)
-            .ok_or(Error::InvalidFont)?;
-        let end = start
-            .checked_add(width as usize)
-            .ok_or(Error::InvalidFont)?;
-        let bytes = physical.get(start..end).ok_or(Error::InvalidFont)?;
-        push_row(&mut gray, bytes, num_grays)?;
-    }
-    Ok(gray)
+    // SAFETY: The input slice covers the complete checked span.
+    unsafe { unpack_gray_ptr(physical.as_ptr(), width, height, pitch, num_grays) }
 }
 
-/// Same copy from a raw FreeType buffer. Only the live `width` bytes of
+/// Copy a raw FreeType bitmap. Only the live `width` bytes of
 /// each row become a slice. Padding bytes may be uninitialized, so no
 /// slice ever covers the full span.
 ///
@@ -1309,6 +1307,32 @@ mod tests {
             Err(crate::Error::InvalidGeometry)
         );
         assert_eq!(batch.vertices(), drawn.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn canvas_clips_translated_glyphs_in_destination_pixels() -> DrawResult {
+        let Some(font) = load_font() else {
+            return Ok(());
+        };
+        let mut batch = TexturedBatch::default();
+        let glyph = font.placements("A", 0., 0.).next().unwrap()?;
+        let left = glyph.dst.origin.x + 10. + glyph.dst.size.width / 2.;
+        let clip = crate::Rect::new(left, 0., 100., 100.);
+        let size = batch.canvas().clipped(clip).translated(10., 5.).draw_text(
+            &font,
+            dummy_texture(),
+            "A",
+            crate::Point { x: 0., y: 0. },
+            [255; 4],
+        )?;
+        assert_eq!(size, font.measure("A")?);
+        assert!(!batch.vertices().is_empty());
+        let middle = (glyph.uv[0] + glyph.uv[2]) * 0.5;
+        for v in batch.vertices() {
+            assert!(v.position[0] >= left);
+            assert!(v.uv[0] >= middle - f32::EPSILON);
+        }
         Ok(())
     }
 

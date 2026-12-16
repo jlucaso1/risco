@@ -1,6 +1,6 @@
 use risco::{
-    Batch, Camera, Composition, DrawResult, Error, Event, Layer, TexturedBatch, VectorFont,
-    with_window,
+    Batch, Camera, Composition, DrawResult, Error, Event, Layer, Point, Rect, TexturedBatch,
+    VectorFont, with_window,
 };
 use std::path::PathBuf;
 
@@ -43,29 +43,31 @@ fn charset() -> Vec<char> {
 fn main() -> DrawResult {
     let path = font_path()?;
     let font = VectorFont::load(&path, 32, &charset(), Some('?'))?;
+    let mut widths = [0.; LINES.len()];
+    for (width, line) in widths.iter_mut().zip(LINES) {
+        *width = font.measure(line)?.width;
+    }
+    let panel_w = widths.into_iter().fold(0., f32::max) + 48.;
+    let panel_h = font.line_height() * LINES.len() as f32 + 48.;
     with_window::<2, _>(c"Risco | Vector text", [760, 420], |window, renderer| {
         let texture = renderer.create_texture(font.image())?;
         let mut panel = Batch::default();
         let mut text = TexturedBatch::default();
-        text.reserve_triangles(64)?;
         while let Event::Redraw { size, .. } = window.wait()? {
             let [w, h] = size.map(|n| n as f32);
             panel.clear();
             text.clear();
-            let mut widest = 0f32;
-            for line in LINES {
-                widest = widest.max(font.measure(line)?.width);
-            }
-            let panel_w = widest + 48.;
-            let panel_h = font.line_height() * LINES.len() as f32 + 48.;
             let left = (w - panel_w) / 2.;
             let top = (h - panel_h) / 2.;
             panel.rect(left, top, panel_w, panel_h, PANEL)?;
+            let mut canvas = text.canvas();
+            let mut clipped = canvas.clipped(Rect::new(0., 0., w, h));
+            let mut local = clipped.translated(left, top);
             for (index, line) in LINES.iter().enumerate() {
-                let width = font.measure(line)?.width;
-                let y = top + 24. + index as f32 * font.line_height();
+                let x = (panel_w - widths[index]) * 0.5;
+                let y = 24. + index as f32 * font.line_height();
                 let tint = if index == 0 { MINT } else { ICE };
-                font.draw(&mut text, texture, line, (w - width) / 2., y, tint)?;
+                local.draw_text(&font, texture, line, Point { x, y }, tint)?;
             }
             renderer.present(&Composition {
                 clear: [9, 16, 33, 255],

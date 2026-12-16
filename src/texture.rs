@@ -216,6 +216,22 @@ impl TexturedBatch {
         Ok(())
     }
 
+    #[cfg(all(target_os = "linux", feature = "vector-font"))]
+    pub(crate) fn reserve_glyphs(&mut self, count: usize) -> DrawResult {
+        if count == 0 {
+            return Ok(());
+        }
+        let vertices = count.checked_mul(6).ok_or(Error::CapacityOverflow)?;
+        if vertices > self.vertices.capacity() - self.vertices.len() {
+            crate::grow_vertices(&mut self.vertices, vertices)?;
+        }
+        // All glyphs in one draw share a texture.
+        if self.chunks.len() == self.chunks.capacity() {
+            self.grow_chunks()?;
+        }
+        Ok(())
+    }
+
     #[cold]
     fn grow_chunks(&mut self) -> DrawResult {
         self.chunks.try_reserve(1).map_err(|_| Error::OutOfMemory)

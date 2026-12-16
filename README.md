@@ -256,7 +256,7 @@ forge run --locked --release --features vulkan,vector-font --example vector-text
 
 `VectorFont::load(path, pixel_size, charset, fallback)` rasterizes the selected glyphs into a single RGBA image. Upload `font.image()` once per renderer. Load another atlas for a different size. Font sizes range from 1 to 256 pixels. Each set accepts up to 1,024 characters and each atlas side is limited to 4,096 pixels.
 
-`measure` and `draw` use the glyph advances and FreeType pair kerning. The font keeps its native face on the thread that loaded it. Text maps one Unicode scalar to one glyph, without shaping. Missing characters use the configured fallback or return `Error::InvalidFont`. Use `placements` for individual positions and UV coordinates.
+`measure` and `draw` use the glyph advances and FreeType pair kerning. The font keeps its native face on the thread that loaded it. Text maps one Unicode scalar to one glyph, without shaping. Missing characters use the configured fallback or return `Error::InvalidFont`. Use `TexturedBatch::canvas` and `TextureCanvas::draw_text` for clipped or transformed text. The [vector text example](examples/vector-text.rs) centers each line inside a panel and clips glyphs to the window. Use `placements` for individual positions and UV coordinates.
 
 ## Drive the window yourself
 
