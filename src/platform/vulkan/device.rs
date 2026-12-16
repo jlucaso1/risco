@@ -1,9 +1,32 @@
 use super::ffi as vk;
 use crate::Error;
+#[cfg(target_os = "linux")]
+use std::sync::Mutex;
 use std::{
     ffi::CStr,
     ptr::{null, null_mut},
 };
+
+// One shared instance for overlapping Linux Wayland sessions with the
+// same extension configuration. Destroying a sibling instance that
+// created a Wayland surface crashes the next vkAcquireNextImageKHR on
+// the surviving device on NVIDIA driver 620.85.02, so overlapping
+// sessions share an instance and the last owner destroys it after its
+// own device and surface are gone. Creation and last-owner destruction
+// both run under this lock, so they cannot race each other.
+#[cfg(target_os = "linux")]
+struct SharedInstance {
+    instance: vk::Instance,
+    properties2: bool,
+    owners: usize,
+}
+// SAFETY: SharedInstance values are only created, read, and destroyed
+// while holding the SHARED_INSTANCE lock, so the instance handle never
+// crosses threads outside that synchronization.
+#[cfg(target_os = "linux")]
+unsafe impl Send for SharedInstance {}
+#[cfg(target_os = "linux")]
+static SHARED_INSTANCE: Mutex<Option<SharedInstance>> = Mutex::new(None);
 
 pub(super) type Result<T> = std::result::Result<T, Error>;
 
@@ -70,6 +93,8 @@ pub(super) struct Context {
     pub memory_budget_enabled: bool,
     #[cfg(test)]
     pub properties2_enabled: bool,
+    #[cfg(target_os = "linux")]
+    shared_instance: bool,
 }
 
 impl Context {
@@ -106,6 +131,69 @@ impl Context {
             pp_enabled_extension_names: extension_names,
             ..Default::default()
         };
+        #[cfg(target_os = "linux")]
+        {
+            #[cfg(test)]
+            let key_properties2 = properties2_enabled;
+            #[cfg(not(test))]
+            let key_properties2 = false;
+            // Eligible only for the exact surface configuration the
+            // window path requests. Anything else keeps its own
+            // instance, including the standalone probe on Linux.
+            let mut has_surface = false;
+            let mut has_wayland = false;
+            let mut recognized = true;
+            for index in 0..extension_count as usize {
+                // SAFETY: extension_names holds extension_count valid
+                // null-terminated strings for this call.
+                let name = unsafe { CStr::from_ptr(*extension_names.add(index)) };
+                if name == c"VK_KHR_surface" {
+                    has_surface = true;
+                } else if name == c"VK_KHR_wayland_surface" {
+                    has_wayland = true;
+                } else if name != c"VK_KHR_get_physical_device_properties2" {
+                    recognized = false;
+                }
+            }
+            let eligible = recognized
+                && has_surface
+                && has_wayland
+                && extension_count == 2 + key_properties2 as u32;
+            if eligible {
+                let mut shared = SHARED_INSTANCE
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                match &mut *shared {
+                    Some(owner) if owner.properties2 == key_properties2 => {
+                        owner.owners += 1;
+                        return Ok(Self {
+                            instance: owner.instance,
+                            shared_instance: true,
+                            #[cfg(test)]
+                            properties2_enabled,
+                            ..Self::default()
+                        });
+                    }
+                    Some(_) => {}
+                    None => {
+                        let instance =
+                            create(|out| unsafe { vk::create_instance(&info, null(), out) })?;
+                        *shared = Some(SharedInstance {
+                            instance,
+                            properties2: key_properties2,
+                            owners: 1,
+                        });
+                        return Ok(Self {
+                            instance,
+                            shared_instance: true,
+                            #[cfg(test)]
+                            properties2_enabled,
+                            ..Self::default()
+                        });
+                    }
+                }
+            }
+        }
         let instance = create(|out| unsafe { vk::create_instance(&info, null(), out) })?;
         Ok(Self {
             instance,
@@ -222,6 +310,29 @@ impl Drop for Context {
             if !self.surface.0.is_null() {
                 vk::destroy_surface(self.instance, self.surface, null());
             }
+            #[cfg(target_os = "linux")]
+            if self.shared_instance {
+                if !self.instance.0.is_null() {
+                    // Destroy under the lock so a concurrent creation
+                    // cannot slip between the last owner dropping and
+                    // the shared instance being destroyed.
+                    let mut shared = SHARED_INSTANCE
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if let Some(owner) = shared.as_mut() {
+                        debug_assert_eq!(owner.instance.0, self.instance.0);
+                        owner.owners -= 1;
+                        if owner.owners == 0
+                            && let Some(owner) = shared.take()
+                        {
+                            vk::destroy_instance(owner.instance, null());
+                        }
+                    }
+                }
+            } else if !self.instance.0.is_null() {
+                vk::destroy_instance(self.instance, null());
+            }
+            #[cfg(not(target_os = "linux"))]
             if !self.instance.0.is_null() {
                 vk::destroy_instance(self.instance, null());
             }

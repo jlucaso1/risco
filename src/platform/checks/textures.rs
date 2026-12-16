@@ -395,6 +395,20 @@ fn nested_gpus_keep_textures_on_their_own_gpu() -> DrawResult {
             render_center(&mut outer, outer_window, &outer_batch)?,
             [255, 0, 0]
         ));
+        // Repeated inner sessions reuse the shared Linux instance and
+        // leave the outer device usable after each teardown.
+        for _ in 0..3 {
+            Connection::with_window(c"Inner churn", [320, 240], |inner_window| {
+                let inner: Gpu<'_, 3> = Gpu::open(inner_window)?;
+                #[cfg(target_os = "linux")]
+                assert_eq!(inner.instance_address(), outer.instance_address());
+                Ok(())
+            })?;
+            assert!(close(
+                render_center(&mut outer, outer_window, &outer_batch)?,
+                [255, 0, 0]
+            ));
+        }
         Connection::with_window(c"Inner", [320, 240], |inner_window| {
             let mut inner = Gpu::open(inner_window)?;
             assert!(!inner.renderer().to_bytes().is_empty());
@@ -443,6 +457,17 @@ fn nested_gpus_keep_textures_on_their_own_gpu() -> DrawResult {
             Ok(())
         })?;
         outer.destroy_texture(outer_texture)
+    })?;
+    // After the last shared owner drops, a fresh session creates a new
+    // instance and renders normally.
+    Connection::with_window(c"Fresh", [320, 240], |window| {
+        let mut gpu = Gpu::open(window)?;
+        let image = Image::new(1, 1, &[255; 4])?;
+        let texture = gpu.create_texture(&image)?;
+        let mut batch = TexturedBatch::default();
+        batch.draw_image(texture, Rect::new(0., 0., 320., 240.), [255; 4])?;
+        assert!(close(render_center(&mut gpu, window, &batch)?, [255; 3]));
+        gpu.destroy_texture(texture)
     })
 }
 
