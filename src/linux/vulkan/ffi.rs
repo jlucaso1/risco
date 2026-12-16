@@ -243,7 +243,9 @@ pub struct PhysicalDeviceLimits {
     #[allow(dead_code)]
     pub max_image_dimension_1d: u32,
     pub max_image_dimension_2d: u32,
-    pub tail: [u64; 62],
+    _before_timestamp: [u64; 52],
+    pub timestamp_period: f32,
+    _tail: [u8; 76],
 }
 zero_default!(PhysicalDeviceLimits);
 layout!(PhysicalDeviceLimits, 504, 8);
@@ -252,6 +254,7 @@ const _: () = {
     assert!(std::mem::offset_of!(PhysicalDeviceProperties, sparse_properties) == 800);
     assert!(std::mem::offset_of!(PhysicalDeviceLimits, max_image_dimension_1d) == 0);
     assert!(std::mem::offset_of!(PhysicalDeviceLimits, max_image_dimension_2d) == 4);
+    assert!(std::mem::offset_of!(PhysicalDeviceLimits, timestamp_period) == 424);
 };
 
 #[repr(C)]
@@ -941,11 +944,6 @@ info! { PhysicalDeviceMemoryBudgetPropertiesEXT, size = 272, align = 8, s_type =
     heap_budget: [u64; 16],
     heap_usage: [u64; 16],
 }
-
-// Offset of timestampPeriod in VkPhysicalDeviceLimits in vulkan_core.h.
-// Layout assertions in device.rs keep the surrounding struct honest.
-#[cfg(test)]
-pub const TIMESTAMP_PERIOD_OFFSET: usize = 424;
 
 #[link(name = "vulkan")]
 unsafe extern "C" {

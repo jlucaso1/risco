@@ -41,7 +41,10 @@ pub(crate) fn timestamp_delta(start: u64, end: u64, valid_bits: u32) -> u64 {
 
 impl<const N: usize> Gpu<'_, N> {
     pub(crate) fn timestamp_support(&self) -> (u32, f32) {
-        (self.ctx.timestamp_valid_bits, self.ctx.timestamp_period())
+        (
+            self.ctx.timestamp_valid_bits,
+            self.ctx.properties.limits.timestamp_period,
+        )
     }
 
     pub(crate) fn gpu_duration_ns(&self) -> Result<f64> {
@@ -126,7 +129,7 @@ impl<const N: usize> Gpu<'_, N> {
             });
         }
         MemoryEvidence {
-            device_type: self.ctx.device_type(),
+            device_type: self.ctx.properties.device_type,
             heaps,
         }
     }

@@ -63,7 +63,7 @@ pub(super) struct Context {
     pub family: u32,
     pub queue: vk::Queue,
     pub memory: vk::PhysicalDeviceMemoryProperties,
-    properties: vk::PhysicalDeviceProperties,
+    pub(super) properties: vk::PhysicalDeviceProperties,
     #[cfg(test)]
     pub timestamp_valid_bits: u32,
     #[cfg(test)]
@@ -211,27 +211,6 @@ impl Context {
     pub fn name(&self) -> &CStr {
         // Vulkan guarantees a null-terminated deviceName.
         unsafe { CStr::from_ptr(self.properties.device_name.as_ptr()) }
-    }
-
-    #[cfg(test)]
-    pub fn device_type(&self) -> u32 {
-        self.properties.device_type
-    }
-
-    #[cfg(test)]
-    pub fn timestamp_period(&self) -> f32 {
-        const _: () =
-            assert!(vk::TIMESTAMP_PERIOD_OFFSET + 4 <= size_of::<vk::PhysicalDeviceLimits>());
-        // SAFETY: The offset is timestampPeriod in VkPhysicalDeviceLimits,
-        // verified against vulkan_core.h. The limits value lives in
-        // self.properties for the life of the context.
-        unsafe {
-            std::ptr::addr_of!(self.properties.limits)
-                .cast::<u8>()
-                .add(vk::TIMESTAMP_PERIOD_OFFSET)
-                .cast::<f32>()
-                .read_unaligned()
-        }
     }
 }
 

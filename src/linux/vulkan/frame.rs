@@ -394,7 +394,7 @@ impl<const N: usize> Frame<N> {
             )?;
             if crate::linux::checks::measuring()
                 && ctx.timestamp_valid_bits > 0
-                && ctx.timestamp_period() > 0.
+                && ctx.properties.limits.timestamp_period > 0.
             {
                 let info = vk::QueryPoolCreateInfo {
                     query_type: vk::QUERY_TYPE_TIMESTAMP,
