@@ -12,6 +12,8 @@ use crate::{
 /// bytes from [`Offscreen::pixels`] and [`Offscreen::pixel`] are those
 /// premultiplied bytes. The width and height stay fixed until
 /// [`Offscreen::resize`] succeeds, and drawing never allocates.
+/// Callers that already own compatible memory draw into it in
+/// place through [`SurfaceMut`] instead of copying each frame.
 pub struct Offscreen {
     width: u32,
     height: u32,
@@ -141,12 +143,20 @@ impl Offscreen {
         Ok(())
     }
 
+    fn target(&mut self) -> Target<'_> {
+        Target {
+            pixels: &mut self.pixels,
+            width: self.width,
+            height: self.height,
+            // checked_bytes bounded width * height * 4, so one row
+            // of width * 4 bytes cannot overflow.
+            stride: self.width as usize * 4,
+        }
+    }
+
     /// Fill every pixel with one straight color, stored premultiplied.
     pub fn clear(&mut self, color: Color) {
-        let stored = premultiplied_bytes(color);
-        for pixel in self.pixels.as_chunks_mut::<4>().0 {
-            pixel.copy_from_slice(&stored);
-        }
+        self.target().clear(color);
     }
 
     /// Fill an axis-aligned integer rectangle with one opaque RGB color.
@@ -167,6 +177,205 @@ impl Offscreen {
     /// geometry keep using [`Offscreen::draw_batch`]. This call
     /// allocates nothing.
     pub fn fill_rgb_rect(&mut self, x: i32, y: i32, width: u32, height: u32, rgb: [u8; 3]) {
+        self.target().fill_rgb_rect(x, y, width, height, rgb);
+    }
+
+    /// Draw one batch with the flat GPU semantics described below.
+    ///
+    /// Coordinates are pixel space with positive Y down, matching the
+    /// flat projection of the Vulkan renderer. A pixel is covered when its
+    /// center lies inside a triangle. Centers on an edge follow the
+    /// top-left rule, so the two triangles of a quad never draw the
+    /// shared diagonal twice. Straight vertex colors interpolate
+    /// across the triangle, each pixel premultiplies, and the result
+    /// blends source-over: color `src * src_alpha + dst_premult *
+    /// (1 - src_alpha)` and alpha `src_alpha + dst_alpha *
+    /// (1 - src_alpha)`. The Vulkan renderer uses the same blend state
+    /// for flat and world layers, so translucent destinations layer
+    /// the same way in both targets.
+    ///
+    /// The Z coordinate clips against the flat projection range, so
+    /// vertices need Z in [-1, 1] to draw in full. Triangles touching
+    /// a non-finite coordinate draw nothing. Fully offscreen geometry
+    /// draws nothing and costs no per-pixel work.
+    pub fn draw_batch(&mut self, batch: &Batch) {
+        self.target().draw_batch(batch);
+    }
+
+    /// Clear to the composition color, then draw each flat layer in
+    /// array order. A backdrop layer draws like `Flat` here: the CPU
+    /// target has no depth, and a nonempty world layer is rejected
+    /// below, so nothing can occlude it.
+    ///
+    /// A world or textured layer with vertices returns
+    /// [`Error::UnsupportedLayer`] without touching the target. The
+    /// CPU path skips empty world layers.
+    pub fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
+        self.target().draw_composition(scene)
+    }
+}
+
+/// A borrowed RGBA8 surface that draws flat batches on the CPU into
+/// memory the caller already owns.
+///
+/// This is the [`Offscreen`] drawing surface without the owned
+/// buffer: wrap a framebuffer, a texture staging area or a subarea
+/// of a larger image and draw in place, with no per-frame copy and
+/// no allocation. The caller keeps control of the memory and its
+/// lifetime; dropping the surface hands the bytes back.
+///
+/// Rows run from the top of the image. Each pixel is four bytes in
+/// red, green, blue, alpha order, stored premultiplied exactly as
+/// [`Offscreen`] stores them, and `stride` is the byte distance
+/// between the starts of consecutive rows. The stride may exceed
+/// the visible row, may be odd, and the slice may start at any byte
+/// offset: pixels are addressed as bytes, never as aligned words.
+/// Construction preserves every byte, and drawing writes only the
+/// visible pixels. Padding between rows, bytes before the first
+/// row and bytes after the last visible pixel are never touched,
+/// and no padding is required after the last row.
+///
+/// The existing contents are the destination: translucent drawing
+/// blends source-over against the premultiplied bytes already
+/// there, so the surface does not need to be zeroed first. Bytes
+/// that are not premultiplied RGBA8, such as straight-alpha or BGRA
+/// data, are not converted; compositing over them gives the result
+/// of reading them as premultiplied RGBA8.
+pub struct SurfaceMut<'a> {
+    pixels: &'a mut [u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+}
+
+/// The borrowed destination both surfaces draw into. Construction
+/// checks the invariant once: `stride >= width * 4` and `pixels`
+/// holds at least `(height - 1) * stride + width * 4` bytes, with
+/// positive dimensions. Every address the rasterizer forms is
+/// `y * stride + x * 4` for a clamped `x < width` and
+/// `y < height`, which that extent covers.
+struct Target<'a> {
+    pixels: &'a mut [u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+}
+
+fn checked_surface(pixels_len: usize, width: u32, height: u32, stride: usize) -> DrawResult {
+    if width == 0 || height == 0 {
+        return Err(Error::InvalidSize);
+    }
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or(Error::CapacityOverflow)?;
+    if stride < row_bytes {
+        return Err(Error::InvalidSize);
+    }
+    let extent = (height as usize - 1)
+        .checked_mul(stride)
+        .and_then(|bytes| bytes.checked_add(row_bytes))
+        .ok_or(Error::CapacityOverflow)?;
+    if pixels_len < extent {
+        return Err(Error::InvalidSize);
+    }
+    Ok(())
+}
+
+impl<'a> SurfaceMut<'a> {
+    /// Wrap caller memory as a drawing surface, preserving its
+    /// bytes. `stride` is the byte distance between row starts and
+    /// must cover one visible row of `width * 4` bytes.
+    ///
+    /// Zero dimensions, a stride below the row size and a slice
+    /// shorter than `(height - 1) * stride + width * 4` bytes return
+    /// [`Error::InvalidSize`]. A size or extent that overflows
+    /// `usize` returns [`Error::CapacityOverflow`]. Validation is
+    /// constant time and allocates nothing.
+    pub fn new(pixels: &'a mut [u8], width: u32, height: u32, stride: usize) -> DrawResult<Self> {
+        checked_surface(pixels.len(), width, height, stride)?;
+        Ok(Self {
+            pixels,
+            width,
+            height,
+            stride,
+        })
+    }
+
+    /// Image width in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Image height in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Byte distance between the starts of consecutive rows.
+    pub fn stride(&self) -> usize {
+        self.stride
+    }
+
+    fn target(&mut self) -> Target<'_> {
+        Target {
+            pixels: &mut *self.pixels,
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+        }
+    }
+
+    /// Fill every visible pixel with one straight color, stored
+    /// premultiplied. Padding and trailing bytes stay untouched.
+    pub fn clear(&mut self, color: Color) {
+        self.target().clear(color);
+    }
+
+    /// Fill an axis-aligned integer rectangle with one opaque RGB
+    /// color, with the clipping [`Offscreen::fill_rgb_rect`]
+    /// describes. This call allocates nothing.
+    pub fn fill_rgb_rect(&mut self, x: i32, y: i32, width: u32, height: u32, rgb: [u8; 3]) {
+        self.target().fill_rgb_rect(x, y, width, height, rgb);
+    }
+
+    /// Draw one batch with the flat semantics
+    /// [`Offscreen::draw_batch`] describes, blending against the
+    /// premultiplied bytes already in the borrowed memory.
+    pub fn draw_batch(&mut self, batch: &Batch) {
+        self.target().draw_batch(batch);
+    }
+
+    /// Clear to the composition color, then draw each flat layer in
+    /// array order, as [`Offscreen::draw_composition`] describes.
+    /// A nonempty world or textured layer returns
+    /// [`Error::UnsupportedLayer`] without touching the surface.
+    pub fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
+        self.target().draw_composition(scene)
+    }
+}
+
+impl Target<'_> {
+    fn clear(&mut self, color: Color) {
+        let stored = premultiplied_bytes(color);
+        let row_bytes = self.width as usize * 4;
+        if self.stride == row_bytes {
+            // Packed rows form one run; trailing bytes past the last
+            // row stay untouched.
+            let extent = row_bytes * self.height as usize;
+            for pixel in self.pixels[..extent].as_chunks_mut::<4>().0 {
+                pixel.copy_from_slice(&stored);
+            }
+        } else {
+            for row in 0..self.height as usize {
+                let start = row * self.stride;
+                for pixel in self.pixels[start..start + row_bytes].as_chunks_mut::<4>().0 {
+                    pixel.copy_from_slice(&stored);
+                }
+            }
+        }
+    }
+
+    fn fill_rgb_rect(&mut self, x: i32, y: i32, width: u32, height: u32, rgb: [u8; 3]) {
         let end = |origin: i32, size: u32, limit: u32| {
             (i64::from(origin) + i64::from(size)).clamp(0, i64::from(limit)) as usize
         };
@@ -192,33 +401,14 @@ impl Offscreen {
         if x_start >= x_end || y_start >= y_end {
             return;
         }
-        let pixels = self.pixels.as_chunks_mut::<4>().0;
-        let stride = self.width as usize;
         for row in y_start..y_end {
-            let start = row * stride;
-            pixels[start + x_start..start + x_end].fill(stored);
+            let start = row * self.stride + x_start * 4;
+            let end = start + (x_end - x_start) * 4;
+            self.pixels[start..end].as_chunks_mut::<4>().0.fill(stored);
         }
     }
 
-    /// Draw one batch with the flat GPU semantics described below.
-    ///
-    /// Coordinates are pixel space with positive Y down, matching the
-    /// flat projection of the Vulkan renderer. A pixel is covered when its
-    /// center lies inside a triangle. Centers on an edge follow the
-    /// top-left rule, so the two triangles of a quad never draw the
-    /// shared diagonal twice. Straight vertex colors interpolate
-    /// across the triangle, each pixel premultiplies, and the result
-    /// blends source-over: color `src * src_alpha + dst_premult *
-    /// (1 - src_alpha)` and alpha `src_alpha + dst_alpha *
-    /// (1 - src_alpha)`. The Vulkan renderer uses the same blend state
-    /// for flat and world layers, so translucent destinations layer
-    /// the same way in both targets.
-    ///
-    /// The Z coordinate clips against the flat projection range, so
-    /// vertices need Z in [-1, 1] to draw in full. Triangles touching
-    /// a non-finite coordinate draw nothing. Fully offscreen geometry
-    /// draws nothing and costs no per-pixel work.
-    pub fn draw_batch(&mut self, batch: &Batch) {
+    fn draw_batch(&mut self, batch: &Batch) {
         self.draw_batch_z::<false>(batch);
     }
 
@@ -263,8 +453,6 @@ impl Offscreen {
             }
             0 => {}
             alpha => {
-                let stride = self.width as usize;
-                let pixels = self.pixels.as_chunks_mut::<4>().0;
                 let alpha = u32::from(alpha);
                 let rest = 255 - alpha;
                 let source = [
@@ -273,8 +461,9 @@ impl Offscreen {
                     u32::from(color[2]) * alpha,
                 ];
                 for row in y_start..y_end {
-                    let start = row as usize * stride + x_start as usize;
-                    for pixel in &mut pixels[start..start + (x_end - x_start) as usize] {
+                    let start = row as usize * self.stride + x_start as usize * 4;
+                    let end = start + (x_end - x_start) as usize * 4;
+                    for pixel in self.pixels[start..end].as_chunks_mut::<4>().0 {
                         for channel in 0..3 {
                             let dst = u32::from(pixel[channel]);
                             pixel[channel] = ((source[channel] + dst * rest + 127) / 255) as u8;
@@ -287,15 +476,7 @@ impl Offscreen {
         }
     }
 
-    /// Clear to the composition color, then draw each flat layer in
-    /// array order. A backdrop layer draws like `Flat` here: the CPU
-    /// target has no depth, and a nonempty world layer is rejected
-    /// below, so nothing can occlude it.
-    ///
-    /// A world or textured layer with vertices returns
-    /// [`Error::UnsupportedLayer`] without touching the target. The
-    /// CPU path skips empty world layers.
-    pub fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
+    fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
         for layer in &scene.layers {
             match layer {
                 Layer::Flat(_) | Layer::Backdrop(_) | Layer::Empty => {}
@@ -577,7 +758,7 @@ impl Offscreen {
                 let Some(weights) = covered_weights(v0, v1, v2, &span.top_left, px, py) else {
                     continue;
                 };
-                let index = (y as usize * self.width as usize + x as usize) * 4;
+                let index = y as usize * self.stride + x as usize * 4;
                 if let Some(color) = span.uniform {
                     self.pixels[index..index + 4].copy_from_slice(&color);
                     continue;
@@ -643,10 +824,12 @@ impl Offscreen {
                 RowSpan::Empty => continue,
                 RowSpan::Fallback => self.fill_uniform_row(span, y),
                 RowSpan::Span(start, end) => {
-                    let stride = self.width as usize;
-                    let row_start = y as usize * stride + start as usize;
-                    let row_end = y as usize * stride + end as usize;
-                    self.pixels.as_chunks_mut::<4>().0[row_start..row_end].fill(span.color);
+                    let row_start = y as usize * self.stride + start as usize * 4;
+                    let row_end = y as usize * self.stride + end as usize * 4;
+                    self.pixels[row_start..row_end]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .fill(span.color);
                 }
             }
         }
@@ -678,15 +861,17 @@ impl Offscreen {
                 RowSpan::Span(start, end) => (start, end),
             };
             if let Some(color) = span.uniform {
-                let stride = self.width as usize;
-                let row_start = y as usize * stride + start as usize;
-                let row_end = y as usize * stride + end as usize;
-                self.pixels.as_chunks_mut::<4>().0[row_start..row_end].fill(color);
+                let row_start = y as usize * self.stride + start as usize * 4;
+                let row_end = y as usize * self.stride + end as usize * 4;
+                self.pixels[row_start..row_end]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .fill(color);
                 continue;
             }
             if let Some(fg) = span.uniform_color {
                 for x in start..end {
-                    let index = (y as usize * self.width as usize + x as usize) * 4;
+                    let index = y as usize * self.stride + x as usize * 4;
                     self.blend_uniform_color_at(index, fg);
                 }
                 continue;
@@ -694,7 +879,7 @@ impl Offscreen {
             for x in start..end {
                 let px = f64::from(x) + 0.5;
                 if let Some(weights) = covered_weights(v0, v1, v2, &span.top_left, px, py) {
-                    let index = (y as usize * self.width as usize + x as usize) * 4;
+                    let index = y as usize * self.stride + x as usize * 4;
                     self.blend_gradient_at(index, weights, span.area, [v0, v1, v2]);
                 }
             }
@@ -709,7 +894,7 @@ impl Offscreen {
             if !covered(v0, v1, v2, &span.top_left, f64::from(x) + 0.5, py) {
                 continue;
             }
-            let index = (y as usize * self.width as usize + x as usize) * 4;
+            let index = y as usize * self.stride + x as usize * 4;
             self.pixels[index..index + 4].copy_from_slice(&span.color);
         }
     }
@@ -844,7 +1029,7 @@ impl Offscreen {
             let (mut w, src) = direct_at(v0, v1, v2, px0, py, area);
             let mut src_q = to_q(src);
             let mut steps = 0u32;
-            let row_base = y as usize * self.width as usize;
+            let row_base = y as usize * self.stride;
             for x in row_start..row_end {
                 if steps >= 128
                     || (!spanned
@@ -863,11 +1048,14 @@ impl Offscreen {
                         && (w[1] > 0. || (w[1] == 0. && top_left[1]))
                         && (w[2] > 0. || (w[2] == 0. && top_left[2])));
                 if inside {
-                    let index = (row_base + x as usize) * 4;
+                    let index = row_base + x as usize * 4;
                     // SAFETY: x stays inside the clamped row interval
-                    // and y inside the clamped row range, so index
-                    // names a pixel of the width * height * 4 buffer,
-                    // and no other reference aliases it here.
+                    // and y inside the clamped row range. Construction
+                    // checked stride >= width * 4 and an extent of
+                    // (height - 1) * stride + width * 4 bytes, so index
+                    // names a pixel inside the borrowed slice, and no
+                    // other reference aliases it here. A byte slice
+                    // needs no alignment for a [u8; 4] pixel.
                     let pixel =
                         unsafe { &mut *self.pixels.as_mut_ptr().add(index).cast::<[u8; 4]>() };
                     let alpha_q = src_q[3];
@@ -1981,9 +2169,9 @@ mod tests {
                 x_start,
                 x_end,
             };
-            span.rasterize_uniform_span(&info, y_start, y_end);
+            span.target().rasterize_uniform_span(&info, y_start, y_end);
             for y in y_start..y_end {
-                reference.fill_uniform_row(&info, y);
+                reference.target().fill_uniform_row(&info, y);
             }
         }
         assert_eq!(span.pixels(), reference.pixels(), "{tri:?}");
@@ -2355,8 +2543,8 @@ mod tests {
         let mut thin = target(width, height, CLEAR);
         let mut scan = target(width, height, CLEAR);
         if x_start < x_end && y_start < y_end {
-            thin.rasterize_thin(&span, y_start, y_end);
-            scan.scan_rows(&span, y_start, y_end);
+            thin.target().rasterize_thin(&span, y_start, y_end);
+            scan.target().scan_rows(&span, y_start, y_end);
         }
         assert_eq!(
             thin.pixels(),
@@ -3564,5 +3752,430 @@ mod tests {
         assert_eq!(offscreen.pixel(3, 2), Some(clear));
         assert_eq!(offscreen.pixel(2, 3), Some(clear));
         assert_eq!(offscreen.pixel(3, 3), Some(clear));
+    }
+
+    const SENTINEL: u8 = 0xa5;
+
+    /// The frozen-reference scene, drawn through the shared core.
+    /// The hash below was captured from the unmodified base through
+    /// the public `Offscreen` API, so a regression shared by the
+    /// owned and borrowed paths still fails here.
+    fn draw_frozen_scene(target: &mut Target<'_>) {
+        target.clear([200, 180, 160, 90]);
+        target.fill_rgb_rect(-3, 2, 20, 7, [10, 200, 30]);
+        target.fill_rgb_rect(30, 20, 50, 50, [1, 2, 3]);
+        let mut b = Batch::default();
+        // Translucent and opaque axis-aligned rect pairs (span paths).
+        b.rect(2.5, 3.5, 18., 9., [255, 0, 0, 128]).unwrap();
+        b.rect(20., 1., 15., 6., [0, 0, 255, 255]).unwrap();
+        // Wide uniform opaque triangle (uniform span fill).
+        b.triangle([
+            Vertex::new([1., 28., 0.], [12, 34, 56, 255]),
+            Vertex::new([40., 28., 0.], [12, 34, 56, 255]),
+            Vertex::new([20., 14., 0.], [12, 34, 56, 255]),
+        ])
+        .unwrap();
+        // Gradient triangle (stepped path).
+        b.triangle([
+            Vertex::new([0., 0., 0.], [255, 0, 0, 200]),
+            Vertex::new([41., 5., 0.], [0, 255, 0, 120]),
+            Vertex::new([8., 29., 0.], [0, 0, 255, 255]),
+        ])
+        .unwrap();
+        // Thin diagonal gradient strip (thin path).
+        b.triangle([
+            Vertex::new([0., 27., 0.], [255, 255, 0, 160]),
+            Vertex::new([41., 2., 0.], [0, 255, 255, 160]),
+            Vertex::new([41., 3.25, 0.], [255, 0, 255, 160]),
+        ])
+        .unwrap();
+        // Narrow uniform translucent triangle (per-pixel scan blend).
+        b.triangle([
+            Vertex::new([36., 10., 0.], [90, 80, 70, 77]),
+            Vertex::new([39., 10., 0.], [90, 80, 70, 77]),
+            Vertex::new([37., 16., 0.], [90, 80, 70, 77]),
+        ])
+        .unwrap();
+        // Uniform opaque Z-crossing triangle (degenerate clipped fan
+        // keeps the general blend) over the gradient.
+        b.triangle([
+            Vertex::new([-5., -5., -2.], [200, 30, 90, 255]),
+            Vertex::new([46., -5., 0.5], [200, 30, 90, 255]),
+            Vertex::new([20., 34., 2.], [200, 30, 90, 255]),
+        ])
+        .unwrap();
+        // Z-crossing triangle (clipped fan) and a degenerate triangle.
+        b.triangle([
+            Vertex::new([5., 18., -2.], [200, 100, 50, 180]),
+            Vertex::new([25., 18., 0.5], [50, 200, 100, 180]),
+            Vertex::new([15., 27., 2.], [100, 50, 200, 180]),
+        ])
+        .unwrap();
+        b.triangle([
+            Vertex::new([0., 0., 0.], [255; 4]),
+            Vertex::new([10., 10., 0.], [255; 4]),
+            Vertex::new([20., 20., 0.], [255; 4]),
+        ])
+        .unwrap();
+        target.draw_batch(&b);
+    }
+
+    fn fnv(bytes: &[u8]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+
+    fn visible_rows(
+        buffer: &[u8],
+        prefix: usize,
+        stride: usize,
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
+        let row = width as usize * 4;
+        let mut out = Vec::with_capacity(row * height as usize);
+        for y in 0..height as usize {
+            let start = prefix + y * stride;
+            out.extend_from_slice(&buffer[start..start + row]);
+        }
+        out
+    }
+
+    fn assert_sentinels(
+        buffer: &[u8],
+        prefix: usize,
+        stride: usize,
+        width: u32,
+        height: u32,
+        suffix: usize,
+    ) {
+        let row = width as usize * 4;
+        assert!(
+            buffer[..prefix].iter().all(|&b| b == SENTINEL),
+            "prefix touched"
+        );
+        for y in 0..height as usize {
+            let pad = prefix + y * stride + row;
+            let end = if y + 1 < height as usize {
+                prefix + (y + 1) * stride
+            } else {
+                pad
+            };
+            assert!(
+                buffer[pad..end].iter().all(|&b| b == SENTINEL),
+                "row {y} padding touched"
+            );
+        }
+        let extent = prefix + (height as usize - 1) * stride + row;
+        assert_eq!(buffer.len(), extent + suffix);
+        assert!(
+            buffer[extent..].iter().all(|&b| b == SENTINEL),
+            "suffix touched"
+        );
+    }
+
+    #[test]
+    fn surface_validation_rejects_bad_geometry_and_preserves_bytes() {
+        let mut buffer = vec![SENTINEL; 128];
+        assert_eq!(
+            SurfaceMut::new(&mut buffer, 0, 4, 16).err(),
+            Some(Error::InvalidSize)
+        );
+        assert_eq!(
+            SurfaceMut::new(&mut buffer, 4, 0, 16).err(),
+            Some(Error::InvalidSize)
+        );
+        // Stride below one visible row.
+        assert_eq!(
+            SurfaceMut::new(&mut buffer, 4, 4, 15).err(),
+            Some(Error::InvalidSize)
+        );
+        // One byte short of the (height - 1) * stride + row extent.
+        let extent = 3 * 20 + 16;
+        assert_eq!(
+            SurfaceMut::new(&mut buffer[..extent - 1], 4, 4, 20).err(),
+            Some(Error::InvalidSize)
+        );
+        // The exact extent needs no padding after the last row, and
+        // construction preserves every byte.
+        {
+            let surface = SurfaceMut::new(&mut buffer[..extent], 4, 4, 20).unwrap();
+            assert_eq!(
+                (surface.width(), surface.height(), surface.stride()),
+                (4, 4, 20)
+            );
+        }
+        assert!(buffer.iter().all(|&b| b == SENTINEL));
+        // A single row never reads the stride, however large.
+        assert!(SurfaceMut::new(&mut buffer[..4], 1, 1, usize::MAX).is_ok());
+        // Extent arithmetic overflow is a capacity error, checked
+        // before the slice length is considered.
+        assert_eq!(
+            checked_surface(usize::MAX, 1, u32::MAX, usize::MAX),
+            Err(Error::CapacityOverflow)
+        );
+        assert_eq!(
+            checked_surface(64, 4, 4, usize::MAX),
+            Err(Error::CapacityOverflow)
+        );
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            checked_surface(64, u32::MAX, 2, 16),
+            Err(Error::InvalidSize),
+            "stride below the huge row"
+        );
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(
+            checked_surface(64, u32::MAX, 1, 16),
+            Err(Error::CapacityOverflow),
+            "row bytes overflow usize"
+        );
+    }
+
+    #[test]
+    fn surface_matches_frozen_base_reference_at_any_stride() {
+        let (width, height) = (41, 29);
+        let row = width as usize * 4;
+        let mut reference = Offscreen::new(width, height).unwrap();
+        draw_frozen_scene(&mut reference.target());
+        assert_eq!(fnv(reference.pixels()), 0x720f_485f_cc00_7810);
+        for (prefix, extra, suffix) in [(0, 0, 7), (0, 1, 0), (1, 3, 5), (3, 13, 1), (5, 64, 9)] {
+            let stride = row + extra;
+            let extent = (height as usize - 1) * stride + row;
+            let mut buffer = vec![SENTINEL; prefix + extent + suffix];
+            {
+                let mut surface =
+                    SurfaceMut::new(&mut buffer[prefix..], width, height, stride).unwrap();
+                draw_frozen_scene(&mut surface.target());
+            }
+            assert_eq!(
+                visible_rows(&buffer, prefix, stride, width, height),
+                reference.pixels(),
+                "prefix {prefix} extra {extra}"
+            );
+            assert_sentinels(&buffer, prefix, stride, width, height, suffix);
+        }
+    }
+
+    #[test]
+    fn surface_blends_over_existing_contents_inside_a_framebuffer() {
+        // A 6 by 4 panel at (3, 2) of a 12 by 9 framebuffer: the
+        // borrowed slice runs to the end of the framebuffer, so the
+        // right neighbors are padding and the rows below are suffix.
+        let (fb_w, fb_h) = (12usize, 9usize);
+        let stride = fb_w * 4;
+        let mut framebuffer = vec![0u8; fb_w * fb_h * 4];
+        for pixel in framebuffer.as_chunks_mut::<4>().0 {
+            *pixel = [30, 40, 90, 255];
+        }
+        for y in 2..6 {
+            for x in 3..9 {
+                let i = y * stride + x * 4;
+                framebuffer[i..i + 4].copy_from_slice(&[50, 25, 0, 128]);
+            }
+        }
+        let before = framebuffer.clone();
+        let mut batch = Batch::default();
+        batch.rect(1., 1., 4., 2., [255, 0, 0, 128]).unwrap();
+        batch.rect(0., 0., 6., 4., [9, 9, 9, 0]).unwrap();
+        batch
+            .triangle([
+                Vertex::new([0., 4., 0.], [0, 255, 0, 90]),
+                Vertex::new([6., 4., 0.], [0, 0, 255, 90]),
+                Vertex::new([3., 0., 0.], [255, 255, 0, 90]),
+            ])
+            .unwrap();
+        {
+            let start = 2 * stride + 3 * 4;
+            let mut surface = SurfaceMut::new(&mut framebuffer[start..], 6, 4, stride).unwrap();
+            surface.fill_rgb_rect(-2, 3, 5, 4, [7, 8, 9]);
+            surface.draw_batch(&batch);
+        }
+        // Packed reference starting from the same premultiplied
+        // contents: clear stores [50, 25, 0, 128] for this color.
+        let mut reference = target(6, 4, [100, 50, 0, 128]);
+        assert_eq!(reference.pixel(0, 0), Some([50, 25, 0, 128]));
+        reference.fill_rgb_rect(-2, 3, 5, 4, [7, 8, 9]);
+        reference.draw_batch(&batch);
+        assert_eq!(
+            visible_rows(&framebuffer, 2 * stride + 3 * 4, stride, 6, 4),
+            reference.pixels()
+        );
+        for y in 0..fb_h {
+            for x in 0..fb_w {
+                if (3..9).contains(&x) && (2..6).contains(&y) {
+                    continue;
+                }
+                let i = y * stride + x * 4;
+                assert_eq!(framebuffer[i..i + 4], before[i..i + 4], "neighbor {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn surface_composition_validates_layers_before_clearing() {
+        let (width, height, stride) = (8, 5, 8 * 4 + 6);
+        let extent = (height as usize - 1) * stride + width as usize * 4;
+        let mut buffer = vec![SENTINEL; 2 + extent + 3];
+        let before = buffer.clone();
+        let mut world = Batch::default();
+        world
+            .triangle([Vertex::new([0., 0., 0.], [255; 4]); 3])
+            .unwrap();
+        let rejected = {
+            let mut surface = SurfaceMut::new(&mut buffer[2..], width, height, stride).unwrap();
+            surface.draw_composition(&Composition {
+                clear: [255; 4],
+                camera: Camera::default(),
+                layers: [Layer::World(&world)],
+            })
+        };
+        assert_eq!(rejected, Err(Error::UnsupportedLayer));
+        assert_eq!(buffer, before, "rejected composition touched bytes");
+
+        // Backdrop ignores Z and flat layers draw in order, exactly
+        // as the owned target draws them.
+        let mut backdrop = Batch::default();
+        backdrop.rect(0., 0., 8., 5., [10, 20, 30, 255]).unwrap();
+        for vertex in backdrop.edit(0..6).unwrap() {
+            vertex.position[2] = 7.;
+        }
+        let mut flat = Batch::default();
+        flat.rect(2., 1., 3., 2., [255, 0, 0, 128]).unwrap();
+        let scene = Composition {
+            clear: [0, 255, 0, 255],
+            camera: Camera::default(),
+            layers: [Layer::Backdrop(&backdrop), Layer::Flat(&flat)],
+        };
+        let mut reference = Offscreen::new(width, height).unwrap();
+        reference.draw_composition(&scene).unwrap();
+        {
+            let mut surface = SurfaceMut::new(&mut buffer[2..], width, height, stride).unwrap();
+            surface.draw_composition(&scene).unwrap();
+        }
+        assert_eq!(
+            visible_rows(&buffer, 2, stride, width, height),
+            reference.pixels()
+        );
+        assert_sentinels(&buffer, 2, stride, width, height, 3);
+    }
+
+    #[test]
+    fn surface_tiny_shapes_match_the_packed_reference() {
+        for (width, height) in [(1, 1), (1, 7), (7, 1)] {
+            let row = width as usize * 4;
+            let stride = row + 5;
+            let extent = (height as usize - 1) * stride + row;
+            let mut buffer = vec![SENTINEL; 1 + extent + 2];
+            let mut batch = Batch::default();
+            batch
+                .triangle([
+                    Vertex::new([-1., -1., 0.], [255, 0, 0, 160]),
+                    Vertex::new([width as f32 + 1., 0., 0.], [0, 255, 0, 160]),
+                    Vertex::new([0., height as f32 + 1., 0.], [0, 0, 255, 160]),
+                ])
+                .unwrap();
+            let mut reference = Offscreen::new(width, height).unwrap();
+            reference.clear([40, 50, 60, 200]);
+            reference.fill_rgb_rect(0, 0, 1, 1, [1, 2, 3]);
+            reference.draw_batch(&batch);
+            {
+                let mut surface = SurfaceMut::new(&mut buffer[1..], width, height, stride).unwrap();
+                surface.clear([40, 50, 60, 200]);
+                surface.fill_rgb_rect(0, 0, 1, 1, [1, 2, 3]);
+                surface.draw_batch(&batch);
+            }
+            assert_eq!(
+                visible_rows(&buffer, 1, stride, width, height),
+                reference.pixels(),
+                "{width}x{height}"
+            );
+            assert_sentinels(&buffer, 1, stride, width, height, 2);
+        }
+    }
+
+    #[test]
+    fn surface_random_scenes_match_the_packed_surface() {
+        // Random premultiplied destinations and random geometry:
+        // the strided surface must land byte for byte where the
+        // packed surface lands, blending included.
+        let (width, height) = (13, 11);
+        let row = width as usize * 4;
+        let mut rng = TestRng::new(0x5eed);
+        for scene in 0..40 {
+            let initial: Vec<u8> = (0..row * height as usize)
+                .map(|_| rng.next() as u8)
+                .collect();
+            let mut batch = Batch::default();
+            for _ in 0..24 {
+                let color = [
+                    rng.next() as u8,
+                    rng.next() as u8,
+                    rng.next() as u8,
+                    rng.next() as u8,
+                ];
+                let x = rng.int_in(-4, 14) as f32 + 0.25 * rng.below(4) as f32;
+                let y = rng.int_in(-4, 12) as f32 + 0.25 * rng.below(4) as f32;
+                if rng.below(2) == 0 {
+                    batch
+                        .rect(x, y, rng.below(10) as f32, rng.below(8) as f32, color)
+                        .unwrap();
+                } else {
+                    let vertex = |rng: &mut TestRng| {
+                        Vertex::new(
+                            [
+                                rng.int_in(-4, 18) as f32,
+                                rng.int_in(-4, 16) as f32,
+                                rng.int_in(-2, 3) as f32,
+                            ],
+                            [
+                                rng.next() as u8,
+                                rng.next() as u8,
+                                rng.next() as u8,
+                                rng.next() as u8,
+                            ],
+                        )
+                    };
+                    batch
+                        .triangle([vertex(&mut rng), vertex(&mut rng), vertex(&mut rng)])
+                        .unwrap();
+                }
+            }
+            let fill = (
+                rng.int_in(-3, 10),
+                rng.int_in(-3, 8),
+                rng.below(9) as u32,
+                rng.below(7) as u32,
+                [rng.next() as u8, rng.next() as u8, rng.next() as u8],
+            );
+            let mut packed = initial.clone();
+            {
+                let mut surface = SurfaceMut::new(&mut packed, width, height, row).unwrap();
+                surface.fill_rgb_rect(fill.0, fill.1, fill.2, fill.3, fill.4);
+                surface.draw_batch(&batch);
+            }
+            let stride = row + 7;
+            let extent = (height as usize - 1) * stride + row;
+            let mut buffer = vec![SENTINEL; 2 + extent + 4];
+            for y in 0..height as usize {
+                let start = 2 + y * stride;
+                buffer[start..start + row].copy_from_slice(&initial[y * row..(y + 1) * row]);
+            }
+            {
+                let mut surface = SurfaceMut::new(&mut buffer[2..], width, height, stride).unwrap();
+                surface.fill_rgb_rect(fill.0, fill.1, fill.2, fill.3, fill.4);
+                surface.draw_batch(&batch);
+            }
+            assert_eq!(
+                visible_rows(&buffer, 2, stride, width, height),
+                packed,
+                "scene {scene}"
+            );
+            assert_sentinels(&buffer, 2, stride, width, height, 4);
+        }
     }
 }
