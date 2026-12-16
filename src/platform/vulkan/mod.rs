@@ -14,8 +14,8 @@ use super::Connection;
 use crate::{Composition, Error};
 use device::{Context, Result, check, create, enumerate};
 use ffi as vk;
-use frame::Frame;
 pub(crate) use frame::RetainedUpload;
+use frame::{Frame, FrameBuffers};
 use memory::Depth;
 use pipeline::Pipelines;
 use std::{ffi::CStr, ptr::null};
@@ -24,6 +24,7 @@ pub(super) struct Gpu<'a, const N: usize = 3> {
     // The chain and textures must drop before the device, and the surface
     // before the platform connection.
     chain: Chain<N>,
+    pipes: Pipelines,
     #[cfg(feature = "textures")]
     textures: texture::TextureStore,
     ctx: Context,
@@ -62,15 +63,19 @@ impl<'a, const N: usize> Gpu<'a, N> {
             if ctx.connect(physical)? {
                 #[cfg(feature = "textures")]
                 let textures = texture::TextureStore::new(&ctx)?;
+                let mut pipes = Pipelines::default();
                 let chain = Chain::new(
                     &ctx,
                     window.size(),
                     Default::default(),
+                    &mut pipes,
+                    &mut [],
                     #[cfg(feature = "textures")]
                     textures.set_layout(),
                 )?;
                 return Ok(Self {
                     chain,
+                    pipes,
                     #[cfg(feature = "textures")]
                     textures,
                     ctx,
@@ -124,6 +129,8 @@ impl<'a, const N: usize> Gpu<'a, N> {
                     &self.ctx,
                     size,
                     self.chain.swapchain,
+                    &mut self.pipes,
+                    &mut self.chain.frames,
                     #[cfg(feature = "textures")]
                     self.textures.set_layout(),
                 )?;
@@ -157,6 +164,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
             }
             self.chain.submit(
                 &self.ctx,
+                &mut self.pipes,
                 index,
                 scene,
                 uses_camera,
@@ -303,7 +311,6 @@ struct Chain<const N: usize> {
     spare: vk::Semaphore,
     frames: Vec<Frame<N>>,
     depth: Depth,
-    pipes: Pipelines,
     size: [i32; 2],
     extent: vk::Extent2D,
     stale: bool,
@@ -318,6 +325,8 @@ impl<const N: usize> Chain<N> {
         ctx: &Context,
         size: [i32; 2],
         old: vk::Swapchain,
+        pipes: &mut Pipelines,
+        reused: &mut [Frame<N>],
         #[cfg(feature = "textures")] set_layout: vk::DescriptorSetLayout,
     ) -> Result<Self> {
         let info = config(ctx, size, old)?;
@@ -332,7 +341,6 @@ impl<const N: usize> Chain<N> {
             spare: Default::default(),
             frames: Vec::new(),
             depth: Default::default(),
-            pipes: Default::default(),
             stale: false,
             #[cfg(test)]
             format: info.image_format,
@@ -343,13 +351,21 @@ impl<const N: usize> Chain<N> {
             create(|out| unsafe { vk::create_swapchain(device, &info, null(), out) })?;
         let images =
             enumerate(|n, p| unsafe { vk::get_swapchain_images(device, chain.swapchain, n, p) })?;
-        chain.pipes = Pipelines::new(
-            device,
-            info.image_format,
-            extent,
-            #[cfg(feature = "textures")]
-            set_layout,
-        )?;
+        if !reused.is_empty() || pipes.format != info.image_format {
+            // Wait for any in-flight command buffers before replacing
+            // pipelines or reusing frame-owned buffers.
+            unsafe {
+                vk::device_wait_idle(device);
+            }
+        }
+        if pipes.format != info.image_format {
+            *pipes = Pipelines::new(
+                device,
+                info.image_format,
+                #[cfg(feature = "textures")]
+                set_layout,
+            )?;
+        }
         chain.depth = Depth::new(ctx, extent)?;
         let pool = vk::CommandPoolCreateInfo {
             queue_family_index: ctx.family,
@@ -364,15 +380,20 @@ impl<const N: usize> Chain<N> {
             .frames
             .try_reserve_exact(images.len())
             .map_err(|_| Error::OutOfMemory)?;
+        let mut reused_iter = reused.iter_mut();
         for image in images {
+            let buffers = reused_iter
+                .next()
+                .map_or_else(FrameBuffers::default, Frame::take_buffers);
             chain.frames.push(Frame::new(
                 ctx,
                 chain.pool,
-                chain.pipes.pass,
+                pipes.pass,
                 extent,
                 image,
                 info.image_format,
                 chain.depth.view,
+                buffers,
             )?);
         }
         Ok(chain)
@@ -382,6 +403,7 @@ impl<const N: usize> Chain<N> {
     fn submit(
         &mut self,
         ctx: &Context,
+        pipes: &mut Pipelines,
         index: u32,
         scene: &Composition<'_, N>,
         uses_camera: bool,
@@ -390,7 +412,7 @@ impl<const N: usize> Chain<N> {
         let frame = &mut self.frames[index as usize];
         frame.prepare(
             ctx,
-            &mut self.pipes,
+            pipes,
             self.extent,
             scene,
             uses_camera,

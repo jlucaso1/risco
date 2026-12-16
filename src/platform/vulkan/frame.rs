@@ -406,6 +406,48 @@ fn grow(buffer: &mut Buffer, ctx: &Context, bytes: usize, kind: BufferKind) -> R
     Ok(true)
 }
 
+pub(super) struct FrameBuffers<const N: usize> {
+    upload: Buffer,
+    uploaded: [Upload; N],
+    #[cfg(feature = "mesh3d")]
+    mesh_upload: Buffer,
+    #[cfg(feature = "mesh3d")]
+    mesh_index: Buffer,
+    #[cfg(feature = "mesh3d")]
+    mesh_slots: [MeshSlot; N],
+    #[cfg(feature = "mesh3d")]
+    instance_upload: Buffer,
+    #[cfg(feature = "textures")]
+    tex_upload: Buffer,
+    #[cfg(feature = "textures")]
+    tex_uploaded: [TexSlot; N],
+    #[cfg(test)]
+    readback: Buffer,
+}
+
+impl<const N: usize> Default for FrameBuffers<N> {
+    fn default() -> Self {
+        Self {
+            upload: Default::default(),
+            uploaded: std::array::from_fn(|_| Upload::default()),
+            #[cfg(feature = "mesh3d")]
+            mesh_upload: Default::default(),
+            #[cfg(feature = "mesh3d")]
+            mesh_index: Default::default(),
+            #[cfg(feature = "mesh3d")]
+            mesh_slots: std::array::from_fn(|_| MeshSlot::default()),
+            #[cfg(feature = "mesh3d")]
+            instance_upload: Default::default(),
+            #[cfg(feature = "textures")]
+            tex_upload: Default::default(),
+            #[cfg(feature = "textures")]
+            tex_uploaded: std::array::from_fn(|_| TexSlot::default()),
+            #[cfg(test)]
+            readback: Default::default(),
+        }
+    }
+}
+
 pub(super) struct Frame<const N: usize> {
     device: vk::Device,
     pub command: vk::CommandBuffer,
@@ -440,6 +482,37 @@ pub(super) struct Frame<const N: usize> {
 }
 
 impl<const N: usize> Frame<N> {
+    pub fn take_buffers(&mut self) -> FrameBuffers<N> {
+        FrameBuffers {
+            upload: std::mem::take(&mut self.upload),
+            uploaded: std::mem::replace(
+                &mut self.uploaded,
+                std::array::from_fn(|_| Upload::default()),
+            ),
+            #[cfg(feature = "mesh3d")]
+            mesh_upload: std::mem::take(&mut self.mesh_upload),
+            #[cfg(feature = "mesh3d")]
+            mesh_index: std::mem::take(&mut self.mesh_index),
+            #[cfg(feature = "mesh3d")]
+            mesh_slots: std::mem::replace(
+                &mut self.mesh_slots,
+                std::array::from_fn(|_| MeshSlot::default()),
+            ),
+            #[cfg(feature = "mesh3d")]
+            instance_upload: std::mem::take(&mut self.instance_upload),
+            #[cfg(feature = "textures")]
+            tex_upload: std::mem::take(&mut self.tex_upload),
+            #[cfg(feature = "textures")]
+            tex_uploaded: std::mem::replace(
+                &mut self.tex_uploaded,
+                std::array::from_fn(|_| TexSlot::default()),
+            ),
+            #[cfg(test)]
+            readback: std::mem::take(&mut self.readback),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         ctx: &Context,
         pool: vk::CommandPool,
@@ -448,6 +521,7 @@ impl<const N: usize> Frame<N> {
         image: vk::Image,
         format: u32,
         depth: vk::ImageView,
+        buffers: FrameBuffers<N>,
     ) -> Result<Self> {
         let device = ctx.device;
         let mut frame = Self {
@@ -458,25 +532,25 @@ impl<const N: usize> Frame<N> {
             fence: Default::default(),
             color: Default::default(),
             framebuffer: Default::default(),
-            upload: Default::default(),
+            upload: buffers.upload,
             recorded: None,
-            uploaded: std::array::from_fn(|_| Upload::default()),
+            uploaded: buffers.uploaded,
             #[cfg(feature = "mesh3d")]
-            mesh_upload: Default::default(),
+            mesh_upload: buffers.mesh_upload,
             #[cfg(feature = "mesh3d")]
-            mesh_index: Default::default(),
+            mesh_index: buffers.mesh_index,
             #[cfg(feature = "mesh3d")]
-            mesh_slots: std::array::from_fn(|_| MeshSlot::default()),
+            mesh_slots: buffers.mesh_slots,
             #[cfg(feature = "mesh3d")]
-            instance_upload: Default::default(),
+            instance_upload: buffers.instance_upload,
             #[cfg(feature = "textures")]
-            tex_upload: Default::default(),
+            tex_upload: buffers.tex_upload,
             #[cfg(feature = "textures")]
-            tex_uploaded: std::array::from_fn(|_| TexSlot::default()),
+            tex_uploaded: buffers.tex_uploaded,
             #[cfg(feature = "textures")]
             recorded_chunks: Vec::new(),
             #[cfg(test)]
-            readback: Default::default(),
+            readback: buffers.readback,
             #[cfg(test)]
             image,
             #[cfg(test)]
@@ -644,7 +718,7 @@ impl<const N: usize> Frame<N> {
         }
         let total_instances = total_instances as usize;
         if total_instances != 0 {
-            pipes.ensure_instanced(extent)?;
+            pipes.ensure_instanced()?;
             let bytes = total_instances
                 .checked_mul(size_of::<Matrix>())
                 .ok_or(Error::CapacityOverflow)?;
@@ -926,6 +1000,18 @@ impl<const N: usize> Frame<N> {
                 vk::cmd_write_timestamp(cmd, vk::PIPELINE_STAGE_TOP_OF_PIPE_BIT, self.queries, 0);
             }
             vk::cmd_begin_render_pass(cmd, &begin, vk::SUBPASS_CONTENTS_INLINE);
+            let viewport = vk::Viewport {
+                width: extent.width as f32,
+                height: extent.height as f32,
+                max_depth: 1.,
+                ..Default::default()
+            };
+            let scissor = vk::Rect2D {
+                extent,
+                ..Default::default()
+            };
+            vk::cmd_set_viewport(cmd, 0, 1, &viewport);
+            vk::cmd_set_scissor(cmd, 0, 1, &scissor);
             // Flat and world pipelines share their vertex buffer.
             let mut binder = Binder::new(cmd, flat, world);
             #[cfg(feature = "mesh3d")]

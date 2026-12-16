@@ -61,6 +61,7 @@ pub(super) fn projected(size: [i32; 2], view: &crate::Transform3D) -> Matrix {
 #[derive(Default)]
 pub(super) struct Pipelines {
     device: vk::Device,
+    pub format: u32,
     pub pass: vk::RenderPass,
     pub layout: vk::PipelineLayout,
     pub flat: vk::Pipeline,
@@ -79,11 +80,11 @@ impl Pipelines {
     pub fn new(
         device: vk::Device,
         format: u32,
-        extent: vk::Extent2D,
         #[cfg(feature = "textures")] set_layout: vk::DescriptorSetLayout,
     ) -> Result<Self> {
         let mut pipelines = Self {
             device,
+            format,
             ..Default::default()
         };
         pipelines.pass = render_pass(device, format)?;
@@ -121,22 +122,10 @@ impl Pipelines {
             stride: size_of::<Vertex>() as u32,
             ..Default::default()
         }];
-        pipelines.flat = pipelines.build(
-            &stages,
-            extent,
-            false,
-            pipelines.layout,
-            &binding,
-            &attributes,
-        )?;
-        pipelines.world = pipelines.build(
-            &stages,
-            extent,
-            true,
-            pipelines.layout,
-            &binding,
-            &attributes,
-        )?;
+        pipelines.flat =
+            pipelines.build(&stages, false, pipelines.layout, &binding, &attributes)?;
+        pipelines.world =
+            pipelines.build(&stages, true, pipelines.layout, &binding, &attributes)?;
         #[cfg(feature = "textures")]
         {
             // The descriptor set layout lives in the texture store, not
@@ -179,28 +168,16 @@ impl Pipelines {
                 stride: size_of::<TexturedVertex>() as u32,
                 ..Default::default()
             }];
-            pipelines.tex_flat = pipelines.build(
-                &stages,
-                extent,
-                false,
-                pipelines.tex_layout,
-                &binding,
-                &attributes,
-            )?;
-            pipelines.tex_world = pipelines.build(
-                &stages,
-                extent,
-                true,
-                pipelines.tex_layout,
-                &binding,
-                &attributes,
-            )?;
+            pipelines.tex_flat =
+                pipelines.build(&stages, false, pipelines.tex_layout, &binding, &attributes)?;
+            pipelines.tex_world =
+                pipelines.build(&stages, true, pipelines.tex_layout, &binding, &attributes)?;
         }
         Ok(pipelines)
     }
 
     #[cfg(feature = "mesh3d")]
-    pub(super) fn ensure_instanced(&mut self, extent: vk::Extent2D) -> Result<vk::Pipeline> {
+    pub(super) fn ensure_instanced(&mut self) -> Result<vk::Pipeline> {
         if !self.instanced.0.is_null() {
             return Ok(self.instanced);
         }
@@ -239,14 +216,13 @@ impl Pipelines {
                 offset: (i * 16) as u32,
             };
         }
-        self.instanced = self.build(&stages, extent, true, self.layout, &bindings, &attributes)?;
+        self.instanced = self.build(&stages, true, self.layout, &bindings, &attributes)?;
         Ok(self.instanced)
     }
 
     fn build(
         &self,
         stages: &[vk::PipelineShaderStageCreateInfo; 2],
-        extent: vk::Extent2D,
         world: bool,
         layout: vk::PipelineLayout,
         bindings: &[vk::VertexInputBindingDescription],
@@ -263,21 +239,15 @@ impl Pipelines {
             topology: vk::PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
             ..Default::default()
         };
-        let viewport = vk::Viewport {
-            width: extent.width as f32,
-            height: extent.height as f32,
-            max_depth: 1.,
-            ..Default::default()
-        };
-        let scissor = vk::Rect2D {
-            extent,
-            ..Default::default()
-        };
         let view = vk::PipelineViewportStateCreateInfo {
             viewport_count: 1,
-            p_viewports: &viewport,
             scissor_count: 1,
-            p_scissors: &scissor,
+            ..Default::default()
+        };
+        let dynamic_states = [vk::DYNAMIC_STATE_VIEWPORT, vk::DYNAMIC_STATE_SCISSOR];
+        let dynamic = vk::PipelineDynamicStateCreateInfo {
+            dynamic_state_count: dynamic_states.len() as u32,
+            p_dynamic_states: dynamic_states.as_ptr(),
             ..Default::default()
         };
         let raster = vk::PipelineRasterizationStateCreateInfo {
@@ -320,6 +290,7 @@ impl Pipelines {
             p_multisample_state: &samples,
             p_depth_stencil_state: &depth,
             p_color_blend_state: &color,
+            p_dynamic_state: &dynamic,
             layout,
             render_pass: self.pass,
             ..Default::default()

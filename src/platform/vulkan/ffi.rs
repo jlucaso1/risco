@@ -114,6 +114,8 @@ pub const QUERY_RESULT_64_BIT: u32 = 1;
 pub const SHADER_STAGE_VERTEX_BIT: u32 = 1;
 pub const SHADER_STAGE_FRAGMENT_BIT: u32 = 16;
 pub const PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: u32 = 3;
+pub const DYNAMIC_STATE_VIEWPORT: u32 = 0;
+pub const DYNAMIC_STATE_SCISSOR: u32 = 1;
 pub const SAMPLE_COUNT_1_BIT: u32 = 1;
 pub const COMPARE_OP_LESS: u32 = 1;
 pub const BLEND_FACTOR_ONE: u32 = 1;
@@ -513,7 +515,7 @@ info! { GraphicsPipelineCreateInfo, size = 144, align = 8, s_type = 28;
     p_multisample_state: *const PipelineMultisampleStateCreateInfo,
     p_depth_stencil_state: *const PipelineDepthStencilStateCreateInfo,
     p_color_blend_state: *const PipelineColorBlendStateCreateInfo,
-    p_dynamic_state: *const c_void,
+    p_dynamic_state: *const PipelineDynamicStateCreateInfo,
     layout: PipelineLayout,
     render_pass: RenderPass,
     subpass: u32,
@@ -568,6 +570,12 @@ info! { PipelineViewportStateCreateInfo, size = 48, align = 8, s_type = 22;
     p_viewports: *const Viewport,
     scissor_count: u32,
     p_scissors: *const Rect2D,
+}
+
+info! { PipelineDynamicStateCreateInfo, size = 32, align = 8, s_type = 27;
+    flags: u32,
+    dynamic_state_count: u32,
+    p_dynamic_states: *const u32,
 }
 
 #[repr(C)]
@@ -1300,6 +1308,20 @@ unsafe extern "C" {
         command_buffer: CommandBuffer,
         pipeline_bind_point: u32,
         pipeline: Pipeline,
+    );
+    #[link_name = "vkCmdSetViewport"]
+    pub fn cmd_set_viewport(
+        command_buffer: CommandBuffer,
+        first_viewport: u32,
+        viewport_count: u32,
+        p_viewports: *const Viewport,
+    );
+    #[link_name = "vkCmdSetScissor"]
+    pub fn cmd_set_scissor(
+        command_buffer: CommandBuffer,
+        first_scissor: u32,
+        scissor_count: u32,
+        p_scissors: *const Rect2D,
     );
     #[link_name = "vkCmdBindVertexBuffers"]
     pub fn cmd_bind_vertex_buffers(
