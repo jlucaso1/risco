@@ -1800,6 +1800,7 @@ mod tests {
     #[test]
     #[ignore = "requires a window station (desktop or Wine on Xvfb)"]
     fn paced_frames_pump_messages_and_poll_completes_frames() -> DrawResult {
+        use std::time::Duration;
         // SAFETY: These calls only read or post to our own windows on
         // this thread. No host input is synthesized.
         let before = unsafe { GetThreadDpiAwarenessContext() };
@@ -1832,6 +1833,10 @@ mod tests {
             }
             // Poll-only loop. Poll must dispatch the posted message
             // and complete the frame request when its period passes.
+            // The bound is elapsed time, not a poll count. An empty
+            // poll costs only a queue check and a tick read, so a
+            // fixed count can expire before the tick deadline passes
+            // on a fast runner.
             SAW_MESSAGE.store(false, std::sync::atomic::Ordering::SeqCst);
             window.request_frame()?;
             assert_ne!(
@@ -1839,10 +1844,12 @@ mod tests {
                 0,
                 "post to private window"
             );
-            let mut polls = 0u32;
+            let start = Instant::now();
             loop {
-                polls += 1;
-                assert!(polls < 1_000_000, "poll loop never completed a frame");
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "poll loop never completed a frame"
+                );
                 match window.poll()? {
                     Event::Redraw { .. } => break,
                     Event::Close => panic!("window closed during poll loop"),
