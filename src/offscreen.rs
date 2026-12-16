@@ -500,9 +500,11 @@ impl Offscreen {
         } else {
             None
         };
-        // Stepping keeps byte-identical output only under this guard,
-        // and only on rows wide enough to repay the per-row direct
-        // initialization at each row start. The ratio keeps each direct
+        // Stepping keeps byte-identical output only under this guard.
+        // Rows at least two pixels wide repay the per-row direct
+        // initialization at each row start: narrow gradient strips
+        // measured about 1.8x faster stepped than scanned, and
+        // four-pixel cells no slower. The ratio keeps each direct
         // f64 weight within about 2^-26 of the exact barycentric
         // weight: edge products stay under span_prod, so their few
         // roundings move a weight by about span_prod * 2^-50 before
@@ -515,8 +517,7 @@ impl Offscreen {
         // has the same sign as the direct weight, and pixels inside
         // the band recompute from the direct edge functions. Only
         // triangles thinner than one part in 2^24 of their box, or
-        // narrower than the row initialization repays, keep the
-        // per-pixel scan below.
+        // one pixel wide, keep the per-pixel scan below.
         let span_prod = (max_x - min_x + 1.) * (max_y - min_y + 1.);
         let span = ThinSpan {
             tri: [*v0, *v1, *v2],
@@ -537,7 +538,7 @@ impl Offscreen {
         if uniform.is_none()
             && uniform_color.is_none()
             && area * 16_777_216. >= span_prod
-            && x_end - x_start >= 8
+            && x_end - x_start >= 2
         {
             let info = SteppedSpan {
                 tri: [*v0, *v1, *v2],
@@ -2018,7 +2019,7 @@ mod tests {
         let x_start = min_x.floor().clamp(0., f64::from(width)) as u32;
         let x_end = max_x.ceil().clamp(0., f64::from(width)) as u32;
         let _ = height;
-        x_end - x_start >= 8
+        x_end - x_start >= 2
             && area.abs() * 16_777_216. >= (max_x - min_x + 1.) * (max_y - min_y + 1.)
     }
 
@@ -2178,7 +2179,7 @@ mod tests {
         if uniform.is_none()
             && span.uniform_color.is_none()
             && area * 16_777_216. >= span_prod
-            && x_end - x_start >= 8
+            && x_end - x_start >= 2
         {
             thin_stepped_eligible(&span, span_prod, clipped_height)
         } else {
@@ -2478,7 +2479,7 @@ mod tests {
 
     #[test]
     fn stepped_gradient_matches_direct_scan_on_narrow_triangles() {
-        // Widths from the stepped gate at 8 up to the old gate at
+        // Widths from the stepped gate at 2 up to the old gate at
         // 32, including fractional edges that put pixel centers on
         // the shared diagonal of a quad. The opaque set pins the
         // destination-free variant against the translucent clear
@@ -2489,7 +2490,7 @@ mod tests {
             [[255, 17, 3, 255], [3, 249, 61, 255], [19, 23, 251, 255]],
         ];
         for colors in color_sets {
-            for width in [8., 9.25, 12.5, 16., 24.75, 31.5] {
+            for width in [2., 3.5, 5., 6.25, 7.75, 8., 9.25, 12.5, 16., 24.75, 31.5] {
                 for tri in [
                     [(0., 0.), (width, 0.), (width, 16.)],
                     [(0., 0.), (width, 16.), (0., 16.)],
@@ -2591,7 +2592,7 @@ mod tests {
         ];
         for (width, height, tri) in cases {
             // The narrow vertical strips step instead of taking the
-            // thin path since the stepped gate dropped to 8.
+            // thin path since the stepped gate dropped to 2.
             assert!(
                 thin_forced(width, height, &tri, &colors)
                     || stepping_eligible(width, height, &tri, &colors),
