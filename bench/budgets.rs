@@ -118,6 +118,26 @@ fn failed_growth_preserves_the_retained_batch() {
 }
 
 #[test]
+fn clipped_draw_out_of_memory_preserves_the_whole_batch() {
+    let mut scene = Scene::default();
+    let tri = [Vertex::default(); 3];
+    scene.overlay.triangle(tri).unwrap();
+    scene.overlay.retain();
+    FAIL_NEXT.set(true);
+    let track = Rect::new(100., 100., 112., 64.);
+    let result = {
+        let mut canvas = scene.canvas();
+        canvas
+            .clipped(track)
+            .translated(100., 100.)
+            .rect(Rect::new(80., 8., 48., 48.), [255; 4])
+    };
+    assert!(!FAIL_NEXT.replace(false) && result == Err(risco::Error::OutOfMemory));
+    scene.reset();
+    assert_eq!(scene.overlay.vertices(), &tri);
+}
+
+#[test]
 fn workload() {
     let mut batch = Batch::default();
     budget(1, 48000, || batch.reserve_triangles(1000).unwrap());

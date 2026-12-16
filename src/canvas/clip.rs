@@ -1,0 +1,650 @@
+use super::{Canvas, Point, Rect, Transform2D};
+use crate::{Color, DrawResult, Vertex};
+
+/// Axis-aligned clip bounds in pixel space. `None` is an empty clip that
+/// draws nothing. Bounds stay normalized and finite.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Bounds {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+impl Bounds {
+    fn from_rect(rect: Rect) -> Option<Self> {
+        let x = rect.origin.x;
+        let y = rect.origin.y;
+        let (x2, y2) = (x + rect.size.width, y + rect.size.height);
+        if ![x, y, x2, y2].iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        normalized(x.min(x2), y.min(y2), x.max(x2), y.max(y2))
+    }
+
+    fn intersect(self, other: Option<Self>) -> Option<Self> {
+        let other = other?;
+        normalized(
+            self.left.max(other.left),
+            self.top.max(other.top),
+            self.right.min(other.right),
+            self.bottom.min(other.bottom),
+        )
+    }
+
+    fn contains(self, p: Point) -> bool {
+        p.x >= self.left && p.x <= self.right && p.y >= self.top && p.y <= self.bottom
+    }
+}
+
+fn normalized(left: f32, top: f32, right: f32, bottom: f32) -> Option<Bounds> {
+    (right > left && bottom > top).then_some(Bounds {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
+fn corners(r: Rect) -> [Point; 4] {
+    let Point { x, y } = r.origin;
+    let (w, h) = (x + r.size.width, y + r.size.height);
+    [pt(x, y), pt(w, y), pt(w, h), pt(x, h)]
+}
+
+fn pt(x: f32, y: f32) -> Point {
+    Point { x, y }
+}
+
+fn finite(p: &Point) -> bool {
+    p.x.is_finite() && p.y.is_finite()
+}
+
+/// A borrowed canvas that clips drawing to a rectangle in pixel space.
+///
+/// Create one with [`Canvas::clipped`]. Geometry is clipped after any local
+/// transform has produced pixel coordinates. Nesting `clipped` calls
+/// intersects the rectangles. Dropping the borrow restores the parent.
+///
+/// A rectangle with a negative width or height covers the span between its
+/// corners. An empty rectangle, or one with a non-finite coordinate, clips
+/// everything away. A primitive with any non-finite point after
+/// transformation is dropped whole, before a quad is split into triangles,
+/// and leaves the batch unchanged. Degenerate pieces from clipping are
+/// omitted. The view has no `track_rect`, because a clipped rectangle no
+/// longer has the six vertices that `Batch::set_width` edits.
+pub struct Clipped<'a> {
+    canvas: Canvas<'a>,
+    clip: Option<Bounds>,
+    transform: Transform2D,
+}
+
+impl Canvas<'_> {
+    /// Clip drawing to `rect` in pixel space for the lifetime of the borrow.
+    pub fn clipped(&mut self, rect: Rect) -> Clipped<'_> {
+        Clipped {
+            canvas: Canvas { batch: self.batch },
+            clip: Bounds::from_rect(rect),
+            transform: Transform2D::IDENTITY,
+        }
+    }
+}
+
+impl Clipped<'_> {
+    pub fn triangle(&mut self, points: [Point; 3], color: Color) -> DrawResult {
+        let points = points.map(|p| self.transform.apply(p));
+        if points.iter().all(finite) {
+            self.draw(&[points], color)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn quad(&mut self, points: [Point; 4], color: Color) -> DrawResult {
+        let points = points.map(|p| self.transform.apply(p));
+        // Validate all four points before splitting. Dropping a triangle
+        // per point would emit the other half of an invalid quad.
+        if points.iter().all(finite) {
+            let [a, b, c, d] = points;
+            self.draw(&[[a, b, c], [a, c, d]], color)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[inline]
+    pub fn rect(&mut self, r: Rect, color: Color) -> DrawResult {
+        self.quad(corners(r), color)
+    }
+
+    fn draw(&mut self, tris: &[[Point; 3]], color: Color) -> DrawResult {
+        let Some(bounds) = self.clip else {
+            return Ok(());
+        };
+        let mut out = [[Point::default(); 3]; MAX_PRIMITIVE];
+        let mut len = 0;
+        for tri in tris {
+            len += clip_triangle(*tri, bounds, &mut out[len..]);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let mut verts = [[Vertex::default(); 3]; MAX_PRIMITIVE];
+        for (i, tri) in out[..len].iter().enumerate() {
+            verts[i] = tri.map(|p| Vertex::new([p.x, p.y, 0.], color));
+        }
+        // One bulk append. `Batch::triangles` grows before it copies, so a
+        // failed allocation leaves the previous batch intact.
+        self.canvas.batch.triangles(&verts[..len])
+    }
+
+    fn rebased(&mut self, clip: Option<Bounds>, transform: Transform2D) -> Clipped<'_> {
+        Clipped {
+            canvas: Canvas {
+                batch: self.canvas.batch,
+            },
+            clip,
+            transform,
+        }
+    }
+
+    /// Intersect the current clip rectangle with `rect` in pixel space.
+    pub fn clipped(&mut self, rect: Rect) -> Clipped<'_> {
+        let clip = self.clip.and_then(|c| c.intersect(Bounds::from_rect(rect)));
+        self.rebased(clip, self.transform)
+    }
+
+    pub fn transformed(&mut self, local: Transform2D) -> Clipped<'_> {
+        self.rebased(self.clip, self.transform.compose(local))
+    }
+
+    pub fn translated(&mut self, x: f32, y: f32) -> Clipped<'_> {
+        self.transformed(Transform2D {
+            translation: pt(x, y),
+            ..Transform2D::IDENTITY
+        })
+    }
+}
+
+// A clipped triangle has at most 7 vertices, so its fan has at most 5
+// triangles. A quad clips as its two triangles, for at most 10. The slice
+// indexing below panics if that invariant ever breaks instead of dropping
+// output silently.
+const MAX_PRIMITIVE: usize = 10;
+
+fn clip_triangle(tri: [Point; 3], bounds: Bounds, out: &mut [[Point; 3]]) -> usize {
+    if tri.iter().all(|p| bounds.contains(*p)) {
+        out[0] = tri;
+        return 1;
+    }
+    if tri.iter().all(|p| p.x < bounds.left)
+        || tri.iter().all(|p| p.x > bounds.right)
+        || tri.iter().all(|p| p.y < bounds.top)
+        || tri.iter().all(|p| p.y > bounds.bottom)
+    {
+        return 0;
+    }
+    // Each clip plane adds at most one vertex, so 8 slots always suffice.
+    let mut src = [Point::default(); 8];
+    src[..3].copy_from_slice(&tri);
+    let mut dst = [Point::default(); 8];
+    let mut src_len = 3usize;
+    for (axis, bound, above) in [
+        (0usize, bounds.left, true),
+        (0, bounds.right, false),
+        (1, bounds.top, true),
+        (1, bounds.bottom, false),
+    ] {
+        let mut dst_len = 0usize;
+        if src_len == 0 {
+            break;
+        }
+        for i in 0..src_len {
+            let (cur, prev) = (src[i], src[(i + src_len - 1) % src_len]);
+            match (
+                inside(coord(cur, axis), bound, above),
+                inside(coord(prev, axis), bound, above),
+            ) {
+                (true, true) => emit(&mut dst, &mut dst_len, cur),
+                (true, false) => {
+                    emit(&mut dst, &mut dst_len, intersect(prev, cur, axis, bound));
+                    emit(&mut dst, &mut dst_len, cur);
+                }
+                (false, true) => emit(&mut dst, &mut dst_len, intersect(prev, cur, axis, bound)),
+                (false, false) => {}
+            }
+        }
+        if dst_len > 1 && dst[0] == dst[dst_len - 1] {
+            dst_len -= 1;
+        }
+        std::mem::swap(&mut src, &mut dst);
+        src_len = dst_len;
+    }
+    let mut n = 0;
+    for i in 1..src_len.saturating_sub(1) {
+        let tri = [src[0], src[i], src[i + 1]];
+        if !degenerate(tri) {
+            out[n] = tri;
+            n += 1;
+        }
+    }
+    n
+}
+
+fn inside(coord: f32, bound: f32, above: bool) -> bool {
+    if above {
+        coord >= bound
+    } else {
+        coord <= bound
+    }
+}
+
+fn coord(p: Point, axis: usize) -> f32 {
+    if axis == 0 { p.x } else { p.y }
+}
+
+fn emit(poly: &mut [Point; 8], len: &mut usize, p: Point) {
+    if *len == 0 || poly[*len - 1] != p {
+        poly[*len] = p;
+        *len += 1;
+    }
+}
+
+/// Intersection of an edge with a clip plane. Endpoints are ordered by their
+/// coordinate on the plane axis before interpolating, so traversing a shared
+/// edge in either direction gives the identical point, bit for bit. The
+/// parameter runs in f64 so coordinates near the f32 limit cannot overflow,
+/// and the coordinate on the axis is the bound itself.
+fn intersect(a: Point, b: Point, axis: usize, bound: f32) -> Point {
+    let (lo, hi) = if coord(a, axis) <= coord(b, axis) {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let t = ((f64::from(bound) - f64::from(coord(lo, axis)))
+        / (f64::from(coord(hi, axis)) - f64::from(coord(lo, axis))))
+    .clamp(0., 1.);
+    let lerp = |x: f32, y: f32| (f64::from(x) + (f64::from(y) - f64::from(x)) * t) as f32;
+    let mut p = pt(lerp(lo.x, hi.x), lerp(lo.y, hi.y));
+    if axis == 0 {
+        p.x = bound;
+    } else {
+        p.y = bound;
+    }
+    p
+}
+
+fn degenerate([a, b, c]: [Point; 3]) -> bool {
+    (f64::from(b.x) - f64::from(a.x)) * (f64::from(c.y) - f64::from(a.y))
+        - (f64::from(b.y) - f64::from(a.y)) * (f64::from(c.x) - f64::from(a.x))
+        == 0.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Batch, Scene};
+
+    const RED: Color = [255, 0, 0, 255];
+    const CLIP: Rect = Rect::new(10., 10., 20., 20.);
+
+    fn area(vertices: &[Vertex]) -> f64 {
+        vertices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|t| {
+                let cross = |a: &Vertex, b: &Vertex, c: &Vertex| {
+                    (f64::from(b.position[0]) - f64::from(a.position[0]))
+                        * (f64::from(c.position[1]) - f64::from(a.position[1]))
+                        - (f64::from(b.position[1]) - f64::from(a.position[1]))
+                            * (f64::from(c.position[0]) - f64::from(a.position[0]))
+                };
+                cross(&t[0], &t[1], &t[2]).abs() / 2.
+            })
+            .sum()
+    }
+
+    /// Count pixel centers covered by the batch triangles, the same point
+    /// sampling a rasterizer performs for these flat triangles.
+    fn covered_pixels(batch: &Batch, extent: i32) -> usize {
+        let inside = |t: &[Vertex], x: f64, y: f64| {
+            let sign = |a: &Vertex, b: &Vertex| {
+                (f64::from(a.position[0]) - x) * (f64::from(b.position[1]) - y)
+                    - (f64::from(a.position[1]) - y) * (f64::from(b.position[0]) - x)
+            };
+            let [d1, d2, d3] = [sign(&t[0], &t[1]), sign(&t[1], &t[2]), sign(&t[2], &t[0])];
+            (d1 >= 0. && d2 >= 0. && d3 >= 0.) || (d1 <= 0. && d2 <= 0. && d3 <= 0.)
+        };
+        (0..extent)
+            .map(|py| {
+                (0..extent)
+                    .filter(|&px| {
+                        let (x, y) = (f64::from(px) + 0.5, f64::from(py) + 0.5);
+                        batch
+                            .vertices()
+                            .as_chunks::<3>()
+                            .0
+                            .iter()
+                            .any(|t| inside(t, x, y))
+                    })
+                    .count()
+            })
+            .sum()
+    }
+
+    fn within(batch: &Batch, bounds: Bounds) {
+        assert!(
+            batch
+                .vertices()
+                .iter()
+                .all(|v| bounds.contains(pt(v.position[0], v.position[1]))),
+            "vertex outside clip: {:?}",
+            batch.vertices()
+        );
+    }
+
+    #[test]
+    fn fully_inside_geometry_matches_unclipped_vertices() -> DrawResult {
+        let mut plain = Batch::default();
+        plain
+            .canvas()
+            .triangle([pt(12., 12.), pt(28., 14.), pt(14., 28.)], RED)?;
+        plain.canvas().quad(
+            [pt(12., 12.), pt(28., 12.), pt(28., 28.), pt(12., 28.)],
+            RED,
+        )?;
+        plain.canvas().rect(Rect::new(15., 15., 5., 5.), RED)?;
+
+        let big = Rect::new(-100., -100., 400., 400.);
+        let mut clipped = Batch::default();
+        let mut canvas = clipped.canvas();
+        canvas
+            .clipped(big)
+            .triangle([pt(12., 12.), pt(28., 14.), pt(14., 28.)], RED)?;
+        canvas.clipped(big).quad(
+            [pt(12., 12.), pt(28., 12.), pt(28., 28.), pt(12., 28.)],
+            RED,
+        )?;
+        canvas.clipped(big).rect(Rect::new(15., 15., 5., 5.), RED)?;
+        assert_eq!(clipped.vertices(), plain.vertices());
+
+        let mut outside = Batch::default();
+        let mut canvas = outside.canvas();
+        canvas
+            .clipped(CLIP)
+            .rect(Rect::new(-50., -50., 20., 20.), RED)?;
+        canvas
+            .clipped(CLIP)
+            .triangle([pt(-5., 15.), pt(5., 15.), pt(-5., 25.)], RED)?;
+        assert!(outside.vertices().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn partial_triangle_covers_only_the_clip_area() -> DrawResult {
+        let mut batch = Batch::default();
+        batch
+            .canvas()
+            .clipped(CLIP)
+            .triangle([pt(0., 0.), pt(40., 0.), pt(0., 40.)], RED)?;
+        // The 20 by 20 square minus the corner where x + y > 40.
+        assert_eq!(area(batch.vertices()), 200.);
+        within(&batch, Bounds::from_rect(CLIP).unwrap());
+
+        // An edge lying exactly on the clip boundary is kept whole.
+        let mut batch = Batch::default();
+        batch
+            .canvas()
+            .clipped(CLIP)
+            .triangle([pt(10., 5.), pt(10., 35.), pt(25., 20.)], RED)?;
+        assert_eq!(area(batch.vertices()), 200.);
+        for corner in [[10., 10., 0.], [10., 30., 0.]] {
+            assert!(batch.vertices().iter().any(|v| v.position == corner));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_edge_intersection_is_identical_in_both_directions() {
+        for ((a, b), axis, bound) in [
+            ((pt(-3., 7.), pt(11., 29.)), 0, 5.),
+            ((pt(2., -9.), pt(19., 4.)), 1, 1.),
+            ((pt(-1e38, 3.), pt(1e38, 9.)), 0, 0.),
+        ] {
+            let ab = intersect(a, b, axis, bound);
+            let ba = intersect(b, a, axis, bound);
+            assert_eq!(
+                (ab.x.to_bits(), ab.y.to_bits()),
+                (ba.x.to_bits(), ba.y.to_bits())
+            );
+        }
+    }
+
+    #[test]
+    fn partial_rect_and_quad_fill_the_clip_without_gaps() -> DrawResult {
+        let mut rect_batch = Batch::default();
+        rect_batch
+            .canvas()
+            .clipped(CLIP)
+            .rect(Rect::new(-10., -10., 80., 80.), RED)?;
+        assert_eq!(area(rect_batch.vertices()), 400.);
+        assert_eq!(covered_pixels(&rect_batch, 40), 400);
+
+        // Two triangles sharing the quad diagonal. Clipping each one must
+        // still cover every pixel center inside the clip rectangle.
+        let mut quad_batch = Batch::default();
+        quad_batch.canvas().clipped(CLIP).quad(
+            [pt(-10., -10.), pt(70., -10.), pt(70., 70.), pt(-10., 70.)],
+            RED,
+        )?;
+        assert_eq!(area(quad_batch.vertices()), 400.);
+        assert_eq!(covered_pixels(&quad_batch, 40), 400);
+        Ok(())
+    }
+
+    #[test]
+    fn transformed_geometry_is_clipped_in_pixel_space() -> DrawResult {
+        // Panel shapes the knob relative to its track. The knob sticks out
+        // past the track on the right and the clip cuts it there. The clip
+        // rectangle is in pixel space, not in the translated space.
+        let mut scene = Scene::default();
+        let mut canvas = scene.canvas();
+        let track = Rect::new(100., 100., 112., 64.);
+        canvas.rect(track, RED)?;
+        canvas
+            .clipped(track)
+            .translated(100., 100.)
+            .rect(Rect::new(80., 8., 48., 48.), [0; 4])?;
+        let knob = &scene.overlay.vertices()[6..];
+        assert!(knob.iter().all(|v| v.position[0] <= 212.));
+        assert_eq!(area(knob), 32. * 48.);
+
+        // A quarter turn swaps the axes. Applied before clipping, a 30 by 10
+        // rectangle becomes 10 wide in pixel space and loses 5 columns to
+        // the right edge at x = 20, leaving 5 by 30.
+        let mut batch = Batch::default();
+        let turn = Transform2D {
+            x_axis: pt(0., 1.),
+            y_axis: pt(-1., 0.),
+            translation: Point::default(),
+        };
+        batch
+            .canvas()
+            .clipped(Rect::new(0., 0., 20., 100.))
+            .translated(25., 10.)
+            .transformed(turn)
+            .rect(Rect::new(0., 0., 30., 10.), RED)?;
+        assert_eq!(area(batch.vertices()), 150.);
+        within(
+            &batch,
+            Bounds::from_rect(Rect::new(0., 0., 20., 100.)).unwrap(),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nested_clips_intersect_and_disjoint_clips_draw_nothing() -> DrawResult {
+        let mut batch = Batch::default();
+        let mut canvas = batch.canvas();
+        let mut outer = canvas.clipped(Rect::new(0., 0., 100., 100.));
+        outer
+            .clipped(Rect::new(50., -10., 100., 50.))
+            .rect(Rect::new(-10., -10., 200., 200.), RED)?;
+        assert_eq!(area(batch.vertices()), 50. * 40.);
+
+        let mut empty = Batch::default();
+        let mut canvas = empty.canvas();
+        canvas
+            .clipped(Rect::new(0., 0., 10., 10.))
+            .clipped(Rect::new(20., 20., 10., 10.))
+            .rect(Rect::new(-10., -10., 50., 50.), RED)?;
+        assert!(empty.vertices().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn empty_and_nonfinite_clips_and_geometry_are_noops() -> DrawResult {
+        for clip_rect in [
+            Rect::new(10., 10., 0., 10.),
+            Rect::new(10., 10., 10., 0.),
+            Rect::new(f32::NAN, 10., 20., 20.),
+            Rect::new(10., 10., f32::INFINITY, 20.),
+            Rect::new(f32::MAX, 0., f32::MAX, 10.),
+        ] {
+            let mut batch = Batch::default();
+            batch
+                .canvas()
+                .clipped(clip_rect)
+                .rect(Rect::new(-10., -10., 80., 80.), RED)?;
+            assert!(batch.vertices().is_empty(), "{clip_rect:?}");
+        }
+
+        // A negative size spans its corners, as with Batch::rect.
+        let mut batch = Batch::default();
+        batch
+            .canvas()
+            .clipped(Rect::new(30., 30., -20., -20.))
+            .rect(Rect::new(-10., -10., 80., 80.), RED)?;
+        assert_eq!(area(batch.vertices()), 400.);
+
+        // Invalid primitives are dropped without touching earlier geometry,
+        // and later valid drawing still works.
+        let mut batch = Batch::default();
+        batch.canvas().rect(Rect::new(12., 12., 4., 4.), RED)?;
+        let before = batch.vertices().to_vec();
+        let mut canvas = batch.canvas();
+        let mut clipped = canvas.clipped(CLIP);
+        clipped.triangle([pt(f32::NAN, 15.), pt(20., 15.), pt(15., 20.)], RED)?;
+        clipped.quad(
+            [
+                pt(12., 12.),
+                pt(28., 12.),
+                pt(28., f32::INFINITY),
+                pt(12., 28.),
+            ],
+            RED,
+        )?;
+        clipped.rect(Rect::new(12., 12., f32::NAN, 4.), RED)?;
+        clipped.rect(Rect::new(12., 12., 4., 4.), RED)?;
+        assert_eq!(&batch.vertices()[..before.len()], before.as_slice());
+        assert_eq!(batch.vertices().len(), before.len() + 6);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_quad_point_drops_the_whole_primitive() -> DrawResult {
+        // B belongs only to the first triangle and D only to the second.
+        // Either one being invalid must drop the whole quad, even though
+        // the other triangle is valid on its own.
+        for quad in [
+            [pt(10., 10.), pt(f32::NAN, 10.), pt(90., 90.), pt(10., 90.)],
+            [pt(10., 10.), pt(90., 10.), pt(90., 90.), pt(10., f32::NAN)],
+        ] {
+            let mut batch = Batch::default();
+            batch.canvas().rect(Rect::new(12., 12., 4., 4.), RED)?;
+            let before = batch.vertices().len();
+            batch
+                .canvas()
+                .clipped(Rect::new(0., 0., 100., 100.))
+                .quad(quad, RED)?;
+            assert_eq!(batch.vertices().len(), before);
+        }
+
+        // Same contract through a transform. D sits far out on x, so the
+        // scale pushes only D to infinity while A, B and C stay finite.
+        let mut batch = Batch::default();
+        let scale = Transform2D {
+            x_axis: pt(1e38, 0.),
+            y_axis: pt(0., 1.),
+            translation: Point::default(),
+        };
+        batch
+            .canvas()
+            .clipped(Rect::new(-1e38, -10., 3e38, 30.))
+            .transformed(scale)
+            .quad([pt(0., 0.), pt(1., 0.), pt(1., 1.), pt(100., 0.)], RED)?;
+        assert!(batch.vertices().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn extreme_coordinates_stay_finite() -> DrawResult {
+        let big = 1e38;
+        let mut batch = Batch::default();
+        batch
+            .canvas()
+            .clipped(CLIP)
+            .triangle([pt(-big, -big), pt(big, -big), pt(0., big)], RED)?;
+        assert!(!batch.vertices().is_empty());
+        within(&batch, Bounds::from_rect(CLIP).unwrap());
+
+        let mut batch = Batch::default();
+        batch
+            .canvas()
+            .clipped(Rect::new(-big, -big, 2. * big, 2. * big))
+            .rect(Rect::new(-1., -1., 2., 2.), RED)?;
+        assert_eq!(batch.vertices().len(), 6);
+        assert!(
+            batch
+                .vertices()
+                .iter()
+                .all(|v| v.position.iter().all(|c| c.is_finite()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn degenerate_pieces_are_omitted_and_the_parent_borrow_restores() -> DrawResult {
+        let mut batch = Batch::default();
+        {
+            let mut canvas = batch.canvas();
+            // A collinear triangle crossing the clip produces degenerate pieces.
+            canvas
+                .clipped(CLIP)
+                .triangle([pt(0., 20.), pt(40., 20.), pt(20., 20.)], RED)?;
+        }
+        assert!(batch.vertices().is_empty());
+        // Dropping the clipped borrow restores the parent coordinates.
+        batch.canvas().rect(Rect::new(-10., -10., 80., 80.), RED)?;
+        assert_eq!(area(batch.vertices()), 6400.);
+        Ok(())
+    }
+
+    #[test]
+    fn reserved_capacity_needs_no_allocation() -> DrawResult {
+        let mut batch = Batch::default();
+        batch.reserve_triangles(16)?;
+        let ptr = batch.vertices().as_ptr();
+        {
+            let mut canvas = batch.canvas();
+            for _ in 0..4 {
+                canvas
+                    .clipped(CLIP)
+                    .rect(Rect::new(-10., -10., 80., 80.), RED)?;
+            }
+        }
+        assert_eq!(batch.vertices().as_ptr(), ptr);
+        Ok(())
+    }
+}

@@ -15,7 +15,7 @@ use std::{
 };
 
 mod canvas;
-pub use canvas::{Canvas, Mark, Point, Rect, RectId, Size, Transform2D, Transformed};
+pub use canvas::{Canvas, Clipped, Mark, Point, Rect, RectId, Size, Transform2D, Transformed};
 mod error;
 pub use error::Error;
 mod offscreen;

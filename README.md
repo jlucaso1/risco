@@ -105,6 +105,33 @@ Coverage follows pixel centers and the top-left rule. Vertex colors interpolate,
 
 The GPU comparison allows one step of rounding per RGB channel. It skips alpha because the Vulkan test readback always returns 255 for that channel.
 
+## Clip drawing to a rectangle
+
+`canvas.clipped(rect)` returns a borrowed canvas that cuts triangles, quads and rectangles at `rect`. The rectangle is in pixel space. Dropping the borrow restores the parent canvas. Nesting `clipped` calls intersects the rectangles, and disjoint rectangles clip everything away.
+
+```rust
+use risco::{Batch, Rect};
+
+fn main() -> risco::DrawResult {
+    let mut batch = Batch::default();
+    let track = Rect::new(100., 100., 112., 64.);
+    let mut canvas = batch.canvas();
+    canvas.rect(track, [56, 74, 104, 255])?;
+    canvas
+        .clipped(track)
+        .translated(100., 100.)
+        .rect(Rect::new(80., 8., 48., 48.), [238, 245, 255, 255])?;
+    assert!(batch.vertices()[6..]
+        .iter()
+        .all(|v| v.position[0] <= 212.));
+    Ok(())
+}
+```
+
+Nested clips intersect in pixel coordinates. Local transforms apply before clipping. Empty or nonfinite clip bounds hide the contents. A clip rectangle with negative dimensions spans its two corners.
+
+A clipped triangle can produce up to five triangles, a quad up to ten. The clipped view omits `track_rect` because clipping can change the vertex count.
+
 ## Update a retained layer
 
 Risco clears transient batches before each callback and keeps their capacity. Call `retain()` after drawing geometry that should survive frame resets. [Prism](examples/prism.rs) tracks a rectangle for its progress bar and saves a mark before the pause controls.
@@ -219,6 +246,8 @@ forge test --locked --release --features vulkan --example prism --config profile
 ```
 
 The limits cover 32,000 rectangles, 64 rotations of 3,000 vertices, 256 animated frames and 64 pause changes. They were measured with Forge 0.2.1 and Valgrind 3.26. Compiler changes can affect these counts. Compare both revisions with the same tools before changing a limit.
+
+See the [Vulkan scale benchmark](bench/scale.md) for a deterministic comparison of sparse and dense edits across up to 8,192 batches.
 
 ### GPU checks
 

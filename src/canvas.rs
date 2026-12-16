@@ -4,6 +4,9 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+mod clip;
+pub use clip::Clipped;
+
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Point {
     pub x: f32,
