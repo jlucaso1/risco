@@ -71,6 +71,8 @@ const QS_ALLINPUT: u32 = 0x04ff;
 const MWMO_INPUTAVAILABLE: u32 = 0x0004;
 const WAIT_OBJECT_0: u32 = 0;
 const WAIT_FAILED: u32 = u32::MAX;
+#[cfg(test)]
+const WAIT_TIMEOUT: u32 = 258;
 const INFINITE: u32 = u32::MAX;
 #[cfg(feature = "input")]
 const TME_LEAVE: u32 = 0x0000_0002;
@@ -557,6 +559,8 @@ const ALL_VKS: &[u32] = &[
 struct State {
     logical: Cell<[i32; 2]>,
     pixels: Cell<[i32; 2]>,
+    #[cfg(test)]
+    size_serial: Cell<u64>,
     dpi: Cell<u32>,
     dirty: Cell<bool>,
     close: Cell<bool>,
@@ -582,6 +586,8 @@ impl Default for State {
         Self {
             logical: Cell::new([0, 0]),
             pixels: Cell::new([0, 0]),
+            #[cfg(test)]
+            size_serial: Cell::new(0),
             dpi: Cell::new(96),
             dirty: Cell::new(true),
             close: Cell::new(false),
@@ -871,16 +877,69 @@ impl Connection {
 
     #[cfg(test)]
     pub(super) fn resize_for_test(&self, size: [i32; 2]) {
-        self.state.logical.set(size);
-        self.state.pixels.set([
+        if size[0] <= 0 || size[1] <= 0 {
+            // Zero is the synthetic case the checks use to drive the
+            // InvalidWindow path. Positive requests below must land
+            // on the real client size.
+            self.state.logical.set(size);
+            self.state.pixels.set(size);
+            return;
+        }
+        let wanted = [
             pixel_dimension(size[0], self.state.dpi.get()),
             pixel_dimension(size[1], self.state.dpi.get()),
-        ]);
+        ];
+        if self.state.pixels.get() == wanted {
+            self.fit_client(size);
+            let _ = self.pump(false);
+            self.sync_client();
+            self.state.logical.set(size);
+            return;
+        }
+        // The client rect updates before the window system's surface
+        // catches up. Wait for the size message the resize generates,
+        // then for the queue to go quiet, which gives the underlying
+        // window time to take the new size before the caller draws.
+        let serial = self.state.size_serial.get();
         self.fit_client(size);
-        self.state.pixels.set([
-            pixel_dimension(size[0], self.state.dpi.get()),
-            pixel_dimension(size[1], self.state.dpi.get()),
-        ]);
+        // SAFETY: GetTickCount64 only reads the tick count.
+        let started = unsafe { GetTickCount64() };
+        let mut quiet = 0u32;
+        loop {
+            self.sync_client();
+            if self.state.size_serial.get() != serial
+                && self.state.pixels.get() == wanted
+                && quiet >= 4
+            {
+                break;
+            }
+            if unsafe { GetTickCount64() }.saturating_sub(started) >= 250 {
+                break;
+            }
+            // SAFETY: A finite message wait on this thread.
+            let waited = unsafe {
+                MsgWaitForMultipleObjectsEx(0, null(), 5, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+            };
+            if waited == WAIT_FAILED {
+                break;
+            }
+            if waited == WAIT_TIMEOUT {
+                quiet += 1;
+            } else {
+                quiet = 0;
+                let _ = self.pump(false);
+            }
+        }
+        assert_eq!(
+            self.state.pixels.get(),
+            wanted,
+            "real client size after resize_for_test"
+        );
+        assert_ne!(
+            self.state.size_serial.get(),
+            serial,
+            "size message arrived after resize_for_test"
+        );
         self.state.logical.set(size);
     }
 
@@ -918,7 +977,6 @@ impl Connection {
                 if waited == WAIT_FAILED {
                     return Err(Error::Disconnected);
                 }
-                let _ = WAIT_OBJECT_0;
             }
             loop {
                 let mut msg: Msg = std::mem::zeroed();
@@ -1080,6 +1138,10 @@ unsafe extern "system" fn window_proc(
         let state: &State = &*(raw as *const State);
         match msg {
             WM_SIZE => {
+                #[cfg(test)]
+                state
+                    .size_serial
+                    .set(state.size_serial.get().wrapping_add(1));
                 if w_param == SIZE_MINIMIZED {
                     // No redraw fires at zero size. pending gates on
                     // the pixel size, and the restore size message

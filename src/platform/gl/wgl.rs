@@ -10,7 +10,12 @@ use std::{
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn SwapBuffers(hdc: *mut c_void) -> i32;
-    fn ChoosePixelFormat(hdc: *mut c_void, pfd: *const PixelFormatDescriptor) -> i32;
+    fn DescribePixelFormat(
+        hdc: *mut c_void,
+        format: i32,
+        size: u32,
+        pfd: *mut PixelFormatDescriptor,
+    ) -> i32;
     fn SetPixelFormat(hdc: *mut c_void, format: i32, pfd: *const PixelFormatDescriptor) -> i32;
 }
 
@@ -77,6 +82,55 @@ fn valid_extension_proc(proc: usize) -> bool {
     proc > 3 && proc != usize::MAX
 }
 
+const PFD_DRAW_TO_WINDOW: u32 = 0x0000_0004;
+const PFD_SUPPORT_OPENGL: u32 = 0x0000_0020;
+const PFD_DOUBLEBUFFER: u32 = 0x0000_0001;
+
+/// Rank one described format. The first element marks formats that
+/// meet every requirement this renderer makes, RGBA8 with depth of
+/// at least 16. Double buffering and channel depths break later ties.
+fn format_rank(pfd: &PixelFormatDescriptor) -> (u32, u32, u32, u32) {
+    let rgb8 = u32::from(pfd.c_red_bits >= 8 && pfd.c_green_bits >= 8 && pfd.c_blue_bits >= 8);
+    let hard = u32::from(rgb8 == 1 && pfd.c_alpha_bits >= 8 && pfd.c_depth_bits >= 16);
+    let double = u32::from(pfd.dw_flags & PFD_DOUBLEBUFFER != 0);
+    let bits = u32::from(pfd.c_alpha_bits) + u32::from(pfd.c_depth_bits);
+    (hard, double, rgb8, bits)
+}
+
+/// Pick the best pixel format the driver actually offers on this DC.
+/// `ChoosePixelFormat` only scores closeness to a template and may
+/// silently drop the alpha channel this renderer blends into, so
+/// enumerate with `DescribePixelFormat` and prefer RGBA8, depth at
+/// least 16 and double buffering explicitly. Returns the format
+/// index and its described descriptor for `SetPixelFormat`.
+fn select_pixel_format(hdc: *mut c_void) -> Option<(i32, PixelFormatDescriptor)> {
+    // SAFETY: The descriptor storage is valid owned memory. Writing
+    // zeroed numeric fields, then letting the driver overwrite them,
+    // is the documented DescribePixelFormat usage.
+    unsafe {
+        let size = size_of::<PixelFormatDescriptor>() as u32;
+        let count = DescribePixelFormat(hdc, 0, size, null_mut());
+        let mut best_rank = None;
+        let mut best = None;
+        for format in 1..=count {
+            let mut pfd: PixelFormatDescriptor = std::mem::zeroed();
+            if DescribePixelFormat(hdc, format, size, &mut pfd) == 0 {
+                continue;
+            }
+            let needed = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+            if pfd.dw_flags & needed != needed || pfd.i_pixel_type != 0 || pfd.c_depth_bits < 16 {
+                continue;
+            }
+            let rank = format_rank(&pfd);
+            if best_rank.is_none_or(|held| rank > held) {
+                best_rank = Some(rank);
+                best = Some((format, pfd));
+            }
+        }
+        best
+    }
+}
+
 pub(super) struct Context {
     hdc: *mut c_void,
     context: *mut c_void,
@@ -99,37 +153,8 @@ impl Context {
             if ctx.hdc.is_null() {
                 return Err(Error::SurfaceCreation);
             }
-            let pfd = PixelFormatDescriptor {
-                n_size: size_of::<PixelFormatDescriptor>() as u16,
-                n_version: 1,
-                // PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER.
-                dw_flags: 0x0000_0004 | 0x0000_0020 | 0x0000_0001,
-                i_pixel_type: 0,
-                c_color_bits: 24,
-                c_red_bits: 8,
-                c_red_shift: 0,
-                c_green_bits: 8,
-                c_green_shift: 0,
-                c_blue_bits: 8,
-                c_blue_shift: 0,
-                c_alpha_bits: 8,
-                c_alpha_shift: 0,
-                c_accum_bits: 0,
-                c_accum_red_bits: 0,
-                c_accum_green_bits: 0,
-                c_accum_blue_bits: 0,
-                c_accum_alpha_bits: 0,
-                c_depth_bits: 16,
-                c_stencil_bits: 0,
-                c_aux_buffers: 0,
-                i_layer_type: 0,
-                b_reserved: 0,
-                dw_layer_mask: 0,
-                dw_visible_mask: 0,
-                dw_damage_mask: 0,
-            };
-            let format = ChoosePixelFormat(ctx.hdc, &pfd);
-            if format == 0 || SetPixelFormat(ctx.hdc, format, &pfd) == 0 {
+            let (format, pfd) = select_pixel_format(ctx.hdc).ok_or(Error::UnsupportedFormat)?;
+            if SetPixelFormat(ctx.hdc, format, &pfd) == 0 {
                 return Err(Error::UnsupportedFormat);
             }
             ctx.context = wglCreateContext(ctx.hdc);
@@ -151,14 +176,17 @@ impl Context {
     }
 
     pub(super) fn make_current(&self) -> DrawResult {
-        // SAFETY: Handles came from create on this thread.
-        unsafe {
-            if wglGetCurrentContext() == self.context {
-                return Ok(());
-            }
-            if wglMakeCurrent(self.hdc, self.context) == 0 {
-                return Err(Error::Presentation);
-            }
+        // SAFETY: The private context belongs to this thread.
+        if unsafe { wglGetCurrentContext() } == self.context {
+            return Ok(());
+        }
+        self.bind()
+    }
+
+    fn bind(&self) -> DrawResult {
+        // SAFETY: The window and DC outlive the rendering context.
+        if unsafe { wglMakeCurrent(self.hdc, self.context) } == 0 {
+            return Err(Error::Presentation);
         }
         Ok(())
     }
@@ -173,9 +201,9 @@ impl Context {
         Ok(())
     }
 
-    pub(super) fn resize(&self, _w: i32, _h: i32) {
-        // The window already carries its new client size. Nothing in
-        // WGL tracks a buffer size the way the EGL window does.
+    pub(super) fn resize(&self, _w: i32, _h: i32) -> DrawResult {
+        // Wine synchronizes its GLX drawable size during wglMakeCurrent.
+        self.bind()
     }
 
     pub(super) fn apply_blend(&self, src_rgb: u32, dst_rgb: u32, src_alpha: u32, dst_alpha: u32) {
@@ -193,7 +221,6 @@ impl Context {
     /// answers with an invalid sentinel. Call only while this context
     /// is current on the calling thread, as `wglGetProcAddress`
     /// requires. Instancing support builds on this getter.
-    #[allow(dead_code)]
     pub(super) fn extension(&self, name: &CStr) -> Option<usize> {
         debug_assert!(
             unsafe { wglGetCurrentContext() } == self.context,
@@ -231,6 +258,29 @@ mod tests {
     fn pixel_format_layout_matches_the_windows_abi() {
         assert_eq!(size_of::<PixelFormatDescriptor>(), 40);
         assert_eq!(align_of::<PixelFormatDescriptor>(), 4);
+    }
+
+    #[test]
+    fn alpha_less_formats_rank_below_rgba8_depth16() {
+        // SAFETY: All fields are plain numbers.
+        let mut plain: PixelFormatDescriptor = unsafe { std::mem::zeroed() };
+        plain.dw_flags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+        plain.c_red_bits = 8;
+        plain.c_green_bits = 8;
+        plain.c_blue_bits = 8;
+        plain.c_depth_bits = 24;
+        // Score the reference format loosely. An alpha channel at
+        // depth 16 must outrank the alpha-less format above.
+        let mut rgba8 = plain;
+        rgba8.c_alpha_bits = 8;
+        rgba8.c_depth_bits = 16;
+        assert!(format_rank(&rgba8) > format_rank(&plain));
+        let mut shallow = rgba8;
+        shallow.c_depth_bits = 0;
+        assert!(format_rank(&rgba8) > format_rank(&shallow));
+        let mut single = rgba8;
+        single.dw_flags &= !PFD_DOUBLEBUFFER;
+        assert!(format_rank(&rgba8) > format_rank(&single));
     }
 
     #[test]
