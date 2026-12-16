@@ -446,7 +446,13 @@ pub struct World {
 impl World {
     pub fn new() -> DrawResult<Self> {
         let mut actors = Batch::default();
-        actors.reserve_triangles(1100)?;
+        // Exact frame maximum: six shard rings (480), gate block (12),
+        // four foe rings (320), player disc, body, boots and scarf
+        // (328), and the dash hoop (64). The gate hoops and pickup
+        // burst replace shard rings, so they never raise the total.
+        // Reserving less grows the batch mid-frame and keeps the
+        // larger power-of-two capacity for the rest of the session.
+        actors.reserve_triangles(1204)?;
         let rings = Rings::new();
         Ok(Self {
             sky: Batch::default(),
@@ -577,6 +583,20 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actors_reserve_covers_the_largest_frame() -> DrawResult {
+        let mut world = World::new()?;
+        let mut session = Session::new();
+        session.game.dash = 1.;
+        let reserved = world.actors.vertices().as_ptr();
+        world.draw(&session, [1152., 720.])?;
+        assert_eq!(world.actors.vertices().len(), 1204 * 3);
+        assert_eq!(world.actors.vertices().as_ptr(), reserved);
+        world.draw(&session, [1152., 720.])?;
+        assert_eq!(world.actors.vertices().as_ptr(), reserved);
+        Ok(())
+    }
 
     #[test]
     fn shared_table_matches_disc_and_hoop_formulas_bit_for_bit() {
