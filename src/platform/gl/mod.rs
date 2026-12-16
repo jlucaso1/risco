@@ -2,7 +2,7 @@
 
 #[cfg(target_os = "linux")]
 mod egl;
-#[cfg(feature = "instancing")]
+#[cfg(feature = "mesh3d")]
 mod instances;
 #[cfg(target_os = "linux")]
 use egl::Context;
@@ -102,7 +102,7 @@ const UNSIGNED_BYTE: u32 = 0x1401;
 #[cfg(feature = "mesh3d")]
 const UNSIGNED_INT: u32 = 0x1405;
 const TRIANGLES: u32 = 4;
-#[cfg(any(feature = "textures", feature = "instancing", test, debug_assertions))]
+#[cfg(any(feature = "textures", feature = "mesh3d", test, debug_assertions))]
 const GL_CONTEXT_LOST: u32 = 0x0507;
 const PROJECTION: u32 = 0x1701;
 const MODELVIEW: u32 = 0x1700;
@@ -170,7 +170,7 @@ enum View {
 pub(super) struct Gpu<'a> {
     connection: &'a Connection,
     ctx: Context,
-    #[cfg(feature = "instancing")]
+    #[cfg(feature = "mesh3d")]
     instances: instances::Instances,
     size: Cell<[i32; 2]>,
     #[cfg(test)]
@@ -183,7 +183,7 @@ pub(super) struct Gpu<'a> {
     max_texture: i32,
 }
 
-#[cfg(any(feature = "textures", feature = "instancing", test, debug_assertions))]
+#[cfg(any(feature = "textures", feature = "mesh3d", test, debug_assertions))]
 fn gl_failure(code: u32) -> Error {
     if code == GL_CONTEXT_LOST {
         Error::DeviceLost
@@ -208,7 +208,7 @@ impl<'a> Gpu<'a> {
         let gpu = Self {
             connection,
             ctx,
-            #[cfg(feature = "instancing")]
+            #[cfg(feature = "mesh3d")]
             instances: instances::Instances::default(),
             size: Cell::new(size),
             #[cfg(test)]
@@ -256,7 +256,7 @@ impl<'a> Gpu<'a> {
         self.ctx.make_current()
     }
 
-    #[cfg(all(test, feature = "instancing"))]
+    #[cfg(all(test, feature = "mesh3d"))]
     pub(super) fn instancing_active(&self) -> bool {
         self.instances.active()
     }
@@ -320,15 +320,8 @@ impl<'a> Gpu<'a> {
                         let view = view
                             .copied()
                             .map_or(View::Camera(scene.camera), View::Explicit);
-                        self.world_pass(view, w, h, |_| {
-                            #[cfg(feature = "instancing")]
-                            {
-                                self.instances.draw(&self.ctx, mesh, instances)
-                            }
-                            #[cfg(not(feature = "instancing"))]
-                            {
-                                submit_indexed(mesh, instances)
-                            }
+                        self.world_pass(view, w, h, |gpu| {
+                            gpu.instances.draw(&gpu.ctx, mesh, instances)
                         })?
                     }
                     #[cfg(feature = "textures")]

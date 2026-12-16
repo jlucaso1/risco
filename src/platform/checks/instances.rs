@@ -10,11 +10,7 @@ fn tile(color: [u8; 4]) -> DrawResult<Mesh> {
 
 pub(super) fn calls(count: usize) -> usize {
     let threshold = if cfg!(feature = "vulkan") { 256 } else { 32 };
-    if cfg!(feature = "instancing") && count >= threshold {
-        1
-    } else {
-        count
-    }
+    if count >= threshold { 1 } else { count }
 }
 
 #[test]
@@ -75,10 +71,14 @@ fn instance_ranges_survive_growth_reordering_and_reuse() -> DrawResult {
             DRAWS.take();
             window.request_frame()?;
             let got = gpu.render_pixels(&indexed)?;
-            #[cfg(all(feature = "instancing", not(feature = "vulkan")))]
-            if n >= 256 {
-                assert!(gpu.instancing_active());
-            }
+            #[cfg(not(feature = "vulkan"))]
+            let calls = |len| {
+                if gpu.instancing_active() {
+                    calls(len)
+                } else {
+                    len
+                }
+            };
             assert!(matches!(window.wait()?, Event::Redraw { .. }));
             assert_eq!(
                 DRAWS.take(),
@@ -196,6 +196,49 @@ fn mixed_instances_preserve_depth_blending_and_texture_bindings() -> DrawResult 
             transforms[..3].rotate_left(1);
         }
         gpu.destroy_texture(texture)?;
+        Ok(())
+    })
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires Vulkan readback"]
+fn dense_transforms_refresh_without_recording_the_same_draw() -> DrawResult {
+    Connection::with_window(c"Instance command reuse", [128, 128], |window| {
+        let mut gpu = Gpu::open(window)?;
+        let mesh = tile([233, 27, 29, 255])?;
+        let hidden = Matrix::translation([100., 0., 0.]);
+        let mut models = [hidden; 257];
+        let mut seen = std::collections::HashSet::new();
+        let mut reused = false;
+        for i in 0..24 {
+            models[255] = if i % 2 == 0 { Matrix::IDENTITY } else { hidden };
+            let view = Camera::new(4., 0.)?.view();
+            let layer = match i {
+                18 => Layer::Empty,
+                19 => Layer::IndexedWorld(&mesh, &models[..255], None),
+                20.. => {
+                    models[256] = Matrix::IDENTITY;
+                    Layer::IndexedWorld(&mesh, &models, None)
+                }
+                _ => Layer::IndexedWorld(&mesh, &models[..256], Some(&view)),
+            };
+            DRAWS.take();
+            let pixels = gpu.render_pixels(&Composition {
+                camera: Camera::new(4., 0.)?,
+                clear: [0, 0, 0, 255],
+                layers: [layer],
+            })?;
+            let [w, h] = window.size();
+            let center = ((h / 2 * w + w / 2) * 4) as usize;
+            assert_eq!(pixels[center] > 128, i >= 20 || (i < 18 && i % 2 == 0));
+            if i < 18 {
+                let new = seen.insert(gpu.image_index());
+                assert_eq!(DRAWS.take().0, usize::from(new));
+                reused |= !new;
+            }
+        }
+        assert!(reused);
         Ok(())
     })
 }

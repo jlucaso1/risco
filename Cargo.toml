@@ -22,7 +22,6 @@ textures = ["window"]
 vector-font = ["textures"]
 vector = []
 mesh3d = []
-instancing = ["mesh3d", "window"]
 
 [[example]]
 name = "prism"

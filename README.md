@@ -278,15 +278,15 @@ forge run --locked --release --features vulkan,mesh3d --example mesh
 
 `Mesh::new(vertices, indices)` copies packed `Vertex` values and `u32` indexes, three per triangle. It checks the index count, every index and every vertex position once. A bad count, an out-of-range index or a non-finite position returns `InvalidGeometry` and builds nothing. Counts past the backend draw limits return `CapacityOverflow`. The mesh is immutable after construction, so one mesh serves every instance and every frame. Transforms must be affine. `validate` and `checked` reject a bottom row other than exactly `(0, 0, 0, 1)`, so the CPU expansion and GPU indexed paths cannot disagree through the homogeneous divide.
 
-`Layer::IndexedWorld(&mesh, &instances, None)` draws the mesh in world space under the composition camera. `Some(view)` supplies an explicit view instead, so indexed geometry can share a rig with plain batches in one frame. By default, each transform submits one indexed draw. Draw order follows the instance slice and depth testing matches `Layer::World`. Vulkan caches vertices and indices per swapchain image while the mesh and buffer offsets stay unchanged.
+`Layer::IndexedWorld(&mesh, &instances, None)` draws the mesh in world space under the composition camera. `Some(view)` supplies an explicit view instead, so indexed geometry can share a rig with plain batches in one frame. Draw order follows the instance slice and depth testing matches `Layer::World`. Vulkan caches vertices and indices per swapchain image while the mesh and buffer offsets stay unchanged.
 
-Enable `instancing` to submit a large group in one GPU draw without changing the layer or the instance slice. Each layer remains independent. OpenGL uses this path for at least 32 instances on compatibility contexts supporting GLSL 4.00 and the required entry points. Vulkan uses it for at least 256 instances. Smaller groups retain the per-instance path to avoid buffer setup overhead. The thresholds are implementation choices based on the [instances benchmark](bench/instances.md).
+The renderer automatically submits a large group in one GPU draw per layer. Vulkan groups 256 or more instances. OpenGL groups 32 or more on compatible drivers with instanced attributes and `GL_ARB_vertex_program`. Other OpenGL contexts use individual draws. Smaller groups retain the per-instance path to avoid buffer setup overhead. The thresholds are implementation choices based on the [instances benchmark](bench/instances.md).
 
-Both backends stream a 64-byte matrix per instance. OpenGL caches the most recent mesh in the current context. Vulkan reuses a mapped buffer per swapchain image after its fence completes. The instanced shader and buffers are created on first use, which can increase first-frame time and memory.
+Both backends stream a 64-byte matrix per instance. OpenGL caches the most recent mesh in the current context. Vulkan reuses a mapped buffer per swapchain image after its fence completes. Streams up to 1 MiB per image prefer host-visible device memory. When only the streamed transforms change, Vulkan can reuse the recorded draw. The instanced shader and buffers are created on first use, which can increase first-frame time and memory.
 
 ```sh
-forge run --locked --release --features instancing --example instances -- --count 1024
-forge run --locked --release --features vulkan,instancing --example instances -- --count 1024
+forge run --locked --release --features mesh3d --example instances -- --count 1024
+forge run --locked --release --features vulkan,mesh3d --example instances -- --count 1024
 ```
 
 `Layer::WorldView(&batch, &view)` draws a plain batch with an explicit view transform in place of the composition camera, with the same projection as `World`. Views are borrowed, which keeps layers small. `Camera::view()` returns the transform for the existing `distance` and `pitch_degrees` fields, so existing `Camera` and `Scene` literals keep working. Use `look_at` views there for yaw, roll or target-driven rigs. A non-finite view returns `InvalidCamera` at present time, and a non-finite instance returns `InvalidGeometry`.
@@ -471,14 +471,14 @@ Run the same checks locally with Forge.
 forge fmt --check
 forge clippy --locked --all-targets --no-default-features -- -D warnings
 forge clippy --locked --all-targets -- -D warnings
-forge clippy --locked --all-targets --features input,text,vector,vector-font,instancing -- -D warnings
+forge clippy --locked --all-targets --features input,text,vector,vector-font,mesh3d -- -D warnings
 forge clippy --locked --all-targets --features vulkan -- -D warnings
 forge clippy --locked --all-targets --all-features -- -D warnings
 forge test --locked --release --all-targets --no-default-features
 forge test --locked --release --all-targets
 forge test --locked --release --all-targets --features vulkan
 forge test --locked --release --all-targets --no-default-features --features text,vector,mesh3d
-forge test --locked --release --all-targets --features input,text,vector,vector-font,instancing
+forge test --locked --release --all-targets --features input,text,vector,vector-font,mesh3d
 forge test --locked --release --all-targets --all-features
 forge build --locked --release --no-default-features --features vulkan-probe --example vulkan
 forge test --locked --doc --no-default-features
@@ -527,7 +527,7 @@ Run the GPU tests in a Wayland session on Linux. They cover the callback loop an
 ```sh
 forge test --locked --release --lib -- --ignored --test-threads=1
 forge test --locked --release --lib --features vulkan -- --ignored --test-threads=1
-forge test --locked --release --lib --features input,text,vector,vector-font,instancing platform::checks -- --ignored --test-threads=1
+forge test --locked --release --lib --features input,text,vector,vector-font,mesh3d platform::checks -- --ignored --test-threads=1
 forge test --locked --release --lib --all-features platform::checks -- --ignored --test-threads=1
 ```
 

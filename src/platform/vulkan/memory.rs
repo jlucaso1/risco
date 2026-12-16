@@ -134,7 +134,29 @@ pub(super) struct Buffer {
 }
 
 impl Buffer {
+    #[cfg(feature = "mesh3d")]
+    pub fn instances(ctx: &Context, bytes: usize) -> Result<Self> {
+        // Small, sequential writes can go straight to a host-visible
+        // device heap. Keep large streams off limited PCIe BAR apertures.
+        let usage = vk::BUFFER_USAGE_VERTEX_BUFFER_BIT;
+        if bytes <= 1024 * 1024 {
+            match Self::mapped(ctx, bytes, usage, vk::MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+                Err(
+                    Error::UnsupportedMemory
+                    | Error::OutOfMemory
+                    | Error::Vulkan(vk::ERROR_MEMORY_MAP_FAILED),
+                ) => {}
+                result => return result,
+            }
+        }
+        Self::new(ctx, bytes, usage)
+    }
+
     pub fn new(ctx: &Context, bytes: usize, usage: u32) -> Result<Self> {
+        Self::mapped(ctx, bytes, usage, 0)
+    }
+
+    fn mapped(ctx: &Context, bytes: usize, usage: u32, extra: u32) -> Result<Self> {
         let info = vk::BufferCreateInfo {
             size: bytes as u64,
             usage,
@@ -153,7 +175,9 @@ impl Buffer {
             buffer.memory = allocate(
                 ctx,
                 requirements,
-                vk::MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk::MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                vk::MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                    | vk::MEMORY_PROPERTY_HOST_COHERENT_BIT
+                    | extra,
             )?;
             check(vk::bind_buffer_memory(
                 device,

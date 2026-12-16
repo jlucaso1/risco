@@ -549,8 +549,8 @@ pub enum Layer<'a> {
     /// world space. `None` uses the composition camera view. `Some`
     /// supplies an explicit view like `WorldView`, so indexed
     /// geometry can share a rig with plain batches in one frame.
-    /// The optional `instancing` feature groups large instance slices
-    /// into one indexed GPU draw. An empty instance slice or index list
+    /// The renderer groups large slices into one indexed GPU draw
+    /// when supported. An empty instance slice or index list
     /// draws nothing. Instances keep slice order.
     #[cfg(feature = "mesh3d")]
     IndexedWorld(&'a Mesh, &'a [Transform3D], Option<&'a Transform3D>),

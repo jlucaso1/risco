@@ -8,35 +8,19 @@ use std::{
 };
 
 const VERSION: u32 = 0x1f02;
-const VERTEX_SHADER: u32 = 0x8b31;
-const FRAGMENT_SHADER: u32 = 0x8b30;
-const COMPILE_STATUS: u32 = 0x8b81;
-const LINK_STATUS: u32 = 0x8b82;
+const EXTENSIONS: u32 = 0x1f03;
+const VERTEX_PROGRAM: u32 = 0x8620;
+const PROGRAM_FORMAT_ASCII: u32 = 0x8875;
 const ARRAY: u32 = 0x8892;
 const ELEMENTS: u32 = 0x8893;
 const STATIC_DRAW: u32 = 0x88e4;
 const STREAM_DRAW: u32 = 0x88e0;
 
-// Match the fixed-function evaluation order. Reassociating the products
-// changes coverage at edges of small triangles.
-const VERTEX: &CStr = c"#version 400 compatibility
-layout(location=0) in vec3 position;
-layout(location=1) in vec4 rgba;
-layout(location=2) in mat4 model;
-out vec4 color;
-void main() {
-    precise mat4 mv = gl_ModelViewMatrix * model;
-    precise mat4 mvp = gl_ProjectionMatrix * mv;
-    precise vec4 result = mvp * vec4(position, 1.0);
-    gl_Position = result;
-    color = rgba;
-}
-";
-const FRAGMENT: &CStr = c"#version 400 compatibility
-in vec4 color;
-out vec4 result;
-void main() { result = color; }
-";
+// A compatibility vertex program keeps the fixed fragment stage and
+// avoids initializing a GLSL compiler on the first dense layer. Compute
+// projection * (view * model) column by column before applying position.
+// Reassociating the products changes coverage at triangle edges.
+const PROGRAM: &str = include_str!("instances.vp");
 
 // WGL only exports OpenGL 1.1 directly. Addresses resolved on one context
 // cannot be assumed to belong to the next one.
@@ -62,17 +46,9 @@ macro_rules! functions {
 }
 
 functions! {
-    create_shader:c"glCreateShader"(u32)->u32;
-    source:c"glShaderSource"(u32,i32,*const *const std::ffi::c_char,*const i32);
-    compile:c"glCompileShader"(u32);
-    shader_status:c"glGetShaderiv"(u32,u32,*mut i32);
-    delete_shader:c"glDeleteShader"(u32);
-    create_program:c"glCreateProgram"()->u32;
-    attach:c"glAttachShader"(u32,u32);
-    link:c"glLinkProgram"(u32);
-    program_status:c"glGetProgramiv"(u32,u32,*mut i32);
-    use_program:c"glUseProgram"(u32);
-    delete_program:c"glDeleteProgram"(u32);
+    gen_programs:c"glGenProgramsARB"(i32,*mut u32);
+    bind_program:c"glBindProgramARB"(u32,u32);
+    program_string:c"glProgramStringARB"(u32,u32,i32,*const c_void);
     gen_buffers:c"glGenBuffers"(i32,*mut u32);
     bind_buffer:c"glBindBuffer"(u32,u32);
     buffer_data:c"glBufferData"(u32,isize,*const c_void,u32);
@@ -95,66 +71,32 @@ struct Pipeline {
 #[derive(Default)]
 pub(super) struct Instances(OnceCell<Option<Pipeline>>);
 
+fn failure(code: u32) -> Error {
+    match code {
+        0x0505 => Error::OutOfMemory,
+        _ => super::gl_failure(code),
+    }
+}
+
 fn check() -> DrawResult {
     // SAFETY: Called only while the renderer owns the current context.
     match unsafe { glGetError() } {
         0 => Ok(()),
-        0x0505 => Err(Error::OutOfMemory),
-        code => Err(super::gl_failure(code)),
+        code => Err(failure(code)),
     }
 }
 
-impl Gl {
-    unsafe fn program(&self) -> DrawResult<u32> {
-        // SAFETY: The context is current, both source strings are static,
-        // and attached shaders live until program deletion after linking.
-        unsafe {
-            let program = (self.create_program)();
-            if program == 0 {
-                check()?;
-                return Err(Error::UnsupportedProfile);
-            }
-            for (kind, source) in [(VERTEX_SHADER, VERTEX), (FRAGMENT_SHADER, FRAGMENT)] {
-                let shader = (self.create_shader)(kind);
-                if shader == 0 {
-                    (self.delete_program)(program);
-                    check()?;
-                    return Err(Error::UnsupportedProfile);
-                }
-                (self.source)(shader, 1, &source.as_ptr(), null());
-                (self.compile)(shader);
-                let mut ok = 0;
-                (self.shader_status)(shader, COMPILE_STATUS, &mut ok);
-                if ok != 0 {
-                    (self.attach)(program, shader);
-                }
-                (self.delete_shader)(shader);
-                if ok == 0 {
-                    (self.delete_program)(program);
-                    check()?;
-                    return Err(Error::UnsupportedProfile);
-                }
-            }
-            (self.link)(program);
-            let mut ok = 0;
-            (self.program_status)(program, LINK_STATUS, &mut ok);
-            if ok == 0 {
-                (self.delete_program)(program);
-                check()?;
-                return Err(Error::UnsupportedProfile);
-            }
-            Ok(program)
-        }
-    }
-}
-
-fn supports(version: &CStr) -> bool {
-    version
-        .to_bytes()
-        .split(|&c| c == b'.')
-        .next()
-        .and_then(|v| std::str::from_utf8(v).ok()?.parse::<u32>().ok())
-        .is_some_and(|major| major >= 4)
+fn supports(version: &CStr, extensions: &CStr) -> bool {
+    let mut parts = version.to_bytes().split(|b| *b == b'.' || *b == b' ');
+    let mut number = || std::str::from_utf8(parts.next()?).ok()?.parse::<u32>().ok();
+    let (Some(major), Some(minor)) = (number(), number()) else {
+        return false;
+    };
+    (major, minor) >= (3, 3)
+        && extensions
+            .to_bytes()
+            .split(|&b| b == b' ')
+            .any(|ext| ext == b"GL_ARB_vertex_program")
 }
 
 impl Pipeline {
@@ -164,17 +106,40 @@ impl Pipeline {
         // context releases the program, VAO and buffers on teardown.
         unsafe {
             let version = glGetString(VERSION);
-            if version.is_null() {
+            let extensions = glGetString(EXTENSIONS);
+            if version.is_null() || extensions.is_null() {
                 check()?;
                 return Ok(None);
             }
-            if !supports(CStr::from_ptr(version.cast())) {
+            if !supports(
+                CStr::from_ptr(version.cast()),
+                CStr::from_ptr(extensions.cast()),
+            ) {
                 return Ok(None);
             }
             let Some(gl) = Gl::load(ctx) else {
                 return Ok(None);
             };
-            let program = gl.program()?;
+            let mut program = 0;
+            (gl.gen_programs)(1, &mut program);
+            check()?;
+            if program == 0 {
+                return Ok(None);
+            }
+            (gl.bind_program)(VERTEX_PROGRAM, program);
+            (gl.program_string)(
+                VERTEX_PROGRAM,
+                PROGRAM_FORMAT_ASCII,
+                PROGRAM.len() as i32,
+                PROGRAM.as_ptr().cast(),
+            );
+            (gl.bind_program)(VERTEX_PROGRAM, 0);
+            // ARB reports a rejected program as INVALID_OPERATION.
+            match glGetError() {
+                0 => {}
+                0x0502 => return Ok(None),
+                code => return Err(failure(code)),
+            }
             let mut vao = 0;
             let mut buffers = [0; 3];
             (gl.gen_arrays)(1, &mut vao);
@@ -255,7 +220,8 @@ impl Pipeline {
                 models.as_ptr().cast(),
                 STREAM_DRAW,
             );
-            (gl.use_program)(self.program);
+            (gl.bind_program)(VERTEX_PROGRAM, self.program);
+            super::glEnable(VERTEX_PROGRAM);
             let result = check().and_then(|()| {
                 self.mesh.set(mesh.id());
                 #[cfg(test)]
@@ -269,7 +235,8 @@ impl Pipeline {
                 );
                 check()
             });
-            (gl.use_program)(0);
+            super::glDisable(VERTEX_PROGRAM);
+            (gl.bind_program)(VERTEX_PROGRAM, 0);
             (gl.bind_array)(0);
             (gl.bind_buffer)(ARRAY, 0);
             result
@@ -307,10 +274,12 @@ impl Instances {
 mod tests {
     use super::*;
     #[test]
-    fn precise_matrices_require_gl_four() {
-        assert!(supports(c"4.6 (Compatibility Profile) Mesa"));
-        assert!(supports(c"4.0"));
-        assert!(!supports(c"3.3"));
-        assert!(!supports(c"OpenGL ES 3.1"));
+    fn instanced_attributes_and_vertex_program_are_both_required() {
+        let extensions = c"GL_ARB_point_sprite GL_ARB_vertex_program GL_ARB_vertex_shader";
+        assert!(supports(c"4.6 (Compatibility Profile) Mesa", extensions));
+        assert!(supports(c"3.3.0", extensions));
+        assert!(!supports(c"3.2", extensions));
+        assert!(!supports(c"OpenGL ES 3.1", extensions));
+        assert!(!supports(c"4.6", c"GL_ARB_vertex_program_extra"));
     }
 }

@@ -14,6 +14,8 @@ use std::{mem::MaybeUninit, num::NonZeroUsize, ptr::null};
 #[derive(PartialEq, Clone, Copy)]
 struct DrawKey<const N: usize> {
     counts: [u32; N],
+    #[cfg(feature = "mesh3d")]
+    instance_counts: [u32; N],
     world: [bool; N],
     #[cfg(feature = "textures")]
     tex_counts: [u32; N],
@@ -121,16 +123,14 @@ impl RetainedUpload {
 struct MeshSlot {
     id: u64,
     vertex_offset: u32,
-    vertex_len: u32,
     index_offset: u32,
-    index_len: u32,
 }
 
-#[cfg(feature = "instancing")]
+#[cfg(feature = "mesh3d")]
 const MIN_INSTANCES: usize = 256;
 
-#[cfg(feature = "instancing")]
-fn instanced_instances<'a>(layer: &crate::Layer<'a>) -> Option<&'a [crate::Transform3D]> {
+#[cfg(feature = "mesh3d")]
+fn instance_run<'a>(layer: &crate::Layer<'a>) -> Option<&'a [crate::Transform3D]> {
     match layer {
         crate::Layer::IndexedWorld(mesh, instances, _)
             if instances.len() >= MIN_INSTANCES && !mesh.indices().is_empty() =>
@@ -169,7 +169,7 @@ enum Cached {
     Plain(vk::Pipeline, bool),
     #[cfg(feature = "mesh3d")]
     Custom(vk::Pipeline),
-    #[cfg(feature = "instancing")]
+    #[cfg(feature = "mesh3d")]
     Instanced(vk::Pipeline),
 }
 
@@ -178,7 +178,7 @@ struct Binder {
     flat: Matrix,
     world: Matrix,
     buffer: vk::Buffer,
-    #[cfg(feature = "instancing")]
+    #[cfg(feature = "mesh3d")]
     instance_buffer: vk::Buffer,
     bound: Option<Cached>,
 }
@@ -190,7 +190,7 @@ impl Binder {
             flat,
             world,
             buffer: Default::default(),
-            #[cfg(feature = "instancing")]
+            #[cfg(feature = "mesh3d")]
             instance_buffer: Default::default(),
             bound: None,
         }
@@ -267,7 +267,7 @@ impl Binder {
         self.push(layout, matrix);
     }
 
-    #[cfg(feature = "instancing")]
+    #[cfg(feature = "mesh3d")]
     fn instanced(
         &mut self,
         pipeline: vk::Pipeline,
@@ -347,7 +347,7 @@ pub(super) struct Frame<const N: usize> {
     mesh_index: Buffer,
     #[cfg(feature = "mesh3d")]
     mesh_slots: [MeshSlot; N],
-    #[cfg(feature = "instancing")]
+    #[cfg(feature = "mesh3d")]
     instance_upload: Buffer,
     #[cfg(feature = "textures")]
     tex_upload: Buffer,
@@ -391,7 +391,7 @@ impl<const N: usize> Frame<N> {
             mesh_index: Default::default(),
             #[cfg(feature = "mesh3d")]
             mesh_slots: std::array::from_fn(|_| MeshSlot::default()),
-            #[cfg(feature = "instancing")]
+            #[cfg(feature = "mesh3d")]
             instance_upload: Default::default(),
             #[cfg(feature = "textures")]
             tex_upload: Default::default(),
@@ -593,11 +593,11 @@ impl<const N: usize> Frame<N> {
                             let want = MeshSlot {
                                 id: mesh.id(),
                                 vertex_offset: voff as u32,
-                                vertex_len: mesh.vertices().len() as u32,
                                 index_offset: ioff as u32,
-                                index_len: mesh.indices().len() as u32,
                             };
                             if *slot != want {
+                                // Immutable mesh ids also identify the vertex and index counts.
+                                self.recorded = None;
                                 #[cfg(test)]
                                 crate::platform::checks::upload(mesh.vertices().len());
                                 vertex_dst[voff..voff + mesh.vertices().len()]
@@ -614,17 +614,20 @@ impl<const N: usize> Frame<N> {
                 }
             }
         }
-        #[cfg(feature = "instancing")]
+        #[cfg(feature = "mesh3d")]
+        let mut instance_counts = [0u32; N];
+        #[cfg(feature = "mesh3d")]
         {
-            let total_instances = scene.layers.iter().try_fold(0usize, |n, layer| {
-                Ok(match instanced_instances(layer) {
-                    Some(instances) => n
-                        .checked_add(instances.len())
-                        .filter(|&n| n <= u32::MAX as usize)
-                        .ok_or(Error::CapacityOverflow)?,
-                    None => n,
-                })
-            })?;
+            let mut total_instances = 0u32;
+            for (count, layer) in instance_counts.iter_mut().zip(&scene.layers) {
+                if let Some(run) = instance_run(layer) {
+                    *count = u32::try_from(run.len()).map_err(|_| Error::CapacityOverflow)?;
+                    total_instances = total_instances
+                        .checked_add(*count)
+                        .ok_or(Error::CapacityOverflow)?;
+                }
+            }
+            let total_instances = total_instances as usize;
             if total_instances != 0 {
                 pipes.ensure_instanced(extent)?;
                 let bytes = total_instances
@@ -636,8 +639,7 @@ impl<const N: usize> Frame<N> {
                         .ok_or(Error::CapacityOverflow)?;
                     #[cfg(test)]
                     crate::platform::checks::allocated(capacity);
-                    self.instance_upload =
-                        Buffer::new(ctx, capacity, vk::BUFFER_USAGE_VERTEX_BUFFER_BIT)?;
+                    self.instance_upload = Buffer::instances(ctx, capacity)?;
                     self.recorded = None;
                 }
                 // SAFETY: The fence completed in wait() above, so no
@@ -659,7 +661,7 @@ impl<const N: usize> Frame<N> {
                 let mut world: Option<Matrix> = None;
                 let mut first = 0usize;
                 for layer in scene.layers.iter() {
-                    if let Some(instances) = instanced_instances(layer) {
+                    if let Some(instances) = instance_run(layer) {
                         let view_matrix = match layer {
                             crate::Layer::IndexedWorld(_, _, Some(view)) => {
                                 pipeline::projected(size, view)
@@ -738,6 +740,8 @@ impl<const N: usize> Frame<N> {
         }
         let key = DrawKey {
             counts: counts.map(|n| n as u32),
+            #[cfg(feature = "mesh3d")]
+            instance_counts,
             world: scene.layers.map(|l| match l {
                 Layer::World(_) => true,
                 #[cfg(feature = "mesh3d")]
@@ -764,19 +768,20 @@ impl<const N: usize> Frame<N> {
         let record_needed = self.recorded != Some(key) || chunks_changed;
         #[cfg(not(feature = "textures"))]
         let record_needed = self.recorded != Some(key);
-        // Mesh instances and other custom matrices can change behind
-        // the same key, so frames using them record fresh commands.
-        // The key is dropped after recording them below. Keeping it
-        // would let a later plain frame with the same counts and
-        // camera replay the custom commands on this image.
+        // Only pushed matrices are baked into commands. Instanced draws
+        // read fresh matrices from this image's mapping on every submission.
         #[cfg(feature = "mesh3d")]
-        let custom = scene.layers.iter().any(|layer| match layer {
-            crate::Layer::WorldView(batch, _) => !batch.vertices().is_empty(),
-            crate::Layer::IndexedWorld(mesh, instances, _) => {
-                !instances.is_empty() && !mesh.indices().is_empty()
-            }
-            _ => false,
-        });
+        let custom = scene
+            .layers
+            .iter()
+            .enumerate()
+            .any(|(i, layer)| match layer {
+                crate::Layer::WorldView(batch, _) => !batch.vertices().is_empty(),
+                crate::Layer::IndexedWorld(..) => {
+                    instance_counts[i] == 0 && drawing_mesh(layer).is_some()
+                }
+                _ => false,
+            });
         #[cfg(not(feature = "mesh3d"))]
         let custom = false;
         let record_needed = record_needed || custom;
@@ -856,7 +861,7 @@ impl<const N: usize> Frame<N> {
             let mut first = 0;
             #[cfg(feature = "mesh3d")]
             let (mut mesh_voff, mut mesh_ioff) = (0u32, 0u32);
-            #[cfg(feature = "instancing")]
+            #[cfg(feature = "mesh3d")]
             let mut instance_first = 0u32;
             #[cfg(feature = "textures")]
             let mut tex_first = 0u32;
@@ -912,8 +917,8 @@ impl<const N: usize> Frame<N> {
                         let (voff, ioff) = (mesh_voff, mesh_ioff);
                         mesh_voff += mesh.vertices().len() as u32;
                         mesh_ioff += mesh.indices().len() as u32;
-                        #[cfg(feature = "instancing")]
-                        if let Some(run) = instanced_instances(&scene.layers[i]) {
+                        let run = key.instance_counts[i];
+                        if run != 0 {
                             binder.instanced(
                                 pipes.instanced,
                                 self.mesh_upload.handle,
@@ -921,19 +926,19 @@ impl<const N: usize> Frame<N> {
                             );
                             #[cfg(test)]
                             crate::platform::checks::draw(
-                                mesh.indices().len().saturating_mul(run.len()),
+                                mesh.indices().len().saturating_mul(run as usize),
                             );
-                            // `prepare` bounded the running total for
-                            // this predicate to u32::MAX, in layer order.
+                            // `prepare` bounded the sum of instance counts
+                            // to u32::MAX in layer order.
                             vk::cmd_draw_indexed(
                                 cmd,
                                 mesh.indices().len() as u32,
-                                run.len() as u32,
+                                run,
                                 ioff,
                                 voff as i32,
                                 instance_first,
                             );
-                            instance_first += run.len() as u32;
+                            instance_first += run;
                             continue;
                         }
                         let view_matrix = match view {

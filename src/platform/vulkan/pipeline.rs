@@ -65,7 +65,7 @@ pub(super) struct Pipelines {
     pub layout: vk::PipelineLayout,
     pub flat: vk::Pipeline,
     pub world: vk::Pipeline,
-    #[cfg(feature = "instancing")]
+    #[cfg(feature = "mesh3d")]
     pub instanced: vk::Pipeline,
     #[cfg(feature = "textures")]
     pub tex_layout: vk::PipelineLayout,
@@ -199,7 +199,7 @@ impl Pipelines {
         Ok(pipelines)
     }
 
-    #[cfg(feature = "instancing")]
+    #[cfg(feature = "mesh3d")]
     pub(super) fn ensure_instanced(&mut self, extent: vk::Extent2D) -> Result<vk::Pipeline> {
         if !self.instanced.0.is_null() {
             return Ok(self.instanced);
@@ -336,7 +336,7 @@ impl Drop for Pipelines {
             return;
         }
         unsafe {
-            #[cfg(feature = "instancing")]
+            #[cfg(feature = "mesh3d")]
             if !self.instanced.0.is_null() {
                 vk::destroy_pipeline(self.device, self.instanced, null());
             }

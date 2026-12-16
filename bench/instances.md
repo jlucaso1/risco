@@ -1,6 +1,6 @@
 # Indexed instance benchmark
 
-The example submits one `Layer::IndexedWorld` with a fixed number of transforms at 800 by 520. It uses identical geometry, camera and animation for ordinary indexed draws and the optional `instancing` feature.
+The example submits one `Layer::IndexedWorld` with a fixed number of transforms at 800 by 520. The renderer chooses individual draws or hardware instancing for each layer. Use the same count in both builds when comparing revisions.
 
 The mesh is an octahedron subdivided once. It has 18 shared vertices
 and 32 triangles. Vertex colors come from the normalized position, so
@@ -15,9 +15,7 @@ same arguments.
 
 ```sh
 forge run --locked --release --features mesh3d --example instances -- --count 1024
-forge run --locked --release --features instancing --example instances -- --count 1024
 forge run --locked --release --features vulkan,mesh3d --example instances -- --count 1024
-forge run --locked --release --features vulkan,instancing --example instances -- --count 1024
 ```
 
 Pass `--count` with 1, 4, 16, 48, 256, 1024 or 4096. The default is 256. The optional `--warmup` accepts 0 to 600 frames and defaults to 20. The measured `--frames` accepts 1 to 3600 and defaults to 120. Invalid arguments exit with code 2.
@@ -92,8 +90,7 @@ Signature work runs before the window opens and costs at most three
 frames of transform generation. It never covers pixels, present
 results or wall time.
 
-Check that the signature matches across backends and with instancing
-enabled and disabled before comparing any timing. The signature pins
+Check that the signature matches across backends and revisions before comparing any timing. The signature pins
 the config, the mesh and the sampled animation frames including the
 last one. Pixels need separate readback outside this binary.
 
