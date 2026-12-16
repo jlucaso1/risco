@@ -358,3 +358,64 @@ fn nested_gl_contexts_keep_textures_on_their_own_gpu() -> DrawResult {
         outer.destroy_texture(outer_texture)
     })
 }
+
+#[test]
+#[ignore = "requires Wayland and GPU readback"]
+fn clipped_image_samples_the_same_texels_after_rotation() -> DrawResult {
+    use crate::{Camera, Composition, Image, Layer, Point, Rect, TexturedBatch, Transform2D};
+    Connection::with_window(c"Image clip", [320, 240], |window| {
+        let mut gpu = Gpu::open(window)?;
+        let image = Image::new(
+            2,
+            2,
+            &[
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+            ],
+        )?;
+        let texture = gpu.create_texture(&image)?;
+        let turn = Transform2D {
+            x_axis: Point { x: 0., y: 1. },
+            y_axis: Point { x: -1., y: 0. },
+            translation: Point { x: 160., y: 32. },
+        };
+        let render = |clip: Rect| -> DrawResult<Vec<u8>> {
+            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            let mut batch = TexturedBatch::default();
+            batch.canvas().clipped(clip).transformed(turn).draw_image(
+                texture,
+                Rect::new(0., 0., 128., 128.),
+                [255; 4],
+            )?;
+            window.request_frame()?;
+            gpu.render_pixels(&Composition {
+                clear: [0, 0, 0, 255],
+                camera: Camera::default(),
+                layers: [Layer::TexturedFlat(&batch)],
+            })
+        };
+        #[cfg(feature = "vulkan")]
+        let mut render = render;
+        let full = render(Rect::new(0., 0., 320., 240.))?;
+        let cropped = render(Rect::new(64., 64., 64., 64.))?;
+        let [w, h] = window.size().map(|n| n as usize);
+        assert_eq!(full.len(), w * h * 4);
+        assert_eq!(cropped.len(), full.len());
+        for (n, pixel) in cropped.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (n % w, h - 1 - n / w);
+            let expected = if (64..128).contains(&x) && (64..128).contains(&y) {
+                &full[n * 4..n * 4 + 3]
+            } else {
+                &[0; 3]
+            };
+            assert!(
+                pixel
+                    .iter()
+                    .zip(expected)
+                    .all(|(&a, &b)| a.abs_diff(b) <= 1),
+                "({x},{y}) {pixel:?} vs {expected:?}"
+            );
+        }
+        assert!(matches!(window.wait()?, Event::Redraw { .. }));
+        Ok(())
+    })
+}

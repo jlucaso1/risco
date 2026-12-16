@@ -196,7 +196,7 @@ fn main() {}
 
 Pass `scale` as the pixel size of one cell. It must be positive and finite. `measure` returns the size in pixels without drawing. `draw` emits one rectangle per horizontal run of lit cells, reserves every rectangle before writing the first one, and rejects an origin whose far edge would overflow to infinity, so a failure leaves the batch vertices unchanged. A character with no glyph uses the fallback glyph at the fallback width. Without a fallback the call returns `Error::InvalidText`.
 
-One Unicode scalar maps to one glyph. There is no shaping, combining or grapheme clustering, so supply a glyph for each composed character your text uses. `'\n'` starts a new line and `'\r\n'` counts as one line ending. Glyphs draw in flat batch coordinates at the given origin. There is no clipping, transform or variable cell size in this API.
+One Unicode scalar maps to one glyph. There is no shaping, combining or grapheme clustering, so supply a glyph for each composed character your text uses. `'\n'` starts a new line and `'\r\n'` counts as one line ending. Glyphs draw in flat batch coordinates at the given origin. For transformed or clipped bitmap text, use `batch.canvas().clipped(bounds).translated(x, y).text(&font, label, origin, scale, color)?`. The returned size stays in local coordinates.
 
 ## Drive the window yourself
 
@@ -254,6 +254,19 @@ forge run --locked --release --features vulkan,textures --example textures
 Add the handle to a `TexturedBatch` with `draw_image` or `draw_image_region`. Each vertex stores a position, tint and UV in 24 bytes. Consecutive draws using the same texture share one draw call. Both backends use linear sampling with clamped edges. UV coordinates run from (0, 0) at the top left to (1, 1) at the bottom right. Use `Layer::TexturedFlat` for blended images or `Layer::TexturedWorld` for depth testing.
 
 After editing `image.pixels_mut()`, call `renderer.update_texture(texture, &image)`. Unchanged images skip the upload. A different image returns `Error::InvalidImage`. Vulkan waits for the upload fence on update and waits for device idle on explicit destruction. `renderer.destroy_texture(texture)` invalidates the handle. A stale handle or one belonging to another renderer returns `Error::InvalidTexture`.
+
+Use `batch.canvas()` on a `TexturedBatch` to position or crop images. The clip is fixed in destination pixels. The transform applies to the image and interpolation preserves its UV mapping at the cut edges.
+
+```rust
+#[cfg(feature = "textures")]
+fn crop(batch: &mut risco::TexturedBatch, image: risco::Texture) -> risco::DrawResult {
+    use risco::Rect;
+    batch.canvas()
+        .clipped(Rect::new(0., 0., 64., 64.))
+        .translated(-32., 0.)
+        .draw_image(image, Rect::new(0., 0., 128., 64.), [255; 4])
+}
+```
 
 ## Compare CPU rotation
 

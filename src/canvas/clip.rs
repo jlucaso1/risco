@@ -1,6 +1,11 @@
 use super::{Canvas, Point, Rect, Transform2D};
 use crate::{Color, DrawResult, Vertex};
 
+#[cfg(feature = "textures")]
+mod image;
+#[cfg(feature = "textures")]
+pub use image::TextureCanvas;
+
 /// Axis-aligned clip bounds in pixel space. `None` is an empty clip that
 /// draws nothing. Bounds stay normalized and finite.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -12,6 +17,14 @@ struct Bounds {
 }
 
 impl Bounds {
+    #[cfg(any(feature = "text", feature = "textures"))]
+    const ALL: Self = Self {
+        left: f32::MIN,
+        top: f32::MIN,
+        right: f32::MAX,
+        bottom: f32::MAX,
+    };
+
     fn from_rect(rect: Rect) -> Option<Self> {
         let x = rect.origin.x;
         let y = rect.origin.y;
@@ -132,6 +145,76 @@ impl Canvas<'_> {
     }
 }
 
+impl super::Transformed<'_> {
+    /// Intersect local drawing with a clip expressed in destination pixels.
+    pub fn clipped(&mut self, rect: Rect) -> Clipped<'_> {
+        Clipped {
+            canvas: self.batch.canvas(),
+            clip: Bounds::from_rect(rect),
+            transform: self.transform,
+        }
+    }
+
+    #[cfg(feature = "text")]
+    /// Draw bitmap text in local coordinates, returning its untransformed size.
+    pub fn text(
+        &mut self,
+        font: &crate::BitmapFont<'_>,
+        text: &str,
+        origin: Point,
+        scale: f32,
+        color: Color,
+    ) -> DrawResult<crate::Size> {
+        Clipped {
+            canvas: self.batch.canvas(),
+            clip: Some(Bounds::ALL),
+            transform: self.transform,
+        }
+        .text(font, text, origin, scale, color)
+    }
+}
+
+#[cfg(feature = "text")]
+impl Canvas<'_> {
+    /// Draw bitmap text at a local origin, with one cell per scale unit.
+    pub fn text(
+        &mut self,
+        font: &crate::BitmapFont<'_>,
+        text: &str,
+        origin: Point,
+        scale: f32,
+        color: Color,
+    ) -> DrawResult<crate::Size> {
+        font.draw(self.batch, text, origin.x, origin.y, scale, color)
+    }
+}
+
+#[cfg(feature = "text")]
+impl Clipped<'_> {
+    /// Draw bitmap text under this transform and clip. The returned size is local.
+    pub fn text(
+        &mut self,
+        font: &crate::BitmapFont<'_>,
+        text: &str,
+        origin: Point,
+        scale: f32,
+        color: Color,
+    ) -> DrawResult<crate::Size> {
+        let size = font.measure(text, scale)?;
+        super::check_rect(Rect { origin, size })?;
+        if self.clip.is_none() {
+            return Ok(size);
+        }
+        let start = self.canvas.batch.vertices.len();
+        if let Err(error) = font.runs(text, origin, scale, |r| self.rect(r, color)) {
+            // Only appends occurred. Leave the original retention and handles intact.
+            self.canvas.batch.vertices.truncate(start);
+            return Err(error);
+        }
+        Ok(size)
+    }
+}
+
 impl Clipped<'_> {
     pub fn triangle(&mut self, points: [Point; 3], color: Color) -> DrawResult {
         let points = points.map(|p| self.transform.apply(p));
@@ -240,17 +323,31 @@ fn clip_triangle(tri: [Point; 3], bounds: Bounds, out: &mut [[Point; 3]]) -> usi
     }
 }
 
+trait ClipPoint: Copy + Default {
+    fn point(self) -> Point;
+    fn crossing(self, other: Self, t: f64, point: Point) -> Self;
+}
+
+impl ClipPoint for Point {
+    fn point(self) -> Point {
+        self
+    }
+    fn crossing(self, _: Self, _: f64, point: Point) -> Self {
+        point
+    }
+}
+
 /// Clips a triangle already classified as partial. Each plane adds at most
 /// one vertex, so 8 slots suffice. Seeding through `emit` removes duplicate
 /// corners, which makes skipping a non-cutting plane exact.
-fn clip_triangle_partial(tri: [Point; 3], bounds: Bounds, out: &mut [[Point; 3]]) -> usize {
-    let mut src = [Point::default(); 8];
-    let mut dst = [Point::default(); 8];
+fn clip_triangle_partial<P: ClipPoint>(tri: [P; 3], bounds: Bounds, out: &mut [[P; 3]]) -> usize {
+    let mut src = [P::default(); 8];
+    let mut dst = [P::default(); 8];
     let mut src_len = 0usize;
     for p in tri {
         emit(&mut src, &mut src_len, p);
     }
-    if src_len > 1 && src[0] == src[src_len - 1] {
+    if src_len > 1 && src[0].point() == src[src_len - 1].point() {
         src_len -= 1;
     }
     for (axis, bound, above) in [
@@ -285,7 +382,7 @@ fn clip_triangle_partial(tri: [Point; 3], bounds: Bounds, out: &mut [[Point; 3]]
                 (false, false) => {}
             }
         }
-        if dst_len > 1 && dst[0] == dst[dst_len - 1] {
+        if dst_len > 1 && dst[0].point() == dst[dst_len - 1].point() {
             dst_len -= 1;
         }
         std::mem::swap(&mut src, &mut dst);
@@ -294,7 +391,7 @@ fn clip_triangle_partial(tri: [Point; 3], bounds: Bounds, out: &mut [[Point; 3]]
     let mut n = 0;
     for i in 1..src_len.saturating_sub(1) {
         let tri = [src[0], src[i], src[i + 1]];
-        if !degenerate(tri) {
+        if !degenerate(tri.map(ClipPoint::point)) {
             out[n] = tri;
             n += 1;
         }
@@ -310,12 +407,13 @@ fn inside(coord: f32, bound: f32, above: bool) -> bool {
     }
 }
 
-fn coord(p: Point, axis: usize) -> f32 {
+fn coord(p: impl ClipPoint, axis: usize) -> f32 {
+    let p = p.point();
     if axis == 0 { p.x } else { p.y }
 }
 
-fn emit(poly: &mut [Point; 8], len: &mut usize, p: Point) {
-    if *len == 0 || poly[*len - 1] != p {
+fn emit<P: ClipPoint>(poly: &mut [P; 8], len: &mut usize, p: P) {
+    if *len == 0 || poly[*len - 1].point() != p.point() {
         poly[*len] = p;
         *len += 1;
     }
@@ -326,7 +424,7 @@ fn emit(poly: &mut [Point; 8], len: &mut usize, p: Point) {
 /// edge in either direction gives the identical point, bit for bit. The
 /// parameter runs in f64 so coordinates near the f32 limit cannot overflow,
 /// and the coordinate on the axis is the bound itself.
-fn intersect(a: Point, b: Point, axis: usize, bound: f32) -> Point {
+fn intersect<P: ClipPoint>(a: P, b: P, axis: usize, bound: f32) -> P {
     let (lo, hi) = if coord(a, axis) <= coord(b, axis) {
         (a, b)
     } else {
@@ -336,12 +434,12 @@ fn intersect(a: Point, b: Point, axis: usize, bound: f32) -> Point {
         / (f64::from(coord(hi, axis)) - f64::from(coord(lo, axis))))
     .clamp(0., 1.);
     let lerp = |x: f32, y: f32| (f64::from(x) + (f64::from(y) - f64::from(x)) * t) as f32;
-    // The plane coordinate is the bound, so only the other axis lerps.
-    if axis == 0 {
-        pt(bound, lerp(lo.y, hi.y))
+    let p = if axis == 0 {
+        pt(bound, lerp(lo.point().y, hi.point().y))
     } else {
-        pt(lerp(lo.x, hi.x), bound)
-    }
+        pt(lerp(lo.point().x, hi.point().x), bound)
+    };
+    lo.crossing(hi, t, p)
 }
 
 fn degenerate([a, b, c]: [Point; 3]) -> bool {
@@ -847,4 +945,49 @@ mod tests {
         }
         Ok(())
     }
+}
+
+#[cfg(all(test, feature = "text"))]
+#[test]
+fn clipped_text_preserves_layout_and_rejects_partial_edits() -> DrawResult {
+    use crate::{Batch, BitmapFont, Error, Glyph, Offscreen, Size};
+    let glyphs = [Glyph::new('é', 3, &[0b111, 0b101])];
+    let font = BitmapFont::new(&glyphs, None)?;
+    let mut batch = Batch::default();
+    let size = batch
+        .canvas()
+        .translated(2., 1.)
+        .clipped(Rect::new(3., 1., 2., 2.))
+        .text(&font, "é", Point::default(), 1., [255; 4])?;
+    assert_eq!(
+        size,
+        Size {
+            width: 3.,
+            height: 2.
+        }
+    );
+    let mut out = Offscreen::new(6, 4)?;
+    out.draw_batch(&batch);
+    for y in 0..4 {
+        for x in 0..6 {
+            let lit = matches!((x, y), (3, 1) | (4, 1) | (4, 2));
+            assert_eq!(out.pixel(x, y), Some([if lit { 255 } else { 0 }; 4]));
+        }
+    }
+    batch.retain();
+    let before = batch.vertices().to_vec();
+    let transform = Transform2D {
+        x_axis: pt(1e38, 0.),
+        ..Transform2D::IDENTITY
+    };
+    assert_eq!(
+        batch
+            .canvas()
+            .transformed(transform)
+            .text(&font, "éé", Point::default(), 1., [255; 4]),
+        Err(Error::InvalidGeometry)
+    );
+    assert_eq!(batch.vertices(), before);
+    assert!(batch.retained());
+    Ok(())
 }

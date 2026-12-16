@@ -29,6 +29,8 @@ pub use offscreen::Offscreen;
 #[cfg(feature = "textures")]
 mod texture;
 #[cfg(feature = "textures")]
+pub use canvas::TextureCanvas;
+#[cfg(feature = "textures")]
 pub use texture::{Image, Texture, TexturedBatch, TexturedVertex};
 
 pub type DrawResult<T = ()> = Result<T, Error>;

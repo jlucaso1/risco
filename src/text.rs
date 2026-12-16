@@ -1,4 +1,4 @@
-use crate::{Batch, Color, DrawResult, Error, Size};
+use crate::{Batch, Color, DrawResult, Error, Point, Rect, Size};
 use std::{iter::Peekable, str::Chars};
 
 /// One user supplied bitmap glyph.
@@ -183,30 +183,35 @@ impl<'a> BitmapFont<'a> {
             return Err(Error::CapacityOverflow);
         }
         batch.reserve_triangles(planned.checked_mul(2).ok_or(Error::CapacityOverflow)?)?;
-        let start_triangles = batch.vertices().len() / 3;
-        let mut steps = Steps::new(self, text);
-        let drawn = (|| {
-            while let Some(step) = steps.next().transpose()? {
-                if let Step::Glyph(glyph, cell_x, cell_y) = step {
-                    for (row, bits) in glyph.rows.iter().enumerate() {
-                        for (start, len) in Runs::new(*bits, glyph.width) {
-                            batch.rect(
-                                x + (cell_x + start) as f32 * scale,
-                                y + (cell_y as usize + row) as f32 * scale,
-                                len as f32 * scale,
-                                scale,
-                                color,
-                            )?;
-                        }
-                    }
+        self.runs(text, Point { x, y }, scale, |r| {
+            batch.rect(r.origin.x, r.origin.y, r.size.width, r.size.height, color)
+        })?;
+        Ok(size)
+    }
+
+    pub(crate) fn runs(
+        &self,
+        text: &str,
+        origin: Point,
+        scale: f32,
+        mut draw: impl FnMut(Rect) -> DrawResult,
+    ) -> DrawResult {
+        for step in Steps::new(self, text) {
+            let Step::Glyph(glyph, cell_x, cell_y) = step? else {
+                continue;
+            };
+            for (row, bits) in glyph.rows.iter().enumerate() {
+                for (start, len) in Runs::new(*bits, glyph.width) {
+                    draw(Rect::new(
+                        origin.x + (cell_x + start) as f32 * scale,
+                        origin.y + (cell_y as usize + row) as f32 * scale,
+                        len as f32 * scale,
+                        scale,
+                    ))?;
                 }
             }
-            Ok(())
-        })();
-        if drawn.is_err() {
-            batch.truncate_triangles(start_triangles);
         }
-        drawn.map(|()| size)
+        Ok(())
     }
 }
 

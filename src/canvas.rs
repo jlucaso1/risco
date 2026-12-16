@@ -6,6 +6,8 @@ use std::{
 
 mod clip;
 pub use clip::Clipped;
+#[cfg(feature = "textures")]
+pub use clip::TextureCanvas;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Point {

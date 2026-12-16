@@ -186,7 +186,7 @@ impl TexturedBatch {
         self.revision = self.revision.saturating_add(1);
     }
 
-    fn append(&mut self, texture: Texture, vertices: &[TexturedVertex]) -> DrawResult {
+    pub(crate) fn append(&mut self, texture: Texture, vertices: &[TexturedVertex]) -> DrawResult {
         if self.id == 0 {
             self.id = next_id()?;
         }
@@ -237,24 +237,8 @@ impl TexturedBatch {
         [u0, v0, u1, v1]: [f32; 4],
         tint: Color,
     ) -> DrawResult {
-        crate::canvas::check_rect(dst)?;
-        if ![u0, v0, u1, v1].into_iter().all(f32::is_finite) {
-            return Err(Error::InvalidGeometry);
-        }
-        let x = dst.origin.x;
-        let y = dst.origin.y;
-        let right = x + dst.size.width;
-        let bottom = y + dst.size.height;
-        let corner = |x, y, uv| TexturedVertex::new([x, y, 0.], tint, uv);
-        self.quad(
-            texture,
-            [
-                corner(x, y, [u0, v0]),
-                corner(right, y, [u1, v0]),
-                corner(right, bottom, [u1, v1]),
-                corner(x, bottom, [u0, v1]),
-            ],
-        )
+        self.canvas()
+            .draw_image_region(texture, dst, [u0, v0, u1, v1], tint)
     }
 
     pub fn vertices(&self) -> &[TexturedVertex] {
