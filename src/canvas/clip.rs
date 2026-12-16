@@ -306,6 +306,13 @@ impl Clipped<'_> {
         // restores the prefix without touching the key, the tracked
         // boundary, retention or the upload journal.
         self.canvas.batch.try_append(|batch| {
+            // Fully-inside triangles accumulate in a bounded stack
+            // buffer and flush as one block append, so a long slice
+            // pays one capacity check and copy per flush instead of
+            // one per triangle. Partial fans flush the buffer first,
+            // keeping emission order identical to per-triangle appends.
+            let mut pending = [[Vertex::default(); 3]; 32];
+            let mut pending_len = 0usize;
             for tri in triangles {
                 // The identity view is the common case and needs no
                 // arithmetic; it also keeps -0.0 coordinates bit-exact.
@@ -324,9 +331,20 @@ impl Clipped<'_> {
                     continue;
                 };
                 match classify(&tri.map(|v| pt(v.position[0], v.position[1])), bounds) {
-                    Class::Inside => batch.triangle(tri)?,
+                    Class::Inside => {
+                        pending[pending_len] = tri;
+                        pending_len += 1;
+                        if pending_len == pending.len() {
+                            batch.triangles(&pending)?;
+                            pending_len = 0;
+                        }
+                    }
                     Class::Outside => {}
                     Class::Partial => {
+                        if pending_len != 0 {
+                            batch.triangles(&pending[..pending_len])?;
+                            pending_len = 0;
+                        }
                         // Bounded stack scratch per primitive: a clipped
                         // triangle fans into at most five triangles.
                         let mut out = [[WideVertex::default(); 3]; 5];
@@ -339,6 +357,9 @@ impl Clipped<'_> {
                         batch.triangles(&verts[..len])?;
                     }
                 }
+            }
+            if pending_len != 0 {
+                batch.triangles(&pending[..pending_len])?;
             }
             Ok(())
         })
