@@ -536,22 +536,25 @@ impl<const N: usize> super::Gpu<'_, N> {
     }
 
     fn install_slot(&mut self, mut slot: VkSlot, reuse: Option<usize>) -> DrawResult<Texture> {
-        let index = match reuse {
-            Some(index) => {
-                slot.generation = self.textures.slots[index].generation + 1;
-                self.textures.slots[index] = slot;
-                index
-            }
-            None => {
-                self.textures.slots.push(slot);
-                self.textures.slots.len() - 1
-            }
+        // Build the handle before mutating the store. A failed conversion
+        // must not leave a live but unreachable slot installed.
+        let (index, generation) = match reuse {
+            Some(index) => (index, self.textures.slots[index].generation + 1),
+            None => (self.textures.slots.len(), slot.generation),
         };
-        Ok(Texture::new(
+        let texture = Texture::new(
             self.textures.session,
             u32::try_from(index).map_err(|_| Error::CapacityOverflow)?,
-            self.textures.slots[index].generation,
-        ))
+            generation,
+        );
+        match reuse {
+            Some(index) => {
+                slot.generation = generation;
+                self.textures.slots[index] = slot;
+            }
+            None => self.textures.slots.push(slot),
+        }
+        Ok(texture)
     }
 
     pub(crate) fn create_texture(&mut self, image: &Image) -> DrawResult<Texture> {
