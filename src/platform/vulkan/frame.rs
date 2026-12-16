@@ -906,14 +906,39 @@ impl<const N: usize> Frame<N> {
                     match layer.textured() {
                         Some(batch) => {
                             let len = batch.vertices().len();
-                            let fresh = slot.uploaded
+                            let same_shape = slot.uploaded
                                 && slot.batch_id == batch.id()
-                                && slot.revision == batch.revision()
-                                && batch.revision() != u64::MAX
                                 && slot.offset as usize == offset
                                 && slot.len as usize == len;
+                            let fresh = same_shape
+                                && slot.revision == batch.revision()
+                                && batch.revision() != u64::MAX;
                             if !fresh {
-                                dst[offset..offset + len].write_copy_of_slice(batch.vertices());
+                                // A same-shape slot at an older revision
+                                // copies only the journaled dirty ranges;
+                                // anything else copies the whole batch.
+                                let plan = if same_shape && batch.revision() != u64::MAX {
+                                    batch.upload_plan(slot.revision)
+                                } else {
+                                    None
+                                };
+                                match plan {
+                                    Some(ranges) => {
+                                        for (start, end) in ranges {
+                                            if start < end {
+                                                let range =
+                                                    offset + start as usize..offset + end as usize;
+                                                dst[range.clone()].write_copy_of_slice(
+                                                    &batch.vertices()[start as usize..end as usize],
+                                                );
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        dst[offset..offset + len]
+                                            .write_copy_of_slice(batch.vertices());
+                                    }
+                                }
                                 *slot = TexSlot {
                                     batch_id: batch.id(),
                                     revision: batch.revision(),
