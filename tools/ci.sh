@@ -32,6 +32,21 @@ test() {
     fi
 }
 
+if [[ ${RISCO_CI_MODE:-} == msrv ]]; then
+    # The forge job runs the full gate set on Forge's pinned toolchain;
+    # this mode only proves the crate still builds and its CPU-safe
+    # tests pass on the MSRV from Cargo.toml, which Forge cannot serve
+    # (its backend plugin links against one exact rustc). Clippy over
+    # every target and feature catches MSRV-only lints and API use,
+    # the --no-run pass links every target, and the CPU-safe selection
+    # actually runs.
+    runtime=$(without window vulkan-probe)
+    "$cargo" clippy --locked --all-targets --all-features -- -D warnings
+    test --locked --release --all-targets --no-default-features --features "$runtime"
+    test --locked --release --all-targets --all-features --no-run
+    exit
+fi
+
 if [[ ${RUNNER_OS:-$(uname -s)} == Windows* || ${OSTYPE:-} == msys* ]]; then
     # Hosted Windows runners may lack vulkan-1.dll and the FreeType DLL.
     # They link the import stubs, so build every target, but only run
