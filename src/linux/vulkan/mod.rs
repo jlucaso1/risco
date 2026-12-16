@@ -81,13 +81,19 @@ impl<'a, const N: usize> Gpu<'a, N> {
         if let Some(error) = self.fail_next.take() {
             return Err(error);
         }
-        let uses_world = scene.layers.iter().any(|layer| match layer {
+        #[cfg(feature = "mesh3d")]
+        super::validate_mesh_layers(scene)?;
+        let uses_camera = scene.layers.iter().any(|layer| match layer {
             crate::Layer::World(b) => !b.vertices().is_empty(),
             #[cfg(feature = "textures")]
             crate::Layer::TexturedWorld(b) => !b.vertices().is_empty(),
+            #[cfg(feature = "mesh3d")]
+            crate::Layer::IndexedWorld(mesh, instances, None) => {
+                !instances.is_empty() && !mesh.indices().is_empty()
+            }
             _ => false,
         });
-        if uses_world {
+        if uses_camera {
             scene.camera.validate()?;
         }
         #[cfg(feature = "textures")]
@@ -129,7 +135,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
                 &self.ctx,
                 index,
                 scene,
-                uses_world,
+                uses_camera,
                 #[cfg(feature = "textures")]
                 &self.textures,
             )?;
@@ -333,7 +339,7 @@ impl<const N: usize> Chain<N> {
         ctx: &Context,
         index: u32,
         scene: &Composition<'_, N>,
-        uses_world: bool,
+        uses_camera: bool,
         #[cfg(feature = "textures")] textures: &texture::TextureStore,
     ) -> Result<()> {
         let frame = &mut self.frames[index as usize];
@@ -342,7 +348,7 @@ impl<const N: usize> Chain<N> {
             &self.pipes,
             self.extent,
             scene,
-            uses_world,
+            uses_camera,
             #[cfg(feature = "textures")]
             textures,
         )?;
@@ -476,6 +482,28 @@ mod tests {
             let clip_z = z * m[2][2] + m[3][2];
             let clip_w = z * m[2][3] + m[3][3];
             assert!((clip_z / clip_w - wanted).abs() < 1e-6);
+        }
+    }
+
+    #[cfg(feature = "mesh3d")]
+    #[test]
+    fn projected_camera_view_matches_perspective() {
+        for camera in [
+            crate::Camera::default(),
+            crate::Camera {
+                distance: 6.,
+                pitch_degrees: 18.,
+            },
+            crate::Camera {
+                distance: 2.5,
+                pitch_degrees: -33.,
+            },
+        ] {
+            let direct = pipeline::perspective([800, 520], camera);
+            let factored = pipeline::projected([800, 520], &camera.view());
+            for (a, b) in direct.iter().flatten().zip(factored.iter().flatten()) {
+                assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+            }
         }
     }
 }

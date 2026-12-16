@@ -116,6 +116,10 @@ pub const MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 1;
 pub const MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 2;
 pub const MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 4;
 pub const BUFFER_USAGE_VERTEX_BUFFER_BIT: u32 = 128;
+#[cfg(feature = "mesh3d")]
+pub const BUFFER_USAGE_INDEX_BUFFER_BIT: u32 = 64;
+#[cfg(feature = "mesh3d")]
+pub const INDEX_TYPE_UINT32: u32 = 1;
 #[cfg(test)]
 pub const BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 2;
 pub const FENCE_CREATE_SIGNALED_BIT: u32 = 1;
@@ -1279,6 +1283,24 @@ unsafe extern "C" {
         vertex_count: u32,
         instance_count: u32,
         first_vertex: u32,
+        first_instance: u32,
+    );
+    #[cfg(feature = "mesh3d")]
+    #[link_name = "vkCmdBindIndexBuffer"]
+    pub fn cmd_bind_index_buffer(
+        command_buffer: CommandBuffer,
+        buffer: Buffer,
+        offset: u64,
+        index_type: u32,
+    );
+    #[cfg(feature = "mesh3d")]
+    #[link_name = "vkCmdDrawIndexed"]
+    pub fn cmd_draw_indexed(
+        command_buffer: CommandBuffer,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        vertex_offset: i32,
         first_instance: u32,
     );
     #[link_name = "vkCmdPushConstants"]

@@ -116,11 +116,135 @@ impl RetainedUpload {
     }
 }
 
+#[cfg(feature = "mesh3d")]
+#[derive(Default, PartialEq)]
+struct MeshSlot {
+    id: u64,
+    vertex_offset: u32,
+    vertex_len: u32,
+    index_offset: u32,
+    index_len: u32,
+}
+
+#[cfg(feature = "mesh3d")]
+fn drawing_mesh<'a>(layer: &crate::Layer<'a>) -> Option<&'a crate::Mesh> {
+    match layer {
+        crate::Layer::IndexedWorld(mesh, instances, _)
+            if !instances.is_empty() && !mesh.indices().is_empty() =>
+        {
+            Some(mesh)
+        }
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 struct Upload {
     id: Option<NonZeroUsize>,
     offset: u32,
     version: u32,
+}
+
+/// Which pipeline and matrix the recording currently holds bound.
+/// Plain layers select between the flat and world matrices. Custom
+/// layers push a different matrix on every draw, so consecutive
+/// draws on the same pipeline only push constants, never rebind.
+#[derive(Clone, Copy, PartialEq)]
+enum Cached {
+    Plain(vk::Pipeline, bool),
+    #[cfg(feature = "mesh3d")]
+    Custom(vk::Pipeline),
+}
+
+struct Binder {
+    cmd: vk::CommandBuffer,
+    flat: Matrix,
+    world: Matrix,
+    buffer: vk::Buffer,
+    bound: Option<Cached>,
+}
+
+impl Binder {
+    fn new(cmd: vk::CommandBuffer, flat: Matrix, world: Matrix) -> Self {
+        Self {
+            cmd,
+            flat,
+            world,
+            buffer: Default::default(),
+            bound: None,
+        }
+    }
+
+    fn bind_buffer(&mut self, buffer: vk::Buffer) {
+        if self.buffer != buffer {
+            // SAFETY: Recording into `cmd` inside the render pass.
+            unsafe {
+                vk::cmd_bind_vertex_buffers(self.cmd, 0, 1, &buffer, &0);
+            }
+            #[cfg(test)]
+            crate::linux::checks::bind_vertex();
+            self.buffer = buffer;
+        }
+    }
+
+    fn push(&self, layout: vk::PipelineLayout, matrix: &Matrix) {
+        // SAFETY: Recording into `cmd` inside the render pass. The
+        // layout and matrix outlive this call.
+        unsafe {
+            vk::cmd_push_constants(
+                self.cmd,
+                layout,
+                vk::SHADER_STAGE_VERTEX_BIT,
+                0,
+                size_of::<Matrix>() as u32,
+                std::ptr::from_ref(matrix).cast(),
+            );
+        }
+        #[cfg(test)]
+        crate::linux::checks::push_matrix();
+    }
+
+    fn bind_pipeline(&mut self, pipeline: vk::Pipeline) {
+        // SAFETY: Recording into `cmd` inside the render pass.
+        unsafe {
+            vk::cmd_bind_pipeline(self.cmd, vk::PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        }
+        #[cfg(test)]
+        crate::linux::checks::bind_pipeline();
+    }
+
+    fn plain(
+        &mut self,
+        pipeline: vk::Pipeline,
+        layout: vk::PipelineLayout,
+        world_space: bool,
+        buffer: vk::Buffer,
+    ) {
+        self.bind_buffer(buffer);
+        if self.bound == Some(Cached::Plain(pipeline, world_space)) {
+            return;
+        }
+        self.bind_pipeline(pipeline);
+        let matrix = if world_space { &self.world } else { &self.flat };
+        self.push(layout, matrix);
+        self.bound = Some(Cached::Plain(pipeline, world_space));
+    }
+
+    #[cfg(feature = "mesh3d")]
+    fn custom(
+        &mut self,
+        pipeline: vk::Pipeline,
+        layout: vk::PipelineLayout,
+        matrix: &Matrix,
+        buffer: vk::Buffer,
+    ) {
+        self.bind_buffer(buffer);
+        if self.bound != Some(Cached::Custom(pipeline)) {
+            self.bind_pipeline(pipeline);
+            self.bound = Some(Cached::Custom(pipeline));
+        }
+        self.push(layout, matrix);
+    }
 }
 
 impl Upload {
@@ -170,6 +294,12 @@ pub(super) struct Frame<const N: usize> {
     upload: Buffer,
     recorded: Option<DrawKey<N>>,
     uploaded: [Upload; N],
+    #[cfg(feature = "mesh3d")]
+    mesh_upload: Buffer,
+    #[cfg(feature = "mesh3d")]
+    mesh_index: Buffer,
+    #[cfg(feature = "mesh3d")]
+    mesh_slots: [MeshSlot; N],
     #[cfg(feature = "textures")]
     tex_upload: Buffer,
     #[cfg(feature = "textures")]
@@ -206,6 +336,12 @@ impl<const N: usize> Frame<N> {
             upload: Default::default(),
             recorded: None,
             uploaded: std::array::from_fn(|_| Upload::default()),
+            #[cfg(feature = "mesh3d")]
+            mesh_upload: Default::default(),
+            #[cfg(feature = "mesh3d")]
+            mesh_index: Default::default(),
+            #[cfg(feature = "mesh3d")]
+            mesh_slots: std::array::from_fn(|_| MeshSlot::default()),
             #[cfg(feature = "textures")]
             tex_upload: Default::default(),
             #[cfg(feature = "textures")]
@@ -288,7 +424,7 @@ impl<const N: usize> Frame<N> {
         pipes: &Pipelines,
         extent: vk::Extent2D,
         scene: &Composition<'_, N>,
-        uses_world: bool,
+        uses_camera: bool,
         #[cfg(feature = "textures")] textures: &TextureStore,
     ) -> Result<()> {
         self.wait()?;
@@ -327,6 +463,103 @@ impl<const N: usize> Frame<N> {
                     offset += batch.vertices().len();
                 } else {
                     *slot = Upload::default();
+                }
+            }
+        }
+        #[cfg(feature = "mesh3d")]
+        {
+            let (total_vertices, total_indices) =
+                scene
+                    .layers
+                    .iter()
+                    .try_fold((0usize, 0usize), |(v, i), layer| {
+                        Ok(match drawing_mesh(layer) {
+                            Some(mesh) => (
+                                // Vertex offsets feed an i32 command
+                                // argument. Index offsets feed a u32.
+                                v.checked_add(mesh.vertices().len())
+                                    .filter(|&n| n <= i32::MAX as usize)
+                                    .ok_or(Error::CapacityOverflow)?,
+                                i.checked_add(mesh.indices().len())
+                                    .filter(|&n| n <= u32::MAX as usize)
+                                    .ok_or(Error::CapacityOverflow)?,
+                            ),
+                            None => (v, i),
+                        })
+                    })?;
+            if total_vertices == 0 {
+                self.mesh_slots = std::array::from_fn(|_| MeshSlot::default());
+            } else {
+                let vertex_bytes = total_vertices
+                    .checked_mul(size_of::<Vertex>())
+                    .ok_or(Error::CapacityOverflow)?;
+                if vertex_bytes > self.mesh_upload.bytes {
+                    let capacity = vertex_bytes
+                        .checked_next_power_of_two()
+                        .ok_or(Error::CapacityOverflow)?;
+                    #[cfg(test)]
+                    crate::linux::checks::allocated(capacity);
+                    self.mesh_upload =
+                        Buffer::new(ctx, capacity, vk::BUFFER_USAGE_VERTEX_BUFFER_BIT)?;
+                    self.recorded = None;
+                    self.mesh_slots = std::array::from_fn(|_| MeshSlot::default());
+                }
+                let index_bytes = total_indices
+                    .checked_mul(size_of::<u32>())
+                    .ok_or(Error::CapacityOverflow)?;
+                if index_bytes > self.mesh_index.bytes {
+                    let capacity = index_bytes
+                        .checked_next_power_of_two()
+                        .ok_or(Error::CapacityOverflow)?;
+                    #[cfg(test)]
+                    crate::linux::checks::allocated(capacity);
+                    self.mesh_index =
+                        Buffer::new(ctx, capacity, vk::BUFFER_USAGE_INDEX_BUFFER_BIT)?;
+                    self.recorded = None;
+                    self.mesh_slots = std::array::from_fn(|_| MeshSlot::default());
+                }
+                // SAFETY: The fence completed in wait() above. Buffer
+                // capacities cover both totals and the mappings are
+                // aligned for Vertex and u32. Meshes are immutable and
+                // keyed by their construction id, so a matching slot
+                // still holds the same bytes at the same offset.
+                let vertex_dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        self.mesh_upload.data.cast::<MaybeUninit<Vertex>>(),
+                        total_vertices,
+                    )
+                };
+                let index_dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        self.mesh_index.data.cast::<MaybeUninit<u32>>(),
+                        total_indices,
+                    )
+                };
+                let (mut voff, mut ioff) = (0usize, 0usize);
+                for (slot, layer) in self.mesh_slots.iter_mut().zip(scene.layers.iter()) {
+                    match drawing_mesh(layer) {
+                        Some(mesh) => {
+                            let want = MeshSlot {
+                                id: mesh.id(),
+                                vertex_offset: voff as u32,
+                                vertex_len: mesh.vertices().len() as u32,
+                                index_offset: ioff as u32,
+                                index_len: mesh.indices().len() as u32,
+                            };
+                            if *slot != want {
+                                #[cfg(test)]
+                                crate::linux::checks::upload(mesh.vertices().len());
+                                vertex_dst[voff..voff + mesh.vertices().len()]
+                                    .write_copy_of_slice(mesh.vertices());
+                                index_dst[ioff..ioff + mesh.indices().len()]
+                                    .write_copy_of_slice(mesh.indices());
+                                *slot = want;
+                            }
+                            voff += mesh.vertices().len();
+                            ioff += mesh.indices().len();
+                        }
+                        None => *slot = MeshSlot::default(),
+                    }
                 }
             }
         }
@@ -393,12 +626,14 @@ impl<const N: usize> Frame<N> {
             counts: counts.map(|n| n as u32),
             world: scene.layers.map(|l| match l {
                 Layer::World(_) => true,
+                #[cfg(feature = "mesh3d")]
+                Layer::WorldView(_, _) => true,
                 #[cfg(feature = "textures")]
                 Layer::TexturedWorld(_) => true,
                 _ => false,
             }),
             clear: scene.clear,
-            camera: if uses_world {
+            camera: if uses_camera {
                 [
                     scene.camera.distance.to_bits(),
                     scene.camera.pitch_degrees.to_bits(),
@@ -415,6 +650,22 @@ impl<const N: usize> Frame<N> {
         let record_needed = self.recorded != Some(key) || chunks_changed;
         #[cfg(not(feature = "textures"))]
         let record_needed = self.recorded != Some(key);
+        // Mesh instances and other custom matrices can change behind
+        // the same key, so frames using them record fresh commands.
+        // The key is dropped after recording them below. Keeping it
+        // would let a later plain frame with the same counts and
+        // camera replay the custom commands on this image.
+        #[cfg(feature = "mesh3d")]
+        let custom = scene.layers.iter().any(|layer| match layer {
+            crate::Layer::WorldView(batch, _) => !batch.vertices().is_empty(),
+            crate::Layer::IndexedWorld(mesh, instances, _) => {
+                !instances.is_empty() && !mesh.indices().is_empty()
+            }
+            _ => false,
+        });
+        #[cfg(not(feature = "mesh3d"))]
+        let custom = false;
+        let record_needed = record_needed || custom;
         if record_needed {
             #[cfg(feature = "textures")]
             if chunks_changed {
@@ -440,7 +691,7 @@ impl<const N: usize> Frame<N> {
                 #[cfg(feature = "textures")]
                 textures,
             )?;
-            self.recorded = Some(key);
+            self.recorded = (!custom).then_some(key);
             #[cfg(feature = "textures")]
             if chunks_changed {
                 self.recorded_chunks.clear();
@@ -486,37 +737,12 @@ impl<const N: usize> Frame<N> {
             vk::cmd_begin_render_pass(cmd, &begin, vk::SUBPASS_CONTENTS_INLINE);
             // Each pipeline uses one layout and matrix throughout this pass.
             // Flat and world pipelines share their vertex buffer.
-            let mut bound_pipeline = None;
-            let mut bound_buffer = vk::Buffer::default();
-            let mut bind = |pipeline: vk::Pipeline,
-                            layout: vk::PipelineLayout,
-                            world_space: bool,
-                            buffer: vk::Buffer| {
-                if bound_buffer != buffer {
-                    vk::cmd_bind_vertex_buffers(cmd, 0, 1, &buffer, &0);
-                    #[cfg(test)]
-                    crate::linux::checks::bind_vertex();
-                    bound_buffer = buffer;
-                }
-                if bound_pipeline != Some((pipeline, world_space)) {
-                    vk::cmd_bind_pipeline(cmd, vk::PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-                    #[cfg(test)]
-                    crate::linux::checks::bind_pipeline();
-                    let matrix = if world_space { &world } else { &flat };
-                    vk::cmd_push_constants(
-                        cmd,
-                        layout,
-                        vk::SHADER_STAGE_VERTEX_BIT,
-                        0,
-                        size_of::<Matrix>() as u32,
-                        std::ptr::from_ref(matrix).cast(),
-                    );
-                    #[cfg(test)]
-                    crate::linux::checks::push_matrix();
-                    bound_pipeline = Some((pipeline, world_space));
-                }
-            };
+            let mut binder = Binder::new(cmd, flat, world);
+            #[cfg(feature = "mesh3d")]
+            let mut bound_index = vk::Buffer::default();
             let mut first = 0;
+            #[cfg(feature = "mesh3d")]
+            let (mut mesh_voff, mut mesh_ioff) = (0u32, 0u32);
             #[cfg(feature = "textures")]
             let mut tex_first = 0u32;
             for (i, count) in key.counts.into_iter().enumerate() {
@@ -530,7 +756,7 @@ impl<const N: usize> Frame<N> {
                         } else {
                             pipes.tex_flat
                         };
-                        bind(
+                        binder.plain(
                             pipeline,
                             pipes.tex_layout,
                             key.world[i],
@@ -556,6 +782,46 @@ impl<const N: usize> Frame<N> {
                         continue;
                     }
                 }
+                #[cfg(feature = "mesh3d")]
+                if let crate::Layer::IndexedWorld(mesh, instances, view) = scene.layers[i] {
+                    if !instances.is_empty() && !mesh.indices().is_empty() {
+                        if bound_index != self.mesh_index.handle {
+                            vk::cmd_bind_index_buffer(
+                                cmd,
+                                self.mesh_index.handle,
+                                0,
+                                vk::INDEX_TYPE_UINT32,
+                            );
+                            bound_index = self.mesh_index.handle;
+                        }
+                        let view_matrix = match view {
+                            Some(view) => pipeline::projected(size, view),
+                            None => world,
+                        };
+                        for instance in instances {
+                            let matrix = pipeline::multiply(&view_matrix, &instance.columns());
+                            binder.custom(
+                                pipes.world,
+                                pipes.layout,
+                                &matrix,
+                                self.mesh_upload.handle,
+                            );
+                            #[cfg(test)]
+                            crate::linux::checks::draw(mesh.indices().len());
+                            vk::cmd_draw_indexed(
+                                cmd,
+                                mesh.indices().len() as u32,
+                                1,
+                                mesh_ioff,
+                                mesh_voff as i32,
+                                0,
+                            );
+                        }
+                        mesh_voff += mesh.vertices().len() as u32;
+                        mesh_ioff += mesh.indices().len() as u32;
+                    }
+                    continue;
+                }
                 if count == 0 {
                     continue;
                 }
@@ -564,7 +830,19 @@ impl<const N: usize> Frame<N> {
                 } else {
                     pipes.flat
                 };
-                bind(pipeline, pipes.layout, key.world[i], self.upload.handle);
+                #[cfg(feature = "mesh3d")]
+                let custom = match scene.layers[i] {
+                    crate::Layer::WorldView(_, view) => Some(pipeline::projected(size, view)),
+                    _ => None,
+                };
+                #[cfg(feature = "mesh3d")]
+                if let Some(matrix) = &custom {
+                    binder.custom(pipeline, pipes.layout, matrix, self.upload.handle);
+                } else {
+                    binder.plain(pipeline, pipes.layout, key.world[i], self.upload.handle);
+                }
+                #[cfg(not(feature = "mesh3d"))]
+                binder.plain(pipeline, pipes.layout, key.world[i], self.upload.handle);
                 #[cfg(test)]
                 crate::linux::checks::draw(count as usize);
                 vk::cmd_draw(cmd, count, 1, first, 0);

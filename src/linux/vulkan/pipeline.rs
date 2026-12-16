@@ -21,6 +21,14 @@ pub(super) fn screen([w, h]: [i32; 2]) -> Matrix {
     ]
 }
 
+#[cfg(feature = "mesh3d")]
+#[inline]
+pub(super) fn multiply(a: &Matrix, b: &Matrix) -> Matrix {
+    std::array::from_fn(|col| {
+        std::array::from_fn(|row| (0..4).map(|k| a[k][row] * b[col][k]).sum())
+    })
+}
+
 pub(super) fn perspective([w, h]: [i32; 2], camera: Camera) -> Matrix {
     let (s, c) = camera.pitch_degrees.to_radians().sin_cos();
     let d = camera.distance;
@@ -33,6 +41,21 @@ pub(super) fn perspective([w, h]: [i32; 2], camera: Camera) -> Matrix {
         [0., y * s, -c * z, -c],
         [0., 0., (d - NEAR as f32) * z, d],
     ]
+}
+
+/// Projection times an explicit view transform. Under `mesh3d` this
+/// equals `perspective` for `camera.view()`, which the tests pin.
+#[cfg(feature = "mesh3d")]
+pub(super) fn projected(size: [i32; 2], view: &crate::Transform3D) -> Matrix {
+    let z = (FAR / (FAR - NEAR)) as f32;
+    let y = (NEAR / HALF_HEIGHT) as f32;
+    let projection: Matrix = [
+        [(NEAR / half_width(size[0], size[1])) as f32, 0., 0., 0.],
+        [0., -y, 0., 0.],
+        [0., 0., -z, -1.],
+        [0., 0., -(NEAR as f32) * z, 0.],
+    ];
+    multiply(&projection, &view.columns())
 }
 
 #[derive(Default)]

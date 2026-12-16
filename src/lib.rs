@@ -25,6 +25,10 @@ mod canvas;
 pub use canvas::{
     Canvas, Clipped, Mark, Point, Rect, RectId, RectRun, Size, Transform2D, Transformed,
 };
+#[cfg(feature = "mesh3d")]
+mod mesh;
+#[cfg(feature = "mesh3d")]
+pub use mesh::{Mesh, Transform3D};
 #[cfg(feature = "text")]
 mod text;
 #[cfg(feature = "text")]
@@ -331,6 +335,41 @@ impl Batch {
         ])
     }
 
+    /// Append one indexed mesh instance transformed by `transform`.
+    /// Triangles keep index order. A non-finite transform returns
+    /// [`Error::InvalidGeometry`] and appends nothing.
+    #[cfg(feature = "mesh3d")]
+    pub fn mesh_instance(&mut self, mesh: &Mesh, transform: Transform3D) -> DrawResult {
+        self.mesh_instances(mesh, std::slice::from_ref(&transform))
+    }
+
+    /// Append indexed mesh instances in slice order, expanding each
+    /// snapshot into the plain triangle soup both backends draw.
+    /// Every transform is checked before space is reserved, so a
+    /// rejected call leaves the batch unchanged. Growth happens at
+    /// most once, before the first vertex is written.
+    #[cfg(feature = "mesh3d")]
+    pub fn mesh_instances(&mut self, mesh: &Mesh, instances: &[Transform3D]) -> DrawResult {
+        for transform in instances {
+            transform.validate()?;
+        }
+        let additional = mesh::checked_expansion(instances.len(), mesh.indices().len())?;
+        if additional > self.vertices.capacity() - self.vertices.len() {
+            grow_vertices(&mut self.vertices, additional)?;
+        }
+        let vertices = mesh.vertices();
+        for transform in instances {
+            for &index in mesh.indices() {
+                let source = vertices[index as usize];
+                self.vertices.push(Vertex {
+                    position: transform.transform_point(source.position),
+                    color: source.color,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Borrow all vertices in the order they were appended or left by edits.
     pub fn vertices(&self) -> &[Vertex] {
         &self.vertices
@@ -413,6 +452,16 @@ impl Camera {
         Ok(camera)
     }
 
+    /// The view transform for these fields. The fields keep their
+    /// current meaning, so existing camera literals stay valid.
+    /// Richer rigs (yaw, roll, pan, look-at targets) build their own
+    /// [`Transform3D`] and pass it through `Layer::WorldView`.
+    #[cfg(feature = "mesh3d")]
+    pub fn view(&self) -> Transform3D {
+        Transform3D::translation([0., 0., -self.distance])
+            * Transform3D::rotation_x(self.pitch_degrees.to_radians())
+    }
+
     /// Check values set through the public fields or read from storage.
     pub fn validate(&self) -> DrawResult {
         if self.distance.is_finite() && self.distance > 0. && self.pitch_degrees.is_finite() {
@@ -444,6 +493,19 @@ pub enum Layer<'a> {
     /// World-space textured layer. Depth test and write match `World`.
     #[cfg(feature = "textures")]
     TexturedWorld(&'a TexturedBatch),
+    /// World layer drawn with an explicit view transform instead of
+    /// the composition camera. The projection matches `World`.
+    #[cfg(feature = "mesh3d")]
+    WorldView(&'a Batch, &'a Transform3D),
+    /// Checked indexed mesh drawn once per instance transform in
+    /// world space. `None` uses the composition camera view. `Some`
+    /// supplies an explicit view like `WorldView`, so indexed
+    /// geometry can share a rig with plain batches in one frame.
+    /// Each instance submits one indexed draw with its transform
+    /// applied on the GPU. An empty instance slice or index list
+    /// draws nothing. Instances keep slice order.
+    #[cfg(feature = "mesh3d")]
+    IndexedWorld(&'a Mesh, &'a [Transform3D], Option<&'a Transform3D>),
 }
 
 #[cfg(all(target_os = "linux", feature = "vulkan"))]
@@ -451,9 +513,13 @@ impl<'a> Layer<'a> {
     fn batch(self) -> Option<&'a Batch> {
         match self {
             Self::Flat(b) | Self::World(b) => Some(b),
+            #[cfg(feature = "mesh3d")]
+            Self::WorldView(b, _) => Some(b),
             Self::Empty => None,
             #[cfg(feature = "textures")]
             Self::TexturedFlat(_) | Self::TexturedWorld(_) => None,
+            #[cfg(feature = "mesh3d")]
+            Self::IndexedWorld(_, _, _) => None,
         }
     }
 
@@ -462,6 +528,8 @@ impl<'a> Layer<'a> {
         match self {
             Self::TexturedFlat(b) | Self::TexturedWorld(b) => Some(b),
             Self::Empty | Self::Flat(_) | Self::World(_) => None,
+            #[cfg(feature = "mesh3d")]
+            Self::WorldView(_, _) | Self::IndexedWorld(_, _, _) => None,
         }
     }
 }

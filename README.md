@@ -212,6 +212,25 @@ Track a whole run at once with `canvas.track_rects(iter)`. It takes an iterator 
 
 Use `batch.edit(start..end)` to edit raw vertices in place. An invalid range returns `None`. Calling `vertices_mut()` marks the entire batch for upload. Both methods preserve retention. Keep tracked rectangles axis-aligned when editing their vertices directly.
 
+## Draw indexed meshes
+
+The opt-in `mesh3d` feature adds `Transform3D` and `Mesh`. No extra crates appear, and the CPU side builds with `--no-default-features`. `Transform3D` is a column-major 4 by 4 matrix. Points transform as `M * p`, and `a * b` applies `b` first. Builders cover translation, scale and axis rotations in radians. `Transform3D::checked` and `validate` reject non-finite entries and non-affine matrices. `look_at(eye, target, up)` builds a view transform and rejects degenerate rigs with `InvalidCamera`.
+
+```sh
+forge run --locked --release --features mesh3d --example mesh
+forge run --locked --release --features vulkan,mesh3d --example mesh
+```
+
+[Mesh](examples/mesh.rs) draws 48 instances of one octahedron over a floor grid. Space pauses the motion.
+
+`Mesh::new(vertices, indices)` copies packed `Vertex` values and `u32` indexes, three per triangle. It checks the index count, every index and every vertex position once. A bad count, an out-of-range index or a non-finite position returns `InvalidGeometry` and builds nothing. Counts past the backend draw limits return `CapacityOverflow`. The mesh is immutable after construction, so one mesh serves every instance and every frame. Transforms must be affine. `validate` and `checked` reject a bottom row other than exactly `(0, 0, 0, 1)`, so the CPU expansion and GPU indexed paths cannot disagree through the homogeneous divide.
+
+`Layer::IndexedWorld(&mesh, &instances, None)` draws the mesh in world space under the composition camera. `Some(view)` supplies an explicit view instead, so indexed geometry can share a rig with plain batches in one frame. Each instance submits one indexed draw, `glDrawElements` on OpenGL and `vkCmdDrawIndexed` on Vulkan, with the instance transform applied on the GPU as its model matrix. Vulkan caches vertices and indices per swapchain image while the mesh and buffer offsets stay unchanged. Instance transforms are re-recorded each frame, so animated instances cost one push of matrix data per instance plus the draw calls. Draw order follows the instance slice, and depth testing matches `Layer::World`.
+
+`Layer::WorldView(&batch, &view)` draws a plain batch with an explicit view transform in place of the composition camera, with the same projection as `World`. Views are borrowed, which keeps layers small. `Camera::view()` returns the transform for the existing `distance` and `pitch_degrees` fields, so existing `Camera` and `Scene` literals keep working. Use `look_at` views there for yaw, roll or target-driven rigs. A non-finite view returns `InvalidCamera` at present time, and a non-finite instance returns `InvalidGeometry`.
+
+Two CPU paths expand the same mesh into a `Batch`. `batch.mesh_instance(mesh, transform)` and `batch.mesh_instances(mesh, instances)` append transformed triangles in index order, then instance order, after checking every transform and reserving space once. A rejected call leaves the batch unchanged. Expansion also feeds `Offscreen`. A nonempty `IndexedWorld` or `WorldView` layer returns `UnsupportedLayer` there, like other world layers.
+
 ## Draw text
 
 The opt-in `text` feature adds `BitmapFont` and `Glyph`. Risco ships no font data. You supply a table of glyphs, and each horizontal run of lit cells becomes one `Batch` rectangle, so OpenGL and Vulkan draw the same vertices. The text code also builds without the `wayland` feature. The [text example](examples/text.rs) carries an original 5 by 8 table and draws accented Portuguese lines with it.
@@ -292,7 +311,7 @@ fn main() -> DrawResult {
 
 For animation, call `window.request_frame()?` before presenting. For an external event loop, `window.poll()?` returns `Event::Idle` when there is no work. This method needs a Wayland client library with `wl_display_dispatch_timeout`. Avoid spinning on idle. Escape closes the window and Space sets `space_pressed`. A failed presentation ends the session. Texture operations also end it on `DeviceLost` or `SurfaceLost`. Later calls return `Presentation` until you reopen the window.
 
-Flat layers use pixel coordinates with positive Y down. World layers share one camera and depth buffer, with positive Y up and a view toward negative Z. `Camera::new(distance, pitch_degrees)` takes world units and degrees. It rejects a zero or negative distance and any non-finite value with `InvalidCamera`. Presenting a nonempty world layer checks the camera in both backends and fails with `InvalidCamera` before presentation. Flat-only frames do not consult the camera. `RotationY::radians` takes radians. `RotationY::degrees` takes degrees. Use `scene.composition()` for the default order of background, world and overlay.
+Flat layers use pixel coordinates with positive Y down. World layers share a depth buffer and use the composition camera by default, with positive Y up and a view toward negative Z. `Camera::new(distance, pitch_degrees)` takes world units and degrees. It rejects a zero or negative distance and any non-finite value with `InvalidCamera`. Presenting a nonempty world layer that uses this camera checks its values in both backends and fails with `InvalidCamera` before presentation. Flat-only frames do not consult the camera. `RotationY::radians` takes radians. `RotationY::degrees` takes degrees. Use `scene.composition()` for the default order of background, world and overlay.
 
 ## Pointer and keyboard input
 
@@ -374,6 +393,8 @@ forge test --locked --release --all-targets --features vulkan
 forge test --locked --release --all-targets --no-default-features --features text
 forge test --locked --release --all-targets --features input,text,textures
 forge test --locked --release --all-targets --features vector-font
+forge test --locked --release --all-targets --features mesh3d
+forge test --locked --release --all-targets --features vulkan,mesh3d
 forge test --locked --release --all-targets --all-features
 forge build --locked --release --no-default-features --features vulkan-probe --example vulkan
 forge test --locked --doc --no-default-features

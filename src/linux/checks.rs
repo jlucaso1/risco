@@ -798,3 +798,304 @@ fn two_bit_alpha_matches_per_step_quantization() -> DrawResult {
         Ok(())
     })
 }
+
+#[cfg(feature = "mesh3d")]
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn indexed_world_matches_expanded_world() -> DrawResult {
+    use crate::{Batch, Camera, Composition, Error, Layer, Mesh, Transform3D};
+    Connection::with_window(c"Indexed mesh", [320, 240], |window| {
+        let gpu = Gpu::open(window)?;
+        #[cfg(feature = "vulkan")]
+        let mut gpu = gpu;
+        let vertex = |p: [f32; 3], c: [u8; 4]| Vertex::new(p, c);
+        let vertices = [
+            vertex([1., 0., 0.], [255, 0, 0, 255]),
+            vertex([-1., 0., 0.], [0, 255, 0, 255]),
+            vertex([0., 1., 0.], [0, 0, 255, 255]),
+            vertex([0., -1., 0.], [255, 255, 0, 255]),
+            vertex([0., 0., 1.], [0, 255, 255, 255]),
+            vertex([0., 0., -1.], [255, 0, 255, 255]),
+        ];
+        let indices = [
+            4, 0, 2, 4, 2, 1, 4, 1, 3, 4, 3, 0, 5, 2, 0, 5, 1, 2, 5, 3, 1, 5, 0, 3,
+        ];
+        let mesh = Mesh::new(&vertices, &indices)?;
+        let instances = [
+            Transform3D::translation([-0.5, 0., 0.]) * Transform3D::scale([1.3; 3]),
+            Transform3D::translation([0.6, 0.2, 0.9])
+                * Transform3D::rotation_y(0.7)
+                * Transform3D::scale([0.9; 3]),
+        ];
+        let camera = Camera {
+            distance: 6.,
+            pitch_degrees: 18.,
+        };
+        let indexed = Composition {
+            clear: [9, 16, 33, 255],
+            camera,
+            layers: [Layer::IndexedWorld(&mesh, &instances, None)],
+        };
+        let mut expanded_batch = Batch::default();
+        expanded_batch.mesh_instances(&mesh, &instances)?;
+        let expanded = Composition {
+            clear: [9, 16, 33, 255],
+            camera,
+            layers: [Layer::World(&expanded_batch)],
+        };
+        let camera_view = camera.view();
+        let viewed = Composition {
+            clear: [9, 16, 33, 255],
+            camera,
+            layers: [Layer::WorldView(&expanded_batch, &camera_view)],
+        };
+        window.request_frame()?;
+        let indexed_pixels = gpu.render_pixels(&indexed)?;
+        assert_eq!(
+            DRAWS.take(),
+            (instances.len(), instances.len() * indices.len())
+        );
+        window.request_frame()?;
+        let expanded_pixels = gpu.render_pixels(&expanded)?;
+        assert_eq!(DRAWS.take(), (1, instances.len() * indices.len()));
+        window.request_frame()?;
+        let viewed_pixels = gpu.render_pixels(&viewed)?;
+        let same = |a: &[u8], b: &[u8]| {
+            a.as_chunks::<4>()
+                .0
+                .iter()
+                .zip(b.as_chunks::<4>().0)
+                .all(|(p, q)| {
+                    p[..3]
+                        .iter()
+                        .zip(&q[..3])
+                        .all(|(&x, &y)| x.abs_diff(y) <= 1)
+                })
+        };
+        assert!(same(&indexed_pixels, &expanded_pixels), "indexed differs");
+        assert!(same(&viewed_pixels, &expanded_pixels), "view differs");
+        let bad = [Transform3D::translation([f32::NAN, 0., 0.])];
+        let invalid = Composition {
+            clear: [0; 4],
+            camera,
+            layers: [Layer::IndexedWorld(&mesh, &bad, None)],
+        };
+        assert_eq!(
+            gpu.render_pixels(&invalid).err(),
+            Some(Error::InvalidGeometry)
+        );
+        Ok(())
+    })
+}
+
+/// Custom-view and indexed layers force fresh command recording on
+/// Vulkan. Cycling back to a plain layer with the same vertex count
+/// and camera, or to an empty layer, must not replay the recorded
+/// custom commands on any swapchain image. Every phase renders six
+/// frames so each image is warmed before the transition.
+#[cfg(feature = "mesh3d")]
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn custom_view_transitions_do_not_reuse_recorded_commands() -> DrawResult {
+    use crate::linux::Event;
+    use crate::{Batch, Camera, Composition, Layer, Mesh, Transform3D};
+    Connection::with_window(c"Custom transitions", [320, 240], |window| {
+        let gpu = Gpu::open(window)?;
+        #[cfg(feature = "vulkan")]
+        let mut gpu = gpu;
+        let same = |a: &[u8], b: &[u8]| {
+            a.as_chunks::<4>()
+                .0
+                .iter()
+                .zip(b.as_chunks::<4>().0)
+                .all(|(p, q)| {
+                    p[..3]
+                        .iter()
+                        .zip(&q[..3])
+                        .all(|(&x, &y)| x.abs_diff(y) <= 1)
+                })
+        };
+        let vertex = |p: [f32; 3]| Vertex::new(p, [255, 0, 0, 255]);
+        let mut triangle = Batch::default();
+        triangle.triangle([
+            vertex([-1., -1., 0.]),
+            vertex([1., -1., 0.]),
+            vertex([0., 1., 0.]),
+        ])?;
+        triangle.retain();
+        let empty = Batch::default();
+        let camera = Camera {
+            distance: 6.,
+            pitch_degrees: 18.,
+        };
+        let clear = [9, 16, 33, 255];
+        let plain = Composition {
+            clear,
+            camera,
+            layers: [Layer::World(&triangle)],
+        };
+        let shifted = camera.view() * Transform3D::translation([-1.5, 0., 0.]);
+        let custom = Composition {
+            clear,
+            camera,
+            layers: [Layer::WorldView(&triangle, &shifted)],
+        };
+        let flat_empty = Composition {
+            clear,
+            camera,
+            layers: [Layer::Flat(&empty)],
+        };
+
+        let mesh_vertices = [
+            vertex([0.8, 0., 0.]),
+            vertex([-0.8, 0., 0.]),
+            vertex([0., 0.8, 0.]),
+            vertex([0., -0.8, 0.]),
+            vertex([0., 0., 0.8]),
+            vertex([0., 0., -0.8]),
+        ];
+        let mesh_indices = [
+            4, 0, 2, 4, 2, 1, 4, 1, 3, 4, 3, 0, 5, 2, 0, 5, 1, 2, 5, 3, 1, 5, 0, 3,
+        ];
+        let mesh = Mesh::new(&mesh_vertices, &mesh_indices)?;
+        let instances = [Transform3D::IDENTITY];
+        let indexed = Composition {
+            clear,
+            camera,
+            layers: [Layer::IndexedWorld(&mesh, &instances, None)],
+        };
+        let uninstanced = Composition {
+            clear,
+            camera,
+            layers: [Layer::IndexedWorld(&mesh, &[], None)],
+        };
+
+        macro_rules! render {
+            ($gpu:expr, $scene:expr) => {{
+                window.request_frame()?;
+                let pixels = $gpu.render_pixels($scene)?;
+                assert!(matches!(window.wait()?, Event::Redraw { .. }));
+                pixels
+            }};
+        }
+
+        // Warm every image with the plain layer, then the custom one.
+        let mut expected_plain = Vec::new();
+        for _ in 0..6 {
+            expected_plain = render!(gpu, &plain);
+        }
+        let mut custom_pixels = Vec::new();
+        for _ in 0..6 {
+            custom_pixels = render!(gpu, &custom);
+        }
+        assert!(!same(&custom_pixels, &expected_plain), "views must differ");
+        // Back to plain with the same count and camera.
+        for _ in 0..6 {
+            let pixels = render!(gpu, &plain);
+            assert!(same(&pixels, &expected_plain), "stale custom commands");
+        }
+
+        let expected_empty = render!(gpu, &flat_empty);
+        for _ in 0..6 {
+            render!(gpu, &indexed);
+        }
+        // Indexed drawing replaced by an empty flat layer.
+        for _ in 0..6 {
+            let pixels = render!(gpu, &flat_empty);
+            assert!(same(&pixels, &expected_empty), "stale indexed commands");
+        }
+        for _ in 0..6 {
+            render!(gpu, &indexed);
+        }
+        // Indexed drawing with no instances left.
+        for _ in 0..6 {
+            let pixels = render!(gpu, &uninstanced);
+            assert!(same(&pixels, &expected_empty), "stale instance commands");
+        }
+        Ok(())
+    })
+}
+
+/// Indexed geometry under an explicit view renders like the same
+/// geometry expanded into a batch under that view, in the same
+/// frame as layers using other views.
+#[cfg(feature = "mesh3d")]
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn indexed_world_with_explicit_view_matches_expanded() -> DrawResult {
+    use crate::{Batch, Camera, Composition, Layer, Mesh, Transform3D};
+    Connection::with_window(c"Mixed views", [320, 240], |window| {
+        let gpu = Gpu::open(window)?;
+        #[cfg(feature = "vulkan")]
+        let mut gpu = gpu;
+        let vertex = |p: [f32; 3], c: [u8; 4]| Vertex::new(p, c);
+        let vertices = [
+            vertex([1., 0., 0.], [255, 0, 0, 255]),
+            vertex([-1., 0., 0.], [0, 255, 0, 255]),
+            vertex([0., 1., 0.], [0, 0, 255, 255]),
+            vertex([0., -1., 0.], [255, 255, 0, 255]),
+            vertex([0., 0., 1.], [0, 255, 255, 255]),
+            vertex([0., 0., -1.], [255, 0, 255, 255]),
+        ];
+        let indices = [
+            4, 0, 2, 4, 2, 1, 4, 1, 3, 4, 3, 0, 5, 2, 0, 5, 1, 2, 5, 3, 1, 5, 0, 3,
+        ];
+        let mesh = Mesh::new(&vertices, &indices)?;
+        let instances = [
+            Transform3D::translation([-0.5, 0., 0.]) * Transform3D::scale([1.3; 3]),
+            Transform3D::translation([0.6, 0.2, 0.9])
+                * Transform3D::rotation_y(0.7)
+                * Transform3D::scale([0.9; 3]),
+        ];
+        let mut expanded_batch = Batch::default();
+        expanded_batch.mesh_instances(&mesh, &instances)?;
+        let camera = Camera {
+            distance: 6.,
+            pitch_degrees: 18.,
+        };
+        let rig = Transform3D::look_at([2.5, 1.5, 6.], [0., 0., 0.], [0., 1., 0.])?;
+        let mixed = Composition {
+            clear: [9, 16, 33, 255],
+            camera,
+            layers: [
+                Layer::WorldView(&expanded_batch, &rig),
+                Layer::IndexedWorld(&mesh, &instances, Some(&rig)),
+                Layer::IndexedWorld(&mesh, &instances, None),
+            ],
+        };
+        let expected_mixed = Composition {
+            clear: [9, 16, 33, 255],
+            camera,
+            layers: [
+                Layer::WorldView(&expanded_batch, &rig),
+                Layer::WorldView(&expanded_batch, &rig),
+                Layer::World(&expanded_batch),
+            ],
+        };
+        window.request_frame()?;
+        let mixed_pixels = gpu.render_pixels(&mixed)?;
+        assert_eq!(
+            DRAWS.take(),
+            (1 + 2 * instances.len(), 3 * instances.len() * indices.len())
+        );
+        // One vertex buffer switch to the mesh buffer, one pipeline
+        // bind for the whole recording, one push per custom draw.
+        #[cfg(feature = "vulkan")]
+        assert_eq!(BINDS.take(), [2, 1, 5]);
+        window.request_frame()?;
+        let expected_pixels = gpu.render_pixels(&expected_mixed)?;
+        let same = mixed_pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected_pixels.as_chunks::<4>().0)
+            .all(|(p, q)| {
+                p[..3]
+                    .iter()
+                    .zip(&q[..3])
+                    .all(|(&x, &y)| x.abs_diff(y) <= 1)
+            });
+        assert!(same, "mixed views differ");
+        Ok(())
+    })
+}

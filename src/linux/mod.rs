@@ -135,6 +135,34 @@ fn texture_loss(error: crate::Error) -> bool {
     matches!(error, crate::Error::DeviceLost | crate::Error::SurfaceLost)
 }
 
+/// Validate explicit views and instance transforms for layers that
+/// would draw. Both backends call this before clearing, so a bad
+/// transform fails before any layer is submitted.
+#[cfg(feature = "mesh3d")]
+pub(super) fn validate_mesh_layers<const N: usize>(
+    scene: &crate::Composition<'_, N>,
+) -> DrawResult {
+    for layer in &scene.layers {
+        match layer {
+            crate::Layer::WorldView(batch, view) if !batch.vertices().is_empty() => {
+                view.validate().map_err(|_| crate::Error::InvalidCamera)?;
+            }
+            crate::Layer::IndexedWorld(mesh, instances, view)
+                if !instances.is_empty() && !mesh.indices().is_empty() =>
+            {
+                if let Some(view) = view {
+                    view.validate().map_err(|_| crate::Error::InvalidCamera)?;
+                }
+                for instance in *instances {
+                    instance.validate()?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl<const N: usize> Renderer<'_, N> {
     /// Backend name for this session. Returns `unknown` after the
     /// session has ended.

@@ -20,6 +20,7 @@ vulkan-probe = []
 textures = ["wayland"]
 vector-font = ["textures"]
 vector = []
+mesh3d = []
 
 [[example]]
 name = "prism"
@@ -42,6 +43,10 @@ required-features = ["wayland", "input", "text"]
 [[example]]
 name = "textures"
 required-features = ["wayland", "textures"]
+
+[[example]]
+name = "mesh"
+required-features = ["wayland", "mesh3d"]
 
 [[example]]
 name = "rotate"

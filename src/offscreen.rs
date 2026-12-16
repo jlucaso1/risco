@@ -176,6 +176,15 @@ impl Offscreen {
                 Layer::Flat(_) | Layer::Empty => {}
                 Layer::World(batch) if batch.vertices().is_empty() => {}
                 Layer::World(_) => return Err(Error::UnsupportedLayer),
+                #[cfg(feature = "mesh3d")]
+                Layer::WorldView(batch, _) if batch.vertices().is_empty() => {}
+                #[cfg(feature = "mesh3d")]
+                Layer::WorldView(_, _) => return Err(Error::UnsupportedLayer),
+                #[cfg(feature = "mesh3d")]
+                Layer::IndexedWorld(mesh, instances, _)
+                    if instances.is_empty() || mesh.indices().is_empty() => {}
+                #[cfg(feature = "mesh3d")]
+                Layer::IndexedWorld(_, _, _) => return Err(Error::UnsupportedLayer),
                 #[cfg(feature = "textures")]
                 Layer::TexturedFlat(batch) | Layer::TexturedWorld(batch) => {
                     if !batch.vertices().is_empty() {

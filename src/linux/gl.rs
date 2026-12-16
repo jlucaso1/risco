@@ -52,6 +52,14 @@ unsafe extern "C" {
     fn glVertexPointer(size: i32, kind: u32, stride: i32, ptr: *const c_void);
     fn glColorPointer(size: i32, kind: u32, stride: i32, ptr: *const c_void);
     fn glDrawArrays(mode: u32, first: i32, count: i32);
+    #[cfg(feature = "mesh3d")]
+    fn glDrawElements(mode: u32, count: i32, kind: u32, indices: *const c_void);
+    #[cfg(feature = "mesh3d")]
+    fn glMultMatrixf(matrix: *const f32);
+    #[cfg(feature = "mesh3d")]
+    fn glPushMatrix();
+    #[cfg(feature = "mesh3d")]
+    fn glPopMatrix();
     fn glMatrixMode(mode: u32);
     fn glLoadIdentity();
     fn glOrtho(l: f64, r: f64, b: f64, t: f64, n: f64, f: f64);
@@ -123,6 +131,8 @@ const COLOR_BUFFER_BIT: u32 = 0x4000;
 const DEPTH_BUFFER_BIT: u32 = 0x0100;
 const FLOAT: u32 = 0x1406;
 const UNSIGNED_BYTE: u32 = 0x1401;
+#[cfg(feature = "mesh3d")]
+const UNSIGNED_INT: u32 = 0x1405;
 const TRIANGLES: u32 = 4;
 const EGL_BAD_SURFACE: i32 = 0x300d;
 const EGL_CONTEXT_LOST: i32 = 0x300e;
@@ -167,6 +177,12 @@ struct GlTexture {
     revision: u64,
     name: u32,
     alive: bool,
+}
+
+enum View {
+    Camera(crate::Camera),
+    #[cfg(feature = "mesh3d")]
+    Explicit(crate::Transform3D),
 }
 
 pub(super) struct Gpu<'a> {
@@ -355,6 +371,8 @@ impl<'a> Gpu<'a> {
             }
             #[cfg(feature = "textures")]
             self.validate(scene)?;
+            #[cfg(feature = "mesh3d")]
+            super::validate_mesh_layers(scene)?;
             let [r, g, b, a] = crate::premultiplied(scene.clear);
             glClearColor(r, g, b, a);
 
@@ -366,13 +384,31 @@ impl<'a> Gpu<'a> {
                     #[cfg(feature = "textures")]
                     Layer::TexturedFlat(batch) => self.submit_textured(batch)?,
                     Layer::World(batch) if !batch.vertices().is_empty() => {
-                        self.world_pass(scene, w, h, |_| submit(batch))?
+                        self.world_pass(View::Camera(scene.camera), w, h, |_| submit(batch))?
+                    }
+                    #[cfg(feature = "mesh3d")]
+                    Layer::WorldView(batch, view) if !batch.vertices().is_empty() => {
+                        self.world_pass(View::Explicit(*view), w, h, |_| submit(batch))?
+                    }
+                    #[cfg(feature = "mesh3d")]
+                    Layer::IndexedWorld(mesh, instances, view)
+                        if !instances.is_empty() && !mesh.indices().is_empty() =>
+                    {
+                        let view = view
+                            .copied()
+                            .map_or(View::Camera(scene.camera), View::Explicit);
+                        self.world_pass(view, w, h, |_| submit_indexed(mesh, instances))?
                     }
                     #[cfg(feature = "textures")]
-                    Layer::TexturedWorld(batch) if !batch.vertices().is_empty() => {
-                        self.world_pass(scene, w, h, |gpu| gpu.submit_textured(batch))?
-                    }
+                    Layer::TexturedWorld(batch) if !batch.vertices().is_empty() => self
+                        .world_pass(View::Camera(scene.camera), w, h, |gpu| {
+                            gpu.submit_textured(batch)
+                        })?,
                     Layer::World(_) => {}
+                    #[cfg(feature = "mesh3d")]
+                    Layer::WorldView(_, _) => {}
+                    #[cfg(feature = "mesh3d")]
+                    Layer::IndexedWorld(_, _, _) => {}
                     #[cfg(feature = "textures")]
                     Layer::TexturedWorld(_) => {}
                 }
@@ -398,14 +434,18 @@ impl<'a> Gpu<'a> {
         Ok(())
     }
 
-    fn world_pass<const N: usize>(
+    fn world_pass(
         &self,
-        scene: &Composition<'_, N>,
+        view: View,
         w: i32,
         h: i32,
         draw: impl FnOnce(&Self) -> DrawResult,
     ) -> DrawResult {
-        scene.camera.validate()?;
+        match view {
+            View::Camera(camera) => camera.validate()?,
+            #[cfg(feature = "mesh3d")]
+            View::Explicit(_) => {}
+        }
         // SAFETY: The context is current. The world state is fully
         // restored before the draw result propagates.
         unsafe {
@@ -424,8 +464,14 @@ impl<'a> Gpu<'a> {
                 super::FAR,
             );
             glMatrixMode(MODELVIEW);
-            glTranslatef(0., 0., -scene.camera.distance);
-            glRotatef(scene.camera.pitch_degrees, 1., 0., 0.);
+            match view {
+                #[cfg(feature = "mesh3d")]
+                View::Explicit(matrix) => glMultMatrixf(matrix.to_array().as_ptr()),
+                View::Camera(camera) => {
+                    glTranslatef(0., 0., -camera.distance);
+                    glRotatef(camera.pitch_degrees, 1., 0., 0.);
+                }
+            }
             let result = draw(self);
             glLoadIdentity();
             orthographic(w, h);
@@ -719,6 +765,41 @@ unsafe fn orthographic(w: i32, h: i32) {
         glLoadIdentity();
         glOrtho(0., w as f64, h as f64, 0., -1., 1.);
     }
+}
+
+#[cfg(feature = "mesh3d")]
+#[inline(never)]
+unsafe fn submit_indexed(mesh: &crate::Mesh, instances: &[crate::Transform3D]) -> DrawResult {
+    let vertices = mesh.vertices();
+    let indices = mesh.indices();
+    let count = i32::try_from(indices.len()).map_err(|_| Error::CapacityOverflow)?;
+    let stride = size_of::<Vertex>() as i32;
+    // SAFETY: Both client arrays and the index array borrow checked
+    // mesh storage through this call. Every instance transform was
+    // validated before the clear, and the matrix stack returns to
+    // its entry depth after each instance.
+    unsafe {
+        glVertexPointer(3, FLOAT, stride, vertices.as_ptr().cast());
+        glColorPointer(
+            4,
+            UNSIGNED_BYTE,
+            stride,
+            vertices
+                .as_ptr()
+                .byte_add(std::mem::offset_of!(Vertex, color))
+                .cast(),
+        );
+        for instance in instances {
+            let matrix = instance.to_array();
+            glPushMatrix();
+            glMultMatrixf(matrix.as_ptr());
+            #[cfg(test)]
+            super::checks::draw(indices.len());
+            glDrawElements(TRIANGLES, count, UNSIGNED_INT, indices.as_ptr().cast());
+            glPopMatrix();
+        }
+    }
+    Ok(())
 }
 
 #[inline(never)]
