@@ -19,18 +19,10 @@ struct DrawKey<const N: usize> {
     world: [bool; N],
     #[cfg(feature = "textures")]
     tex_counts: [u32; N],
+    #[cfg(feature = "textures")]
+    tex_chunks: [(u64, u64); N],
     clear: Color,
     camera: [u32; 2],
-}
-
-#[cfg(feature = "textures")]
-#[derive(PartialEq, Clone, Copy)]
-struct ChunkSig {
-    layer: u32,
-    first: u32,
-    count: u32,
-    slot: u32,
-    generation: u32,
 }
 
 #[cfg(feature = "textures")]
@@ -41,22 +33,6 @@ struct TexSlot {
     offset: u32,
     len: u32,
     uploaded: bool,
-}
-
-#[cfg(feature = "textures")]
-fn chunk_signatures<'a, const N: usize>(
-    scene: &'a Composition<'_, N>,
-) -> impl Iterator<Item = ChunkSig> + 'a {
-    scene.layers.iter().enumerate().flat_map(|(layer, entry)| {
-        let chunks = entry.textured().map_or(&[][..], |batch| batch.chunks());
-        chunks.iter().map(move |chunk| ChunkSig {
-            layer: layer as u32,
-            first: chunk.first,
-            count: chunk.count,
-            slot: chunk.texture.slot(),
-            generation: chunk.texture.generation(),
-        })
-    })
 }
 
 #[derive(Default)]
@@ -471,8 +447,6 @@ pub(super) struct Frame<const N: usize> {
     tex_upload: Buffer,
     #[cfg(feature = "textures")]
     tex_uploaded: [TexSlot; N],
-    #[cfg(feature = "textures")]
-    recorded_chunks: Vec<ChunkSig>,
     #[cfg(test)]
     pub readback: Buffer,
     #[cfg(test)]
@@ -547,8 +521,6 @@ impl<const N: usize> Frame<N> {
             tex_upload: buffers.tex_upload,
             #[cfg(feature = "textures")]
             tex_uploaded: buffers.tex_uploaded,
-            #[cfg(feature = "textures")]
-            recorded_chunks: Vec::new(),
             #[cfg(test)]
             readback: buffers.readback,
             #[cfg(test)]
@@ -889,12 +861,13 @@ impl<const N: usize> Frame<N> {
             },
             #[cfg(feature = "textures")]
             tex_counts: tex_counts.map(|n| n as u32),
+            #[cfg(feature = "textures")]
+            tex_chunks: scene.layers.map(|layer| {
+                layer
+                    .textured()
+                    .map_or((0, 0), |batch| (batch.id(), batch.chunk_epoch()))
+            }),
         };
-        #[cfg(feature = "textures")]
-        let chunks_changed = !chunk_signatures(scene).eq(self.recorded_chunks.iter().copied());
-        #[cfg(feature = "textures")]
-        let record_needed = self.recorded != Some(key) || chunks_changed;
-        #[cfg(not(feature = "textures"))]
         let record_needed = self.recorded != Some(key);
         // Only pushed matrices are baked into commands. Instanced draws
         // read fresh matrices from this image's mapping on every submission.
@@ -914,22 +887,6 @@ impl<const N: usize> Frame<N> {
         let custom = false;
         let record_needed = record_needed || custom;
         if record_needed {
-            #[cfg(feature = "textures")]
-            if chunks_changed {
-                // Reserve before recording so the signature rebuild below
-                // cannot allocate infallibly after commands were written
-                // against a stale signature.
-                let count: usize = scene
-                    .layers
-                    .iter()
-                    .map(|l| l.textured().map_or(0, |b| b.chunks().len()))
-                    .sum();
-                if self.recorded_chunks.capacity() < count {
-                    self.recorded_chunks
-                        .try_reserve_exact(count - self.recorded_chunks.len())
-                        .map_err(|_| Error::OutOfMemory)?;
-                }
-            }
             #[cfg(test)]
             crate::platform::checks::profile::profile_end(
                 crate::platform::checks::profile::Phase::Prepare,
@@ -951,11 +908,6 @@ impl<const N: usize> Frame<N> {
                 crate::platform::checks::profile::Phase::Record,
             );
             self.recorded = (!custom).then_some(key);
-            #[cfg(feature = "textures")]
-            if chunks_changed {
-                self.recorded_chunks.clear();
-                self.recorded_chunks.extend(chunk_signatures(scene));
-            }
         }
         #[cfg(test)]
         if !record_needed {

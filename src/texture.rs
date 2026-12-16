@@ -399,6 +399,7 @@ pub struct TexturedBatch {
     vertices: Vec<TexturedVertex>,
     chunks: Vec<Chunk>,
     revision: u64,
+    chunk_epoch: u64,
     id: u64,
 }
 
@@ -472,6 +473,7 @@ impl TexturedBatch {
                 count: vertices.len() as u32,
             });
         }
+        self.chunk_epoch = self.chunk_epoch.wrapping_add(1);
         self.touch();
         Ok(())
     }
@@ -516,6 +518,11 @@ impl TexturedBatch {
 
     pub(crate) fn chunks(&self) -> &[Chunk] {
         &self.chunks
+    }
+
+    #[cfg(feature = "window")]
+    pub(crate) fn chunk_epoch(&self) -> u64 {
+        self.chunk_epoch
     }
 
     // Only the Vulkan backend compares these.
@@ -563,6 +570,7 @@ impl TexturedBatch {
                 break;
             }
         }
+        self.chunk_epoch = self.chunk_epoch.wrapping_add(1);
         self.touch();
     }
 
@@ -571,6 +579,7 @@ impl TexturedBatch {
         if !self.vertices.is_empty() {
             self.chunks.clear();
             self.vertices.clear();
+            self.chunk_epoch = self.chunk_epoch.wrapping_add(1);
             self.touch();
         }
     }
