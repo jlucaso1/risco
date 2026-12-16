@@ -1,0 +1,47 @@
+# Vulkan scale benchmark
+
+This benchmark asks where the two-range retained upload history in `src/linux/vulkan/frame.rs` stops paying off as object counts grow. It is an ignored test in the private `frame::scale` submodule, and it also checks an environment switch before doing any work. Normal test runs and the ignored GPU checks skip it. It needs no display and no GPU.
+
+## Run
+
+Run the release benchmark from the repository root.
+
+```sh
+mkdir -p target
+env RISCO_SCALE_BENCH=1 forge test --locked --release --features vulkan --lib linux::vulkan::frame::scale::scale_benchmark -- --ignored --nocapture --test-threads=1 > target/scale-output.txt
+grep -E '^(sweep|equal,|objects,)' target/scale-output.txt > target/scale.csv
+```
+
+Without `RISCO_SCALE_BENCH=1` the test returns at once and prints nothing, so the usual `--lib -- --ignored` GPU pass does not run it. The sweeps are fixed constants in the test. Every upload, the initial seed writes included, is checked against a full copy of its batch outside the timed windows, on the same live buffers that the timed cycles write. There is no separate replay.
+
+## What it measures
+
+Each scenario retains its batches, uploads them once to every simulated image, then repeats edit and write cycles. One simulated image receives each cycle in rotation, so an image writes several edit cycles after its previous write.
+
+| Pattern | Edits per cycle |
+|---|---|
+| `idle` | None |
+| `moving` | The first 6 vertices of every batch |
+| `distant2` | The first 3 and last 3 vertices of every batch |
+| `distant3` | The first, middle and last 3 vertices of every batch |
+| `overlapping` | Ranges 0..9 and 6..15 of every batch |
+| `three_rects` | Three fixed 6-vertex rectangles at global positions 0, the midpoint and the end of the whole vertex stream |
+| `fullmark` | One vertex through `vertices_mut()` in every batch |
+
+The equal sweep holds the total at 49,152 vertices and splits it across 1, 2, 4, 8, 16, 64, 256 and 1024 batches. The object sweep fixes 48 vertices per batch and grows the count to 8192 objects, which caps the simulated destinations at about 31 MB.
+
+Output columns are build and upload nanoseconds per cycle (medians over five measured rounds after one warmup round, excluding the full-copy checks between cycles), copied bytes per cycle, full uploads per cycle, copy writes per cycle, measured peak live bytes, measured setup allocations, calculated workload bytes and destination bytes.
+
+## Simulated work versus driver work
+
+The write loop calls the production `Upload::write` with heap destinations. The timings cover edit marking, slot checks and the copies into those heap buffers, plus the test-only upload counter. They do not cover the fence wait in `Frame::prepare`, writes to mapped Vulkan memory, command recording, queue submission or GPU execution. Read the byte counts as exact for this decision logic, and read the times as the CPU copy loop only.
+
+Allocation numbers come from a counting global allocator in the test module. It is active only during each scenario setup window, on the single test thread the documented command uses, and it records allocation calls and requested bytes. `peak_live_bytes_measured` is the highest requested live total seen in that window. It includes the batch outer vector and the slot vector, so it sits above the calculated workload. `workload_bytes_calculated` is a plain formula, total vertex bytes plus destination bytes, reported as calculated rather than measured.
+
+The harness drives one `Upload` slot per batch per image directly. It does not build a production composition, so production costs outside `Upload::write`, such as layer counting and possible command recording in `Frame::prepare`, are absent.
+
+## Reading the results
+
+The three fixed edits cover 288 bytes. With a single batch, the third edit evicts history and the next image needs all 786,432 bytes. With two or more batches in this sweep, no batch receives more than two distinct ranges. Each image needs only 288 bytes. Compare those rows with `idle` at the same batch count to see how much time goes into walking slots.
+
+In `distant3`, every batch gets three edits, so splitting the scene cannot save any copies. More layers can also increase draw count. Run the `sparse_grid` GPU test for a separate check of the pixels, recorded draws and bytes written to mapped buffers.

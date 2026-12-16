@@ -338,6 +338,9 @@ impl<const N: usize> Drop for Frame<N> {
 }
 
 #[cfg(test)]
+mod scale;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -451,5 +454,223 @@ mod tests {
         assert_eq!(unsafe { memory[1].assume_init() }.position[0], 2.);
         assert_eq!(unsafe { memory[9].assume_init() }.color, [3; 4]);
         Ok(())
+    }
+
+    fn sentinel() -> Vertex {
+        Vertex::new([-999., -999., -999.], [0xEE; 4])
+    }
+
+    fn paint(batch: &mut Batch, range: std::ops::Range<usize>, seed: u32) {
+        for (i, v) in batch.edit(range.clone()).unwrap().iter_mut().enumerate() {
+            let n = seed.wrapping_add(i as u32);
+            *v = Vertex::new(
+                [n as f32, range.start as f32, 0.],
+                [n as u8, (n >> 8) as u8, 7, 255],
+            );
+        }
+    }
+
+    fn retained_batch(triangles: usize, seed: u32) -> Batch {
+        let mut batch = Batch::default();
+        let mut faces = Vec::with_capacity(triangles);
+        for t in 0..triangles {
+            let mut face = [Vertex::default(); 3];
+            for (k, v) in face.iter_mut().enumerate() {
+                let i = (t * 3 + k) as u32;
+                let n = seed.wrapping_add(i);
+                *v = Vertex::new([n as f32, i as f32, 0.], [n as u8, (n >> 8) as u8, 3, 255]);
+            }
+            faces.push(face);
+        }
+        batch.triangles(&faces).unwrap();
+        batch.retain();
+        batch
+    }
+
+    // SAFETY: Every destination here comes from blank_dst, which initializes
+    // each element with the sentinel vertex, and Upload::write only replaces
+    // whole vertices. Reading a vertex back therefore never touches
+    // uninitialized memory.
+    pub(super) fn assert_matches(
+        dst: &[MaybeUninit<Vertex>],
+        offset: usize,
+        batch: &Batch,
+        step: u32,
+        slot: u32,
+    ) {
+        for (i, v) in batch.vertices().iter().enumerate() {
+            assert_eq!(
+                unsafe { dst[offset + i].assume_init_ref() },
+                v,
+                "step {step} slot {slot} vertex {i}"
+            );
+        }
+    }
+
+    pub(super) fn blank_dst(len: usize) -> Vec<MaybeUninit<Vertex>> {
+        vec![MaybeUninit::new(sentinel()); len]
+    }
+
+    #[test]
+    fn offset_replacement_and_non_retained_writes_force_full_copy() {
+        use crate::linux::checks::take_upload;
+        let mut a = retained_batch(4, 5000);
+        let b = retained_batch(4, 9000);
+        let mut slot = Upload::default();
+        let mut dst = blank_dst(24);
+        slot.write(&mut dst, 0, &a);
+        assert_eq!(take_upload(), 12 * 16);
+        assert_matches(&dst, 0, &a, 0, 0);
+        // A new offset invalidates the cached region but leaves the prefix alone.
+        slot.write(&mut dst, 6, &a);
+        assert_eq!(take_upload(), 12 * 16);
+        for (i, v) in a.vertices()[..6].iter().enumerate() {
+            assert_eq!(unsafe { dst[i].assume_init_ref() }, v, "prefix vertex {i}");
+        }
+        assert_matches(&dst[6..], 0, &a, 0, 0);
+        // A different retained batch at the same offset has a different key.
+        slot.write(&mut dst, 6, &b);
+        assert_eq!(take_upload(), 12 * 16);
+        assert_matches(&dst[6..], 0, &b, 0, 0);
+        slot.write(&mut dst, 6, &a);
+        assert_eq!(take_upload(), 12 * 16);
+        assert_matches(&dst[6..], 0, &a, 0, 0);
+        // Appending ends retention, so every write copies the whole batch.
+        a.triangle([Vertex::new([42., 0., 0.], [1; 4]); 3]).unwrap();
+        let mut grown = blank_dst(15);
+        slot.write(&mut grown, 0, &a);
+        assert_eq!(take_upload(), 15 * 16);
+        assert_matches(&grown, 0, &a, 0, 0);
+    }
+
+    #[test]
+    fn truncation_refill_and_saturation_match_full_copy() {
+        use crate::{Rect, linux::checks::take_upload};
+        // Truncation above every tracked handle keeps the key, so the revision
+        // floor is what forces the full copy after a same-length refill.
+        let mut batch = retained_batch(4, 20000);
+        let mut slot = Upload::default();
+        let mut dst = blank_dst(12);
+        slot.write(&mut dst, 0, &batch);
+        take_upload();
+        batch.truncate_triangles(2);
+        batch
+            .triangles(&[[Vertex::new([77., 0., 0.], [9; 4]); 3]; 2])
+            .unwrap();
+        batch.retain();
+        slot.write(&mut dst, 0, &batch);
+        assert_eq!(take_upload(), 12 * 16);
+        assert_matches(&dst, 0, &batch, 0, 0);
+
+        // Truncation through a tracked rectangle also replaces the key.
+        let mut tracked = Batch::default();
+        tracked
+            .canvas()
+            .track_rect(Rect::new(0., 0., 1., 1.), [1; 4])
+            .unwrap();
+        tracked.rect(2., 0., 1., 1., [2; 4]).unwrap();
+        tracked.retain();
+        let mut slot = Upload::default();
+        let mut dst = blank_dst(12);
+        slot.write(&mut dst, 0, &tracked);
+        take_upload();
+        tracked.truncate_triangles(1);
+        tracked.rect(5., 5., 1., 1., [3; 4]).unwrap();
+        tracked
+            .triangle([Vertex::new([6., 5., 0.], [4; 4]); 3])
+            .unwrap();
+        tracked.retain();
+        slot.write(&mut dst, 0, &tracked);
+        assert_eq!(take_upload(), 12 * 16);
+        assert_matches(&dst, 0, &tracked, 0, 0);
+
+        // At the revision ceiling the key stops matching and every write is full.
+        // Rebuilding the batch resets the revision and partial edits resume.
+        let mut batch = retained_batch(4, 30000);
+        let mut slot = Upload::default();
+        let mut dst = blank_dst(12);
+        slot.write(&mut dst, 0, &batch);
+        take_upload();
+        batch.upload.version = u32::MAX - 1;
+        paint(&mut batch, 3..6, 31000);
+        paint(&mut batch, 3..6, 31001);
+        slot.write(&mut dst, 0, &batch);
+        assert_eq!(take_upload(), 12 * 16);
+        assert_matches(&dst, 0, &batch, 0, 0);
+        batch.clear();
+        batch
+            .triangles(&[[Vertex::new([88., 0., 0.], [5; 4]); 3]; 4])
+            .unwrap();
+        batch.retain();
+        slot.write(&mut dst, 0, &batch);
+        assert_eq!(take_upload(), 12 * 16);
+        assert_matches(&dst, 0, &batch, 0, 0);
+        paint(&mut batch, 0..3, 32000);
+        slot.write(&mut dst, 0, &batch);
+        assert_eq!(take_upload(), 3 * 16);
+        assert_matches(&dst, 0, &batch, 0, 0);
+
+        // An empty batch writes nothing and leaves the destination untouched.
+        let empty = Batch::default();
+        let mut dst = blank_dst(4);
+        Upload::default().write(&mut dst, 2, &empty);
+        assert_eq!(take_upload(), 0);
+        assert_eq!(unsafe { dst[2].assume_init_ref() }, &sentinel());
+    }
+
+    #[test]
+    fn shuffled_history_matches_full_copy_oracle() {
+        use crate::linux::checks::take_upload;
+        let mut slots: [Upload; 5] = Default::default();
+        let mut dsts: [Vec<MaybeUninit<Vertex>>; 5] = std::array::from_fn(|_| blank_dst(192));
+        let mut batches: [Batch; 3] = Default::default();
+        let mut seed = 42u64;
+        let mut pick = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as usize % n
+        };
+        let (mut full, mut partial, mut empty) = (0usize, 0usize, 0usize);
+        for i in 0..50_000u32 {
+            let b = &mut batches[pick(3)];
+            if b.vertices().is_empty() || pick(80) == 0 {
+                b.clear();
+                b.triangles(&[[Vertex::default(); 3]; 48]).unwrap();
+                b.retain();
+            }
+            let edge = b.mark().unwrap();
+            for j in 0..=pick(6) {
+                let start = pick(144);
+                let end = start + pick(145 - start);
+                for v in b.edit(start..end).unwrap() {
+                    v.position = [i as f32, j as f32, 0.];
+                }
+            }
+            if pick(16) == 0 {
+                b.triangle([Vertex::default(); 3]).unwrap();
+                b.retain();
+                b.rewind(edge).unwrap();
+                b.retain();
+            }
+            if pick(600) == 0 {
+                b.upload.version = u32::MAX - 1;
+            }
+            let index = pick(5);
+            let offset = if pick(12) == 0 { pick(48) } else { 0 };
+            let len = b.vertices().len();
+            slots[index].write(&mut dsts[index], offset, b);
+            let copied = take_upload();
+            if len == 0 || copied == 0 {
+                empty += 1;
+            } else if copied == len * 16 {
+                full += 1;
+            } else {
+                partial += 1;
+            }
+            assert_matches(&dsts[index], offset, b, i, index as u32);
+        }
+        assert!(
+            full > 0 && partial > 0 && empty > 0,
+            "full {full} partial {partial} empty {empty}"
+        );
     }
 }
