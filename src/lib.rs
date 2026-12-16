@@ -355,6 +355,23 @@ impl Batch {
         }
     }
 
+    /// Identity of the retained contents for opacity caching: the
+    /// unique batch key, the upload journal version and the vertex
+    /// count. Present only while the batch is retained at its
+    /// retained length, when every content change has journaled a
+    /// version bump. At the version ceiling the stamp disappears so
+    /// callers rescan instead of trusting a saturated counter.
+    #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+    pub(crate) fn retain_stamp(&self) -> Option<(NonZeroUsize, u32, u32)> {
+        let version = self.upload.version_now();
+        if self.retained() && version != u32::MAX {
+            let len = u32::try_from(self.vertices.len()).ok()?;
+            Some((self.key?, version, len))
+        } else {
+            None
+        }
+    }
+
     #[inline]
     fn retained(&self) -> bool {
         self.retained
