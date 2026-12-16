@@ -42,7 +42,10 @@ fn sparse_grid() -> DrawResult {
                 }
                 window.request_frame()?;
                 let pixels = renderer.gpu.render_pixels(&Composition::<64> {
-                    camera: Camera::default(),
+                    camera: Camera {
+                        pitch_degrees: f32::from(frame),
+                        ..Camera::default()
+                    },
                     clear: [0, 0, 0, 255],
                     layers: std::array::from_fn(|i| {
                         batches.get(i).map_or(Layer::Empty, Layer::Flat)

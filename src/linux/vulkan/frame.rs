@@ -257,6 +257,7 @@ impl<const N: usize> Frame<N> {
         pipes: &Pipelines,
         extent: vk::Extent2D,
         scene: &Composition<'_, N>,
+        uses_world: bool,
         #[cfg(feature = "textures")] textures: &TextureStore,
     ) -> Result<()> {
         self.wait()?;
@@ -366,10 +367,14 @@ impl<const N: usize> Frame<N> {
                 _ => false,
             }),
             clear: scene.clear,
-            camera: [
-                scene.camera.distance.to_bits(),
-                scene.camera.pitch_degrees.to_bits(),
-            ],
+            camera: if uses_world {
+                [
+                    scene.camera.distance.to_bits(),
+                    scene.camera.pitch_degrees.to_bits(),
+                ]
+            } else {
+                [0; 2]
+            },
             #[cfg(feature = "textures")]
             tex_counts: tex_counts.map(|n| n as u32),
         };

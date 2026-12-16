@@ -66,12 +66,13 @@ impl<'a, const N: usize> Gpu<'a, N> {
     }
 
     pub fn render(&mut self, scene: &Composition<'_, N>) -> Result<()> {
-        if scene.layers.iter().any(|layer| match layer {
+        let uses_world = scene.layers.iter().any(|layer| match layer {
             crate::Layer::World(b) => !b.vertices().is_empty(),
             #[cfg(feature = "textures")]
             crate::Layer::TexturedWorld(b) => !b.vertices().is_empty(),
             _ => false,
-        }) {
+        });
+        if uses_world {
             scene.camera.validate()?;
         }
         #[cfg(feature = "textures")]
@@ -113,6 +114,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
                 &self.ctx,
                 index,
                 scene,
+                uses_world,
                 #[cfg(feature = "textures")]
                 &self.textures,
             )?;
@@ -314,6 +316,7 @@ impl<const N: usize> Chain<N> {
         ctx: &Context,
         index: u32,
         scene: &Composition<'_, N>,
+        uses_world: bool,
         #[cfg(feature = "textures")] textures: &texture::TextureStore,
     ) -> Result<()> {
         let frame = &mut self.frames[index as usize];
@@ -322,6 +325,7 @@ impl<const N: usize> Chain<N> {
             &self.pipes,
             self.extent,
             scene,
+            uses_world,
             #[cfg(feature = "textures")]
             textures,
         )?;
