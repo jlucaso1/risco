@@ -224,17 +224,18 @@ impl Offscreen {
             is_top_left(*v2, *v0),
             is_top_left(*v0, *v1),
         ];
+        let uniform = uniform_opaque(v0, v1, v2, area);
         for y in y_start..y_end {
             let py = f64::from(y) + 0.5;
             for x in x_start..x_end {
                 let px = f64::from(x) + 0.5;
-                let w0 = edge(*v1, *v2, px, py);
-                let w1 = edge(*v2, *v0, px, py);
-                let w2 = edge(*v0, *v1, px, py);
-                let inside = (w0 > 0. || (w0 == 0. && top_left[0]))
-                    && (w1 > 0. || (w1 == 0. && top_left[1]))
-                    && (w2 > 0. || (w2 == 0. && top_left[2]));
-                if !inside {
+                let [w0, w1, w2] = match covered_weights(v0, v1, v2, &top_left, px, py) {
+                    Some(weights) => weights,
+                    None => continue,
+                };
+                let index = (y as usize * self.width as usize + x as usize) * 4;
+                if let Some(color) = uniform {
+                    self.pixels[index..index + 4].copy_from_slice(&color);
                     continue;
                 }
                 let weights = [w0 / area, w1 / area, w2 / area];
@@ -246,7 +247,6 @@ impl Offscreen {
                 }
                 let alpha = src[3];
                 let rest = 1. - alpha;
-                let index = (y as usize * self.width as usize + x as usize) * 4;
                 for (channel, value) in src.iter().enumerate() {
                     let dst = f64::from(self.pixels[index + channel]) / 255.;
                     let blended = (value * alpha + dst * rest).clamp(0., 1.);
@@ -263,6 +263,53 @@ struct Node {
     y: f64,
     z: f64,
     color: [f32; 4],
+}
+
+/// Edge weights for a covered pixel center, or `None` outside.
+/// Evaluates the same edge functions in the same order as a direct
+/// per-pixel computation, so coverage and ties match exactly.
+#[inline]
+fn covered_weights(
+    v0: &Node,
+    v1: &Node,
+    v2: &Node,
+    top_left: &[bool; 3],
+    px: f64,
+    py: f64,
+) -> Option<[f64; 3]> {
+    let w0 = edge(*v1, *v2, px, py);
+    let w1 = edge(*v2, *v0, px, py);
+    let w2 = edge(*v0, *v1, px, py);
+    let inside = (w0 > 0. || (w0 == 0. && top_left[0]))
+        && (w1 > 0. || (w1 == 0. && top_left[1]))
+        && (w2 > 0. || (w2 == 0. && top_left[2]));
+    inside.then_some([w0, w1, w2])
+}
+
+/// The shared color when every vertex has the same fully opaque color
+/// and the triangle is fat enough that filling it directly returns the
+/// same bytes as blending. Eligibility needs
+/// `(x_span + 1) * (y_span + 1) <= 2^20 * area`. Every factor in an
+/// edge product for a loop pixel is at most `span + 1`, so each
+/// product is at most that bound. Their handful of correctly rounded
+/// f64 steps move each weight and the area by at most about `2^-50`
+/// of the bound, which keeps the weight sum within about `2^-27` of
+/// one. Together with the `2^-24` relative rounding of the f32 color,
+/// the blended byte stays within about `2e-5` of the shared color, far
+/// from the half step that would round to a neighbor. A
+/// near-degenerate triangle, such as a sliver from clipping, fails
+/// the ratio and keeps the general path.
+#[inline]
+fn uniform_opaque(v0: &Node, v1: &Node, v2: &Node, area: f64) -> Option<Color> {
+    if v0.color != v1.color || v1.color != v2.color || v0.color[3] != 1. {
+        return None;
+    }
+    let x_span = v0.x.max(v1.x).max(v2.x) - v0.x.min(v1.x).min(v2.x);
+    let y_span = v0.y.max(v1.y).max(v2.y) - v0.y.min(v1.y).min(v2.y);
+    if area * 1_048_576. < (x_span + 1.) * (y_span + 1.) {
+        return None;
+    }
+    Some(std::array::from_fn(|i| (v0.color[i] * 255.).round() as u8))
 }
 
 #[inline]
@@ -453,6 +500,29 @@ mod tests {
         for pixel in offscreen.pixels().as_chunks::<4>().0 {
             assert_eq!(pixel, &[128, 127, 0, 191]);
         }
+    }
+
+    #[test]
+    fn uniform_opaque_keeps_general_blend_for_a_degenerate_clipped_fan() {
+        // Clipping this triangle leaves a fan triangle whose area is
+        // about 1e-14 at coordinates near 20. Its computed weights at
+        // pixel (14, 8) sum to 1.625 rather than one, and the general
+        // blend below is the output the original arithmetic produces.
+        // A direct fill of the uniform color would differ here, so the
+        // fast path must stay off triangles this thin relative to
+        // their coordinate spans.
+        let vertex = |x, y, z| Vertex::new([x, y, z], [26, 51, 18, 255]);
+        let mut batch = Batch::default();
+        batch
+            .triangle([
+                vertex(19., -7., 1.5),
+                vertex(10., 24., -1.5),
+                vertex(14.5, 8.5, 1.5),
+            ])
+            .unwrap();
+        let mut offscreen = target(20, 10, [58, 109, 85, 55]);
+        offscreen.draw_batch(&batch);
+        assert_eq!(offscreen.pixel(14, 8), Some([32, 67, 0, 255]));
     }
 
     #[test]
