@@ -102,6 +102,29 @@ fn layout(size: [f32; 2]) -> Layout {
     }
 }
 
+// Snap thumb start and end to pixel boundaries inside the snapped track.
+// Length rounds to a positive size and the offset reaches the track ends.
+fn thumb(start: f32, len: f32, visible: usize, total: usize, origin: usize) -> (f32, f32) {
+    let track_start = start.round();
+    let track_len = ((start + len).round() - track_start).max(0.);
+    if track_len == 0. || total == 0 || visible == 0 {
+        return (track_start, 0.);
+    }
+    let thumb_len = (track_len * visible as f32 / total as f32)
+        .round()
+        .clamp(1., track_len);
+    let span = total.saturating_sub(visible);
+    let travel = track_len - thumb_len;
+    let offset = if span == 0 {
+        0.
+    } else {
+        (travel * origin as f32 / span as f32)
+            .round()
+            .clamp(0., travel)
+    };
+    (track_start + offset, thumb_len)
+}
+
 fn initial_value(col: usize, row: usize) -> u8 {
     let rank = (col * 31 + row * 17 + (col * row) % 13) % 10;
     match rank {
@@ -468,31 +491,21 @@ impl Timeline {
         }
         let grid_w = lay.cols as f32 * lay.pitch_x;
         let grid_h = lay.rows as f32 * lay.pitch_y;
-        let track_y = lay.grid_y + grid_h + 6.;
+        let track_y = (lay.grid_y + grid_h + 6.).round();
         if lay.width >= 40. && track_y + 4. <= lay.height - MARGIN {
-            self.chrome.rect(lay.grid_x, track_y, grid_w, 4., TRACK)?;
-            let span = COLS.saturating_sub(lay.cols);
-            if span > 0 {
-                let thumb_w = (grid_w * lay.cols as f32 / COLS as f32)
-                    .max(10.)
-                    .min(grid_w);
-                let travel = grid_w - thumb_w;
-                let thumb_x = lay.grid_x + travel * self.origin.0 as f32 / span as f32;
-                self.chrome.rect(thumb_x, track_y, thumb_w, 4., MINT)?;
-            }
+            let track_x0 = lay.grid_x.round();
+            let track_w = (lay.grid_x + grid_w).round() - track_x0;
+            self.chrome.rect(track_x0, track_y, track_w, 4., TRACK)?;
+            let (thumb_x, thumb_w) = thumb(track_x0, track_w, lay.cols, COLS, self.origin.0);
+            self.chrome.rect(thumb_x, track_y, thumb_w, 4., MINT)?;
         }
-        let track_x = lay.grid_x + grid_w + 6.;
+        let track_x = (lay.grid_x + grid_w + 6.).round();
         if lay.height >= 40. && track_x + 4. <= lay.width - MARGIN {
-            self.chrome.rect(track_x, lay.grid_y, 4., grid_h, TRACK)?;
-            let span = ROWS.saturating_sub(lay.rows);
-            if span > 0 {
-                let thumb_h = (grid_h * lay.rows as f32 / ROWS as f32)
-                    .max(10.)
-                    .min(grid_h);
-                let travel = grid_h - thumb_h;
-                let thumb_y = lay.grid_y + travel * self.origin.1 as f32 / span as f32;
-                self.chrome.rect(track_x, thumb_y, 4., thumb_h, MINT)?;
-            }
+            let track_y0 = lay.grid_y.round();
+            let track_h = (lay.grid_y + grid_h).round() - track_y0;
+            self.chrome.rect(track_x, track_y0, 4., track_h, TRACK)?;
+            let (thumb_y, thumb_h) = thumb(track_y0, track_h, lay.rows, ROWS, self.origin.1);
+            self.chrome.rect(track_x, thumb_y, 4., thumb_h, MINT)?;
         }
         self.chrome.retain();
         Ok(())
@@ -509,7 +522,7 @@ impl Timeline {
         {
             let x = lay.grid_x + (col - self.origin.0) as f32 * lay.pitch_x;
             let y = lay.grid_y + (row - self.origin.1) as f32 * lay.pitch_y;
-            let thick = (lay.pitch_x.min(lay.pitch_y) / 4.).max(1.);
+            let thick = (lay.pitch_x.min(lay.pitch_y) / 4.).round().max(1.);
             let w = lay.pitch_x + 2. * thick;
             let h = lay.pitch_y + 2. * thick;
             let top = y - thick;
@@ -997,6 +1010,91 @@ mod tests {
         )
         .unwrap();
         assert_eq!(euro.vertices(), question.vertices());
+    }
+
+    #[test]
+    fn scroll_thumbs_have_pixel_aligned_edges() {
+        fn edges(batch: &Batch, color: Color) -> Vec<(f32, f32, f32, f32)> {
+            let mut found = Vec::new();
+            for quad in batch.vertices().as_chunks::<6>().0 {
+                if quad[0].color != color {
+                    continue;
+                }
+                let (mut x0, mut y0, mut x1, mut y1) = (
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                );
+                for vertex in quad {
+                    x0 = x0.min(vertex.position[0]);
+                    y0 = y0.min(vertex.position[1]);
+                    x1 = x1.max(vertex.position[0]);
+                    y1 = y1.max(vertex.position[1]);
+                }
+                found.push((x0, y0, x1, y1));
+            }
+            found
+        }
+
+        for size in [[800., 520.], [1000., 700.], [640., 400.], [320., 200.]] {
+            let lay = layout(size);
+            let check = |app: &Timeline, origin_col: usize, origin_row: usize| {
+                let tracks = edges(&app.chrome, TRACK);
+                let thumbs = edges(&app.chrome, MINT);
+                assert_eq!(tracks.len(), 2, "size {size:?}");
+                assert_eq!(thumbs.len(), 2, "size {size:?}");
+                let horizontal = |e: &(f32, f32, f32, f32)| e.2 - e.0 > e.3 - e.1;
+                let h_track = tracks.iter().find(|e| horizontal(e)).unwrap();
+                let v_track = tracks.iter().find(|e| !horizontal(e)).unwrap();
+                let h_thumb = thumbs.iter().find(|e| horizontal(e)).unwrap();
+                let v_thumb = thumbs.iter().find(|e| !horizontal(e)).unwrap();
+                for (track, thumb, origin, span) in [
+                    (h_track, h_thumb, origin_col, COLS - lay.cols),
+                    (v_track, v_thumb, origin_row, ROWS - lay.rows),
+                ] {
+                    let (t0, t1, s, e) = if horizontal(track) {
+                        (track.0, track.2, thumb.0, thumb.2)
+                    } else {
+                        (track.1, track.3, thumb.1, thumb.3)
+                    };
+                    assert_eq!(s.fract(), 0., "thumb start {s} at size {size:?}");
+                    assert_eq!(e.fract(), 0., "thumb end {e} at size {size:?}");
+                    assert!(e - s >= 1., "thumb length {} at size {size:?}", e - s);
+                    assert!(e - s <= t1 - t0, "thumb longer than track at {size:?}");
+                    assert!(s >= t0 && e <= t1, "thumb outside track at {size:?}");
+                    if origin == 0 {
+                        assert_eq!(s, t0, "thumb start at track start, size {size:?}");
+                    }
+                    if origin == span {
+                        assert_eq!(e, t1, "thumb end at track end, size {size:?}");
+                    }
+                }
+            };
+            let mut app = Timeline::new(font());
+            app.render(size).unwrap();
+            if size == [800., 520.] {
+                app.handle(
+                    InputEvent::PointerAxis {
+                        axis: PointerAxis::VERTICAL,
+                        value: 10.,
+                    },
+                    size,
+                );
+                app.render(size).unwrap();
+                check(&app, app.origin.0, app.origin.1);
+            }
+            for col in 0..=COLS - lay.cols {
+                app.origin = (col, 0);
+                app.render(size).unwrap();
+                check(&app, col, 0);
+            }
+            for row in 0..=ROWS - lay.rows {
+                app.origin = (0, row);
+                app.render(size).unwrap();
+                check(&app, 0, row);
+            }
+        }
     }
 
     #[test]
