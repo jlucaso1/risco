@@ -53,8 +53,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libwayland-dev libvulkan-dev libfreetype-dev fonts-dejavu-core \
             glslc spirv-tools
-      - name: Run checks
-        run: CARGO=cargo ./tools/ci.sh
+      # Full gates run in the forge job on its pinned toolchain; this
+      # job only proves the MSRV from Cargo.toml still builds, lints
+      # and passes the CPU-safe tests, which Forge cannot serve.
+      - name: Run MSRV checks
+        run: CARGO=cargo RISCO_CI_MODE=msrv ./tools/ci.sh
 
   forge:
     strategy:
