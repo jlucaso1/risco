@@ -78,6 +78,24 @@ fn failed_growth_preserves_the_retained_batch() {
 }
 
 #[test]
+fn tracked_run_growth_failure_preserves_prior_handles() {
+    let mut scene = Scene::default();
+    let rect = Rect::new(1., 2., 3., 4.);
+    scene.overlay.reserve_triangles(4).unwrap();
+    let id = scene.canvas().track_rect(rect, [11; 4]).unwrap();
+    scene.overlay.retain();
+    FAIL_NEXT.set(true);
+    let result = scene
+        .canvas()
+        .track_rects([(rect, [22; 4]), (rect, [33; 4])]);
+    assert!(!FAIL_NEXT.replace(false) && result == Err(risco::Error::OutOfMemory));
+    scene.reset();
+    assert_eq!(scene.overlay.vertices().len(), 6);
+    scene.overlay.set_color(id, [55; 4]).unwrap();
+    assert!(scene.overlay.vertices().iter().all(|v| v.color == [55; 4]));
+}
+
+#[test]
 fn clipped_draw_out_of_memory_preserves_the_whole_batch() {
     let mut scene = Scene::default();
     let tri = [Vertex::default(); 3];

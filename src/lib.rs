@@ -22,7 +22,9 @@ use std::{
 };
 
 mod canvas;
-pub use canvas::{Canvas, Clipped, Mark, Point, Rect, RectId, Size, Transform2D, Transformed};
+pub use canvas::{
+    Canvas, Clipped, Mark, Point, Rect, RectId, RectRun, Size, Transform2D, Transformed,
+};
 #[cfg(feature = "text")]
 mod text;
 #[cfg(feature = "text")]
@@ -231,6 +233,17 @@ fn grow_vertices<T>(vertices: &mut Vec<T>, additional: usize) -> DrawResult {
 }
 
 impl Batch {
+    // Only append operations may run here. Truncating through the public API
+    // would invalidate live handles and retention even on an empty suffix.
+    fn try_append<T>(&mut self, emit: impl FnOnce(&mut Self) -> DrawResult<T>) -> DrawResult<T> {
+        let start = self.vertices.len();
+        let result = emit(self);
+        if result.is_err() {
+            self.vertices.truncate(start);
+        }
+        result
+    }
+
     /// Ensures that at least this many more triangles fit without reallocating.
     /// Each quad or rectangle takes two triangles. Clearing the batch keeps the storage.
     pub fn reserve_triangles(&mut self, additional: usize) -> DrawResult {

@@ -152,6 +152,7 @@ fn main() -> DrawResult {
     ui.rect(8., 24., 12., 12., [255; 4])?;
     ui.retain();
     ui.set_width(bar, 96.)?;
+    ui.set_color(bar, [255, 193, 109, 255])?;
     ui.rewind(end)?;
     ui.rect(8., 24., 16., 12., [240; 4])?;
     ui.retain();
@@ -160,6 +161,10 @@ fn main() -> DrawResult {
 ```
 
 A handle follows its batch when the batch moves. Clearing or truncating through any tracked rectangle or mark invalidates all handles for that batch. Using a stale handle or one from another batch returns `Error::InvalidHandle`. Appending or shortening the batch ends retention. Call `retain()` again after rebuilding. `set_width` takes a finite, non-negative width in batch coordinates. Zero resets the bar to the degenerate rectangle from `track_rect`. A bad width returns `InvalidGeometry` and leaves the bar unchanged.
+
+`set_rect` moves and resizes a tracked rectangle in batch coordinates. It keeps the colors and resets depth to zero, as in a fresh rectangle. `set_color` recolors every vertex of the rectangle. `translate` shifts a rectangle by a delta in batch coordinates and keeps colors and depth. The three calls validate before they write. Bad geometry returns `InvalidGeometry` and leaves every vertex unchanged. An update that sets the values a rectangle already has changes nothing and adds no Vulkan upload range, so a repeated frame costs no copy.
+
+Track a whole run at once with `canvas.track_rects(iter)`. It takes an iterator of rectangle and color pairs and returns a `RectRun`. The run appends every rectangle or none. Bad geometry or a failed allocation partway through rolls back to the vertex length, batch key, tracked boundary and retention from before the call, so handles from earlier tracking stay valid. Keep the run and call `run.get(index)` for the handle at each position. `get` returns `None` past the end of the run. Geometry appended after the run, rectangles included, stays unreachable through it. [Timeline](examples/timeline.rs) uses one run for its visible cells, so it stores one handle instead of one per cell.
 
 Use `batch.edit(start..end)` to edit raw vertices in place. An invalid range returns `None`. Calling `vertices_mut()` marks the entire batch for upload. Both methods preserve retention. Keep tracked rectangles axis-aligned when editing their vertices directly.
 

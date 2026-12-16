@@ -1,4 +1,7 @@
-use risco::{Color, DrawResult, Error, InputEvent, Key, PointerAxis, PointerButton, Scene, run};
+use risco::{
+    Color, DrawResult, Error, InputEvent, Key, PointerAxis, PointerButton, Rect, RectRun, Scene,
+    run,
+};
 
 const CLEAR: Color = [9, 16, 33, 255];
 const GRID: Color = [44, 70, 97, 255];
@@ -26,6 +29,8 @@ struct Shape {
 struct Editor {
     shapes: Vec<Shape>,
     drawn: Vec<Shape>,
+    // One run handle covers the shapes tracked in draw order.
+    rects: Option<RectRun>,
     selected: Option<usize>,
     drag: Option<[f32; 2]>,
     pointer: [f32; 2],
@@ -68,6 +73,7 @@ impl Editor {
         Self {
             shapes,
             drawn: Vec::new(),
+            rects: None,
             selected: None,
             drag: None,
             pointer: [0.; 2],
@@ -295,9 +301,12 @@ impl Editor {
         let overlay = &mut scene.overlay;
         if self.drawn.len() != self.shapes.len() || overlay.vertices().is_empty() {
             overlay.clear();
-            for shape in &self.shapes {
-                overlay.rect(shape.x, shape.y, shape.w, shape.h, shape.color)?;
-            }
+            let run = overlay.canvas().track_rects(
+                self.shapes
+                    .iter()
+                    .map(|shape| (Rect::new(shape.x, shape.y, shape.w, shape.h), shape.color)),
+            )?;
+            self.rects = Some(run);
             overlay.retain();
             self.drawn.clone_from(&self.shapes);
             return Ok(());
@@ -306,20 +315,16 @@ impl Editor {
             if shape == drawn {
                 continue;
             }
-            let range = index * 6..index * 6 + 6;
-            let vertices = overlay.edit(range).ok_or(Error::InvalidHandle)?;
-            let [x, y] = [shape.x, shape.y];
-            let corners = [
-                [x, y],
-                [x + shape.w, y],
-                [x + shape.w, y + shape.h],
-                [x, y],
-                [x + shape.w, y + shape.h],
-                [x, y + shape.h],
-            ];
-            for (vertex, corner) in vertices.iter_mut().zip(corners) {
-                vertex.position = [corner[0], corner[1], 0.];
-                vertex.color = shape.color;
+            let run = self.rects.ok_or(Error::InvalidHandle)?;
+            let rect = run.get(index).ok_or(Error::InvalidHandle)?;
+            if shape.color != drawn.color {
+                overlay.set_color(rect, shape.color)?;
+            }
+            // Absolute placement. Incremental translates would drift
+            // bits away from a fresh build over fractional drags.
+            if shape.x != drawn.x || shape.y != drawn.y || shape.w != drawn.w || shape.h != drawn.h
+            {
+                overlay.set_rect(rect, Rect::new(shape.x, shape.y, shape.w, shape.h))?;
             }
         }
         self.drawn.clone_from(&self.shapes);
@@ -358,6 +363,7 @@ mod tests {
         Editor {
             shapes: editor.shapes.clone(),
             drawn: Vec::new(),
+            rects: None,
             selected: editor.selected,
             drag: None,
             pointer: editor.pointer,
@@ -575,6 +581,27 @@ mod tests {
             assert_eq!(scene.background.vertices(), reference.background.vertices());
             assert_eq!(editor.drawn, editor.shapes);
         }
+    }
+
+    #[test]
+    fn fractional_drags_match_a_fresh_build_bit_for_bit() {
+        // Repeated fractional motion. Incremental vertex edits would
+        // accumulate rounding drift against a fresh absolute build.
+        let mut editor = Editor::new();
+        let mut scene = Scene::default();
+        enter(&mut editor, [40., 40.]);
+        button(&mut editor, PointerButton::LEFT, true);
+        for step in 1..=40 {
+            let position = [40. + step as f32 * 0.1, 40. + step as f32 * 0.37];
+            motion(&mut editor, position);
+            scene.reset();
+            editor.draw(&mut scene, SIZE).unwrap();
+            let mut reference = Scene::default();
+            let mut fresh = fresh_like(&editor);
+            fresh.draw(&mut reference, SIZE).unwrap();
+            assert_eq!(scene.overlay.vertices(), reference.overlay.vertices());
+        }
+        button(&mut editor, PointerButton::LEFT, false);
     }
 
     #[test]

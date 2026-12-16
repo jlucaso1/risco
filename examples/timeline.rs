@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use risco::{
     Batch, BitmapFont, Camera, Color, Composition, DrawResult, Error, Event, Glyph, InputEvent,
-    Key, Layer, PointerAxis, PointerButton, with_window,
+    Key, Layer, PointerAxis, PointerButton, Rect, RectRun, with_window,
 };
 
 #[cfg(test)]
@@ -145,6 +145,10 @@ struct Timeline {
     left_shift: bool,
     right_shift: bool,
     cells: Batch,
+    // One run handle covers the whole run of visible cells tracked in
+    // rebuild order. Deriving a cell costs one bounds check, so the
+    // timeline stores no per-cell handle table.
+    cells_run: Option<RectRun>,
     chrome: Batch,
     selection: Batch,
     text: Batch,
@@ -200,6 +204,7 @@ impl Timeline {
             left_shift: false,
             right_shift: false,
             cells: Batch::default(),
+            cells_run: None,
             chrome: Batch::default(),
             selection: Batch::default(),
             text: Batch::default(),
@@ -227,6 +232,7 @@ impl Timeline {
             left_shift: self.left_shift,
             right_shift: self.right_shift,
             cells: Batch::default(),
+            cells_run: None,
             chrome: Batch::default(),
             selection: Batch::default(),
             text: Batch::default(),
@@ -437,23 +443,26 @@ impl Timeline {
     fn rebuild_cells(&mut self, lay: Layout) -> DrawResult {
         let count = lay.cols * lay.rows;
         self.cells.clear();
+        self.cells_run = None;
         self.cells.reserve_triangles(2 * count)?;
         let cell_w = (lay.pitch_x - 2.).max(1.);
         let cell_h = (lay.pitch_y - 2.).max(1.);
-        for row in 0..lay.rows {
-            for col in 0..lay.cols {
-                let abs_col = self.origin.0 + col;
-                let abs_row = self.origin.1 + row;
-                let value = self.values[abs_row * COLS + abs_col];
-                self.cells.rect(
+        let (origin_col, origin_row) = self.origin;
+        let run = self.cells.canvas().track_rects((0..count).map(|index| {
+            let col = index % lay.cols;
+            let row = index / lay.cols;
+            let value = self.values[(origin_row + row) * COLS + origin_col + col];
+            (
+                Rect::new(
                     lay.grid_x + col as f32 * lay.pitch_x,
                     lay.grid_y + row as f32 * lay.pitch_y,
                     cell_w,
                     cell_h,
-                    PALETTE[value as usize],
-                )?;
-            }
-        }
+                ),
+                PALETTE[value as usize],
+            )
+        }))?;
+        self.cells_run = Some(run);
         self.cells.retain();
         Ok(())
     }
@@ -631,12 +640,10 @@ impl Timeline {
                         continue;
                     }
                     let visible = (row - self.origin.1) * lay.cols + (col - self.origin.0);
-                    let range = visible * 6..visible * 6 + 6;
+                    let run = self.cells_run.ok_or(Error::InvalidHandle)?;
+                    let rect = run.get(visible).ok_or(Error::InvalidHandle)?;
                     let color = PALETTE[self.values[index] as usize];
-                    let vertices = self.cells.edit(range).ok_or(Error::InvalidHandle)?;
-                    for vertex in vertices {
-                        vertex.color = color;
-                    }
+                    self.cells.set_color(rect, color)?;
                 }
             }
             self.pending_len = 0;
@@ -873,7 +880,16 @@ mod tests {
         app.render(SIZE).unwrap();
         assert_eq!(app.cells.vertices().len(), before.len());
         let lay = layout(SIZE);
-        let visible = (app.selected.1 - app.origin.1) * lay.cols + (app.selected.0 - app.origin.0);
+        let cell_x = lay.grid_x + (app.selected.0 - app.origin.0) as f32 * lay.pitch_x;
+        let cell_y = lay.grid_y + (app.selected.1 - app.origin.1) as f32 * lay.pitch_y;
+        let cell_w = (lay.pitch_x - 2.).max(1.);
+        let cell_h = (lay.pitch_y - 2.).max(1.);
+        let corners = [
+            [cell_x, cell_y, 0.],
+            [cell_x + cell_w, cell_y, 0.],
+            [cell_x + cell_w, cell_y + cell_h, 0.],
+            [cell_x, cell_y + cell_h, 0.],
+        ];
         let changed: Vec<usize> = app
             .cells
             .vertices()
@@ -884,11 +900,13 @@ mod tests {
             .map(|(index, _)| index)
             .collect();
         assert_eq!(changed.len(), 6);
-        assert!(
-            changed
-                .iter()
-                .all(|&i| (visible * 6..visible * 6 + 6).contains(&i))
-        );
+        let color = PALETTE[app.selected_value() as usize];
+        assert!(changed.iter().all(|&i| {
+            let vertex = &app.cells.vertices()[i];
+            vertex.color == color
+                && vertex.position == before[i].position
+                && corners.contains(&vertex.position)
+        }));
         assert_eq!(app.chrome.vertices(), chrome_before.as_slice());
         assert_eq!(app.selection.vertices(), selection_before.as_slice());
     }
@@ -1141,10 +1159,15 @@ mod tests {
         assert_eq!(app.selected, (selected.0 + 1, selected.1));
         assert!(app.origin.1 <= selected.1 && selected.1 < app.origin.1 + lay.rows);
         assert!(!app.selection.vertices().is_empty());
-        let visible = (selected.1 - app.origin.1) * lay.cols + (selected.0 - app.origin.0);
+        let cell_x = lay.grid_x + (selected.0 - app.origin.0) as f32 * lay.pitch_x;
+        let cell_y = lay.grid_y + (selected.1 - app.origin.1) as f32 * lay.pitch_y;
         assert_eq!(
-            app.cells.vertices()[visible * 6].color,
-            PALETTE[edited as usize],
+            app.cells
+                .vertices()
+                .iter()
+                .find(|v| v.position == [cell_x, cell_y, 0.])
+                .map(|v| v.color),
+            Some(PALETTE[edited as usize]),
             "offscreen edit missing after recentering"
         );
         let mut fresh = app.fresh_like();

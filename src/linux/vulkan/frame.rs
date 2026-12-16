@@ -91,6 +91,21 @@ impl RetainedUpload {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn version(&self) -> u32 {
+        self.version
+    }
+
+    #[cfg(test)]
+    pub(crate) fn floor(&self) -> u32 {
+        self.floor
+    }
+
+    #[cfg(test)]
+    pub(crate) fn edits(&self) -> [std::ops::Range<u32>; 2] {
+        self.edits.clone()
+    }
+
     #[cold]
     fn shift(&mut self, next: std::ops::Range<u32>) {
         // A slot older than the discarded history must receive the full batch.

@@ -143,6 +143,50 @@ pub struct Mark {
     end: u32,
 }
 
+/// Handles for a run of rectangles tracked by one
+/// [`Canvas::track_rects`] call. The run captures the batch key, the
+/// first vertex of the run and the rectangle count. [`RectRun::get`]
+/// derives the handle for a rectangle inside the run and returns
+/// `None` outside it. Non-rectangle geometry appended after the run
+/// stays unreachable through the run. Handles from a run of a batch
+/// that was rewound or cleared fail with `InvalidHandle` at edit time,
+/// like any stale [`RectId`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RectRun {
+    key: NonZeroUsize,
+    start: u32,
+    count: u32,
+}
+
+impl RectRun {
+    /// Number of rectangles in the run.
+    pub fn len(&self) -> usize {
+        self.count as usize
+    }
+
+    /// True when the run holds no rectangles.
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Handle for the rectangle at `index` in the run, or `None` when
+    /// `index` is at or past [`RectRun::len`]. Pure bounds arithmetic
+    /// on the captured run. A stale handle fails later in the typed
+    /// edit calls, not here.
+    pub fn get(&self, index: usize) -> Option<RectId> {
+        if index >= self.count as usize {
+            return None;
+        }
+        let end = (self.start as usize)
+            .checked_add(index.checked_mul(6)?)?
+            .checked_add(6)?;
+        Some(RectId(Mark {
+            key: self.key,
+            end: u32::try_from(end).ok()?,
+        }))
+    }
+}
+
 /// Pixel-space drawing over a batch. Coordinates use pixels with positive
 /// Y down when the batch goes to a flat layer. Canvas calls validate
 /// points and rectangle sizes here, then delegate to the raw batch
@@ -192,26 +236,43 @@ impl Batch {
         Ok(())
     }
 
+    // A live RectId comes from track_rect or a RectRun on this batch.
+    // RectId fields stay private, so callers cannot forge an end. The
+    // key check rejects stale handles. Callers recheck the range with
+    // get or get_mut before touching vertices.
+    #[inline]
+    fn rect_range(&self, rect: RectId) -> DrawResult<std::ops::Range<usize>> {
+        let Mark { key, end } = rect.0;
+        if self.key != Some(key) {
+            return Err(Error::InvalidHandle);
+        }
+        let end = end as usize;
+        let start = end.checked_sub(6).ok_or(Error::InvalidHandle)?;
+        Ok(start..end)
+    }
+
+    fn mark_upload(&mut self, range: std::ops::Range<usize>) {
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        if self.retained.is_some() {
+            self.upload.mark(range);
+        }
+        #[cfg(not(all(target_os = "linux", feature = "vulkan")))]
+        let _ = range;
+    }
+
     /// Update the right edge of an axis-aligned rectangle in batch coordinates.
     /// Width uses the batch coordinate unit and must be finite and
     /// non-negative. Zero keeps the useful degenerate bar from `track_rect`.
     /// A bad width or a stale handle leaves every vertex unchanged.
     #[inline]
     pub fn set_width(&mut self, rect: RectId, width: f32) -> DrawResult {
-        let Mark { key, end } = rect.0;
-        if self.key != Some(key) {
-            return Err(Error::InvalidHandle);
-        }
+        let range = self.rect_range(rect)?;
         if width < 0. {
             return Err(Error::InvalidGeometry);
         }
-        let end = end as usize;
-        // A live RectId comes from track_rect on this batch, so its end
-        // covers at least the six rectangle vertices.
-        let start = end - 6;
         let fill = self
             .vertices
-            .get_mut(start..end)
+            .get_mut(range.start..range.end)
             .ok_or(Error::InvalidHandle)?;
         let right = fill[0].position[0] + width;
         // A NaN or infinite width lands here as a non-finite right edge.
@@ -220,13 +281,114 @@ impl Batch {
         if !right.is_finite() {
             return Err(Error::InvalidGeometry);
         }
+        // B and both copies of C form the right edge in ABC, ACD order.
         #[cfg(all(target_os = "linux", feature = "vulkan"))]
         if self.retained.is_some() {
-            self.upload.mark(start..end);
+            self.upload.mark(range.start..range.end);
         }
-        // B and both copies of C form the right edge in ABC, ACD order.
         for i in [1, 2, 4] {
             fill[i].position[0] = right;
+        }
+        Ok(())
+    }
+
+    /// Move and resize a tracked rectangle to `r` in batch coordinates.
+    /// The rectangle rules match `Canvas::rect`. Colors stay as they are
+    /// and depth resets to zero, as in a fresh rectangle. A stale handle
+    /// or a bad rectangle leaves every vertex unchanged. Setting the
+    /// rectangle the batch already has adds no Vulkan upload range.
+    pub fn set_rect(&mut self, rect: RectId, r: Rect) -> DrawResult {
+        let range = self.rect_range(rect)?;
+        check_rect(r)?;
+        let (x, y) = (r.origin.x, r.origin.y);
+        let right = x + r.size.width;
+        let bottom = y + r.size.height;
+        let corners = [
+            [x, y, 0.],
+            [right, y, 0.],
+            [right, bottom, 0.],
+            [x, y, 0.],
+            [right, bottom, 0.],
+            [x, bottom, 0.],
+        ];
+        let unchanged = {
+            let fill = self
+                .vertices
+                .get(range.clone())
+                .ok_or(Error::InvalidHandle)?;
+            fill.iter()
+                .zip(corners)
+                .all(|(v, p)| v.position.map(f32::to_bits) == p.map(f32::to_bits))
+        };
+        if unchanged {
+            return Ok(());
+        }
+        self.mark_upload(range.clone());
+        let fill = self.vertices.get_mut(range).ok_or(Error::InvalidHandle)?;
+        for (vertex, corner) in fill.iter_mut().zip(corners) {
+            vertex.position = corner;
+        }
+        Ok(())
+    }
+
+    /// Recolor every vertex of a tracked rectangle. Positions and depth
+    /// stay as they are. A stale handle leaves every vertex unchanged.
+    /// Setting the color the rectangle already has adds no Vulkan
+    /// upload range.
+    pub fn set_color(&mut self, rect: RectId, color: Color) -> DrawResult {
+        let range = self.rect_range(rect)?;
+        let unchanged = {
+            let fill = self
+                .vertices
+                .get(range.clone())
+                .ok_or(Error::InvalidHandle)?;
+            fill.iter().all(|v| v.color == color)
+        };
+        if unchanged {
+            return Ok(());
+        }
+        self.mark_upload(range.clone());
+        let fill = self.vertices.get_mut(range).ok_or(Error::InvalidHandle)?;
+        for vertex in fill {
+            vertex.color = color;
+        }
+        Ok(())
+    }
+
+    /// Shift every vertex of a tracked rectangle by `dx` and `dy` in
+    /// batch coordinates. Colors and depth stay as they are. Both
+    /// deltas and every shifted coordinate must stay finite. A stale
+    /// handle or a bad shift leaves every vertex unchanged. A shift
+    /// that lands on the same bits adds no Vulkan upload range.
+    pub fn translate(&mut self, rect: RectId, dx: f32, dy: f32) -> DrawResult {
+        let range = self.rect_range(rect)?;
+        if !dx.is_finite() || !dy.is_finite() {
+            return Err(Error::InvalidGeometry);
+        }
+        let mut moved = [[0.; 3]; 6];
+        let mut changed = false;
+        let fill = self
+            .vertices
+            .get(range.clone())
+            .ok_or(Error::InvalidHandle)?;
+        for (slot, vertex) in moved.iter_mut().zip(fill) {
+            let [x, y, z] = vertex.position;
+            let next = [x + dx, y + dy, z];
+            if !next[0].is_finite() || !next[1].is_finite() {
+                return Err(Error::InvalidGeometry);
+            }
+            if vertex.position.map(f32::to_bits) != next.map(f32::to_bits) {
+                changed = true;
+            }
+            *slot = next;
+        }
+        if !changed {
+            return Ok(());
+        }
+        self.mark_upload(range.clone());
+        let fill = self.vertices.get_mut(range).ok_or(Error::InvalidHandle)?;
+        for (vertex, next) in fill.iter_mut().zip(moved) {
+            vertex.position = next;
         }
         Ok(())
     }
@@ -259,9 +421,11 @@ impl Canvas<'_> {
             .rect(r.origin.x, r.origin.y, r.size.width, r.size.height, color)
     }
 
-    /// Track an axis-aligned rectangle for later updates with Batch::set_width.
-    /// A zero width rectangle stays valid and later grows through
-    /// `set_width`. Invalid input appends nothing and returns no handle.
+    /// Track an axis-aligned rectangle for later updates with
+    /// `Batch::set_width`, `Batch::set_rect`, `Batch::set_color` and
+    /// `Batch::translate`. A zero width rectangle stays valid and later
+    /// grows through `set_width`. Invalid input appends nothing and
+    /// returns no handle.
     pub fn track_rect(&mut self, r: Rect, color: Color) -> DrawResult<RectId> {
         let key = self.batch.ensure_key()?;
         self.rect(r, color)?;
@@ -270,6 +434,31 @@ impl Canvas<'_> {
             key,
             end: self.batch.tracked,
         }))
+    }
+
+    /// Track consecutive rectangles without storing a handle per rectangle.
+    /// An invalid rectangle or allocation failure leaves existing geometry,
+    /// handles and retention intact. The batch keeps any capacity it gained.
+    pub fn track_rects(
+        &mut self,
+        rects: impl IntoIterator<Item = (Rect, Color)>,
+    ) -> DrawResult<RectRun> {
+        self.batch.try_append(|batch| {
+            let start = batch.vertices.len() as u32;
+            for (rect, color) in rects {
+                batch.canvas().rect(rect, color)?;
+            }
+            let key = batch.ensure_key()?;
+            let end = batch.vertices.len() as u32;
+            if end > start {
+                batch.tracked = end;
+            }
+            Ok(RectRun {
+                key,
+                start,
+                count: (end - start) / 6,
+            })
+        })
     }
 
     /// Draw through `transform` until the returned borrow drops. The
@@ -334,6 +523,7 @@ impl Transformed<'_> {
 const _: () = {
     assert!(size_of::<Rect>() == 16 && size_of::<Transform2D>() == 24);
     assert!(size_of::<Canvas>() == size_of::<usize>());
+    assert!(size_of::<RectRun>() <= 16);
 };
 
 #[cfg(test)]
@@ -442,6 +632,267 @@ mod tests {
         assert_eq!(narrow.vertices()[1].position[0], 5.);
         narrow.set_width(keep, 0.)?;
         assert_eq!(narrow.vertices()[1].position[0], 0.);
+        Ok(())
+    }
+
+    #[test]
+    fn set_rect_set_color_and_translate_match_a_fresh_rect() -> DrawResult {
+        let mut batch = Batch::default();
+        let rect = batch
+            .canvas()
+            .track_rect(Rect::new(4., 8., 10., 20.), [1; 4])?;
+        batch.set_rect(rect, Rect::new(1., 2., 3., 4.))?;
+        batch.set_color(rect, [9; 4])?;
+        batch.translate(rect, 10., 20.)?;
+        let mut expected = Batch::default();
+        expected.rect(11., 22., 3., 4., [9; 4])?;
+        assert_eq!(batch.vertices(), expected.vertices());
+        // Zero-size rectangles stay editable, as with set_width.
+        let bar = batch
+            .canvas()
+            .track_rect(Rect::new(0., 0., 0., 2.), [2; 4])?;
+        batch.set_rect(bar, Rect::new(5., 5., 0., 0.))?;
+        assert_eq!(batch.vertices()[6].position, [5., 5., 0.]);
+        batch.set_width(bar, 7.)?;
+        assert_eq!(batch.vertices()[7].position, [12., 5., 0.]);
+        Ok(())
+    }
+
+    #[test]
+    fn typed_edits_reject_stale_cross_batch_and_forged_handles() -> DrawResult {
+        let rect = Rect::new(4., 8., 10., 20.);
+        let mut a = Batch::default();
+        let mut b = Batch::default();
+        let run = a.canvas().track_rects([(rect, [1; 4]), (rect, [2; 4])])?;
+        let keep = a.mark()?;
+        b.canvas().track_rect(rect, [3; 4])?;
+        let before_a = a.vertices().to_vec();
+        let first = run.get(0).ok_or(Error::InvalidHandle)?;
+        assert_eq!(run.len(), 2);
+        assert_eq!(run.get(2), None);
+        assert_eq!(run.get(usize::MAX), None);
+        assert_eq!(b.set_rect(first, rect), Err(Error::InvalidHandle));
+        assert_eq!(b.set_color(first, [9; 4]), Err(Error::InvalidHandle));
+        assert_eq!(b.translate(first, 1., 1.), Err(Error::InvalidHandle));
+        assert_eq!(a.vertices(), before_a.as_slice());
+        std::mem::swap(&mut a, &mut b);
+        // The run followed its batch across the swap.
+        b.set_color(first, [9; 4])?;
+        assert_eq!(b.vertices()[0].color, [9; 4]);
+        assert_eq!(b.vertices()[6].color, [2; 4]);
+        b.translate(first, 1., 2.)?;
+        assert_eq!(b.vertices()[0].position, [5., 10., 0.]);
+        b.set_rect(first, Rect::new(0., 0., 1., 1.))?;
+        assert_eq!(b.vertices()[2].position, [1., 1., 0.]);
+        let second = run.get(1).ok_or(Error::InvalidHandle)?;
+        assert_eq!(Some(second), run.get(1));
+        b.set_color(second, [8; 4])?;
+        assert_eq!(b.vertices()[6].color, [8; 4]);
+        // A rewind past the run followed by a refill to the same length
+        // cannot revive it.
+        let mid = b.mark()?;
+        assert_eq!(mid, keep);
+        b.canvas().track_rect(rect, [3; 4])?;
+        b.rewind(mid)?;
+        b.canvas().track_rects([(rect, [1; 4]), (rect, [2; 4])])?;
+        assert_eq!(b.set_color(first, [7; 4]), Err(Error::InvalidHandle));
+        assert_eq!(b.set_rect(first, rect), Err(Error::InvalidHandle));
+        assert_eq!(b.translate(first, 1., 0.), Err(Error::InvalidHandle));
+        assert_eq!(b.set_color(second, [7; 4]), Err(Error::InvalidHandle));
+        // Short forged ends fail instead of wrapping or panicking.
+        let key = b.ensure_key()?;
+        for end in [0, 3, 999] {
+            let forged = RectId(Mark { key, end });
+            assert_eq!(b.set_color(forged, [7; 4]), Err(Error::InvalidHandle));
+            assert_eq!(b.set_rect(forged, rect), Err(Error::InvalidHandle));
+            assert_eq!(b.translate(forged, 1., 0.), Err(Error::InvalidHandle));
+            assert_eq!(b.set_width(forged, 1.), Err(Error::InvalidHandle));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rect_run_never_covers_non_rectangle_geometry() -> DrawResult {
+        // Repro for the old rect_at flaw. A run of two rectangles, then a
+        // triangle, then a third tracked rectangle. No run handle may
+        // reach the triangle or the third rectangle.
+        let mut batch = Batch::default();
+        let run = batch.canvas().track_rects([
+            (Rect::new(0., 0., 2., 2.), [1; 4]),
+            (Rect::new(4., 0., 2., 2.), [2; 4]),
+        ])?;
+        let before = batch.mark()?;
+        batch.canvas().triangle(
+            [
+                Point { x: 100., y: 100. },
+                Point { x: 110., y: 100. },
+                Point { x: 100., y: 110. },
+            ],
+            [3; 4],
+        )?;
+        let third = batch
+            .canvas()
+            .track_rect(Rect::new(8., 0., 2., 2.), [4; 4])?;
+        assert_eq!(run.len(), 2);
+        assert_eq!(run.get(2), None);
+        for index in 0..2 {
+            batch.set_color(run.get(index).ok_or(Error::InvalidHandle)?, [9; 4])?;
+        }
+        assert!(batch.vertices()[..12].iter().all(|v| v.color == [9; 4]));
+        assert!(batch.vertices()[12..15].iter().all(|v| v.color == [3; 4]));
+        assert!(batch.vertices()[15..].iter().all(|v| v.color == [4; 4]));
+        batch.set_color(third, [8; 4])?;
+        assert!(batch.vertices()[15..].iter().all(|v| v.color == [8; 4]));
+        assert!(batch.vertices()[12..15].iter().all(|v| v.color == [3; 4]));
+        // Rewind to before the triangle and refill the same length with
+        // rectangles. The old run stays stale and the triangle slots now
+        // hold the refill, untouched by the old handles.
+        batch.rewind(before)?;
+        batch
+            .canvas()
+            .track_rects([(Rect::new(20., 0., 2., 2.), [5; 4])])?;
+        batch.canvas().triangle(
+            [
+                Point { x: 100., y: 100. },
+                Point { x: 110., y: 100. },
+                Point { x: 100., y: 110. },
+            ],
+            [6; 4],
+        )?;
+        assert_eq!(
+            batch.set_color(run.get(0).ok_or(Error::InvalidHandle)?, [7; 4]),
+            Err(Error::InvalidHandle)
+        );
+        assert_eq!(batch.vertices()[12].color, [5; 4]);
+        assert!(batch.vertices()[18..].iter().all(|v| v.color == [6; 4]));
+        Ok(())
+    }
+
+    #[test]
+    fn track_rects_failure_rolls_back_everything() -> DrawResult {
+        let mut batch = Batch::default();
+        let keep = batch
+            .canvas()
+            .track_rect(Rect::new(1., 1., 2., 2.), [1; 4])?;
+        batch.retain();
+        assert!(batch.retained());
+        let before = batch.vertices().to_vec();
+        // One good rectangle, then a bad one, then a good one. Nothing
+        // from the run may stay appended on failure.
+        let run = [
+            (Rect::new(0., 0., 1., 1.), [2; 4]),
+            (Rect::new(f32::NAN, 0., 1., 1.), [3; 4]),
+            (Rect::new(5., 5., 1., 1.), [4; 4]),
+        ];
+        assert_eq!(batch.canvas().track_rects(run), Err(Error::InvalidGeometry));
+        assert_eq!(batch.vertices(), before.as_slice());
+        assert!(batch.retained(), "failed run must keep retention");
+        batch.set_color(keep, [9; 4])?;
+        assert!(batch.vertices().iter().all(|v| v.color == [9; 4]));
+        // An empty run succeeds, appends nothing and yields no handles.
+        let empty = batch.canvas().track_rects([] as [(Rect, Color); 0])?;
+        assert_eq!(empty.len(), 0);
+        assert!(empty.is_empty());
+        assert_eq!(empty.get(0), None);
+        assert_eq!(batch.vertices().len(), before.len());
+        batch.set_width(keep, 4.)?;
+        assert_eq!(batch.vertices()[1].position[0], 5.);
+        Ok(())
+    }
+
+    #[test]
+    fn typed_edits_fail_atomically_on_bad_geometry() -> DrawResult {
+        let mut batch = Batch::default();
+        let rect = batch
+            .canvas()
+            .track_rect(Rect::new(3e38, 3e38, 0., 2.), [255; 4])?;
+        let before = batch.vertices().to_vec();
+        for bad in [
+            Rect::new(f32::NAN, 0., 1., 1.),
+            Rect::new(0., f32::INFINITY, 1., 1.),
+            Rect::new(0., 0., -1., 1.),
+            Rect::new(0., 0., 1., -1.),
+            Rect::new(3e38, 0., 3e38, 1.),
+        ] {
+            assert_eq!(batch.set_rect(rect, bad), Err(Error::InvalidGeometry));
+            assert_eq!(batch.vertices(), before.as_slice());
+        }
+        for (dx, dy) in [(f32::NAN, 0.), (0., f32::INFINITY), (3e38, 0.), (0., 3e38)] {
+            assert_eq!(batch.translate(rect, dx, dy), Err(Error::InvalidGeometry));
+            assert_eq!(batch.vertices(), before.as_slice());
+        }
+        batch.translate(rect, 0., 0.)?;
+        batch.set_color(rect, [255; 4])?;
+        batch.set_rect(rect, Rect::new(3e38, 3e38, 0., 2.))?;
+        batch.set_width(rect, 0.)?;
+        assert_eq!(batch.vertices(), before.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn typed_edits_see_raw_vertex_edits() -> DrawResult {
+        let mut batch = Batch::default();
+        let rect = batch
+            .canvas()
+            .track_rect(Rect::new(4., 8., 10., 20.), [1; 4])?;
+        {
+            let vertices = batch.edit(0..6).ok_or(Error::InvalidHandle)?;
+            vertices[0].position = [100., 100., 7.];
+            vertices[1].color = [5; 4];
+        }
+        // Translate shifts the vertices as the raw edit left them.
+        batch.translate(rect, 1., 2.)?;
+        assert_eq!(batch.vertices()[0].position, [101., 102., 7.]);
+        assert_eq!(batch.vertices()[1].color, [5; 4]);
+        // Set color covers every vertex of the rectangle.
+        batch.set_color(rect, [9; 4])?;
+        assert!(batch.vertices().iter().all(|v| v.color == [9; 4]));
+        // Set rect restores the six corners and zero depth, keeping color.
+        batch.set_rect(rect, Rect::new(0., 0., 2., 3.))?;
+        let mut expected = Batch::default();
+        expected.rect(0., 0., 2., 3., [9; 4])?;
+        assert_eq!(batch.vertices(), expected.vertices());
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    #[test]
+    fn vulkan_journal_skips_noops_and_failed_edits() -> DrawResult {
+        let mut batch = Batch::default();
+        let first = batch
+            .canvas()
+            .track_rect(Rect::new(0., 0., 2., 2.), [1; 4])?;
+        let second = batch
+            .canvas()
+            .track_rect(Rect::new(4., 0., 2., 2.), [2; 4])?;
+        let third = batch
+            .canvas()
+            .track_rect(Rect::new(8., 0., 2., 2.), [3; 4])?;
+        batch.retain();
+        let version = |b: &Batch| b.upload.version();
+        let floor = |b: &Batch| b.upload.floor();
+        let v0 = version(&batch);
+        batch.set_color(first, [1; 4])?;
+        batch.set_rect(first, Rect::new(0., 0., 2., 2.))?;
+        batch.translate(first, 0., 0.)?;
+        assert_eq!(version(&batch), v0, "no-op edits bumped the journal");
+        assert_eq!(
+            batch.set_rect(first, Rect::new(0., 0., -1., 2.)),
+            Err(Error::InvalidGeometry)
+        );
+        assert_eq!(
+            batch.translate(first, f32::NAN, 0.),
+            Err(Error::InvalidGeometry)
+        );
+        assert_eq!(version(&batch), v0, "failed edits bumped the journal");
+        batch.set_color(first, [9; 4])?;
+        assert_eq!(version(&batch), v0 + 1);
+        assert_eq!(batch.upload.edits()[0], 0..6);
+        batch.set_color(second, [9; 4])?;
+        batch.set_color(third, [9; 4])?;
+        // Three distinct ranges age out the first. An image that only
+        // holds the first edit misses the floor and gets a full upload.
+        assert_eq!(floor(&batch), version(&batch) - 2);
         Ok(())
     }
 
