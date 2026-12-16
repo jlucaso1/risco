@@ -1,3 +1,5 @@
+use super::Event;
+use crate::{DrawResult, Error};
 use std::{
     cell::Cell,
     ffi::{CStr, c_char, c_void},
@@ -164,6 +166,7 @@ unsafe extern "C" fn event(
         let s = &*data.cast::<State>();
         if object == s.callback.get() {
             s.callback.set(null_mut());
+            s.dirty.set(true);
             wl_proxy_destroy(object);
         } else if object == s.registry.get() && op == 0 {
             let name = CStr::from_ptr((*args.add(1)).string);
@@ -243,15 +246,15 @@ impl Connection {
     pub fn with_window<T>(
         title: &CStr,
         [w, h]: [u16; 2],
-        use_window: impl FnOnce(&Self) -> Result<T, &'static str>,
-    ) -> Result<T, &'static str> {
+        use_window: impl FnOnce(&Self) -> DrawResult<T>,
+    ) -> DrawResult<T> {
         if w == 0 || h == 0 || title.to_bytes().len() > 1024 || title.to_str().is_err() {
-            return Err("invalid window dimensions or title");
+            return Err(Error::InvalidWindow);
         }
         unsafe {
             let display = wl_display_connect(null());
             if display.is_null() {
-                return Err("cannot connect to Wayland");
+                return Err(Error::WaylandUnavailable);
             }
             let mut this = Self {
                 display,
@@ -276,7 +279,7 @@ impl Connection {
                 || s.compositor.get().is_null()
                 || s.wm.get().is_null()
             {
-                return Err("Wayland compositor or xdg-shell unavailable");
+                return Err(Error::MissingProtocol);
             }
             this.surface = wl_proxy_marshal_flags(
                 s.compositor.get(),
@@ -287,7 +290,7 @@ impl Connection {
                 null_mut::<c_void>(),
             );
             if this.surface.is_null() {
-                return Err("cannot create wl_surface");
+                return Err(Error::SurfaceCreation);
             }
             let xdg = wl_proxy_marshal_flags(
                 s.wm.get(),
@@ -300,12 +303,12 @@ impl Connection {
             );
             s.watch(&s.xdg, xdg);
             if s.failed.get() {
-                return Err("cannot create xdg_surface");
+                return Err(Error::SurfaceCreation);
             }
             let top = wl_proxy_marshal_flags(xdg, 1, &TOP, 1, 0, null_mut::<c_void>());
             s.watch(&s.top, top);
             if s.failed.get() {
-                return Err("cannot create xdg_toplevel");
+                return Err(Error::SurfaceCreation);
             }
             wl_proxy_marshal_flags(top, 2, null(), 1, 0, title.as_ptr());
             wl_proxy_marshal_flags(top, 3, null(), 1, 0, c"risco".as_ptr());
@@ -317,9 +320,9 @@ impl Connection {
         }
     }
 
-    fn dispatch(&self) -> Result<(), &'static str> {
+    fn dispatch(&self) -> DrawResult {
         if unsafe { wl_display_dispatch(self.display) } < 0 || self.state.failed.get() {
-            return Err("Wayland dispatch failed");
+            return Err(Error::Disconnected);
         }
         Ok(())
     }
@@ -328,23 +331,55 @@ impl Connection {
         self.state.size.get()
     }
 
-    #[cfg(all(test, feature = "vulkan"))]
+    #[cfg(test)]
     pub(super) fn resize_for_test(&self, size: [i32; 2]) {
         self.state.size.set(size);
     }
 
-    pub fn next(&self, animate: bool) -> Result<Option<bool>, &'static str> {
+    fn pending(&self) -> Event {
         let s = &self.state;
-        while !s.close.get()
-            && (!s.callback.get().is_null() || !(animate || s.space.get() || s.dirty.get()))
-        {
-            self.dispatch()?;
+        if s.close.get() {
+            return Event::Close;
+        }
+        if !s.callback.get().is_null() || !(s.space.get() || s.dirty.get()) {
+            return Event::Idle;
         }
         s.dirty.set(false);
-        Ok((!s.close.get()).then(|| s.space.replace(false)))
+        Event::Redraw {
+            size: self.size(),
+            space_pressed: s.space.replace(false),
+        }
     }
 
-    pub fn request_frame(&self) -> Result<(), &'static str> {
+    pub fn wait(&self) -> DrawResult<Event> {
+        loop {
+            match self.pending() {
+                Event::Idle => self.dispatch()?,
+                event => return Ok(event),
+            }
+        }
+    }
+
+    pub fn poll(&self) -> DrawResult<Event> {
+        #[link(name = "wayland-client")]
+        unsafe extern "C" {
+            fn wl_display_dispatch_timeout(
+                display: Ptr,
+                timeout: *const [std::ffi::c_long; 2],
+            ) -> i32;
+        }
+        if unsafe { wl_display_dispatch_timeout(self.display, &[0, 0]) } < 0
+            || self.state.failed.get()
+        {
+            return Err(Error::Disconnected);
+        }
+        Ok(self.pending())
+    }
+
+    pub fn request_frame(&self) -> DrawResult {
+        if !self.state.callback.get().is_null() {
+            return Ok(());
+        }
         unsafe {
             let callback = wl_proxy_marshal_flags(
                 self.surface,
@@ -357,7 +392,7 @@ impl Connection {
             self.state.watch(&self.state.callback, callback);
         }
         if self.state.failed.get() {
-            return Err("Wayland frame callback failed");
+            return Err(Error::FrameCallback);
         }
         Ok(())
     }

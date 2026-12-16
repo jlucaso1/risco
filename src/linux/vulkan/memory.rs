@@ -2,6 +2,7 @@ use super::{
     device::{Context, Result, check, create},
     ffi as vk,
 };
+use crate::Error;
 use std::ptr::null;
 
 fn allocate(
@@ -9,14 +10,18 @@ fn allocate(
     requirements: vk::MemoryRequirements,
     flags: u32,
 ) -> Result<vk::DeviceMemory> {
-    let types = &ctx.memory.memory_types[..ctx.memory.memory_type_count as usize];
+    let types = ctx
+        .memory
+        .memory_types
+        .get(..ctx.memory.memory_type_count as usize)
+        .ok_or(Error::InvalidDeviceData)?;
     let index = types
         .iter()
         .enumerate()
         .position(|(i, t)| {
             requirements.memory_type_bits & (1 << i) != 0 && t.property_flags & flags == flags
         })
-        .ok_or("no compatible Vulkan memory type")?;
+        .ok_or(Error::UnsupportedMemory)?;
     let info = vk::MemoryAllocateInfo {
         allocation_size: requirements.size,
         memory_type_index: index as u32,

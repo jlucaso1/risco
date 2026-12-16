@@ -1,6 +1,6 @@
 # Risco
 
-Risco is a small Rust drawing library for Linux games and applications. It draws two pixel-space layers around a 3D scene. Each nonempty layer submits one triangle batch. The renderer reuses its vertex storage across frames.
+Risco is a small Rust drawing library for Linux games and applications. Its default scene draws two pixel-space layers around a 3D scene. You can also choose your own layer order. Each nonempty layer submits one triangle batch. The renderer reuses its vertex storage across frames.
 
 Risco uses no third-party Rust crates. Both renderers use native Wayland, xdg-shell and the system `wayland-client` library. OpenGL is the default. It uses `wayland-egl`, `EGL` and desktop `OpenGL` with a compatibility profile. Enable `vulkan` to link the system Vulkan loader instead. Prism prints the active backend and renderer.
 
@@ -24,7 +24,9 @@ forge run --locked --release --features vulkan --example panel
 
 Both builds use the same scene, camera, input and Wayland event loop. The Vulkan backend targets 64-bit Linux with a graphics queue that can present to Wayland. It selects the first compatible device in loader order. It needs a UNORM surface format, D16 depth and coherent host-visible memory for vertex uploads. The renderer prefers mailbox presentation with one image above the surface minimum when available. FIFO is the fallback. The compositor schedules animation through frame callbacks.
 
-Each swapchain image owns a mapped vertex buffer, a command buffer and synchronization objects. Risco updates the vertices on each draw. It reuses recorded commands while the layer counts, clear color, camera and buffer binding stay the same. A resize rebuilds the swapchain. Readback buffers exist only in test builds.
+Each swapchain image owns a mapped vertex buffer, a command buffer and synchronization objects. Risco uploads a retained batch in full the first time each image uses it, or when the buffer or batch offset changes. Each image tracks the revision it received. Risco skips unchanged batches and keeps the last two distinct edit ranges. It combines overlapping ranges and copies distant edits separately. An image that misses more history gets a full upload.
+
+Risco reuses recorded commands while the layer counts, clear color, camera and buffer binding stay the same. A resize rebuilds the swapchain. Readback buffers exist only in test builds.
 
 The checked-in SPIR-V files let ordinary builds run without a shader compiler. After editing the GLSL sources in `src/linux/vulkan`, run `./tools/shaders.sh` with `glslc` and `spirv-val` installed.
 
@@ -60,23 +62,82 @@ env VK_DRIVER_FILES=/usr/share/vulkan/icd.d/intel_icd.json forge run --locked --
 ## Draw a frame
 
 ```rust
-use risco::{Control, run};
+use risco::{Control, DrawResult, Rect, run};
 
-fn main() -> Result<(), &'static str> {
+fn main() -> DrawResult {
     run(c"Rectangle", [420, 240], |frame, scene| {
         let [w, h] = frame.size;
         scene.clear = [9, 16, 33, 255];
-        scene.overlay.rect(w / 2. - 40., h / 2. - 20., 80., 40., [87, 248, 206, 255]);
-        Control::Wait
+        let bounds = Rect::new(w / 2. - 40., h / 2. - 20., 80., 40.);
+        scene.canvas().rect(bounds, [87, 248, 206, 255])?;
+        Ok(Control::Wait)
     })
 }
 ```
 
-The callback rebuilds the batches each frame. When the triangle count is known, call `batch.reserve_triangles(count)` before drawing. Each rectangle and quad uses two triangles. The next frame reuses that capacity.
+The callback returns `DrawResult<Control>`. Return `Ok(Control::Animate)` for another frame, `Ok(Control::Wait)` to redraw on input or configuration changes, or `Ok(Control::Exit)` to exit without presenting. Use `?` on drawing and reservation calls. A failed allocation preserves the batch. A callback error ends the loop before submission. Match `risco::Error` variants such as `OutOfMemory`, `CapacityOverflow` and `DeviceLost` to handle failures.
 
-Colors are RGBA bytes. The background and overlay use a top-left origin with positive Y down. The world uses Y up, a perspective camera looking toward negative Z and depth testing for opaque triangles. Camera pitch is in degrees. `RotationY::radians` takes radians.
+`scene.canvas()` borrows the overlay. Use `batch.canvas()` for other pixel-space layers. A translated or transformed canvas borrows its parent and applies a local affine transform. Dropping that borrow restores the parent coordinates. [Panel](examples/panel.rs) positions the knob relative to its track.
 
-Return `Control::Animate` to request a compositor frame, `Control::Wait` to redraw on input or configuration changes, or `Control::Exit` to leave the loop. The current keyboard interface covers Space and Escape.
+A batch stores triangles with per-vertex RGBA bytes. Two triangles form each quad or rectangle. For a known count, call `batch.reserve_triangles(count)?` before drawing. For a fixed mesh, prepare an array once and use `batch.triangles(&faces)?`. The batch owns its copy. Each batch and the combined Vulkan vertex stream must fit a 32-bit unsigned vertex count. OpenGL accepts at most a signed 32-bit count per batch.
+
+## Update a retained layer
+
+Risco clears transient batches before each callback and keeps their capacity. Call `retain()` after drawing geometry that should survive frame resets. [Prism](examples/prism.rs) tracks a rectangle for its progress bar and saves a mark before the pause controls.
+
+```rust
+use risco::{Batch, DrawResult, Rect};
+
+fn progress(ui: &mut Batch) -> DrawResult {
+    let bar = ui.canvas().track_rect(Rect::new(8., 8., 0., 4.), [87, 248, 206, 255])?;
+    let end = ui.mark()?;
+    ui.rect(8., 24., 12., 12., [255; 4])?;
+    ui.retain();
+    ui.set_width(bar, 96.)?;
+    ui.rewind(end)?;
+    ui.rect(8., 24., 16., 12., [240; 4])?;
+    ui.retain();
+    Ok(())
+}
+```
+
+A handle follows its batch when the batch moves. Clearing or truncating through any tracked rectangle or mark invalidates all handles for that batch. Using a stale handle or one from another batch returns `Error::InvalidHandle`. Appending or shortening the batch ends retention. Call `retain()` again after rebuilding.
+
+Use `batch.edit(start..end)` to edit raw vertices in place. An invalid range returns `None`. Calling `vertices_mut()` marks the entire batch for upload. Both methods preserve retention. Keep tracked rectangles axis-aligned when editing their vertices directly.
+
+## Drive the window yourself
+
+Use `with_window` to control when to process events and present a frame. The window and renderer live inside the callback. The layer count is a const generic. Pick the maximum at compile time and use `Layer::Empty` to leave slots unused. The composition borrows batches, so changing their order needs no vertex copies on the CPU.
+
+```rust
+use risco::{Batch, Camera, Composition, DrawResult, Event, Layer, Rect, with_window};
+
+fn main() -> DrawResult {
+    with_window::<4, _>(c"Layers", [420, 240], |window, renderer| {
+        let mut panel = Batch::default();
+        panel.canvas().rect(Rect::new(20., 20., 96., 48.), [87, 248, 206, 255])?;
+        panel.retain();
+        let mut hud = Batch::default();
+        hud.rect(28., 28., 16., 16., [255; 4])?;
+        hud.retain();
+        let mut visible = true;
+        while let Event::Redraw { space_pressed, .. } = window.wait()? {
+            visible ^= space_pressed;
+            let icon = if visible { Layer::Flat(&hud) } else { Layer::Empty };
+            renderer.present(&Composition {
+                clear: [9, 16, 33, 255],
+                camera: Camera::default(),
+                layers: [Layer::Flat(&panel), Layer::Empty, icon, Layer::Empty],
+            })?;
+        }
+        Ok(())
+    })
+}
+```
+
+For animation, call `window.request_frame()?` before presenting. For an external event loop, `window.poll()?` returns `Event::Idle` when there is no work. This method needs a Wayland client library with `wl_display_dispatch_timeout`. Avoid spinning on idle. Escape closes the window and Space sets `space_pressed`. Propagate presentation errors and reopen the window before retrying.
+
+Flat layers use pixel coordinates with positive Y down. World layers share one camera and depth buffer, with positive Y up and a view toward negative Z. Camera pitch uses degrees. `RotationY::radians` takes radians. Use `scene.composition()` for the default order of background, world and overlay.
 
 ## Compare CPU rotation
 
@@ -108,9 +169,24 @@ forge test --locked --all-targets --features vulkan
 forge test --locked --no-default-features
 ```
 
-Run the pixel readback tests in a Wayland session. They cover depth ordering, blending and frame callbacks. The Vulkan test also recreates the swapchain and requires transfer-source support on the surface.
+### Drawing budgets
+
+Normal tests run the [Prism workload](bench/budgets.rs) without a display. The first 800 by 520 frame has a budget of three Rust allocations and 64,800 requested bytes. Drawing into a reserved batch, rotating vertices, animating and changing the pause label must allocate nothing on the drawing thread. Compile-time assertions bound the sizes of `Vertex`, `Batch` and `Scene`.
+
+On Linux x86-64 with AVX, use Valgrind Callgrind to check instruction counts. These commands keep symbols only for the test build.
 
 ```sh
-forge test --locked --release --lib -- --ignored
-forge test --locked --release --lib --features vulkan -- --ignored
+forge test --locked --release --example prism --config profile.release.strip=false -- --ignored --nocapture
+forge test --locked --release --features vulkan --example prism --config profile.release.strip=false -- --ignored --nocapture
+```
+
+The limits cover 32,000 rectangles, 64 rotations of 3,000 vertices, 256 animated frames and 64 pause changes. They were measured with Forge 0.2.1 and Valgrind 3.26. Compiler changes can affect these counts. Compare both revisions with the same tools before changing a limit.
+
+### GPU checks
+
+Run the GPU tests in a Wayland session. They cover the callback loop and a five-layer composition. The 48-frame test reads pixels after presentation work. It checks depth, blending, clipping, resize, layer order and draw counts. Vulkan requires transfer-source support. Each reused image in the retained fixture needs one 96-byte update, no new vertex buffer and no command recording. The checks count application work. Driver memory and GPU time require separate measurements.
+
+```sh
+forge test --locked --release --lib -- --ignored --test-threads=1
+forge test --locked --release --lib --features vulkan -- --ignored --test-threads=1
 ```

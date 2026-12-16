@@ -1,6 +1,6 @@
-use risco::{Control, run};
+use risco::{Control, Rect, run};
 
-fn main() -> Result<(), &'static str> {
+fn main() -> risco::DrawResult {
     let mut active = false;
     run(c"Risco | Toggle with Space", [420, 240], |frame, scene| {
         active ^= frame.space_pressed;
@@ -12,11 +12,13 @@ fn main() -> Result<(), &'static str> {
         } else {
             [56, 74, 104, 255]
         };
-        scene.overlay.rect(x, y, 112., 64., color);
-        let knob = x + if active { 56. } else { 8. };
-        scene
-            .overlay
-            .rect(knob, y + 8., 48., 48., [238, 245, 255, 255]);
-        Control::Wait
+        scene.overlay.reserve_triangles(4)?;
+        let mut canvas = scene.overlay.canvas();
+        canvas.rect(Rect::new(x, y, 112., 64.), color)?;
+        let knob = if active { 56. } else { 8. };
+        canvas
+            .translated(x, y)
+            .rect(Rect::new(knob, 8., 48., 48.), [238, 245, 255, 255])?;
+        Ok(Control::Wait)
     })
 }

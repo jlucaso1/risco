@@ -1,12 +1,12 @@
-use risco::{Batch, Color, Control, RotationY, Scene, Vertex, run};
+use risco::{Batch, Color, Control, DrawResult, Mark, Rect, RectId, RotationY, Scene, Vertex, run};
 use std::{f32::consts::TAU, time::Instant};
 
 const MINT: Color = [87, 248, 206, 255];
 const ICE: Color = [220, 238, 255, 255];
 const GRID: Color = [44, 70, 97, 255];
 
-fn main() -> Result<(), &'static str> {
-    let dial = Dial::new();
+fn main() -> risco::DrawResult {
+    let mut dial = Dial::new();
     let mut angle = 0.25;
     let mut paused = false;
     let mut last = None;
@@ -23,21 +23,53 @@ fn main() -> Result<(), &'static str> {
             eprintln!("OpenGL {:?}", frame.renderer);
         }
         paused ^= frame.space_pressed;
-        draw(scene, frame.size, angle, paused, &dial);
-        if paused {
+        draw(scene, frame.size, angle, paused, &mut dial)?;
+        Ok(if paused {
             Control::Wait
         } else {
             Control::Animate
-        }
+        })
     })
 }
 
-fn draw(scene: &mut Scene, [w, h]: [f32; 2], angle: f32, paused: bool, dial: &Dial) {
-    scene.camera.pitch_degrees = 18.;
-    scene.clear = CLEAR;
-    background(&mut scene.background, w, h, dial);
-    prism(&mut scene.world, angle);
-    overlay(&mut scene.overlay, w, h, angle, paused);
+fn draw(
+    scene: &mut Scene,
+    [w, h]: [f32; 2],
+    angle: f32,
+    paused: bool,
+    dial: &mut Dial,
+) -> DrawResult {
+    let resized = dial.size != [w, h];
+    if resized || scene.background.vertices().is_empty() {
+        scene.camera.pitch_degrees = 18.;
+        scene.clear = CLEAR;
+        scene.background.clear();
+        background(&mut scene.background, w, h)?;
+        scene.background.retain();
+        dial.size = [w, h];
+    }
+    let mesh = &mut scene.world;
+    mesh.triangles(dial.faces.as_flattened())?;
+    RotationY::radians(angle).apply(mesh.vertices_mut());
+    let ui = &mut scene.overlay;
+    let rebuild = resized || ui.vertices().is_empty();
+    let (bar, labels) = match dial.hud {
+        Some(saved) if !rebuild => saved,
+        _ => {
+            ui.clear();
+            let saved = overlay(ui, w, h)?;
+            dial.hud = Some(saved);
+            saved
+        }
+    };
+    if rebuild || dial.paused != paused {
+        ui.rewind(labels)?;
+        controls(ui, w, h, paused)?;
+        ui.retain();
+        dial.paused = paused;
+    }
+    ui.set_width(bar, (w - 48.) * angle / TAU)?;
+    Ok(())
 }
 
 const CLEAR: Color = [9, 16, 33, 255];
@@ -54,44 +86,49 @@ const SECTORS: usize = 64;
 const TICKS: usize = 120;
 
 struct Dial {
-    rim: [(f32, f32); SECTORS + 1],
-    ticks: [(f32, f32); TICKS],
+    size: [f32; 2],
+    hud: Option<(RectId, Mark)>,
+    paused: bool,
+    faces: [[[Vertex; 3]; 4]; PALETTE.len()],
 }
 
 impl Dial {
     fn new() -> Self {
         Self {
-            rim: std::array::from_fn(|i| (i as f32 * TAU / SECTORS as f32).sin_cos()),
-            ticks: std::array::from_fn(|i| (i as f32 * TAU / TICKS as f32).sin_cos()),
+            size: [0.; 2],
+            hud: None,
+            paused: false,
+            faces: std::array::from_fn(face),
         }
     }
 }
 
-fn background(bg: &mut Batch, w: f32, h: f32, dial: &Dial) {
+fn background(bg: &mut Batch, w: f32, h: f32) -> DrawResult {
     let (cx, cy) = (w * 0.5, h * 0.5);
     let radius = w.min(h) * 0.36;
     let step = ((w.max(h) / 96.) as usize).max(32);
     let cols = (20..w as usize).step_by(step);
     let rows = (72..(h - 60.) as usize).step_by(step);
-    bg.reserve_triangles(SECTORS + 2 * (TICKS + cols.len() * rows.len()));
+    bg.reserve_triangles(SECTORS + 2 * (TICKS + cols.len() * rows.len()))?;
 
     let rim = |i: usize| {
-        let (s, c) = dial.rim[i];
+        let (s, c) = (i as f32 * TAU / SECTORS as f32).sin_cos();
         Vertex::new([cx + c * radius * 1.55, cy + s * radius * 1.55, 0.], CLEAR)
     };
     let center = Vertex::new([cx, cy, 0.], [22, 55, 79, 255]);
     let mut prev = rim(0);
     for i in 1..=SECTORS {
         let next = rim(i);
-        bg.triangle([center, prev, next]);
+        bg.triangle([center, prev, next])?;
         prev = next;
     }
     for x in cols {
         for y in rows.clone() {
-            bg.rect(x as f32, y as f32, 2., 2., GRID);
+            bg.rect(x as f32, y as f32, 2., 2., GRID)?;
         }
     }
-    for (i, &(s, c)) in dial.ticks.iter().enumerate() {
+    for i in 0..TICKS {
+        let (s, c) = (i as f32 * TAU / TICKS as f32).sin_cos();
         let r = if i % 10 == 0 { 4. } else { 2. };
         bg.rect(
             cx + c * radius - r / 2.,
@@ -103,58 +140,65 @@ fn background(bg: &mut Batch, w: f32, h: f32, dial: &Dial) {
             } else {
                 [65, 110, 137, 255]
             },
-        );
+        )?;
     }
+    Ok(())
 }
 
-fn prism(mesh: &mut Batch, angle: f32) {
+fn face(i: usize) -> [[Vertex; 3]; 4] {
     let point = |i: usize, y: f32, r: f32, offset: f32, color: Color| {
         let (s, c) = (i as f32 * TAU / 6. + offset).sin_cos();
         Vertex::new([s * r, y, c * r], color)
     };
-    mesh.reserve_triangles(4 * PALETTE.len());
-    for i in 0..PALETTE.len() {
-        let color = PALETTE[i];
-        let next = PALETTE[(i + 1) % PALETTE.len()];
-        let a = point(i, 0.37, 1.22, 0., color);
-        let b = point(i + 1, 0.37, 1.22, 0., next);
-        let c = point(i, -0.58, 0.94, TAU / 12., [42, 50, 134, 255]);
-        let d = point(i + 1, -0.58, 0.94, TAU / 12., next);
-        let tip = if i % 2 == 0 {
-            ICE
-        } else {
-            [127, 184, 235, 255]
-        };
-        mesh.triangle([
+
+    let color = PALETTE[i];
+    let next = PALETTE[(i + 1) % PALETTE.len()];
+    let a = point(i, 0.37, 1.22, 0., color);
+    let b = point(i + 1, 0.37, 1.22, 0., next);
+    let c = point(i, -0.58, 0.94, TAU / 12., [42, 50, 134, 255]);
+    let d = point(i + 1, -0.58, 0.94, TAU / 12., next);
+    let tip = if i.is_multiple_of(2) {
+        ICE
+    } else {
+        [127, 184, 235, 255]
+    };
+    [
+        [
             a,
             Vertex::new(b.position, color),
             Vertex::new([0., 1.65, 0.], tip),
-        ]);
-        mesh.triangle([a, b, c]);
-        mesh.triangle([b, c, d]);
-        mesh.triangle([c, d, Vertex::new([0., -1.75, 0.], [18, 22, 73, 255])]);
-    }
-    RotationY::radians(angle).apply(mesh.vertices_mut());
+        ],
+        [a, b, c],
+        [b, c, d],
+        [c, d, Vertex::new([0., -1.75, 0.], [18, 22, 73, 255])],
+    ]
 }
 
-fn overlay(ui: &mut Batch, w: f32, h: f32, angle: f32, paused: bool) {
+const PAUSE: &str = "PAUSE";
+const PLAY: &str = "PLAY";
+fn overlay(ui: &mut Batch, w: f32, h: f32) -> DrawResult<(RectId, Mark)> {
     const TITLE: &str = "RISCO";
     const MODE: &str = "3D";
     const KEY: &str = "SPACE";
-    const PAUSE: &str = "PAUSE";
-    const PLAY: &str = "PLAY";
     const CELLS: usize = pixels(TITLE) + pixels(MODE) + pixels(KEY) + pixels(PAUSE);
     const _: () = assert!(pixels(PLAY) <= pixels(PAUSE));
-    ui.reserve_triangles(2 * (CELLS + 2 + PALETTE.len()));
-    label(ui, TITLE, 24., 22., 4., ICE);
-    label(ui, MODE, w - 57., 24., 3., MINT);
-    ui.rect(24., h - 48., w - 48., 1., GRID);
-    ui.rect(24., h - 48., (w - 48.) * angle / TAU, 2., MINT);
-    label(ui, KEY, 24., h - 30., 2., MINT);
-    label(ui, if paused { PLAY } else { PAUSE }, 77., h - 30., 2., ICE);
+    ui.reserve_triangles(2 * (CELLS + 2 + PALETTE.len()))?;
+    label(ui, TITLE, 24., 22., 4., ICE)?;
+    label(ui, MODE, w - 57., 24., 3., MINT)?;
+    ui.rect(24., h - 48., w - 48., 1., GRID)?;
+    let bar = ui
+        .canvas()
+        .track_rect(Rect::new(24., h - 48., 0., 2.), MINT)?;
+    label(ui, KEY, 24., h - 30., 2., MINT)?;
+    Ok((bar, ui.mark()?))
+}
+
+fn controls(ui: &mut Batch, w: f32, h: f32, paused: bool) -> DrawResult {
+    label(ui, if paused { PLAY } else { PAUSE }, 77., h - 30., 2., ICE)?;
     for (i, color) in PALETTE.into_iter().enumerate() {
-        ui.rect(w - 110. + 15. * i as f32, h - 30., 10., 10., color);
+        ui.rect(w - 110. + 15. * i as f32, h - 30., 10., 10., color)?;
     }
+    Ok(())
 }
 
 const fn glyph(ch: u8) -> u16 {
@@ -189,7 +233,14 @@ const fn pixels(text: &str) -> usize {
 }
 
 #[inline(never)]
-fn label(batch: &mut Batch, text: &str, mut x: f32, y: f32, scale: f32, color: Color) {
+fn label(
+    batch: &mut Batch,
+    text: &str,
+    mut x: f32,
+    y: f32,
+    scale: f32,
+    color: Color,
+) -> DrawResult {
     for ch in text.bytes() {
         let mut bits = glyph(ch);
         while bits != 0 {
@@ -201,8 +252,41 @@ fn label(batch: &mut Batch, text: &str, mut x: f32, y: f32, scale: f32, color: C
                 scale,
                 scale,
                 color,
-            );
+            )?;
         }
         x += scale * 4.;
     }
+    Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_frames_match_fresh_geometry_after_resize_pause_and_wrap() {
+        let mut dial = Dial::new();
+        let mut scene = Scene::default();
+        for (size, angle, paused) in [
+            ([800., 520.], 0., false),
+            ([800., 520.], TAU - 0.01, false),
+            ([800., 520.], 0., false),
+            ([800., 520.], 0.1, true),
+            ([320., 240.], 0.1, true),
+            ([320., 240.], 1., false),
+            ([800., 520.], 2., false),
+        ] {
+            scene.reset();
+            draw(&mut scene, size, angle, paused, &mut dial).unwrap();
+            let mut reference = Scene::default();
+            draw(&mut reference, size, angle, paused, &mut Dial::new()).unwrap();
+            assert_eq!(scene.background.vertices(), reference.background.vertices());
+            assert_eq!(scene.world.vertices(), reference.world.vertices());
+            assert_eq!(scene.overlay.vertices(), reference.overlay.vertices());
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../bench/budgets.rs"]
+mod budgets;

@@ -1,0 +1,227 @@
+use super::{Gpu, wayland::Connection};
+use crate::{DrawResult, Scene, Vertex};
+use std::cell::Cell;
+
+thread_local! {
+    static DRAWS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    #[cfg(feature = "vulkan")]
+    static UPLOAD: Cell<usize> = const { Cell::new(0) };
+    #[cfg(feature = "vulkan")]
+    static ALLOCATED: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) fn draw(vertices: usize) {
+    let (calls, total) = DRAWS.get();
+    DRAWS.set((calls + 1, total + vertices));
+}
+
+#[cfg(feature = "vulkan")]
+pub(super) fn upload(vertices: usize) {
+    UPLOAD.set(UPLOAD.get() + vertices * size_of::<Vertex>());
+}
+
+#[cfg(feature = "vulkan")]
+pub(super) fn take_upload() -> usize {
+    UPLOAD.take()
+}
+
+#[cfg(feature = "vulkan")]
+pub(super) fn allocated(bytes: usize) {
+    ALLOCATED.set(ALLOCATED.get() + bytes);
+}
+
+#[test]
+#[ignore = "requires Wayland and GPU readback"]
+fn layer_order_and_frame_cost() -> DrawResult {
+    Connection::with_window(c"Risco test", [320, 240], |window| {
+        let gpu = Gpu::open(window)?;
+        #[cfg(feature = "vulkan")]
+        let mut gpu = gpu;
+        #[cfg(feature = "vulkan")]
+        let mut images = std::collections::BTreeSet::new();
+        let mut scene = Scene::default();
+        for i in 0..48 {
+            if i == 15 {
+                window.resize_for_test([416, 272]);
+            }
+            #[cfg(feature = "vulkan")]
+            if i == 10 {
+                gpu.invalidate();
+            }
+            let [w, h] = window.size();
+            let (width, height) = (w as f32, h as f32);
+            scene.reset();
+            scene.clear = [0, 0, 255, 255];
+            scene.camera.distance = if (20..30).contains(&i) { 100. } else { 6. };
+            let expected = match i {
+                30.. => {
+                    if i == 30 {
+                        scene
+                            .background
+                            .rect(0., 0., width, height, [0, 255, 0, 255])?;
+                        scene.background.retain();
+                        scene.overlay.rect(0., 0., 16., 16., [255; 4])?;
+                        scene.overlay.rect(16., 0., 16., 16., [255; 4])?;
+                        scene.overlay.retain();
+                    }
+                    let color = [i * 5, 0, 0, 255];
+                    for v in scene.overlay.edit(6..12).unwrap() {
+                        v.color = color;
+                    }
+                    [0, 255, 0]
+                }
+                _ if i % 5 == 0 => [0, 0, 255],
+                _ if i % 5 == 1 => {
+                    for (z, color) in [(1., [255, 0, 0, 255]), (-1., [0, 0, 0, 255])] {
+                        scene.world.triangle(
+                            [[-1., -1., z], [1., -1., z], [0., 1., z]]
+                                .map(|p| Vertex::new(p, color)),
+                        )?;
+                    }
+                    if i >= 20 { [0, 0, 255] } else { [255, 0, 0] }
+                }
+                _ if i % 5 == 2 => {
+                    scene
+                        .background
+                        .rect(0., 0., width, height, [0, 255, 0, 255])?;
+                    scene
+                        .overlay
+                        .rect(0., 0., width, height, [255, 0, 0, 128])?;
+                    [128, 127, 0]
+                }
+                _ => {
+                    if i % 5 == 3 {
+                        scene.background.rect(0., 0., width, height, [255; 4])?;
+                        scene.world.triangle(
+                            [[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]]
+                                .map(|p| Vertex::new(p, [255; 4])),
+                        )?;
+                    }
+                    let c = if i % 5 == 3 { [255, 0, 0] } else { [0, 255, 0] };
+                    scene
+                        .overlay
+                        .rect(0., 0., width, height, [c[0], c[1], c[2], 255])?;
+                    c
+                }
+            };
+            window.request_frame()?;
+            let pixels = gpu.render_pixels(&scene.composition())?;
+            let draws = DRAWS.take();
+            #[cfg(feature = "vulkan")]
+            let cost = (take_upload(), ALLOCATED.take());
+            assert_eq!(pixels.len(), w as usize * h as usize * 4);
+            if i >= 30 {
+                #[cfg(feature = "vulkan")]
+                if images.insert(gpu.image_index()) {
+                    assert_eq!(draws, (2, 18));
+                    assert_eq!(cost, (288, 512));
+                } else {
+                    assert_eq!(draws, (0, 0));
+                    assert_eq!(cost, (96, 0));
+                }
+                #[cfg(not(feature = "vulkan"))]
+                assert_eq!(draws, (2, 18));
+            } else {
+                let expected = [(0, 0), (1, 6), (2, 12), (3, 15), (1, 6)][i as usize % 5];
+                if !cfg!(feature = "vulkan") || draws.0 != 0 {
+                    assert_eq!(draws, expected);
+                }
+            }
+            for (n, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                let x = n % w as usize;
+                let y = h as usize - 1 - n / w as usize;
+                let rgb = match i {
+                    30.. if y < 16 && x < 16 => [255; 3],
+                    30.. if y < 16 && x < 32 => [i * 5, 0, 0],
+                    _ if i < 20 && i % 5 == 1 && (x != w as usize / 2 || y != h as usize / 2) => {
+                        continue;
+                    }
+                    _ => expected,
+                };
+                assert!(
+                    p[..3].iter().zip(rgb).all(|(&a, b)| a.abs_diff(b) <= 1),
+                    "frame {i} at ({x},{y}) got {p:?}, expected {rgb:?}"
+                );
+            }
+            assert!(matches!(window.wait()?, super::Event::Redraw { .. }));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn manual_loop_and_custom_layers() -> DrawResult {
+    use crate::{Batch, Camera, Composition, Event, Layer, Rect, with_window};
+    with_window::<5, _>(c"Layers", [320, 240], |window, renderer| {
+        assert!(matches!(window.wait()?, Event::Redraw { .. }));
+        assert!(!renderer.name().to_bytes().is_empty());
+        let [w, h] = window.size();
+        let mut red = Batch::default();
+        let mut green = Batch::default();
+        let bounds = Rect::new(0., 0., w as f32, h as f32);
+        red.canvas().rect(bounds, [255, 0, 0, 255])?;
+        green.canvas().rect(bounds, [0, 255, 0, 255])?;
+        red.retain();
+        green.retain();
+        let mut plan = Composition {
+            clear: [0, 0, 255, 255],
+            camera: Camera {
+                distance: 100.,
+                ..Camera::default()
+            },
+            layers: [
+                Layer::Flat(&red),
+                Layer::Empty,
+                Layer::Flat(&green),
+                Layer::Flat(&red),
+                Layer::Flat(&green),
+            ],
+        };
+        window.request_frame()?;
+        window.request_frame()?;
+        renderer.present(&plan)?;
+        assert!(matches!(window.wait()?, Event::Redraw { .. }));
+        assert_ne!(window.poll()?, Event::Close);
+        for i in 0..24 {
+            // Only the projection changes. The far plane clips the world rectangle.
+            plan.layers[4] = if i % 2 == 0 {
+                Layer::World(&green)
+            } else {
+                Layer::Flat(&green)
+            };
+            window.request_frame()?;
+            let pixels = renderer.gpu.render_pixels(&plan)?;
+            let center = ((h / 2 * w + w / 2) * 4) as usize;
+            let expected = if i % 2 == 0 { [255, 0, 0] } else { [0, 255, 0] };
+            assert_eq!(pixels[center..center + 3], expected);
+            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn invalid_size_is_rejected_before_connecting() {
+    let error = super::run(c"Bad size", [0, 32], |_, _| unreachable!());
+    assert_eq!(error, Err(crate::Error::InvalidWindow));
+}
+
+#[test]
+#[ignore = "requires a Wayland compositor"]
+fn animation_uses_callbacks_and_propagates_paint_errors() {
+    use super::Control;
+    let mut calls = 0;
+    let result = super::run(c"Callbacks", [320, 240], |_, scene| {
+        calls += 1;
+        if calls == 3 {
+            return Err(crate::Error::InvalidHandle);
+        }
+        scene
+            .canvas()
+            .rect(crate::Rect::new(0., 0., 8., 8.), [255; 4])?;
+        Ok(Control::Animate)
+    });
+    assert_eq!(result, Err(crate::Error::InvalidHandle));
+    assert_eq!(calls, 3);
+}

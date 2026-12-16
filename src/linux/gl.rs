@@ -1,5 +1,5 @@
 use super::wayland::{Connection, Ptr};
-use crate::{Batch, Scene, Vertex};
+use crate::{Batch, Composition, DrawResult, Error, Layer, Vertex};
 use std::{
     cell::Cell,
     ffi::{CStr, c_void},
@@ -93,12 +93,12 @@ pub(super) struct Gpu<'a> {
 }
 
 impl<'a> Gpu<'a> {
-    pub fn open(connection: &'a Connection) -> Result<Self, &'static str> {
+    pub fn open(connection: &'a Connection) -> DrawResult<Self> {
         let size = connection.size();
         unsafe {
             let display = eglGetPlatformDisplay(EGL_WAYLAND, connection.display, null());
             if display.is_null() || eglInitialize(display, null_mut(), null_mut()) == 0 {
-                return Err("Wayland EGL unavailable");
+                return Err(Error::EglUnavailable);
             }
             let mut gpu = Self {
                 connection,
@@ -129,21 +129,21 @@ impl<'a> Gpu<'a> {
                 || eglChooseConfig(display, attrs.as_ptr(), &mut config, 1, &mut found) == 0
                 || found != 1
             {
-                return Err("no EGL OpenGL window configuration");
+                return Err(Error::UnsupportedFormat);
             }
             gpu.window = wl_egl_window_create(connection.surface, size[0], size[1]);
             if gpu.window.is_null() {
-                return Err("cannot create EGL window");
+                return Err(Error::SurfaceCreation);
             }
             gpu.context = eglCreateContext(display, config, null_mut(), null());
             if gpu.context.is_null() {
-                return Err("cannot create OpenGL context");
+                return Err(Error::ContextCreation);
             }
             gpu.surface = eglCreateWindowSurface(display, config, gpu.window, null());
             if gpu.surface.is_null()
                 || eglMakeCurrent(display, gpu.surface, gpu.surface, gpu.context) == 0
             {
-                return Err("cannot bind EGL surface");
+                return Err(Error::SurfaceCreation);
             }
             // Wayland frame callbacks already pace presentation.
             eglSwapInterval(display, 0);
@@ -154,7 +154,7 @@ impl<'a> Gpu<'a> {
             glEnableClientState(COLOR_ARRAY);
             glBlendFunc(SRC_ALPHA, ONE_MINUS_SRC_ALPHA);
             if glGetError() != 0 {
-                return Err("OpenGL compatibility profile required");
+                return Err(Error::UnsupportedProfile);
             }
             Ok(gpu)
         }
@@ -168,12 +168,12 @@ impl<'a> Gpu<'a> {
         unsafe { CStr::from_ptr(ptr.cast()) }
     }
 
-    pub fn render(&self, scene: &Scene) -> Result<(), &'static str> {
+    pub fn render<const N: usize>(&self, scene: &Composition<'_, N>) -> DrawResult {
         self.draw(scene)?;
         self.present()
     }
 
-    pub fn draw(&self, scene: &Scene) -> Result<(), &'static str> {
+    pub fn draw<const N: usize>(&self, scene: &Composition<'_, N>) -> DrawResult {
         let [w, h] = self.connection.size();
         unsafe {
             if self.size.get() != [w, h] {
@@ -184,10 +184,18 @@ impl<'a> Gpu<'a> {
             }
             let [r, g, b, a] = scene.clear.map(|v| v as f32 / 255.);
             glClearColor(r, g, b, a);
-            let has_world = !scene.world.vertices().is_empty();
+
             glClear(COLOR_BUFFER_BIT | DEPTH_BUFFER_BIT);
-            submit(&scene.background)?;
-            if has_world {
+            for &layer in &scene.layers {
+                let batch = match layer {
+                    Layer::Empty => continue,
+                    Layer::Flat(batch) => {
+                        submit(batch)?;
+                        continue;
+                    }
+                    Layer::World(batch) if batch.vertices().is_empty() => continue,
+                    Layer::World(batch) => batch,
+                };
                 glEnable(DEPTH_TEST);
                 glDisable(BLEND);
                 glLoadIdentity();
@@ -203,25 +211,25 @@ impl<'a> Gpu<'a> {
                 glMatrixMode(MODELVIEW);
                 glTranslatef(0., 0., -scene.camera.distance);
                 glRotatef(scene.camera.pitch_degrees, 1., 0., 0.);
-                let result = submit(&scene.world);
+                let result = submit(batch);
                 glLoadIdentity();
                 orthographic(w, h);
                 glEnable(BLEND);
                 glDisable(DEPTH_TEST);
                 result?;
             }
-            submit(&scene.overlay)?;
+
             if cfg!(debug_assertions) && glGetError() != 0 {
-                return Err("OpenGL draw failed");
+                return Err(Error::DrawFailed);
             }
             Ok(())
         }
     }
 
-    pub fn present(&self) -> Result<(), &'static str> {
+    pub fn present(&self) -> DrawResult {
         unsafe {
             if eglSwapBuffers(self.display, self.surface) == 0 {
-                return Err("EGL swap failed");
+                return Err(Error::Presentation);
             }
         }
         Ok(())
@@ -240,12 +248,12 @@ unsafe fn orthographic(w: i32, h: i32) {
 }
 
 #[inline(never)]
-unsafe fn submit(batch: &Batch) -> Result<(), &'static str> {
+unsafe fn submit(batch: &Batch) -> DrawResult {
     let vertices = batch.vertices();
     if vertices.is_empty() {
         return Ok(());
     }
-    let count = i32::try_from(vertices.len()).map_err(|_| "batch too large")?;
+    let count = i32::try_from(vertices.len()).map_err(|_| Error::CapacityOverflow)?;
     let stride = size_of::<Vertex>() as i32;
     // SAFETY: Both client arrays borrow the same repr(C) slice through glDrawArrays.
     unsafe {
@@ -259,6 +267,8 @@ unsafe fn submit(batch: &Batch) -> Result<(), &'static str> {
                 .byte_add(std::mem::offset_of!(Vertex, color))
                 .cast(),
         );
+        #[cfg(test)]
+        super::checks::draw(count as usize);
         glDrawArrays(TRIANGLES, 0, count);
     }
     Ok(())
@@ -283,84 +293,32 @@ impl Drop for Gpu<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[link(name = "OpenGL")]
-    unsafe extern "C" {
-        fn glReadPixels(
-            x: i32,
-            y: i32,
-            w: i32,
-            h: i32,
-            format: u32,
-            kind: u32,
-            pixels: *mut c_void,
-        );
-    }
-
-    #[test]
-    #[ignore = "requires a Wayland compositor with EGL"]
-    fn depth_and_overlay() -> Result<(), &'static str> {
-        Connection::with_window(c"Risco test", [320, 240], |window| {
-            let gpu = Gpu::open(window)?;
-            let [w, h] = window.size();
-            let mut scene = Scene::default();
-            let center = || {
-                let mut pixel = [0u8; 4];
-                // SAFETY: One RGBA8 pixel fills exactly four bytes.
-                unsafe {
-                    glReadPixels(
-                        w / 2,
-                        h / 2,
-                        1,
-                        1,
-                        0x1908,
-                        UNSIGNED_BYTE,
-                        pixel.as_mut_ptr().cast(),
-                    );
-                }
-                [pixel[0], pixel[1], pixel[2]]
-            };
-            scene
-                .background
-                .rect(0., 0., w as f32, h as f32, [0, 0, 255, 255]);
-            gpu.draw(&scene)?;
-            assert_eq!(center(), [0, 0, 255]);
-            for (z, color) in [(1., [255, 0, 0, 255]), (-1., [0, 0, 0, 255])] {
-                scene.world.triangle(
-                    [[-1., -1., z], [1., -1., z], [0., 1., z]].map(|p| Vertex::new(p, color)),
-                );
-            }
-            gpu.draw(&scene)?;
-            assert_eq!(center(), [255, 0, 0]);
-            scene
-                .overlay
-                .rect(0., 0., w as f32, h as f32, [0, 255, 0, 255]);
-            gpu.draw(&scene)?;
-            assert_eq!(center(), [0, 255, 0]);
-
-            scene.overlay.clear();
-            gpu.draw(&scene)?;
-            assert_eq!(center(), [255, 0, 0]);
-
-            // The next frame starts with a 2D pass after a world-only ending.
-            scene.reset();
-            scene.clear = [0, 0, 255, 255];
-            scene.background.rect(
-                (w / 2 - 4) as f32,
-                (h / 2 - 4) as f32,
-                8.,
-                8.,
-                [255, 0, 0, 128],
+impl Gpu<'_> {
+    pub(super) fn render_pixels<const N: usize>(
+        &self,
+        scene: &Composition<'_, N>,
+    ) -> DrawResult<Vec<u8>> {
+        #[link(name = "OpenGL")]
+        unsafe extern "C" {
+            fn glReadPixels(
+                x: i32,
+                y: i32,
+                w: i32,
+                h: i32,
+                format: u32,
+                kind: u32,
+                pixels: *mut c_void,
             );
-            gpu.draw(&scene)?;
-            let [red, green, blue] = center();
-            assert!(red.abs_diff(128) <= 1 && green == 0 && blue.abs_diff(127) <= 1);
-            window.request_frame()?;
-            gpu.present()?;
-            assert!(window.next(true)?.is_some());
-            Ok(())
-        })
+        }
+        self.draw(scene)?;
+        let [w, h] = self.size.get();
+        let mut rgba = vec![0; w as usize * h as usize * 4];
+        // RGBA8 rows are multiples of the default four-byte pack alignment.
+        unsafe {
+            glReadPixels(0, 0, w, h, 0x1908, UNSIGNED_BYTE, rgba.as_mut_ptr().cast());
+            assert_eq!(glGetError(), 0);
+        }
+        self.present()?;
+        Ok(rgba)
     }
 }

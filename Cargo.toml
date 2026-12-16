@@ -11,6 +11,7 @@ vulkan-probe = []
 
 [[example]]
 name = "prism"
+test = true
 required-features = ["wayland"]
 
 [[example]]

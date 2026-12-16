@@ -6,6 +6,10 @@ pub const NOT_READY: i32 = 1;
 pub const SUCCESS: i32 = 0;
 pub const INCOMPLETE: i32 = 5;
 pub const SUBOPTIMAL: i32 = 1000001003;
+pub const ERROR_OUT_OF_HOST_MEMORY: i32 = -1;
+pub const ERROR_OUT_OF_DEVICE_MEMORY: i32 = -2;
+pub const ERROR_DEVICE_LOST: i32 = -4;
+pub const ERROR_SURFACE_LOST: i32 = -1_000_000_000;
 pub const ERROR_OUT_OF_DATE: i32 = -1000001004;
 pub const QUEUE_GRAPHICS_BIT: u32 = 1;
 pub const FORMAT_B8G8R8A8_UNORM: u32 = 44;
@@ -83,11 +87,11 @@ macro_rules! handles {
 }
 
 macro_rules! zero_default {
-    ($name:ident $(, $field:ident = $value:literal)?) => {
+    ($name:ident) => {
         impl Default for $name {
-            fn default()->Self {
+            fn default() -> Self {
                 // SAFETY: These C structs contain only numbers, raw pointers and zeroable aggregates.
-                Self { $($field:$value,)? ..unsafe {std::mem::zeroed()} }
+                unsafe { std::mem::zeroed() }
             }
         }
     };
@@ -96,6 +100,30 @@ macro_rules! zero_default {
 macro_rules! layout {
     ($name:ident,$size:literal,$align:literal) => {
         const _: () = assert!(size_of::<$name>() == $size && align_of::<$name>() == $align);
+    };
+}
+
+macro_rules! info {
+    ($name:ident, size = $size:literal, align = $align:literal, s_type = $tag:literal;
+        $($field:ident: $ty:ty,)*) => {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        pub struct $name {
+            pub s_type: u32,
+            pub p_next: *const c_void,
+            $(pub $field: $ty,)*
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self {
+                    s_type: $tag,
+                    p_next: std::ptr::null(),
+                    $($field: Default::default(),)*
+                }
+            }
+        }
+        layout!($name, $size, $align);
     };
 }
 
@@ -122,33 +150,22 @@ handles!(
     Surface,
     Swapchain
 );
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct InstanceCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub p_application_info: *const ApplicationInfo,
-    pub enabled_layer_count: u32,
-    pub pp_enabled_layer_names: *const *const c_char,
-    pub enabled_extension_count: u32,
-    pub pp_enabled_extension_names: *const *const c_char,
+info! { InstanceCreateInfo, size = 64, align = 8, s_type = 1;
+    flags: u32,
+    p_application_info: *const ApplicationInfo,
+    enabled_layer_count: u32,
+    pp_enabled_layer_names: *const *const c_char,
+    enabled_extension_count: u32,
+    pp_enabled_extension_names: *const *const c_char,
 }
-zero_default!(InstanceCreateInfo, s_type = 1);
-layout!(InstanceCreateInfo, 64, 8);
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct ApplicationInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub p_application_name: *const c_char,
-    pub application_version: u32,
-    pub p_engine_name: *const c_char,
-    pub engine_version: u32,
-    pub api_version: u32,
+info! { ApplicationInfo, size = 48, align = 8, s_type = 0;
+    p_application_name: *const c_char,
+    application_version: u32,
+    p_engine_name: *const c_char,
+    engine_version: u32,
+    api_version: u32,
 }
-layout!(ApplicationInfo, 48, 8);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -211,47 +228,29 @@ pub struct Extent3D {
 }
 layout!(Extent3D, 12, 4);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct DeviceCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub queue_create_info_count: u32,
-    pub p_queue_create_infos: *const DeviceQueueCreateInfo,
-    pub enabled_layer_count: u32,
-    pub pp_enabled_layer_names: *const *const c_char,
-    pub enabled_extension_count: u32,
-    pub pp_enabled_extension_names: *const *const c_char,
-    pub p_enabled_features: *const c_void,
+info! { DeviceCreateInfo, size = 72, align = 8, s_type = 3;
+    flags: u32,
+    queue_create_info_count: u32,
+    p_queue_create_infos: *const DeviceQueueCreateInfo,
+    enabled_layer_count: u32,
+    pp_enabled_layer_names: *const *const c_char,
+    enabled_extension_count: u32,
+    pp_enabled_extension_names: *const *const c_char,
+    p_enabled_features: *const c_void,
 }
-zero_default!(DeviceCreateInfo, s_type = 3);
-layout!(DeviceCreateInfo, 72, 8);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct DeviceQueueCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub queue_family_index: u32,
-    pub queue_count: u32,
-    pub p_queue_priorities: *const f32,
+info! { DeviceQueueCreateInfo, size = 40, align = 8, s_type = 2;
+    flags: u32,
+    queue_family_index: u32,
+    queue_count: u32,
+    p_queue_priorities: *const f32,
 }
-zero_default!(DeviceQueueCreateInfo, s_type = 2);
-layout!(DeviceQueueCreateInfo, 40, 8);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct WaylandSurfaceCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub display: *mut c_void,
-    pub surface: *mut c_void,
+info! { WaylandSurfaceCreateInfo, size = 40, align = 8, s_type = 1000006000;
+    flags: u32,
+    display: *mut c_void,
+    surface: *mut c_void,
 }
-zero_default!(WaylandSurfaceCreateInfo, s_type = 1000006000);
-layout!(WaylandSurfaceCreateInfo, 40, 8);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -294,61 +293,43 @@ pub struct ExtensionProperties {
 zero_default!(ExtensionProperties);
 layout!(ExtensionProperties, 260, 4);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct SwapchainCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub surface: Surface,
-    pub min_image_count: u32,
-    pub image_format: u32,
-    pub image_color_space: u32,
-    pub image_extent: Extent2D,
-    pub image_array_layers: u32,
-    pub image_usage: u32,
-    pub image_sharing_mode: u32,
-    pub queue_family_index_count: u32,
-    pub p_queue_family_indices: *const u32,
-    pub pre_transform: u32,
-    pub composite_alpha: u32,
-    pub present_mode: u32,
-    pub clipped: u32,
-    pub old_swapchain: Swapchain,
+info! { SwapchainCreateInfo, size = 104, align = 8, s_type = 1000001000;
+    flags: u32,
+    surface: Surface,
+    min_image_count: u32,
+    image_format: u32,
+    image_color_space: u32,
+    image_extent: Extent2D,
+    image_array_layers: u32,
+    image_usage: u32,
+    image_sharing_mode: u32,
+    queue_family_index_count: u32,
+    p_queue_family_indices: *const u32,
+    pre_transform: u32,
+    composite_alpha: u32,
+    present_mode: u32,
+    clipped: u32,
+    old_swapchain: Swapchain,
 }
-zero_default!(SwapchainCreateInfo, s_type = 1000001000);
-layout!(SwapchainCreateInfo, 104, 8);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct PresentInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub wait_semaphore_count: u32,
-    pub p_wait_semaphores: *const Semaphore,
-    pub swapchain_count: u32,
-    pub p_swapchains: *const Swapchain,
-    pub p_image_indices: *const u32,
-    pub p_results: *mut i32,
+info! { PresentInfo, size = 64, align = 8, s_type = 1000001001;
+    wait_semaphore_count: u32,
+    p_wait_semaphores: *const Semaphore,
+    swapchain_count: u32,
+    p_swapchains: *const Swapchain,
+    p_image_indices: *const u32,
+    p_results: *mut i32,
 }
-zero_default!(PresentInfo, s_type = 1000001001);
-layout!(PresentInfo, 64, 8);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RenderPassCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub attachment_count: u32,
-    pub p_attachments: *const AttachmentDescription,
-    pub subpass_count: u32,
-    pub p_subpasses: *const SubpassDescription,
-    pub dependency_count: u32,
-    pub p_dependencies: *const SubpassDependency,
+info! { RenderPassCreateInfo, size = 64, align = 8, s_type = 38;
+    flags: u32,
+    attachment_count: u32,
+    p_attachments: *const AttachmentDescription,
+    subpass_count: u32,
+    p_subpasses: *const SubpassDescription,
+    dependency_count: u32,
+    p_dependencies: *const SubpassDependency,
 }
-zero_default!(RenderPassCreateInfo, s_type = 38);
-layout!(RenderPassCreateInfo, 64, 8);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -402,31 +383,19 @@ pub struct SubpassDependency {
 }
 layout!(SubpassDependency, 28, 4);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct ShaderModuleCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub code_size: usize,
-    pub p_code: *const u32,
+info! { ShaderModuleCreateInfo, size = 40, align = 8, s_type = 16;
+    flags: u32,
+    code_size: usize,
+    p_code: *const u32,
 }
-zero_default!(ShaderModuleCreateInfo, s_type = 16);
-layout!(ShaderModuleCreateInfo, 40, 8);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct PipelineLayoutCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub set_layout_count: u32,
-    pub p_set_layouts: *const DescriptorSetLayout,
-    pub push_constant_range_count: u32,
-    pub p_push_constant_ranges: *const PushConstantRange,
+info! { PipelineLayoutCreateInfo, size = 48, align = 8, s_type = 30;
+    flags: u32,
+    set_layout_count: u32,
+    p_set_layouts: *const DescriptorSetLayout,
+    push_constant_range_count: u32,
+    p_push_constant_ranges: *const PushConstantRange,
 }
-zero_default!(PipelineLayoutCreateInfo, s_type = 30);
-layout!(PipelineLayoutCreateInfo, 48, 8);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -437,59 +406,41 @@ pub struct PushConstantRange {
 }
 layout!(PushConstantRange, 12, 4);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct GraphicsPipelineCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub stage_count: u32,
-    pub p_stages: *const PipelineShaderStageCreateInfo,
-    pub p_vertex_input_state: *const PipelineVertexInputStateCreateInfo,
-    pub p_input_assembly_state: *const PipelineInputAssemblyStateCreateInfo,
-    pub p_tessellation_state: *const c_void,
-    pub p_viewport_state: *const PipelineViewportStateCreateInfo,
-    pub p_rasterization_state: *const PipelineRasterizationStateCreateInfo,
-    pub p_multisample_state: *const PipelineMultisampleStateCreateInfo,
-    pub p_depth_stencil_state: *const PipelineDepthStencilStateCreateInfo,
-    pub p_color_blend_state: *const PipelineColorBlendStateCreateInfo,
-    pub p_dynamic_state: *const c_void,
-    pub layout: PipelineLayout,
-    pub render_pass: RenderPass,
-    pub subpass: u32,
-    pub base_pipeline_handle: Pipeline,
-    pub base_pipeline_index: i32,
+info! { GraphicsPipelineCreateInfo, size = 144, align = 8, s_type = 28;
+    flags: u32,
+    stage_count: u32,
+    p_stages: *const PipelineShaderStageCreateInfo,
+    p_vertex_input_state: *const PipelineVertexInputStateCreateInfo,
+    p_input_assembly_state: *const PipelineInputAssemblyStateCreateInfo,
+    p_tessellation_state: *const c_void,
+    p_viewport_state: *const PipelineViewportStateCreateInfo,
+    p_rasterization_state: *const PipelineRasterizationStateCreateInfo,
+    p_multisample_state: *const PipelineMultisampleStateCreateInfo,
+    p_depth_stencil_state: *const PipelineDepthStencilStateCreateInfo,
+    p_color_blend_state: *const PipelineColorBlendStateCreateInfo,
+    p_dynamic_state: *const c_void,
+    layout: PipelineLayout,
+    render_pass: RenderPass,
+    subpass: u32,
+    base_pipeline_handle: Pipeline,
+    base_pipeline_index: i32,
 }
-zero_default!(GraphicsPipelineCreateInfo, s_type = 28);
-layout!(GraphicsPipelineCreateInfo, 144, 8);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct PipelineShaderStageCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub stage: u32,
-    pub module: ShaderModule,
-    pub p_name: *const c_char,
-    pub p_specialization_info: *const c_void,
+info! { PipelineShaderStageCreateInfo, size = 48, align = 8, s_type = 18;
+    flags: u32,
+    stage: u32,
+    module: ShaderModule,
+    p_name: *const c_char,
+    p_specialization_info: *const c_void,
 }
-zero_default!(PipelineShaderStageCreateInfo, s_type = 18);
-layout!(PipelineShaderStageCreateInfo, 48, 8);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct PipelineVertexInputStateCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub vertex_binding_description_count: u32,
-    pub p_vertex_binding_descriptions: *const VertexInputBindingDescription,
-    pub vertex_attribute_description_count: u32,
-    pub p_vertex_attribute_descriptions: *const VertexInputAttributeDescription,
+info! { PipelineVertexInputStateCreateInfo, size = 48, align = 8, s_type = 19;
+    flags: u32,
+    vertex_binding_description_count: u32,
+    p_vertex_binding_descriptions: *const VertexInputBindingDescription,
+    vertex_attribute_description_count: u32,
+    p_vertex_attribute_descriptions: *const VertexInputAttributeDescription,
 }
-zero_default!(PipelineVertexInputStateCreateInfo, s_type = 19);
-layout!(PipelineVertexInputStateCreateInfo, 48, 8);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -510,31 +461,19 @@ pub struct VertexInputAttributeDescription {
 }
 layout!(VertexInputAttributeDescription, 16, 4);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct PipelineInputAssemblyStateCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub topology: u32,
-    pub primitive_restart_enable: u32,
+info! { PipelineInputAssemblyStateCreateInfo, size = 32, align = 8, s_type = 20;
+    flags: u32,
+    topology: u32,
+    primitive_restart_enable: u32,
 }
-zero_default!(PipelineInputAssemblyStateCreateInfo, s_type = 20);
-layout!(PipelineInputAssemblyStateCreateInfo, 32, 8);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct PipelineViewportStateCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub viewport_count: u32,
-    pub p_viewports: *const Viewport,
-    pub scissor_count: u32,
-    pub p_scissors: *const Rect2D,
+info! { PipelineViewportStateCreateInfo, size = 48, align = 8, s_type = 22;
+    flags: u32,
+    viewport_count: u32,
+    p_viewports: *const Viewport,
+    scissor_count: u32,
+    p_scissors: *const Rect2D,
 }
-zero_default!(PipelineViewportStateCreateInfo, s_type = 22);
-layout!(PipelineViewportStateCreateInfo, 48, 8);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -564,60 +503,42 @@ pub struct Offset2D {
 }
 layout!(Offset2D, 8, 4);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct PipelineRasterizationStateCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub depth_clamp_enable: u32,
-    pub rasterizer_discard_enable: u32,
-    pub polygon_mode: u32,
-    pub cull_mode: u32,
-    pub front_face: u32,
-    pub depth_bias_enable: u32,
-    pub depth_bias_constant_factor: f32,
-    pub depth_bias_clamp: f32,
-    pub depth_bias_slope_factor: f32,
-    pub line_width: f32,
+info! { PipelineRasterizationStateCreateInfo, size = 64, align = 8, s_type = 23;
+    flags: u32,
+    depth_clamp_enable: u32,
+    rasterizer_discard_enable: u32,
+    polygon_mode: u32,
+    cull_mode: u32,
+    front_face: u32,
+    depth_bias_enable: u32,
+    depth_bias_constant_factor: f32,
+    depth_bias_clamp: f32,
+    depth_bias_slope_factor: f32,
+    line_width: f32,
 }
-zero_default!(PipelineRasterizationStateCreateInfo, s_type = 23);
-layout!(PipelineRasterizationStateCreateInfo, 64, 8);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct PipelineMultisampleStateCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub rasterization_samples: u32,
-    pub sample_shading_enable: u32,
-    pub min_sample_shading: f32,
-    pub p_sample_mask: *const u32,
-    pub alpha_to_coverage_enable: u32,
-    pub alpha_to_one_enable: u32,
+info! { PipelineMultisampleStateCreateInfo, size = 48, align = 8, s_type = 24;
+    flags: u32,
+    rasterization_samples: u32,
+    sample_shading_enable: u32,
+    min_sample_shading: f32,
+    p_sample_mask: *const u32,
+    alpha_to_coverage_enable: u32,
+    alpha_to_one_enable: u32,
 }
-zero_default!(PipelineMultisampleStateCreateInfo, s_type = 24);
-layout!(PipelineMultisampleStateCreateInfo, 48, 8);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct PipelineDepthStencilStateCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub depth_test_enable: u32,
-    pub depth_write_enable: u32,
-    pub depth_compare_op: u32,
-    pub depth_bounds_test_enable: u32,
-    pub stencil_test_enable: u32,
-    pub front: StencilOpState,
-    pub back: StencilOpState,
-    pub min_depth_bounds: f32,
-    pub max_depth_bounds: f32,
+info! { PipelineDepthStencilStateCreateInfo, size = 104, align = 8, s_type = 25;
+    flags: u32,
+    depth_test_enable: u32,
+    depth_write_enable: u32,
+    depth_compare_op: u32,
+    depth_bounds_test_enable: u32,
+    stencil_test_enable: u32,
+    front: StencilOpState,
+    back: StencilOpState,
+    min_depth_bounds: f32,
+    max_depth_bounds: f32,
 }
-zero_default!(PipelineDepthStencilStateCreateInfo, s_type = 25);
-layout!(PipelineDepthStencilStateCreateInfo, 104, 8);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -632,20 +553,14 @@ pub struct StencilOpState {
 }
 layout!(StencilOpState, 28, 4);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct PipelineColorBlendStateCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub logic_op_enable: u32,
-    pub logic_op: u32,
-    pub attachment_count: u32,
-    pub p_attachments: *const PipelineColorBlendAttachmentState,
-    pub blend_constants: [f32; 4],
+info! { PipelineColorBlendStateCreateInfo, size = 56, align = 8, s_type = 26;
+    flags: u32,
+    logic_op_enable: u32,
+    logic_op: u32,
+    attachment_count: u32,
+    p_attachments: *const PipelineColorBlendAttachmentState,
+    blend_constants: [f32; 4],
 }
-zero_default!(PipelineColorBlendStateCreateInfo, s_type = 26);
-layout!(PipelineColorBlendStateCreateInfo, 56, 8);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -661,27 +576,21 @@ pub struct PipelineColorBlendAttachmentState {
 }
 layout!(PipelineColorBlendAttachmentState, 32, 4);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct ImageCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub image_type: u32,
-    pub format: u32,
-    pub extent: Extent3D,
-    pub mip_levels: u32,
-    pub array_layers: u32,
-    pub samples: u32,
-    pub tiling: u32,
-    pub usage: u32,
-    pub sharing_mode: u32,
-    pub queue_family_index_count: u32,
-    pub p_queue_family_indices: *const u32,
-    pub initial_layout: u32,
+info! { ImageCreateInfo, size = 88, align = 8, s_type = 14;
+    flags: u32,
+    image_type: u32,
+    format: u32,
+    extent: Extent3D,
+    mip_levels: u32,
+    array_layers: u32,
+    samples: u32,
+    tiling: u32,
+    usage: u32,
+    sharing_mode: u32,
+    queue_family_index_count: u32,
+    p_queue_family_indices: *const u32,
+    initial_layout: u32,
 }
-zero_default!(ImageCreateInfo, s_type = 14);
-layout!(ImageCreateInfo, 88, 8);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -692,31 +601,19 @@ pub struct MemoryRequirements {
 }
 layout!(MemoryRequirements, 24, 8);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct MemoryAllocateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub allocation_size: u64,
-    pub memory_type_index: u32,
+info! { MemoryAllocateInfo, size = 32, align = 8, s_type = 5;
+    allocation_size: u64,
+    memory_type_index: u32,
 }
-zero_default!(MemoryAllocateInfo, s_type = 5);
-layout!(MemoryAllocateInfo, 32, 8);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct ImageViewCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub image: Image,
-    pub view_type: u32,
-    pub format: u32,
-    pub components: ComponentMapping,
-    pub subresource_range: ImageSubresourceRange,
+info! { ImageViewCreateInfo, size = 80, align = 8, s_type = 15;
+    flags: u32,
+    image: Image,
+    view_type: u32,
+    format: u32,
+    components: ComponentMapping,
+    subresource_range: ImageSubresourceRange,
 }
-zero_default!(ImageViewCreateInfo, s_type = 15);
-layout!(ImageViewCreateInfo, 80, 8);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -739,135 +636,75 @@ pub struct ImageSubresourceRange {
 }
 layout!(ImageSubresourceRange, 20, 4);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct FramebufferCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub render_pass: RenderPass,
-    pub attachment_count: u32,
-    pub p_attachments: *const ImageView,
-    pub width: u32,
-    pub height: u32,
-    pub layers: u32,
+info! { FramebufferCreateInfo, size = 64, align = 8, s_type = 37;
+    flags: u32,
+    render_pass: RenderPass,
+    attachment_count: u32,
+    p_attachments: *const ImageView,
+    width: u32,
+    height: u32,
+    layers: u32,
 }
-zero_default!(FramebufferCreateInfo, s_type = 37);
-layout!(FramebufferCreateInfo, 64, 8);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct BufferCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub size: u64,
-    pub usage: u32,
-    pub sharing_mode: u32,
-    pub queue_family_index_count: u32,
-    pub p_queue_family_indices: *const u32,
+info! { BufferCreateInfo, size = 56, align = 8, s_type = 12;
+    flags: u32,
+    size: u64,
+    usage: u32,
+    sharing_mode: u32,
+    queue_family_index_count: u32,
+    p_queue_family_indices: *const u32,
 }
-zero_default!(BufferCreateInfo, s_type = 12);
-layout!(BufferCreateInfo, 56, 8);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct FenceCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
+info! { FenceCreateInfo, size = 24, align = 8, s_type = 8;
+    flags: u32,
 }
-zero_default!(FenceCreateInfo, s_type = 8);
-layout!(FenceCreateInfo, 24, 8);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct SemaphoreCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
+info! { SemaphoreCreateInfo, size = 24, align = 8, s_type = 9;
+    flags: u32,
 }
-zero_default!(SemaphoreCreateInfo, s_type = 9);
-layout!(SemaphoreCreateInfo, 24, 8);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct CommandPoolCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub queue_family_index: u32,
+info! { CommandPoolCreateInfo, size = 24, align = 8, s_type = 39;
+    flags: u32,
+    queue_family_index: u32,
 }
-zero_default!(CommandPoolCreateInfo, s_type = 39);
-layout!(CommandPoolCreateInfo, 24, 8);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct CommandBufferAllocateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub command_pool: CommandPool,
-    pub level: u32,
-    pub command_buffer_count: u32,
+info! { CommandBufferAllocateInfo, size = 32, align = 8, s_type = 40;
+    command_pool: CommandPool,
+    level: u32,
+    command_buffer_count: u32,
 }
-zero_default!(CommandBufferAllocateInfo, s_type = 40);
-layout!(CommandBufferAllocateInfo, 32, 8);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct CommandBufferBeginInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: u32,
-    pub p_inheritance_info: *const CommandBufferInheritanceInfo,
+info! { CommandBufferBeginInfo, size = 32, align = 8, s_type = 42;
+    flags: u32,
+    p_inheritance_info: *const CommandBufferInheritanceInfo,
 }
-zero_default!(CommandBufferBeginInfo, s_type = 42);
-layout!(CommandBufferBeginInfo, 32, 8);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct CommandBufferInheritanceInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub render_pass: RenderPass,
-    pub subpass: u32,
-    pub framebuffer: Framebuffer,
-    pub occlusion_query_enable: u32,
-    pub query_flags: u32,
-    pub pipeline_statistics: u32,
+info! { CommandBufferInheritanceInfo, size = 56, align = 8, s_type = 41;
+    render_pass: RenderPass,
+    subpass: u32,
+    framebuffer: Framebuffer,
+    occlusion_query_enable: u32,
+    query_flags: u32,
+    pipeline_statistics: u32,
 }
-zero_default!(CommandBufferInheritanceInfo, s_type = 41);
-layout!(CommandBufferInheritanceInfo, 56, 8);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RenderPassBeginInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub render_pass: RenderPass,
-    pub framebuffer: Framebuffer,
-    pub render_area: Rect2D,
-    pub clear_value_count: u32,
-    pub p_clear_values: *const [f32; 4],
+info! { RenderPassBeginInfo, size = 64, align = 8, s_type = 43;
+    render_pass: RenderPass,
+    framebuffer: Framebuffer,
+    render_area: Rect2D,
+    clear_value_count: u32,
+    p_clear_values: *const [f32; 4],
 }
-zero_default!(RenderPassBeginInfo, s_type = 43);
-layout!(RenderPassBeginInfo, 64, 8);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct SubmitInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub wait_semaphore_count: u32,
-    pub p_wait_semaphores: *const Semaphore,
-    pub p_wait_dst_stage_mask: *const u32,
-    pub command_buffer_count: u32,
-    pub p_command_buffers: *const CommandBuffer,
-    pub signal_semaphore_count: u32,
-    pub p_signal_semaphores: *const Semaphore,
+info! { SubmitInfo, size = 72, align = 8, s_type = 4;
+    wait_semaphore_count: u32,
+    p_wait_semaphores: *const Semaphore,
+    p_wait_dst_stage_mask: *const u32,
+    command_buffer_count: u32,
+    p_command_buffers: *const CommandBuffer,
+    signal_semaphore_count: u32,
+    p_signal_semaphores: *const Semaphore,
 }
-zero_default!(SubmitInfo, s_type = 4);
-layout!(SubmitInfo, 72, 8);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -900,33 +737,21 @@ pub struct Offset3D {
 }
 layout!(Offset3D, 12, 4);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct MemoryBarrier {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub src_access_mask: u32,
-    pub dst_access_mask: u32,
+info! { MemoryBarrier, size = 24, align = 8, s_type = 46;
+    src_access_mask: u32,
+    dst_access_mask: u32,
 }
-zero_default!(MemoryBarrier, s_type = 46);
-layout!(MemoryBarrier, 24, 8);
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct ImageMemoryBarrier {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub src_access_mask: u32,
-    pub dst_access_mask: u32,
-    pub old_layout: u32,
-    pub new_layout: u32,
-    pub src_queue_family_index: u32,
-    pub dst_queue_family_index: u32,
-    pub image: Image,
-    pub subresource_range: ImageSubresourceRange,
+info! { ImageMemoryBarrier, size = 72, align = 8, s_type = 45;
+    src_access_mask: u32,
+    dst_access_mask: u32,
+    old_layout: u32,
+    new_layout: u32,
+    src_queue_family_index: u32,
+    dst_queue_family_index: u32,
+    image: Image,
+    subresource_range: ImageSubresourceRange,
 }
-zero_default!(ImageMemoryBarrier, s_type = 45);
-layout!(ImageMemoryBarrier, 72, 8);
 
 #[link(name = "vulkan")]
 unsafe extern "C" {

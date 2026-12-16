@@ -1,3 +1,4 @@
+use risco::Error;
 #[path = "../src/linux/vulkan/device.rs"]
 mod device;
 #[allow(dead_code)]

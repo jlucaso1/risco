@@ -77,7 +77,7 @@ pub(super) unsafe fn record(
     }
 }
 
-impl Gpu<'_> {
+impl<const N: usize> Gpu<'_, N> {
     pub(crate) fn pixels(&self) -> Result<Vec<u8>> {
         let frame = &self.chain.frames[self.chain.last];
         frame.wait()?;

@@ -1,17 +1,22 @@
 use super::ffi as vk;
+use crate::Error;
 use std::{
     ffi::CStr,
     ptr::{null, null_mut},
 };
 
-pub(super) type Result<T> = std::result::Result<T, &'static str>;
+pub(super) type Result<T> = std::result::Result<T, Error>;
 
 pub(super) fn check(code: i32) -> Result<()> {
     if code == vk::SUCCESS {
         Ok(())
     } else {
-        eprintln!("VkResult {code}");
-        Err("Vulkan operation failed")
+        Err(match code {
+            vk::ERROR_OUT_OF_HOST_MEMORY | vk::ERROR_OUT_OF_DEVICE_MEMORY => Error::OutOfMemory,
+            vk::ERROR_DEVICE_LOST => Error::DeviceLost,
+            vk::ERROR_SURFACE_LOST => Error::SurfaceLost,
+            code => Error::Vulkan(code),
+        })
     }
 }
 
@@ -24,21 +29,29 @@ pub(super) fn create<T: Default>(call: impl FnOnce(*mut T) -> i32) -> Result<T> 
 pub(super) fn enumerate<T: Default + Copy>(
     mut call: impl FnMut(*mut u32, *mut T) -> i32,
 ) -> Result<Vec<T>> {
+    let mut items = Vec::new();
     for _ in 0..4 {
         let mut n = 0;
         check(call(&mut n, null_mut()))?;
         if n == 0 {
             return Ok(Vec::new());
         }
-        let mut items = vec![T::default(); n as usize];
+        items.clear();
+        items
+            .try_reserve_exact(n as usize)
+            .map_err(|_| Error::OutOfMemory)?;
+        items.resize(n as usize, T::default());
         let result = call(&mut n, items.as_mut_ptr());
         if result != vk::INCOMPLETE {
             check(result)?;
+            if n as usize > items.len() {
+                return Err(Error::InvalidDeviceData);
+            }
             items.truncate(n as usize);
             return Ok(items);
         }
     }
-    Err("Vulkan device list kept changing")
+    Err(Error::InvalidDeviceData)
 }
 
 #[derive(Default)]
@@ -93,14 +106,10 @@ impl Context {
                     return Ok(false);
                 }
             }
-            let mut n = 0;
-            vk::get_physical_device_queue_family_properties(physical, &mut n, null_mut());
-            let mut families = vec![vk::QueueFamilyProperties::default(); n as usize];
-            vk::get_physical_device_queue_family_properties(
-                physical,
-                &mut n,
-                families.as_mut_ptr(),
-            );
+            let families = enumerate(|n, p| {
+                vk::get_physical_device_queue_family_properties(physical, n, p);
+                vk::SUCCESS
+            })?;
             for (i, q) in families.iter().enumerate() {
                 if q.queue_flags & vk::QUEUE_GRAPHICS_BIT == 0 || q.queue_count == 0 {
                     continue;

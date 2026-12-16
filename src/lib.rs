@@ -3,7 +3,19 @@
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 mod linux;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
-pub use linux::{Control, Frame, run};
+pub use linux::{Control, Event, Frame, Renderer, Window, run, with_window};
+
+use std::{
+    num::{NonZeroU32, NonZeroUsize},
+    ops::Range,
+};
+
+mod canvas;
+pub use canvas::{Canvas, Mark, Point, Rect, RectId, Size, Transform2D, Transformed};
+mod error;
+pub use error::Error;
+
+pub type DrawResult<T = ()> = Result<T, Error>;
 
 pub type Color = [u8; 4];
 
@@ -14,7 +26,18 @@ pub struct Vertex {
     pub color: Color,
 }
 
-const _: () = assert!(size_of::<Vertex>() == 16);
+const _: () = {
+    assert!(size_of::<Vertex>() == 16);
+    assert!(std::mem::offset_of!(Vertex, color) == 12);
+    let journal = if cfg!(all(target_os = "linux", feature = "vulkan")) {
+        24
+    } else {
+        0
+    };
+    let batch = size_of::<Vec<Vertex>>() + size_of::<usize>() + 8 + journal;
+    assert!(size_of::<Batch>() <= batch);
+    assert!(size_of::<Scene>() <= batch * 3 + 16);
+};
 
 impl Vertex {
     pub const fn new(position: [f32; 3], color: Color) -> Self {
@@ -29,6 +52,7 @@ pub struct RotationY {
 }
 
 impl RotationY {
+    #[inline]
     pub fn radians(angle: f32) -> Self {
         let (sin, cos) = angle.sin_cos();
         Self { sin, cos }
@@ -38,6 +62,7 @@ impl RotationY {
         Self { sin, cos }
     }
 
+    #[inline]
     pub fn apply(self, vertices: &mut [Vertex]) {
         #[cfg(target_arch = "x86_64")]
         let vertices = if vertices.len() >= 4 && is_x86_feature_detected!("avx") {
@@ -84,65 +109,151 @@ unsafe fn rotate_groups(groups: &mut [[Vertex; 4]], sin: f32, cos: f32) {
 #[derive(Default)]
 pub struct Batch {
     vertices: Vec<Vertex>,
+    retained: Option<NonZeroU32>,
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
+    upload: linux::RetainedUpload,
+    key: Option<NonZeroUsize>,
+    tracked: u32,
 }
 
 impl Batch {
     /// Ensures that at least this many more triangles fit without reallocating.
     /// Each quad or rectangle takes two triangles. Clearing the batch keeps the storage.
-    pub fn reserve_triangles(&mut self, additional: usize) {
+    pub fn reserve_triangles(&mut self, additional: usize) -> DrawResult {
         let free = self.vertices.capacity() - self.vertices.len();
         if additional > free / 3 {
-            self.grow(additional);
+            self.grow(additional.saturating_mul(3))?;
         }
+        Ok(())
     }
 
     #[cold]
-    fn grow(&mut self, additional: usize) {
+    fn grow(&mut self, additional: usize) -> DrawResult {
         let len = self.vertices.len();
-        let required = additional
-            .checked_mul(3)
-            .and_then(|n| len.checked_add(n))
-            .expect("vertex capacity overflow");
-        // Use the known initial size, then grow geometrically from the required
-        // count so a small resize cannot double an arbitrary initial allocation.
-        let target = if self.vertices.capacity() == 0 {
+        let required = len.checked_add(additional).ok_or(Error::CapacityOverflow)?;
+        // Round the required count on resize so a small change cannot double
+        // an arbitrary initial allocation.
+        let capacity = self.vertices.capacity();
+        if required > u32::MAX as usize {
+            return Err(Error::CapacityOverflow);
+        }
+        let target = if capacity == 0 {
             required
         } else {
             required
                 .checked_next_power_of_two()
-                .expect("vertex capacity overflow")
+                .ok_or(Error::CapacityOverflow)?
+                .min((capacity * 2).max(required))
         };
-        self.vertices.reserve_exact(target - len);
+        self.vertices
+            .try_reserve_exact(target.min(u32::MAX as usize) - len)
+            .map_err(|_| Error::OutOfMemory)
     }
 
-    pub fn triangle(&mut self, points: [Vertex; 3]) {
-        self.vertices.extend_from_slice(&points);
+    /// Keep the current geometry through frame resets. Clearing or appending
+    /// vertices makes the batch transient again. In-place edits keep it retained.
+    pub fn retain(&mut self) {
+        if let Some(len) = u32::try_from(self.vertices.len())
+            .ok()
+            .and_then(NonZeroU32::new)
+            && self.retained != Some(len)
+        {
+            self.retained = Some(len);
+            #[cfg(all(target_os = "linux", feature = "vulkan"))]
+            {
+                // A missing key after exhaustion forces a full copy on each draw.
+                let fresh = self.key.is_none();
+                let _ = self.ensure_key();
+                self.upload.reset(fresh);
+            }
+        }
     }
 
-    pub fn quad(&mut self, [a, b, c, d]: [Vertex; 4]) {
-        self.vertices.extend_from_slice(&[a, b, c, a, c, d]);
+    #[inline]
+    fn retained(&self) -> bool {
+        self.retained
+            .is_some_and(|len| len.get() as usize == self.vertices.len())
     }
 
-    pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Color) {
+    pub fn triangle(&mut self, points: [Vertex; 3]) -> DrawResult {
+        self.append(&points)
+    }
+
+    /// Appends complete triangles in order. The batch owns the copy.
+    #[inline]
+    pub fn triangles(&mut self, triangles: &[[Vertex; 3]]) -> DrawResult {
+        self.append(triangles.as_flattened())
+    }
+
+    #[inline]
+    fn append(&mut self, vertices: &[Vertex]) -> DrawResult {
+        if vertices.len() > self.vertices.capacity() - self.vertices.len() {
+            return self.grow_and_append(vertices);
+        }
+        self.vertices.extend_from_slice(vertices);
+        Ok(())
+    }
+
+    #[cold]
+    fn grow_and_append(&mut self, vertices: &[Vertex]) -> DrawResult {
+        self.grow(vertices.len())?;
+        self.vertices.extend_from_slice(vertices);
+        Ok(())
+    }
+
+    pub fn quad(&mut self, [a, b, c, d]: [Vertex; 4]) -> DrawResult {
+        self.append(&[a, b, c, a, c, d])
+    }
+
+    pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Color) -> DrawResult {
         let corner = |x, y| Vertex::new([x, y, 0.], color);
         self.quad([
             corner(x, y),
             corner(x + w, y),
             corner(x + w, y + h),
             corner(x, y + h),
-        ]);
+        ])
     }
 
     pub fn vertices(&self) -> &[Vertex] {
         &self.vertices
     }
 
-    pub fn vertices_mut(&mut self) -> &mut [Vertex] {
-        &mut self.vertices
+    /// Mutably borrow a vertex range. Narrow ranges reduce Vulkan upload traffic.
+    /// An invalid range returns None without changing the upload span.
+    #[inline]
+    pub fn edit(&mut self, range: Range<usize>) -> Option<&mut [Vertex]> {
+        let slice = self.vertices.get_mut(range.clone())?;
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        if self.retained.is_some() {
+            self.upload.mark(range);
+        }
+        Some(slice)
     }
 
+    #[inline]
+    pub fn vertices_mut(&mut self) -> &mut [Vertex] {
+        self.edit(0..self.vertices.len())
+            .expect("full vertex range")
+    }
+
+    /// Discard triangles beyond the requested length. Shortening ends retention.
+    /// Removing a mark or tracked rectangle invalidates all handles for this batch.
+    pub fn truncate_triangles(&mut self, count: usize) {
+        let len = count.saturating_mul(3);
+        if len < self.vertices.len() || len == 0 {
+            if len == 0 || len < self.tracked as usize {
+                self.key = None;
+                self.tracked = 0;
+            }
+            self.retained = None;
+            self.vertices.truncate(len);
+        }
+    }
+
+    #[inline]
     pub fn clear(&mut self) {
-        self.vertices.clear();
+        self.truncate_triangles(0);
     }
 }
 
@@ -161,6 +272,32 @@ impl Default for Camera {
     }
 }
 
+/// Layers share the frame's color and depth attachments and render in array order.
+#[derive(Clone, Copy, Default)]
+pub enum Layer<'a> {
+    #[default]
+    Empty,
+    Flat(&'a Batch),
+    World(&'a Batch),
+}
+
+#[cfg(all(target_os = "linux", feature = "vulkan"))]
+impl<'a> Layer<'a> {
+    fn batch(self) -> Option<&'a Batch> {
+        match self {
+            Self::Flat(b) | Self::World(b) => Some(b),
+            Self::Empty => None,
+        }
+    }
+}
+
+/// A borrowed draw list. Empty slots allow the active layer count to vary.
+pub struct Composition<'a, const N: usize> {
+    pub clear: Color,
+    pub camera: Camera,
+    pub layers: [Layer<'a>; N],
+}
+
 #[derive(Default)]
 pub struct Scene {
     pub camera: Camera,
@@ -171,10 +308,34 @@ pub struct Scene {
 }
 
 impl Scene {
+    /// Borrow the overlay for pixel-space drawing.
+    pub fn canvas(&mut self) -> Canvas<'_> {
+        self.overlay.canvas()
+    }
+
+    #[inline]
+    pub fn composition(&self) -> Composition<'_, 3> {
+        Composition {
+            clear: self.clear,
+            camera: self.camera,
+            layers: [
+                Layer::Flat(&self.background),
+                Layer::World(&self.world),
+                Layer::Flat(&self.overlay),
+            ],
+        }
+    }
+
+    /// Clear transient batches and keep the camera, clear color and retained geometry.
+    #[inline]
     pub fn reset(&mut self) {
-        self.background.clear();
-        self.world.clear();
-        self.overlay.clear();
+        for layer in [&mut self.background, &mut self.world, &mut self.overlay] {
+            if layer.retained.is_none() && layer.key.is_none() {
+                layer.vertices.clear();
+            } else if !layer.retained() {
+                layer.clear();
+            }
+        }
     }
 }
 
@@ -216,11 +377,11 @@ mod tests {
     fn reserved_space_includes_existing_vertices_and_both_halves_of_a_quad() {
         let mut batch = Batch::default();
         let first = [Vertex::default(); 3];
-        batch.triangle(first);
-        batch.reserve_triangles(8);
+        batch.triangle(first).unwrap();
+        batch.reserve_triangles(8).unwrap();
         let ptr = batch.vertices().as_ptr();
         for i in 0..4 {
-            batch.rect(i as f32, 2., -2., 4., [i, 3, 5, 7]);
+            batch.rect(i as f32, 2., -2., 4., [i, 3, 5, 7]).unwrap();
         }
         assert_eq!(batch.vertices().as_ptr(), ptr);
         assert_eq!(&batch.vertices()[..3], &first);
@@ -238,9 +399,81 @@ mod tests {
     }
 
     #[test]
+    fn bulk_submission_preserves_order_and_does_not_modify_the_template() {
+        let vertex = |x| Vertex::new([x, 0., 1.], [255; 4]);
+        let faces = [
+            [vertex(1.), vertex(2.), vertex(3.)],
+            [vertex(4.), vertex(5.), vertex(6.)],
+        ];
+        let mut batch = Batch::default();
+        batch.reserve_triangles(3).unwrap();
+        let ptr = batch.vertices().as_ptr();
+        batch.triangle(faces[1]).unwrap();
+        batch.triangles(&[]).unwrap();
+        batch.triangles(&faces).unwrap();
+        assert_eq!(ptr, batch.vertices().as_ptr());
+        assert_eq!(&batch.vertices()[..3], &faces[1]);
+        assert_eq!(&batch.vertices()[3..], faces.as_flattened());
+        batch.vertices_mut()[3].position[0] = 7.;
+        assert_eq!(faces[0][0], vertex(1.));
+    }
+
+    #[test]
+    fn retention_survives_edits_but_not_structural_changes() {
+        let mut scene = Scene::default();
+        scene.overlay.rect(0., 0., 10., 12., [255; 4]).unwrap();
+        scene.overlay.retain();
+        scene.overlay.triangles(&[]).unwrap();
+        scene.overlay.edit(1..2).unwrap()[0].color = [0; 4];
+        scene.reset();
+        assert_eq!(scene.overlay.vertices()[1].color, [0; 4]);
+        scene.overlay.vertices_mut()[0].position[2] = 2.;
+        scene.reset();
+        assert_eq!(scene.overlay.vertices()[0].position[2], 2.);
+        scene.overlay.triangle([Vertex::default(); 3]).unwrap();
+        assert_eq!(scene.overlay.vertices().len(), 9);
+        scene.reset();
+        assert!(scene.overlay.vertices().is_empty());
+        scene.overlay.retain();
+        scene.overlay.clear();
+        assert!(scene.overlay.retained.is_none());
+    }
+
+    #[test]
+    fn shortening_and_refilling_cannot_revive_a_retained_batch() {
+        let mut b = Batch::default();
+        b.rect(0., 0., 1., 1., [255; 4]).unwrap();
+        b.retain();
+        b.truncate_triangles(usize::MAX);
+        assert!(b.retained());
+        b.truncate_triangles(1);
+        assert_eq!(b.vertices().len(), 3);
+        b.triangle([Vertex::default(); 3]).unwrap();
+        assert!(!b.retained());
+    }
+
+    #[test]
+    fn invalid_edits_and_reservations_leave_the_batch_intact() {
+        let mut batch = Batch::default();
+        batch.triangle([Vertex::default(); 3]).unwrap();
+        batch.retain();
+        let ptr = batch.vertices().as_ptr();
+        for range in [0..4, 1..usize::MAX, Range { start: 2, end: 1 }] {
+            assert!(batch.edit(range).is_none());
+        }
+        assert_eq!(batch.edit(3..3).unwrap().len(), 0);
+        for n in [usize::MAX, usize::MAX / 3, usize::MAX / 32] {
+            assert!(batch.reserve_triangles(n).is_err());
+        }
+        assert_eq!(batch.vertices(), &[Vertex::default(); 3]);
+        assert_eq!(ptr, batch.vertices().as_ptr());
+        assert!(batch.retained());
+    }
+
+    #[test]
     fn clearing_a_frame_retains_storage() {
         let mut scene = Scene::default();
-        scene.overlay.rect(1., 2., 3., 4., [255; 4]);
+        scene.overlay.rect(1., 2., 3., 4., [255; 4]).unwrap();
         let vertices = scene.overlay.vertices();
         assert_eq!(vertices.len(), 6);
         assert_eq!(vertices[2].position, [4., 6., 0.]);

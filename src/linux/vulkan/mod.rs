@@ -7,22 +7,23 @@ mod pipeline;
 mod readback;
 
 use super::wayland::Connection;
-use crate::Scene;
+use crate::{Composition, Error};
 use device::{Context, Result, check, create, enumerate};
 use ffi as vk;
 use frame::Frame;
+pub(crate) use frame::RetainedUpload;
 use memory::Depth;
 use pipeline::Pipelines;
 use std::{ffi::CStr, ptr::null};
 
-pub(super) struct Gpu<'a> {
+pub(super) struct Gpu<'a, const N: usize = 3> {
     // The chain must drop before its device, and the surface before the Wayland connection.
-    chain: Chain,
+    chain: Chain<N>,
     ctx: Context,
     window: &'a Connection,
 }
 
-impl<'a> Gpu<'a> {
+impl<'a, const N: usize> Gpu<'a, N> {
     pub fn open(window: &'a Connection) -> Result<Self> {
         let mut ctx = Context::new([c"VK_KHR_surface", c"VK_KHR_wayland_surface"])?;
         let info = vk::WaylandSurfaceCreateInfo {
@@ -38,14 +39,14 @@ impl<'a> Gpu<'a> {
                 return Ok(Self { chain, ctx, window });
             }
         }
-        Err("no Vulkan graphics queue with Wayland presentation")
+        Err(Error::NoDevice)
     }
 
     pub fn renderer(&self) -> &CStr {
         self.ctx.name()
     }
 
-    pub fn render(&mut self, scene: &Scene) -> Result<()> {
+    pub fn render(&mut self, scene: &Composition<'_, N>) -> Result<()> {
         let size = self.window.size();
         for _ in 0..3 {
             if self.chain.size != size || self.chain.stale {
@@ -81,7 +82,7 @@ impl<'a> Gpu<'a> {
                 code => return check(code),
             }
         }
-        Err("Vulkan surface stayed out of date")
+        Err(Error::OutOfDate)
     }
 }
 
@@ -99,7 +100,7 @@ fn choose_format(formats: &[vk::SurfaceFormat]) -> Result<u32> {
             return Ok(format);
         }
     }
-    Err("no compatible UNORM presentation format")
+    Err(Error::UnsupportedFormat)
 }
 
 // Leave the compositor an image to scan out while another becomes available.
@@ -144,12 +145,12 @@ fn config(
     ]
     .into_iter()
     .find(|bit| caps.supported_composite_alpha & bit != 0)
-    .ok_or("unsupported Wayland alpha mode")?;
+    .ok_or(Error::UnsupportedFormat)?;
     let image_usage = vk::IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     #[cfg(test)]
     let image_usage = image_usage | vk::IMAGE_USAGE_TRANSFER_SRC_BIT;
     if caps.supported_usage_flags & image_usage != image_usage {
-        return Err("unsupported swapchain usage");
+        return Err(Error::UnsupportedFormat);
     }
     let present_mode = if modes.contains(&vk::PRESENT_MODE_MAILBOX) {
         vk::PRESENT_MODE_MAILBOX
@@ -173,12 +174,12 @@ fn config(
     })
 }
 
-struct Chain {
+struct Chain<const N: usize> {
     device: vk::Device,
     swapchain: vk::Swapchain,
     pool: vk::CommandPool,
     spare: vk::Semaphore,
-    frames: Vec<Frame>,
+    frames: Vec<Frame<N>>,
     depth: Depth,
     pipes: Pipelines,
     size: [i32; 2],
@@ -190,7 +191,7 @@ struct Chain {
     last: usize,
 }
 
-impl Chain {
+impl<const N: usize> Chain<N> {
     fn new(ctx: &Context, size: [i32; 2], old: vk::Swapchain) -> Result<Self> {
         let info = config(ctx, size, old)?;
         let extent = info.image_extent;
@@ -226,7 +227,10 @@ impl Chain {
         chain.spare = create(|out| unsafe {
             vk::create_semaphore(device, &Default::default(), null(), out)
         })?;
-        chain.frames.reserve_exact(images.len());
+        chain
+            .frames
+            .try_reserve_exact(images.len())
+            .map_err(|_| Error::OutOfMemory)?;
         for image in images {
             chain.frames.push(Frame::new(
                 ctx,
@@ -241,7 +245,8 @@ impl Chain {
         Ok(chain)
     }
 
-    fn submit(&mut self, ctx: &Context, index: u32, scene: &Scene) -> Result<()> {
+    #[inline(always)]
+    fn submit(&mut self, ctx: &Context, index: u32, scene: &Composition<'_, N>) -> Result<()> {
         let frame = &mut self.frames[index as usize];
         frame.prepare(ctx, &self.pipes, self.extent, scene)?;
         // Acquisition chooses the image. Its previous submission fence proves that
@@ -280,7 +285,7 @@ impl Chain {
     }
 }
 
-impl Drop for Chain {
+impl<const N: usize> Drop for Chain<N> {
     fn drop(&mut self) {
         if self.device.0.is_null() {
             return;
@@ -296,9 +301,25 @@ impl Drop for Chain {
 }
 
 #[cfg(test)]
+impl<const N: usize> Gpu<'_, N> {
+    pub(super) fn invalidate(&mut self) {
+        self.chain.stale = true;
+    }
+
+    pub(super) fn image_index(&self) -> usize {
+        self.chain.last
+    }
+
+    pub(super) fn render_pixels(&mut self, scene: &Composition<'_, N>) -> Result<Vec<u8>> {
+        self.render(scene)?;
+        assert_eq!(self.chain.size, self.window.size());
+        self.pixels()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Vertex;
 
     #[test]
     fn respect_image_limits() {
@@ -318,60 +339,5 @@ mod tests {
             let clip_w = z * m[2][3] + m[3][3];
             assert!((clip_z / clip_w - wanted).abs() < 1e-6);
         }
-    }
-
-    #[test]
-    #[ignore = "requires a Wayland compositor and a Vulkan device"]
-    fn present_and_read_back() -> Result<()> {
-        Connection::with_window(c"Vulkan test", [320, 240], |window| {
-            let mut gpu = Gpu::open(window)?;
-            let mut scene = Scene::default();
-            for i in 0..30 {
-                if i == 15 {
-                    window.resize_for_test([416, 272]);
-                }
-                let [w, h] = window.size().map(|n| n as f32);
-                scene.reset();
-                scene.clear = [0, 0, 255, 255];
-                scene.camera.distance = if i >= 20 { 100. } else { 6. };
-                let expected = match i % 5 {
-                    0 => [0, 0, 255],
-                    1 => {
-                        for (z, color) in [(1., [255, 0, 0, 255]), (-1., [0, 0, 0, 255])] {
-                            scene.world.triangle(
-                                [[-1., -1., z], [1., -1., z], [0., 1., z]]
-                                    .map(|p| Vertex::new(p, color)),
-                            );
-                        }
-                        if i >= 20 { [0, 0, 255] } else { [255, 0, 0] }
-                    }
-                    2 => {
-                        scene.background.rect(0., 0., w, h, [0, 255, 0, 255]);
-                        scene.overlay.rect(0., 0., w, h, [255, 0, 0, 128]);
-                        [128, 127, 0]
-                    }
-                    _ => {
-                        let c = if i % 5 == 3 { [255, 0, 0] } else { [0, 255, 0] };
-                        scene.overlay.rect(0., 0., w, h, [c[0], c[1], c[2], 255]);
-                        c
-                    }
-                };
-                if i == 10 {
-                    gpu.chain.stale = true;
-                }
-                window.request_frame()?;
-                gpu.render(&scene)?;
-                assert_eq!(gpu.chain.size, window.size());
-                let bytes = gpu.pixels()?;
-                let center = (gpu.chain.extent.height / 2 * gpu.chain.extent.width
-                    + gpu.chain.extent.width / 2) as usize
-                    * 4;
-                for (a, b) in bytes[center..center + 3].iter().zip(expected) {
-                    assert!(a.abs_diff(b) <= 1, "frame {i}: {a} vs {b}");
-                }
-                assert!(window.next(true)?.is_some());
-            }
-            Ok(())
-        })
     }
 }
