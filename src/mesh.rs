@@ -167,20 +167,32 @@ impl Transform3D {
         }
     }
 
+    #[inline]
+    fn transform_columns(
+        c0: [f32; 4],
+        c1: [f32; 4],
+        c2: [f32; 4],
+        c3: [f32; 4],
+        p: [f32; 3],
+    ) -> [f32; 3] {
+        [
+            c0[0] * p[0] + c1[0] * p[1] + c2[0] * p[2] + c3[0],
+            c0[1] * p[0] + c1[1] * p[1] + c2[1] * p[2] + c3[1],
+            c0[2] * p[0] + c1[2] * p[1] + c2[2] * p[2] + c3[2],
+        ]
+    }
+
     /// Apply the affine transform to a position, including translation.
     pub fn transform_point(&self, p: [f32; 3]) -> [f32; 3] {
         let [c0, c1, c2, c3] = self.columns;
-        let mut out = [0.; 3];
-        for row in 0..3 {
-            out[row] = c0[row] * p[0] + c1[row] * p[1] + c2[row] * p[2] + c3[row];
-        }
-        out
+        Self::transform_columns(c0, c1, c2, c3, p)
     }
 
     /// Transform every vertex position in place. Colors stay.
     pub fn apply(&self, vertices: &mut [Vertex]) {
+        let [c0, c1, c2, c3] = self.columns;
         for vertex in vertices {
-            vertex.position = self.transform_point(vertex.position);
+            vertex.position = Self::transform_columns(c0, c1, c2, c3, vertex.position);
         }
     }
 

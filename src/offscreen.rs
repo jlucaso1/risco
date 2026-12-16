@@ -566,11 +566,11 @@ impl Offscreen {
         // scales by its own alpha before the over step, and result
         // alpha accumulates instead of scaling.
         for (channel, &source) in src[..3].iter().enumerate() {
-            let dst = f64::from(self.pixels[index + channel]) / 255.;
+            let dst = byte_to_f64(self.pixels[index + channel]);
             let blended = (source * alpha + dst * rest).clamp(0., 1.);
             self.pixels[index + channel] = (blended * 255.).round() as u8;
         }
-        let dst_alpha = f64::from(self.pixels[index + 3]) / 255.;
+        let dst_alpha = byte_to_f64(self.pixels[index + 3]);
         let blended = (alpha + dst_alpha * rest).clamp(0., 1.);
         self.pixels[index + 3] = (blended * 255.).round() as u8;
     }
@@ -728,7 +728,7 @@ impl Offscreen {
                     let mut out = [0u8; 4];
                     let mut fallback = false;
                     for channel in 0..3 {
-                        let dst = f64::from(self.pixels[index + channel]) / 255.;
+                        let dst = byte_to_f64(self.pixels[index + channel]);
                         let value = (src[channel] * alpha + dst * rest).clamp(0., 1.) * 255.;
                         let iv = value as u32;
                         let frac = value - f64::from(iv);
@@ -737,7 +737,7 @@ impl Offscreen {
                         }
                         out[channel] = (iv + u32::from(frac >= 0.5)) as u8;
                     }
-                    let dst_alpha = f64::from(self.pixels[index + 3]) / 255.;
+                    let dst_alpha = byte_to_f64(self.pixels[index + 3]);
                     let value = (alpha + dst_alpha * rest).clamp(0., 1.) * 255.;
                     let iv = value as u32;
                     let frac = value - f64::from(iv);
@@ -752,11 +752,11 @@ impl Offscreen {
                         let alpha = src[3];
                         let rest = 1. - alpha;
                         for (channel, &source) in src[..3].iter().enumerate() {
-                            let dst = f64::from(self.pixels[index + channel]) / 255.;
+                            let dst = byte_to_f64(self.pixels[index + channel]);
                             let blended = (source * alpha + dst * rest).clamp(0., 1.);
                             out[channel] = (blended * 255.).round() as u8;
                         }
-                        let dst_alpha = f64::from(self.pixels[index + 3]) / 255.;
+                        let dst_alpha = byte_to_f64(self.pixels[index + 3]);
                         let blended = (alpha + dst_alpha * rest).clamp(0., 1.);
                         out[3] = (blended * 255.).round() as u8;
                     }
@@ -872,6 +872,21 @@ struct Node {
 // Bounds at the call sites are ordered and finite (0 and a u32 extent, or
 // a row start and end), so this matches f64::clamp on every reachable
 // value without pulling in clamp's panic formatting.
+const BYTE_TO_F64: [f64; 256] = {
+    let mut table = [0.0; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = i as f64 / 255.0;
+        i += 1;
+    }
+    table
+};
+
+#[inline]
+fn byte_to_f64(byte: u8) -> f64 {
+    BYTE_TO_F64[byte as usize]
+}
+
 #[inline]
 fn clamp_f64(value: f64, min: f64, max: f64) -> f64 {
     if value < min {
