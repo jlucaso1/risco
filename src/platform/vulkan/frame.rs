@@ -110,8 +110,27 @@ impl RetainedUpload {
 
     #[cold]
     fn shift(&mut self, next: std::ops::Range<u32>) {
-        // A slot older than the discarded history must receive the full batch.
         if !self.edits[1].is_empty() && self.edits[1] != next {
+            // Collapsing keeps the floor because the union covers every
+            // range a slot at or above the floor can have missed. The cap
+            // bounds repeated collapses, since a collapsed range counts
+            // toward the sum of parts at the next eviction.
+            let mut start = next.start;
+            let mut end = next.end;
+            let mut parts = (next.end - next.start) as u64;
+            for range in [&self.edits[0], &self.edits[1]] {
+                if !range.is_empty() {
+                    start = start.min(range.start);
+                    end = end.max(range.end);
+                    parts += (range.end - range.start) as u64;
+                }
+            }
+            let union = (end - start) as u64;
+            if union <= 16_384 && union <= parts.saturating_mul(4) {
+                self.edits = [start..end, 0..0];
+                return;
+            }
+            // A slot older than the discarded history must receive the full batch.
             self.floor = self.version - 2;
         }
         self.edits[1] = std::mem::replace(&mut self.edits[0], next);
@@ -1159,6 +1178,97 @@ mod tests {
             // Every element started initialized and writes copy complete vertices.
             assert_eq!(unsafe { v.assume_init_ref() }, want);
         }
+    }
+
+    #[test]
+    fn clustered_edits_collapse_without_raising_floor() {
+        use crate::platform::checks::take_upload;
+        let mut batch = retained_batch(2000, 40000);
+        let mut dst = blank_dst(6000);
+        let mut lagging = Upload::default();
+        let mut recent = Upload::default();
+        lagging.write(&mut dst, 0, &batch);
+        take_upload();
+        recent.write(&mut dst, 0, &batch);
+        take_upload();
+        let floor = batch.upload.floor();
+        paint(&mut batch, 1500..1506, 41000);
+        paint(&mut batch, 1509..1515, 41001);
+        recent.write(&mut dst, 0, &batch);
+        assert_eq!(take_upload(), 12 * 16);
+        assert_matches(&dst, 0, &batch, 0, 0);
+        paint(&mut batch, 1518..1524, 41002);
+        assert_eq!(batch.upload.edits(), [1500..1524, 0..0]);
+        assert_eq!(batch.upload.floor(), floor);
+        recent.write(&mut dst, 0, &batch);
+        assert_eq!(take_upload(), 24 * 16);
+        assert_matches(&dst, 0, &batch, 1, 0);
+        lagging.write(&mut dst, 0, &batch);
+        assert_eq!(take_upload(), 24 * 16);
+        assert_matches(&dst, 0, &batch, 2, 0);
+        for cycle in 0..10u32 {
+            paint(&mut batch, 1500..1506, 42000 + cycle * 3);
+            paint(&mut batch, 1509..1515, 42001 + cycle * 3);
+            paint(&mut batch, 1518..1524, 42002 + cycle * 3);
+        }
+        assert_eq!(batch.upload.floor(), floor);
+        lagging.write(&mut dst, 0, &batch);
+        assert_eq!(take_upload(), 24 * 16);
+        assert_matches(&dst, 0, &batch, 3, 0);
+    }
+
+    #[test]
+    fn distant_third_edit_still_raises_floor() {
+        use crate::platform::checks::take_upload;
+        let mut batch = retained_batch(4000, 50000);
+        let mut dst = blank_dst(12000);
+        let mut slot = Upload::default();
+        slot.write(&mut dst, 0, &batch);
+        take_upload();
+        let floor = batch.upload.floor();
+        paint(&mut batch, 0..6, 51000);
+        paint(&mut batch, 6000..6006, 51001);
+        paint(&mut batch, 11994..12000, 51002);
+        assert_eq!(batch.upload.edits(), [11994..12000, 6000..6006]);
+        assert_eq!(batch.upload.floor(), batch.upload.version() - 2);
+        assert!(batch.upload.floor() > floor);
+        slot.write(&mut dst, 0, &batch);
+        assert_eq!(take_upload(), 12000 * 16);
+        assert_matches(&dst, 0, &batch, 0, 0);
+    }
+
+    #[test]
+    fn repeated_collapses_stay_bounded_and_eventually_raise_floor() {
+        use crate::platform::checks::take_upload;
+        let mut batch = retained_batch(20000, 60000);
+        let mut lagging_dst = blank_dst(60000);
+        let mut dst = blank_dst(60000);
+        let mut lagging = Upload::default();
+        let mut catching = Upload::default();
+        lagging.write(&mut lagging_dst, 0, &batch);
+        catching.write(&mut dst, 0, &batch);
+        take_upload();
+        let mut raised = false;
+        for i in 0..4000usize {
+            let start = i * 12;
+            paint(&mut batch, start..start + 6, 61000 + i as u32);
+            for range in batch.upload.edits() {
+                assert!(
+                    range.end - range.start <= 16_384,
+                    "range {range:?} at step {i}"
+                );
+            }
+            raised |= batch.upload.floor() > 0;
+            if i % 257 == 256 {
+                catching.write(&mut dst, 0, &batch);
+                take_upload();
+                assert_matches(&dst, 0, &batch, i as u32, 0);
+            }
+        }
+        assert!(raised);
+        lagging.write(&mut lagging_dst, 0, &batch);
+        assert_eq!(take_upload(), 60000 * 16);
+        assert_matches(&lagging_dst, 0, &batch, 9999, 0);
     }
 
     #[test]

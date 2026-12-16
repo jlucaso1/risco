@@ -997,9 +997,10 @@ mod tests {
         assert_eq!(batch.upload.edits()[0], 0..6);
         batch.set_color(second, [9; 4])?;
         batch.set_color(third, [9; 4])?;
-        // Three distinct ranges age out the first. An image that only
-        // holds the first edit misses the floor and gets a full upload.
-        assert_eq!(floor(&batch), version(&batch) - 2);
+        // Three contiguous ranges collapse into one span, so the floor
+        // stays and an image holding only the first edit copies the span.
+        assert_eq!(batch.upload.edits(), [0..18, 0..0]);
+        assert_eq!(floor(&batch), v0);
         Ok(())
     }
 

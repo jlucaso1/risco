@@ -75,17 +75,19 @@ enum Pattern {
     Moving,
     Distant2,
     Distant3,
+    Clustered3,
     Overlapping,
     ThreeRects,
     FullMark,
 }
 
 impl Pattern {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Idle,
         Self::Moving,
         Self::Distant2,
         Self::Distant3,
+        Self::Clustered3,
         Self::Overlapping,
         Self::ThreeRects,
         Self::FullMark,
@@ -97,6 +99,7 @@ impl Pattern {
             Self::Moving => "moving",
             Self::Distant2 => "distant2",
             Self::Distant3 => "distant3",
+            Self::Clustered3 => "clustered3",
             Self::Overlapping => "overlapping",
             Self::ThreeRects => "three_rects",
             Self::FullMark => "fullmark",
@@ -129,6 +132,7 @@ impl Pattern {
         let total = batches.len() * per_batch;
         let last = per_batch - 3;
         let mid = per_batch / 2 - 1;
+        let cluster = per_batch / 2 - 9;
         let edit = |batch: &mut Batch| match self {
             Self::Idle => {}
             Self::Moving => Self::paint(batch, 0..6, frame),
@@ -140,6 +144,11 @@ impl Pattern {
                 Self::paint(batch, 0..3, frame);
                 Self::paint(batch, mid..mid + 3, frame);
                 Self::paint(batch, last..last + 3, frame);
+            }
+            Self::Clustered3 => {
+                Self::paint(batch, cluster..cluster + 6, frame);
+                Self::paint(batch, cluster + 9..cluster + 15, frame);
+                Self::paint(batch, cluster + 18..cluster + 24, frame);
             }
             Self::Overlapping => {
                 Self::paint(batch, 0..9, frame);
