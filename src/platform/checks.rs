@@ -918,6 +918,71 @@ fn offscreen_matches_gpu_flat_rendering() -> DrawResult {
 
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
+fn clipped_external_triangles_match_offscreen() -> DrawResult {
+    use crate::{Batch, Camera, Composition, Layer, Offscreen, Rect};
+    Connection::with_window(c"Clipped external triangles", [64, 48], |window| {
+        let mut gpu = Gpu::open(window)?;
+        let vertex = |x, y, z, color| Vertex::new([x, y, z], color);
+        // Gradient and alpha-fringe triangles tessellated outside the
+        // library, larger than the panel on every side, with Z crossing
+        // both flat layer planes. Nothing may paint outside the panel.
+        let panel = Rect::new(15., 11., 34., 26.);
+        let mut flat = Batch::default();
+        flat.canvas().clipped(panel).triangles(&[
+            [
+                vertex(-20., -10., -1.5, [255, 0, 0, 200]),
+                vertex(84., 0., 0.5, [0, 255, 0, 220]),
+                vertex(10., 58., 1.5, [0, 0, 255, 255]),
+            ],
+            [
+                vertex(0., 44., 0., [240, 200, 60, 0]),
+                vertex(64., 6., 0., [240, 200, 60, 0]),
+                vertex(64., 14., 0., [240, 200, 60, 255]),
+            ],
+            [
+                vertex(0., 44., 0., [240, 200, 60, 0]),
+                vertex(64., 14., 0., [240, 200, 60, 255]),
+                vertex(0., 36., 0., [240, 200, 60, 255]),
+            ],
+        ])?;
+        assert!(flat
+            .vertices()
+            .iter()
+            .all(|v| (15. ..=49.).contains(&v.position[0])
+                && (11. ..=37.).contains(&v.position[1])));
+        let composition = Composition {
+            clear: [10, 20, 30, 255],
+            camera: Camera::default(),
+            layers: [Layer::Flat(&flat)],
+        };
+        window.request_frame()?;
+        let gpu_pixels = gpu.render_pixels(&composition)?;
+        assert!(matches!(window.wait()?, super::Event::Redraw { .. }));
+        let [w, h] = window.size();
+        let mut cpu = Offscreen::new(w as u32, h as u32)?;
+        cpu.draw_composition(&composition)?;
+        assert_eq!(gpu_pixels.len(), cpu.pixels().len());
+        let alpha_tolerance = if gpu.two_bit_alpha() { 43 } else { 1 };
+        assert_readback_matches(&gpu_pixels, cpu.pixels(), w, 1, alpha_tolerance);
+        // Outside the panel both targets keep the clear color. GPU rows
+        // start at the bottom.
+        for y in 0..h {
+            for x in 0..w {
+                if (15..49).contains(&x) && (11..37).contains(&y) {
+                    continue;
+                }
+                assert_eq!(cpu.pixel(x as u32, y as u32), Some([10, 20, 30, 255]));
+                let row = (h - 1 - y) as usize;
+                let index = (row * w as usize + x as usize) * 4;
+                assert_eq!(&gpu_pixels[index..index + 4], &[10, 20, 30, 255]);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
 fn transparent_destination_layers_match_offscreen() -> DrawResult {
     use crate::{Batch, Camera, Composition, Layer, Offscreen};
     Connection::with_window(c"Transparent destination", [64, 48], |window| {
