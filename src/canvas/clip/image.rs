@@ -40,6 +40,32 @@ impl TextureCanvas<'_> {
         }
     }
 
+    /// True when no clip rectangle limits drawing.
+    #[cfg(feature = "vector-font")]
+    pub(crate) fn clip_is_unbounded(&self) -> bool {
+        self.bounds == Some(Bounds::ALL)
+    }
+
+    /// Conservative visibility test for one glyph rectangle, using
+    /// the same transformed-corner classification as drawing.
+    /// Rectangles that cannot be checked count as visible. A count
+    /// built on this only sizes a reserve. Drawing still clips
+    /// exactly and may need more room for clipped partials.
+    #[cfg(feature = "vector-font")]
+    pub(crate) fn glyph_visible(&self, dst: Rect) -> bool {
+        let Some(bounds) = self.bounds else {
+            return false;
+        };
+        let Ok(corners) = dst.checked_corners() else {
+            return true;
+        };
+        let points = corners.map(|p| self.transform.apply(p));
+        if !points.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+            return true;
+        }
+        classify(&points, bounds) != Class::Outside
+    }
+
     /// Offset subsequent images in local coordinates.
     pub fn translated(&mut self, x: f32, y: f32) -> TextureCanvas<'_> {
         self.transformed(Transform2D {

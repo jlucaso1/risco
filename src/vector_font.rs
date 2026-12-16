@@ -491,9 +491,20 @@ impl VectorFont {
     }
 
     fn scan(&self, text: &str, x: f32, y: f32) -> DrawResult<(Size, usize)> {
+        let (size, quads, _) = self.scan_counted(text, x, y, |_| true)?;
+        Ok((size, quads))
+    }
+
+    fn scan_counted(
+        &self,
+        text: &str,
+        x: f32,
+        y: f32,
+        mut visible: impl FnMut(Rect) -> bool,
+    ) -> DrawResult<(Size, usize, usize)> {
         let mut scanner = Scanner::new(self, text, x, y);
         scanner.want_uv = false;
-        let mut quads = 0usize;
+        let (mut quads, mut counted) = (0usize, 0usize);
         while let Some(step) = scanner.next_step() {
             let placement = step?;
             quads = quads.checked_add(1).ok_or(Error::CapacityOverflow)?;
@@ -506,6 +517,9 @@ impl VectorFont {
             {
                 return Err(Error::CapacityOverflow);
             }
+            if visible(placement.dst) {
+                counted = counted.saturating_add(1);
+            }
         }
         let width = scanner.max_width();
         let lines = scanner
@@ -515,7 +529,7 @@ impl VectorFont {
         let height = self.line_height * lines as f32;
         let size = Size { width, height };
         if size.width.is_finite() && size.height.is_finite() {
-            Ok((size, quads))
+            Ok((size, quads, counted))
         } else {
             Err(Error::CapacityOverflow)
         }
@@ -534,11 +548,18 @@ impl crate::TextureCanvas<'_> {
         tint: crate::Color,
     ) -> DrawResult<Size> {
         let crate::Point { x, y } = origin;
-        let (size, quads) = font.scan(text, x, y)?;
+        // Only the reserve is clip-aware. The draw below still runs
+        // every glyph through the transform and clip, so errors,
+        // geometry and rollback are unchanged. The count is
+        // conservative and may under-reserve clipped partials, which
+        // the append path then grows as it already does.
+        let unbounded = self.clip_is_unbounded();
+        let (size, _, reserve) =
+            font.scan_counted(text, x, y, |dst| unbounded || self.glyph_visible(dst))?;
         if !(x + size.width).is_finite() || !(y + size.height).is_finite() {
             return Err(Error::CapacityOverflow);
         }
-        self.batch.reserve_glyphs(quads)?;
+        self.batch.reserve_glyphs(reserve)?;
         let start = self.batch.vertices().len() / 3;
         let drawn = font.placements(text, x, y).try_for_each(|item| {
             let glyph = item?;
@@ -1193,6 +1214,134 @@ mod tests {
             assert!(v.position[0] >= left);
             assert!(v.uv[0] >= middle - f32::EPSILON);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn empty_clip_draws_nothing_but_still_checks_transforms() -> DrawResult {
+        let Some(font) = load_font() else {
+            return Ok(());
+        };
+        let tex = dummy_texture();
+        let mut batch = TexturedBatch::default();
+        let size = batch
+            .canvas()
+            .clipped(crate::Rect::new(0., 0., 0., 0.))
+            .draw_text(&font, tex, "AVÀ", crate::Point { x: 1., y: 2. }, [255; 4])?;
+        assert_eq!(size, font.measure("AVÀ")?);
+        assert!(batch.vertices().is_empty());
+        let revision = batch.revision();
+        let bad = crate::Transform2D {
+            x_axis: crate::Point { x: 1e38, y: 0. },
+            ..crate::Transform2D::IDENTITY
+        };
+        assert_eq!(
+            batch
+                .canvas()
+                .clipped(crate::Rect::new(0., 0., 0., 0.))
+                .transformed(bad)
+                .draw_text(&font, tex, "AV", crate::Point { x: 0., y: 0. }, [255; 4]),
+            Err(crate::Error::InvalidGeometry)
+        );
+        assert!(batch.vertices().is_empty());
+        assert_eq!(batch.revision(), revision);
+        Ok(())
+    }
+
+    #[test]
+    fn scan_errors_precede_transform_errors_under_clip_counting() -> DrawResult {
+        let Some(path) = system_font() else {
+            return Ok(());
+        };
+        let strict = VectorFont::load(&path, 16, &charset(), None)?;
+        let mut batch = TexturedBatch::default();
+        let bad = crate::Transform2D {
+            x_axis: crate::Point { x: 1e38, y: 0. },
+            ..crate::Transform2D::IDENTITY
+        };
+        assert_eq!(
+            batch
+                .canvas()
+                .clipped(crate::Rect::new(0., 0., 0., 0.))
+                .transformed(bad)
+                .draw_text(
+                    &strict,
+                    dummy_texture(),
+                    "A\u{1f642}",
+                    crate::Point::default(),
+                    [255; 4],
+                ),
+            Err(crate::Error::InvalidFont)
+        );
+        assert!(batch.vertices().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn glyph_visibility_matches_the_clip() {
+        let Some(_font) = load_font() else { return };
+        let mut batch = TexturedBatch::default();
+        {
+            let mut canvas = batch.canvas();
+            let clipped = canvas.clipped(crate::Rect::new(0., 0., 40., 1000.));
+            assert!(clipped.glyph_visible(crate::Rect::new(0., 0., 20., 10.)));
+            assert!(!clipped.glyph_visible(crate::Rect::new(10000., 0., 20., 10.)));
+            assert!(!clipped.clip_is_unbounded());
+        }
+        {
+            let mut canvas = batch.canvas();
+            let mut clipped = canvas.clipped(crate::Rect::new(0., 0., 40., 1000.));
+            let shifted = clipped.translated(10000., 0.);
+            assert!(!shifted.glyph_visible(crate::Rect::new(0., 0., 20., 10.)));
+        }
+        {
+            let mut canvas = batch.canvas();
+            let mut clipped = canvas.clipped(crate::Rect::new(0., 0., 40., 1000.));
+            let rotated = clipped.transformed(crate::Transform2D {
+                x_axis: crate::Point { x: 0., y: 1. },
+                y_axis: crate::Point { x: -1., y: 0. },
+                translation: crate::Point { x: 10000., y: 0. },
+            });
+            assert!(!rotated.glyph_visible(crate::Rect::new(0., 0., 20., 10.)));
+        }
+        {
+            let mut canvas = batch.canvas();
+            let empty = canvas.clipped(crate::Rect::new(0., 0., 0., 0.));
+            assert!(!empty.glyph_visible(crate::Rect::new(0., 0., 20., 10.)));
+        }
+        {
+            let plain = batch.canvas();
+            assert!(plain.clip_is_unbounded());
+            assert!(plain.glyph_visible(crate::Rect::new(10000., 0., 20., 10.)));
+        }
+    }
+
+    #[test]
+    fn clipped_multiline_text_draws_later_lines() -> DrawResult {
+        let Some(font) = load_font() else {
+            return Ok(());
+        };
+        let mut batch = TexturedBatch::default();
+        let size = batch
+            .canvas()
+            .clipped(crate::Rect::new(0., 0., 30., 200.))
+            .draw_text(
+                &font,
+                dummy_texture(),
+                "AAAA\nAAAA",
+                crate::Point { x: 0., y: 0. },
+                [255; 4],
+            )?;
+        assert_eq!(size, font.measure("AAAA\nAAAA")?);
+        assert!(!batch.vertices().is_empty());
+        assert!(batch.vertices().iter().all(|v| v.position[0] <= 30.));
+        assert!(
+            batch
+                .vertices()
+                .iter()
+                .any(|v| v.position[1] > font.line_height() + 2.),
+            "second line drawn"
+        );
         Ok(())
     }
 
