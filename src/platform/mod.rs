@@ -640,60 +640,28 @@ mod tests {
 
     #[test]
     fn frame_pacing_bounds_the_wait_by_deadline_and_frame() {
-        // request_frame stamps a nominal deadline 16 ms out. The
-        // timed wait must wake at the earlier of the caller's
-        // deadline and that frame deadline, and complete the frame
-        // only once the nominal period has passed. Simulated
-        // refresh periods: 60 Hz = 16.67 ms, 78 Hz = 12.82 ms,
-        // 120 Hz = 8.33 ms. The nominal 16 ms therefore delivers
-        // slightly early at 60 Hz, one partial period late at 78 Hz
-        // and every other frame at 120 Hz, exactly like poll. That
-        // is the price of a bounded wait: the compositor flush has
-        // no timeout, so exact pacing stays with wait().
-        for (hz, period_ms) in [(60, 16.67), (78, 12.82), (120, 8.33)] {
-            let frame_deadline = 1_016;
-            // Cursor deadline far beyond the frame: wake for the
-            // frame, not for the cursor.
-            assert_eq!(
-                frame_pacing(1_000, frame_deadline, Duration::from_millis(500)),
-                FramePacing::Wait(16),
-                "{hz} Hz"
-            );
-            // Deadline inside the frame period: wake for the
-            // deadline and leave the frame pending.
-            assert_eq!(
-                frame_pacing(1_000, frame_deadline, Duration::from_millis(8)),
-                FramePacing::Wait(8),
-                "{hz} Hz"
-            );
-            // Deadline exactly at the frame deadline.
-            assert_eq!(
-                frame_pacing(1_000, frame_deadline, Duration::from_millis(16)),
-                FramePacing::Wait(16),
-                "{hz} Hz"
-            );
-            // Sub-millisecond deadline still waits a whole
-            // millisecond rather than spinning.
-            assert_eq!(
-                frame_pacing(1_000, frame_deadline, Duration::from_micros(400)),
-                FramePacing::Wait(1),
-                "{hz} Hz"
-            );
-            // Once the nominal period has passed the frame completes
-            // at once, however far the caller's deadline is. The
-            // offset from the true period is the pacing error.
-            assert_eq!(
-                frame_pacing(frame_deadline, frame_deadline, Duration::from_secs(60)),
-                FramePacing::Complete,
-                "{hz} Hz"
-            );
-            assert_eq!(
-                frame_pacing(frame_deadline + 5, frame_deadline, Duration::from_millis(1)),
-                FramePacing::Complete,
-                "{hz} Hz"
-            );
-            let _ = period_ms;
-        }
+        // The generic bounds, once: a far caller deadline wakes
+        // for the frame, a near one wakes for the deadline and
+        // leaves the frame pending, a sub-millisecond remainder
+        // still waits a whole millisecond instead of spinning,
+        // and a passed nominal deadline completes at once.
+        let frame_deadline = 1_000 + NOMINAL_FRAME_MS;
+        assert_eq!(
+            frame_pacing(1_000, frame_deadline, Duration::from_millis(500)),
+            FramePacing::Wait(16)
+        );
+        assert_eq!(
+            frame_pacing(1_000, frame_deadline, Duration::from_millis(8)),
+            FramePacing::Wait(8)
+        );
+        assert_eq!(
+            frame_pacing(1_000, frame_deadline, Duration::from_micros(400)),
+            FramePacing::Wait(1)
+        );
+        assert_eq!(
+            frame_pacing(frame_deadline, frame_deadline, Duration::from_secs(60)),
+            FramePacing::Complete
+        );
         // A tick count near wraparound with a saturated frame
         // deadline still bounds the wait instead of overflowing.
         assert_eq!(
@@ -704,6 +672,109 @@ mod tests {
             frame_pacing(0, u64::MAX, Duration::MAX),
             FramePacing::Wait(MAX_WAIT_MS)
         );
+    }
+
+    /// One simulated timed wait on Windows: a frame was requested
+    /// at tick 1000 ms, aligned with a display refresh, and the
+    /// caller's deadline is exactly one refresh period later.
+    /// Returns the event sequence (`Idle` for expiry, `Redraw`
+    /// for frame completion; after an expiry the caller waits
+    /// again with a far deadline, as the blink loop does), the
+    /// tick at which expiry fired, and how many refreshes had
+    /// already passed when the frame completed. The clock only
+    /// advances by the waits `frame_pacing` prescribes, in whole
+    /// milliseconds like the native tick.
+    fn simulate_one_period(hz: u64) -> (Vec<&'static str>, Option<u64>, u64) {
+        let period = Duration::from_micros(1_000_000 / hz);
+        let frame_deadline = 1_000 + NOMINAL_FRAME_MS;
+        let mut now_ms = 1_000;
+        let mut elapsed = Duration::ZERO;
+        let mut deadline = period;
+        let mut events = Vec::new();
+        let mut idle_at = None;
+        for _ in 0..8 {
+            if elapsed >= deadline && idle_at.is_none() {
+                events.push("Idle");
+                idle_at = Some(now_ms);
+                deadline = Duration::from_millis(500);
+            }
+            match frame_pacing(now_ms, frame_deadline, deadline - elapsed) {
+                FramePacing::Complete => {
+                    events.push("Redraw");
+                    let refreshes = elapsed.as_micros() as u64 / period.as_micros() as u64;
+                    return (events, idle_at, refreshes);
+                }
+                FramePacing::Wait(ms) => {
+                    now_ms += u64::from(ms);
+                    elapsed += Duration::from_millis(u64::from(ms));
+                }
+            }
+        }
+        panic!("{hz} Hz simulation did not complete: {events:?}");
+    }
+
+    #[test]
+    fn frame_pacing_simulation_distinguishes_refresh_rates() {
+        // The nominal 16 ms is a fixed 60 Hz approximation, so a
+        // deadline one refresh period out races the frame
+        // differently per panel. Assertions are on event order,
+        // whole-millisecond ticks and refresh counts, never on
+        // sub-millisecond phase.
+        //
+        // 60 Hz (16.7 ms period): the nominal deadline lands
+        // before the first refresh and before the caller's
+        // deadline, so the frame wins and no expiry fires.
+        let (events, idle_at, refreshes) = simulate_one_period(60);
+        assert_eq!(events, ["Redraw"]);
+        assert_eq!(idle_at, None);
+        assert_eq!(refreshes, 0, "delivered before the first refresh");
+        //
+        // 78 Hz (12.8 ms period, R36S-class panel): the caller's
+        // deadline expires first, rounded up to the 13 ms tick,
+        // with the frame still pending; the frame then completes
+        // after that refresh has passed, so it can only appear
+        // at the following one.
+        let (events, idle_at, refreshes) = simulate_one_period(78);
+        assert_eq!(events, ["Idle", "Redraw"]);
+        assert_eq!(idle_at, Some(1_013));
+        assert_eq!(refreshes, 1, "one refresh missed");
+        //
+        // 120 Hz (8.3 ms period): expiry fires a tick earlier
+        // still, and completion at 16 ms lands just before the
+        // second refresh, so timed animation runs at every
+        // other refresh.
+        let (events, idle_at, refreshes) = simulate_one_period(120);
+        assert_eq!(events, ["Idle", "Redraw"]);
+        assert_eq!(idle_at, Some(1_009));
+        assert_eq!(refreshes, 1, "every other refresh");
+
+        // Sustained timed animation: ten back-to-back requests,
+        // each completed by the nominal deadline, span the same
+        // 160 ms at every rate, while the display refreshes a
+        // rate-dependent number of times in that span. At 60 Hz
+        // delivery slightly outruns the panel; at 78 Hz and
+        // 120 Hz it falls behind, which is the documented price
+        // of a bounded wait. Exact pacing stays with `wait`,
+        // which blocks in the compositor flush.
+        for (hz, expected_refreshes) in [(60, 9), (78, 12), (120, 19)] {
+            let period_us = 1_000_000 / hz;
+            let mut now_ms = 1_000;
+            for _ in 0..10 {
+                let frame_deadline = now_ms + NOMINAL_FRAME_MS;
+                match frame_pacing(now_ms, frame_deadline, Duration::from_millis(500)) {
+                    FramePacing::Wait(ms) => now_ms += u64::from(ms),
+                    FramePacing::Complete => panic!("{hz} Hz completed without waiting"),
+                }
+                assert_eq!(
+                    frame_pacing(now_ms, frame_deadline, Duration::from_millis(500)),
+                    FramePacing::Complete,
+                    "{hz} Hz"
+                );
+            }
+            assert_eq!(now_ms, 1_160, "{hz} Hz: ten nominal periods");
+            let refreshes = (now_ms - 1_000) * 1_000 / period_us;
+            assert_eq!(refreshes, expected_refreshes, "{hz} Hz");
+        }
     }
 
     #[test]
