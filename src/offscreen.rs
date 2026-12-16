@@ -140,6 +140,43 @@ impl Offscreen {
         }
     }
 
+    /// Fill an axis-aligned integer rectangle with one opaque RGB color.
+    ///
+    /// The origin is the top left corner of the rectangle. Positive x
+    /// runs right and positive y runs down, matching the pixel
+    /// coordinates of [`Offscreen::pixel`]. Before clipping, the
+    /// rectangle covers pixels with x in `[x, x + width)` and y in
+    /// `[y, y + height)`. Negative origins and rectangles that extend
+    /// past any edge clip to the target. A zero width or height, and a
+    /// rectangle with no overlap, change nothing. Extreme origin and
+    /// size combinations saturate instead of overflowing.
+    ///
+    /// Covered pixels become `[red, green, blue, 255]` exactly. The
+    /// fill replaces the destination. It does not blend, so a
+    /// translucent pixel under the rectangle becomes opaque. Callers
+    /// that need translucency, fractional bounds or transformed
+    /// geometry keep using [`Offscreen::draw_batch`]. This call
+    /// allocates nothing.
+    pub fn fill_rgb_rect(&mut self, x: i32, y: i32, width: u32, height: u32, rgb: [u8; 3]) {
+        let end = |origin: i32, size: u32, limit: u32| {
+            (i64::from(origin) + i64::from(size)).clamp(0, i64::from(limit)) as usize
+        };
+        let x_end = end(x, width, self.width);
+        let y_end = end(y, height, self.height);
+        let x_start = x.max(0) as usize;
+        let y_start = y.max(0) as usize;
+        if x_start >= x_end || y_start >= y_end {
+            return;
+        }
+        let [red, green, blue] = rgb;
+        let pixels = self.pixels.as_chunks_mut::<4>().0;
+        let stride = self.width as usize;
+        for row in y_start..y_end {
+            let start = row * stride;
+            pixels[start + x_start..start + x_end].fill([red, green, blue, 255]);
+        }
+    }
+
     /// Draw one batch with the flat GPU semantics described below.
     ///
     /// Coordinates are pixel space with positive Y down, matching the
@@ -1036,5 +1073,184 @@ mod tests {
         assert_eq!(offscreen.pixel(1, 0), Some([255, 0, 0, 255]));
         assert_eq!(offscreen.pixel(0, 1), Some([255, 0, 0, 255]));
         assert_eq!(offscreen.pixel(1, 1), Some([0; 4]));
+    }
+
+    type RgbRect = (i32, i32, u32, u32, [u8; 3]);
+    type Box4 = (i32, i32, i32, i32);
+
+    fn fill_via_batch(offscreen: &mut Offscreen, rects: &[RgbRect]) {
+        let mut batch = Batch::default();
+        batch.reserve_triangles(2 * rects.len()).unwrap();
+        for &(x, y, width, height, [red, green, blue]) in rects {
+            batch
+                .rect(
+                    x as f32,
+                    y as f32,
+                    width as f32,
+                    height as f32,
+                    [red, green, blue, 255],
+                )
+                .unwrap();
+        }
+        offscreen.draw_batch(&batch);
+    }
+
+    fn fill_direct(offscreen: &mut Offscreen, rects: &[RgbRect]) {
+        for &(x, y, width, height, rgb) in rects {
+            offscreen.fill_rgb_rect(x, y, width, height, rgb);
+        }
+    }
+
+    #[test]
+    fn fill_rgb_rect_matches_the_batch_path_for_random_rectangles() {
+        let mut rng = TestRng::new(0x0ff5_5eed);
+        for _ in 0..200 {
+            let width = 1 + rng.below(17);
+            let height = 1 + rng.below(13);
+            let rects: Vec<RgbRect> = (0..12)
+                .map(|_| {
+                    (
+                        rng.below(width + 18) as i32 - 9,
+                        rng.below(height + 18) as i32 - 9,
+                        rng.below(width + 8) as u32,
+                        rng.below(height + 8) as u32,
+                        std::array::from_fn(|_| rng.next() as u8),
+                    )
+                })
+                .collect();
+            // Random clears include translucent destinations. Opaque
+            // fills overwrite them exactly, as the batch path does.
+            let clear = std::array::from_fn(|_| rng.next() as u8);
+            let mut via_batch = target(width as u32, height as u32, clear);
+            let mut direct = target(width as u32, height as u32, clear);
+            fill_via_batch(&mut via_batch, &rects);
+            fill_direct(&mut direct, &rects);
+            assert_eq!(direct.pixels(), via_batch.pixels(), "{rects:?}");
+        }
+    }
+
+    /// Fill one rectangle on a 5 by 4 target and check every pixel
+    /// against the expected clipped box, far edges exclusive.
+    fn assert_clipped_fill(rect: RgbRect, (x1, y1, x2, y2): (i32, i32, i32, i32)) {
+        let mut direct = target(5, 4, [10, 20, 30, 128]);
+        let before = direct.pixels().to_vec();
+        let ptr = direct.pixels().as_ptr();
+        fill_direct(&mut direct, &[rect]);
+        assert_eq!(direct.pixels().as_ptr(), ptr, "{rect:?}");
+        assert_eq!(direct.pixels().len(), before.len(), "{rect:?}");
+        for y in 0..4_i32 {
+            for x in 0..5_i32 {
+                let index = (y as usize * 5 + x as usize) * 4;
+                let want = if (x1..x2).contains(&x) && (y1..y2).contains(&y) {
+                    [rect.4[0], rect.4[1], rect.4[2], 255]
+                } else {
+                    before[index..index + 4].try_into().unwrap()
+                };
+                assert_eq!(
+                    direct.pixel(x as u32, y as u32),
+                    Some(want),
+                    "{rect:?} at ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fill_rgb_rect_clips_at_every_edge_and_leaves_the_rest_untouched() {
+        let red = [255, 0, 0];
+        let empty = (0, 0, 0, 0);
+        // Each case gives the rectangle and the clipped box it should
+        // land on. Empty boxes end exactly on an edge, start past the
+        // far edge, or have zero area.
+        let cases: &[(RgbRect, Box4)] = &[
+            ((-1, -1, 2, 2, red), (0, 0, 1, 1)),
+            ((-1, 0, 2, 1, red), (0, 0, 1, 1)),
+            ((0, -1, 1, 2, red), (0, 0, 1, 1)),
+            ((4, 0, 3, 1, red), (4, 0, 5, 1)),
+            ((0, 3, 1, 3, red), (0, 3, 1, 4)),
+            ((-3, 1, 3, 1, red), empty),
+            ((1, -2, 1, 2, red), empty),
+            ((5, 1, 1, 1, red), empty),
+            ((1, 4, 1, 1, red), empty),
+            ((0, 0, 0, 4, red), empty),
+            ((0, 0, 5, 0, red), empty),
+            ((2, 2, 0, 0, red), empty),
+            ((-2, -3, 20, 20, red), (0, 0, 5, 4)),
+        ];
+        for &(rect, want) in cases {
+            assert_clipped_fill(rect, want);
+        }
+        // Origins and sizes at the i32 and u32 limits overflow i32 and
+        // u32 when added, so the clip has to widen or saturate.
+        let rgb = [1, 2, 3];
+        let full = (0, 0, 5, 4);
+        let empty = (0, 0, 0, 0);
+        let cases: &[(RgbRect, Box4)] = &[
+            ((i32::MIN, i32::MIN, u32::MAX, u32::MAX, rgb), full),
+            ((i32::MIN, 0, u32::MAX, 1, rgb), (0, 0, 5, 1)),
+            ((0, i32::MIN, 1, u32::MAX, rgb), (0, 0, 1, 4)),
+            ((0, 0, u32::MAX, u32::MAX, rgb), full),
+            ((-1, -1, u32::MAX, u32::MAX, rgb), full),
+            ((i32::MIN, i32::MIN, 1, 1, rgb), empty),
+            ((i32::MAX, i32::MAX, u32::MAX, u32::MAX, rgb), empty),
+            ((i32::MAX, 0, u32::MAX, u32::MAX, rgb), empty),
+            ((0, i32::MAX, u32::MAX, u32::MAX, rgb), empty),
+            ((i32::MIN, 0, 0, u32::MAX, rgb), empty),
+            ((0, i32::MIN, u32::MAX, 0, rgb), empty),
+            ((-5, 0, 5, u32::MAX, rgb), empty),
+            ((-5, 0, 6, 1, rgb), (0, 0, 1, 1)),
+            ((4, 3, u32::MAX, 2, rgb), (4, 3, 5, 4)),
+        ];
+        for &(rect, want) in cases {
+            assert_clipped_fill(rect, want);
+        }
+    }
+
+    #[test]
+    fn fill_rgb_rect_keeps_call_order_against_the_batch_path() {
+        // Overlapping opaque rectangles. The last call wins in each
+        // overlap, in the same order on both paths.
+        let rects: &[RgbRect] = &[
+            (0, 0, 4, 4, [255, 0, 0]),
+            (2, 0, 4, 4, [0, 255, 0]),
+            (1, 1, 4, 2, [0, 0, 255]),
+            (3, 3, 4, 4, [255, 255, 0]),
+            (-2, -2, 3, 3, [1, 2, 3]),
+            (5, 0, 9, 9, [4, 5, 6]),
+        ];
+        let mut via_batch = target(8, 6, [9, 16, 33, 255]);
+        let mut direct = target(8, 6, [9, 16, 33, 255]);
+        fill_via_batch(&mut via_batch, rects);
+        fill_direct(&mut direct, rects);
+        assert_eq!(direct.pixels(), via_batch.pixels());
+        assert_eq!(direct.pixel(3, 0), Some([0, 255, 0, 255]));
+        assert_eq!(direct.pixel(2, 1), Some([0, 0, 255, 255]));
+        assert_eq!(direct.pixel(0, 0), Some([1, 2, 3, 255]));
+
+        // Interleaving with a translucent batch rectangle matches the
+        // all-batch sequence in both orders. A direct fill after the
+        // translucent draw overwrites it with no blend residue.
+        let mut translucent = Batch::default();
+        translucent.rect(0., 0., 8., 6., [0, 0, 255, 128]).unwrap();
+        let fills: &[RgbRect] = &[(0, 0, 8, 6, [255, 0, 0]), (2, 2, 2, 2, [9, 9, 9])];
+        for direct_first in [true, false] {
+            let (pre, post): (&[RgbRect], &[RgbRect]) = if direct_first {
+                (fills, &[])
+            } else {
+                (&[], &fills[1..])
+            };
+            let mut direct = target(8, 6, [9, 16, 33, 255]);
+            let mut via_batch = target(8, 6, [9, 16, 33, 255]);
+            fill_direct(&mut direct, pre);
+            fill_via_batch(&mut via_batch, pre);
+            direct.draw_batch(&translucent);
+            via_batch.draw_batch(&translucent);
+            fill_direct(&mut direct, post);
+            fill_via_batch(&mut via_batch, post);
+            assert_eq!(direct.pixels(), via_batch.pixels(), "{direct_first}");
+            if !direct_first {
+                assert_eq!(direct.pixel(2, 2), Some([9, 9, 9, 255]));
+            }
+        }
     }
 }

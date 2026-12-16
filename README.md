@@ -107,6 +107,23 @@ fn main() -> DrawResult {
 
 Coverage follows pixel centers and the top-left rule. The rasterizer skips non-finite triangles and those that miss every pixel center or lie beyond the Z range [-1, 1]. See the [offscreen benchmark](bench/offscreen.md) for workloads with different visible areas.
 
+For opaque integer rectangles, `fill_rgb_rect` skips batch construction and triangle rasterization. The origin is the top left corner of the rectangle and the size is unsigned, so negative origins clip against the target. The rectangle covers `[x, x + width)` by `[y, y + height)` pixels before clipping. Zero area and fully outside rectangles change nothing, and extreme values saturate instead of overflowing. Covered pixels become `[red, green, blue, 255]` exactly and replace whatever was there, including translucent pixels. The call allocates nothing. Translucent, fractional or transformed rectangles still use `draw_batch`.
+
+```rust
+use risco::{DrawResult, Offscreen};
+
+fn main() -> DrawResult {
+    let mut target = Offscreen::new(64, 48)?;
+    target.clear([9, 16, 33, 255]);
+    target.fill_rgb_rect(8, 12, 48, 24, [87, 248, 206]);
+    target.fill_rgb_rect(-4, -4, 12, 12, [255, 193, 109]);
+    assert_eq!(target.pixel(0, 0), Some([255, 193, 109, 255]));
+    assert_eq!(target.pixel(40, 20), Some([87, 248, 206, 255]));
+    assert_eq!(target.pixel(8, 40), Some([9, 16, 33, 255]));
+    Ok(())
+}
+```
+
 All three backends blend straight RGBA input using Porter-Duff source-over. The stored color is `src_rgb * src_alpha + dst_premult * (1 - src_alpha)` and the stored alpha is `src_alpha + dst_alpha * (1 - src_alpha)`. A fully transparent pixel reads back as `[0, 0, 0, 0]`. Call `Offscreen::write_straight` with a buffer of the same length as `pixels()` before passing the result to `Image::new`. Low alpha can cause rounding loss.
 
 `draw_composition` clears to the composition color, then draws flat layers in order. A nonempty world or textured layer returns `Error::UnsupportedLayer` and leaves the target untouched. An empty world layer is accepted, as both backends skip it. `resize` always zeroes the image, reuses storage when capacity fits, and keeps the old target when the new size fails. See the [offscreen example](examples/offscreen.rs).

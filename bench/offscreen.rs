@@ -12,7 +12,20 @@ const PALETTE: [Color; 4] = [
     [255, 134, 120, 255],
 ];
 const CLEAR: Color = [9, 16, 33, 255];
-const MODES: [&str; 5] = ["many", "visible", "tiny", "mixed", "resize"];
+const MODES: [&str; 12] = [
+    "many",
+    "visible",
+    "tiny",
+    "mixed",
+    "resize",
+    "many-direct",
+    "visible-direct",
+    "tiny-direct",
+    "clipped",
+    "clipped-direct",
+    "dots",
+    "dots-direct",
+];
 const SIZES: [(u32, u32); 5] = [(64, 48), (48, 64), (1, 1), (64, 48), (8, 8)];
 
 fn hash_pixels(hash: u64, pixels: &[u8]) -> u64 {
@@ -24,40 +37,139 @@ fn hash_pixels(hash: u64, pixels: &[u8]) -> u64 {
     hash
 }
 
+type RgbRect = (i32, i32, u32, u32, [u8; 3]);
+
+fn rgb(color: Color) -> [u8; 3] {
+    [color[0], color[1], color[2]]
+}
+
 /// A retained 8,192 rectangle grid spread far past the target, in the
 /// shape a scrolling many-cell view hands to one flat batch.
-fn spread_batch() -> DrawResult<Batch> {
-    let mut batch = Batch::default();
-    batch.reserve_triangles(2 * 128 * 64)?;
+fn spread_rects() -> Vec<RgbRect> {
+    let mut rects = Vec::with_capacity(128 * 64);
     for row in 0..64 {
         for col in 0..128 {
-            batch.rect(
-                col as f32 * 36.,
-                row as f32 * 36.,
-                28.,
-                28.,
-                PALETTE[(col + row) % 4],
-            )?;
+            rects.push((
+                col as i32 * 36,
+                row as i32 * 36,
+                28,
+                28,
+                rgb(PALETTE[(col + row) % 4]),
+            ));
         }
+    }
+    rects
+}
+
+fn visible_rects() -> Vec<RgbRect> {
+    let mut rects = Vec::with_capacity(32 * 32);
+    for row in 0..32 {
+        for col in 0..32 {
+            rects.push((
+                col as i32 * 25,
+                row as i32 * 16,
+                20,
+                12,
+                rgb(PALETTE[(col * 3 + row) % 4]),
+            ));
+        }
+    }
+    rects
+}
+
+fn clipped_rects() -> Vec<RgbRect> {
+    let mut seed = 13u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 32) as u32
+    };
+    (0..2048)
+        .map(|_| {
+            (
+                (next() % 1100) as i32 - 150,
+                (next() % 850) as i32 - 160,
+                next() % 40,
+                next() % 40,
+                [next() as u8, next() as u8, next() as u8],
+            )
+        })
+        .collect()
+}
+
+fn dots_rects() -> Vec<RgbRect> {
+    (0..1024)
+        .map(|i| (i % 512, i / 2, 2, 2, [1, 3, 5]))
+        .collect()
+}
+
+fn batch_from_rects(rects: &[RgbRect]) -> DrawResult<Batch> {
+    let mut batch = Batch::default();
+    batch.reserve_triangles(2 * rects.len())?;
+    for &(x, y, width, height, color) in rects {
+        batch.rect(
+            x as f32,
+            y as f32,
+            width as f32,
+            height as f32,
+            [color[0], color[1], color[2], 255],
+        )?;
     }
     Ok(batch)
 }
 
-fn visible_batch() -> DrawResult<Batch> {
-    let mut batch = Batch::default();
-    batch.reserve_triangles(2 * 32 * 32)?;
-    for row in 0..32 {
-        for col in 0..32 {
-            batch.rect(
-                col as f32 * 25.,
-                row as f32 * 16.,
-                20.,
-                12.,
-                PALETTE[(col * 3 + row) % 4],
-            )?;
+enum Draw {
+    Batch(Batch),
+    Rects(Vec<RgbRect>),
+}
+
+fn draw_frame(target: &mut Offscreen, draw: &Draw, hash: &mut u64) {
+    target.clear(CLEAR);
+    match draw {
+        Draw::Batch(batch) => target.draw_batch(batch),
+        Draw::Rects(rects) => {
+            for &(x, y, width, height, color) in rects {
+                target.fill_rgb_rect(x, y, width, height, color);
+            }
         }
     }
-    Ok(batch)
+    black_box(target.pixels());
+    *hash = hash_pixels(*hash, target.pixels());
+}
+
+/// The rectangle deck named by a base mode. Batch and direct runs
+/// draw the same deck in the same order into the same target size.
+fn deck(base: &str) -> Vec<RgbRect> {
+    match base {
+        "many" | "tiny" => spread_rects(),
+        "visible" => visible_rects(),
+        "clipped" => clipped_rects(),
+        "dots" => dots_rects(),
+        _ => unreachable!("mode checked in main"),
+    }
+}
+
+fn workload(base: &str, direct: bool) -> DrawResult<Draw> {
+    if direct {
+        Ok(Draw::Rects(deck(base)))
+    } else {
+        batch_from_rects(&deck(base)).map(Draw::Batch)
+    }
+}
+
+fn target_size(base: &str) -> (u32, u32) {
+    match base {
+        "tiny" => (8, 8),
+        "mixed" => (64, 48),
+        _ => (800, 520),
+    }
+}
+
+/// Split a mode name into its base workload and its draw path.
+fn parse_mode(mode: &str) -> (&str, bool) {
+    match mode.strip_suffix("-direct") {
+        Some(base) => (base, true),
+        None => (mode, false),
+    }
 }
 
 fn mixed_batch() -> DrawResult<Batch> {
@@ -116,46 +228,36 @@ fn mixed_batch() -> DrawResult<Batch> {
     Ok(batch)
 }
 
-fn draw(target: &mut Offscreen, batch: &Batch, hash: &mut u64) {
-    target.clear(CLEAR);
-    target.draw_batch(batch);
-    black_box(target.pixels());
-    *hash = hash_pixels(*hash, target.pixels());
-}
-
-fn scene(mode: &str) -> DrawResult<(Batch, Offscreen)> {
-    Ok(match mode {
-        "many" => (spread_batch()?, Offscreen::new(800, 520)?),
-        "visible" => (visible_batch()?, Offscreen::new(800, 520)?),
-        "tiny" => (spread_batch()?, Offscreen::new(8, 8)?),
-        "mixed" => (mixed_batch()?, Offscreen::new(64, 48)?),
-        _ => unreachable!("mode checked in main"),
-    })
-}
-
 fn run(mode: &str, iterations: usize) -> DrawResult<u64> {
     let mut hash = 0xcbf2_9ce4_8422_2325;
-    if mode == "resize" {
-        let batch = spread_batch()?;
+    let (base, direct) = parse_mode(mode);
+    if base == "resize" {
+        let draw = Draw::Batch(batch_from_rects(&spread_rects())?);
         let mut target = Offscreen::new(SIZES[0].0, SIZES[0].1)?;
         for &(width, height) in &SIZES {
             target.resize(width, height)?;
-            draw(&mut target, &batch, &mut hash);
+            draw_frame(&mut target, &draw, &mut hash);
         }
         alloc_meter::reset_cost();
         for i in 0..iterations {
             let (width, height) = SIZES[i % SIZES.len()];
             target.resize(width, height)?;
-            draw(&mut target, &batch, &mut hash);
+            draw_frame(&mut target, &draw, &mut hash);
         }
         return Ok(hash);
     }
-    let (batch, mut target) = scene(mode)?;
+    let draw = if base == "mixed" {
+        Draw::Batch(mixed_batch()?)
+    } else {
+        workload(base, direct)?
+    };
+    let (width, height) = target_size(base);
+    let mut target = Offscreen::new(width, height)?;
     for _ in 0..(iterations / 20).max(1) {
-        draw(&mut target, &batch, &mut hash);
+        draw_frame(&mut target, &draw, &mut hash);
     }
     alloc_meter::reset_cost();
-    let repeat = if mode == "tiny" {
+    let repeat = if base == "tiny" {
         iterations
             .checked_mul(10)
             .ok_or(risco::Error::CapacityOverflow)?
@@ -163,7 +265,7 @@ fn run(mode: &str, iterations: usize) -> DrawResult<u64> {
         iterations
     };
     for _ in 0..repeat {
-        draw(&mut target, &batch, &mut hash);
+        draw_frame(&mut target, &draw, &mut hash);
     }
     Ok(hash)
 }
@@ -180,7 +282,9 @@ fn main() -> DrawResult {
         [mode] if MODES.contains(&mode.as_str()) => (mode.as_str(), 200),
         [mode, count] if MODES.contains(&mode.as_str()) => {
             let iterations = count.parse::<usize>().unwrap_or(0);
-            if iterations == 0 || (mode == "tiny" && iterations.checked_mul(10).is_none()) {
+            if iterations == 0
+                || (parse_mode(mode).0 == "tiny" && iterations.checked_mul(10).is_none())
+            {
                 usage();
             }
             (mode.as_str(), iterations)
