@@ -149,8 +149,11 @@ impl PointerAxis {
     pub const HORIZONTAL: Self = Self(1);
 }
 
-/// One pointer or keyboard event. Coordinates are surface-local pixels with
-/// positive Y down, matching flat layers. Scroll values use the same unit.
+/// One pointer or keyboard event. Coordinates are buffer pixels with
+/// positive Y down, matching flat layers and `Frame::size`. Wayland
+/// reports surface-local logical coordinates. The dispatcher scales
+/// them by the buffer scale, or by the pixel to logical ratio when a
+/// viewport applies a fractional scale. Scroll values use the same unit.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum InputEvent {
     /// The pointer entered the surface.

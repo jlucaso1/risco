@@ -40,8 +40,15 @@ pub enum Control {
 
 /// State for one redraw, passed to the paint callback of `run`.
 pub struct Frame<'a> {
-    /// Window size in pixels as [width, height].
+    /// Buffer size in pixels. Drawing coordinates use this size.
     pub size: [f32; 2],
+    /// Surface size in logical coordinates, before buffer scaling.
+    /// This equals `size` at scale 1.
+    pub logical_size: [f32; 2],
+    /// Buffer pixels per logical unit, as preferred by the compositor.
+    /// This is 1.0 on 1x displays and with compositors that send no
+    /// preferred scale.
+    pub buffer_scale: f32,
     /// True once when Space was pressed since the previous redraw.
     pub space_pressed: bool,
     /// Name of the backend presenting this frame.
@@ -59,7 +66,7 @@ pub struct Frame<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Outcome of `Window::wait` or `Window::poll`.
 pub enum Event {
-    /// The window needs a redraw.
+    /// The window needs a redraw, including after a scale change.
     Redraw {
         /// Window size in pixels as [width, height].
         size: [i32; 2],
@@ -78,9 +85,29 @@ pub enum Event {
 pub struct Window<'a>(&'a wayland::Connection);
 
 impl Window<'_> {
-    /// Current window size in pixels as [width, height].
+    /// Buffer size in pixels. This is the drawing size, and both
+    /// backends present at this size. A dimension is 0 when the
+    /// logical size times the scale does not fit, and presentation
+    /// then fails with `InvalidWindow` before allocating.
     pub fn size(&self) -> [i32; 2] {
         self.0.size()
+    }
+
+    /// Surface size in logical coordinates, before buffer scaling.
+    pub fn logical_size(&self) -> [i32; 2] {
+        self.0.logical_size()
+    }
+
+    /// Buffer size in pixels. Same value as [`Window::size`].
+    pub fn pixel_size(&self) -> [i32; 2] {
+        self.0.pixel_size()
+    }
+
+    /// Buffer pixels per logical unit, as preferred by the compositor.
+    /// This is 1.0 on 1x displays, with v1 compositors and until the
+    /// first preferred scale arrives.
+    pub fn buffer_scale(&self) -> f32 {
+        self.0.buffer_scale()
     }
 
     /// Wait for input, a configuration change or a requested frame callback.
@@ -289,6 +316,8 @@ pub fn run(
             let name = renderer.name();
             let frame = Frame {
                 size: size.map(|n| n as f32),
+                logical_size: window.logical_size().map(|n| n as f32),
+                buffer_scale: window.buffer_scale(),
                 space_pressed,
                 renderer: name,
                 #[cfg(feature = "input")]

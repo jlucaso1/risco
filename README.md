@@ -313,11 +313,34 @@ For animation, call `window.request_frame()?` before presenting. For an external
 
 Flat layers use pixel coordinates with positive Y down. World layers share a depth buffer and use the composition camera by default, with positive Y up and a view toward negative Z. `Camera::new(distance, pitch_degrees)` takes world units and degrees. It rejects a zero or negative distance and any non-finite value with `InvalidCamera`. Presenting a nonempty world layer that uses this camera checks its values in both backends and fails with `InvalidCamera` before presentation. Flat-only frames do not consult the camera. `RotationY::radians` takes radians. `RotationY::degrees` takes degrees. Use `scene.composition()` for the default order of background, world and overlay.
 
+## Window size and scale
+
+Drawing coordinates are buffer pixels. `Frame::size`, `Window::size` and the `size` in `Event::Redraw` all report the buffer size in pixels, and both backends present at that size. `Frame::logical_size` and `Window::logical_size` report the surface size in logical coordinates. `Frame::buffer_scale` and `Window::buffer_scale` report buffer pixels per logical unit. At scale 1 the logical and pixel sizes are equal.
+
+The initial size passed to `run` or `with_window` is a logical size. Risco binds `wl_compositor` at up to version 6 and follows the `wl_surface.preferred_buffer_scale` event when the compositor sends one. The surface then reports the matching buffer scale, so a 2x display gets a buffer twice the logical size in each dimension. When the compositor also advertises `wp_fractional_scale_manager_v1` and `wp_viewporter`, Risco takes the fractional preferred scale instead, keeps the buffer scale at 1 and sets the viewport destination to the logical size. A compositor at version 1, or one that sends no preferred scale, keeps scale 1 and the old behavior.
+
+Moving the window to a display with a different preferred scale marks the window dirty. The next redraw reports the new pixel size, and the next present uses it on both backends. The logical size does not change in that redraw. Callbacks still pace animation, so a scale change does not spin the loop.
+
+```rust,no_run
+use risco::{Control, DrawResult, run};
+
+fn main() -> DrawResult {
+    run(c"HiDPI", [420, 240], |frame, scene| {
+        let [w, h] = frame.size;
+        let [lw, lh] = frame.logical_size;
+        let _ = (w, h, lw, lh, frame.buffer_scale);
+        Ok(Control::Wait)
+    })
+}
+```
+
+Layouts that read `frame.size` on each redraw keep working at every scale, because drawing coordinates follow the buffer size. Callers that placed content at fixed logical positions multiply those positions by `frame.buffer_scale` to draw at the same place.
+
 ## Pointer and keyboard input
 
 Enable `input` for pointer motion, buttons, scrolling, physical keys and focus events. [Editor](examples/editor.rs) reads `frame.events` on each redraw. The manual loop calls `window.drain_input(&mut events)` until the queue is empty. You can drain remaining events after `Close`. Escape closes the window and Space sets `space_pressed` in both builds.
 
-Coordinates are surface-local pixels with positive Y down. `Key` holds Linux evdev codes. The Wayland seat uses version 1. Risco does not interpret keymaps, modifiers, keyboard repeat settings or axis frames. Input waits for any outstanding frame callback.
+Coordinates are buffer pixels with positive Y down, matching flat layers and `Frame::size`. Wayland reports surface-local logical coordinates, and Risco scales them to buffer pixels with the current buffer scale. `Key` holds Linux evdev codes. The Wayland seat uses version 1. Risco does not interpret keymaps, modifiers, keyboard repeat settings or axis frames. Input waits for any outstanding frame callback.
 
 The queue holds 64 events and coalesces consecutive motion. Under pressure it drops motion and scroll first. If a key or button transition cannot fit, the queue resets. Holding more than 32 keys or 32 buttons also generates `InputEvent::Reset`. Cancel active drags and clear held input on reset. `window.dropped_input()` counts drops and resets. Focus loss normally emits releases before the leave event. Keys already down when focus arrives generate `InputEvent::HeldKey` state events before `KeyboardEnter`, not fresh presses, so they do not trigger press actions.
 

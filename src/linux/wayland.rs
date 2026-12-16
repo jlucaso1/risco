@@ -112,7 +112,7 @@ unsafe extern "C" {
     ) -> Ptr;
 }
 
-// The client binds v1. Unused slots keep the wire opcodes of the requests we send.
+// Most interfaces bind v1. Unused slots keep the wire opcodes of the requests we send.
 const fn msg(name: &'static CStr, signature: &'static CStr) -> Message {
     Message {
         name: name.as_ptr(),
@@ -171,11 +171,64 @@ static TOP: Interface = interface(
     &[msg(c"configure", c"iia"), msg(c"close", c"")],
 );
 
+// Fractional scale and viewporter layouts come from the protocol XML
+// shipped with Qt on this system. libwayland-client has no generated
+// interfaces for them, so they use local descriptors like xdg-shell.
+static FRACTIONAL: Interface = interface(
+    c"wp_fractional_scale_v1",
+    &[DESTROY],
+    &[msg(c"preferred_scale", c"u")],
+);
+static FRACTIONAL_TYPES: [&Interface; 2] = [&FRACTIONAL, unsafe { &wl_surface_interface }];
+static FRACTIONAL_MANAGER: Interface = interface(
+    c"wp_fractional_scale_manager_v1",
+    &[
+        DESTROY,
+        Message {
+            types: FRACTIONAL_TYPES.as_ptr().cast(),
+            ..msg(c"get_fractional_scale", c"no")
+        },
+    ],
+    &[],
+);
+static VIEWPORT: Interface = interface(
+    c"wp_viewport",
+    &[
+        DESTROY,
+        msg(c"set_source", c"ffff"),
+        msg(c"set_destination", c"ii"),
+    ],
+    &[],
+);
+static VIEWPORT_TYPES: [&Interface; 2] = [&VIEWPORT, unsafe { &wl_surface_interface }];
+static VIEWPORTER: Interface = interface(
+    c"wp_viewporter",
+    &[
+        DESTROY,
+        Message {
+            types: VIEWPORT_TYPES.as_ptr().cast(),
+            ..msg(c"get_viewport", c"no")
+        },
+    ],
+    &[],
+);
+
+/// Preferred buffer scale in 120ths. 120 means scale 1.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Scale120(u64);
+
+impl Default for Scale120 {
+    fn default() -> Self {
+        Self(120)
+    }
+}
+
 #[derive(Default)]
 struct State {
     registry: Cell<Ptr>,
     wm: Cell<Ptr>,
     compositor: Cell<Ptr>,
+    compositor_version: Cell<u32>,
     seat: Cell<Ptr>,
     #[cfg(feature = "input")]
     pointer: Cell<Ptr>,
@@ -183,12 +236,18 @@ struct State {
     xdg: Cell<Ptr>,
     top: Cell<Ptr>,
     callback: Cell<Ptr>,
-    #[cfg(feature = "input")]
     surface: Cell<Ptr>,
+    fractional_manager: Cell<Ptr>,
+    viewporter: Cell<Ptr>,
+    fractional_scale: Cell<Ptr>,
+    viewport: Cell<Ptr>,
     #[cfg(feature = "input")]
     seat_name: Cell<u32>,
     pending_size: Cell<[i32; 2]>,
-    size: Cell<[i32; 2]>,
+    logical: Cell<[i32; 2]>,
+    pixels: Cell<[i32; 2]>,
+    scale120: Cell<Scale120>,
+    fractional_active: Cell<bool>,
     ready: Cell<bool>,
     close: Cell<bool>,
     space: Cell<bool>,
@@ -206,6 +265,55 @@ struct State {
     held_buttons: RefCell<HeldCodes>,
 }
 
+/// Buffer pixels for one logical dimension, where scale 1.0 is 120.
+/// Positive values round half away from zero, matching the rounding
+/// the fractional scale protocol specifies for toplevel surfaces, and
+/// never round a positive dimension down to zero. Non-positive
+/// dimensions and a zero scale pass through unchanged. A product
+/// beyond `i32::MAX` returns zero instead. Zero is not a usable size,
+/// so both backends reject it with `InvalidWindow` before allocating,
+/// rather than presenting a buffer whose size is not the logical size
+/// times the integer scale.
+fn pixel_dimension(logical: i32, scale120: u64) -> i32 {
+    if logical <= 0 || scale120 == 0 {
+        return logical;
+    }
+    let rounded = (logical as u128 * scale120 as u128 + 60) / 120;
+    i32::try_from(rounded).map_or(0, |pixels| pixels.max(1))
+}
+
+fn pixel_size(logical: [i32; 2], scale120: u64) -> [i32; 2] {
+    [
+        pixel_dimension(logical[0], scale120),
+        pixel_dimension(logical[1], scale120),
+    ]
+}
+
+/// Buffer pixels per logical unit on one axis. The pixel to logical
+/// ratio inverts the compositor viewport mapping exactly. It differs
+/// from the ideal scale only when rounding changed the pixel size.
+#[cfg(any(feature = "input", test))]
+fn axis_factor(logical: i32, pixels: i32, scale120: u64) -> f32 {
+    if logical > 0 && pixels > 0 {
+        pixels as f32 / logical as f32
+    } else {
+        scale120 as f32 / 120.
+    }
+}
+
+#[cfg(any(feature = "input", test))]
+fn map_position(
+    position: [f32; 2],
+    logical: [i32; 2],
+    pixels: [i32; 2],
+    scale120: u64,
+) -> [f32; 2] {
+    [
+        position[0] * axis_factor(logical[0], pixels[0], scale120),
+        position[1] * axis_factor(logical[1], pixels[1], scale120),
+    ]
+}
+
 #[cfg(feature = "input")]
 fn fixed(value: i32) -> f32 {
     value as f32 / 256.
@@ -221,6 +329,53 @@ impl State {
         {
             self.failed.set(true);
         }
+    }
+
+    fn set_logical(&self, logical: [i32; 2]) {
+        self.logical.set(logical);
+        self.pixels.set(pixel_size(logical, self.scale120.get().0));
+    }
+
+    fn set_scale120(&self, scale120: u64) -> bool {
+        let scale = Scale120(scale120);
+        if self.scale120.get() == scale {
+            return false;
+        }
+        self.scale120.set(scale);
+        self.pixels.set(pixel_size(self.logical.get(), scale120));
+        // The scale itself is observable in a frame even when rounding
+        // keeps the pixel size unchanged, so every change redraws.
+        self.dirty.set(true);
+        true
+    }
+
+    /// Record a `wl_surface.preferred_buffer_scale` factor and return it
+    /// when the caller must send `wl_surface.set_buffer_scale`. Fractional
+    /// mode keeps buffer scale at 1 and ignores the integer preference.
+    fn preferred_buffer_scale(&self, factor: i32) -> Option<i32> {
+        if factor <= 0 || self.fractional_active.get() {
+            return None;
+        }
+        self.set_scale120(factor as u64 * 120).then_some(factor)
+    }
+
+    /// Record a `wp_fractional_scale_v1.preferred_scale` value, in 120ths.
+    /// Returns true when the scale changed.
+    fn preferred_fractional_scale(&self, scale120: u32) -> bool {
+        if scale120 == 0 || !self.fractional_active.get() {
+            return false;
+        }
+        self.set_scale120(scale120 as u64)
+    }
+
+    #[cfg(feature = "input")]
+    fn surface_point(&self, point: [i32; 2]) -> [f32; 2] {
+        map_position(
+            [fixed(point[0]), fixed(point[1])],
+            self.logical.get(),
+            self.pixels.get(),
+            self.scale120.get().0,
+        )
     }
 }
 
@@ -292,9 +447,9 @@ impl State {
 
 // SAFETY contract shared by the helpers below: they run only on the
 // dispatching thread, with proxies owned by this connection and a State
-// that outlives them. Argument pointers and layouts are the v1 layouts
+// that outlives them. Argument pointers and layouts are the layouts
 // libwayland passes to the dispatcher, checked against the installed
-// wayland-client-protocol.h.
+// wayland-client-protocol.h and the fractional scale protocol XML.
 
 /// Binds pointer and keyboard objects for the reported seat capabilities.
 /// The keyboard binding and the Space and Escape key actions are common to
@@ -356,13 +511,13 @@ unsafe fn pointer_event(s: &State, op: u32, args: *const Argument) {
             0 if (*args.add(1)).object == s.surface.get() => {
                 s.pointer_focused.set(true);
                 s.queue(InputEvent::PointerEnter {
-                    position: [fixed((*args.add(2)).fixed), fixed((*args.add(3)).fixed)],
+                    position: s.surface_point([(*args.add(2)).fixed, (*args.add(3)).fixed]),
                 });
             }
             1 if (*args.add(1)).object == s.surface.get() => s.lose_pointer(),
             2 if s.pointer_focused.get() => {
                 s.queue(InputEvent::PointerMotion {
-                    position: [fixed((*args.add(1)).fixed), fixed((*args.add(2)).fixed)],
+                    position: s.surface_point([(*args.add(1)).fixed, (*args.add(2)).fixed]),
                 });
             }
             3 if s.pointer_focused.get() => {
@@ -389,9 +544,17 @@ unsafe fn pointer_event(s: &State, op: u32, args: *const Argument) {
                 }
             }
             4 if s.pointer_focused.get() => {
+                let axis = PointerAxis((*args.add(1)).uint);
+                let logical = s.logical.get();
+                let pixels = s.pixels.get();
+                let dim = match axis {
+                    PointerAxis::HORIZONTAL => 0,
+                    _ => 1,
+                };
                 s.queue(InputEvent::PointerAxis {
-                    axis: PointerAxis((*args.add(1)).uint),
-                    value: fixed((*args.add(2)).fixed),
+                    axis,
+                    value: fixed((*args.add(2)).fixed)
+                        * axis_factor(logical[dim], pixels[dim], s.scale120.get().0),
                 });
             }
             _ => {}
@@ -507,7 +670,8 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
 }
 
 // SAFETY: Every dispatcher belongs to this connection on the calling thread.
-// The shared State outlives the proxies. Opcodes and argument layouts are v1.
+// The shared State outlives the proxies. Opcodes and argument layouts follow
+// the bound interface versions, checked against the installed headers.
 unsafe extern "C" fn event(
     data: *const c_void,
     object: Ptr,
@@ -520,6 +684,23 @@ unsafe extern "C" fn event(
         #[cfg(feature = "input")]
         if object == s.pointer.get() {
             pointer_event(s, op, args);
+            return 0;
+        }
+        if !s.fractional_scale.get().is_null() && object == s.fractional_scale.get() {
+            if op == 0 {
+                s.preferred_fractional_scale((*args).uint);
+            }
+            return 0;
+        }
+        if !s.surface.get().is_null() && object == s.surface.get() {
+            // wl_surface events since v6 carry the preferred scale at
+            // opcode 2. Enter and leave at opcodes 0 and 1 need no state.
+            if op == 2
+                && let Some(factor) = s.preferred_buffer_scale((*args).int)
+                && s.compositor_version.get() >= 3
+            {
+                wl_proxy_marshal_flags(object, 8, null(), s.compositor_version.get(), 0, factor);
+            }
             return 0;
         }
         if object == s.callback.get() {
@@ -546,12 +727,30 @@ unsafe extern "C" fn event(
                 let name = CStr::from_ptr((*args.add(1)).string);
                 #[cfg(feature = "input")]
                 let is_seat = name.to_bytes() == b"wl_seat";
-                let (slot, api) = match name.to_bytes() {
-                    b"wl_compositor" => (&s.compositor, &wl_compositor_interface),
-                    b"xdg_wm_base" => (&s.wm, &WM),
-                    b"wl_seat" => (&s.seat, &wl_seat_interface),
+                let is_compositor = name.to_bytes() == b"wl_compositor";
+                // The compositor binds at most v6, which adds the surface
+                // preferred scale events. Older compositors keep the v1
+                // behavior of a scale fixed at 1.
+                let advertised = (*args.add(2)).uint;
+                let (slot, api, bind_version) = match name.to_bytes() {
+                    b"wl_compositor" => (
+                        &s.compositor,
+                        &wl_compositor_interface,
+                        advertised.clamp(1, 6),
+                    ),
+                    b"xdg_wm_base" => (&s.wm, &WM, 1),
+                    b"wl_seat" => (&s.seat, &wl_seat_interface, 1),
+                    b"wp_fractional_scale_manager_v1" => {
+                        (&s.fractional_manager, &FRACTIONAL_MANAGER, 1)
+                    }
+                    b"wp_viewporter" => (&s.viewporter, &VIEWPORTER, 1),
                     _ => return 0,
                 };
+                // A slot that already holds a proxy keeps its first
+                // binding. A duplicate or replacement global never
+                // rebinds, so the compositor version stays the bound
+                // one and the surface never gains a second fractional
+                // scale or viewport object.
                 if slot.get().is_null() {
                     // Identity comes from the global name just matched, not
                     // from comparing Cell contents, which would read every
@@ -560,15 +759,18 @@ unsafe extern "C" fn event(
                     if is_seat {
                         s.seat_name.set((*args).uint);
                     }
+                    if is_compositor {
+                        s.compositor_version.set(bind_version);
+                    }
                     let proxy = wl_proxy_marshal_flags(
                         object,
                         0,
                         api,
-                        1,
+                        bind_version,
                         0,
                         (*args).uint,
                         api.name,
-                        1u32,
+                        bind_version,
                         null_mut::<c_void>(),
                     );
                     s.watch(slot, proxy);
@@ -588,13 +790,25 @@ unsafe extern "C" fn event(
             }
         } else if object == s.xdg.get() && op == 0 {
             wl_proxy_marshal_flags(object, 4, null(), 1, 0, (*args).uint);
-            let mut size = s.size.get();
-            for (dim, value) in size.iter_mut().zip(s.pending_size.get()) {
+            let before = s.logical.get();
+            let mut logical = before;
+            for (dim, value) in logical.iter_mut().zip(s.pending_size.get()) {
                 if value > 0 {
                     *dim = value;
                 }
             }
-            s.size.set(size);
+            s.set_logical(logical);
+            // The viewport destination is the logical size. Sending a
+            // zero or negative pair raises a protocol error, and the
+            // initial destination was set when the viewport was created.
+            if s.fractional_active.get()
+                && logical != before
+                && logical[0] > 0
+                && logical[1] > 0
+                && !s.viewport.get().is_null()
+            {
+                wl_proxy_marshal_flags(s.viewport.get(), 2, null(), 1, 0, logical[0], logical[1]);
+            }
             s.ready.set(true);
             s.dirty.set(true);
         }
@@ -630,7 +844,7 @@ impl Connection {
             // The dispatcher stores this address. Keep the owner here until all
             // proxies have been destroyed and expose only a scoped borrow.
             let s = &this.state;
-            s.size.set([w.into(), h.into()]);
+            s.set_logical([w.into(), h.into()]);
             let registry = wl_proxy_marshal_flags(
                 display,
                 1,
@@ -651,15 +865,48 @@ impl Connection {
                 s.compositor.get(),
                 0,
                 &wl_surface_interface,
-                1,
+                s.compositor_version.get(),
                 0,
                 null_mut::<c_void>(),
             );
             if this.surface.is_null() {
                 return Err(Error::SurfaceCreation);
             }
-            #[cfg(feature = "input")]
-            s.surface.set(this.surface);
+            s.watch(&s.surface, this.surface);
+            if s.failed.get() {
+                return Err(Error::SurfaceCreation);
+            }
+            // Fractional scaling needs both globals. Without them the
+            // surface uses the integer preferred scale, or scale 1 on
+            // compositors older than v6.
+            if !s.fractional_manager.get().is_null() && !s.viewporter.get().is_null() {
+                s.fractional_active.set(true);
+                let fractional = wl_proxy_marshal_flags(
+                    s.fractional_manager.get(),
+                    1,
+                    &FRACTIONAL,
+                    1,
+                    0,
+                    null_mut::<c_void>(),
+                    this.surface,
+                );
+                s.watch(&s.fractional_scale, fractional);
+                let viewport = wl_proxy_marshal_flags(
+                    s.viewporter.get(),
+                    1,
+                    &VIEWPORT,
+                    1,
+                    0,
+                    null_mut::<c_void>(),
+                    this.surface,
+                );
+                s.watch(&s.viewport, viewport);
+                if s.failed.get() {
+                    return Err(Error::SurfaceCreation);
+                }
+                let logical = s.logical.get();
+                wl_proxy_marshal_flags(viewport, 2, null(), 1, 0, logical[0], logical[1]);
+            }
             let xdg = wl_proxy_marshal_flags(
                 s.wm.get(),
                 2,
@@ -695,13 +942,32 @@ impl Connection {
         Ok(())
     }
 
+    /// Buffer size in pixels. Both backends draw and present at this
+    /// size. At scale 1 it equals the logical size. A dimension is 0
+    /// when the logical size times the scale does not fit, and
+    /// presentation then fails with `InvalidWindow`.
     pub fn size(&self) -> [i32; 2] {
-        self.state.size.get()
+        self.state.pixels.get()
+    }
+
+    pub fn logical_size(&self) -> [i32; 2] {
+        self.state.logical.get()
+    }
+
+    pub fn pixel_size(&self) -> [i32; 2] {
+        self.size()
+    }
+
+    /// Buffer pixels per logical unit, from the compositor preferred
+    /// scale. This is 1.0 without a scale event, on v1 compositors and
+    /// until the first preferred scale arrives.
+    pub fn buffer_scale(&self) -> f32 {
+        self.state.scale120.get().0 as f32 / 120.
     }
 
     #[cfg(test)]
     pub(super) fn resize_for_test(&self, size: [i32; 2]) {
-        self.state.size.set(size);
+        self.state.set_logical(size);
     }
 
     fn pending(&self) -> Event {
@@ -787,12 +1053,16 @@ impl Drop for Connection {
                 s.callback.get(),
                 s.top.get(),
                 s.xdg.get(),
+                s.fractional_scale.get(),
+                s.viewport.get(),
                 self.surface,
                 s.keyboard.get(),
                 #[cfg(feature = "input")]
                 s.pointer.get(),
                 s.seat.get(),
                 s.wm.get(),
+                s.fractional_manager.get(),
+                s.viewporter.get(),
                 s.compositor.get(),
                 s.registry.get(),
             ] {
@@ -1309,5 +1579,229 @@ mod tests {
         assert!(!s.dirty.get());
         // The null display was never connected, so Drop must not run.
         std::mem::forget(connection);
+    }
+
+    #[test]
+    fn pixel_size_applies_integer_and_fractional_scales() {
+        assert_eq!(pixel_size([200, 100], 120), [200, 100]);
+        assert_eq!(pixel_size([200, 100], 240), [400, 200]);
+        assert_eq!(pixel_size([201, 101], 180), [302, 152]);
+        assert_eq!(pixel_size([100, 100], 150), [125, 125]);
+        assert_eq!(pixel_size([3, 3], 60), [2, 2]);
+        // A positive logical dimension never rounds down to zero pixels.
+        assert_eq!(pixel_size([1, 1], 1), [1, 1]);
+        assert_eq!(pixel_size([1, 2], 60), [1, 1]);
+        assert_eq!(pixel_size([0, 0], 240), [0, 0]);
+        assert_eq!(pixel_size([-4, 0], 240), [-4, 0]);
+        assert_eq!(pixel_size([200, 100], 0), [200, 100]);
+    }
+
+    #[test]
+    fn pixel_size_rejects_overflow_instead_of_wrapping() {
+        // Zero marks an impossible size. Backends reject it before
+        // allocating, instead of presenting a buffer whose size is not
+        // the logical size times the integer scale.
+        assert_eq!(pixel_size([i32::MAX, i32::MAX], 240), [0, 0]);
+        assert_eq!(pixel_size([1_000_000, 2], u32::MAX as u64), [0, 71_582_788]);
+    }
+
+    #[test]
+    fn fractional_and_viewport_descriptors_type_both_object_arguments() {
+        // The get requests take a new_id and a wl_surface, in that
+        // order, as the protocol XML defines for signature "no".
+        assert_eq!(FRACTIONAL_TYPES.len(), 2);
+        assert!(std::ptr::eq(FRACTIONAL_TYPES[0], &FRACTIONAL));
+        assert!(std::ptr::eq(FRACTIONAL_TYPES[1], unsafe {
+            &wl_surface_interface
+        }));
+        assert_eq!(VIEWPORT_TYPES.len(), 2);
+        assert!(std::ptr::eq(VIEWPORT_TYPES[0], &VIEWPORT));
+        assert!(std::ptr::eq(VIEWPORT_TYPES[1], unsafe {
+            &wl_surface_interface
+        }));
+        // SAFETY: The signatures are static protocol strings, and the
+        // method tables hold at least the destroy and get entries.
+        let fractional_method = unsafe { &*FRACTIONAL_MANAGER.methods.add(1) };
+        let fractional_args = unsafe { CStr::from_ptr(fractional_method.signature) };
+        assert_eq!(fractional_args.to_bytes(), b"no");
+        let viewport_method = unsafe { &*VIEWPORTER.methods.add(1) };
+        let viewport_args = unsafe { CStr::from_ptr(viewport_method.signature) };
+        assert_eq!(viewport_args.to_bytes(), b"no");
+    }
+
+    fn scaled_state() -> State {
+        let s = State::default();
+        s.set_logical([200, 100]);
+        s
+    }
+
+    #[test]
+    fn preferred_buffer_scale_updates_pixels_once_per_change() {
+        let s = scaled_state();
+        assert_eq!(s.pixels.get(), [200, 100]);
+        assert_eq!(s.preferred_buffer_scale(2), Some(2));
+        assert_eq!(s.pixels.get(), [400, 200]);
+        assert!(s.dirty.get());
+        s.dirty.set(false);
+        assert_eq!(s.preferred_buffer_scale(2), None);
+        assert!(!s.dirty.get());
+        assert_eq!(s.preferred_buffer_scale(0), None);
+        assert_eq!(s.preferred_buffer_scale(-3), None);
+        assert_eq!(s.scale120.get().0, 240);
+        assert_eq!(s.preferred_buffer_scale(3), Some(3));
+        assert_eq!(s.pixels.get(), [600, 300]);
+        assert!(s.dirty.get());
+    }
+
+    #[test]
+    fn scale_change_marks_dirty_even_when_pixels_stay_the_same() {
+        // The frame scale is observable, so a change from 120 to 121
+        // redraws even though 2 logical pixels stay 2 buffer pixels.
+        let s = State::default();
+        s.set_logical([2, 2]);
+        s.fractional_active.set(true);
+        assert!(s.preferred_fractional_scale(121));
+        assert_eq!(s.pixels.get(), [2, 2]);
+        assert!(s.dirty.get());
+        s.dirty.set(false);
+        assert!(!s.preferred_fractional_scale(121));
+        assert!(!s.dirty.get());
+        // A scale arriving before any logical size also redraws. The
+        // first frame after ready consumes it, as a configure would.
+        let bare = State::default();
+        assert_eq!(bare.preferred_buffer_scale(2), Some(2));
+        assert!(bare.dirty.get());
+    }
+
+    #[test]
+    fn fractional_scale_wins_over_integer_preferred() {
+        let s = State::default();
+        s.set_logical([201, 101]);
+        s.fractional_active.set(true);
+        assert_eq!(s.preferred_buffer_scale(2), None);
+        assert_eq!(s.scale120.get().0, 120);
+        assert!(s.preferred_fractional_scale(180));
+        assert_eq!(s.pixels.get(), [302, 152]);
+        assert!(s.dirty.get());
+        s.dirty.set(false);
+        assert!(!s.preferred_fractional_scale(180));
+        assert!(!s.preferred_fractional_scale(0));
+        assert_eq!(s.scale120.get().0, 180);
+        assert!(!s.dirty.get());
+    }
+
+    #[test]
+    fn pointer_mapping_uses_the_pixel_to_logical_ratio() {
+        assert_eq!(
+            map_position([10.5, 20.25], [200, 100], [400, 200], 240),
+            [21., 40.5]
+        );
+        assert_eq!(
+            map_position([201., 101.], [201, 101], [302, 152], 180),
+            [302., 152.]
+        );
+        assert_eq!(
+            map_position([100.5, 50.5], [201, 101], [302, 152], 180),
+            [151., 76.]
+        );
+        // No logical size yet. Fall back to the ideal scale factor.
+        assert_eq!(map_position([10., 20.], [0, 0], [0, 0], 240), [20., 40.]);
+        assert_eq!(
+            map_position([10., 20.], [200, 100], [200, 100], 120),
+            [10., 20.]
+        );
+    }
+
+    #[test]
+    fn connection_reports_logical_pixel_and_scale_sizes() {
+        let connection = Connection {
+            display: null_mut(),
+            surface: null_mut(),
+            state: State::default(),
+        };
+        let s = &connection.state;
+        s.set_logical([200, 100]);
+        assert_eq!(s.preferred_buffer_scale(2), Some(2));
+        assert_eq!(connection.size(), [400, 200]);
+        assert_eq!(connection.pixel_size(), [400, 200]);
+        assert_eq!(connection.logical_size(), [200, 100]);
+        assert_eq!(connection.buffer_scale(), 2.);
+        // The null display was never connected, so Drop must not run.
+        std::mem::forget(connection);
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn pointer_positions_and_scroll_follow_the_buffer_scale() {
+        let s = scaled_state();
+        let pointer = fake(&s, 8);
+        let surface = fake(&s, 16);
+        s.pointer.set(pointer);
+        s.surface.set(surface);
+        assert_eq!(s.preferred_buffer_scale(2), Some(2));
+        let enter = [
+            Argument { uint: 0 },
+            Argument { object: surface },
+            Argument {
+                fixed: fixed_of(10.5),
+            },
+            Argument {
+                fixed: fixed_of(20.25),
+            },
+        ];
+        // SAFETY: This mirrors wl_pointer.enter.
+        unsafe { send(&s, pointer, 0, &enter) };
+        let axis = [
+            Argument { uint: 0 },
+            Argument { uint: 0 },
+            Argument {
+                fixed: fixed_of(15.),
+            },
+        ];
+        // SAFETY: This mirrors wl_pointer.axis.
+        unsafe { send(&s, pointer, 4, &axis) };
+        assert_eq!(
+            queued(&s),
+            [
+                InputEvent::PointerEnter {
+                    position: [21., 40.5]
+                },
+                InputEvent::PointerAxis {
+                    axis: PointerAxis::VERTICAL,
+                    value: 30.
+                },
+            ]
+        );
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn pointer_mapping_uses_the_viewport_ratio_at_fractional_scale() {
+        let s = State::default();
+        let pointer = fake(&s, 8);
+        let surface = fake(&s, 16);
+        s.pointer.set(pointer);
+        s.surface.set(surface);
+        s.set_logical([201, 101]);
+        s.fractional_active.set(true);
+        assert!(s.preferred_fractional_scale(180));
+        let enter = [
+            Argument { uint: 0 },
+            Argument { object: surface },
+            Argument {
+                fixed: fixed_of(201.),
+            },
+            Argument {
+                fixed: fixed_of(101.),
+            },
+        ];
+        // SAFETY: This mirrors wl_pointer.enter at the right edge.
+        unsafe { send(&s, pointer, 0, &enter) };
+        assert_eq!(
+            queued(&s),
+            [InputEvent::PointerEnter {
+                position: [302., 152.]
+            }]
+        );
     }
 }
