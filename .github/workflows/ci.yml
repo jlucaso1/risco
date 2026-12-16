@@ -39,26 +39,35 @@ jobs:
       # native Windows runner as well as when cross-compiling.
       FORGE_EXPERIMENTAL_WINDOWS: '1'
       RUSTUP_TOOLCHAIN: '1.100.1'
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: ${{ env.FORGE_TOOLCHAIN }}
-          components: rustfmt, clippy
-      - name: Install native libraries and shader tools
+          persist-credentials: false
+      # The Forge installer also installs the exact toolchain its
+      # backend needs (minimal profile plus clippy and rustfmt), so a
+      # separate toolchain step would only download it twice. On Linux
+      # the apt install is independent of Forge, so the two run side
+      # by side; setup, not checks, is most of a warm run's wall time.
+      - name: Install Forge and native libraries (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwayland-dev libvulkan-dev libfreetype-dev fonts-dejavu-core \
-            glslc spirv-tools
-      - name: Install Forge (Linux)
-        if: runner.os == 'Linux'
-        run: |
+          sudo apt-get update &&
+            sudo apt-get install -y --no-install-recommends \
+              libwayland-dev libvulkan-dev libfreetype-dev fonts-dejavu-core \
+              glslc spirv-tools &
+          apt_pid=$!
           curl --proto '=https' --tlsv1.2 -fsSL \
             "https://raw.githubusercontent.com/0xtlt/forge/$FORGE_VERSION/install.sh" |
-            sh -s -- --version "$FORGE_VERSION"
-          echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+            sh -s -- --version "$FORGE_VERSION" &
+          forge_pid=$!
+          status=0
+          wait "$apt_pid" || status=1
+          wait "$forge_pid" || status=1
+          exit "$status"
+      - name: Add Forge to PATH (Linux)
+        if: runner.os == 'Linux'
+        run: echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
       - name: Install Forge (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
