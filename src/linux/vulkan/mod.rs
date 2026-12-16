@@ -28,6 +28,8 @@ pub(super) struct Gpu<'a, const N: usize = 3> {
     textures: texture::TextureStore,
     ctx: Context,
     window: &'a Connection,
+    #[cfg(test)]
+    fail_next: Option<Error>,
 }
 
 impl<'a, const N: usize> Gpu<'a, N> {
@@ -57,6 +59,8 @@ impl<'a, const N: usize> Gpu<'a, N> {
                     textures,
                     ctx,
                     window,
+                    #[cfg(test)]
+                    fail_next: None,
                 });
             }
         }
@@ -67,7 +71,16 @@ impl<'a, const N: usize> Gpu<'a, N> {
         self.ctx.name()
     }
 
+    #[cfg(test)]
+    pub(super) fn fail_next(&mut self, error: Error) {
+        self.fail_next = Some(error);
+    }
+
     pub fn render(&mut self, scene: &Composition<'_, N>) -> Result<()> {
+        #[cfg(test)]
+        if let Some(error) = self.fail_next.take() {
+            return Err(error);
+        }
         let uses_world = scene.layers.iter().any(|layer| match layer {
             crate::Layer::World(b) => !b.vertices().is_empty(),
             #[cfg(feature = "textures")]

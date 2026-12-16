@@ -420,6 +420,10 @@ impl TextureStore {
 
 impl<const N: usize> super::Gpu<'_, N> {
     pub(crate) fn create_texture(&mut self, image: &Image) -> DrawResult<Texture> {
+        #[cfg(test)]
+        if let Some(error) = self.fail_next.take() {
+            return Err(error);
+        }
         let reuse = self
             .textures
             .slots
@@ -459,6 +463,10 @@ impl<const N: usize> super::Gpu<'_, N> {
     }
 
     pub(crate) fn update_texture(&mut self, texture: Texture, image: &Image) -> DrawResult {
+        #[cfg(test)]
+        if let Some(error) = self.fail_next.take() {
+            return Err(error);
+        }
         let (image_handle, width, height) = {
             let slot = self.textures.slot(texture)?;
             if slot.image_id != image.id() {
@@ -484,6 +492,10 @@ impl<const N: usize> super::Gpu<'_, N> {
     }
 
     pub(crate) fn destroy_texture(&mut self, texture: Texture) -> DrawResult {
+        #[cfg(test)]
+        if let Some(error) = self.fail_next.take() {
+            return Err(error);
+        }
         self.textures.slot(texture)?;
         check(unsafe { vk::device_wait_idle(self.ctx.device) })?;
         let index = texture.slot() as usize;

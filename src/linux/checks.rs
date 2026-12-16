@@ -328,6 +328,110 @@ fn repeated_resize_and_restart_after_failure() -> DrawResult {
 
 #[test]
 #[ignore = "requires a Wayland compositor"]
+fn loss_ends_session_and_restart_recovers() -> DrawResult {
+    use crate::{Error, Event, Scene, with_window};
+    #[cfg(feature = "textures")]
+    use crate::{Image, Texture};
+    enum Operation {
+        Present,
+        #[cfg(feature = "textures")]
+        Create,
+        #[cfg(feature = "textures")]
+        Destroy,
+        #[cfg(feature = "textures")]
+        Update,
+    }
+    for (operation, loss) in [
+        (Operation::Present, Error::DeviceLost),
+        (Operation::Present, Error::SurfaceLost),
+        #[cfg(feature = "textures")]
+        (Operation::Create, Error::SurfaceLost),
+        #[cfg(feature = "textures")]
+        (Operation::Destroy, Error::DeviceLost),
+        #[cfg(feature = "textures")]
+        (Operation::Update, Error::SurfaceLost),
+    ] {
+        let mut scene = Scene {
+            clear: [0, 0, 255, 255],
+            ..Scene::default()
+        };
+        scene.overlay.rect(0., 0., 16., 16., [255; 4])?;
+        scene.overlay.retain();
+        #[cfg(feature = "textures")]
+        let mut image = Image::new(1, 1, &[255; 4])?;
+        #[cfg(feature = "textures")]
+        let mut saved: Option<Texture> = None;
+        with_window::<3, _>(c"Loss", [320, 240], |window, renderer| {
+            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            #[cfg(feature = "textures")]
+            {
+                saved = Some(renderer.create_texture(&image)?);
+            }
+            window.request_frame()?;
+            renderer.present(&scene.composition())?;
+            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            renderer.gpu.fail_next(loss);
+            match operation {
+                Operation::Present => assert_eq!(renderer.present(&scene.composition()), Err(loss)),
+                #[cfg(feature = "textures")]
+                Operation::Create => assert_eq!(renderer.create_texture(&image), Err(loss)),
+                #[cfg(feature = "textures")]
+                Operation::Destroy => {
+                    let texture = saved.unwrap();
+                    assert_eq!(renderer.destroy_texture(texture), Err(loss));
+                    renderer.gpu.destroy_texture(texture)?;
+                }
+                #[cfg(feature = "textures")]
+                Operation::Update => {
+                    let texture = saved.unwrap();
+                    image.pixels_mut()[0] = 0;
+                    take_texture_uploads();
+                    assert_eq!(renderer.update_texture(texture, &image), Err(loss));
+                    assert_eq!(take_texture_uploads(), 0);
+                    renderer.gpu.update_texture(texture, &image)?;
+                    assert_eq!(take_texture_uploads(), 1);
+                }
+            }
+            assert_eq!(
+                renderer.present(&scene.composition()),
+                Err(Error::Presentation)
+            );
+            assert_eq!(renderer.name(), c"unknown");
+            #[cfg(feature = "textures")]
+            {
+                let texture = saved.unwrap();
+                assert_eq!(renderer.create_texture(&image), Err(Error::Presentation));
+                assert_eq!(
+                    renderer.update_texture(texture, &image),
+                    Err(Error::Presentation)
+                );
+                assert_eq!(renderer.destroy_texture(texture), Err(Error::Presentation));
+            }
+            Ok(())
+        })?;
+        // Ending the session releases the backend. A fresh session works
+        // and handles from the lost session stay invalid there.
+        with_window::<3, _>(c"Restart", [320, 240], |window, renderer| {
+            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            window.request_frame()?;
+            renderer.present(&scene.composition())?;
+            #[cfg(feature = "textures")]
+            {
+                assert_eq!(
+                    renderer.update_texture(saved.unwrap(), &image),
+                    Err(Error::InvalidTexture)
+                );
+                assert!(renderer.create_texture(&image).is_ok());
+            }
+            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Wayland compositor"]
 fn invalid_camera_fails_only_with_a_nonempty_world_layer() -> DrawResult {
     use crate::{Batch, Camera, Composition, Error, Event, Layer, Rect, with_window};
     with_window::<2, _>(c"Camera", [320, 240], |window, renderer| {
@@ -360,6 +464,12 @@ fn invalid_camera_fails_only_with_a_nonempty_world_layer() -> DrawResult {
             layers: [Layer::Flat(&batch), Layer::World(&batch)],
         };
         assert_eq!(renderer.present(&world), Err(Error::InvalidCamera));
+        // Any failed present ends the session, even a validation error.
+        // It can be raised after earlier layers were submitted.
+        assert_eq!(
+            renderer.present(&flat_only),
+            Err(crate::Error::Presentation)
+        );
         Ok(())
     })
 }

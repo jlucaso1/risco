@@ -100,9 +100,38 @@ pub struct Renderer<'a, const N: usize = 3> {
     failed: bool,
 }
 
+/// Only loss of the device, context or surface ends the session from a
+/// texture operation. Stale handles and invalid images are caller errors
+/// and leave the renderer usable.
+#[cfg(any(feature = "textures", test))]
+fn texture_loss(error: crate::Error) -> bool {
+    matches!(error, crate::Error::DeviceLost | crate::Error::SurfaceLost)
+}
+
 impl<const N: usize> Renderer<'_, N> {
     pub fn name(&self) -> &CStr {
+        if self.failed {
+            return c"unknown";
+        }
         self.gpu.renderer()
+    }
+
+    fn check(&self) -> DrawResult {
+        if self.failed {
+            Err(crate::Error::Presentation)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "textures")]
+    fn latch_loss<T>(&mut self, result: DrawResult<T>) -> DrawResult<T> {
+        if let Err(error) = &result
+            && texture_loss(*error)
+        {
+            self.failed = true;
+        }
+        result
     }
 
     /// Upload an image into a new GPU texture slot owned by this renderer.
@@ -111,10 +140,9 @@ impl<const N: usize> Renderer<'_, N> {
     /// returns `Error::InvalidTexture`.
     #[cfg(feature = "textures")]
     pub fn create_texture(&mut self, image: &crate::Image) -> DrawResult<crate::Texture> {
-        if self.failed {
-            return Err(crate::Error::Presentation);
-        }
-        self.gpu.create_texture(image)
+        self.check()?;
+        let result = self.gpu.create_texture(image);
+        self.latch_loss(result)
     }
 
     /// Re-upload an image into its texture when its revision changed since
@@ -122,27 +150,28 @@ impl<const N: usize> Renderer<'_, N> {
     /// nothing. The image must be the one the texture was created from.
     #[cfg(feature = "textures")]
     pub fn update_texture(&mut self, texture: crate::Texture, image: &crate::Image) -> DrawResult {
-        if self.failed {
-            return Err(crate::Error::Presentation);
-        }
-        self.gpu.update_texture(texture, image)
+        self.check()?;
+        let result = self.gpu.update_texture(texture, image);
+        self.latch_loss(result)
     }
 
     /// Free a texture slot. Later textures may reuse the slot, but old
-    /// handles stay invalid through the generation counter.
+    /// handles stay invalid through the generation counter. After a
+    /// failed session this does not touch the backend. Dropping the
+    /// renderer releases every texture it still owns.
     #[cfg(feature = "textures")]
     pub fn destroy_texture(&mut self, texture: crate::Texture) -> DrawResult {
-        if self.failed {
-            return Err(crate::Error::Presentation);
-        }
-        self.gpu.destroy_texture(texture)
+        self.check()?;
+        let result = self.gpu.destroy_texture(texture);
+        self.latch_loss(result)
     }
 
-    /// A failed submission ends the session. Reopen the window before retrying.
+    /// Present one composition. Any failed submission ends the session,
+    /// including errors raised after the backend acquired work, so later
+    /// calls return `Error::Presentation` without touching it again. Drop
+    /// this renderer and reopen the window to start a new session.
     pub fn present(&mut self, frame: &crate::Composition<'_, N>) -> DrawResult {
-        if self.failed {
-            return Err(crate::Error::Presentation);
-        }
+        self.check()?;
         let result = self.gpu.render(frame);
         self.failed = result.is_err();
         result
@@ -197,8 +226,30 @@ pub fn run(
                 Control::Animate => window.request_frame()?,
                 Control::Wait => {}
             }
+            // The frame above borrows the renderer name, so this loop
+            // submits through the GPU directly. An error still ends the
+            // session here, because it propagates out of with_window.
             renderer.gpu.render(&scene.composition())?;
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::texture_loss;
+    use crate::Error;
+
+    #[test]
+    fn only_loss_ends_the_session_from_a_texture_operation() {
+        assert!(texture_loss(Error::DeviceLost));
+        assert!(texture_loss(Error::SurfaceLost));
+        for error in [Error::OutOfMemory, Error::DrawFailed, Error::Presentation] {
+            assert!(!texture_loss(error), "{error:?}");
+        }
+        #[cfg(feature = "textures")]
+        for error in [Error::InvalidImage, Error::InvalidTexture] {
+            assert!(!texture_loss(error), "{error:?}");
+        }
+    }
 }

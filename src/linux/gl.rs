@@ -112,6 +112,9 @@ const UNSIGNED_BYTE: u32 = 0x1401;
 const TRIANGLES: u32 = 4;
 const EGL_BAD_SURFACE: i32 = 0x300d;
 const EGL_CONTEXT_LOST: i32 = 0x300e;
+const EGL_BAD_CONTEXT: i32 = 0x3006;
+#[cfg(any(feature = "textures", test, debug_assertions))]
+const GL_CONTEXT_LOST: u32 = 0x0507;
 const PROJECTION: u32 = 0x1701;
 const MODELVIEW: u32 = 0x1700;
 const DEPTH_TEST: u32 = 0x0b71;
@@ -157,6 +160,8 @@ pub(super) struct Gpu<'a> {
     context: Ptr,
     surface: Ptr,
     size: Cell<[i32; 2]>,
+    #[cfg(test)]
+    fail_next: Cell<Option<Error>>,
     #[cfg(feature = "textures")]
     session: u64,
     #[cfg(feature = "textures")]
@@ -167,9 +172,18 @@ pub(super) struct Gpu<'a> {
 
 fn egl_failure(code: i32) -> Error {
     match code {
-        EGL_CONTEXT_LOST => Error::DeviceLost,
+        EGL_CONTEXT_LOST | EGL_BAD_CONTEXT => Error::DeviceLost,
         EGL_BAD_SURFACE => Error::SurfaceLost,
         _ => Error::Presentation,
+    }
+}
+
+#[cfg(any(feature = "textures", test, debug_assertions))]
+fn gl_failure(code: u32) -> Error {
+    if code == GL_CONTEXT_LOST {
+        Error::DeviceLost
+    } else {
+        Error::DrawFailed
     }
 }
 
@@ -190,6 +204,8 @@ impl<'a> Gpu<'a> {
                 context: null_mut(),
                 surface: null_mut(),
                 size: Cell::new(size),
+                #[cfg(test)]
+                fail_next: Cell::new(None),
                 #[cfg(feature = "textures")]
                 session,
                 #[cfg(feature = "textures")]
@@ -251,14 +267,26 @@ impl<'a> Gpu<'a> {
         }
     }
 
+    // Test-only one-shot loss. Every backend entry point that needs the
+    // context funnels through make_current, so one hook covers drawing,
+    // presentation and texture uploads without shipping-code branches.
+    #[cfg(test)]
+    pub(super) fn fail_next(&self, error: Error) {
+        self.fail_next.set(Some(error));
+    }
+
     // A nested window can leave another context current on this thread.
     fn make_current(&self) -> DrawResult {
+        #[cfg(test)]
+        if let Some(error) = self.fail_next.take() {
+            return Err(error);
+        }
         unsafe {
             if eglGetCurrentContext() == self.context {
                 return Ok(());
             }
             if eglMakeCurrent(self.display, self.surface, self.surface, self.context) == 0 {
-                return Err(Error::ContextCreation);
+                return Err(egl_failure(eglGetError()));
             }
         }
         Ok(())
@@ -320,8 +348,12 @@ impl<'a> Gpu<'a> {
                 }
             }
 
-            if cfg!(debug_assertions) && glGetError() != 0 {
-                return Err(Error::DrawFailed);
+            #[cfg(debug_assertions)]
+            {
+                let gl_error = glGetError();
+                if gl_error != 0 {
+                    return Err(gl_failure(gl_error));
+                }
             }
             Ok(())
         }
@@ -413,7 +445,7 @@ impl<'a> Gpu<'a> {
         unsafe {
             glGenTextures(1, &mut name);
             if name == 0 {
-                return Err(Error::DrawFailed);
+                return Err(gl_failure(glGetError()));
             }
             glBindTexture(TEXTURE_2D, name);
             glTexParameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, LINEAR_FILTER);
@@ -473,9 +505,11 @@ impl<'a> Gpu<'a> {
 
     #[cfg(feature = "textures")]
     pub(super) fn destroy_texture(&mut self, texture: Texture) -> DrawResult {
+        let name = self.slot_ref(texture)?.name;
+        // A failed make_current propagates without mutating the slot. The
+        // Renderer latches loss errors, and dropping the GPU releases the
+        // name with its context.
         self.make_current()?;
-        let slot = self.slot_ref(texture)?;
-        let name = slot.name;
         // SAFETY: The name came from glGenTextures on this context and is
         // deleted exactly once because the slot flips to dead below.
         unsafe {
@@ -567,10 +601,10 @@ fn upload_texture(name: u32, image: &Image) -> DrawResult {
         glBindTexture(TEXTURE_2D, name);
         glPixelStorei(UNPACK_ALIGNMENT, 1);
         upload(image);
-        let failed = glGetError() != 0;
+        let gl_error = glGetError();
         glBindTexture(TEXTURE_2D, 0);
-        if failed {
-            return Err(Error::DrawFailed);
+        if gl_error != 0 {
+            return Err(gl_failure(gl_error));
         }
     }
     Ok(())
@@ -696,8 +730,16 @@ mod tests {
     #[test]
     fn egl_failures_map_to_typed_errors() {
         assert_eq!(egl_failure(EGL_CONTEXT_LOST), Error::DeviceLost);
+        assert_eq!(egl_failure(EGL_BAD_CONTEXT), Error::DeviceLost);
         assert_eq!(egl_failure(EGL_BAD_SURFACE), Error::SurfaceLost);
         assert_eq!(egl_failure(0x3000), Error::Presentation);
         assert_eq!(egl_failure(0), Error::Presentation);
+    }
+
+    #[test]
+    fn gl_context_loss_maps_to_device_lost() {
+        assert_eq!(gl_failure(GL_CONTEXT_LOST), Error::DeviceLost);
+        assert_eq!(gl_failure(0x0502), Error::DrawFailed);
+        assert_eq!(gl_failure(0), Error::DrawFailed);
     }
 }
