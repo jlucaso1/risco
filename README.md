@@ -344,7 +344,7 @@ One Unicode scalar maps to one glyph. There is no shaping, combining or grapheme
 
 ## Draw scalable vector text
 
-The optional `vector-font` feature uses the system FreeType library on Linux and enables `textures`. Supply a font path or let [vector-text](examples/vector-text.rs) look for a system font.
+The optional `vector-font` feature uses the system FreeType library on Linux and enables `textures`, which enables `image` and `window`. The `image` feature alone is CPU-only: it owns and edits straight RGBA pixels with no window, GPU or native library, for code that imports bytes, edits a region and hands the pixels to another module. Supply a font path or let [vector-text](examples/vector-text.rs) look for a system font.
 
 ```sh
 forge run --locked --release --features vector-font --example vector-text /path/to/font.ttf
@@ -564,7 +564,7 @@ The [textures example](examples/textures.rs) uploads an RGBA image, draws it und
 forge run --locked --release --features textures --example textures
 ```
 
-`Image::new(width, height, pixels)` copies packed RGBA bytes with the top row first. The dimensions must be nonzero and the slice must contain exactly four bytes per pixel. Use `with_window` and call `renderer.create_texture(&image)` once. The renderer checks the device size limit.
+`Image::new(width, height, pixels)` copies packed straight RGBA bytes with the top row first, and `Image::from_vec` adopts a `Vec<u8>` without copying. Straight bytes are not premultiplied like the `Offscreen` storage; convert with `Offscreen::write_straight` first. The dimensions must be nonzero and the bytes must contain exactly four bytes per pixel. This ownership and the rectangle edits below need only the `image` feature and run on the CPU. For a GPU texture, enable `textures`, use `with_window` and call `renderer.create_texture(&image)` once. The renderer checks the device size limit.
 
 Add the handle to a `TexturedBatch` with `draw_image` or `draw_image_region`. Each vertex stores a position, tint and UV in 24 bytes. Consecutive draws using the same texture share one draw call. Sampling is linear with clamped edges. UV coordinates run from (0, 0) at the top left to (1, 1) at the bottom right. Use `Layer::TexturedFlat` for blended images or `Layer::TexturedWorld` for depth testing.
 
@@ -583,7 +583,7 @@ fn crop(batch: &mut risco::TexturedBatch, image: risco::Texture) -> risco::DrawR
 }
 ```
 
-For a smaller upload, edit one rectangle. `image.write_rect(ImageRect::new(x, y, width, height), pixels)` copies tight RGBA rows into the image and `image.edit_rect(rect, |row| ...)` runs the closure once per row with that row's slice. Both methods validate the rectangle and the byte count before changing any pixel, and both return `Error::InvalidImage` on bad input. The image keeps the last two edited rectangles. `update_texture` then uploads the smallest rectangle covering every edit since that texture's last upload, which is a different rectangle for each texture of the same image. A texture that missed more edits than the history holds takes a full upload. Editing through `pixels_mut()` counts as the whole image.
+For a smaller upload, or for a CPU-only region edit, edit one rectangle. `image.write_rect(ImageRect::new(x, y, width, height), pixels)` copies tight RGBA rows into the image and `image.edit_rect(rect, |row| ...)` runs the closure once per row with that row's slice. Both methods validate the rectangle and the byte count before changing any pixel, and both return `Error::InvalidImage` on bad input. The image keeps the last two edited rectangles. `update_texture` then uploads the smallest rectangle covering every edit since that texture's last upload, which is a different rectangle for each texture of the same image. A texture that missed more edits than the history holds takes a full upload. Editing through `pixels_mut()` counts as the whole image.
 Vulkan retains up to 4 MiB of staging storage for updates. Creating a static texture leaves this buffer unchanged.
 
 ## Compare CPU rotation

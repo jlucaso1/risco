@@ -127,12 +127,14 @@ pub enum Error {
     /// an `i32`. Recovery depends on the code. If it came from
     /// presentation, the session has ended, so reopen the window.
     Vulkan(i32),
-    /// Image data does not match its declared size, the image is larger
-    /// than the device limit for textures, or a texture update was given
-    /// a different image than the one it was created from. Fix the size,
-    /// shrink the image, or pass the original image. The renderer stays
+    /// Image data does not match its declared size, an edit rectangle
+    /// does not fit the image, the image is larger than the device
+    /// limit for textures, or a texture update was given a different
+    /// image than the one it was created from. Fix the size or the
+    /// rectangle, shrink the image, or pass the original image. A
+    /// failed edit leaves the pixels unchanged, and the renderer stays
     /// usable after a texture call fails this way.
-    #[cfg(feature = "textures")]
+    #[cfg(feature = "image")]
     InvalidImage,
     /// A texture handle does not belong to this renderer, was destroyed,
     /// or is an older generation of a reused slot. A texture call that
@@ -190,7 +192,7 @@ impl std::fmt::Display for Error {
             Self::DeviceLost => "device lost. Reopen the window and recreate textures",
             Self::SurfaceLost => "window surface lost. Reopen the window and recreate textures",
             Self::Vulkan(code) => return write!(f, "unmapped Vulkan result {code}"),
-            #[cfg(feature = "textures")]
+            #[cfg(feature = "image")]
             Self::InvalidImage => {
                 "invalid image. The size is wrong or the image is not the texture source"
             }

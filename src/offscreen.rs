@@ -107,7 +107,7 @@ impl Offscreen {
     /// pixels come back exact. Translucent pixels recover the straight
     /// color within the premultiplied rounding step, which grows as
     /// alpha shrinks. Alpha zero becomes `[0, 0, 0, 0]`. The result is
-    /// the byte form that `Image::new` accepts under the textures
+    /// the byte form that `Image::new` accepts under the image
     /// feature, so an offscreen result can move into a GPU texture
     /// through a buffer the caller owns.
     pub fn write_straight(&self, out: &mut [u8]) -> DrawResult {
