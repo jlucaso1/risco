@@ -413,10 +413,10 @@ impl Offscreen {
         let max_x = v0.x.max(v1.x).max(v2.x);
         let min_y = v0.y.min(v1.y).min(v2.y);
         let max_y = v0.y.max(v1.y).max(v2.y);
-        let x_start = min_x.floor().clamp(0., width) as u32;
-        let x_end = max_x.ceil().clamp(0., width) as u32;
-        let y_start = min_y.floor().clamp(0., height) as u32;
-        let y_end = max_y.ceil().clamp(0., height) as u32;
+        let x_start = clamp_f64(min_x.floor(), 0., width) as u32;
+        let x_end = clamp_f64(max_x.ceil(), 0., width) as u32;
+        let y_start = clamp_f64(min_y.floor(), 0., height) as u32;
+        let y_end = clamp_f64(max_y.ceil(), 0., height) as u32;
         if x_start >= x_end || y_start >= y_end {
             return;
         }
@@ -527,7 +527,8 @@ impl Offscreen {
                     } else {
                         shifted.floor() + 1.
                     };
-                    let edge_start = edge_start.clamp(f64::from(x_start), f64::from(x_end)) as u32;
+                    let edge_start =
+                        clamp_f64(edge_start, f64::from(x_start), f64::from(x_end)) as u32;
                     if edge_start > start {
                         start = edge_start;
                     }
@@ -537,7 +538,7 @@ impl Offscreen {
                     } else {
                         shifted.ceil()
                     };
-                    let edge_end = edge_end.clamp(f64::from(x_start), f64::from(x_end)) as u32;
+                    let edge_end = clamp_f64(edge_end, f64::from(x_start), f64::from(x_end)) as u32;
                     if edge_end < end {
                         end = edge_end;
                     }
@@ -633,6 +634,20 @@ struct Node {
     y: f64,
     z: f64,
     color: [f32; 4],
+}
+
+// Bounds at the call sites are ordered and finite (0 and a u32 extent, or
+// a row start and end), so this matches f64::clamp on every reachable
+// value without pulling in clamp's panic formatting.
+#[inline]
+fn clamp_f64(value: f64, min: f64, max: f64) -> f64 {
+    if value < min {
+        min
+    } else if value > max {
+        max
+    } else {
+        value
+    }
 }
 
 #[inline(never)]
@@ -731,10 +746,10 @@ fn rect_span(
     {
         return None;
     }
-    let x_start = (left - 0.5).ceil().clamp(0., f64::from(width)) as u32;
-    let x_end = (right_edge - 0.5).ceil().clamp(0., f64::from(width)) as u32;
-    let y_start = (top_edge - 0.5).ceil().clamp(0., f64::from(height)) as u32;
-    let y_end = (bottom_edge - 0.5).ceil().clamp(0., f64::from(height)) as u32;
+    let x_start = clamp_f64((left - 0.5).ceil(), 0., f64::from(width)) as u32;
+    let x_end = clamp_f64((right_edge - 0.5).ceil(), 0., f64::from(width)) as u32;
+    let y_start = clamp_f64((top_edge - 0.5).ceil(), 0., f64::from(height)) as u32;
+    let y_end = clamp_f64((bottom_edge - 0.5).ceil(), 0., f64::from(height)) as u32;
     Some((x_start, x_end, y_start, y_end, color))
 }
 
