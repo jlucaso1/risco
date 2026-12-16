@@ -233,11 +233,16 @@ impl Painter {
             camera: Camera::default(),
             clear: [246, 165, 122, 255],
             layers: [
-                Layer::Flat(&world.sky),
                 Layer::IndexedWorld(&world.land, &[Transform3D::IDENTITY], Some(view)),
                 Layer::IndexedWorld(&world.rock, &world.rocks, Some(view)),
                 Layer::IndexedWorld(&world.drone, &world.drones, Some(view)),
                 Layer::IndexedWorld(&world.crystal, &world.crystals[..world.count], Some(view)),
+                // The sky is a backdrop at the far plane, after the
+                // opaque world layers: it fills only the pixels they
+                // left uncovered instead of shading the full screen
+                // under the terrain first. Actors and HUD still draw
+                // over it in array order.
+                Layer::Backdrop(&world.sky),
                 Layer::WorldView(&world.actors, view),
                 Layer::Flat(&self.hud.panel),
                 Layer::Flat(&self.hud.dynamic),
@@ -374,6 +379,22 @@ mod tests {
         s.toggle();
         s.advance(200.);
         assert!(s.game.time < 0.101);
+    }
+
+    #[test]
+    fn sky_is_a_backdrop_behind_actors_and_hud() -> DrawResult {
+        // The backdrop only skips covered pixels while it sits
+        // after the opaque world layers, and actors and HUD only
+        // stay over the sky while they follow it.
+        let mut painter = Painter::new()?;
+        let session = Session::new();
+        let frame = painter.render(&session, SIZE)?;
+        assert!(matches!(frame.layers[0], Layer::IndexedWorld(..)));
+        assert!(matches!(frame.layers[4], Layer::Backdrop(_)));
+        assert!(matches!(frame.layers[5], Layer::WorldView(..)));
+        assert!(matches!(frame.layers[6], Layer::Flat(_)));
+        assert!(matches!(frame.layers[7], Layer::Flat(_)));
+        Ok(())
     }
 
     #[test]
