@@ -82,6 +82,29 @@ impl Rect {
             size: Size { width, height },
         }
     }
+
+    /// True when `point` lies in the half-open rectangle
+    /// `[origin, origin + size)` on both axes. The origin edges are
+    /// inside and the far edges are outside, so a point on an edge
+    /// shared by two abutting rectangles belongs to exactly one of
+    /// them: the one that starts there.
+    ///
+    /// Nothing is normalized or checked, matching the drawing rules
+    /// that reject negative sizes instead of flipping them. A zero or
+    /// negative extent contains nothing. A NaN origin, extent or point
+    /// coordinate contains nothing, and no infinite point is inside.
+    /// An infinite extent reaches every finite point past the origin
+    /// on that axis. When `origin + size` overflows `f32` it becomes
+    /// infinite, with that same reach. Clipping is the one place that
+    /// normalizes a negative extent, because a clip region has no
+    /// direction; hit testing keeps the direction the caller wrote.
+    #[inline]
+    pub fn contains(self, point: Point) -> bool {
+        point.x >= self.origin.x
+            && point.x < self.origin.x + self.size.width
+            && point.y >= self.origin.y
+            && point.y < self.origin.y + self.size.height
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1002,6 +1025,116 @@ mod tests {
         assert_eq!(batch.upload.edits(), [0..18, 0..0]);
         assert_eq!(floor(&batch), v0);
         Ok(())
+    }
+
+    #[test]
+    fn contains_is_half_open_and_shared_edges_hit_one_neighbor() {
+        let left = Rect::new(10., 20., 30., 40.);
+        let right = Rect::new(40., 20., 30., 40.);
+        let below = Rect::new(10., 60., 30., 40.);
+        let at = |x, y| Point { x, y };
+        // Origin edges and interior are inside.
+        assert!(left.contains(at(10., 20.)));
+        assert!(left.contains(at(39.5, 59.5)));
+        // Far edges are outside; the shared edge belongs to the
+        // neighbor that starts there, never to both.
+        assert!(!left.contains(at(40., 40.)));
+        assert!(right.contains(at(40., 40.)));
+        assert!(!left.contains(at(25., 60.)));
+        assert!(below.contains(at(25., 60.)));
+        assert!(!left.contains(at(40., 60.)));
+        assert!(!left.contains(at(9.5, 40.)));
+        assert!(!left.contains(at(25., 19.5)));
+        // A tiling: every grid point, edges included, hits one cell.
+        let cells: Vec<Rect> = (0..4)
+            .flat_map(|row| {
+                (0..4).map(move |col| Rect::new(col as f32 * 8., row as f32 * 8., 8., 8.))
+            })
+            .collect();
+        for gy in 0..=32 {
+            for gx in 0..=32 {
+                let hits = cells
+                    .iter()
+                    .filter(|cell| cell.contains(at(gx as f32, gy as f32)))
+                    .count();
+                let expected = usize::from(gx < 32 && gy < 32);
+                assert_eq!(hits, expected, "point ({gx}, {gy})");
+            }
+        }
+    }
+
+    #[test]
+    fn contains_empty_and_non_finite_rectangles_hit_nothing() {
+        let at = |x, y| Point { x, y };
+        // Zero and negative extents are empty, never normalized.
+        for rect in [
+            Rect::new(10., 20., 0., 40.),
+            Rect::new(10., 20., 30., 0.),
+            Rect::new(10., 20., -30., 40.),
+            Rect::new(10., 20., 30., -40.),
+            Rect::new(10., 20., -0., -0.),
+        ] {
+            assert!(!rect.contains(at(10., 20.)), "{rect:?}");
+            assert!(!rect.contains(at(0., 0.)), "{rect:?}");
+        }
+        let rect = Rect::new(10., 20., 30., 40.);
+        for point in [
+            at(f32::NAN, 40.),
+            at(25., f32::NAN),
+            at(f32::INFINITY, 40.),
+            at(25., f32::NEG_INFINITY),
+        ] {
+            assert!(!rect.contains(point), "{point:?}");
+        }
+        for rect in [
+            Rect::new(f32::NAN, 20., 30., 40.),
+            Rect::new(10., 20., f32::NAN, 40.),
+            Rect::new(f32::INFINITY, 20., 30., 40.),
+            // Origin plus extent is NaN here, so nothing is inside.
+            Rect::new(f32::NEG_INFINITY, 20., f32::INFINITY, 40.),
+        ] {
+            assert!(!rect.contains(at(25., 40.)), "{rect:?}");
+        }
+        // An infinite extent, written or reached by overflow, reaches
+        // every finite point past the origin and no infinite point.
+        for rect in [
+            Rect::new(10., 20., f32::INFINITY, 40.),
+            Rect::new(3e38, 20., 3e38, 40.),
+        ] {
+            let x = if rect.origin.x > 100. { 3.1e38 } else { 1e30 };
+            assert!(rect.contains(at(x, 40.)), "{rect:?}");
+            assert!(!rect.contains(at(f32::INFINITY, 40.)), "{rect:?}");
+            assert!(!rect.contains(at(9., 40.)), "{rect:?}");
+        }
+    }
+
+    #[test]
+    fn contains_matches_an_exact_oracle_on_seeded_values() {
+        // Multiples of 0.25 in a small range keep every sum exact in
+        // both f32 and f64, so the f64 interval oracle below is
+        // independent of the implementation's arithmetic.
+        let mut rng = TestRng::new(0xc1_5eed);
+        let quarter = |rng: &mut TestRng| (rng.below(161) as f32 - 80.) * 0.25;
+        for _ in 0..20_000 {
+            let rect = Rect::new(
+                quarter(&mut rng),
+                quarter(&mut rng),
+                quarter(&mut rng),
+                quarter(&mut rng),
+            );
+            let point = Point {
+                x: quarter(&mut rng),
+                y: quarter(&mut rng),
+            };
+            let oracle = |origin: f32, extent: f32, value: f32| {
+                let (origin, extent, value) =
+                    (f64::from(origin), f64::from(extent), f64::from(value));
+                value >= origin && value < origin + extent
+            };
+            let expected = oracle(rect.origin.x, rect.size.width, point.x)
+                && oracle(rect.origin.y, rect.size.height, point.y);
+            assert_eq!(rect.contains(point), expected, "{rect:?} {point:?}");
+        }
     }
 
     #[test]

@@ -28,13 +28,7 @@ fn button(size: [f32; 2], phase: Phase) -> Rect {
 }
 
 pub fn over_button(size: [f32; 2], phase: Phase, pos: Option<[f32; 2]>) -> bool {
-    let r = button(size, phase);
-    pos.is_some_and(|[x, y]| {
-        x >= r.origin.x
-            && x < r.origin.x + r.size.width
-            && y >= r.origin.y
-            && y < r.origin.y + r.size.height
-    })
+    pos.is_some_and(|[x, y]| button(size, phase).contains(Point { x, y }))
 }
 
 fn panel(b: &mut Batch, r: Rect, c: Color, u: f32) -> DrawResult {

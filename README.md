@@ -114,6 +114,8 @@ The callback returns `DrawResult<Control>`. Return `Ok(Control::Animate)` for an
 
 `scene.canvas()` borrows the overlay. Use `batch.canvas()` for other pixel-space layers. Canvas coordinates are pixels with positive Y down. A translated or transformed canvas borrows its parent and applies a local affine transform. Dropping that borrow restores the parent coordinates. [Panel](examples/panel.rs) positions the knob relative to its track.
 
+For hit testing, `rect.contains(point)` uses the half-open rectangle `[origin, origin + size)` on both axes, so a point on an edge shared by two abutting rectangles belongs to exactly one of them. Nothing is normalized: a zero or negative extent contains nothing, and neither does a NaN origin, extent or point.
+
 Canvas drawing checks points and rectangle sizes in every build. A non-finite point, a negative width or height, or an overflowing right or bottom edge returns `InvalidGeometry` and appends nothing. Zero width or height stays valid. The raw `Batch` appends take coordinates in the unit of the layer that submits them and store values as given, with the same behavior in debug and release builds. Negative sizes and non-finite coordinates pass through the raw calls. Callers that need checks on those paths validate before appending.
 
 A batch stores triangles with per-vertex RGBA bytes. Two triangles form each quad or rectangle. For a known count, call `batch.reserve_triangles(count)?` before drawing. For a fixed mesh, prepare an array once and use `batch.triangles(&faces)?`. The batch owns its copy. Each batch and the combined Vulkan vertex stream must fit a 32-bit unsigned vertex count.
