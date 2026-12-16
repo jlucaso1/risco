@@ -16,7 +16,7 @@ impl Bounds {
         let x = rect.origin.x;
         let y = rect.origin.y;
         let (x2, y2) = (x + rect.size.width, y + rect.size.height);
-        if ![x, y, x2, y2].iter().all(|c| c.is_finite()) {
+        if !(x.is_finite() && y.is_finite() && x2.is_finite() && y2.is_finite()) {
             return None;
         }
         normalized(x.min(x2), y.min(y2), x.max(x2), y.max(y2))
@@ -32,9 +32,61 @@ impl Bounds {
         )
     }
 
+    #[cfg(test)]
     fn contains(self, p: Point) -> bool {
         p.x >= self.left && p.x <= self.right && p.y >= self.top && p.y <= self.bottom
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Inside,
+    Outside,
+    Partial,
+}
+
+/// Classifies by bounding box. Boundary points count as inside and never as
+/// outside, matching the old per-point checks. Callers pass finite points.
+fn classify(points: &[Point], bounds: Bounds) -> Class {
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    );
+    for p in points {
+        if p.x < min_x {
+            min_x = p.x;
+        }
+        if p.x > max_x {
+            max_x = p.x;
+        }
+        if p.y < min_y {
+            min_y = p.y;
+        }
+        if p.y > max_y {
+            max_y = p.y;
+        }
+    }
+    if min_x >= bounds.left
+        && max_x <= bounds.right
+        && min_y >= bounds.top
+        && max_y <= bounds.bottom
+    {
+        Class::Inside
+    } else if max_x < bounds.left
+        || min_x > bounds.right
+        || max_y < bounds.top
+        || min_y > bounds.bottom
+    {
+        Class::Outside
+    } else {
+        Class::Partial
+    }
+}
+
+fn vertex(p: Point, color: Color) -> Vertex {
+    Vertex::new([p.x, p.y, 0.], color)
 }
 
 fn normalized(left: f32, top: f32, right: f32, bottom: f32) -> Option<Bounds> {
@@ -84,14 +136,34 @@ impl Clipped<'_> {
     pub fn triangle(&mut self, points: [Point; 3], color: Color) -> DrawResult {
         let points = points.map(|p| self.transform.apply(p));
         super::check_points(&points)?;
-        self.draw(&[points], color)
+        let Some(bounds) = self.clip else {
+            return Ok(());
+        };
+        match classify(&points, bounds) {
+            Class::Inside => self.canvas.batch.triangle(points.map(|p| vertex(p, color))),
+            Class::Outside => Ok(()),
+            Class::Partial => {
+                let mut out = [[Point::default(); 3]; MAX_PRIMITIVE];
+                let len = clip_triangle_partial(points, bounds, &mut out);
+                self.append(&out, len, color)
+            }
+        }
     }
 
     pub fn quad(&mut self, points: [Point; 4], color: Color) -> DrawResult {
         let points = points.map(|p| self.transform.apply(p));
         super::check_points(&points)?;
-        let [a, b, c, d] = points;
-        self.draw(&[[a, b, c], [a, c, d]], color)
+        let Some(bounds) = self.clip else {
+            return Ok(());
+        };
+        match classify(&points, bounds) {
+            Class::Inside => self.canvas.batch.quad(points.map(|p| vertex(p, color))),
+            Class::Outside => Ok(()),
+            Class::Partial => {
+                let [a, b, c, d] = points;
+                self.draw(&[[a, b, c], [a, c, d]], color)
+            }
+        }
     }
 
     #[inline]
@@ -108,15 +180,18 @@ impl Clipped<'_> {
         for tri in tris {
             len += clip_triangle(*tri, bounds, &mut out[len..]);
         }
+        self.append(&out, len, color)
+    }
+
+    // One bulk append, so a failed allocation leaves the batch intact.
+    fn append(&mut self, out: &[[Point; 3]], len: usize, color: Color) -> DrawResult {
         if len == 0 {
             return Ok(());
         }
         let mut verts = [[Vertex::default(); 3]; MAX_PRIMITIVE];
         for (i, tri) in out[..len].iter().enumerate() {
-            verts[i] = tri.map(|p| Vertex::new([p.x, p.y, 0.], color));
+            verts[i] = tri.map(|p| vertex(p, color));
         }
-        // One bulk append. `Batch::triangles` grows before it copies, so a
-        // failed allocation leaves the previous batch intact.
         self.canvas.batch.triangles(&verts[..len])
     }
 
@@ -155,34 +230,48 @@ impl Clipped<'_> {
 const MAX_PRIMITIVE: usize = 10;
 
 fn clip_triangle(tri: [Point; 3], bounds: Bounds, out: &mut [[Point; 3]]) -> usize {
-    if tri.iter().all(|p| bounds.contains(*p)) {
-        out[0] = tri;
-        return 1;
+    match classify(&tri, bounds) {
+        Class::Inside => {
+            out[0] = tri;
+            1
+        }
+        Class::Outside => 0,
+        Class::Partial => clip_triangle_partial(tri, bounds, out),
     }
-    if tri.iter().all(|p| p.x < bounds.left)
-        || tri.iter().all(|p| p.x > bounds.right)
-        || tri.iter().all(|p| p.y < bounds.top)
-        || tri.iter().all(|p| p.y > bounds.bottom)
-    {
-        return 0;
-    }
-    // Each clip plane adds at most one vertex, so 8 slots always suffice.
+}
+
+/// Clips a triangle already classified as partial. Each plane adds at most
+/// one vertex, so 8 slots suffice. Seeding through `emit` removes duplicate
+/// corners, which makes skipping a non-cutting plane exact.
+fn clip_triangle_partial(tri: [Point; 3], bounds: Bounds, out: &mut [[Point; 3]]) -> usize {
     let mut src = [Point::default(); 8];
-    src[..3].copy_from_slice(&tri);
     let mut dst = [Point::default(); 8];
-    let mut src_len = 3usize;
+    let mut src_len = 0usize;
+    for p in tri {
+        emit(&mut src, &mut src_len, p);
+    }
+    if src_len > 1 && src[0] == src[src_len - 1] {
+        src_len -= 1;
+    }
     for (axis, bound, above) in [
         (0usize, bounds.left, true),
         (0, bounds.right, false),
         (1, bounds.top, true),
         (1, bounds.bottom, false),
     ] {
-        let mut dst_len = 0usize;
         if src_len == 0 {
             break;
         }
+        if src[..src_len]
+            .iter()
+            .all(|p| inside(coord(*p, axis), bound, above))
+        {
+            continue;
+        }
+        let mut dst_len = 0usize;
         for i in 0..src_len {
-            let (cur, prev) = (src[i], src[(i + src_len - 1) % src_len]);
+            let prev = if i == 0 { src_len - 1 } else { i - 1 };
+            let (cur, prev) = (src[i], src[prev]);
             match (
                 inside(coord(cur, axis), bound, above),
                 inside(coord(prev, axis), bound, above),
@@ -247,13 +336,12 @@ fn intersect(a: Point, b: Point, axis: usize, bound: f32) -> Point {
         / (f64::from(coord(hi, axis)) - f64::from(coord(lo, axis))))
     .clamp(0., 1.);
     let lerp = |x: f32, y: f32| (f64::from(x) + (f64::from(y) - f64::from(x)) * t) as f32;
-    let mut p = pt(lerp(lo.x, hi.x), lerp(lo.y, hi.y));
+    // The plane coordinate is the bound, so only the other axis lerps.
     if axis == 0 {
-        p.x = bound;
+        pt(bound, lerp(lo.y, hi.y))
     } else {
-        p.y = bound;
+        pt(lerp(lo.x, hi.x), bound)
     }
-    p
 }
 
 fn degenerate([a, b, c]: [Point; 3]) -> bool {
@@ -644,6 +732,119 @@ mod tests {
             }
         }
         assert_eq!(batch.vertices().as_ptr(), ptr);
+        Ok(())
+    }
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+
+        fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
+            &xs[(self.next() % xs.len() as u64) as usize]
+        }
+
+        fn int_in(&mut self, lo: i32, hi: i32) -> i32 {
+            lo + (self.next() % (hi - lo) as u64) as i32
+        }
+    }
+
+    #[test]
+    fn randomized_rects_cover_the_clip_intersection_once() -> DrawResult {
+        let transforms: [Transform2D; 6] = [
+            Transform2D::IDENTITY,
+            Transform2D {
+                x_axis: pt(1., 0.),
+                y_axis: pt(0., 1.),
+                translation: pt(3., -2.),
+            },
+            Transform2D {
+                x_axis: pt(-1., 0.),
+                y_axis: pt(0., 1.),
+                translation: pt(40., 0.),
+            },
+            Transform2D {
+                x_axis: pt(1., 0.),
+                y_axis: pt(0., -2.),
+                translation: pt(0., 40.),
+            },
+            Transform2D {
+                x_axis: pt(0., 1.),
+                y_axis: pt(-1., 0.),
+                translation: pt(40., 0.),
+            },
+            Transform2D {
+                x_axis: pt(2., 0.),
+                y_axis: pt(0., 2.),
+                translation: pt(-5., -5.),
+            },
+        ];
+        // Translucent on purpose. Area and coverage catch any overlap that
+        // would double-blend.
+        const FAINT: Color = [200, 40, 90, 128];
+        let clip_rect = Rect::new(0., 0., 40., 40.);
+        let mut rng = Lcg(0xc0ffee);
+        for _ in 0..400 {
+            let rect = Rect::new(
+                rng.int_in(-20, 60) as f32,
+                rng.int_in(-20, 60) as f32,
+                rng.int_in(0, 50) as f32,
+                rng.int_in(0, 50) as f32,
+            );
+            let transform = *rng.pick(&transforms);
+            let corners = rect.checked_corners()?;
+            let points = corners.map(|p| transform.apply(p));
+            let lo_x = points
+                .iter()
+                .map(|p| p.x)
+                .fold(f32::INFINITY, f32::min)
+                .max(0.);
+            let hi_x = points
+                .iter()
+                .map(|p| p.x)
+                .fold(f32::NEG_INFINITY, f32::max)
+                .min(40.);
+            let lo_y = points
+                .iter()
+                .map(|p| p.y)
+                .fold(f32::INFINITY, f32::min)
+                .max(0.);
+            let hi_y = points
+                .iter()
+                .map(|p| p.y)
+                .fold(f32::NEG_INFINITY, f32::max)
+                .min(40.);
+            let expected = ((hi_x - lo_x).max(0.) * (hi_y - lo_y).max(0.)) as usize;
+            for use_quad in [false, true] {
+                let mut batch = Batch::default();
+                {
+                    let mut canvas = batch.canvas();
+                    let mut owner = canvas.clipped(clip_rect);
+                    let mut clipped = owner.transformed(transform);
+                    if use_quad {
+                        clipped.quad(corners, FAINT)?;
+                    } else {
+                        clipped.rect(rect, FAINT)?;
+                    }
+                }
+                assert_eq!(
+                    area(batch.vertices()),
+                    expected as f64,
+                    "{rect:?} {transform:?}"
+                );
+                assert_eq!(
+                    covered_pixels(&batch, 40),
+                    expected,
+                    "{rect:?} {transform:?} quad={use_quad}"
+                );
+            }
+        }
         Ok(())
     }
 }

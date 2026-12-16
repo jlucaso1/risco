@@ -138,6 +138,68 @@ fn clipped_draw_out_of_memory_preserves_the_whole_batch() {
 }
 
 #[test]
+fn clipped_fast_paths_preserve_the_batch_when_growth_fails() {
+    use risco::Point;
+    let clip = Rect::new(0., 0., 100., 100.);
+    // Fully inside geometry grows through one append on each fast path.
+    for kind in 0..3 {
+        let mut scene = Scene::default();
+        let tri = [Vertex::default(); 3];
+        scene.overlay.triangle(tri).unwrap();
+        scene.overlay.retain();
+        FAIL_NEXT.set(true);
+        let result = {
+            let mut canvas = scene.canvas();
+            let mut clipped = canvas.clipped(clip);
+            match kind {
+                0 => clipped.triangle(
+                    [
+                        Point { x: 10., y: 10. },
+                        Point { x: 30., y: 10. },
+                        Point { x: 20., y: 30. },
+                    ],
+                    [255; 4],
+                ),
+                1 => clipped.quad(
+                    [
+                        Point { x: 10., y: 10. },
+                        Point { x: 30., y: 10. },
+                        Point { x: 30., y: 30. },
+                        Point { x: 10., y: 30. },
+                    ],
+                    [255; 4],
+                ),
+                _ => clipped.rect(Rect::new(10., 10., 20., 20.), [255; 4]),
+            }
+        };
+        assert!(
+            !FAIL_NEXT.replace(false) && result == Err(risco::Error::OutOfMemory),
+            "kind {kind}"
+        );
+        scene.reset();
+        assert_eq!(scene.overlay.vertices(), &tri, "kind {kind}");
+    }
+    // Fully outside geometry appends nothing, so it attempts no allocation.
+    let mut scene = Scene::default();
+    let tri = [Vertex::default(); 3];
+    scene.overlay.triangle(tri).unwrap();
+    scene.overlay.retain();
+    FAIL_NEXT.set(true);
+    let result = {
+        let mut canvas = scene.canvas();
+        canvas
+            .clipped(clip)
+            .rect(Rect::new(200., 200., 20., 20.), [255; 4])
+    };
+    assert!(
+        result == Ok(()) && FAIL_NEXT.replace(false),
+        "outside draw allocated"
+    );
+    scene.reset();
+    assert_eq!(scene.overlay.vertices(), &tri);
+}
+
+#[test]
 fn workload() {
     let mut batch = Batch::default();
     budget(1, 48000, || batch.reserve_triangles(1000).unwrap());
