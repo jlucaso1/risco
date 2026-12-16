@@ -368,6 +368,7 @@ impl HeldCodes {
     }
 
     /// Replace the set with the codes reported by the compositor.
+    #[cfg(any(target_os = "linux", test))]
     pub fn seed(&mut self, codes: &[u32]) {
         self.len = 0;
         for &code in codes {

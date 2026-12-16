@@ -242,7 +242,9 @@ unsafe extern "system" {
     fn BeginPaint(hwnd: Hwnd, paint: *mut PaintStruct) -> *mut std::ffi::c_void;
     fn EndPaint(hwnd: Hwnd, paint: *const PaintStruct) -> i32;
     #[cfg(feature = "input")]
-    fn GetAsyncKeyState(v_key: i32) -> i16;
+    fn GetKeyboardState(state: *mut u8) -> i32;
+    #[cfg(feature = "input")]
+    fn MapVirtualKeyW(code: u32, mode: u32) -> u32;
     #[cfg(feature = "input")]
     fn SetCapture(hwnd: Hwnd) -> Hwnd;
     #[cfg(feature = "input")]
@@ -386,77 +388,9 @@ const fn key_code(vk: u32, scan: u32, extended: bool) -> Option<u32> {
         },
         _ => {}
     }
-    if scan != 0 {
-        match scan {
-            0x01 => return Some(1),
-            0x02..=0x0b => return Some(scan),
-            0x0c => return Some(12),
-            0x0d => return Some(13),
-            0x0e => return Some(14),
-            0x0f => return Some(15),
-            0x10 => return Some(16),
-            0x11 => return Some(17),
-            0x12 => return Some(18),
-            0x13 => return Some(19),
-            0x14 => return Some(20),
-            0x15 => return Some(21),
-            0x16 => return Some(22),
-            0x17 => return Some(23),
-            0x18 => return Some(24),
-            0x19 => return Some(25),
-            0x1a => return Some(26),
-            0x1b => return Some(27),
-            0x1c => return Some(28),
-            0x1d => return Some(29),
-            0x1e => return Some(30),
-            0x1f => return Some(31),
-            0x20 => return Some(32),
-            0x21 => return Some(33),
-            0x22 => return Some(34),
-            0x23 => return Some(35),
-            0x24 => return Some(36),
-            0x25 => return Some(37),
-            0x26 => return Some(38),
-            0x27 => return Some(39),
-            0x28 => return Some(40),
-            0x29 => return Some(41),
-            0x2a => return Some(42),
-            0x2b => return Some(43),
-            0x2c => return Some(44),
-            0x2d => return Some(45),
-            0x2e => return Some(46),
-            0x2f => return Some(47),
-            0x30 => return Some(48),
-            0x31 => return Some(49),
-            0x32 => return Some(50),
-            0x33 => return Some(51),
-            0x34 => return Some(52),
-            0x35 => return Some(53),
-            0x36 => return Some(54),
-            0x37 => return Some(55),
-            0x38 => return Some(56),
-            0x39 => return Some(57),
-            0x3a => return Some(58),
-            0x3b..=0x44 => return Some(scan - 0x3b + 59),
-            0x45 => return Some(69),
-            0x46 => return Some(70),
-            0x47 => return Some(71),
-            0x48 => return Some(72),
-            0x49 => return Some(73),
-            0x4a => return Some(74),
-            0x4b => return Some(75),
-            0x4c => return Some(76),
-            0x4d => return Some(77),
-            0x4e => return Some(78),
-            0x4f => return Some(79),
-            0x50 => return Some(80),
-            0x51 => return Some(81),
-            0x52 => return Some(82),
-            0x53 => return Some(83),
-            0x57 => return Some(87),
-            0x58 => return Some(88),
-            _ => {}
-        }
+    // These non-extended set 1 scan codes already equal their evdev values.
+    if matches!(scan,1..=0x53 | 0x57..=0x58) {
+        return Some(scan);
     }
     Some(match vk {
         0x1b => 1,
@@ -545,16 +479,6 @@ const fn key_code(vk: u32, scan: u32, extended: bool) -> Option<u32> {
         _ => return None,
     })
 }
-
-#[cfg(feature = "input")]
-const ALL_VKS: &[u32] = &[
-    0x1b, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30, 0xbd, 0xbb, 0x08, 0x09, 0x51,
-    0x57, 0x45, 0x52, 0x54, 0x59, 0x55, 0x49, 0x4f, 0x50, 0xdb, 0xdd, 0x0d, 0xa2, 0x41, 0x53, 0x44,
-    0x46, 0x47, 0x48, 0x4a, 0x4b, 0x4c, 0xba, 0xde, 0xc0, 0xa0, 0xdc, 0x5a, 0x58, 0x43, 0x56, 0x42,
-    0x4e, 0x4d, 0xbc, 0xbe, 0xbf, 0xa1, 0xa4, 0x20, 0x14, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76,
-    0x77, 0x78, 0x79, 0x90, 0x91, 0x7a, 0x7b, 0xa3, 0xa5, 0x24, 0x26, 0x21, 0x25, 0x27, 0x23, 0x28,
-    0x22, 0x2d, 0x2e, 0x13, 0x5b, 0x5c,
-];
 
 struct State {
     logical: Cell<[i32; 2]>,
@@ -671,33 +595,33 @@ impl State {
     }
 
     fn seed_focus(&self) {
-        // SAFETY: GetAsyncKeyState takes only a virtual key code. Bit
-        // 0x8000 reports current held state, same snapshot wayland takes
-        // from its enter event array.
-        let mut current = HeldCodes::default();
-        let mut total = 0usize;
-        for &vk in ALL_VKS {
-            if unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0 {
-                total += 1;
-            }
-        }
-        if total > 32 {
+        // A single queue snapshot avoids counting and then copying a set
+        // that can change between calls. Skip aggregate modifiers and buttons.
+        let mut keys = [0u8; 256];
+        // SAFETY: GetKeyboardState fills exactly 256 bytes on this thread.
+        if unsafe { GetKeyboardState(keys.as_mut_ptr()) } == 0 {
             self.queue_reset();
-            self.keyboard_focused.set(true);
-            self.queue(InputEvent::KeyboardEnter);
-            return;
         }
-        let mut codes = [0u32; 32];
-        let mut count = 0usize;
-        for &vk in ALL_VKS {
-            if unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0
-                && let Some(code) = key_code(vk, 0, false)
-            {
-                codes[count] = code;
-                count += 1;
+        self.focus_codes((8..256u32).filter_map(|vk| {
+            if keys[vk as usize] & 0x80 == 0 || matches!(vk, 0x10..=0x12) {
+                return None;
+            }
+            // SAFETY: MAPVK_VK_TO_VSC_EX returns a scan code and optional prefix.
+            let scan = unsafe { MapVirtualKeyW(vk, 4) };
+            key_code(vk, scan & 0xff, scan >> 8 == 0xe0)
+        }));
+    }
+
+    fn focus_codes(&self, codes: impl IntoIterator<Item = u32>) {
+        let mut current = HeldCodes::default();
+        for code in codes {
+            if !current.contains(code) && !current.press(code) {
+                self.queue_reset();
+                self.keyboard_focused.set(true);
+                self.queue(InputEvent::KeyboardEnter);
+                return;
             }
         }
-        current.seed(&codes[..count]);
         let previous = self.held_keys.replace(current);
         for &code in previous.codes() {
             if !current.contains(code) {
@@ -1221,12 +1145,8 @@ unsafe extern "system" fn window_proc(
                         }
                     }
                     #[cfg(feature = "input")]
-                    if state.keyboard_focused.get() {
-                        // A repeated keydown does not refire the press
-                        // action. Only a first press queues an event.
-                        let already_held = repeat && state.held_keys.borrow().contains(code);
-                        if already_held {
-                        } else if state.press_key(code) {
+                    if state.keyboard_focused.get() && !repeat {
+                        if state.press_key(code) {
                             state.queue(InputEvent::Key {
                                 key: Key(code),
                                 pressed: true,
@@ -1371,6 +1291,33 @@ unsafe extern "system" fn window_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn focus_snapshot_resets_on_overflow_and_never_fires_actions() {
+        let state = State::default();
+        state.focus_codes([Key::SPACE.0, Key::SPACE.0, Key::LEFT_SHIFT.0]);
+        let mut events = [InputEvent::Reset; 64];
+        let n = state.input.borrow_mut().drain_into(&mut events);
+        assert_eq!(
+            &events[..n],
+            &[
+                InputEvent::HeldKey { key: Key::SPACE },
+                InputEvent::HeldKey {
+                    key: Key::LEFT_SHIFT
+                },
+                InputEvent::KeyboardEnter
+            ]
+        );
+        assert!(!state.space.get());
+        state.focus_codes(1..=33);
+        let n = state.input.borrow_mut().drain_into(&mut events);
+        assert_eq!(
+            &events[..n],
+            &[InputEvent::Reset, InputEvent::KeyboardEnter]
+        );
+        assert!(state.held_keys.borrow().codes().is_empty());
+    }
 
     #[cfg(feature = "input")]
     #[test]
