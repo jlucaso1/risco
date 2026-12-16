@@ -209,6 +209,8 @@ Nested clips intersect in pixel coordinates. Local transforms apply before clipp
 
 A clipped triangle can produce up to five triangles, a quad up to ten. The clipped view omits `track_rect` because clipping can change the vertex count.
 
+Triangles tessellated outside the library, with per-vertex color, enter through `clipped.triangles(&faces)`. This is the checked, clipped counterpart of the raw `Batch::triangles`, which stores values as given. The view transform applies to X and Y before clipping in pixel space; Z is carried through and interpolated at crossings, so the depth field survives the cut. Colors are straight RGBA: a vertex created at a crossing stores the interpolated straight color rounded to the nearest byte, within one byte step of the exact field, while uniform colors stay exact. Triangles fully inside keep their attributes, triangles fully outside are dropped, and only emitted vertices can grow the allocation. A non-finite vertex anywhere in the slice, or an allocation failure partway through, returns an error and leaves the batch, its marks, tracked handles and retention unchanged.
+
 ## Draw antialiased shapes
 
 The opt-in `vector` feature adds `line`, `polyline`, `fill_circle`, `fill_rounded_rect`, `quadratic_bezier` and `cubic_bezier` methods to `Canvas`. The feature needs no renderer, so the same calls work with `--no-default-features` and `Offscreen`. Shapes emit ordinary packed vertices into the batch, and the renderer draws them with no shader change.
