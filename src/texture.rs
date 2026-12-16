@@ -48,14 +48,17 @@ impl Image {
         })
     }
 
+    /// Image width in pixels.
     pub fn width(&self) -> u32 {
         self.width
     }
 
+    /// Image height in pixels.
     pub fn height(&self) -> u32 {
         self.height
     }
 
+    /// RGBA bytes in row order, top row first.
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
     }
@@ -120,8 +123,11 @@ impl Texture {
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 #[repr(C)]
 pub struct TexturedVertex {
+    /// Coordinates in the unit of the layer that draws the batch.
     pub position: [f32; 3],
+    /// Color multiplied with the sampled texel.
     pub color: Color,
+    /// Texture coordinates. `(0, 0)` samples the first texel, `(1, 1)` the last.
     pub uv: [f32; 2],
 }
 
@@ -132,6 +138,7 @@ const _: () = {
 };
 
 impl TexturedVertex {
+    /// Build a textured vertex from a position, a color and UV coordinates.
     pub const fn new(position: [f32; 3], color: Color, uv: [f32; 2]) -> Self {
         Self {
             position,
@@ -214,10 +221,15 @@ impl TexturedBatch {
         Ok(())
     }
 
+    /// Append one textured triangle. Draws with the same texture as the
+    /// previous one merge into a single chunk. On allocation failure the
+    /// batch keeps its previous vertices and chunks.
     pub fn triangle(&mut self, texture: Texture, points: [TexturedVertex; 3]) -> DrawResult {
         self.append(texture, &points)
     }
 
+    /// Append a quad as two triangles in `a, b, c, a, c, d` order. Chunk
+    /// merging matches [`TexturedBatch::triangle`].
     pub fn quad(&mut self, texture: Texture, [a, b, c, d]: [TexturedVertex; 4]) -> DrawResult {
         self.append(texture, &[a, b, c, a, c, d])
     }
@@ -241,6 +253,7 @@ impl TexturedBatch {
             .draw_image_region(texture, dst, [u0, v0, u1, v1], tint)
     }
 
+    /// Borrow all textured vertices in append order.
     pub fn vertices(&self) -> &[TexturedVertex] {
         &self.vertices
     }
@@ -272,6 +285,7 @@ impl TexturedBatch {
         Some(slice)
     }
 
+    /// Borrow all textured vertices for in-place edits.
     pub fn vertices_mut(&mut self) -> &mut [TexturedVertex] {
         self.edit(0..self.vertices.len())
             .expect("full vertex range")
@@ -299,6 +313,7 @@ impl TexturedBatch {
         self.touch();
     }
 
+    /// Remove every vertex and chunk. The storage stays allocated.
     pub fn clear(&mut self) {
         if !self.vertices.is_empty() {
             self.chunks.clear();

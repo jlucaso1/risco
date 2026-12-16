@@ -27,15 +27,24 @@ fn half_width(w: i32, h: i32) -> f64 {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+/// Instruction from the paint callback to the `run` loop.
 pub enum Control {
+    /// Present this frame after requesting a frame callback, so the
+    /// compositor paces the next redraw.
     Animate,
+    /// Present this frame, then block in `wait` for the next redraw.
     Wait,
+    /// Stop the loop. The scene built in this call is not presented.
     Exit,
 }
 
+/// State for one redraw, passed to the paint callback of `run`.
 pub struct Frame<'a> {
+    /// Window size in pixels as [width, height].
     pub size: [f32; 2],
+    /// True once when Space was pressed since the previous redraw.
     pub space_pressed: bool,
+    /// Name of the backend presenting this frame.
     pub renderer: &'a CStr,
     /// Pointer and keyboard events dispatched before this redraw, in
     /// arrival order. The slice is drained from the window queue, so each
@@ -48,15 +57,28 @@ pub struct Frame<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Outcome of `Window::wait` or `Window::poll`.
 pub enum Event {
-    Redraw { size: [i32; 2], space_pressed: bool },
+    /// The window needs a redraw.
+    Redraw {
+        /// Window size in pixels as [width, height].
+        size: [i32; 2],
+        /// True once when Space was pressed since the previous redraw.
+        space_pressed: bool,
+    },
+    /// Nothing is pending. `wait` blocks again. `poll` returns at once.
     Idle,
+    /// The window was closed. With the `input` feature, events queued
+    /// before the close can still be drained from the window.
     Close,
 }
 
+/// Handle to the open window. Callers get it inside the `with_window`
+/// callback, and it stays valid only for that call.
 pub struct Window<'a>(&'a wayland::Connection);
 
 impl Window<'_> {
+    /// Current window size in pixels as [width, height].
     pub fn size(&self) -> [i32; 2] {
         self.0.size()
     }
@@ -82,6 +104,8 @@ impl Window<'_> {
     }
 
     #[cfg(feature = "input")]
+    /// Input events dropped or reset under queue pressure since the
+    /// window opened. Drops and resets count together.
     pub fn dropped_input(&self) -> u32 {
         self.0.dropped_input()
     }
@@ -92,6 +116,9 @@ impl Window<'_> {
     }
 }
 
+/// GPU renderer bound to one window session. Get one from the
+/// `with_window` callback. Dropping it ends the session and releases
+/// every texture it owns.
 pub struct Renderer<'a, const N: usize = 3> {
     #[cfg(feature = "vulkan")]
     gpu: Gpu<'a, N>,
@@ -109,6 +136,8 @@ fn texture_loss(error: crate::Error) -> bool {
 }
 
 impl<const N: usize> Renderer<'_, N> {
+    /// Backend name for this session. Returns `unknown` after the
+    /// session has ended.
     pub fn name(&self) -> &CStr {
         if self.failed {
             return c"unknown";
@@ -193,6 +222,20 @@ pub fn with_window<const N: usize, T>(
     })
 }
 
+/// Open a window and drive it from a paint callback until the callback
+/// returns [`Control::Exit`], the window closes, or a call fails.
+///
+/// Each redraw resets the scene, keeping retained geometry, and calls
+/// `paint` with the frame state. Unless `paint` returns `Exit`, the scene
+/// is presented after the callback returns. `Exit` stops the loop without
+/// presenting that call's scene. [`Control::Animate`] requests a frame
+/// callback before presentation. [`Control::Wait`] presents and lets the
+/// next wait block.
+///
+/// An error from `paint`, from waiting, or from presentation stops the
+/// loop and is returned. Closing the window ends the loop with `Ok(())`.
+/// Title and size are checked before connecting. See [`Window::wait`]
+/// and the `Error` variants for the failures that opening can return.
 pub fn run(
     title: &CStr,
     size: [u16; 2],

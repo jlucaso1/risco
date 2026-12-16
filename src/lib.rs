@@ -3,6 +3,11 @@
     all(target_os = "linux", feature = "wayland"),
     doc = include_str!("../README.md")
 )]
+#![cfg_attr(
+    not(all(target_os = "linux", feature = "wayland")),
+    doc = "Retained 2D and 3D drawing batches, with optional Wayland windows \
+           and GPU backends."
+)]
 
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 mod linux;
@@ -33,14 +38,20 @@ pub use canvas::TextureCanvas;
 #[cfg(feature = "textures")]
 pub use texture::{Image, Texture, TexturedBatch, TexturedVertex};
 
+/// Result type returned by drawing, window and renderer calls.
 pub type DrawResult<T = ()> = Result<T, Error>;
 
+/// RGBA color. The bytes run red, green, blue and alpha.
 pub type Color = [u8; 4];
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 #[repr(C)]
+/// One drawing vertex. The layout stays 16 bytes with position first.
 pub struct Vertex {
+    /// Coordinates in the unit of the layer that draws the batch. Flat layers
+    /// use pixels with +Y down. World layers use camera units with +Y up.
     pub position: [f32; 3],
+    /// RGBA bytes in red, green, blue and alpha order.
     pub color: Color,
 }
 
@@ -58,12 +69,15 @@ const _: () = {
 };
 
 impl Vertex {
+    /// Build a vertex from a position and an RGBA color.
     pub const fn new(position: [f32; 3], color: Color) -> Self {
         Self { position, color }
     }
 }
 
 #[derive(Clone, Copy)]
+/// Rotation around the Y axis. It stores a sine and cosine pair and
+/// rotates only the X and Z coordinates of each vertex.
 pub struct RotationY {
     sin: f32,
     cos: f32,
@@ -90,6 +104,7 @@ impl RotationY {
     }
 
     #[inline]
+    /// Rotate the X and Z fields of each vertex in place. Y and color stay unchanged.
     pub fn apply(self, vertices: &mut [Vertex]) {
         #[cfg(target_arch = "x86_64")]
         let vertices = if vertices.len() >= 4 && is_x86_feature_detected!("avx") {
@@ -134,6 +149,8 @@ unsafe fn rotate_groups(groups: &mut [[Vertex; 4]], sin: f32, cos: f32) {
 }
 
 #[derive(Default)]
+/// Owned vertex storage for one layer. Append calls copy geometry into the
+/// batch. Clearing keeps the allocation for reuse.
 pub struct Batch {
     vertices: Vec<Vertex>,
     retained: Option<NonZeroU32>,
@@ -252,6 +269,7 @@ impl Batch {
         ])
     }
 
+    /// Borrow all vertices in the order they were appended or left by edits.
     pub fn vertices(&self) -> &[Vertex] {
         &self.vertices
     }
@@ -269,6 +287,7 @@ impl Batch {
     }
 
     #[inline]
+    /// Borrow all vertices for in-place edits.
     pub fn vertices_mut(&mut self) -> &mut [Vertex] {
         self.edit(0..self.vertices.len())
             .expect("full vertex range")
@@ -289,6 +308,8 @@ impl Batch {
     }
 
     #[inline]
+    /// Remove every vertex and invalidate marks and tracked rectangles from
+    /// this batch. The storage stays allocated for reuse.
     pub fn clear(&mut self) {
         self.truncate_triangles(0);
     }
@@ -347,8 +368,11 @@ impl Camera {
 #[derive(Clone, Copy, Default)]
 pub enum Layer<'a> {
     #[default]
+    /// Draw nothing in this slot. The slot keeps later layers in place.
     Empty,
+    /// Draw the batch in pixel space with +Y down.
     Flat(&'a Batch),
+    /// Draw the batch in camera space with +Y up and depth testing on.
     World(&'a Batch),
     /// Pixel-space textured layer. Blending and depth state match `Flat`.
     #[cfg(feature = "textures")]
@@ -380,17 +404,26 @@ impl<'a> Layer<'a> {
 
 /// A borrowed draw list. Empty slots allow the active layer count to vary.
 pub struct Composition<'a, const N: usize> {
+    /// Color used to clear the target before any layer draws.
     pub clear: Color,
+    /// Camera used by world and textured world layers.
     pub camera: Camera,
+    /// Layers in draw order. Empty slots draw nothing.
     pub layers: [Layer<'a>; N],
 }
 
 #[derive(Default)]
+/// Reusable batches presented as a flat, world and flat layer stack.
 pub struct Scene {
+    /// Camera used by the world batch.
     pub camera: Camera,
+    /// Color used to clear the target before the batches draw.
     pub clear: Color,
+    /// Pixel-space batch drawn first.
     pub background: Batch,
+    /// Camera-space batch drawn between background and overlay.
     pub world: Batch,
+    /// Pixel-space batch drawn last.
     pub overlay: Batch,
 }
 
@@ -401,6 +434,7 @@ impl Scene {
     }
 
     #[inline]
+    /// Borrow the batches as flat, world and flat layers in draw order.
     pub fn composition(&self) -> Composition<'_, 3> {
         Composition {
             clear: self.clear,

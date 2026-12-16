@@ -216,6 +216,9 @@ impl Clipped<'_> {
 }
 
 impl Clipped<'_> {
+    /// Transform the points, clip the triangle to the current bounds and
+    /// append the visible pieces. A non-finite transformed point returns
+    /// `InvalidGeometry` and appends nothing.
     pub fn triangle(&mut self, points: [Point; 3], color: Color) -> DrawResult {
         let points = points.map(|p| self.transform.apply(p));
         super::check_points(&points)?;
@@ -233,6 +236,9 @@ impl Clipped<'_> {
         }
     }
 
+    /// Transform the points, clip the quad to the current bounds and append
+    /// the visible pieces. A non-finite transformed point returns
+    /// `InvalidGeometry` and appends nothing.
     pub fn quad(&mut self, points: [Point; 4], color: Color) -> DrawResult {
         let points = points.map(|p| self.transform.apply(p));
         super::check_points(&points)?;
@@ -250,6 +256,8 @@ impl Clipped<'_> {
     }
 
     #[inline]
+    /// Draw a rectangle through the transform and the clip. Size rules match
+    /// [`Canvas::rect`].
     pub fn rect(&mut self, r: Rect, color: Color) -> DrawResult {
         self.quad(r.checked_corners()?, color)
     }
@@ -294,10 +302,14 @@ impl Clipped<'_> {
         self.rebased(clip, self.transform)
     }
 
+    /// Nest a local transform inside this view. Clipping still happens in
+    /// pixel space after transformation.
     pub fn transformed(&mut self, local: Transform2D) -> Clipped<'_> {
         self.rebased(self.clip, self.transform.compose(local))
     }
 
+    /// Nest a translation inside this view. Clipping still happens in pixel
+    /// space after transformation.
     pub fn translated(&mut self, x: f32, y: f32) -> Clipped<'_> {
         self.transformed(Transform2D {
             translation: pt(x, y),

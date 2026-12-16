@@ -356,4 +356,4 @@ forge test --locked --release --lib --features vulkan vulkan_gpu_timing_and_memo
 
 ## License
 
-Risco is available under the [MIT License](LICENSE).
+Risco is available under the [MIT License](./LICENSE).

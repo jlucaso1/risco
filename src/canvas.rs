@@ -10,12 +10,16 @@ pub use clip::Clipped;
 pub use clip::TextureCanvas;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
+/// A 2D point in drawing coordinates.
 pub struct Point {
+    /// X coordinate.
     pub x: f32,
+    /// Y coordinate.
     pub y: f32,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
+/// Width and height in drawing coordinates.
 pub struct Size {
     /// Extent along X in the drawing space of the target layer. Drawing
     /// checks reject negative values. Zero stays valid for bars and lines.
@@ -29,7 +33,9 @@ pub struct Size {
 /// return `InvalidGeometry` without appending on bad input.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Rect {
+    /// Origin corner of the rectangle.
     pub origin: Point,
+    /// Extent from the origin. Canvas drawing rejects negative values.
     pub size: Size,
 }
 
@@ -68,6 +74,8 @@ impl Rect {
         ])
     }
 
+    /// Store the origin and size as given. Nothing is checked here. Drawing
+    /// calls check the values and return `InvalidGeometry` on bad input.
     pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
         Self {
             origin: Point { x, y },
@@ -77,13 +85,19 @@ impl Rect {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+/// Affine 2D transform. A point maps to `x_axis * p.x + y_axis * p.y`,
+/// then the translation is added.
 pub struct Transform2D {
+    /// Image of the local X unit vector before translation.
     pub x_axis: Point,
+    /// Image of the local Y unit vector before translation.
     pub y_axis: Point,
+    /// Offset added after the axes are applied.
     pub translation: Point,
 }
 
 impl Transform2D {
+    /// Transform that leaves points unchanged.
     pub const IDENTITY: Self = Self {
         x_axis: Point { x: 1., y: 0. },
         y_axis: Point { x: 0., y: 1. },
@@ -97,6 +111,7 @@ impl Transform2D {
         }
     }
 
+    /// Transform one point through the axes and the translation.
     pub fn apply(self, p: Point) -> Point {
         let d = self.vector(p);
         Point {
@@ -115,9 +130,14 @@ impl Transform2D {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Handle to a rectangle recorded with [`Canvas::track_rect`]. The handle
+/// works only on the batch that created it, and only while its vertices stay
+/// in place. Clearing or removing tracked geometry invalidates it.
 pub struct RectId(Mark);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Saved vertex boundary in a batch. Pass it to [`Batch::rewind`] to discard
+/// geometry appended after the mark.
 pub struct Mark {
     key: NonZeroUsize,
     end: u32,
@@ -132,6 +152,7 @@ pub struct Canvas<'a> {
 }
 
 impl Batch {
+    /// Borrow this batch for checked pixel-space drawing.
     pub fn canvas(&mut self) -> Canvas<'_> {
         Canvas { batch: self }
     }
@@ -212,12 +233,16 @@ impl Batch {
 }
 
 impl Canvas<'_> {
+    /// Append one triangle. Every point must be finite. Bad input returns
+    /// `InvalidGeometry` and appends nothing.
     pub fn triangle(&mut self, points: [Point; 3], color: Color) -> DrawResult {
         check_points(&points)?;
         self.batch
             .triangle(points.map(|p| Vertex::new([p.x, p.y, 0.], color)))
     }
 
+    /// Append one quad as two triangles. Every point must be finite. Bad
+    /// input returns `InvalidGeometry` and appends nothing.
     pub fn quad(&mut self, points: [Point; 4], color: Color) -> DrawResult {
         check_points(&points)?;
         self.batch
@@ -225,6 +250,9 @@ impl Canvas<'_> {
     }
 
     #[inline]
+    /// Append an axis-aligned rectangle. Width and height must be zero or
+    /// positive and both far edges must stay finite. Bad input returns
+    /// `InvalidGeometry` and appends nothing.
     pub fn rect(&mut self, r: Rect, color: Color) -> DrawResult {
         check_rect(r)?;
         self.batch
@@ -244,6 +272,9 @@ impl Canvas<'_> {
         }))
     }
 
+    /// Draw through `transform` until the returned borrow drops. The
+    /// transform is not checked here. Each draw checks its transformed
+    /// points and appends nothing on bad input.
     pub fn transformed(&mut self, transform: Transform2D) -> Transformed<'_> {
         Transformed {
             batch: self.batch,
@@ -251,6 +282,8 @@ impl Canvas<'_> {
         }
     }
 
+    /// Draw through a translation until the returned borrow drops. The
+    /// offset is not checked here. Each draw checks the result.
     pub fn translated(&mut self, x: f32, y: f32) -> Transformed<'_> {
         self.transformed(Transform2D {
             translation: Point { x, y },
@@ -259,24 +292,30 @@ impl Canvas<'_> {
     }
 }
 
+/// Borrowed canvas that applies a transform before each draw.
 pub struct Transformed<'a> {
     batch: &'a mut Batch,
     transform: Transform2D,
 }
 
 impl Transformed<'_> {
+    /// Transform the points and draw one triangle. A non-finite result
+    /// returns `InvalidGeometry` and appends nothing.
     pub fn triangle(&mut self, points: [Point; 3], color: Color) -> DrawResult {
         self.batch
             .canvas()
             .triangle(points.map(|p| self.transform.apply(p)), color)
     }
 
+    /// Transform the points and draw one quad. A non-finite result returns
+    /// `InvalidGeometry` and appends nothing.
     pub fn quad(&mut self, points: [Point; 4], color: Color) -> DrawResult {
         self.batch
             .canvas()
             .quad(points.map(|p| self.transform.apply(p)), color)
     }
 
+    /// Nest a local transform inside this one until the borrow drops.
     pub fn transformed(&mut self, local: Transform2D) -> Transformed<'_> {
         Transformed {
             batch: self.batch,

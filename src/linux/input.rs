@@ -15,6 +15,7 @@
 //! the queue or the held set cannot admit a release or a leave event.
 //! Drops and resets are counted together by [`InputQueue::dropped`].
 
+/// Fixed number of events the input queue can hold.
 pub const INPUT_QUEUE_CAPACITY: usize = 64;
 
 /// A key by its raw Linux evdev code from `linux/input-event-codes.h`.
@@ -22,93 +23,106 @@ pub const INPUT_QUEUE_CAPACITY: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Key(pub u32);
 
+macro_rules! key_codes {
+    ($( $name:ident = $code:expr ),+ $(,)?) => {
+        $(
+            #[doc = concat!(
+                "The ", stringify!($name), " key, evdev code ", stringify!($code), "."
+            )]
+            pub const $name: Self = Self($code);
+        )+
+    };
+}
+
 impl Key {
-    pub const ESCAPE: Self = Self(1);
-    pub const DIGIT_1: Self = Self(2);
-    pub const DIGIT_2: Self = Self(3);
-    pub const DIGIT_3: Self = Self(4);
-    pub const DIGIT_4: Self = Self(5);
-    pub const DIGIT_5: Self = Self(6);
-    pub const DIGIT_6: Self = Self(7);
-    pub const DIGIT_7: Self = Self(8);
-    pub const DIGIT_8: Self = Self(9);
-    pub const DIGIT_9: Self = Self(10);
-    pub const DIGIT_0: Self = Self(11);
-    pub const MINUS: Self = Self(12);
-    pub const EQUAL: Self = Self(13);
-    pub const BACKSPACE: Self = Self(14);
-    pub const TAB: Self = Self(15);
-    pub const Q: Self = Self(16);
-    pub const W: Self = Self(17);
-    pub const E: Self = Self(18);
-    pub const R: Self = Self(19);
-    pub const T: Self = Self(20);
-    pub const Y: Self = Self(21);
-    pub const U: Self = Self(22);
-    pub const I: Self = Self(23);
-    pub const O: Self = Self(24);
-    pub const P: Self = Self(25);
-    pub const LEFT_BRACE: Self = Self(26);
-    pub const RIGHT_BRACE: Self = Self(27);
-    pub const ENTER: Self = Self(28);
-    pub const LEFT_CONTROL: Self = Self(29);
-    pub const A: Self = Self(30);
-    pub const S: Self = Self(31);
-    pub const D: Self = Self(32);
-    pub const F: Self = Self(33);
-    pub const G: Self = Self(34);
-    pub const H: Self = Self(35);
-    pub const J: Self = Self(36);
-    pub const K: Self = Self(37);
-    pub const L: Self = Self(38);
-    pub const SEMICOLON: Self = Self(39);
-    pub const APOSTROPHE: Self = Self(40);
-    pub const GRAVE: Self = Self(41);
-    pub const LEFT_SHIFT: Self = Self(42);
-    pub const BACKSLASH: Self = Self(43);
-    pub const Z: Self = Self(44);
-    pub const X: Self = Self(45);
-    pub const C: Self = Self(46);
-    pub const V: Self = Self(47);
-    pub const B: Self = Self(48);
-    pub const N: Self = Self(49);
-    pub const M: Self = Self(50);
-    pub const COMMA: Self = Self(51);
-    pub const PERIOD: Self = Self(52);
-    pub const SLASH: Self = Self(53);
-    pub const RIGHT_SHIFT: Self = Self(54);
-    pub const LEFT_ALT: Self = Self(56);
-    pub const SPACE: Self = Self(57);
-    pub const CAPS_LOCK: Self = Self(58);
-    pub const F1: Self = Self(59);
-    pub const F2: Self = Self(60);
-    pub const F3: Self = Self(61);
-    pub const F4: Self = Self(62);
-    pub const F5: Self = Self(63);
-    pub const F6: Self = Self(64);
-    pub const F7: Self = Self(65);
-    pub const F8: Self = Self(66);
-    pub const F9: Self = Self(67);
-    pub const F10: Self = Self(68);
-    pub const NUM_LOCK: Self = Self(69);
-    pub const SCROLL_LOCK: Self = Self(70);
-    pub const F11: Self = Self(87);
-    pub const F12: Self = Self(88);
-    pub const RIGHT_CONTROL: Self = Self(97);
-    pub const RIGHT_ALT: Self = Self(100);
-    pub const HOME: Self = Self(102);
-    pub const UP: Self = Self(103);
-    pub const PAGE_UP: Self = Self(104);
-    pub const LEFT: Self = Self(105);
-    pub const RIGHT: Self = Self(106);
-    pub const END: Self = Self(107);
-    pub const DOWN: Self = Self(108);
-    pub const PAGE_DOWN: Self = Self(109);
-    pub const INSERT: Self = Self(110);
-    pub const DELETE: Self = Self(111);
-    pub const PAUSE: Self = Self(119);
-    pub const LEFT_META: Self = Self(125);
-    pub const RIGHT_META: Self = Self(126);
+    key_codes! {
+        ESCAPE = 1,
+        DIGIT_1 = 2,
+        DIGIT_2 = 3,
+        DIGIT_3 = 4,
+        DIGIT_4 = 5,
+        DIGIT_5 = 6,
+        DIGIT_6 = 7,
+        DIGIT_7 = 8,
+        DIGIT_8 = 9,
+        DIGIT_9 = 10,
+        DIGIT_0 = 11,
+        MINUS = 12,
+        EQUAL = 13,
+        BACKSPACE = 14,
+        TAB = 15,
+        Q = 16,
+        W = 17,
+        E = 18,
+        R = 19,
+        T = 20,
+        Y = 21,
+        U = 22,
+        I = 23,
+        O = 24,
+        P = 25,
+        LEFT_BRACE = 26,
+        RIGHT_BRACE = 27,
+        ENTER = 28,
+        LEFT_CONTROL = 29,
+        A = 30,
+        S = 31,
+        D = 32,
+        F = 33,
+        G = 34,
+        H = 35,
+        J = 36,
+        K = 37,
+        L = 38,
+        SEMICOLON = 39,
+        APOSTROPHE = 40,
+        GRAVE = 41,
+        LEFT_SHIFT = 42,
+        BACKSLASH = 43,
+        Z = 44,
+        X = 45,
+        C = 46,
+        V = 47,
+        B = 48,
+        N = 49,
+        M = 50,
+        COMMA = 51,
+        PERIOD = 52,
+        SLASH = 53,
+        RIGHT_SHIFT = 54,
+        LEFT_ALT = 56,
+        SPACE = 57,
+        CAPS_LOCK = 58,
+        F1 = 59,
+        F2 = 60,
+        F3 = 61,
+        F4 = 62,
+        F5 = 63,
+        F6 = 64,
+        F7 = 65,
+        F8 = 66,
+        F9 = 67,
+        F10 = 68,
+        NUM_LOCK = 69,
+        SCROLL_LOCK = 70,
+        F11 = 87,
+        F12 = 88,
+        RIGHT_CONTROL = 97,
+        RIGHT_ALT = 100,
+        HOME = 102,
+        UP = 103,
+        PAGE_UP = 104,
+        LEFT = 105,
+        RIGHT = 106,
+        END = 107,
+        DOWN = 108,
+        PAGE_DOWN = 109,
+        INSERT = 110,
+        DELETE = 111,
+        PAUSE = 119,
+        LEFT_META = 125,
+        RIGHT_META = 126,
+    }
 }
 
 /// A pointer button by its raw evdev button code.
@@ -116,8 +130,11 @@ impl Key {
 pub struct PointerButton(pub u32);
 
 impl PointerButton {
+    /// Left pointer button, evdev code 0x110.
     pub const LEFT: Self = Self(0x110);
+    /// Right pointer button, evdev code 0x111.
     pub const RIGHT: Self = Self(0x111);
+    /// Middle pointer button, evdev code 0x112.
     pub const MIDDLE: Self = Self(0x112);
 }
 
@@ -126,7 +143,9 @@ impl PointerButton {
 pub struct PointerAxis(pub u32);
 
 impl PointerAxis {
+    /// Vertical scroll axis, `wl_pointer.axis` code 0.
     pub const VERTICAL: Self = Self(0);
+    /// Horizontal scroll axis, `wl_pointer.axis` code 1.
     pub const HORIZONTAL: Self = Self(1);
 }
 
@@ -134,22 +153,35 @@ impl PointerAxis {
 /// positive Y down, matching flat layers. Scroll values use the same unit.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum InputEvent {
+    /// The pointer entered the surface.
     PointerEnter {
+        /// Pointer position in surface pixels, with +Y down.
         position: [f32; 2],
     },
+    /// The pointer left the surface.
     PointerLeave,
+    /// The pointer moved within the surface.
     PointerMotion {
+        /// Pointer position in surface pixels, with +Y down.
         position: [f32; 2],
     },
+    /// A pointer button changed state.
     PointerButton {
+        /// Button that changed.
         button: PointerButton,
+        /// True for a press, false for a release.
         pressed: bool,
     },
+    /// The pointer scrolled on one axis.
     PointerAxis {
+        /// Axis that scrolled.
         axis: PointerAxis,
+        /// Scroll delta for this axis.
         value: f32,
     },
+    /// Keyboard focus arrived for this surface.
     KeyboardEnter,
+    /// Keyboard focus left this surface.
     KeyboardLeave,
     /// A key that was already down when keyboard focus arrived. This
     /// reports held state only, not a fresh press. It must not trigger
@@ -157,10 +189,14 @@ pub enum InputEvent {
     /// key held before focus. The eventual release arrives as a normal
     /// unpressed `Key` event.
     HeldKey {
+        /// Key reported as already held when focus arrived.
         key: Key,
     },
+    /// A key was pressed or released.
     Key {
+        /// Key that changed.
         key: Key,
+        /// True for a press, false for a release.
         pressed: bool,
     },
     /// Input state became unknowable, through queue overflow or a held set

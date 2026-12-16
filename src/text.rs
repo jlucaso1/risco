@@ -12,12 +12,16 @@ use std::{iter::Peekable, str::Chars};
 /// owns the glyph data and Risco ships no font of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Glyph<'a> {
+    /// Character this glyph draws.
     pub ch: char,
+    /// Cells across. A validated font requires a width from 1 to 32.
     pub width: u32,
+    /// One entry per row, top row first. See the struct notes for the bit rules.
     pub rows: &'a [u32],
 }
 
 impl<'a> Glyph<'a> {
+    /// Store a glyph as given. [`BitmapFont::new`] validates the table.
     pub const fn new(ch: char, width: u32, rows: &'a [u32]) -> Self {
         Self { ch, width, rows }
     }
