@@ -86,6 +86,7 @@ fn check_representable(p: Pt, margin: f64) -> DrawResult {
     }
 }
 
+#[inline]
 fn vertex(p: Pt, color: Color, scale: f64) -> DrawResult<Vertex> {
     if !p.x.is_finite()
         || !p.y.is_finite()
@@ -219,27 +220,23 @@ fn cubic_at(p0: Pt, p1: Pt, p2: Pt, p3: Pt, t: f64) -> Pt {
 /// Fan from a centre to a boundary, plus the feather ring outside it.
 struct FanRing<'a> {
     batch: &'a mut Batch,
-    centre: Pt,
-    color: Color,
-    core_scale: f64,
+    centre: Vertex,
     first: Option<(Pt, Pt)>,
     prev: Option<(Pt, Pt)>,
 }
 
 impl FanRing<'_> {
     fn segment(&mut self, a: (Pt, Pt), b: (Pt, Pt)) -> DrawResult {
-        tri(
-            self.batch,
-            [self.centre, a.0, b.0],
-            [self.core_scale, self.core_scale, self.core_scale],
-            self.color,
-        )?;
-        quad(
-            self.batch,
-            [a.0, b.0, b.1, a.1],
-            [self.core_scale, self.core_scale, 0., 0.],
-            self.color,
-        )
+        let color = self.centre.color;
+        let inner_a = vertex(a.0, color, 1.)?;
+        let inner_b = vertex(b.0, color, 1.)?;
+        let outer_a = vertex(a.1, color, 0.)?;
+        let outer_b = vertex(b.1, color, 0.)?;
+        self.batch.triangles(&[
+            [self.centre, inner_a, inner_b],
+            [inner_a, inner_b, outer_b],
+            [inner_a, outer_b, outer_a],
+        ])
     }
 
     fn feed(&mut self, core: Pt, outer: Pt) -> DrawResult {
@@ -281,9 +278,7 @@ fn emit_filled_circle(batch: &mut Batch, centre: Pt, radius: f64, color: Color) 
     };
     let mut ring = FanRing {
         batch,
-        centre,
-        color,
-        core_scale,
+        centre: vertex(centre, color, core_scale)?,
         first: None,
         prev: None,
     };
@@ -325,9 +320,7 @@ fn emit_filled_rounded_rect(
 
     let mut ring = FanRing {
         batch,
-        centre,
-        color,
-        core_scale,
+        centre: vertex(centre, color, core_scale)?,
         first: None,
         prev: None,
     };
