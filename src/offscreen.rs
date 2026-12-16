@@ -355,6 +355,22 @@ impl Offscreen {
             is_top_left(*v0, *v1),
         ];
         let uniform = uniform_opaque(v0, v1, v2, area);
+        if let Some(color) = uniform {
+            // Span setup is roughly constant per row while the per-pixel
+            // scan grows with row width, so narrow triangles keep the
+            // scan below. The threshold is a cost gate, not a coverage one.
+            if x_end - x_start >= 8 {
+                let info = UniformSpan {
+                    tri: [*v0, *v1, *v2],
+                    top_left,
+                    color,
+                    x_start,
+                    x_end,
+                };
+                self.rasterize_uniform_span(&info, y_start, y_end);
+                return;
+            }
+        }
         for y in y_start..y_end {
             let py = f64::from(y) + 0.5;
             for x in x_start..x_end {
@@ -391,6 +407,154 @@ impl Offscreen {
             }
         }
     }
+
+    #[inline(never)]
+    fn rasterize_uniform_span(&mut self, span: &UniformSpan, y_start: u32, y_end: u32) {
+        let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
+        let top_left = &span.top_left;
+        let color = span.color;
+        let x_start = span.x_start;
+        let x_end = span.x_end;
+        // The slope intersection for a row is only a starting guess. Each
+        // boundary pixel is rechecked with covered_weights, which is
+        // monotone along a row, and a guess more than a few pixels off
+        // falls back to the per-pixel scan, so span coverage matches the
+        // scan exactly even where slope rounding is large.
+        let edges = [(*v1, *v2), (*v2, *v0), (*v0, *v1)];
+        let mut slopes = [0.; 3];
+        for (slope, &(a, b)) in slopes.iter_mut().zip(&edges) {
+            let dy = b.y - a.y;
+            if dy != 0. {
+                *slope = (b.x - a.x) / dy;
+            }
+        }
+        const MAX_CORRECTION: u32 = 8;
+        for y in y_start..y_end {
+            let py = f64::from(y) + 0.5;
+            let mut start = x_start;
+            let mut end = x_end;
+            let mut fallback = false;
+            let mut empty = false;
+            for (i, &(a, b)) in edges.iter().enumerate() {
+                let dy = b.y - a.y;
+                if dy == 0. {
+                    let w = edge(a, b, a.x, py);
+                    if w < 0. || (w == 0. && !top_left[i]) {
+                        empty = true;
+                    }
+                    continue;
+                }
+                let bound = a.x + slopes[i] * (py - a.y);
+                if bound.is_nan() {
+                    fallback = true;
+                    break;
+                }
+                let shifted = bound - 0.5;
+                if dy < 0. {
+                    let edge_start = if top_left[i] {
+                        shifted.ceil()
+                    } else {
+                        shifted.floor() + 1.
+                    };
+                    let edge_start = edge_start.clamp(f64::from(x_start), f64::from(x_end)) as u32;
+                    if edge_start > start {
+                        start = edge_start;
+                    }
+                } else {
+                    let edge_end = if top_left[i] {
+                        shifted.floor() + 1.
+                    } else {
+                        shifted.ceil()
+                    };
+                    let edge_end = edge_end.clamp(f64::from(x_start), f64::from(x_end)) as u32;
+                    if edge_end < end {
+                        end = edge_end;
+                    }
+                }
+            }
+            if empty {
+                continue;
+            }
+            if fallback || start >= end {
+                self.fill_uniform_row(span, y);
+                continue;
+            }
+            let covered =
+                |x: u32| covered_weights(v0, v1, v2, top_left, f64::from(x) + 0.5, py).is_some();
+            let mut steps = 0u32;
+            let mut failed = false;
+            while start > x_start && covered(start - 1) {
+                start -= 1;
+                steps += 1;
+                if steps > MAX_CORRECTION {
+                    failed = true;
+                    break;
+                }
+            }
+            while !failed && start < x_end && !covered(start) {
+                start += 1;
+                steps += 1;
+                if steps > MAX_CORRECTION {
+                    failed = true;
+                    break;
+                }
+            }
+            if !failed && start >= x_end {
+                failed = true;
+            }
+            if !failed && end <= start {
+                end = start + 1;
+            }
+            while !failed && end < x_end && covered(end) {
+                end += 1;
+                steps += 1;
+                if steps > MAX_CORRECTION {
+                    failed = true;
+                    break;
+                }
+            }
+            while !failed && end > start && !covered(end - 1) {
+                end -= 1;
+                steps += 1;
+                if steps > MAX_CORRECTION {
+                    failed = true;
+                    break;
+                }
+            }
+            if failed || end <= start {
+                self.fill_uniform_row(span, y);
+                continue;
+            }
+            let stride = self.width as usize;
+            let row_start = y as usize * stride + start as usize;
+            let row_end = y as usize * stride + end as usize;
+            self.pixels.as_chunks_mut::<4>().0[row_start..row_end].fill(color);
+        }
+    }
+
+    #[inline(never)]
+    fn fill_uniform_row(&mut self, span: &UniformSpan, y: u32) {
+        let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
+        let py = f64::from(y) + 0.5;
+        for x in span.x_start..span.x_end {
+            if covered_weights(v0, v1, v2, &span.top_left, f64::from(x) + 0.5, py).is_none() {
+                continue;
+            }
+            let index = (y as usize * self.width as usize + x as usize) * 4;
+            self.pixels[index..index + 4].copy_from_slice(&span.color);
+        }
+    }
+}
+
+/// Ordered triangle, top-left flags and clamped row bounds for one
+/// uniform opaque span fill.
+#[derive(Clone, Copy)]
+struct UniformSpan {
+    tri: [Node; 3],
+    top_left: [bool; 3],
+    color: Color,
+    x_start: u32,
+    x_end: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -870,6 +1034,187 @@ mod tests {
         let mut offscreen = target(20, 10, [58, 109, 85, 55]);
         offscreen.draw_batch(&batch);
         assert_eq!(offscreen.pixel(14, 8), Some([61, 120, 36, 255]));
+    }
+
+    fn reference_covered(tri: &[(f64, f64); 3], px: f64, py: f64) -> bool {
+        let signed = (tri[1].0 - tri[0].0) * (tri[2].1 - tri[0].1)
+            - (tri[1].1 - tri[0].1) * (tri[2].0 - tri[0].0);
+        if signed == 0. {
+            return false;
+        }
+        let (a, b, c) = if signed < 0. {
+            (tri[0], tri[2], tri[1])
+        } else {
+            (tri[0], tri[1], tri[2])
+        };
+        for (from, to) in [(b, c), (c, a), (a, b)] {
+            let w = (to.0 - from.0) * (py - from.1) - (to.1 - from.1) * (px - from.0);
+            let dy = to.1 - from.1;
+            let top_left = dy < 0. || (dy == 0. && to.0 > from.0);
+            if !(w > 0. || (w == 0. && top_left)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn assert_public_uniform_matches(width: u32, height: u32, draws: &[([(f32, f32); 3], Color)]) {
+        const SENTINEL: Color = [9, 16, 33, 255];
+        let mut expected = vec![0u8; width as usize * height as usize * 4];
+        for chunk in expected.as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&SENTINEL);
+        }
+        for (tri, color) in draws {
+            let tri64 = (*tri).map(|(x, y)| (f64::from(x), f64::from(y)));
+            for y in 0..height {
+                for x in 0..width {
+                    if reference_covered(&tri64, f64::from(x) + 0.5, f64::from(y) + 0.5) {
+                        let index = (y as usize * width as usize + x as usize) * 4;
+                        expected[index..index + 4].copy_from_slice(color);
+                    }
+                }
+            }
+        }
+        let mut batch = Batch::default();
+        for (tri, color) in draws {
+            batch
+                .triangle((*tri).map(|(x, y)| Vertex::new([x, y, 0.], *color)))
+                .unwrap();
+        }
+        let mut offscreen = target(width, height, SENTINEL);
+        offscreen.draw_batch(&batch);
+        assert_eq!(offscreen.pixels(), expected.as_slice(), "{draws:?}");
+    }
+
+    fn assert_span_matches_per_pixel(width: u32, height: u32, tri: [(f64, f64); 3], color: Color) {
+        const SENTINEL: Color = [9, 16, 33, 255];
+        let nodes: [Node; 3] = std::array::from_fn(|i| {
+            let (x, y) = tri[i];
+            Node {
+                x,
+                y,
+                z: 0.,
+                color: color.map(|c| f32::from(c) / 255.),
+            }
+        });
+        let area = edge(nodes[0], nodes[1], nodes[2].x, nodes[2].y);
+        if area == 0. {
+            return;
+        }
+        let mut order = [0, 1, 2];
+        if area < 0. {
+            order.swap(1, 2);
+        }
+        let (v0, v1, v2) = (&nodes[order[0]], &nodes[order[1]], &nodes[order[2]]);
+        let width_f = f64::from(width);
+        let height_f = f64::from(height);
+        let min_x = v0.x.min(v1.x).min(v2.x);
+        let max_x = v0.x.max(v1.x).max(v2.x);
+        let min_y = v0.y.min(v1.y).min(v2.y);
+        let max_y = v0.y.max(v1.y).max(v2.y);
+        let x_start = min_x.floor().clamp(0., width_f) as u32;
+        let x_end = max_x.ceil().clamp(0., width_f) as u32;
+        let y_start = min_y.floor().clamp(0., height_f) as u32;
+        let y_end = max_y.ceil().clamp(0., height_f) as u32;
+        let top_left = [
+            is_top_left(*v1, *v2),
+            is_top_left(*v2, *v0),
+            is_top_left(*v0, *v1),
+        ];
+        let mut span = target(width, height, SENTINEL);
+        let mut reference = target(width, height, SENTINEL);
+        if x_start < x_end && y_start < y_end {
+            let info = UniformSpan {
+                tri: [*v0, *v1, *v2],
+                top_left,
+                color,
+                x_start,
+                x_end,
+            };
+            span.rasterize_uniform_span(&info, y_start, y_end);
+            for y in y_start..y_end {
+                reference.fill_uniform_row(&info, y);
+            }
+        }
+        assert_eq!(span.pixels(), reference.pixels(), "{tri:?}");
+    }
+
+    fn random_span_coord(rng: &mut TestRng) -> f64 {
+        const HOSTILE: [f64; 10] = [-1e30, -20., -1., 0., 0.5, 3., 7., 20., 1e30, -0.5];
+        if rng.below(5) == 0 {
+            *rng.pick(&HOSTILE)
+        } else {
+            rng.below(72) as f64 * 0.5 - 8.
+        }
+    }
+
+    #[test]
+    fn uniform_span_matches_the_per_pixel_scan_on_random_triangles() {
+        let mut rng = TestRng::new(0x592a_0001);
+        for _ in 0..400 {
+            let tri =
+                std::array::from_fn(|_| (random_span_coord(&mut rng), random_span_coord(&mut rng)));
+            assert_span_matches_per_pixel(20, 16, tri, [200, 100, 50, 255]);
+        }
+    }
+
+    #[test]
+    fn uniform_triangles_match_reference_coverage_on_random_triangles() {
+        let mut rng = TestRng::new(0x592a_0002);
+        for _ in 0..300 {
+            // Quarter steps put pixel centers exactly on edges often,
+            // which exercises the top-left tie in both directions.
+            let tri = std::array::from_fn(|_| {
+                (
+                    rng.below(193) as f32 * 0.25 - 10.,
+                    rng.below(145) as f32 * 0.25 - 8.,
+                )
+            });
+            assert_public_uniform_matches(28, 20, &[(tri, [200, 100, 50, 255])]);
+        }
+    }
+
+    #[test]
+    fn uniform_span_covers_edges_clipping_and_shared_edges_like_the_scan() {
+        let cases: &[[(f32, f32); 3]] = &[
+            [(2., 18.), (26., 18.), (26., 2.)],
+            [(2., 2.), (26., 2.), (26., 18.)],
+            [(4., 3.), (24., 3.), (14., 19.)],
+            [(4., 19.), (24., 19.), (14., 3.)],
+            [(5., 2.), (25., 10.), (5., 18.)],
+            [(23., 2.), (23., 18.), (3., 10.)],
+            [(14., 2.), (26., 18.), (2., 18.)],
+            [(10.5, 10.5), (12.5, 10.5), (10.5, 12.5)],
+            [(10., 10.), (11., 10.), (10., 11.)],
+            [(2.5, 2.5), (18.5, 2.5), (2.5, 18.5)],
+            [(-10., 5.), (20., 5.), (5., 25.)],
+            [(-10., -10.), (35., -5.), (-5., 25.)],
+            [(40., 40.), (50., 40.), (40., 50.)],
+            [(2., 10.), (26., 10.25), (2., 10.5)],
+        ];
+        for tri in cases {
+            assert_public_uniform_matches(28, 20, &[(*tri, [200, 100, 50, 255])]);
+        }
+        // Two triangles share the diagonal through pixel centers. The
+        // reference applies them in order, so a span that draws the
+        // shared edge twice, or not at all, disagrees on the diagonal.
+        assert_public_uniform_matches(
+            28,
+            28,
+            &[
+                ([(2., 2.), (26., 2.), (26., 26.)], [255, 0, 0, 255]),
+                ([(2., 2.), (26., 26.), (2., 26.)], [0, 0, 255, 255]),
+            ],
+        );
+        for tri in [
+            [(2., 10.), (26., 10.), (14., 10.0001)],
+            [(400., 400.), (420., 400.), (400., 420.)],
+            [(-1e30, -1e30), (1e30, -1e30), (0., 1e30)],
+            [(-20., -20.), (40., -20.), (-20., 40.)],
+            [(0.5, 0.5), (19.5, 0.5), (0.5, 15.5)],
+        ] {
+            assert_span_matches_per_pixel(20, 16, tri, [200, 100, 50, 255]);
+        }
     }
 
     #[test]
