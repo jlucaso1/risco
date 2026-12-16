@@ -8,7 +8,7 @@ license = "MIT"
 readme = "README.md"
 keywords = ["graphics", "drawing", "wayland", "opengl", "vulkan"]
 categories = ["graphics", "rendering"]
-include = ["src/**", "examples/**", "bench/**", "tools/**", "README.md", "LICENSE"]
+include = ["/src/**", "/examples/**", "/bench/**", "/tools/**", "/README.md", "/LICENSE"]
 
 [features]
 default = ["wayland"]
