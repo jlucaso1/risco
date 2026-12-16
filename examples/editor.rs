@@ -213,6 +213,13 @@ impl Editor {
                 self.left_shift = false;
                 self.right_shift = false;
             }
+            // Held at focus time is state only. Held Delete, Enter or
+            // Space must not run the action a fresh press would run.
+            InputEvent::HeldKey { key } => match key {
+                Key::LEFT_SHIFT => self.left_shift = true,
+                Key::RIGHT_SHIFT => self.right_shift = true,
+                _ => {}
+            },
             InputEvent::Key { key, pressed } => {
                 match key {
                     Key::LEFT_SHIFT => self.left_shift = pressed,
@@ -586,5 +593,29 @@ mod tests {
         );
         press(&mut editor, Key::RIGHT);
         assert_eq!(editor.shapes[0].x, before.x + 4.);
+    }
+
+    #[test]
+    fn keys_held_before_focus_report_state_without_actions() {
+        let mut editor = Editor::new();
+        press(&mut editor, Key::TAB);
+        assert_eq!(editor.selected, Some(0));
+        let shapes = editor.shapes.clone();
+        for held in [Key::DELETE, Key::ENTER, Key::SPACE] {
+            editor.handle(InputEvent::HeldKey { key: held }, SIZE);
+        }
+        assert_eq!(editor.shapes, shapes);
+        assert_eq!(editor.selected, Some(0));
+        editor.handle(
+            InputEvent::HeldKey {
+                key: Key::LEFT_SHIFT,
+            },
+            SIZE,
+        );
+        assert!(editor.shift_held());
+        press(&mut editor, Key::TAB);
+        assert_eq!(editor.selected, Some(editor.shapes.len() - 1));
+        key(&mut editor, Key::LEFT_SHIFT, false);
+        assert!(!editor.shift_held());
     }
 }

@@ -396,8 +396,12 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
                 };
                 if total > INPUT_QUEUE_CAPACITY / 2 {
                     s.queue_reset();
-                } else if !keys.is_null() {
-                    let data = (*keys).data.cast::<u32>();
+                } else {
+                    let data = if keys.is_null() {
+                        null()
+                    } else {
+                        (*keys).data.cast::<u32>()
+                    };
                     let held: &[u32] = if total == 0 || data.is_null() {
                         &[]
                     } else {
@@ -406,7 +410,24 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
                         // is at most the held set capacity here.
                         std::slice::from_raw_parts(data, total)
                     };
-                    s.held_keys.borrow_mut().seed(held);
+                    // Focus reports a snapshot. Replaying presses would trigger
+                    // actions such as Delete when switching windows.
+                    let mut current = HeldCodes::default();
+                    current.seed(held);
+                    let previous = s.held_keys.replace(current);
+                    for &code in previous.codes() {
+                        if !current.contains(code) {
+                            s.queue(InputEvent::Key {
+                                key: Key(code),
+                                pressed: false,
+                            });
+                        }
+                    }
+                    for &code in current.codes() {
+                        if !previous.contains(code) {
+                            s.queue(InputEvent::HeldKey { key: Key(code) });
+                        }
+                    }
                 }
                 s.keyboard_focused.set(true);
                 s.queue(InputEvent::KeyboardEnter);
@@ -919,7 +940,14 @@ mod tests {
         ];
         // SAFETY: This mirrors an enter for a different surface.
         unsafe { send(&s, keyboard, 1, &other) };
-        assert_eq!(queued(&s), [InputEvent::KeyboardEnter]);
+        assert_eq!(
+            queued(&s),
+            [
+                InputEvent::HeldKey { key: Key::SPACE },
+                InputEvent::HeldKey { key: Key::A },
+                InputEvent::KeyboardEnter,
+            ]
+        );
         let leave = [Argument { uint: 0 }, Argument { object: surface }];
         // SAFETY: This mirrors wl_keyboard.leave.
         unsafe { send(&s, keyboard, 2, &leave) };
@@ -938,6 +966,47 @@ mod tests {
                 InputEvent::KeyboardLeave,
             ]
         );
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn keyboard_reenter_resyncs_the_consumer_visible_held_set() {
+        let s = State::default();
+        let keyboard = fake(&s, 8);
+        let surface = fake(&s, 16);
+        s.keyboard.set(keyboard);
+        s.surface.set(surface);
+        s.held_keys.borrow_mut().seed(&[42, 30]);
+        let codes = [30_u32, 57];
+        let mut array = WlArray {
+            size: codes.len() * 4,
+            alloc: codes.len() * 4,
+            data: codes.as_ptr().cast(),
+        };
+        let enter = [
+            Argument { uint: 0 },
+            Argument { object: surface },
+            Argument {
+                array: std::ptr::from_mut(&mut array),
+            },
+        ];
+        // SAFETY: This mirrors a second wl_keyboard.enter whose array
+        // drops shift, keeps A and adds space.
+        unsafe { send(&s, keyboard, 1, &enter) };
+        assert_eq!(
+            queued(&s),
+            [
+                InputEvent::Key {
+                    key: Key::LEFT_SHIFT,
+                    pressed: false
+                },
+                InputEvent::HeldKey { key: Key::SPACE },
+                InputEvent::KeyboardEnter,
+            ]
+        );
+        assert!(!s.held_keys.borrow().contains(42));
+        assert!(s.held_keys.borrow().contains(30));
+        assert!(s.held_keys.borrow().contains(57));
     }
 
     #[cfg(feature = "input")]

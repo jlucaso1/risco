@@ -151,6 +151,14 @@ pub enum InputEvent {
     },
     KeyboardEnter,
     KeyboardLeave,
+    /// A key that was already down when keyboard focus arrived. This
+    /// reports held state only, not a fresh press. It must not trigger
+    /// the action a press triggers, such as deleting a selection for a
+    /// key held before focus. The eventual release arrives as a normal
+    /// unpressed `Key` event.
+    HeldKey {
+        key: Key,
+    },
     Key {
         key: Key,
         pressed: bool,
@@ -300,8 +308,12 @@ impl HeldCodes {
         true
     }
 
+    pub fn codes(&self) -> &[u32] {
+        &self.codes[..self.len]
+    }
+
     pub fn contains(&self, code: u32) -> bool {
-        self.codes[..self.len].contains(&code)
+        self.codes().contains(&code)
     }
 
     pub fn clear(&mut self) {
