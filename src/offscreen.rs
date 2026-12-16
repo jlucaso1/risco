@@ -41,6 +41,15 @@ fn allocate(bytes: usize) -> DrawResult<Vec<u8>> {
     Ok(pixels)
 }
 
+/// `(n + 127) / 255` for `n <= 255 * 255`, the largest blend
+/// numerator, without a division: `(n + 128) * 257 >> 16` matches
+/// the rounded quotient on the whole range, which the tests pin
+/// exhaustively.
+#[inline]
+fn div255_round(n: u32) -> u32 {
+    ((n + 128) * 257) >> 16
+}
+
 impl Offscreen {
     /// Create a zero filled target. Zero sizes return
     /// [`Error::InvalidSize`]. Sizes whose byte count overflows return
@@ -587,10 +596,10 @@ impl Offscreen {
         let rest = 255 - alpha;
         for (dst, &src) in self.pixels[index..index + 3].iter_mut().zip(&fg[..3]) {
             let bg = u32::from(*dst);
-            *dst = ((u32::from(src) * alpha + bg * rest + 127) / 255) as u8;
+            *dst = div255_round(u32::from(src) * alpha + bg * rest) as u8;
         }
         let bg_alpha = u32::from(self.pixels[index + 3]);
-        self.pixels[index + 3] = ((alpha * 255 + bg_alpha * rest + 127) / 255) as u8;
+        self.pixels[index + 3] = div255_round(alpha * 255 + bg_alpha * rest) as u8;
     }
 
     #[inline]
@@ -2254,7 +2263,7 @@ mod tests {
                         let rest = 255 - alpha;
                         for (dst, &src) in expected[index..index + 3].iter_mut().zip(&fg[..3]) {
                             let bg = u32::from(*dst);
-                            *dst = ((u32::from(src) * alpha + bg * rest + 127) / 255) as u8;
+                            *dst = div255_round(u32::from(src) * alpha + bg * rest) as u8;
                         }
                         let bg_alpha = u32::from(expected[index + 3]);
                         expected[index + 3] = ((alpha * 255 + bg_alpha * rest + 127) / 255) as u8;
@@ -2491,6 +2500,13 @@ mod tests {
                     assert_stepped_matches_direct(64, 48, tri, colors);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn div255_round_matches_the_rounded_quotient_exhaustively() {
+        for n in 0..=255 * 255 {
+            assert_eq!(div255_round(n), (n + 127) / 255, "{n}");
         }
     }
 
