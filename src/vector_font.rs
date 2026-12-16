@@ -57,13 +57,9 @@ pub struct VectorGlyphInfo {
     pub uv: [f32; 4],
 }
 
-/// One glyph ready to draw. `dst` is its rectangle in the coordinates the
-/// caller passed to [`VectorFont::placements`], and `uv` selects the glyph
-/// in the atlas. `ch` is the character from the text. `glyph` is the atlas
-/// character that will actually draw, which differs when the fallback
-/// stands in for a missing character. A caller that applies its own
-/// transform or clipping can work from these two rectangles alone and
-/// write the result into a [`TexturedBatch`].
+/// One glyph ready to draw. `dst` uses the coordinates passed to
+/// [`VectorFont::placements`]. `glyph` is the atlas character, which is
+/// the fallback when `ch` is missing from the atlas.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlyphPlacement {
     /// The character from the input text.
@@ -78,20 +74,12 @@ pub struct GlyphPlacement {
     pub uv: [f32; 4],
 }
 
-/// A scalable font rasterized once into a packed RGBA atlas.
+/// A scalable font rasterized into a packed RGBA atlas. Load a second
+/// font for a second size.
 ///
-/// [`VectorFont::load`] reads the font file at `path` through the system
-/// FreeType library, renders each character in `charset` at `pixel_size`
-/// pixels, and packs the results into one [`Image`]. Create the GPU
-/// texture from [`VectorFont::image`] once. The image never changes, so
-/// that single upload serves every later draw. Nothing is drawn from any
-/// other size. Load a second font for a second size.
-///
-/// The FreeType face stays open so kerning can be asked on demand while
-/// measuring and placing text. That keeps the font on one thread. It is
-/// neither `Send` nor `Sync`, so load, measure, place and draw all run
-/// on the thread that created it. The face and library close with the
-/// font, face first.
+/// The FreeType face stays open for on-demand kerning queries. The font
+/// is neither `Send` nor `Sync`. Load, measure, place and draw run on
+/// the creating thread. Face and library close with the font.
 pub struct VectorFont {
     image: Image,
     glyphs: Vec<GlyphRecord>,
@@ -125,10 +113,9 @@ impl VectorFont {
     /// cannot pull colour from the neighbouring glyph. Fails with
     /// [`Error::InvalidFont`] for a missing or unreadable file, a font
     /// FreeType cannot rasterize to grey coverage, or any size outside
-    /// the limits above. This is the only call that loads the font file.
-    /// Kerning is asked from the still-open face on demand during later
-    /// measure, placement and draw calls, on this same thread. No pair
-    /// table is built here.
+    /// the limits above. FreeType keeps the font stream open and may
+    /// read the file again during later kerning queries. Keep the file
+    /// in place while the font lives. No pair table is built.
     pub fn load(
         path: &Path,
         pixel_size: u32,
@@ -176,7 +163,10 @@ impl VectorFont {
             }
             let metrics = (*size).metrics;
             let ascent = metrics.ascender as f32 / SUBPIXEL_SCALE;
-            let descent = (-metrics.descender) as f32 / SUBPIXEL_SCALE;
+            let Some(descender) = metrics.descender.checked_neg() else {
+                return Err(Error::InvalidFont);
+            };
+            let descent = descender as f32 / SUBPIXEL_SCALE;
             let mut line_height = metrics.height as f32 / SUBPIXEL_SCALE;
             if line_height <= 0. {
                 line_height = ascent + descent;
@@ -207,20 +197,19 @@ impl VectorFont {
         let (atlas_width, atlas_height, positions) =
             (packed.width, packed.height, &packed.positions);
         let mut pixels: Vec<u8> = Vec::new();
-        let bytes = (atlas_width as usize)
+        let texels = (atlas_width as usize)
             .checked_mul(atlas_height as usize)
-            .and_then(|texels| texels.checked_mul(4))
             .ok_or(Error::InvalidFont)?;
+        let bytes = texels.checked_mul(4).ok_or(Error::InvalidFont)?;
         pixels
             .try_reserve_exact(bytes)
             .map_err(|_| Error::OutOfMemory)?;
-        pixels.resize(bytes, 0);
-        // Start from white at zero alpha. Transparent black margins
-        // would darken glyph edges when linear filtering blends a
-        // margin texel with a covered edge texel.
-        for texel in pixels.as_chunks_mut::<4>().0 {
-            *texel = [255, 255, 255, 0];
+        // White at zero alpha from the start. Transparent black would
+        // darken glyph edges under linear filtering.
+        for _ in 0..texels {
+            pixels.extend_from_slice(&[255, 255, 255, 0]);
         }
+        debug_assert_eq!(pixels.len(), bytes);
         for (glyph, &(cell_x, cell_y)) in staged.iter().zip(positions.iter()) {
             if glyph.width == 0 {
                 continue;
@@ -246,14 +235,7 @@ impl VectorFont {
             .try_reserve_exact(staged.len())
             .map_err(|_| Error::OutOfMemory)?;
         for (glyph, &(cell_x, cell_y)) in staged.iter().zip(positions.iter()) {
-            let (cell_width, cell_height) = if glyph.width == 0 {
-                (0, 0)
-            } else {
-                (
-                    glyph.width + 2 * GLYPH_MARGIN,
-                    glyph.height + 2 * GLYPH_MARGIN,
-                )
-            };
+            let (cell_width, cell_height) = cell_size(glyph);
             glyphs.push(GlyphRecord {
                 ch: glyph.ch,
                 glyph_index: glyph.index,
@@ -343,15 +325,11 @@ impl VectorFont {
         Ok(self.scan(text, 0., 0.)?.0)
     }
 
-    /// Walk `text` and yield one placement per visible glyph.
-    ///
-    /// The pen starts at (`x`, `y`), the top left of the first line.
-    /// Kerning adjusts the pen between glyph pairs. Spaces and other
-    /// pixel-free glyphs move the pen without yielding. The iterator
-    /// allocates nothing. Its first item is [`Error::InvalidGeometry`]
-    /// for a non-finite origin, and a missing character with no fallback
-    /// ends the walk with [`Error::InvalidFont`]. This is the reusable
-    /// path for callers that transform or clip glyphs themselves.
+    /// Yield one placement per visible glyph. Pen starts at (`x`, `y`).
+    /// Spaces advance without yielding. First item is
+    /// [`Error::InvalidGeometry`] for a non-finite origin. A missing
+    /// character with no fallback ends with [`Error::InvalidFont`].
+    /// Callers that transform or clip glyphs themselves use this path.
     pub fn placements<'a>(&'a self, text: &'a str, x: f32, y: f32) -> GlyphPlacements<'a> {
         GlyphPlacements {
             scanner: Scanner::new(self, text, x, y),
@@ -362,9 +340,8 @@ impl VectorFont {
     /// measured size. `tint` multiplies every texel, alpha included, so
     /// white at rest alpha turns the grey coverage into text colour.
     ///
-    /// The batch reserves room for every quad before the first one is
-    /// written. A failing call leaves the batch vertices intact. After
-    /// that first reservation, repeated draws allocate nothing.
+    /// Reserves every quad before writing any. Failure leaves the batch
+    /// intact. Repeated draws allocate nothing after the reservation.
     pub fn draw(
         &self,
         batch: &mut TexturedBatch,
@@ -449,7 +426,11 @@ impl VectorFont {
             }
         }
         let width = scanner.max_width();
-        let height = self.line_height * (scanner.lines + 1) as f32;
+        let lines = scanner
+            .lines
+            .checked_add(1)
+            .ok_or(Error::CapacityOverflow)?;
+        let height = self.line_height * lines as f32;
         let size = Size { width, height };
         if size.width.is_finite() && size.height.is_finite() {
             Ok((size, quads))
@@ -503,8 +484,11 @@ struct Scanner<'a> {
     font: &'a VectorFont,
     chars: Peekable<Chars<'a>>,
     origin_x: f32,
-    pen_x: f32,
-    line_top: f32,
+    origin_y: f32,
+    // Pen and line offsets stay relative to the origin. Absolute
+    // coordinates at a large origin would round the advances away.
+    pen: f32,
+    line: f32,
     lines: u32,
     widest: f32,
     previous: Option<usize>,
@@ -518,8 +502,9 @@ impl<'a> Scanner<'a> {
             font,
             chars: text.chars().peekable(),
             origin_x: x,
-            pen_x: x,
-            line_top: y,
+            origin_y: y,
+            pen: 0.,
+            line: 0.,
             lines: 0,
             widest: 0.,
             previous: None,
@@ -531,7 +516,7 @@ impl<'a> Scanner<'a> {
     }
 
     fn max_width(&self) -> f32 {
-        self.widest.max(self.pen_x - self.origin_x)
+        self.widest.max(self.pen)
     }
 
     fn next_step(&mut self) -> Option<DrawResult<GlyphPlacement>> {
@@ -549,12 +534,12 @@ impl<'a> Scanner<'a> {
                 if ch == '\r' {
                     self.chars.next();
                 }
-                self.widest = self.widest.max(self.pen_x - self.origin_x);
-                self.pen_x = self.origin_x;
-                self.line_top += self.font.line_height;
+                self.widest = self.widest.max(self.pen);
+                self.pen = 0.;
+                self.line += self.font.line_height;
                 self.lines = self.lines.saturating_add(1);
                 self.previous = None;
-                if !self.line_top.is_finite() {
+                if !self.line.is_finite() {
                     self.finished = true;
                     return Some(Err(Error::CapacityOverflow));
                 }
@@ -569,7 +554,7 @@ impl<'a> Scanner<'a> {
             };
             if let Some(previous) = self.previous {
                 match self.font.kern(previous, index) {
-                    Ok(delta) => self.pen_x += delta,
+                    Ok(delta) => self.pen += delta,
                     Err(error) => {
                         self.finished = true;
                         return Some(Err(error));
@@ -578,17 +563,19 @@ impl<'a> Scanner<'a> {
             }
             self.previous = Some(index);
             if record.cell_width == 0 || record.cell_height == 0 {
-                self.pen_x += record.advance;
+                self.pen += record.advance;
                 continue;
             }
             let dst = Rect::new(
-                self.pen_x + record.bearing_x as f32 - GLYPH_MARGIN as f32,
-                self.line_top + self.font.ascent - record.bearing_top as f32 - GLYPH_MARGIN as f32,
+                self.origin_x + self.pen + record.bearing_x as f32 - GLYPH_MARGIN as f32,
+                self.origin_y + self.line + self.font.ascent
+                    - record.bearing_top as f32
+                    - GLYPH_MARGIN as f32,
                 record.cell_width as f32,
                 record.cell_height as f32,
             );
             let info = record.info(self.font.atlas_width, self.font.atlas_height);
-            self.pen_x += record.advance;
+            self.pen += record.advance;
             return Some(Ok(GlyphPlacement {
                 ch,
                 glyph: record.ch,
@@ -670,24 +657,11 @@ fn load_glyph(face: &Face, ch: char, area_left: &mut usize) -> DrawResult<Staged
     if area > *area_left {
         return Err(Error::InvalidFont);
     }
-    let pitch = i64::from(bitmap.pitch);
-    let stride = pitch.checked_abs().ok_or(Error::InvalidFont)?;
-    if pitch == 0 || stride < i64::from(width) {
-        return Err(Error::InvalidFont);
-    }
-    let span = (height as usize - 1)
-        .checked_mul(stride as usize)
-        .and_then(|skip| skip.checked_add(width as usize))
-        .ok_or(Error::InvalidFont)?;
-    if isize::try_from(span).is_err() {
-        return Err(Error::InvalidFont);
-    }
-    // SAFETY: the rasterizer owns this buffer for the glyph slot. Its
-    // allocation spans one stride per row, which covers `span` bytes
-    // once `stride >= width` and the checked arithmetic above hold. The
-    // slot stays untouched until the copy below finishes.
-    let physical = unsafe { std::slice::from_raw_parts(bitmap.buffer, span) };
-    let gray = unpack_gray(physical, width, height, bitmap.pitch, bitmap.num_grays)?;
+    // SAFETY: the rasterizer owns this buffer for the glyph slot and its
+    // allocation spans one stride per row. The slot stays untouched
+    // until the copy finishes. Only live width bytes per row get sliced.
+    let gray =
+        unsafe { unpack_gray_ptr(bitmap.buffer, width, height, bitmap.pitch, bitmap.num_grays) }?;
     *area_left -= area;
     Ok(StagedGlyph {
         ch,
@@ -701,19 +675,54 @@ fn load_glyph(face: &Face, ch: char, area_left: &mut usize) -> DrawResult<Staged
     })
 }
 
-/// Copy grey rows out of a FreeType bitmap buffer into tight rows.
-///
-/// `pitch` is the signed row stride. Positive pitch stores the top row
-/// first. Negative pitch stores the bottom row at the buffer start, so
-/// logical row `r` lives at physical row `height - 1 - r`. FreeType
-/// reaches the first logical row by adding `(height - 1) * stride`
-/// before stepping by the signed pitch. Stepping by pitch from the
-/// buffer start would read before the buffer on the second row.
-///
-/// Fails with [`Error::InvalidFont`] for a zero pitch, a stride below
-/// `width`, a buffer shorter than the span, a `num_grays` outside 2 to
-/// 256, or a sample at or above `num_grays`. Allocation is fallible and
-/// bounded by the checked `width * height` area.
+fn checked_stride(pitch: i32, width: u32) -> DrawResult<(i64, usize)> {
+    // Widen before negating, then take the absolute value checked.
+    let pitch = i64::from(pitch);
+    let stride = pitch.checked_abs().ok_or(Error::InvalidFont)?;
+    if pitch == 0 || stride < i64::from(width) {
+        return Err(Error::InvalidFont);
+    }
+    let stride = usize::try_from(stride).map_err(|_| Error::InvalidFont)?;
+    Ok((pitch, stride))
+}
+
+/// Bytes from the buffer start to the last live pixel of the last row.
+fn row_span(width: u32, height: u32, stride: usize) -> DrawResult<usize> {
+    (height as usize - 1)
+        .checked_mul(stride)
+        .and_then(|skip| skip.checked_add(width as usize))
+        .ok_or(Error::InvalidFont)
+}
+
+fn physical_row(row: usize, height: u32, pitch: i64) -> usize {
+    if pitch < 0 {
+        height as usize - 1 - row
+    } else {
+        row
+    }
+}
+
+/// Append one live row. Samples scale from `0..num_grays` to `0..255`.
+fn push_row(out: &mut Vec<u8>, bytes: &[u8], num_grays: u16) -> DrawResult<()> {
+    if num_grays == 256 {
+        out.extend_from_slice(bytes);
+        return Ok(());
+    }
+    let top = u32::from(num_grays - 1);
+    for &sample in bytes {
+        if u16::from(sample) >= num_grays {
+            return Err(Error::InvalidFont);
+        }
+        out.push((u32::from(sample) * 255 / top) as u8);
+    }
+    Ok(())
+}
+
+/// Copy tight rows from physical storage held in a slice. Negative
+/// pitch stores the bottom logical row first, so logical row `r` sits
+/// at physical row `height - 1 - r`. Stepping by the signed pitch from
+/// the buffer start would read before the buffer.
+#[cfg(test)]
 fn unpack_gray(
     physical: &[u8],
     width: u32,
@@ -724,41 +733,71 @@ fn unpack_gray(
     if width == 0 || height == 0 || !(2..=256).contains(&num_grays) {
         return Err(Error::InvalidFont);
     }
-    // Widen before negating. A 32 bit pitch cannot overflow i64 here.
-    let pitch = i64::from(pitch);
-    let stride = usize::try_from(pitch.checked_abs().ok_or(Error::InvalidFont)?)
-        .map_err(|_| Error::InvalidFont)?;
-    if pitch == 0 || stride < width as usize {
+    let (pitch, stride) = checked_stride(pitch, width)?;
+    if physical.len() < row_span(width, height, stride)? {
         return Err(Error::InvalidFont);
     }
-    let span = (height as usize - 1)
-        .checked_mul(stride)
-        .and_then(|skip| skip.checked_add(width as usize))
-        .ok_or(Error::InvalidFont)?;
-    if physical.len() < span {
-        return Err(Error::InvalidFont);
-    }
-    let count = (width as usize)
-        .checked_mul(height as usize)
-        .ok_or(Error::InvalidFont)?;
     let mut gray: Vec<u8> = Vec::new();
-    gray.try_reserve_exact(count)
-        .map_err(|_| Error::OutOfMemory)?;
+    gray.try_reserve_exact(
+        (width as usize)
+            .checked_mul(height as usize)
+            .ok_or(Error::InvalidFont)?,
+    )
+    .map_err(|_| Error::OutOfMemory)?;
     for row in 0..height as usize {
-        let physical_row = if pitch < 0 {
-            height as usize - 1 - row
-        } else {
-            row
-        };
-        let start = physical_row.checked_mul(stride).ok_or(Error::InvalidFont)?;
+        let start = physical_row(row, height, pitch)
+            .checked_mul(stride)
+            .ok_or(Error::InvalidFont)?;
         let end = start
             .checked_add(width as usize)
             .ok_or(Error::InvalidFont)?;
         let bytes = physical.get(start..end).ok_or(Error::InvalidFont)?;
-        if bytes.iter().any(|&b| u16::from(b) >= num_grays) {
-            return Err(Error::InvalidFont);
-        }
-        gray.extend_from_slice(bytes);
+        push_row(&mut gray, bytes, num_grays)?;
+    }
+    Ok(gray)
+}
+
+/// Same copy from a raw FreeType buffer. Only the live `width` bytes of
+/// each row become a slice. Padding bytes may be uninitialized, so no
+/// slice ever covers the full span.
+///
+/// # Safety
+/// `buffer` must stay valid for the checked span for the call. FreeType
+/// glyph slots meet this until the next load on the face.
+unsafe fn unpack_gray_ptr(
+    buffer: *const u8,
+    width: u32,
+    height: u32,
+    pitch: i32,
+    num_grays: u16,
+) -> DrawResult<Vec<u8>> {
+    if width == 0 || height == 0 || !(2..=256).contains(&num_grays) {
+        return Err(Error::InvalidFont);
+    }
+    let (pitch, stride) = checked_stride(pitch, width)?;
+    // One span calculation bounds every row offset below.
+    let span = row_span(width, height, stride)?;
+    if isize::try_from(span).is_err() {
+        return Err(Error::InvalidFont);
+    }
+    let mut gray: Vec<u8> = Vec::new();
+    gray.try_reserve_exact(
+        (width as usize)
+            .checked_mul(height as usize)
+            .ok_or(Error::InvalidFont)?,
+    )
+    .map_err(|_| Error::OutOfMemory)?;
+    for row in 0..height as usize {
+        let start = physical_row(row, height, pitch)
+            .checked_mul(stride)
+            .ok_or(Error::InvalidFont)?;
+        // SAFETY: `start` is below the checked span, and the buffer is
+        // valid for that span by the caller contract. The first `width`
+        // bytes at that offset are live pixels.
+        let src = unsafe { buffer.add(start) };
+        // SAFETY: same contract. Only live pixels are sliced here.
+        let bytes = unsafe { std::slice::from_raw_parts(src, width as usize) };
+        push_row(&mut gray, bytes, num_grays)?;
     }
     Ok(gray)
 }
@@ -772,23 +811,29 @@ struct PackedAtlas {
     positions: Vec<(u32, u32)>,
 }
 
+fn cell_size(glyph: &StagedGlyph) -> (u32, u32) {
+    if glyph.width == 0 {
+        (0, 0)
+    } else {
+        (
+            glyph.width + 2 * GLYPH_MARGIN,
+            glyph.height + 2 * GLYPH_MARGIN,
+        )
+    }
+}
+
 fn pack(staged: &[StagedGlyph]) -> DrawResult<PackedAtlas> {
-    let cells: Vec<(u32, u32)> = staged
-        .iter()
-        .map(|g| {
-            if g.width == 0 {
-                (0, 0)
-            } else {
-                (g.width + 2 * GLYPH_MARGIN, g.height + 2 * GLYPH_MARGIN)
-            }
-        })
-        .collect();
-    let widest = cells.iter().map(|&(w, _)| w).max().unwrap_or(0);
+    let widest = staged.iter().map(|g| cell_size(g).0).max().unwrap_or(0);
+    let mut positions: Vec<(u32, u32)> = Vec::new();
+    positions
+        .try_reserve_exact(staged.len())
+        .map_err(|_| Error::OutOfMemory)?;
     if widest == 0 {
+        positions.resize(staged.len(), (0, 0));
         return Ok(PackedAtlas {
             width: 1,
             height: 1,
-            positions: vec![(0, 0); staged.len()],
+            positions,
         });
     }
     if widest > MAX_ATLAS_DIMENSION {
@@ -801,13 +846,11 @@ fn pack(staged: &[StagedGlyph]) -> DrawResult<PackedAtlas> {
         if width > MAX_ATLAS_DIMENSION {
             return Err(Error::InvalidFont);
         }
-        let mut positions: Vec<(u32, u32)> = Vec::new();
-        positions
-            .try_reserve_exact(cells.len())
-            .map_err(|_| Error::OutOfMemory)?;
+        positions.clear();
         let (mut x, mut y, mut row_height) = (0u32, 0u32, 0u32);
         let mut fits = true;
-        for &(cell_w, cell_h) in &cells {
+        for glyph in staged {
+            let (cell_w, cell_h) = cell_size(glyph);
             if cell_w == 0 {
                 positions.push((0, 0));
                 continue;
@@ -1070,9 +1113,29 @@ mod tests {
     }
 
     fn charset() -> Vec<char> {
-        let mut chars: Vec<char> = (32u8..127).map(char::from).collect();
+        let mut chars: Vec<char> = Vec::new();
+        chars.try_reserve_exact(120).expect("test charset reserve");
+        chars.extend((32u8..127).map(char::from));
         chars.extend("ÁÉÍÓÚÂÊÔÃÕÇáéíóúâêôãõç€".chars());
         chars
+    }
+
+    fn proportional_font() -> Option<PathBuf> {
+        for candidate in [
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
+        ] {
+            let path = PathBuf::from(candidate);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        None
     }
 
     fn load_font() -> Option<VectorFont> {
@@ -1123,20 +1186,24 @@ mod tests {
         // Kerning narrows AV below the sum of the two advances.
         let plain = font.glyph('A').unwrap().advance + font.glyph('V').unwrap().advance;
         assert!(size.width <= plain + 0.01, "{size:?} vs {plain}");
-        // At least one common pair must come in under the sum of its
-        // advances. Which pair carries kerning varies by font.
-        let kerned = [
-            "AV", "VA", "To", "Ta", "Te", "Yo", "Ya", "Ay", "Ty", "Vy", "WA", "We", "L.", "f.",
-            "W.", "r.", "A.", "e.", "o.",
-        ]
-        .iter()
-        .any(|pair| {
-            let mut chars = pair.chars();
-            let sum = font.glyph(chars.next().unwrap()).unwrap().advance
-                + font.glyph(chars.next().unwrap()).unwrap().advance;
-            font.measure(pair).unwrap().width < sum - 0.01
-        });
-        assert!(kerned, "no kerning found in candidate pairs");
+        // Kerning needs a proportional font with pair data. Monospaced
+        // fixtures such as DejaVuSansMono carry none, so this assertion
+        // only runs against a known proportional system font.
+        if let Some(path) = proportional_font() {
+            let kern_font = VectorFont::load(&path, 32, &charset(), Some('?')).unwrap();
+            let kerned = [
+                "AV", "VA", "To", "Ta", "Te", "Yo", "Ya", "Ay", "Ty", "Vy", "WA", "We", "L.", "f.",
+                "W.", "r.", "A.", "e.", "o.",
+            ]
+            .iter()
+            .any(|pair| {
+                let mut chars = pair.chars();
+                let sum = kern_font.glyph(chars.next().unwrap()).unwrap().advance
+                    + kern_font.glyph(chars.next().unwrap()).unwrap().advance;
+                kern_font.measure(pair).unwrap().width < sum - 0.01
+            });
+            assert!(kerned, "no kerning found in candidate pairs");
+        }
         let two_lines = font.measure("A\nV").unwrap();
         assert_eq!(two_lines.height, font.line_height() * 2.);
         assert_eq!(font.measure("").unwrap().width, 0.);
@@ -1269,6 +1336,48 @@ mod tests {
         assert!(unpack_gray(&up, 2, 3, -3, 4).is_err());
         assert!(unpack_gray(&up, 2, 3, -3, 0).is_err());
         assert!(unpack_gray(&up, 2, 3, -3, 257).is_err());
+        // Samples below 256 grey levels scale to the full 0..255 range.
+        assert_eq!(
+            unpack_gray(&[0, 1, 2, 3], 2, 2, 2, 4).unwrap(),
+            vec![0, 85, 170, 255]
+        );
+        assert_eq!(unpack_gray(&[0, 3], 2, 1, -2, 4).unwrap(), vec![0, 255]);
+    }
+
+    #[test]
+    fn measured_size_does_not_depend_on_origin_rounding() {
+        let Some(font) = load_font() else { return };
+        let near = font
+            .draw(
+                &mut TexturedBatch::default(),
+                dummy_texture(),
+                "AV\nA x",
+                0.,
+                0.,
+                [255; 4],
+            )
+            .unwrap();
+        let far = font
+            .draw(
+                &mut TexturedBatch::default(),
+                dummy_texture(),
+                "AV\nA x",
+                1_000_000_000.,
+                -1_000_000_000.,
+                [255; 4],
+            )
+            .unwrap();
+        assert_eq!(near, far);
+        let at_origin: Vec<_> = font.placements("AV", 0., 0.).collect();
+        let at_far: Vec<_> = font.placements("AV", 100_000., -50_000.).collect();
+        for (a, b) in at_origin.iter().zip(&at_far) {
+            let a = a.as_ref().unwrap();
+            let b = b.as_ref().unwrap();
+            assert!((b.dst.origin.x - 100_000. - a.dst.origin.x).abs() < 0.01);
+            assert!((b.dst.origin.y + 50_000. - a.dst.origin.y).abs() < 0.01);
+            assert_eq!(a.dst.size, b.dst.size);
+            assert_eq!(a.uv, b.uv);
+        }
     }
 
     #[test]
