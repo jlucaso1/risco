@@ -41,7 +41,7 @@ jobs:
       RUSTUP_TOOLCHAIN: '1.100.1'
       CARGO_INCREMENTAL: '0'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       # The Forge installer also installs the exact toolchain its
@@ -83,7 +83,7 @@ jobs:
       # restored by a later run.
       - name: Restore the Forge store
         id: forge-store
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ~/.forge/store
           key: forge-store-${{ env.FORGE_VERSION }}-${{ env.FORGE_TOOLCHAIN }}-${{ matrix.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'tools/ci.sh', '.github/workflows/ci.yml') }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -97,7 +97,7 @@ jobs:
         run: forge store gc --max-size 1G
       - name: Save the Forge store
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ~/.forge/store
           key: ${{ steps.forge-store.outputs.cache-primary-key }}
