@@ -867,3 +867,66 @@ fn font_coverage_matches_the_rgba_reference() -> DrawResult {
         gpu.destroy_texture(reference_texture)
     })
 }
+
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn texture_churn_keeps_stale_handles_invalid() -> DrawResult {
+    use crate::{Image, Texture};
+    Connection::with_window(c"Texture churn", [320, 240], |window| {
+        let mut gpu = Gpu::open(window)?;
+        let image = Image::new(1, 1, &[0, 255, 0, 255])?;
+        let mut live: Vec<Texture> = Vec::new();
+        for _ in 0..64 {
+            live.push(gpu.create_texture(&image)?);
+        }
+        for (index, texture) in live.iter().enumerate() {
+            assert_eq!(texture.slot(), index as u32);
+            assert_eq!(texture.generation(), 0);
+        }
+        // Destroy in reverse creation order. Recreation scans from
+        // slot zero, so renewed handles take the same indices in
+        // ascending order, each with generation one higher.
+        for texture in live.iter().rev() {
+            gpu.destroy_texture(*texture)?;
+        }
+        // A failed creation must not consume a free slot or install
+        // anything. The next valid creation still works.
+        let wide = Image::new(1 << 20, 1, &vec![0; (1 << 20) * 4])?;
+        assert_eq!(gpu.create_texture(&wide), Err(crate::Error::InvalidImage));
+        let mut renewed: Vec<Texture> = Vec::new();
+        for _ in 0..64 {
+            renewed.push(gpu.create_texture(&image)?);
+        }
+        for (index, texture) in renewed.iter().enumerate() {
+            assert_eq!(texture.slot(), index as u32);
+            assert_eq!(texture.generation(), 1);
+        }
+        for stale in &live {
+            assert_eq!(
+                gpu.update_texture(*stale, &image),
+                Err(crate::Error::InvalidTexture),
+                "stale handle {stale:?} after slot reuse"
+            );
+        }
+        for texture in &renewed {
+            gpu.update_texture(*texture, &image)?;
+        }
+        let shown = render_texture(&mut gpu, window, renewed[renewed.len() - 1])?;
+        assert!(close_texel(texel(&shown, window, 0, 0), [0, 255, 0]));
+        // Rewind and refill the tail slot to the same length. The new
+        // handle keeps the index with the next generation, and handles
+        // from both previous generations stay invalid.
+        let tail_old = renewed[renewed.len() - 1];
+        gpu.destroy_texture(tail_old)?;
+        let tail_new = gpu.create_texture(&image)?;
+        assert_eq!(tail_new.slot(), tail_old.slot());
+        assert_eq!(tail_new.generation(), tail_old.generation() + 1);
+        for stale in [tail_old, live[live.len() - 1]] {
+            assert_eq!(
+                gpu.update_texture(stale, &image),
+                Err(crate::Error::InvalidTexture)
+            );
+        }
+        gpu.update_texture(tail_new, &image)
+    })
+}
