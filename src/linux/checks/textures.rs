@@ -629,49 +629,238 @@ fn partial_texture_updates_upload_only_the_dirty_rect() -> DrawResult {
 #[cfg(feature = "vector-font")]
 #[test]
 #[ignore = "requires a Wayland compositor, a system font and GPU readback"]
-fn clipped_glyph_matches_atlas_coverage() -> DrawResult {
-    use crate::{Camera, Composition, Layer, Point, Rect, TexturedBatch, VectorFont};
+fn font_coverage_matches_the_rgba_reference() -> DrawResult {
+    use crate::{Batch, Camera, Composition, Image, Layer, Point, Rect, TexturedBatch, VectorFont};
     let path = crate::vector_font::system_font().expect("install DejaVu Sans for the glyph check");
-    let font = VectorFont::load(&path, 32, &['A'], None)?;
-    let atlas = font.image();
-    let glyph = font.placements("A", 16., 8.).next().unwrap()?;
-    let u = (glyph.uv[0] * atlas.width() as f32).round() as usize;
-    let v = (glyph.uv[1] * atlas.height() as f32).round() as usize;
-    Connection::with_window(c"Glyph coverage", [128, 96], |window| {
+    let mut charset: Vec<char> = (32u8..127).map(char::from).collect();
+    charset.extend("ÁÉÍÓÚÂÊÔÃÕÇáéíóúâêôãõç€".chars());
+    let font = VectorFont::load(&path, 32, &charset, Some('?'))?;
+    let coverage = font.coverage();
+    let (atlas_w, atlas_h) = (coverage.width(), coverage.height());
+    let texels = (atlas_w * atlas_h) as usize;
+    assert_eq!(coverage.pixels().len(), texels);
+    // The RGBA reference this test compares against. Building it here
+    // expands the same coverage the way the old atlas path did.
+    let mut rgba = Vec::with_capacity(texels * 4);
+    for &value in coverage.pixels() {
+        rgba.extend_from_slice(&[255, 255, 255, value]);
+    }
+    let reference = Image::from_vec(atlas_w, atlas_h, rgba)?;
+    Connection::with_window(c"Glyph coverage", [800, 520], |window| {
         let mut gpu = Gpu::open(window)?;
-        let texture = gpu.create_texture(atlas)?;
-        let mut batch = TexturedBatch::default();
-        let cut = glyph.dst.origin.x as usize + glyph.dst.size.width as usize / 2;
-        batch
-            .canvas()
-            .clipped(Rect::new(cut as f32, 0., 128., 96.))
-            .translated(16., 8.)
-            .draw_text(&font, texture, "A", Point { x: 0., y: 0. }, [255; 4])?;
-        window.request_frame()?;
-        let pixels = gpu.render_pixels(&Composition {
-            clear: [0, 0, 0, 255],
-            camera: Camera::default(),
-            layers: [Layer::TexturedFlat(&batch)],
-        })?;
-        let [w, h] = window.size().map(|n| n as usize);
-        let mut partial = false;
-        for row in 0..glyph.dst.size.height as usize {
-            for col in 0..glyph.dst.size.width as usize {
-                let x = glyph.dst.origin.x as usize + col;
-                let y = glyph.dst.origin.y as usize + row;
-                let a = atlas.pixels()[((v + row) * atlas.width() as usize + u + col) * 4 + 3];
-                let expected = if x < cut { 0 } else { a };
-                partial |= expected > 0 && expected < 255;
-                let at = ((h - 1 - y) * w + x) * 4;
-                assert!(
-                    pixels[at..at + 3].iter().all(|c| c.abs_diff(expected) <= 1),
-                    "at {x},{y} got {:?} expected {expected}",
-                    &pixels[at..at + 3]
-                );
-            }
+        let [w, h] = window.size();
+        assert!(
+            w >= 800 && h >= 520,
+            "window {w}x{h} too small for the grid"
+        );
+        // Evidence pass over several sizes. Each font texture uploads
+        // one byte per texel and frees its slot again.
+        for size in [16u32, 24, 48, 64] {
+            let sized = VectorFont::load(&path, size, &charset, Some('?'))?;
+            super::take_texture_upload_stats();
+            #[cfg(feature = "vulkan")]
+            let size_before: u64 = super::requested_by_heap().iter().sum();
+            let sized_texture = gpu.create_font_texture(sized.coverage())?;
+            let (_, sized_uploaded) = super::take_texture_upload_stats();
+            #[cfg(feature = "vulkan")]
+            eprintln!(
+                "FONT_GPU_SIZE backend=vulkan px={size} dims={}x{} upload={sized_uploaded} requested_delta={}",
+                sized.coverage().width(),
+                sized.coverage().height(),
+                super::requested_by_heap().iter().sum::<u64>() - size_before
+            );
+            #[cfg(not(feature = "vulkan"))]
+            eprintln!(
+                "FONT_GPU_SIZE backend=gl px={size} dims={}x{} upload={sized_uploaded}",
+                sized.coverage().width(),
+                sized.coverage().height()
+            );
+            gpu.destroy_texture(sized_texture)?;
         }
-        assert!(partial);
-        assert!(matches!(window.wait()?, Event::Redraw { .. }));
-        Ok(())
+        // A coverage slot uploads one byte per texel on the supported
+        // single channel path and accepts no regular image update.
+        super::take_texture_upload_stats();
+        #[cfg(feature = "vulkan")]
+        let requested_before: u64 = super::requested_by_heap().iter().sum();
+        let font_texture = gpu.create_font_texture(font.coverage())?;
+        let (_, uploaded) = super::take_texture_upload_stats();
+        assert_eq!(
+            uploaded, texels,
+            "font upload bytes for {atlas_w}x{atlas_h}"
+        );
+        #[cfg(feature = "vulkan")]
+        eprintln!(
+            "FONT_GPU backend=vulkan dims={atlas_w}x{atlas_h} payload={texels} upload={uploaded} requested_delta={}",
+            super::requested_by_heap().iter().sum::<u64>() - requested_before
+        );
+        #[cfg(not(feature = "vulkan"))]
+        eprintln!(
+            "FONT_GPU backend=gl dims={atlas_w}x{atlas_h} payload={texels} upload={uploaded}"
+        );
+        let plain = Image::new(1, 1, &[255; 4])?;
+        assert_eq!(
+            gpu.update_texture(font_texture, &plain),
+            Err(crate::Error::InvalidImage),
+            "regular image update of a font slot"
+        );
+        #[cfg(feature = "vulkan")]
+        let reference_before: u64 = super::requested_by_heap().iter().sum();
+        let reference_texture = gpu.create_texture(&reference)?;
+        #[cfg(feature = "vulkan")]
+        eprintln!(
+            "FONT_GPU_REF backend=vulkan dims={atlas_w}x{atlas_h} upload={} requested_delta={}",
+            texels * 4,
+            super::requested_by_heap().iter().sum::<u64>() - reference_before
+        );
+        assert_eq!(
+            super::take_texture_upload_stats(),
+            (1, texels * 4),
+            "RGBA reference still uploads four bytes per texel"
+        );
+        // A regular RGBA texture interleaved between font chunks. A
+        // correctly shared sampling path draws it identically in both
+        // renders and leaves the surrounding font chunks untouched.
+        let striped = Image::new(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255])?;
+        let plain_texture = gpu.create_texture(&striped)?;
+        super::take_texture_upload_stats();
+        // One batch shape for both textures. A grid draws every sampled
+        // glyph once, alternating opaque and translucent tints. Below
+        // it, tinted translucent text and a clipped run cross the
+        // background split, so filtering and clipping take the same
+        // path on both textures.
+        let build = |texture: crate::Texture| -> DrawResult<TexturedBatch> {
+            let mut batch = TexturedBatch::default();
+            let cell = 48f32;
+            let cols = (w as f32 / cell) as usize;
+            let mut slot = 0usize;
+            for ch in &charset {
+                let mut text = std::iter::once(*ch).collect::<String>();
+                if text == " " {
+                    text = "?".into();
+                }
+                if let Some(placement) = font.placements(&text, 0., 0.).next() {
+                    let placement = placement?;
+                    let (cx, cy) = (
+                        (slot % cols) as f32 * cell + 8.,
+                        (slot / cols) as f32 * cell + 8.,
+                    );
+                    let dx = cx - placement.dst.origin.x;
+                    let dy = cy - placement.dst.origin.y;
+                    let dst = Rect::new(
+                        placement.dst.origin.x + dx,
+                        placement.dst.origin.y + dy,
+                        placement.dst.size.width,
+                        placement.dst.size.height,
+                    );
+                    let tint = if slot.is_multiple_of(2) {
+                        [255; 4]
+                    } else {
+                        [200, 120, 40, 128]
+                    };
+                    batch.draw_image_region(texture, dst, placement.uv, tint)?;
+                }
+                slot += 1;
+            }
+            let grid_bottom = slot.div_ceil(cols) as f32 * cell + 16.;
+            batch.draw_image(
+                plain_texture,
+                Rect::new(600., grid_bottom, 80., 32.),
+                [255; 4],
+            )?;
+            batch
+                .canvas()
+                .clipped(Rect::new(0., 0., w as f32, h as f32))
+                .draw_text(
+                    &font,
+                    texture,
+                    "Árvore, você e limão AV kern",
+                    Point {
+                        x: 16.,
+                        y: grid_bottom,
+                    },
+                    [120, 220, 180, 160],
+                )?;
+            batch.draw_image(
+                plain_texture,
+                Rect::new(600., grid_bottom + 40., 80., 32.),
+                [200, 200, 200, 128],
+            )?;
+            // A run cut through the middle of its glyphs.
+            let cut = w as f32 * 0.5;
+            batch
+                .canvas()
+                .clipped(Rect::new(cut, grid_bottom + 40., w as f32, 80.))
+                .translated(16., grid_bottom + 40.)
+                .draw_text(
+                    &font,
+                    texture,
+                    "coração ÀÉÍÓÚ",
+                    Point { x: 0., y: 0. },
+                    [240, 200, 90, 128],
+                )?;
+            Ok(batch)
+        };
+        let mut background = Batch::default();
+        background.rect(0., 0., w as f32 / 2., h as f32, [24, 48, 72, 255])?;
+        background.rect(
+            w as f32 / 2.,
+            0.,
+            w as f32 / 2.,
+            h as f32,
+            [96, 32, 16, 255],
+        )?;
+        background.retain();
+        let render = |gpu: &mut Gpu, texture: crate::Texture| -> DrawResult<Vec<u8>> {
+            let batch = build(texture)?;
+            window.request_frame()?;
+            let pixels = gpu.render_pixels(&Composition {
+                clear: [9, 16, 33, 255],
+                camera: Camera::default(),
+                layers: [
+                    Layer::Flat(&background),
+                    Layer::TexturedFlat(&batch),
+                    Layer::Empty,
+                ],
+            })?;
+            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            Ok(pixels)
+        };
+        let from_rgba = render(&mut gpu, reference_texture)?;
+        let from_coverage = render(&mut gpu, font_texture)?;
+        assert_eq!(from_coverage.len(), from_rgba.len());
+        let mismatch = from_coverage
+            .iter()
+            .zip(&from_rgba)
+            .position(|(a, b)| a != b);
+        assert_eq!(
+            mismatch, None,
+            "first differing RGBA byte in coverage and reference draws"
+        );
+        // Destroying the font slot frees it for a regular texture. The
+        // old handle stays invalid on update and on draw, and the new
+        // texture on the reused slot has its own handle.
+        gpu.destroy_texture(font_texture)?;
+        let reused = gpu.create_texture(&plain)?;
+        assert_eq!(
+            gpu.update_texture(font_texture, &plain),
+            Err(crate::Error::InvalidTexture),
+            "stale font handle after reuse"
+        );
+        gpu.update_texture(reused, &plain)?;
+        let stale = build(font_texture)?;
+        window.request_frame()?;
+        assert_eq!(
+            gpu.render_pixels(&Composition {
+                clear: [0; 4],
+                camera: Camera::default(),
+                layers: [Layer::TexturedFlat(&stale), Layer::Empty, Layer::Empty],
+            })
+            .map(|_| ()),
+            Err(crate::Error::InvalidTexture),
+            "stale font handle still draws"
+        );
+        gpu.destroy_texture(reused)?;
+        gpu.destroy_texture(plain_texture)?;
+        gpu.destroy_texture(reference_texture)
     })
 }

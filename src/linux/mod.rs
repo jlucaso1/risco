@@ -231,12 +231,25 @@ impl<const N: usize> Renderer<'_, N> {
         self.latch_loss(result)
     }
 
+    /// Upload an immutable coverage atlas. Sampling yields white RGB
+    /// and glyph coverage in alpha. Hardware without single-channel
+    /// filtering gets an RGBA copy. Destroy the handle with
+    /// [`Renderer::destroy_texture`] when the font is no longer needed.
+    #[cfg(all(feature = "textures", feature = "vector-font"))]
+    pub fn create_font_texture(&mut self, font: &crate::VectorFont) -> DrawResult<crate::Texture> {
+        self.check()?;
+        let result = self.gpu.create_font_texture(font.coverage());
+        self.latch_loss(result)
+    }
+
     /// Re-upload an image into its texture when its revision changed since
     /// the last upload. An unchanged revision is a no-op and allocates
     /// nothing. Edits made through `Image::write_rect` or `Image::edit_rect`
     /// upload only their bounding rectangle when this texture's history
     /// still covers them, and the whole image otherwise. The image must be
-    /// the one the texture was created from.
+    /// the one the texture was created from. A font texture created by
+    /// `Renderer::create_font_texture` has no image source and rejects
+    /// every update here with `Error::InvalidImage`.
     #[cfg(feature = "textures")]
     pub fn update_texture(&mut self, texture: crate::Texture, image: &crate::Image) -> DrawResult {
         self.check()?;

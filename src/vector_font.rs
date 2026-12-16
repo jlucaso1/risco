@@ -1,6 +1,6 @@
 #![deny(missing_docs)]
 
-use crate::{DrawResult, Error, Image, Rect, Size, Texture, TexturedBatch};
+use crate::{DrawResult, Error, Rect, Size, Texture, TexturedBatch};
 use std::{
     ffi::CString,
     iter::Peekable,
@@ -74,14 +74,59 @@ pub struct GlyphPlacement {
     pub uv: [f32; 4],
 }
 
-/// A scalable font rasterized into a packed RGBA atlas. Load a second
-/// font for a second size.
+/// Packed single-channel glyph coverage for one [`VectorFont`]. One
+/// byte per texel holds the coverage FreeType rasterized, with the
+/// first row at the top. Empty texels and the one pixel margin around
+/// each glyph are zero. Upload it with
+/// `Renderer::create_font_texture`, which samples it as white with
+/// coverage in alpha. The font owns the only copy.
+pub struct FontCoverage {
+    width: u32,
+    height: u32,
+    pixels: Box<[u8]>,
+}
+
+impl FontCoverage {
+    /// Atlas width in texels.
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Atlas height in texels.
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Coverage bytes in row order, top row first. The length is
+    /// `width * height`, one byte per texel.
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+}
+
+/// Expand coverage bytes to the white RGBA shape the backends fall
+/// back to when a device cannot sample a single channel texture with
+/// linear filtering. Callers build it per upload. Nothing stores it.
+pub(crate) fn coverage_to_rgba(coverage: &[u8]) -> DrawResult<Vec<u8>> {
+    let bytes = coverage.len().checked_mul(4).ok_or(Error::InvalidFont)?;
+    let mut rgba: Vec<u8> = Vec::new();
+    rgba.try_reserve_exact(bytes)
+        .map_err(|_| Error::OutOfMemory)?;
+    for &value in coverage {
+        rgba.extend_from_slice(&[255, 255, 255, value]);
+    }
+    debug_assert_eq!(rgba.len(), bytes);
+    Ok(rgba)
+}
+
+/// A scalable font rasterized into a packed coverage atlas. Load a
+/// second font for a second size.
 ///
 /// The FreeType face stays open for on-demand kerning queries. The font
 /// is neither `Send` nor `Sync`. Load, measure, place and draw run on
 /// the creating thread. Face and library close with the font.
 pub struct VectorFont {
-    image: Image,
+    coverage: FontCoverage,
     glyphs: Vec<GlyphRecord>,
     // Drop order follows declaration order. The face must close before
     // the library it borrows.
@@ -109,8 +154,8 @@ impl VectorFont {
     /// and drawing a missing character fail with [`Error::InvalidFont`].
     ///
     /// The atlas side never passes 4096 pixels, and each glyph keeps a
-    /// one pixel transparent margin so linear filtering at the quad edge
-    /// cannot pull colour from the neighbouring glyph. Fails with
+    /// one pixel zero margin so linear filtering at the quad edge
+    /// cannot pull coverage from the neighbouring glyph. Fails with
     /// [`Error::InvalidFont`] for a missing or unreadable file, a font
     /// FreeType cannot rasterize to grey coverage, or any size outside
     /// the limits above. FreeType keeps the font stream open and may
@@ -196,39 +241,44 @@ impl VectorFont {
         let packed = pack(&staged)?;
         let (atlas_width, atlas_height, positions) =
             (packed.width, packed.height, &packed.positions);
-        let mut pixels: Vec<u8> = Vec::new();
         let texels = (atlas_width as usize)
             .checked_mul(atlas_height as usize)
             .ok_or(Error::InvalidFont)?;
-        let bytes = texels.checked_mul(4).ok_or(Error::InvalidFont)?;
+        let mut pixels: Vec<u8> = Vec::new();
         pixels
-            .try_reserve_exact(bytes)
+            .try_reserve_exact(texels)
             .map_err(|_| Error::OutOfMemory)?;
-        // White at zero alpha from the start. Transparent black would
-        // darken glyph edges under linear filtering.
-        for _ in 0..texels {
-            pixels.extend_from_slice(&[255, 255, 255, 0]);
-        }
-        debug_assert_eq!(pixels.len(), bytes);
+        // Zero from the start. The margin around each glyph stays
+        // zero, so filtering at a glyph edge samples no coverage from
+        // outside the glyph.
+        pixels.resize(texels, 0);
         for (glyph, &(cell_x, cell_y)) in staged.iter().zip(positions.iter()) {
             if glyph.width == 0 {
                 continue;
             }
+            let width = glyph.width as usize;
             for row in 0..glyph.height as usize {
                 let dst_row = (cell_y + GLYPH_MARGIN) as usize + row;
                 let dst_col = (cell_x + GLYPH_MARGIN) as usize;
-                let start = (dst_row * atlas_width as usize + dst_col) * 4;
-                for (col, &coverage) in glyph.gray[row * glyph.width as usize..]
-                    [..glyph.width as usize]
-                    .iter()
-                    .enumerate()
-                {
-                    let at = start + col * 4;
-                    pixels[at..at + 4].copy_from_slice(&[255, 255, 255, coverage]);
-                }
+                let start = dst_row
+                    .checked_mul(atlas_width as usize)
+                    .and_then(|skip| skip.checked_add(dst_col))
+                    .ok_or(Error::InvalidFont)?;
+                let gray = glyph
+                    .gray
+                    .get(row * width..row * width + width)
+                    .ok_or(Error::InvalidFont)?;
+                let dst = pixels
+                    .get_mut(start..start + width)
+                    .ok_or(Error::InvalidFont)?;
+                dst.copy_from_slice(gray);
             }
         }
-        let image = Image::from_vec(atlas_width, atlas_height, pixels)?;
+        let coverage = FontCoverage {
+            width: atlas_width,
+            height: atlas_height,
+            pixels: pixels.into_boxed_slice(),
+        };
 
         let mut glyphs: Vec<GlyphRecord> = Vec::new();
         glyphs
@@ -252,7 +302,7 @@ impl VectorFont {
         }
 
         Ok(Self {
-            image,
+            coverage,
             glyphs,
             face,
             _library: library,
@@ -267,10 +317,11 @@ impl VectorFont {
         })
     }
 
-    /// The packed atlas. Hand it to the renderer once with
-    /// `create_texture`. It stays the same for the life of the font.
-    pub fn image(&self) -> &Image {
-        &self.image
+    /// The packed coverage atlas. Hand the font to the renderer once
+    /// with `create_font_texture`. It stays the same for the life of
+    /// the font.
+    pub fn coverage(&self) -> &FontCoverage {
+        &self.coverage
     }
 
     /// Atlas pixel size passed to [`VectorFont::load`].
@@ -337,8 +388,9 @@ impl VectorFont {
     }
 
     /// Draw `text` with its first line top at (`x`, `y`) and return its
-    /// measured size. The atlas stores glyph coverage in the alpha channel.
-    /// The tint supplies the color and scales that coverage.
+    /// measured size. The atlas stores glyph coverage in one channel,
+    /// sampled as white with coverage in alpha. The tint supplies the
+    /// color and scales that coverage.
     ///
     /// Reserves every quad before writing any. Failure leaves the batch
     /// intact. Repeated draws allocate nothing after the reservation.
@@ -800,9 +852,11 @@ unsafe fn unpack_gray_ptr(
     Ok(gray)
 }
 
-/// Shelf pack. Glyphs keep charset order, which keeps the atlas stable
-/// between runs of the same inputs. Returns the atlas size and one cell
-/// origin per staged glyph.
+/// Shelf pack over the power-of-two widths that fit the widest cell,
+/// keeping the smallest area, then the squarest shape. Glyphs keep
+/// charset order, which keeps the atlas stable between runs of the
+/// same inputs. Returns the atlas size and one cell origin per staged
+/// glyph.
 struct PackedAtlas {
     width: u32,
     height: u32,
@@ -818,6 +872,30 @@ fn cell_size(glyph: &StagedGlyph) -> (u32, u32) {
             glyph.height + 2 * GLYPH_MARGIN,
         )
     }
+}
+
+/// Shelf height at `width`, or None when it passes `cap` or a checked
+/// sum overflows. Used height never shrinks, so passing the cap ends
+/// the trial early.
+fn shelf_height(staged: &[StagedGlyph], width: u32, cap: u32) -> Option<u32> {
+    let (mut x, mut y, mut row_height) = (0u32, 0u32, 0u32);
+    for glyph in staged {
+        let (cell_w, cell_h) = cell_size(glyph);
+        if cell_w == 0 {
+            continue;
+        }
+        if x > 0 && x.checked_add(cell_w)? > width {
+            y = y.checked_add(row_height)?;
+            x = 0;
+            row_height = 0;
+        }
+        x = x.checked_add(cell_w)?;
+        row_height = row_height.max(cell_h);
+        if y.checked_add(row_height)? > cap {
+            return None;
+        }
+    }
+    y.checked_add(row_height)
 }
 
 fn pack(staged: &[StagedGlyph]) -> DrawResult<PackedAtlas> {
@@ -837,45 +915,63 @@ fn pack(staged: &[StagedGlyph]) -> DrawResult<PackedAtlas> {
     if widest > MAX_ATLAS_DIMENSION {
         return Err(Error::InvalidFont);
     }
-    let mut width = widest
-        .checked_next_power_of_two()
-        .ok_or(Error::InvalidFont)?;
-    loop {
-        if width > MAX_ATLAS_DIMENSION {
-            return Err(Error::InvalidFont);
-        }
-        positions.clear();
-        let (mut x, mut y, mut row_height) = (0u32, 0u32, 0u32);
-        let mut fits = true;
-        for glyph in staged {
-            let (cell_w, cell_h) = cell_size(glyph);
-            if cell_w == 0 {
-                positions.push((0, 0));
-                continue;
+    // Try the powers of two that can hold the widest cell, at most
+    // twelve widths, and keep the smallest area. Ties prefer the
+    // squarer atlas, then the narrower one. Shelf height is not
+    // monotone in width, so no bound from other widths is trusted.
+    // The trials allocate nothing and stop at the atlas height cap.
+    let mut best: Option<(u64, u32, u32, u32)> = None;
+    let mut width = widest.next_power_of_two();
+    while width <= MAX_ATLAS_DIMENSION {
+        if let Some(height) = shelf_height(staged, width, MAX_ATLAS_DIMENSION)
+            && height > 0
+        {
+            let area = u64::from(width) * u64::from(height);
+            let score = (area, width.abs_diff(height), width, height);
+            if best.is_none_or(|current| score < current) {
+                best = Some(score);
             }
-            if x > 0 && x + cell_w > width {
+        }
+        match width.checked_mul(2) {
+            Some(next) => width = next,
+            None => break,
+        }
+    }
+    let (_, _, width, height) = best.ok_or(Error::InvalidFont)?;
+    // Place once at the winning width. Every coordinate is checked
+    // against the atlas before it is recorded.
+    let (mut x, mut y, mut row_height) = (0u32, 0u32, 0u32);
+    for glyph in staged {
+        let (cell_w, cell_h) = cell_size(glyph);
+        if cell_w == 0 {
+            positions.push((0, 0));
+            continue;
+        }
+        if x > 0 {
+            let end = x.checked_add(cell_w).ok_or(Error::InvalidFont)?;
+            if end > width {
                 x = 0;
-                y += row_height;
+                y = y.checked_add(row_height).ok_or(Error::InvalidFont)?;
                 row_height = 0;
             }
-            if y + cell_h > MAX_ATLAS_DIMENSION {
-                fits = false;
-                break;
-            }
-            positions.push((x, y));
-            x += cell_w;
-            row_height = row_height.max(cell_h);
         }
-        if fits {
-            let height = (y + row_height).max(1);
-            return Ok(PackedAtlas {
-                width,
-                height,
-                positions,
-            });
+        let right = x.checked_add(cell_w).ok_or(Error::InvalidFont)?;
+        let bottom = y.checked_add(cell_h).ok_or(Error::InvalidFont)?;
+        if right > width || bottom > MAX_ATLAS_DIMENSION {
+            return Err(Error::InvalidFont);
         }
-        width = width.checked_mul(2).ok_or(Error::InvalidFont)?;
+        positions.push((x, y));
+        x = right;
+        row_height = row_height.max(cell_h);
     }
+    if y.checked_add(row_height).ok_or(Error::InvalidFont)? != height {
+        return Err(Error::InvalidFont);
+    }
+    Ok(PackedAtlas {
+        width,
+        height,
+        positions,
+    })
 }
 
 // FreeType declarations. Only the fields read here are named. The structs
@@ -1148,35 +1244,150 @@ mod tests {
     }
 
     #[test]
-    fn atlas_builds_with_metrics_and_rgba_coverage() {
+    fn atlas_builds_with_metrics_and_single_channel_coverage() {
         let Some(font) = load_font() else { return };
         assert_eq!(font.pixel_size(), 32);
         assert!(font.line_height() > 0.);
         assert!(font.ascent() > 0.);
         assert!(font.len() >= charset().len().min(95));
-        let image = font.image();
-        assert!(image.width() > 0 && image.height() > 0);
+        let coverage = font.coverage();
+        assert!(coverage.width() > 0 && coverage.height() > 0);
         assert_eq!(
-            image.pixels().len(),
-            (image.width() * image.height() * 4) as usize
+            coverage.pixels().len(),
+            (coverage.width() * coverage.height()) as usize,
+            "coverage holds one byte per texel"
         );
         let a = font.glyph('A').expect("A in charset");
         assert!(a.advance > 0.);
         assert!(a.uv[2] > a.uv[0] && a.uv[3] > a.uv[1]);
-        assert!(image.pixels().iter().any(|&byte| byte != 0));
-        // Every texel is white. Empty and margin texels carry zero alpha,
-        // so filtering at a glyph edge cannot darken toward black.
+        assert!(coverage.pixels().iter().any(|&byte| byte != 0));
+        // The one pixel margin around every glyph stays zero, so linear
+        // filtering at a glyph edge cannot pull in a neighbour. The
+        // interior keeps the rasterized coverage.
+        let (x0, y0, x1, y1) = texel_rect(&a.uv, coverage.width(), coverage.height());
+        let at = |x: usize, y: usize| coverage.pixels()[y * coverage.width() as usize + x];
+        for x in x0..x1 {
+            assert_eq!(at(x, y0), 0, "top margin at x={x}");
+            assert_eq!(at(x, y1 - 1), 0, "bottom margin at x={x}");
+        }
+        for y in y0..y1 {
+            assert_eq!(at(x0, y), 0, "left margin at y={y}");
+            assert_eq!(at(x1 - 1, y), 0, "right margin at y={y}");
+        }
         assert!(
-            image
-                .pixels()
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .all(|px| px[0] == 255 && px[1] == 255 && px[2] == 255)
+            (y0 + 1..y1 - 1).any(|y| (x0 + 1..x1 - 1).any(|x| at(x, y) > 0)),
+            "glyph interior lost its coverage"
+        );
+        assert!(
+            (y0 + 1..y1 - 1).any(|y| (x0 + 1..x1 - 1).any(|x| at(x, y) == 255)),
+            "opaque glyph texels lost"
         );
         let space = font.glyph(' ').expect("space in charset");
         assert!(space.advance > 0.);
         assert_eq!(space.uv, [0., 0., 0., 0.]);
+        // Non-ASCII glyphs from the charset are in the atlas too.
+        for ch in "ÁÉÍÓÚÂÊÔÃÕÇáéíóúâêôãõç€".chars() {
+            let info = font.glyph(ch).unwrap_or_else(|| panic!("{ch} in charset"));
+            assert!(info.bitmap_size.width > 0., "{ch} has no bitmap");
+        }
+    }
+
+    fn texel_rect(uv: &[f32; 4], width: u32, height: u32) -> (usize, usize, usize, usize) {
+        (
+            (uv[0] * width as f32).round() as usize,
+            (uv[1] * height as f32).round() as usize,
+            (uv[2] * width as f32).round() as usize,
+            (uv[3] * height as f32).round() as usize,
+        )
+    }
+
+    #[test]
+    fn coverage_expansion_matches_the_rgba_reference_shape() {
+        // The fallback expansion is white with coverage in alpha. It is
+        // only built, never stored, on the single channel path.
+        assert_eq!(
+            super::coverage_to_rgba(&[0, 128, 255]).unwrap(),
+            vec![255, 255, 255, 0, 255, 255, 255, 128, 255, 255, 255, 255]
+        );
+        assert!(super::coverage_to_rgba(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pack_minimizes_area_and_keeps_cells_inside_and_disjoint() {
+        use super::{StagedGlyph, pack};
+        let glyph = |ch: char, width: u32, height: u32| StagedGlyph {
+            ch,
+            index: 1,
+            advance: 1.,
+            bearing_x: 0,
+            bearing_top: 0,
+            width,
+            height,
+            gray: vec![0; (width * height) as usize],
+        };
+        let staged = vec![
+            glyph('a', 10, 12),
+            glyph('b', 30, 5),
+            glyph('c', 0, 0),
+            glyph('d', 7, 20),
+            glyph('e', 16, 16),
+        ];
+        let packed = pack(&staged).unwrap();
+        assert_eq!(packed.positions.len(), staged.len());
+        assert!(packed.width >= 32 && packed.height >= 22);
+        assert!(packed.width <= super::MAX_ATLAS_DIMENSION);
+        assert!(packed.height <= super::MAX_ATLAS_DIMENSION);
+        // Independent brute force over the power-of-two widths that
+        // fit the widest cell must not beat the chosen area, and the
+        // chosen width is itself a power of two.
+        assert!(packed.width.is_power_of_two(), "width {}", packed.width);
+        let cells: Vec<(u32, u32)> = staged.iter().map(super::cell_size).collect();
+        let widest = cells.iter().map(|c| c.0).max().unwrap();
+        let mut best_area = u64::MAX;
+        let mut width = widest.next_power_of_two();
+        while width <= super::MAX_ATLAS_DIMENSION {
+            let (mut x, mut y, mut row) = (0u32, 0u32, 0u32);
+            for &(w, h) in &cells {
+                if w == 0 {
+                    continue;
+                }
+                if x > 0 && x + w > width {
+                    y += row;
+                    x = 0;
+                    row = 0;
+                }
+                x += w;
+                row = row.max(h);
+            }
+            let height = y + row;
+            if height <= super::MAX_ATLAS_DIMENSION && height > 0 {
+                best_area = best_area.min(u64::from(width) * u64::from(height));
+            }
+            width *= 2;
+        }
+        assert_eq!(
+            u64::from(packed.width) * u64::from(packed.height),
+            best_area,
+            "pack did not choose a minimum area power-of-two width"
+        );
+        // Every cell sits inside the atlas and no two cells overlap.
+        let mut placed: Vec<(u32, u32, u32, u32)> = Vec::new();
+        for (&(w, h), &(x, y)) in cells.iter().zip(&packed.positions) {
+            if w == 0 {
+                continue;
+            }
+            assert!(x + w <= packed.width && y + h <= packed.height);
+            for &(px, py, pw, ph) in &placed {
+                assert!(
+                    x + w <= px || px + pw <= x || y + h <= py || py + ph <= y,
+                    "cells overlap at ({x},{y})"
+                );
+            }
+            placed.push((x, y, w, h));
+        }
+        // All empty glyphs fit in a 1 by 1 atlas.
+        let empty = pack(&[glyph(' ', 0, 0)]).unwrap();
+        assert_eq!((empty.width, empty.height), (1, 1));
     }
 
     #[test]

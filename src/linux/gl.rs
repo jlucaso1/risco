@@ -169,9 +169,26 @@ const UNPACK_ALIGNMENT: u32 = 0x0cf5;
 const UNPACK_ROW_LENGTH: u32 = 0x0cf2;
 #[cfg(feature = "textures")]
 const MAX_TEXTURE_SIZE: u32 = 0x0d33;
+// Legacy alpha formats from the system gl.h. Under the default
+// GL_MODULATE environment an alpha texture keeps the primary color
+// and modulates alpha by its texel alpha, so a font tint supplies
+// the color and the texel supplies coverage. No environment state
+// changes are needed.
+#[cfg(all(feature = "textures", feature = "vector-font"))]
+const ALPHA8: i32 = 0x803c;
+#[cfg(all(feature = "textures", feature = "vector-font"))]
+const ALPHA_FORMAT: u32 = 0x1906;
+// GL errors that mean genuinely unsupported, as opposed to lost or
+// out of memory, which must surface instead of falling back.
+#[cfg(all(feature = "textures", feature = "vector-font"))]
+const GL_INVALID_ENUM: u32 = 0x0500;
+#[cfg(all(feature = "textures", feature = "vector-font"))]
+const GL_INVALID_VALUE: u32 = 0x0501;
 
 #[cfg(feature = "textures")]
 struct GlTexture {
+    // Real images take ids from 1 up, so zero marks a font slot with
+    // no image source. Updates against it fail the id check.
     generation: u32,
     image_id: u64,
     revision: u64,
@@ -503,9 +520,11 @@ impl<'a> Gpu<'a> {
         Ok(())
     }
 
+    // Find a dead slot to reuse, reserving room for a fresh one when
+    // none is free. The slot is only filled by install_texture after
+    // the upload succeeds.
     #[cfg(feature = "textures")]
-    pub(super) fn create_texture(&mut self, image: &Image) -> DrawResult<Texture> {
-        check_texture_size(image, self.max_texture)?;
+    fn free_slot(&mut self) -> DrawResult<Option<usize>> {
         let slot = self
             .textures
             .iter()
@@ -515,10 +534,17 @@ impl<'a> Gpu<'a> {
                 .try_reserve(1)
                 .map_err(|_| Error::OutOfMemory)?;
         }
+        Ok(slot)
+    }
+
+    // Generate one texture name with linear filtering and clamp to
+    // edge, leaving nothing bound.
+    #[cfg(feature = "textures")]
+    fn gen_texture(&self) -> DrawResult<u32> {
         self.make_current()?;
         let mut name = 0u32;
-        // SAFETY: The context is current on this thread, `name` outlives the
-        // call, and the image bytes stay valid through glTexImage2D.
+        // SAFETY: The context is current on this thread, `name` outlives
+        // the call, and nothing else binds between gen and delete.
         unsafe {
             glGenTextures(1, &mut name);
             if name == 0 {
@@ -531,18 +557,23 @@ impl<'a> Gpu<'a> {
             glTexParameteri(TEXTURE_2D, TEXTURE_WRAP_T, CLAMP_TO_EDGE);
             glBindTexture(TEXTURE_2D, 0);
         }
-        if let Err(error) = upload_texture(name, image) {
-            unsafe {
-                glDeleteTextures(1, &name);
-            }
-            return Err(error);
-        }
+        Ok(name)
+    }
+
+    #[cfg(feature = "textures")]
+    fn install_texture(
+        &mut self,
+        slot: Option<usize>,
+        name: u32,
+        image_id: u64,
+        revision: u64,
+    ) -> DrawResult<Texture> {
         let (index, generation) = match slot {
             Some(index) => {
                 let slot = &mut self.textures[index];
                 slot.generation += 1;
-                slot.image_id = image.id();
-                slot.revision = image.revision();
+                slot.image_id = image_id;
+                slot.revision = revision;
                 slot.name = name;
                 slot.alive = true;
                 (index, slot.generation)
@@ -550,8 +581,8 @@ impl<'a> Gpu<'a> {
             None => {
                 self.textures.push(GlTexture {
                     generation: 0,
-                    image_id: image.id(),
-                    revision: image.revision(),
+                    image_id,
+                    revision,
                     name,
                     alive: true,
                 });
@@ -563,6 +594,50 @@ impl<'a> Gpu<'a> {
             u32::try_from(index).map_err(|_| Error::CapacityOverflow)?,
             generation,
         ))
+    }
+
+    #[cfg(feature = "textures")]
+    fn delete_texture(&self, name: u32) {
+        // SAFETY: The name came from glGenTextures on this context and
+        // is deleted once, on the creation failure path.
+        unsafe {
+            glDeleteTextures(1, &name);
+        }
+    }
+
+    #[cfg(feature = "textures")]
+    pub(super) fn create_texture(&mut self, image: &Image) -> DrawResult<Texture> {
+        check_texture_size(image, self.max_texture)?;
+        let slot = self.free_slot()?;
+        let name = self.gen_texture()?;
+        if let Err(error) = upload_texture(name, image) {
+            self.delete_texture(name);
+            return Err(error);
+        }
+        self.install_texture(slot, name, image.id(), image.revision())
+    }
+
+    #[cfg(all(feature = "textures", feature = "vector-font"))]
+    pub(super) fn create_font_texture(
+        &mut self,
+        coverage: &crate::FontCoverage,
+    ) -> DrawResult<Texture> {
+        match (
+            i32::try_from(coverage.width()),
+            i32::try_from(coverage.height()),
+        ) {
+            (Ok(w), Ok(h))
+                if self.max_texture >= 1 && w <= self.max_texture && h <= self.max_texture => {}
+            _ => return Err(Error::InvalidImage),
+        }
+        let slot = self.free_slot()?;
+        let name = self.gen_texture()?;
+        if let Err(error) = upload_coverage(name, coverage) {
+            self.delete_texture(name);
+            return Err(error);
+        }
+        // Image id zero marks the slot as a font with no image source.
+        self.install_texture(slot, name, 0, 0)
     }
 
     #[cfg(feature = "textures")]
@@ -679,6 +754,75 @@ fn check_texture_size(image: &Image, max: i32) -> DrawResult {
         (Ok(w), Ok(h)) if max >= 1 && w <= max && h <= max => Ok(()),
         _ => Err(Error::InvalidImage),
     }
+}
+
+/// Upload coverage as a legacy alpha8 texture under the default
+/// GL_MODULATE environment. The compatibility profile this backend
+/// requires (fixed function vertex arrays are core to every draw
+/// here) keeps the primary color for alpha textures and modulates
+/// alpha by the texel, so the tint supplies the color. Only an
+/// invalid enum or value counts as genuinely unsupported and takes
+/// the expanded RGBA fallback. Context loss and out of memory surface
+/// at once. Every path unbinds before returning, allocation included.
+#[cfg(all(feature = "textures", feature = "vector-font"))]
+fn upload_coverage(name: u32, coverage: &crate::FontCoverage) -> DrawResult {
+    let width = coverage.width() as i32;
+    let height = coverage.height() as i32;
+    // SAFETY: The context is current on this thread and every source
+    // stays valid through its glTexImage2D call. Redefining the bound
+    // texture with the fallback upload is defined by OpenGL.
+    unsafe {
+        glBindTexture(TEXTURE_2D, name);
+        glPixelStorei(UNPACK_ALIGNMENT, 1);
+        glTexImage2D(
+            TEXTURE_2D,
+            0,
+            ALPHA8,
+            width,
+            height,
+            0,
+            ALPHA_FORMAT,
+            UNSIGNED_BYTE,
+            coverage.pixels().as_ptr().cast(),
+        );
+        let gl_error = glGetError();
+        if gl_error == 0 {
+            #[cfg(test)]
+            super::checks::texture_upload(coverage.pixels().len());
+            glBindTexture(TEXTURE_2D, 0);
+            return Ok(());
+        }
+        if gl_error != GL_INVALID_ENUM && gl_error != GL_INVALID_VALUE {
+            glBindTexture(TEXTURE_2D, 0);
+            return Err(gl_failure(gl_error));
+        }
+        let rgba = match crate::vector_font::coverage_to_rgba(coverage.pixels()) {
+            Ok(rgba) => rgba,
+            Err(error) => {
+                glBindTexture(TEXTURE_2D, 0);
+                return Err(error);
+            }
+        };
+        #[cfg(test)]
+        super::checks::texture_upload(rgba.len());
+        glTexImage2D(
+            TEXTURE_2D,
+            0,
+            RGBA8,
+            width,
+            height,
+            0,
+            RGBA,
+            UNSIGNED_BYTE,
+            rgba.as_ptr().cast(),
+        );
+        let gl_error = glGetError();
+        glBindTexture(TEXTURE_2D, 0);
+        if gl_error != 0 {
+            return Err(gl_failure(gl_error));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "textures")]

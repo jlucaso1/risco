@@ -48,7 +48,7 @@ pub use texture::{Image, ImageRect, Texture, TexturedBatch, TexturedVertex};
 #[cfg(all(target_os = "linux", feature = "vector-font"))]
 mod vector_font;
 #[cfg(all(target_os = "linux", feature = "vector-font"))]
-pub use vector_font::{GlyphPlacement, GlyphPlacements, VectorFont, VectorGlyphInfo};
+pub use vector_font::{FontCoverage, GlyphPlacement, GlyphPlacements, VectorFont, VectorGlyphInfo};
 
 #[cfg(test)]
 pub(crate) struct TestRng(u64);

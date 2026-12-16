@@ -38,10 +38,27 @@ pub(super) fn view(
     format: u32,
     aspect: u32,
 ) -> Result<vk::ImageView> {
+    view_with_components(
+        device,
+        image,
+        format,
+        aspect,
+        vk::ComponentMapping::default(),
+    )
+}
+
+pub(super) fn view_with_components(
+    device: vk::Device,
+    image: vk::Image,
+    format: u32,
+    aspect: u32,
+    components: vk::ComponentMapping,
+) -> Result<vk::ImageView> {
     let info = vk::ImageViewCreateInfo {
         image,
         format,
         view_type: vk::IMAGE_VIEW_TYPE_2D,
+        components,
         subresource_range: vk::ImageSubresourceRange {
             aspect_mask: aspect,
             level_count: 1,

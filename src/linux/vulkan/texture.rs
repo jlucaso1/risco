@@ -11,6 +11,25 @@ use crate::{Composition, DrawResult, Error, Image, ImageRect, Layer, Texture};
 const MAX_STAGING: usize = 4 * 1024 * 1024;
 use std::ptr::null;
 
+struct SlotSpec {
+    width: u32,
+    height: u32,
+    // Zero marks a font slot with no image source. Real image ids
+    // start at 1, so updates against a font slot fail the id check.
+    image_id: u64,
+    revision: u64,
+    format: u32,
+    components: vk::ComponentMapping,
+}
+
+struct UploadSpec<'a> {
+    source: &'a [u8],
+    source_width: u32,
+    bytes_per_texel: usize,
+    rect: ImageRect,
+    fresh: bool,
+}
+
 #[derive(Default)]
 pub(super) struct VkSlot {
     pub generation: u32,
@@ -166,37 +185,45 @@ impl TextureStore {
             .ok_or(Error::InvalidTexture)
     }
 
-    fn create_slot(&self, ctx: &Context, image: &Image) -> Result<VkSlot> {
-        if image.width() > self.max_dimension || image.height() > self.max_dimension {
-            return Err(Error::InvalidImage);
-        }
+    fn format_supported(&self, ctx: &Context, format: u32) -> bool {
         let mut properties = vk::PhysicalDeviceFormatProperties::default();
         unsafe {
-            vk::get_physical_device_format_properties(
-                ctx.physical,
-                vk::FORMAT_R8G8B8A8_UNORM,
-                &mut properties,
-            );
+            vk::get_physical_device_format_properties(ctx.physical, format, &mut properties);
         }
         let needed = vk::FORMAT_FEATURE_SAMPLED_IMAGE_BIT
             | vk::FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
             | vk::FORMAT_FEATURE_TRANSFER_DST_BIT;
-        if properties.optimal_tiling_features & needed != needed {
+        properties.optimal_tiling_features & needed == needed
+    }
+
+    fn create_slot(&self, ctx: &Context, spec: SlotSpec) -> Result<VkSlot> {
+        let SlotSpec {
+            width,
+            height,
+            image_id,
+            revision,
+            format,
+            components,
+        } = spec;
+        if width > self.max_dimension || height > self.max_dimension {
+            return Err(Error::InvalidImage);
+        }
+        if !self.format_supported(ctx, format) {
             return Err(Error::UnsupportedFormat);
         }
         let device = ctx.device;
         let mut slot = VkSlot {
             device,
-            image_id: image.id(),
-            revision: image.revision(),
-            width: image.width(),
-            height: image.height(),
+            image_id,
+            revision,
+            width,
+            height,
             alive: true,
             ..VkSlot::default()
         };
         let info = vk::ImageCreateInfo {
             image_type: vk::IMAGE_TYPE_2D,
-            format: vk::FORMAT_R8G8B8A8_UNORM,
+            format,
             extent: vk::Extent3D {
                 width: slot.width,
                 height: slot.height,
@@ -219,11 +246,12 @@ impl TextureStore {
                 memory::allocate(ctx, requirements, vk::MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?;
             check(vk::bind_image_memory(device, slot.image, slot.memory, 0))?;
         }
-        slot.view = memory::view(
+        slot.view = memory::view_with_components(
             device,
             slot.image,
-            vk::FORMAT_R8G8B8A8_UNORM,
+            format,
             vk::IMAGE_ASPECT_COLOR_BIT,
+            components,
         )?;
         let size = vk::DescriptorPoolSize {
             descriptor_type: vk::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -270,18 +298,36 @@ impl TextureStore {
         Ok(slot)
     }
 
-    fn upload(
-        &mut self,
-        ctx: &Context,
-        image: vk::Image,
-        source: &Image,
-        rect: ImageRect,
-        fresh: bool,
-    ) -> Result<()> {
+    fn upload(&mut self, ctx: &Context, image: vk::Image, spec: UploadSpec<'_>) -> Result<()> {
+        let UploadSpec {
+            source,
+            source_width,
+            bytes_per_texel,
+            rect,
+            fresh,
+        } = spec;
         let bytes = (rect.width as usize)
             .checked_mul(rect.height as usize)
-            .and_then(|texels| texels.checked_mul(4))
+            .and_then(|texels| texels.checked_mul(bytes_per_texel))
             .ok_or(Error::InvalidImage)?;
+        // Every offset and length the copy below touches is checked
+        // in u64 before any pointer arithmetic. The last touched
+        // source byte bounds both copy shapes, contiguous and per row.
+        let right = u64::from(rect.x) + u64::from(rect.width);
+        let bottom = u64::from(rect.y) + u64::from(rect.height);
+        let stride = u64::from(source_width) * bytes_per_texel as u64;
+        let last_row_end = bottom
+            .checked_mul(stride)
+            .and_then(|rows| rows.checked_sub(stride))
+            .and_then(|skip| skip.checked_add(right * bytes_per_texel as u64));
+        if bytes_per_texel == 0
+            || rect.width == 0
+            || rect.height == 0
+            || right > u64::from(source_width)
+            || last_row_end.is_none_or(|end| end > source.len() as u64)
+        {
+            return Err(Error::InvalidImage);
+        }
         let offset_x = i32::try_from(rect.x).map_err(|_| Error::InvalidImage)?;
         let offset_y = i32::try_from(rect.y).map_err(|_| Error::InvalidImage)?;
         #[cfg(test)]
@@ -303,6 +349,9 @@ impl TextureStore {
         } else {
             &temp
         };
+        if staging.data.is_null() || staging.bytes < bytes {
+            return Err(Error::InvalidImage);
+        }
         // SAFETY: The staging allocation is host visible with capacity at
         // least `bytes` of mapped storage. Each row copy initializes its
         // slice of that storage from the validated source rows without
@@ -310,19 +359,18 @@ impl TextureStore {
         // live until the fence wait below, and fresh images cannot be bound
         // by any submission yet.
         unsafe {
-            let row_bytes = rect.width as usize * 4;
-            let stride = source.width() as usize * 4;
-            if rect.x == 0 && rect.width == source.width() {
+            let row_bytes = rect.width as usize * bytes_per_texel;
+            let stride = source_width as usize * bytes_per_texel;
+            if rect.x == 0 && rect.width == source_width {
                 // Full-width rows are contiguous in the source, so one
                 // copy replaces the per-row loop.
-                let src = source.pixels().as_ptr().add(rect.y as usize * stride);
+                let src = source.as_ptr().add(rect.y as usize * stride);
                 std::ptr::copy_nonoverlapping(src, staging.data, bytes);
             } else {
                 for row in 0..rect.height as usize {
-                    let src = source
-                        .pixels()
-                        .as_ptr()
-                        .add(((rect.y as usize + row) * stride) + rect.x as usize * 4);
+                    let src = source.as_ptr().add(
+                        ((rect.y as usize + row) * stride) + rect.x as usize * bytes_per_texel,
+                    );
                     std::ptr::copy_nonoverlapping(
                         src,
                         staging.data.add(row * row_bytes),
@@ -472,11 +520,7 @@ impl TextureStore {
 }
 
 impl<const N: usize> super::Gpu<'_, N> {
-    pub(crate) fn create_texture(&mut self, image: &Image) -> DrawResult<Texture> {
-        #[cfg(test)]
-        if let Some(error) = self.fail_next.take() {
-            return Err(error);
-        }
+    fn reuse_slot(&mut self) -> DrawResult<Option<usize>> {
         let reuse = self
             .textures
             .slots
@@ -488,11 +532,10 @@ impl<const N: usize> super::Gpu<'_, N> {
                 .try_reserve(1)
                 .map_err(|_| Error::OutOfMemory)?;
         }
-        let mut slot = self.textures.create_slot(&self.ctx, image)?;
-        let full = ImageRect::new(0, 0, slot.width, slot.height);
-        let slot_image = slot.image;
-        self.textures
-            .upload(&self.ctx, slot_image, image, full, true)?;
+        Ok(reuse)
+    }
+
+    fn install_slot(&mut self, mut slot: VkSlot, reuse: Option<usize>) -> DrawResult<Texture> {
         let index = match reuse {
             Some(index) => {
                 slot.generation = self.textures.slots[index].generation + 1;
@@ -509,6 +552,118 @@ impl<const N: usize> super::Gpu<'_, N> {
             u32::try_from(index).map_err(|_| Error::CapacityOverflow)?,
             self.textures.slots[index].generation,
         ))
+    }
+
+    pub(crate) fn create_texture(&mut self, image: &Image) -> DrawResult<Texture> {
+        #[cfg(test)]
+        if let Some(error) = self.fail_next.take() {
+            return Err(error);
+        }
+        let reuse = self.reuse_slot()?;
+        let slot = self.textures.create_slot(
+            &self.ctx,
+            SlotSpec {
+                width: image.width(),
+                height: image.height(),
+                image_id: image.id(),
+                revision: image.revision(),
+                format: vk::FORMAT_R8G8B8A8_UNORM,
+                components: vk::ComponentMapping::default(),
+            },
+        )?;
+        let full = ImageRect::new(0, 0, slot.width, slot.height);
+        let slot_image = slot.image;
+        self.textures.upload(
+            &self.ctx,
+            slot_image,
+            UploadSpec {
+                source: image.pixels(),
+                source_width: image.width(),
+                bytes_per_texel: 4,
+                rect: full,
+                fresh: true,
+            },
+        )?;
+        self.install_slot(slot, reuse)
+    }
+
+    #[cfg(feature = "vector-font")]
+    pub(crate) fn create_font_texture(
+        &mut self,
+        coverage: &crate::FontCoverage,
+    ) -> DrawResult<Texture> {
+        #[cfg(test)]
+        if let Some(error) = self.fail_next.take() {
+            return Err(error);
+        }
+        let reuse = self.reuse_slot()?;
+        let (width, height) = (coverage.width(), coverage.height());
+        let full = ImageRect::new(0, 0, width, height);
+        // R8_UNORM with a view that reads white RGB and coverage in
+        // alpha uploads one byte per texel. Device padding varies.
+        // A device without linear sampled R8 transfer destinations
+        // takes the expanded RGBA fallback for this upload only.
+        if self
+            .textures
+            .format_supported(&self.ctx, vk::FORMAT_R8_UNORM)
+        {
+            let components = vk::ComponentMapping {
+                r: vk::COMPONENT_SWIZZLE_ONE,
+                g: vk::COMPONENT_SWIZZLE_ONE,
+                b: vk::COMPONENT_SWIZZLE_ONE,
+                a: vk::COMPONENT_SWIZZLE_R,
+            };
+            let slot = self.textures.create_slot(
+                &self.ctx,
+                SlotSpec {
+                    width,
+                    height,
+                    image_id: 0,
+                    revision: 0,
+                    format: vk::FORMAT_R8_UNORM,
+                    components,
+                },
+            )?;
+            let slot_image = slot.image;
+            self.textures.upload(
+                &self.ctx,
+                slot_image,
+                UploadSpec {
+                    source: coverage.pixels(),
+                    source_width: width,
+                    bytes_per_texel: 1,
+                    rect: full,
+                    fresh: true,
+                },
+            )?;
+            self.install_slot(slot, reuse)
+        } else {
+            let slot = self.textures.create_slot(
+                &self.ctx,
+                SlotSpec {
+                    width,
+                    height,
+                    image_id: 0,
+                    revision: 0,
+                    format: vk::FORMAT_R8G8B8A8_UNORM,
+                    components: vk::ComponentMapping::default(),
+                },
+            )?;
+            let slot_image = slot.image;
+            let rgba = crate::vector_font::coverage_to_rgba(coverage.pixels())?;
+            self.textures.upload(
+                &self.ctx,
+                slot_image,
+                UploadSpec {
+                    source: &rgba,
+                    source_width: width,
+                    bytes_per_texel: 4,
+                    rect: full,
+                    fresh: true,
+                },
+            )?;
+            self.install_slot(slot, reuse)
+        }
     }
 
     pub(crate) fn update_texture(&mut self, texture: Texture, image: &Image) -> DrawResult {
@@ -530,8 +685,17 @@ impl<const N: usize> super::Gpu<'_, N> {
             crate::texture::UploadPlan::Partial(rect) => rect,
             crate::texture::UploadPlan::Full => ImageRect::new(0, 0, image.width(), image.height()),
         };
-        self.textures
-            .upload(&self.ctx, image_handle, image, rect, false)?;
+        self.textures.upload(
+            &self.ctx,
+            image_handle,
+            UploadSpec {
+                source: image.pixels(),
+                source_width: image.width(),
+                bytes_per_texel: 4,
+                rect,
+                fresh: false,
+            },
+        )?;
         self.textures.slots[texture.slot() as usize].revision = image.revision();
         Ok(())
     }

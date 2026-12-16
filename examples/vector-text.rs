@@ -50,7 +50,7 @@ fn main() -> DrawResult {
     let panel_w = widths.into_iter().fold(0., f32::max) + 48.;
     let panel_h = font.line_height() * LINES.len() as f32 + 48.;
     with_window::<2, _>(c"Risco | Vector text", [760, 420], |window, renderer| {
-        let texture = renderer.create_texture(font.image())?;
+        let texture = renderer.create_font_texture(&font)?;
         let mut panel = Batch::default();
         let mut text = TexturedBatch::default();
         while let Event::Redraw { size, .. } = window.wait()? {
