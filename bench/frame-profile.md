@@ -16,34 +16,33 @@ profile. It fails on a software renderer.
 
 ## Run
 
-Run it under a headless compositor. The command below uses the same
-`gamescope` defaults as `tools/graphics.sh`. Driver variables such as
-`VK_DRIVER_FILES` stay in the environment and reach the test child
-through the compositor.
+Reuse the tracked runner instead of duplicating its wrapper.
+`tools/graphics.sh` runs the ignored checks under an isolated
+headless compositor and fails on a nonzero child exit or a timeout.
+The `vk-basic` label also runs the rest of the basic Vulkan checks.
+Driver variables such as `VK_DRIVER_FILES` stay in the calling
+environment and reach the test child.
 
 ```sh
-runtime=$(mktemp -d /tmp/risco-profile.XXXXXXXX)
-timeout --kill-after=10s 120s \
-    env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET \
-        -u PULSE_SERVER -u PIPEWIRE_REMOTE -u PIPEWIRE_SOCKET \
-        XDG_RUNTIME_DIR="$runtime" \
-    gamescope --backend headless --expose-wayland \
-    -w 800 -h 520 -W 800 -H 520 -r 60 -- \
-    env DISABLE_GAMESCOPE_WSI=1 RISCO_FRAME_PROFILE=1 \
-    forge test --locked --lib --release --features vulkan \
-    platform::checks::profile::vulkan_frame_profile \
-    -- --ignored --nocapture --test-threads=1
-status=$?
-rm -rf -- "$runtime"
-test "$status" = 0
+(
+  set -eu
+  RISCO_FRAME_PROFILE=1 ./tools/graphics.sh vk-basic
+  log=target/graphics/vk-basic.log
+  grep -q 'RISCO_FRAME_PROFILE renderer=' "$log"
+  ! grep -q 'RISCO_FRAME_PROFILE_SKIPPED' "$log"
+  ! grep -q 'RISCO_FRAME_PROFILE_INCOMPLETE' "$log"
+)
 ```
 
-The test needs a Wayland compositor and GPU readback. Keep the timeout.
-A timeout is a failed run, not a slow measurement.
+The log checks are load bearing. Both a skipped opt-in and an
+incomplete search return success without printing a profile row, so
+a zero runner exit alone does not prove the profile ran. A timeout
+is a failed run, not a slow measurement.
 
-For a correctness run, add validation in the same command shape, for
-example `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` in the
-`env` arguments. Report validation-off timing samples and
+For a correctness run, add validation to the same command, for
+example `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` alongside
+`RISCO_FRAME_PROFILE=1`. The runner forwards layer variables to the
+test child only. Report validation-off timing samples and
 validation-on correctness runs separately. Do not mix the two sets.
 
 ## Workload

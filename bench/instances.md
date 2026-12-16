@@ -153,30 +153,39 @@ run still uses a local wrapper in the same shape. The command below
 uses the same `gamescope` defaults as `tools/graphics.sh`:
 
 ```sh
-forge build --locked --release --features mesh3d --example instances
-mkdir -p target
-rm -f target/instances.code
-runtime=$(mktemp -d /tmp/risco-instances.XXXXXXXX)
-RISCO_COMMIT=$(git rev-parse HEAD) timeout --kill-after=10s 180s \
-  env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET \
-      -u PULSE_SERVER -u PIPEWIRE_REMOTE -u PIPEWIRE_SOCKET \
-      XDG_RUNTIME_DIR="$runtime" \
-  gamescope --backend headless --expose-wayland \
-  -w 800 -h 520 -W 800 -H 520 -r 60 -- \
-  bash -c 'target/release/examples/instances --count 48 --warmup 20 --frames 120; echo $? >target/instances.code'
-wrapper_status=$?
-echo "wrapper exit: $wrapper_status (timeout and compositor only, not the child)"
-test -s target/instances.code
-echo "child exit: $(cat target/instances.code)"
-test "$(cat target/instances.code)" = 0
-rm -rf -- "$runtime"
+(
+  set -eu
+  forge build --locked --release --features mesh3d --example instances
+  mkdir -p target
+  runtime=$(mktemp -d /tmp/risco-instances.XXXXXXXX)
+  trap 'rm -rf -- "$runtime"' EXIT
+  status_file="$runtime/instances.code"
+  set +e
+  RISCO_COMMIT=$(git rev-parse HEAD) timeout --kill-after=10s 180s \
+    env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET \
+        -u PULSE_SERVER -u PIPEWIRE_REMOTE -u PIPEWIRE_SOCKET \
+        XDG_RUNTIME_DIR="$runtime" GRAPHICS_STATUS="$status_file" \
+    gamescope --backend headless --expose-wayland \
+    -w 800 -h 520 -W 800 -H 520 -r 60 -- \
+    bash -c 'target/release/examples/instances --count 48 --warmup 20 --frames 120; echo $? >"$GRAPHICS_STATUS"'
+  wrapper_status=$?
+  set -e
+  echo "wrapper exit: $wrapper_status (timeout and compositor only, not the child)"
+  test "$wrapper_status" = 0
+  test -s "$status_file"
+  child_status=$(cat "$status_file")
+  echo "child exit: $child_status"
+  test "$child_status" = 0
+)
 ```
 
-The `$?` after `timeout` is the wrapper status only. The child writes
-its exit code to a file that is removed before the run, and the last
-tests fail the snippet if that file is missing or nonzero. Set driver
-variables such as `VK_DRIVER_FILES` in the calling environment when
-the host needs them. Validate every row before comparing timings. A usable row has
+The subshell runs with `set -eu` and removes the private runtime
+through its trap. The child writes its exit code to a fresh file in
+that runtime, and the tests enforce both the wrapper status and the
+child status, so a missing file or a failed child fails the snippet
+even when the wrapper succeeds. Set driver variables such as
+`VK_DRIVER_FILES` in the calling environment when the host needs
+them. Validate every row before comparing timings. A usable row has
 `complete=1`, the expected `outcome` and `presented` count, matching
 `commit`, `mem_source=proc_self_status`, a hardware renderer, and a
 16-hex `checksum` or `state_checksum`. Across backends at one config,
