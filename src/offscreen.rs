@@ -442,6 +442,29 @@ impl Offscreen {
                 return;
             }
         }
+        // Stepping keeps byte-identical output only under this guard,
+        // and only on rows wide enough to repay the per-row direct
+        // initialization at each row start. The ratio keeps each direct
+        // f64 weight within about 2^-38 of the exact barycentric
+        // weight. Stepped edge values then stay within span_prod *
+        // 2^-40 of the direct values for the 128 steps before each
+        // resync, so a stepped weight outside that band has the same
+        // sign as the direct weight, and a stepped source moves the
+        // blended byte by under 0.001. Pixels inside either band
+        // recompute from the direct edge functions.
+        let span_prod = (max_x - min_x + 1.) * (max_y - min_y + 1.);
+        if uniform.is_none() && area * 4096. >= span_prod && x_end - x_start >= 32 {
+            let info = SteppedSpan {
+                tri: [*v0, *v1, *v2],
+                top_left,
+                area,
+                span_prod,
+                x_start,
+                x_end,
+            };
+            self.rasterize_stepped(&info, y_start, y_end);
+            return;
+        }
         for y in y_start..y_end {
             let py = f64::from(y) + 0.5;
             for x in x_start..x_end {
@@ -615,6 +638,114 @@ impl Offscreen {
             self.pixels[index..index + 4].copy_from_slice(&span.color);
         }
     }
+    #[inline(never)]
+    fn rasterize_stepped(&mut self, span: &SteppedSpan, y_start: u32, y_end: u32) {
+        let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
+        let top_left = &span.top_left;
+        let area = span.area;
+        let span_prod = span.span_prod;
+        let x_start = span.x_start;
+        let x_end = span.x_end;
+        let nodes = [v0, v1, v2];
+        let step_w = [v1.y - v2.y, v2.y - v0.y, v0.y - v1.y];
+        let w_epsilon = span_prod * (1.0 / 1_099_511_627_776.0);
+        let mut step_src = [0.; 4];
+        for (i, node) in nodes.iter().enumerate() {
+            let coeff = step_w[i] / area;
+            for (channel, value) in step_src.iter_mut().zip(node.color) {
+                *channel += coeff * f64::from(value);
+            }
+        }
+        for y in y_start..y_end {
+            let py = f64::from(y) + 0.5;
+            let px0 = f64::from(x_start) + 0.5;
+            let (mut w, mut src) = direct_at(v0, v1, v2, px0, py, area);
+            let mut steps = 0u32;
+            for x in x_start..x_end {
+                if steps >= 128
+                    || w[0].abs() <= w_epsilon
+                    || w[1].abs() <= w_epsilon
+                    || w[2].abs() <= w_epsilon
+                {
+                    let px = f64::from(x) + 0.5;
+                    (w, src) = direct_at(v0, v1, v2, px, py, area);
+                    steps = 0;
+                }
+                let inside = (w[0] > 0. || (w[0] == 0. && top_left[0]))
+                    && (w[1] > 0. || (w[1] == 0. && top_left[1]))
+                    && (w[2] > 0. || (w[2] == 0. && top_left[2]));
+                if inside {
+                    let index = (y as usize * self.width as usize + x as usize) * 4;
+                    let alpha = src[3];
+                    let rest = 1. - alpha;
+                    let mut out = [0u8; 4];
+                    let mut fallback = false;
+                    for channel in 0..3 {
+                        let dst = f64::from(self.pixels[index + channel]) / 255.;
+                        let value = (src[channel] * alpha + dst * rest).clamp(0., 1.) * 255.;
+                        let iv = value as u32;
+                        let frac = value - f64::from(iv);
+                        if steps > 0 && (frac - 0.5).abs() < 0.001 {
+                            fallback = true;
+                        }
+                        out[channel] = (iv + u32::from(frac >= 0.5)) as u8;
+                    }
+                    let dst_alpha = f64::from(self.pixels[index + 3]) / 255.;
+                    let value = (alpha + dst_alpha * rest).clamp(0., 1.) * 255.;
+                    let iv = value as u32;
+                    let frac = value - f64::from(iv);
+                    if steps > 0 && (frac - 0.5).abs() < 0.001 {
+                        fallback = true;
+                    }
+                    out[3] = (iv + u32::from(frac >= 0.5)) as u8;
+                    if fallback {
+                        let px = f64::from(x) + 0.5;
+                        (w, src) = direct_at(v0, v1, v2, px, py, area);
+                        steps = 0;
+                        let alpha = src[3];
+                        let rest = 1. - alpha;
+                        for (channel, &source) in src[..3].iter().enumerate() {
+                            let dst = f64::from(self.pixels[index + channel]) / 255.;
+                            let blended = (source * alpha + dst * rest).clamp(0., 1.);
+                            out[channel] = (blended * 255.).round() as u8;
+                        }
+                        let dst_alpha = f64::from(self.pixels[index + 3]) / 255.;
+                        let blended = (alpha + dst_alpha * rest).clamp(0., 1.);
+                        out[3] = (blended * 255.).round() as u8;
+                    }
+                    self.pixels[index..index + 4].copy_from_slice(&out);
+                }
+                for i in 0..3 {
+                    w[i] += step_w[i];
+                }
+                for channel in 0..4 {
+                    src[channel] += step_src[channel];
+                }
+                steps += 1;
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn direct_at(v0: &Node, v1: &Node, v2: &Node, px: f64, py: f64, area: f64) -> ([f64; 3], [f64; 4]) {
+    let w = [
+        edge(*v1, *v2, px, py),
+        edge(*v2, *v0, px, py),
+        edge(*v0, *v1, px, py),
+    ];
+    (w, src_from_weights(w, area, [v0, v1, v2]))
+}
+
+fn src_from_weights(w: [f64; 3], area: f64, nodes: [&Node; 3]) -> [f64; 4] {
+    let weights = [w[0] / area, w[1] / area, w[2] / area];
+    let mut src = [0.; 4];
+    for (weight, node) in weights.iter().zip(nodes) {
+        for (channel, value) in src.iter_mut().zip(node.color) {
+            *channel += weight * f64::from(value);
+        }
+    }
+    src
 }
 
 /// Ordered triangle, top-left flags and clamped row bounds for one
@@ -624,6 +755,18 @@ struct UniformSpan {
     tri: [Node; 3],
     top_left: [bool; 3],
     color: Color,
+    x_start: u32,
+    x_end: u32,
+}
+
+/// Ordered triangle, top-left flags, area and clamped row bounds for
+/// one stepped general-path fill.
+#[derive(Clone, Copy)]
+struct SteppedSpan {
+    tri: [Node; 3],
+    top_left: [bool; 3],
+    area: f64,
+    span_prod: f64,
     x_start: u32,
     x_end: u32,
 }
@@ -1328,6 +1471,237 @@ mod tests {
             }
         }
         assert_eq!(span.pixels(), reference.pixels(), "{tri:?}");
+    }
+
+    fn stepping_eligible(
+        width: u32,
+        height: u32,
+        tri: &[(f32, f32); 3],
+        colors: &[Color; 3],
+    ) -> bool {
+        let nodes: [Node; 3] = std::array::from_fn(|i| {
+            let (x, y) = tri[i];
+            Node {
+                x: f64::from(x),
+                y: f64::from(y),
+                z: 0.,
+                color: colors[i].map(|c| f32::from(c) / 255.),
+            }
+        });
+        let area = edge(nodes[0], nodes[1], nodes[2].x, nodes[2].y);
+        if area == 0. || uniform_opaque(&nodes[0], &nodes[1], &nodes[2], area.abs()).is_some() {
+            return false;
+        }
+        let (min_x, max_x) = (
+            nodes[0].x.min(nodes[1].x).min(nodes[2].x),
+            nodes[0].x.max(nodes[1].x).max(nodes[2].x),
+        );
+        let (min_y, max_y) = (
+            nodes[0].y.min(nodes[1].y).min(nodes[2].y),
+            nodes[0].y.max(nodes[1].y).max(nodes[2].y),
+        );
+        let x_start = min_x.floor().clamp(0., f64::from(width)) as u32;
+        let x_end = max_x.ceil().clamp(0., f64::from(width)) as u32;
+        let _ = height;
+        x_end - x_start >= 32 && area.abs() * 4096. >= (max_x - min_x + 1.) * (max_y - min_y + 1.)
+    }
+
+    fn assert_stepped_matches_direct(
+        width: u32,
+        height: u32,
+        tri: [(f32, f32); 3],
+        colors: [Color; 3],
+    ) {
+        const CLEAR: Color = [58, 109, 85, 55];
+        let nodes: [Node; 3] = std::array::from_fn(|i| {
+            let (x, y) = tri[i];
+            Node {
+                x: f64::from(x),
+                y: f64::from(y),
+                z: 0.,
+                color: colors[i].map(|c| f32::from(c) / 255.),
+            }
+        });
+        let stored = premultiplied_bytes(CLEAR);
+        let mut expected = vec![0u8; width as usize * height as usize * 4];
+        for chunk in expected.as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&stored);
+        }
+        let area = edge(nodes[0], nodes[1], nodes[2].x, nodes[2].y);
+        if area != 0. {
+            let mut order = [0, 1, 2];
+            if area < 0. {
+                order.swap(1, 2);
+            }
+            let area = area.abs();
+            let (v0, v1, v2) = (&nodes[order[0]], &nodes[order[1]], &nodes[order[2]]);
+            let top_left = [
+                is_top_left(*v1, *v2),
+                is_top_left(*v2, *v0),
+                is_top_left(*v0, *v1),
+            ];
+            let x_start = v0.x.min(v1.x).min(v2.x).floor().clamp(0., f64::from(width)) as u32;
+            let x_end = v0.x.max(v1.x).max(v2.x).ceil().clamp(0., f64::from(width)) as u32;
+            let y_start =
+                v0.y.min(v1.y)
+                    .min(v2.y)
+                    .floor()
+                    .clamp(0., f64::from(height)) as u32;
+            let y_end = v0.y.max(v1.y).max(v2.y).ceil().clamp(0., f64::from(height)) as u32;
+            for y in y_start..y_end {
+                for x in x_start..x_end {
+                    let px = f64::from(x) + 0.5;
+                    let py = f64::from(y) + 0.5;
+                    let Some([w0, w1, w2]) = covered_weights(v0, v1, v2, &top_left, px, py) else {
+                        continue;
+                    };
+                    let weights = [w0 / area, w1 / area, w2 / area];
+                    let mut src = [0.; 4];
+                    for (weight, node) in weights.iter().zip([v0, v1, v2]) {
+                        for (channel, value) in src.iter_mut().zip(node.color) {
+                            *channel += weight * f64::from(value);
+                        }
+                    }
+                    let alpha = src[3];
+                    let rest = 1. - alpha;
+                    let index = (y as usize * width as usize + x as usize) * 4;
+                    for channel in 0..3 {
+                        let dst = f64::from(expected[index + channel]) / 255.;
+                        let blended = (src[channel] * alpha + dst * rest).clamp(0., 1.);
+                        expected[index + channel] = (blended * 255.).round() as u8;
+                    }
+                    let dst_alpha = f64::from(expected[index + 3]) / 255.;
+                    let blended = (alpha + dst_alpha * rest).clamp(0., 1.);
+                    expected[index + 3] = (blended * 255.).round() as u8;
+                }
+            }
+        }
+        let mut batch = Batch::default();
+        batch
+            .triangle(std::array::from_fn(|i| {
+                let (x, y) = tri[i];
+                Vertex::new([x, y, 0.], colors[i])
+            }))
+            .unwrap();
+        let mut offscreen = target(width, height, CLEAR);
+        offscreen.draw_batch(&batch);
+        assert_eq!(
+            offscreen.pixels(),
+            expected.as_slice(),
+            "{tri:?} {colors:?}"
+        );
+    }
+
+    #[test]
+    fn stepped_gradient_matches_direct_scan_on_random_triangles() {
+        const HOSTILE: [f32; 12] = [
+            0., 1., -1., 80.5, 160., 48.25, 1e4, -1e6, 1e8, -1e12, 1e20, -1e30,
+        ];
+        let mut rng = TestRng::new(0x592a_0003);
+        let mut eligible = 0usize;
+        for i in 0..300 {
+            let coord = |rng: &mut TestRng| match i % 4 {
+                0 => rng.below(400) as f32 * 0.25 - 20.,
+                1 => rng.below(1000) as f32 * 0.1 - 20.,
+                2 => (rng.next() % 100_000) as f32 / 1000. - 10.,
+                _ => *rng.pick(&HOSTILE) + rng.below(1024) as f32 * 0.25,
+            };
+            let tri: [(f32, f32); 3] = std::array::from_fn(|_| (coord(&mut rng), coord(&mut rng)));
+            let mut colors: [Color; 3] =
+                std::array::from_fn(|_| std::array::from_fn(|_| rng.next() as u8));
+            if colors[0] == colors[1] && colors[1] == colors[2] {
+                colors[1][0] = colors[1][0].wrapping_add(1);
+            }
+            if stepping_eligible(64, 48, &tri, &colors) {
+                eligible += 1;
+            }
+            assert_stepped_matches_direct(64, 48, tri, colors);
+        }
+        assert!(eligible >= 40, "stepping path forced only {eligible} times");
+    }
+
+    #[test]
+    fn stepped_gradient_matches_direct_scan_on_long_spans() {
+        let cases = [
+            (800, 4, [(0., 0.), (800., 0.), (0., 4.)]),
+            (800, 4, [(0., 0.), (800., 4.), (800., 0.)]),
+            (4096, 2, [(0., 0.), (4096., 0.), (2048., 2.)]),
+            (4096, 2, [(0., 2.), (4096., 2.), (0., 0.)]),
+            (8192, 1, [(0., 0.), (8192., 0.), (0., 1.)]),
+        ];
+        let colors: [Color; 3] = [[255, 17, 3, 200], [3, 249, 61, 170], [19, 23, 251, 90]];
+        for (width, height, tri) in cases {
+            assert!(
+                stepping_eligible(width, height, &tri, &colors),
+                "long span {width}x{height} does not force stepping"
+            );
+            assert_stepped_matches_direct(width, height, tri, colors);
+        }
+    }
+
+    #[test]
+    fn stepped_gradient_matches_direct_scan_on_hostile_magnitudes() {
+        let cases = [
+            (64, 48, [(1e30, -1e30), (-1e30, 1e30), (1e30, 1e30)]),
+            (64, 48, [(1e30, 1e30), (-1e30, -1e30), (-1e30, 1e30)]),
+            (64, 48, [(1e20, -20.), (-1e20, 68.), (80., 1e20)]),
+            (64, 48, [(-1e12, -1e12), (1e12, -1e12), (0., 1e12)]),
+        ];
+        let colors: [Color; 3] = [[255, 0, 0, 200], [0, 255, 0, 128], [0, 0, 255, 255]];
+        for (width, height, tri) in cases {
+            assert!(
+                stepping_eligible(width, height, &tri, &colors),
+                "hostile {tri:?} does not force stepping"
+            );
+            assert_stepped_matches_direct(width, height, tri, colors);
+        }
+        // Geometries from the hostile differential fuzz corpus. The
+        // per-weight resync band is what keeps these on the direct
+        // coverage and source values; a norm-wide band let stepped
+        // signs flip at edge crossings here.
+        let fuzz_cases = [
+            (
+                160,
+                48,
+                [
+                    (1e20, 1e20),
+                    (-999_999_999_797.75, -999_999_999_942.25),
+                    (244.25, 1e20),
+                ],
+                [
+                    [141, 195, 195, 142],
+                    [97, 193, 142, 247],
+                    [216, 147, 234, 207],
+                ],
+            ),
+            (
+                160,
+                48,
+                [
+                    (190.75, 166.75),
+                    (100_000_220.25, 1e20),
+                    (-999_999_999_931.5, -999_999_999_859.75),
+                ],
+                [[154, 202, 9, 199], [237, 213, 104, 27], [13, 237, 57, 88]],
+            ),
+            (
+                160,
+                48,
+                [
+                    (-1e30, 180.),
+                    (-999_999_999_990.5, -999_999_999_793.75),
+                    (278.25, 147.25),
+                ],
+                [[8, 140, 219, 67], [126, 217, 192, 58], [24, 32, 64, 136]],
+            ),
+        ];
+        for (width, height, tri, colors) in fuzz_cases {
+            assert!(
+                stepping_eligible(width, height, &tri, &colors),
+                "fuzz hostile {tri:?} does not force stepping"
+            );
+            assert_stepped_matches_direct(width, height, tri, colors);
+        }
     }
 
     fn random_span_coord(rng: &mut TestRng) -> f64 {
