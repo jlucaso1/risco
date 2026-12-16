@@ -2,6 +2,39 @@ use super::{Connection, Gpu};
 use crate::{DrawResult, Scene, Vertex};
 use std::cell::Cell;
 
+#[cfg(feature = "wake")]
+#[test]
+#[ignore = "requires an isolated window system"]
+fn worker_redraw_wakes_wait_and_poll() -> DrawResult {
+    use crate::{Error, Event};
+    let stale = Connection::with_window(c"External redraw", [320, 240], |connection| {
+        let mut window = super::Window(connection);
+        let redraw = window.redraw_handle()?;
+        assert!(matches!(window.wait()?, Event::Redraw { .. }));
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let worker = redraw.clone();
+        let thread = std::thread::spawn(move || {
+            for _ in rx {
+                worker.request_redraw().unwrap();
+            }
+        });
+        for _ in 0..32 {
+            tx.send(()).unwrap();
+            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+        }
+        drop(tx);
+        thread.join().unwrap();
+        for _ in 0..1000 {
+            redraw.request_redraw()?;
+        }
+        assert!(matches!(window.poll()?, Event::Redraw { .. }));
+        assert_eq!(window.poll()?, Event::Idle);
+        Ok(redraw)
+    })?;
+    assert_eq!(stale.request_redraw(), Err(Error::Disconnected));
+    Ok(())
+}
+
 thread_local! {
     static DRAWS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     // Draws recorded on a blend-disabled opaque world pipeline.
@@ -266,6 +299,13 @@ fn manual_loop_and_custom_layers() -> DrawResult {
         };
         window.request_frame()?;
         window.request_frame()?;
+        #[cfg(feature = "wake")]
+        {
+            window.redraw_handle()?.request_redraw()?;
+            // On Wayland the callback cannot fire before the surface commit.
+            #[cfg(target_os = "linux")]
+            assert_eq!(window.poll()?, Event::Idle);
+        }
         renderer.present(&plan)?;
         assert!(matches!(window.wait()?, Event::Redraw { .. }));
         assert_ne!(window.poll()?, Event::Close);

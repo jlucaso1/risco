@@ -369,6 +369,42 @@ For animation, call `window.request_frame()?` before presenting. For an external
 
 Flat layers use pixel coordinates with positive Y down. World layers share a depth buffer and use the composition camera by default, with positive Y up and a view toward negative Z. `Camera::new(distance, pitch_degrees)` takes world units and degrees. It rejects a zero or negative distance and any non-finite value with `InvalidCamera`. Presentation validates the composition camera only when a nonempty layer uses it, meaning a `World` or `TexturedWorld` layer or an indexed layer with instances and indices and no explicit view. Explicit views get separate validation on layers that would draw. Flat-only frames do not consult the camera. `RotationY::radians` takes radians. `RotationY::degrees` takes degrees. Use `scene.composition()` for the default order of background, world and overlay.
 
+### Redraw from another thread
+
+Enable `wake` to let a worker wake an idle `with_window` loop. It enables `window` and works with or without `input`. The first `window.redraw_handle()?` creates one shared signal for that window. You can clone the handle and send it to other threads. Keep the window and renderer on the original thread.
+
+Publish the data first, then call `request_redraw()`. This example sends one finished batch. For a stream of button presses and releases, drain the application's queue on each redraw. Several requests can share one `Event::Redraw` with each other or with native input.
+
+```rust,no_run
+#[cfg(feature = "wake")]
+fn main() -> risco::DrawResult {
+    use risco::{Batch, Event, Scene, with_window};
+    with_window(c"Worker", [420, 240], |window, renderer| {
+        let redraw = window.redraw_handle()?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut batch = Batch::default();
+            let result = batch.rect(24., 24., 96., 48., [87, 248, 206, 255]).map(|()| batch);
+            if tx.send(result).is_ok() {
+                let _ = redraw.request_redraw();
+            }
+        });
+        let mut scene = Scene::default();
+        while let Event::Redraw { .. } = window.wait()? {
+            if let Ok(result) = rx.try_recv() {
+                scene.overlay = result?;
+            }
+            renderer.present(&scene.composition())?;
+        }
+        Ok(())
+    })
+}
+#[cfg(not(feature = "wake"))]
+fn main() {}
+```
+
+`wait()` and `poll()` deliver the same redraw event. If the window already awaits an animation callback, the redraw waits for it too. A hidden surface may have to become visible again before that callback arrives. Keep using `request_frame()` before presentation for continuous animation. After `Event::Close` or the end of the window session, outstanding handles return `Error::Disconnected`. A failed signal creation or send returns `Error::Wake`.
+
 ## Window size and scale
 
 Drawing coordinates are buffer pixels. `Frame::size`, `Window::size` and the `size` in `Event::Redraw` all report the buffer size in pixels, and the renderer presents at that size. `Frame::logical_size` and `Window::logical_size` report the surface size in logical coordinates. `Frame::buffer_scale` and `Window::buffer_scale` report buffer pixels per logical unit. At scale 1 the logical and pixel sizes are equal.

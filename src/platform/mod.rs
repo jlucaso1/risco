@@ -3,6 +3,10 @@ mod checks;
 #[cfg(feature = "input")]
 mod input;
 mod vulkan;
+#[cfg(feature = "wake")]
+mod wake;
+#[cfg(feature = "wake")]
+pub use wake::RedrawHandle;
 #[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]
@@ -112,7 +116,7 @@ impl Window<'_> {
         self.0.buffer_scale()
     }
 
-    /// Wait for input, a configuration change or a requested frame callback.
+    /// Wait for input, a configuration change, a frame callback or an external redraw.
     pub fn wait(&mut self) -> DrawResult<Event> {
         self.0.wait()
     }
@@ -120,6 +124,15 @@ impl Window<'_> {
     /// Dispatch available platform events without blocking the caller's loop.
     pub fn poll(&mut self) -> DrawResult<Event> {
         self.0.poll()
+    }
+
+    /// Get a handle that can request a redraw from another thread.
+    /// The first call creates one native signal. Later calls share it.
+    /// Returns [`crate::Error::Wake`] if creation fails, or
+    /// [`crate::Error::Disconnected`] after the window closes.
+    #[cfg(feature = "wake")]
+    pub fn redraw_handle(&mut self) -> DrawResult<RedrawHandle> {
+        self.0.redraw_handle()
     }
 
     /// Remove queued input events in arrival order and return how many
