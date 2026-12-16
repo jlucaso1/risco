@@ -202,7 +202,6 @@ impl Context {
     }
 
     // The probe example includes this file without the texture store.
-    #[cfg(feature = "textures")]
     #[allow(dead_code)]
     pub fn max_image_dimension_2d(&self) -> u32 {
         self.properties.limits.max_image_dimension_2d

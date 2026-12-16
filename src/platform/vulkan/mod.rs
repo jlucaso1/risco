@@ -196,20 +196,32 @@ fn image_count(min: u32, max: u32) -> u32 {
     }
 }
 
-fn swapchain_extent(caps: &vk::SurfaceCapabilities, size: [i32; 2]) -> Option<vk::Extent2D> {
+fn swapchain_extent(
+    caps: &vk::SurfaceCapabilities,
+    size: [i32; 2],
+    device_limit: u32,
+) -> Option<vk::Extent2D> {
     let extent = if caps.current_extent.width == u32::MAX {
         if size[0] <= 0 || size[1] <= 0 {
             return None;
         }
+        let max_width = caps.max_image_extent.width.min(device_limit);
+        let max_height = caps.max_image_extent.height.min(device_limit);
+        if caps.min_image_extent.width > max_width || caps.min_image_extent.height > max_height {
+            return None;
+        }
         vk::Extent2D {
-            width: (size[0] as u32).clamp(caps.min_image_extent.width, caps.max_image_extent.width),
-            height: (size[1] as u32)
-                .clamp(caps.min_image_extent.height, caps.max_image_extent.height),
+            width: (size[0] as u32).clamp(caps.min_image_extent.width, max_width),
+            height: (size[1] as u32).clamp(caps.min_image_extent.height, max_height),
         }
     } else {
         caps.current_extent
     };
-    (extent.width > 0 && extent.height > 0).then_some(extent)
+    (extent.width > 0
+        && extent.height > 0
+        && extent.width <= device_limit
+        && extent.height <= device_limit)
+        .then_some(extent)
 }
 
 fn config(
@@ -229,7 +241,8 @@ fn config(
         vk::get_physical_device_surface_present_modes(physical, surface, n, p)
     })?;
     let image_format = choose_format(&formats)?;
-    let image_extent = swapchain_extent(&caps, size).ok_or(Error::OutOfDate)?;
+    let image_extent =
+        swapchain_extent(&caps, size, ctx.max_image_dimension_2d()).ok_or(Error::OutOfDate)?;
     // The framebuffer holds premultiplied color, so tell the
     // compositor to treat it that way when the surface allows it.
     let composite_alpha = [
@@ -461,24 +474,62 @@ mod tests {
             ..Default::default()
         };
         let size_of = |e: Option<vk::Extent2D>| e.map(|e| (e.width, e.height));
-        assert_eq!(size_of(swapchain_extent(&caps, [0, 240])), None);
+        assert_eq!(size_of(swapchain_extent(&caps, [0, 240], 4096)), None);
         caps.current_extent = vk::Extent2D {
             width: 0,
             height: 0,
         };
-        assert_eq!(size_of(swapchain_extent(&caps, [320, 240])), None);
+        assert_eq!(size_of(swapchain_extent(&caps, [320, 240], 4096)), None);
         caps.current_extent = vk::Extent2D {
             width: u32::MAX,
             height: u32::MAX,
         };
         assert_eq!(
-            size_of(swapchain_extent(&caps, [320, 240])),
+            size_of(swapchain_extent(&caps, [320, 240], 4096)),
             Some((320, 240))
         );
         assert_eq!(
-            size_of(swapchain_extent(&caps, [8192, 240])),
+            size_of(swapchain_extent(&caps, [8192, 240], 4096)),
             Some((4096, 240))
         );
+    }
+
+    #[test]
+    fn extent_is_checked_against_the_device_limit() {
+        let mut caps = vk::SurfaceCapabilities {
+            min_image_extent: vk::Extent2D {
+                width: 1,
+                height: 1,
+            },
+            max_image_extent: vk::Extent2D {
+                width: 8192,
+                height: 8192,
+            },
+            current_extent: vk::Extent2D {
+                width: u32::MAX,
+                height: u32::MAX,
+            },
+            ..Default::default()
+        };
+        let size_of = |e: Option<vk::Extent2D>| e.map(|e| (e.width, e.height));
+        assert_eq!(
+            size_of(swapchain_extent(&caps, [8192, 240], 4096)),
+            Some((4096, 240))
+        );
+        caps.min_image_extent.width = 5000;
+        assert_eq!(size_of(swapchain_extent(&caps, [8192, 240], 4096)), None);
+        caps.min_image_extent.width = 1;
+        caps.current_extent = vk::Extent2D {
+            width: 800,
+            height: 240,
+        };
+        caps.max_image_extent.width = 100;
+        assert_eq!(
+            size_of(swapchain_extent(&caps, [800, 240], 4096)),
+            Some((800, 240))
+        );
+        caps.current_extent.width = 8192;
+        assert_eq!(size_of(swapchain_extent(&caps, [8192, 240], 4096)), None);
     }
 
     #[test]
