@@ -64,7 +64,7 @@ Both builds use the same scene, camera and platform event loop. The Vulkan backe
 
 Each swapchain image owns a mapped vertex buffer, a command buffer and synchronization objects. Risco uploads a retained batch in full the first time each image uses it, or when the buffer or batch offset changes. Each image tracks the revision it received. Risco skips unchanged batches and keeps the last two distinct edit ranges. It combines overlapping ranges and copies distant edits separately. An image that misses more history gets a full upload.
 
-Risco can reuse recorded commands when the layers, bindings, clear color and camera stay compatible. Nonempty indexed layers and explicit views record again because their transforms can change each frame. A resize rebuilds the swapchain. Readback buffers exist only in test builds.
+Recording is per command buffer, one per swapchain image. Risco reuses an image's recorded commands only while its draw key stays compatible in layers, bindings, clear color and camera. A nonempty `WorldView` layer records again each frame, and so does an indexed layer below the instancing threshold, because their matrices are pushed as constants. At or above 256 instances an indexed layer streams fresh matrices, so it can reuse that image's recording while the key stays compatible. A resize rebuilds the swapchain. Readback buffers exist only in test builds.
 
 The checked-in SPIR-V files let ordinary builds run without a shader compiler. After editing the GLSL sources in `src/platform/vulkan`, run `./tools/shaders.sh` with `glslc` and `spirv-val` installed. This updates `shaders.manifest` too.
 
@@ -278,7 +278,7 @@ forge run --locked --release --features vulkan,mesh3d --example mesh
 
 `Mesh::new(vertices, indices)` copies packed `Vertex` values and `u32` indexes, three per triangle. It checks the index count, every index and every vertex position once. A bad count, an out-of-range index or a non-finite position returns `InvalidGeometry` and builds nothing. Counts past the backend draw limits return `CapacityOverflow`. The mesh is immutable after construction, so one mesh serves every instance and every frame. Transforms must be affine. `validate` and `checked` reject a bottom row other than exactly `(0, 0, 0, 1)`, so the CPU expansion and GPU indexed paths cannot disagree through the homogeneous divide.
 
-`Layer::IndexedWorld(&mesh, &instances, None)` draws the mesh in world space under the composition camera. `Some(view)` supplies an explicit view instead, so indexed geometry can share a rig with plain batches in one frame. Draw order follows the instance slice and depth testing matches `Layer::World`. Vulkan caches vertices and indices per swapchain image while the mesh and buffer offsets stay unchanged.
+`Layer::IndexedWorld(&mesh, &instances, None)` draws the mesh in world space under the composition camera. `Some(view)` supplies an explicit view instead, so indexed geometry can share a rig with plain batches in one frame. Draw order follows the instance slice and depth testing matches `Layer::World`. Each swapchain image holds one mesh slot per layer position, keyed by mesh id and vertex and index offsets. A matching slot skips the vertex and index copy. A different mesh, a changed offset, a grown mesh or index buffer, or an empty slot rewrites that layer and records again. Instance matrices are not part of the slot. Vulkan rewrites the streamed matrices every frame for an instanced layer.
 
 The renderer automatically submits a large group in one GPU draw per layer. Vulkan groups 256 or more instances. OpenGL groups 32 or more on compatible drivers with instanced attributes and `GL_ARB_vertex_program`. Other OpenGL contexts use individual draws. Smaller groups retain the per-instance path to avoid buffer setup overhead. The thresholds are implementation choices based on the [instances benchmark](bench/instances.md).
 
@@ -406,6 +406,8 @@ Enable `input` for pointer motion, buttons, scrolling, physical keys and focus e
 
 Coordinates are buffer pixels with positive Y down, matching flat layers and `Frame::size`. Wayland reports surface-local logical coordinates, and Risco scales them to buffer pixels with the current buffer scale. `Key` holds Linux evdev codes on both platforms. Physical keys from either platform translate to those values. The Wayland seat uses version 1. Risco does not interpret keymaps, modifiers, keyboard repeat settings or axis frames. Input waits for any outstanding frame callback.
 
+Scroll values use buffer pixels, positive down and right on both platforms. Wayland multiplies the protocol value by the same buffer factor as positions, so one step is whatever the compositor sends. Windows has no pixel length for a wheel detent, so Risco defines 120 raw units as 15 logical pixels times the buffer scale, and converts smaller raw deltas proportionally. Windows reports wheel up as positive, so the dispatcher negates vertical deltas. Positive horizontal already means right and needs no negation.
+
 The queue holds 64 events and coalesces consecutive motion. Under pressure it drops motion and scroll first. If a key or button transition cannot fit, the queue resets. Holding more than 32 keys or 32 buttons also generates `InputEvent::Reset`. Cancel active drags and clear held input on reset. `window.dropped_input()` counts drops and resets. Focus loss normally emits releases before the leave event. Keys already down when focus arrives generate `InputEvent::HeldKey` state events before `KeyboardEnter`, not fresh presses, so they do not trigger press actions.
 
 ## Draw textures
@@ -514,6 +516,16 @@ gl=$(forge metadata --locked --no-deps --format-version 1 | jq -r -L tools 'incl
 forge test --locked --release --lib --features "$gl" platform::checks -- --ignored --test-threads=1
 forge test --locked --release --lib --all-features platform::checks -- --ignored --test-threads=1
 ```
+
+`./tools/graphics.sh` runs the same ignored suite under an isolated headless compositor, one label at a time. It is separate from CI, defaults to headless `gamescope` (`RISCO_GRAPHICS_DISPLAY` overrides it) and allows `RISCO_GRAPHICS_TIMEOUT` seconds per label (default 120). Logs land in `target/graphics/`. Validation layers reach only the test child when the caller sets them, such as `VK_INSTANCE_LAYERS`.
+
+```sh
+./tools/graphics.sh
+./tools/graphics.sh vk-basic
+RISCO_GRAPHICS_TIMEOUT=300 ./tools/graphics.sh vk-extended
+```
+
+For per-phase Vulkan timing, use the opt-in profile in [bench/frame-profile.md](bench/frame-profile.md). It runs only with `RISCO_FRAME_PROFILE=1` and splits acquire, fence, prepare, record, submit and present for one retained grid workload.
 
 If the NVIDIA loader reports `cannot allocate memory in static TLS block` after repeated device creation, run the same Vulkan cases in two fresh processes. These filters split the suite without changing the driver configuration.
 

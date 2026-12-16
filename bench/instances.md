@@ -147,27 +147,39 @@ in a test build instead.
 
 ## Running headless
 
-There is no tracked runner script. Display wrapper, driver selection
-and exit-code separation are local setup kept outside the repo. One
-`timeout` invocation per binary, with `RISCO_COMMIT` from git:
+`tools/graphics.sh` is the tracked headless runner for the ignored
+`platform::checks` tests. It does not run this binary, so an instances
+run still uses a local wrapper in the same shape. The command below
+uses the same `gamescope` defaults as `tools/graphics.sh`:
 
 ```sh
 forge build --locked --release --features mesh3d --example instances
-RISCO_COMMIT=$(git rev-parse HEAD) timeout 180 "$RISCO_DISPLAY_SCRIPT" \
-  bash -c 'target/release/examples/instances --count 48 --warmup 20 --frames 120; echo $? > target/instances.code'
-echo "wrapper exit: $? (timeout and compositor only, not the child)"
+mkdir -p target
+rm -f target/instances.code
+runtime=$(mktemp -d /tmp/risco-instances.XXXXXXXX)
+RISCO_COMMIT=$(git rev-parse HEAD) timeout --kill-after=10s 180s \
+  env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET \
+      -u PULSE_SERVER -u PIPEWIRE_REMOTE -u PIPEWIRE_SOCKET \
+      XDG_RUNTIME_DIR="$runtime" \
+  gamescope --backend headless --expose-wayland \
+  -w 800 -h 520 -W 800 -H 520 -r 60 -- \
+  bash -c 'target/release/examples/instances --count 48 --warmup 20 --frames 120; echo $? >target/instances.code'
+wrapper_status=$?
+echo "wrapper exit: $wrapper_status (timeout and compositor only, not the child)"
+test -s target/instances.code
 echo "child exit: $(cat target/instances.code)"
+test "$(cat target/instances.code)" = 0
+rm -rf -- "$runtime"
 ```
 
-The `$?` after `timeout` is the wrapper status only. Record the
-child exit separately, as above, by having the wrapped command write
-its code to a file. Set
-driver variables such as `VK_DRIVER_FILES` in the calling
-environment when the host needs them. Validate every row before
-comparing timings. A usable row has `complete=1`, the expected
-`outcome` and `presented` count, matching `commit`,
-`mem_source=proc_self_status`, a hardware renderer, and a 16-hex
-`checksum` or `state_checksum`. Across backends at one config,
+The `$?` after `timeout` is the wrapper status only. The child writes
+its exit code to a file that is removed before the run, and the last
+tests fail the snippet if that file is missing or nonzero. Set driver
+variables such as `VK_DRIVER_FILES` in the calling environment when
+the host needs them. Validate every row before comparing timings. A usable row has
+`complete=1`, the expected `outcome` and `presented` count, matching
+`commit`, `mem_source=proc_self_status`, a hardware renderer, and a
+16-hex `checksum` or `state_checksum`. Across backends at one config,
 checksums and the Sunward measured count must match exactly. Record
 load average. No competitive timing claims under concurrent load.
 
@@ -176,19 +188,18 @@ load average. No competitive timing claims under concurrent load.
 Neither binary can split `Renderer::present` into acquire, fence
 wait, upload, command recording and submit, report GPU execution
 time, or count recorded draws, reused commands, transferred bytes
-and per-heap requested bytes. Those need internal instrumentation
-behind a benchmark-only switch in the backends, with the counters
-kept out of shipping builds. `present_*` therefore stays a CPU
+and per-heap requested bytes. `present_*` therefore stays a CPU
 submission plus blocking bucket. Compositor pacing appears only as
 the Sunward `wait_*` bucket and as blocking inside `present_*` for
 instances, which requests no frame callback and measures unpaced
 submission throughput.
 
+For the Vulkan split, use [frame-profile.md](frame-profile.md). That
+test-only profile covers one retained grid workload, not these
+binaries.
+
 ## Reading the results
 
-The loop polls the window and presents without requesting a frame
-callback, so it measures unpaced submission throughput rather than
-display rate. Present may still block inside the driver or compositor.
 Compare identical count, warmup and frame budgets, alternate backend
 order between runs, and keep the same machine, driver and display
 setup. Small counts such as 16 and 48 stand in for Sunward-sized

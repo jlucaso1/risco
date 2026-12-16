@@ -2,11 +2,10 @@
 
 An ignored test in `src/platform/checks/profile.rs` times one retained
 grid batch through the Vulkan present path. It runs only under
-`cfg(test)`. There is no feature flag and no shipping code path for it.
-The meters it reads already live in `src/platform/checks.rs`. They count
-recorded draws, binds, upload copies and bytes, capacity growth, and
-bytes requested per heap. The GPU interval comes from the existing
-timestamp queries.
+`cfg(test)`, with no feature flag and no shipping code path. The meters
+it reads live in `src/platform/checks.rs` and count recorded draws,
+binds, upload copies and bytes, capacity growth, and bytes requested
+per heap. The GPU interval comes from the existing timestamp queries.
 
 ## Opt in
 
@@ -17,26 +16,35 @@ profile. It fails on a software renderer.
 
 ## Run
 
-Run it under a private headless display wrapper from your environment.
-Pass the driver manifest through `VK_DRIVER_FILES`. Add validation
-layers only for a correctness run, not for a timing sample.
+Run it under a headless compositor. The command below uses the same
+`gamescope` defaults as `tools/graphics.sh`. Driver variables such as
+`VK_DRIVER_FILES` stay in the environment and reach the test child
+through the compositor.
 
 ```sh
-timeout 120 <display-wrapper> env DISABLE_GAMESCOPE_WSI=1 \
-    VK_DRIVER_FILES="$VK_DRIVER_FILES" \
-    RISCO_FRAME_PROFILE=1 \
+runtime=$(mktemp -d /tmp/risco-profile.XXXXXXXX)
+timeout --kill-after=10s 120s \
+    env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET \
+        -u PULSE_SERVER -u PIPEWIRE_REMOTE -u PIPEWIRE_SOCKET \
+        XDG_RUNTIME_DIR="$runtime" \
+    gamescope --backend headless --expose-wayland \
+    -w 800 -h 520 -W 800 -H 520 -r 60 -- \
+    env DISABLE_GAMESCOPE_WSI=1 RISCO_FRAME_PROFILE=1 \
     forge test --locked --lib --release --features vulkan \
     platform::checks::profile::vulkan_frame_profile \
     -- --ignored --nocapture --test-threads=1
+status=$?
+rm -rf -- "$runtime"
+test "$status" = 0
 ```
 
 The test needs a Wayland compositor and GPU readback. Keep the timeout.
 A timeout is a failed run, not a slow measurement.
 
-For correctness under validation layers, add the layer path and
-instance layer settings from your environment in the same command
-shape. Report validation-off timing samples and validation-on
-correctness runs separately. Do not mix the two number sets.
+For a correctness run, add validation in the same command shape, for
+example `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` in the
+`env` arguments. Report validation-off timing samples and
+validation-on correctness runs separately. Do not mix the two sets.
 
 ## Workload
 
@@ -45,16 +53,15 @@ The window opens at 320 by 240. The row reports the actual framebuffer
 extent and window size, so scaled runs stay readable.
 
 Buckets run in order. The test fails closed if the window size or
-the framebuffer extent changes at any point. The row reports the
-actual framebuffer extent.
+the framebuffer extent changes at any point.
 
 - `cold` covers the first use of each swapchain image. Each such frame
   uploads the full batch and records commands once. Acquisition order
   is not assumed to cycle. The test tracks state in one array indexed
   by image and searches within a frame cap. If the cap ends before
-  every available image is cold, the test prints
-  `RISCO_FRAME_PROFILE_INCOMPLETE reason=cold` and stops. No profile
-  row follows. A repeat frame for a known image must record nothing
+  every available image is cold, it prints
+  `RISCO_FRAME_PROFILE_INCOMPLETE reason=cold` and stops, with no
+  profile row. A repeat frame for a known image must record nothing
   and upload nothing.
 - `retained` presents the unchanged batch 24 times. It records nothing
   and uploads nothing.
@@ -101,21 +108,16 @@ for acquire, fence, prepare, record, submit, present, and readback.
 
 The sampler holds at most one sample per phase per frame. A second sample for a phase in one frame fails the run.
 
-Phase meanings follow the code paths.
-
-- `acquire` wraps `vkAcquireNextImageKHR`. A blocking wait for a free
-  image lands here.
-- `fence` wraps the wait at the start of frame preparation for the
-  acquired image.
-- `prepare` covers upload and recording decisions after that wait. It
-  ends before command recording starts.
-- `record` wraps command buffer recording when it happens. Reused
-  recordings have no sample.
-- `submit` wraps fence reset and `vkQueueSubmit`.
-- `present` wraps `vkQueuePresentKHR`. It measures submission to the
-  compositor, not display time.
-- `readback` covers the test only fence wait and host copy in
-  `pixels`. It appears only in the readback bucket.
+Phase meanings follow the code paths. `acquire` wraps
+`vkAcquireNextImageKHR`, so a blocking wait for a free image lands
+there. `fence` waits for the acquired image at the start of frame
+preparation. `prepare` covers upload and recording decisions after
+that wait and ends before recording starts. `record` wraps command
+recording when it happens. Reused recordings have no sample.
+`submit` wraps fence reset and `vkQueueSubmit`. `present` wraps
+`vkQueuePresentKHR` and measures submission to the compositor, not
+display time. `readback` covers the test-only fence wait and host
+copy in `pixels`, and appears only in the readback bucket.
 
 The GPU fields use the prefix `gpu_`. The interval runs from the top
 of the pipe to the bottom of the pipe at the end of the render pass.
@@ -123,9 +125,8 @@ of the pipe to the bottom of the pipe at the end of the render pass.
 each frame. `gpu_supported=0` means the device reported no usable
 timestamps and the `gpu_` fields are zeroes, not measurements.
 
-Percentile ranks come from the shared `bench/profile.rs` module,
-included into this test build. Ranks use nearest rank over the bucket
-samples.
+Percentile ranks use nearest rank over the bucket samples, from the
+shared `bench/profile.rs` module included into this test build.
 
 The test fails closed on meter inconsistencies. It asserts one sample
 per required phase per profile frame, no readback samples in the

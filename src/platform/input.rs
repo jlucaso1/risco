@@ -209,8 +209,8 @@ pub enum InputEvent {
         /// 120 raw units, as 15 logical pixels times the DPI buffer
         /// scale. Smaller raw deltas from high-resolution wheels or
         /// precision touchpads convert proportionally. Windows reports
-        /// wheel up and left as positive, so its dispatcher negates
-        /// vertical deltas.
+        /// wheel up as positive, so its dispatcher negates vertical
+        /// deltas. Positive horizontal already means right.
         value: f32,
     },
     /// Keyboard focus arrived for this surface.

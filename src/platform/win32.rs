@@ -598,9 +598,9 @@ fn point_from_lparam(l_param: isize) -> [f32; 2] {
 }
 
 /// Convert one raw wheel delta into buffer pixels at the window DPI.
-/// Windows reports wheel up and left as positive, so vertical is
-/// negated to the shared positive-down convention. Horizontal stays
-/// positive to the right.
+/// Windows reports wheel up as positive, so vertical is negated to
+/// the shared positive-down convention. Horizontal stays positive
+/// to the right.
 #[cfg(feature = "input")]
 fn wheel_from_raw(delta: i16, dpi: u32, vertical: bool) -> f32 {
     let signed = if vertical {
