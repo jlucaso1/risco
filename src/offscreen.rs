@@ -343,9 +343,9 @@ impl Offscreen {
                 // Stored destination bytes are premultiplied. Source
                 // color scales by its own alpha before the over step,
                 // and result alpha accumulates instead of scaling.
-                for channel in 0..3 {
+                for (channel, &source) in src[..3].iter().enumerate() {
                     let dst = f64::from(self.pixels[index + channel]) / 255.;
-                    let blended = (src[channel] * alpha + dst * rest).clamp(0., 1.);
+                    let blended = (source * alpha + dst * rest).clamp(0., 1.);
                     self.pixels[index + channel] = (blended * 255.).round() as u8;
                 }
                 let dst_alpha = f64::from(self.pixels[index + 3]) / 255.;
