@@ -556,10 +556,15 @@ impl<'a> Stroke<'a> {
     }
 }
 
-fn stroke_path(batch: &mut Batch, width: f64, color: Color, points: &[Pt]) -> DrawResult {
+fn stroke_points(
+    batch: &mut Batch,
+    width: f64,
+    color: Color,
+    points: impl IntoIterator<Item = Pt>,
+) -> DrawResult {
     let mut stroke = Stroke::new(batch, width, color);
     for point in points {
-        stroke.feed(*point)?;
+        stroke.feed(point)?;
     }
     stroke.finish()
 }
@@ -576,7 +581,7 @@ impl Canvas<'_> {
         check_representable(b, margin)?;
         let triangles = stroke_triangles(1, width, a == b)?;
         append_shape(self.batch, triangles, |batch| {
-            stroke_path(batch, width, color, &[a, b])
+            stroke_points(batch, width, color, [a, b])
         })
     }
 
@@ -600,11 +605,14 @@ impl Canvas<'_> {
         }
         let triangles = stroke_triangles(distinct - 1, width, distinct <= 1)?;
         append_shape(self.batch, triangles, |batch| {
-            let mut stroke = Stroke::new(batch, width, color);
-            for point in points {
-                stroke.feed(Pt::new(f64::from(point.x), f64::from(point.y)))?;
-            }
-            stroke.finish()
+            stroke_points(
+                batch,
+                width,
+                color,
+                points
+                    .iter()
+                    .map(|point| Pt::new(f64::from(point.x), f64::from(point.y))),
+            )
         })
     }
 
@@ -682,12 +690,13 @@ impl Canvas<'_> {
         let segments = quadratic_segments(start, control, end);
         let triangles = stroke_triangles(segments, width, start == control && control == end)?;
         append_shape(self.batch, triangles, |batch| {
-            let mut stroke = Stroke::new(batch, width, color);
-            for index in 0..=segments {
-                let t = index as f64 / segments as f64;
-                stroke.feed(quadratic_at(start, control, end, t))?;
-            }
-            stroke.finish()
+            stroke_points(
+                batch,
+                width,
+                color,
+                (0..=segments)
+                    .map(|index| quadratic_at(start, control, end, index as f64 / segments as f64)),
+            )
         })
     }
 
@@ -717,12 +726,20 @@ impl Canvas<'_> {
         let dot_only = start == control1 && control1 == control2 && control2 == end;
         let triangles = stroke_triangles(segments, width, dot_only)?;
         append_shape(self.batch, triangles, |batch| {
-            let mut stroke = Stroke::new(batch, width, color);
-            for index in 0..=segments {
-                let t = index as f64 / segments as f64;
-                stroke.feed(cubic_at(start, control1, control2, end, t))?;
-            }
-            stroke.finish()
+            stroke_points(
+                batch,
+                width,
+                color,
+                (0..=segments).map(|index| {
+                    cubic_at(
+                        start,
+                        control1,
+                        control2,
+                        end,
+                        index as f64 / segments as f64,
+                    )
+                }),
+            )
         })
     }
 }

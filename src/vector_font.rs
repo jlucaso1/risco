@@ -3,14 +3,18 @@
 use crate::{DrawResult, Error, Rect, Size, Texture, TexturedBatch};
 use std::{
     cell::{Cell, OnceCell},
-    ffi::CString,
     iter::Peekable,
     marker::PhantomData,
-    os::raw::{c_char, c_int, c_long, c_short, c_ulong, c_ushort, c_void},
     path::Path,
     rc::Rc,
     str::Chars,
 };
+
+mod atlas;
+mod ft;
+
+use atlas::{cell_size, pack};
+use ft::{Face, Library, StagedGlyph};
 
 const MAX_PIXEL_SIZE: u32 = 256;
 const MAX_ATLAS_DIMENSION: u32 = 4096;
@@ -40,15 +44,17 @@ fn alloc_kern_cache() -> Option<Box<[Cell<KernSlot>]>> {
     Some(slots.into_boxed_slice())
 }
 
+fn reserve_exact<T>(values: &mut Vec<T>, count: usize) -> DrawResult {
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| Error::OutOfMemory)
+}
+
 #[derive(Clone, Copy)]
 struct KernSlot {
     key: u32,
     value: f32,
 }
-
-// FreeType constants, checked against the system headers.
-const FT_LOAD_RENDER: c_int = 1 << 2;
-const FT_PIXEL_MODE_GRAY: u8 = 2;
 
 #[derive(Clone, Copy)]
 struct GlyphRecord {
@@ -137,8 +143,7 @@ impl FontCoverage {
 pub(crate) fn coverage_to_rgba(coverage: &[u8]) -> DrawResult<Vec<u8>> {
     let bytes = coverage.len().checked_mul(4).ok_or(Error::InvalidFont)?;
     let mut rgba: Vec<u8> = Vec::new();
-    rgba.try_reserve_exact(bytes)
-        .map_err(|_| Error::OutOfMemory)?;
+    reserve_exact(&mut rgba, bytes)?;
     for &value in coverage {
         rgba.extend_from_slice(&[255, 255, 255, value]);
     }
@@ -210,9 +215,7 @@ impl VectorFont {
             return Err(Error::InvalidFont);
         }
         let mut chars: Vec<char> = Vec::new();
-        chars
-            .try_reserve_exact(charset.len())
-            .map_err(|_| Error::OutOfMemory)?;
+        reserve_exact(&mut chars, charset.len())?;
         chars.extend_from_slice(charset);
         chars.sort_unstable();
         chars.dedup();
@@ -226,29 +229,22 @@ impl VectorFont {
 
         let library = Library::init()?;
         let face = Face::new(&library, path)?;
-        // SAFETY: the face was just created by FreeType and is still owned.
-        let status = unsafe { FT_Set_Pixel_Sizes(face.raw, 0, pixel_size) };
-        if status != 0 {
+        if !face.set_pixel_sizes(pixel_size) {
             return Err(Error::InvalidFont);
         }
-        // SAFETY: a usable face always carries its size and glyph slot.
-        let (ascent, descent, line_height) = unsafe {
-            let size = (*face.raw).size;
-            if size.is_null() || (*face.raw).glyph.is_null() {
-                return Err(Error::InvalidFont);
-            }
-            let metrics = (*size).metrics;
-            let ascent = metrics.ascender as f32 / SUBPIXEL_SCALE;
-            let Some(descender) = metrics.descender.checked_neg() else {
-                return Err(Error::InvalidFont);
-            };
-            let descent = descender as f32 / SUBPIXEL_SCALE;
-            let mut line_height = metrics.height as f32 / SUBPIXEL_SCALE;
-            if line_height <= 0. {
-                line_height = ascent + descent;
-            }
-            (ascent, descent.max(0.), line_height)
+        let Some((ascender, descender, height)) = face.raw_metrics() else {
+            return Err(Error::InvalidFont);
         };
+        let ascent = ascender as f32 / SUBPIXEL_SCALE;
+        let Some(descender) = descender.checked_neg() else {
+            return Err(Error::InvalidFont);
+        };
+        let descent = descender as f32 / SUBPIXEL_SCALE;
+        let mut line_height = height as f32 / SUBPIXEL_SCALE;
+        if line_height <= 0. {
+            line_height = ascent + descent;
+        }
+        let descent = descent.max(0.);
         if !ascent.is_finite()
             || !descent.is_finite()
             || !line_height.is_finite()
@@ -258,15 +254,13 @@ impl VectorFont {
         }
 
         let mut staged: Vec<StagedGlyph> = Vec::new();
-        staged
-            .try_reserve_exact(chars.len())
-            .map_err(|_| Error::OutOfMemory)?;
+        reserve_exact(&mut staged, chars.len())?;
         // The tight pixel total is bounded before each glyph copies its
         // bitmap. A charset that cannot fit the atlas fails here instead
         // of staging unbounded grey data first.
         let mut area_left = MAX_STAGED_AREA;
         for &ch in &chars {
-            staged.push(load_glyph(&face, ch, &mut area_left)?);
+            staged.push(face.load_glyph(ch, &mut area_left)?);
         }
 
         let packed = pack(&staged)?;
@@ -276,9 +270,7 @@ impl VectorFont {
             .checked_mul(atlas_height as usize)
             .ok_or(Error::InvalidFont)?;
         let mut pixels: Vec<u8> = Vec::new();
-        pixels
-            .try_reserve_exact(texels)
-            .map_err(|_| Error::OutOfMemory)?;
+        reserve_exact(&mut pixels, texels)?;
         // Zero from the start. The margin around each glyph stays
         // zero, so filtering at a glyph edge samples no coverage from
         // outside the glyph.
@@ -312,9 +304,7 @@ impl VectorFont {
         };
 
         let mut glyphs: Vec<GlyphRecord> = Vec::new();
-        glyphs
-            .try_reserve_exact(staged.len())
-            .map_err(|_| Error::OutOfMemory)?;
+        reserve_exact(&mut glyphs, staged.len())?;
         for (glyph, &(cell_x, cell_y)) in staged.iter().zip(positions.iter()) {
             let (cell_width, cell_height) = cell_size(glyph);
             glyphs.push(GlyphRecord {
@@ -487,23 +477,13 @@ impl VectorFont {
         {
             return Ok(hit.value);
         }
-        let mut pair = FtVector { x: 0, y: 0 };
-        // SAFETY: both records carry indices from FT_Get_Char_Index on
-        // this face. The font is confined to one thread, and no other
-        // borrow of the face is live while a scan runs.
-        let status = unsafe {
-            FT_Get_Kerning(
-                self.face.raw,
+        let value = self
+            .face
+            .kern(
                 self.glyphs[left].glyph_index,
                 self.glyphs[right].glyph_index,
-                0,
-                &mut pair,
             )
-        };
-        if status != 0 {
-            return Err(Error::InvalidFont);
-        }
-        let value = pair.x as f32 / SUBPIXEL_SCALE;
+            .ok_or(Error::InvalidFont)?;
         if let Some(slots) = self.kern_cache.get_or_init(alloc_kern_cache).as_deref() {
             slots[slot].set(KernSlot { key, value });
         }
@@ -725,582 +705,18 @@ impl<'a> Scanner<'a> {
     }
 }
 
-struct StagedGlyph {
-    ch: char,
-    index: u32,
-    advance: f32,
-    bearing_x: i32,
-    bearing_top: i32,
-    width: u32,
-    height: u32,
-    gray: Vec<u8>,
-}
-
-fn load_glyph(face: &Face, ch: char, area_left: &mut usize) -> DrawResult<StagedGlyph> {
-    // SAFETY: the face stays alive for the whole call, and each load is
-    // finished before the slot is read again for the next character.
-    let index = unsafe { FT_Get_Char_Index(face.raw, ch as c_ulong) };
-    if index == 0 {
-        return Err(Error::InvalidFont);
-    }
-    let status = unsafe { FT_Load_Char(face.raw, ch as c_ulong, FT_LOAD_RENDER) };
-    if status != 0 {
-        return Err(Error::InvalidFont);
-    }
-    // SAFETY: the slot pointer is owned by the face. The fields copied
-    // here stay valid until the next load on this face.
-    let (advance_raw, bearing_x, bearing_top, bitmap) = unsafe {
-        let slot = (*face.raw).glyph;
-        if slot.is_null() {
-            return Err(Error::InvalidFont);
-        }
-        (
-            (*slot).metrics.hori_advance,
-            (*slot).bitmap_left,
-            (*slot).bitmap_top,
-            (*slot).bitmap,
-        )
-    };
-    let advance = advance_raw as f32 / SUBPIXEL_SCALE;
-    if !advance.is_finite() {
-        return Err(Error::InvalidFont);
-    }
-    let (width, height) = (bitmap.width, bitmap.rows);
-    if width == 0 && height == 0 {
-        return Ok(StagedGlyph {
-            ch,
-            index,
-            advance,
-            bearing_x,
-            bearing_top,
-            width: 0,
-            height: 0,
-            gray: Vec::new(),
-        });
-    }
-    if width == 0
-        || height == 0
-        || width > MAX_ATLAS_DIMENSION
-        || height > MAX_ATLAS_DIMENSION
-        || bitmap.pixel_mode != FT_PIXEL_MODE_GRAY
-        || bitmap.buffer.is_null()
-        || !(2..=256).contains(&bitmap.num_grays)
-    {
-        return Err(Error::InvalidFont);
-    }
-    // Bound the tight copy before allocating it. The caller budget is
-    // the atlas texel count, so the staged total stays bounded too.
-    let area = (width as usize)
-        .checked_mul(height as usize)
-        .ok_or(Error::InvalidFont)?;
-    if area > *area_left {
-        return Err(Error::InvalidFont);
-    }
-    // SAFETY: the rasterizer owns this buffer for the glyph slot and its
-    // allocation spans one stride per row. The slot stays untouched
-    // until the copy finishes. Only live width bytes per row get sliced.
-    let gray =
-        unsafe { unpack_gray_ptr(bitmap.buffer, width, height, bitmap.pitch, bitmap.num_grays) }?;
-    *area_left -= area;
-    Ok(StagedGlyph {
-        ch,
-        index,
-        advance,
-        bearing_x,
-        bearing_top,
-        width,
-        height,
-        gray,
-    })
-}
-
-fn checked_stride(pitch: i32, width: u32) -> DrawResult<(i64, usize)> {
-    // Widen before negating, then take the absolute value checked.
-    let pitch = i64::from(pitch);
-    let stride = pitch.checked_abs().ok_or(Error::InvalidFont)?;
-    if pitch == 0 || stride < i64::from(width) {
-        return Err(Error::InvalidFont);
-    }
-    let stride = usize::try_from(stride).map_err(|_| Error::InvalidFont)?;
-    Ok((pitch, stride))
-}
-
-/// Bytes from the buffer start to the last live pixel of the last row.
-fn row_span(width: u32, height: u32, stride: usize) -> DrawResult<usize> {
-    (height as usize - 1)
-        .checked_mul(stride)
-        .and_then(|skip| skip.checked_add(width as usize))
-        .ok_or(Error::InvalidFont)
-}
-
-fn physical_row(row: usize, height: u32, pitch: i64) -> usize {
-    if pitch < 0 {
-        height as usize - 1 - row
-    } else {
-        row
-    }
-}
-
-/// Append one live row. Samples scale from `0..num_grays` to `0..255`.
-fn push_row(out: &mut Vec<u8>, bytes: &[u8], num_grays: u16) -> DrawResult<()> {
-    if num_grays == 256 {
-        out.extend_from_slice(bytes);
-        return Ok(());
-    }
-    let top = u32::from(num_grays - 1);
-    for &sample in bytes {
-        if u16::from(sample) >= num_grays {
-            return Err(Error::InvalidFont);
-        }
-        out.push((u32::from(sample) * 255 / top) as u8);
-    }
-    Ok(())
-}
-
-/// Copy tight rows from physical storage held in a slice. Negative
-/// pitch stores the bottom logical row first, so logical row `r` sits
-/// at physical row `height - 1 - r`. Stepping by the signed pitch from
-/// the buffer start would read before the buffer.
 #[cfg(test)]
-fn unpack_gray(
-    physical: &[u8],
-    width: u32,
-    height: u32,
-    pitch: i32,
-    num_grays: u16,
-) -> DrawResult<Vec<u8>> {
-    if width == 0 || height == 0 || !(2..=256).contains(&num_grays) {
-        return Err(Error::InvalidFont);
-    }
-    let (_, stride) = checked_stride(pitch, width)?;
-    if physical.len() < row_span(width, height, stride)? {
-        return Err(Error::InvalidFont);
-    }
-    // SAFETY: The input slice covers the complete checked span.
-    unsafe { unpack_gray_ptr(physical.as_ptr(), width, height, pitch, num_grays) }
-}
+const FONT_CANDIDATES: [&str; 8] = [
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
+];
 
-/// Copy a raw FreeType bitmap. Only the live `width` bytes of
-/// each row become a slice. Padding bytes may be uninitialized, so no
-/// slice ever covers the full span.
-///
-/// # Safety
-/// `buffer` must stay valid for the checked span for the call. FreeType
-/// glyph slots meet this until the next load on the face.
-unsafe fn unpack_gray_ptr(
-    buffer: *const u8,
-    width: u32,
-    height: u32,
-    pitch: i32,
-    num_grays: u16,
-) -> DrawResult<Vec<u8>> {
-    if width == 0 || height == 0 || !(2..=256).contains(&num_grays) {
-        return Err(Error::InvalidFont);
-    }
-    let (pitch, stride) = checked_stride(pitch, width)?;
-    // One span calculation bounds every row offset below.
-    let span = row_span(width, height, stride)?;
-    if isize::try_from(span).is_err() {
-        return Err(Error::InvalidFont);
-    }
-    let mut gray: Vec<u8> = Vec::new();
-    gray.try_reserve_exact(
-        (width as usize)
-            .checked_mul(height as usize)
-            .ok_or(Error::InvalidFont)?,
-    )
-    .map_err(|_| Error::OutOfMemory)?;
-    for row in 0..height as usize {
-        let start = physical_row(row, height, pitch)
-            .checked_mul(stride)
-            .ok_or(Error::InvalidFont)?;
-        // SAFETY: `start` is below the checked span, and the buffer is
-        // valid for that span by the caller contract. The first `width`
-        // bytes at that offset are live pixels.
-        let src = unsafe { buffer.add(start) };
-        // SAFETY: same contract. Only live pixels are sliced here.
-        let bytes = unsafe { std::slice::from_raw_parts(src, width as usize) };
-        push_row(&mut gray, bytes, num_grays)?;
-    }
-    Ok(gray)
-}
-
-/// Shelf pack over the power-of-two widths that fit the widest cell,
-/// keeping the smallest area, then the squarest shape. Glyphs keep
-/// charset order, which keeps the atlas stable between runs of the
-/// same inputs. Returns the atlas size and one cell origin per staged
-/// glyph.
-struct PackedAtlas {
-    width: u32,
-    height: u32,
-    positions: Vec<(u32, u32)>,
-}
-
-fn cell_size(glyph: &StagedGlyph) -> (u32, u32) {
-    if glyph.width == 0 {
-        (0, 0)
-    } else {
-        (
-            glyph.width + 2 * GLYPH_MARGIN,
-            glyph.height + 2 * GLYPH_MARGIN,
-        )
-    }
-}
-
-/// Shelf height at `width`, or None when it passes `cap` or a checked
-/// sum overflows. Used height never shrinks, so passing the cap ends
-/// the trial early.
-fn shelf_height(staged: &[StagedGlyph], width: u32, cap: u32) -> Option<u32> {
-    let (mut x, mut y, mut row_height) = (0u32, 0u32, 0u32);
-    for glyph in staged {
-        let (cell_w, cell_h) = cell_size(glyph);
-        if cell_w == 0 {
-            continue;
-        }
-        if x > 0 && x.checked_add(cell_w)? > width {
-            y = y.checked_add(row_height)?;
-            x = 0;
-            row_height = 0;
-        }
-        x = x.checked_add(cell_w)?;
-        row_height = row_height.max(cell_h);
-        if y.checked_add(row_height)? > cap {
-            return None;
-        }
-    }
-    y.checked_add(row_height)
-}
-
-fn pack(staged: &[StagedGlyph]) -> DrawResult<PackedAtlas> {
-    let widest = staged.iter().map(|g| cell_size(g).0).max().unwrap_or(0);
-    let mut positions: Vec<(u32, u32)> = Vec::new();
-    positions
-        .try_reserve_exact(staged.len())
-        .map_err(|_| Error::OutOfMemory)?;
-    if widest == 0 {
-        positions.resize(staged.len(), (0, 0));
-        return Ok(PackedAtlas {
-            width: 1,
-            height: 1,
-            positions,
-        });
-    }
-    if widest > MAX_ATLAS_DIMENSION {
-        return Err(Error::InvalidFont);
-    }
-    // Try the powers of two that can hold the widest cell, at most
-    // twelve widths, and keep the smallest area. Ties prefer the
-    // squarer atlas, then the narrower one. Shelf height is not
-    // monotone in width, so no bound from other widths is trusted.
-    // The trials allocate nothing and stop at the atlas height cap.
-    let mut best: Option<(u64, u32, u32, u32)> = None;
-    let mut width = widest.next_power_of_two();
-    while width <= MAX_ATLAS_DIMENSION {
-        if let Some(height) = shelf_height(staged, width, MAX_ATLAS_DIMENSION)
-            && height > 0
-        {
-            let area = u64::from(width) * u64::from(height);
-            let score = (area, width.abs_diff(height), width, height);
-            if best.is_none_or(|current| score < current) {
-                best = Some(score);
-            }
-        }
-        match width.checked_mul(2) {
-            Some(next) => width = next,
-            None => break,
-        }
-    }
-    let (_, _, width, height) = best.ok_or(Error::InvalidFont)?;
-    // Place once at the winning width. Every coordinate is checked
-    // against the atlas before it is recorded.
-    let (mut x, mut y, mut row_height) = (0u32, 0u32, 0u32);
-    for glyph in staged {
-        let (cell_w, cell_h) = cell_size(glyph);
-        if cell_w == 0 {
-            positions.push((0, 0));
-            continue;
-        }
-        if x > 0 {
-            let end = x.checked_add(cell_w).ok_or(Error::InvalidFont)?;
-            if end > width {
-                x = 0;
-                y = y.checked_add(row_height).ok_or(Error::InvalidFont)?;
-                row_height = 0;
-            }
-        }
-        let right = x.checked_add(cell_w).ok_or(Error::InvalidFont)?;
-        let bottom = y.checked_add(cell_h).ok_or(Error::InvalidFont)?;
-        if right > width || bottom > MAX_ATLAS_DIMENSION {
-            return Err(Error::InvalidFont);
-        }
-        positions.push((x, y));
-        x = right;
-        row_height = row_height.max(cell_h);
-    }
-    if y.checked_add(row_height).ok_or(Error::InvalidFont)? != height {
-        return Err(Error::InvalidFont);
-    }
-    Ok(PackedAtlas {
-        width,
-        height,
-        positions,
-    })
-}
-
-// FreeType declarations. Only the fields read here are named. The structs
-// are prefixes of the C layouts in the system headers, with the offsets
-// asserted below on 64 bit Linux.
-#[allow(dead_code)]
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct FtVector {
-    x: c_long,
-    y: c_long,
-}
-
-#[allow(dead_code)]
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct FtBitmap {
-    rows: u32,
-    width: u32,
-    pitch: c_int,
-    buffer: *mut u8,
-    num_grays: c_ushort,
-    pixel_mode: u8,
-    palette_mode: u8,
-    palette: *mut c_void,
-}
-
-#[allow(dead_code)]
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct FtGlyphMetrics {
-    width: c_long,
-    height: c_long,
-    hori_bearing_x: c_long,
-    hori_bearing_y: c_long,
-    hori_advance: c_long,
-    vert_bearing_x: c_long,
-    vert_bearing_y: c_long,
-    vert_advance: c_long,
-}
-
-#[allow(dead_code)]
-#[repr(C)]
-struct FtGlyphSlotRec {
-    library: *mut c_void,
-    face: *mut FtFaceRec,
-    next: *mut FtGlyphSlotRec,
-    glyph_index: u32,
-    generic: [*mut c_void; 2],
-    metrics: FtGlyphMetrics,
-    linear_hori_advance: c_long,
-    linear_vert_advance: c_long,
-    advance: FtVector,
-    format: c_int,
-    bitmap: FtBitmap,
-    bitmap_left: c_int,
-    bitmap_top: c_int,
-}
-
-#[allow(dead_code)]
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct FtSizeMetrics {
-    x_ppem: c_ushort,
-    y_ppem: c_ushort,
-    x_scale: c_long,
-    y_scale: c_long,
-    ascender: c_long,
-    descender: c_long,
-    height: c_long,
-    max_advance: c_long,
-}
-
-#[allow(dead_code)]
-#[repr(C)]
-struct FtSizeRec {
-    face: *mut FtFaceRec,
-    generic: [*mut c_void; 2],
-    metrics: FtSizeMetrics,
-    internal: *mut c_void,
-}
-
-#[allow(dead_code)]
-#[repr(C)]
-struct FtGeneric {
-    data: *mut c_void,
-    finalizer: *mut c_void,
-}
-
-#[allow(dead_code)]
-#[repr(C)]
-struct FtFaceRec {
-    num_faces: c_long,
-    face_index: c_long,
-    face_flags: c_long,
-    style_flags: c_long,
-    num_glyphs: c_long,
-    family_name: *const c_char,
-    style_name: *const c_char,
-    num_fixed_sizes: c_int,
-    available_sizes: *mut c_void,
-    num_charmaps: c_int,
-    charmaps: *mut c_void,
-    generic: FtGeneric,
-    bbox: [c_long; 4],
-    units_per_em: c_ushort,
-    ascender: c_short,
-    descender: c_short,
-    height: c_short,
-    max_advance_width: c_short,
-    max_advance_height: c_short,
-    underline_position: c_short,
-    underline_thickness: c_short,
-    glyph: *mut FtGlyphSlotRec,
-    size: *mut FtSizeRec,
-}
-
-#[cfg(target_pointer_width = "64")]
-const _: () = {
-    use std::mem::{offset_of, size_of};
-    // FT_Long follows C long, which stays 32 bits on Win64.
-    let long = size_of::<c_long>();
-    assert!(size_of::<FtVector>() == 2 * long && offset_of!(FtVector, y) == long);
-    assert!(size_of::<FtBitmap>() == 40);
-    assert!(offset_of!(FtBitmap, pitch) == 8);
-    assert!(offset_of!(FtBitmap, buffer) == 16);
-    assert!(offset_of!(FtBitmap, pixel_mode) == 26);
-    assert!(size_of::<FtGlyphMetrics>() == 8 * long);
-    assert!(offset_of!(FtGlyphMetrics, hori_advance) == 4 * long);
-    assert!(offset_of!(FtGlyphSlotRec, metrics) == 48);
-    assert!(offset_of!(FtGlyphSlotRec, bitmap) == if cfg!(windows) { 104 } else { 152 });
-    assert!(offset_of!(FtGlyphSlotRec, bitmap_left) == offset_of!(FtGlyphSlotRec, bitmap) + 40);
-    assert!(size_of::<FtSizeMetrics>() == 7 * long);
-    assert!(offset_of!(FtSizeMetrics, ascender) == 3 * long);
-    assert!(offset_of!(FtSizeRec, metrics) == 24);
-    assert!(offset_of!(FtFaceRec, glyph) == if cfg!(windows) { 120 } else { 152 });
-    assert!(offset_of!(FtFaceRec, size) == offset_of!(FtFaceRec, glyph) + 8);
-};
-
-#[cfg_attr(windows, link(name = "freetype", kind = "raw-dylib"))]
-#[cfg_attr(not(windows), link(name = "freetype"))]
-unsafe extern "C" {
-    fn FT_Init_FreeType(library: *mut *mut c_void) -> c_int;
-    fn FT_Done_FreeType(library: *mut c_void) -> c_int;
-    fn FT_New_Face(
-        library: *mut c_void,
-        filepathname: *const c_char,
-        face_index: c_long,
-        aface: *mut *mut FtFaceRec,
-    ) -> c_int;
-    #[cfg(windows)]
-    fn FT_New_Memory_Face(
-        library: *mut c_void,
-        data: *const u8,
-        size: c_long,
-        face_index: c_long,
-        out: *mut *mut FtFaceRec,
-    ) -> c_int;
-    fn FT_Done_Face(face: *mut FtFaceRec) -> c_int;
-    fn FT_Set_Pixel_Sizes(face: *mut FtFaceRec, width: u32, height: u32) -> c_int;
-    fn FT_Get_Char_Index(face: *mut FtFaceRec, charcode: c_ulong) -> u32;
-    fn FT_Load_Char(face: *mut FtFaceRec, charcode: c_ulong, load_flags: c_int) -> c_int;
-    fn FT_Get_Kerning(
-        face: *mut FtFaceRec,
-        left_glyph: u32,
-        right_glyph: u32,
-        kern_mode: u32,
-        akerning: *mut FtVector,
-    ) -> c_int;
-}
-
-struct Library(*mut c_void);
-
-impl Library {
-    fn init() -> DrawResult<Self> {
-        let mut ptr: *mut c_void = std::ptr::null_mut();
-        // SAFETY: `ptr` is a valid out slot for the new library handle.
-        let status = unsafe { FT_Init_FreeType(&mut ptr) };
-        if status != 0 || ptr.is_null() {
-            return Err(Error::InvalidFont);
-        }
-        Ok(Self(ptr))
-    }
-}
-
-impl Drop for Library {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: the handle was created by FT_Init_FreeType and the
-            // face that borrowed it is dropped before this guard.
-            unsafe {
-                FT_Done_FreeType(self.0);
-            }
-        }
-    }
-}
-
-struct Face {
-    raw: *mut FtFaceRec,
-    #[cfg(windows)]
-    _data: Option<Vec<u8>>,
-}
-
-impl Face {
-    fn new(library: &Library, path: &Path) -> DrawResult<Self> {
-        let mut ptr = std::ptr::null_mut();
-        #[cfg(windows)]
-        if !path.as_os_str().as_encoded_bytes().is_ascii() {
-            // FreeType's Windows stream opens ANSI paths. Rust opens Unicode
-            // paths natively and the face must own the bytes until FT_Done_Face.
-            use std::io::Read;
-            let mut file = std::fs::File::open(path).map_err(|_| Error::InvalidFont)?;
-            let len = file.metadata().map_err(|_| Error::InvalidFont)?.len();
-            let len = c_long::try_from(len).map_err(|_| Error::InvalidFont)?;
-            let mut data = Vec::new();
-            data.try_reserve_exact(len as usize)
-                .map_err(|_| Error::OutOfMemory)?;
-            data.resize(len as usize, 0);
-            file.read_exact(&mut data).map_err(|_| Error::InvalidFont)?;
-            // SAFETY: The live library and boxed face share a lifetime. Moving
-            // the Vec into the guard leaves its allocation at a stable address.
-            let status = unsafe { FT_New_Memory_Face(library.0, data.as_ptr(), len, 0, &mut ptr) };
-            if status != 0 || ptr.is_null() {
-                return Err(Error::InvalidFont);
-            }
-            return Ok(Self {
-                raw: ptr,
-                _data: Some(data),
-            });
-        }
-        let path =
-            CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| Error::InvalidFont)?;
-        // SAFETY: The NUL-terminated path stays live through opening the face.
-        let status = unsafe { FT_New_Face(library.0, path.as_ptr(), 0, &mut ptr) };
-        if status != 0 || ptr.is_null() {
-            return Err(Error::InvalidFont);
-        }
-        Ok(Self {
-            raw: ptr,
-            #[cfg(windows)]
-            _data: None,
-        })
-    }
-}
-
-impl Drop for Face {
-    fn drop(&mut self) {
-        if !self.raw.is_null() {
-            // SAFETY: the handle was created by FT_New_Face and is owned
-            // by this guard alone.
-            unsafe {
-                FT_Done_Face(self.raw);
-            }
-        }
-    }
-}
 #[cfg(test)]
 pub(crate) fn system_font() -> Option<std::path::PathBuf> {
     #[cfg(windows)]
@@ -1312,20 +728,10 @@ pub(crate) fn system_font() -> Option<std::path::PathBuf> {
             }
         }
     }
-    for candidate in [
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSans-Regular.ttf",
-    ] {
+    FONT_CANDIDATES.iter().find_map(|candidate| {
         let path = std::path::PathBuf::from(candidate);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    None
+        path.is_file().then_some(path)
+    })
 }
 
 #[cfg(test)]
@@ -1344,21 +750,13 @@ mod tests {
     }
 
     fn proportional_font() -> Option<PathBuf> {
-        for candidate in [
-            "/usr/share/fonts/TTF/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/opentype/noto/NotoSans-Regular.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-            "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
-        ] {
-            let path = PathBuf::from(candidate);
-            if path.is_file() {
-                return Some(path);
-            }
-        }
-        None
+        super::FONT_CANDIDATES
+            .iter()
+            .filter(|path| !path.contains("Mono"))
+            .find_map(|candidate| {
+                let path = PathBuf::from(candidate);
+                path.is_file().then_some(path)
+            })
     }
 
     fn load_font() -> Option<VectorFont> {
@@ -1439,84 +837,6 @@ mod tests {
     }
 
     #[test]
-    fn pack_minimizes_area_and_keeps_cells_inside_and_disjoint() {
-        use super::{StagedGlyph, pack};
-        let glyph = |ch: char, width: u32, height: u32| StagedGlyph {
-            ch,
-            index: 1,
-            advance: 1.,
-            bearing_x: 0,
-            bearing_top: 0,
-            width,
-            height,
-            gray: vec![0; (width * height) as usize],
-        };
-        let staged = vec![
-            glyph('a', 10, 12),
-            glyph('b', 30, 5),
-            glyph('c', 0, 0),
-            glyph('d', 7, 20),
-            glyph('e', 16, 16),
-        ];
-        let packed = pack(&staged).unwrap();
-        assert_eq!(packed.positions.len(), staged.len());
-        assert!(packed.width >= 32 && packed.height >= 22);
-        assert!(packed.width <= super::MAX_ATLAS_DIMENSION);
-        assert!(packed.height <= super::MAX_ATLAS_DIMENSION);
-        // Independent brute force over the power-of-two widths that
-        // fit the widest cell must not beat the chosen area, and the
-        // chosen width is itself a power of two.
-        assert!(packed.width.is_power_of_two(), "width {}", packed.width);
-        let cells: Vec<(u32, u32)> = staged.iter().map(super::cell_size).collect();
-        let widest = cells.iter().map(|c| c.0).max().unwrap();
-        let mut best_area = u64::MAX;
-        let mut width = widest.next_power_of_two();
-        while width <= super::MAX_ATLAS_DIMENSION {
-            let (mut x, mut y, mut row) = (0u32, 0u32, 0u32);
-            for &(w, h) in &cells {
-                if w == 0 {
-                    continue;
-                }
-                if x > 0 && x + w > width {
-                    y += row;
-                    x = 0;
-                    row = 0;
-                }
-                x += w;
-                row = row.max(h);
-            }
-            let height = y + row;
-            if height <= super::MAX_ATLAS_DIMENSION && height > 0 {
-                best_area = best_area.min(u64::from(width) * u64::from(height));
-            }
-            width *= 2;
-        }
-        assert_eq!(
-            u64::from(packed.width) * u64::from(packed.height),
-            best_area,
-            "pack did not choose a minimum area power-of-two width"
-        );
-        // Every cell sits inside the atlas and no two cells overlap.
-        let mut placed: Vec<(u32, u32, u32, u32)> = Vec::new();
-        for (&(w, h), &(x, y)) in cells.iter().zip(&packed.positions) {
-            if w == 0 {
-                continue;
-            }
-            assert!(x + w <= packed.width && y + h <= packed.height);
-            for &(px, py, pw, ph) in &placed {
-                assert!(
-                    x + w <= px || px + pw <= x || y + h <= py || py + ph <= y,
-                    "cells overlap at ({x},{y})"
-                );
-            }
-            placed.push((x, y, w, h));
-        }
-        // All empty glyphs fit in a 1 by 1 atlas.
-        let empty = pack(&[glyph(' ', 0, 0)]).unwrap();
-        assert_eq!((empty.width, empty.height), (1, 1));
-    }
-
-    #[test]
     fn measure_and_placements_cover_kerning_and_lines() {
         let Some(font) = load_font() else { return };
         let size = font.measure("AV").unwrap();
@@ -1579,22 +899,6 @@ mod tests {
         assert_eq!(batch.vertices().len(), before);
     }
 
-    fn direct_kern(font: &VectorFont, left: usize, right: usize) -> f32 {
-        let mut pair = super::FtVector { x: 0, y: 0 };
-        // SAFETY: both indices came from FT_Get_Char_Index on this face.
-        let status = unsafe {
-            super::FT_Get_Kerning(
-                font.face.raw,
-                font.glyphs[left].glyph_index,
-                font.glyphs[right].glyph_index,
-                0,
-                &mut pair,
-            )
-        };
-        assert_eq!(status, 0);
-        pair.x as f32 / super::SUBPIXEL_SCALE
-    }
-
     // Placements recomputed through the uncached FreeType kern path.
     fn direct_placements(
         font: &VectorFont,
@@ -1619,7 +923,11 @@ mod tests {
             }
             let (index, record) = font.resolve(ch).unwrap();
             if let Some(previous_index) = previous {
-                pen += direct_kern(font, previous_index, index);
+                let kern = font
+                    .face
+                    .kern(font.glyphs[previous_index].glyph_index, record.glyph_index)
+                    .unwrap();
+                pen += kern;
             }
             previous = Some(index);
             if record.cell_width == 0 || record.cell_height == 0 {
@@ -1886,38 +1194,6 @@ mod tests {
             assert!(v.uv[0] >= middle - f32::EPSILON);
         }
         Ok(())
-    }
-
-    #[test]
-    fn negative_pitch_reads_physical_rows_in_reverse() {
-        use super::unpack_gray;
-        // Logical rows top to bottom are [1,2], [3,4], [5,6] with one
-        // padding byte per row. Positive pitch stores them in that order.
-        let down = [1, 2, 99, 3, 4, 99, 5, 6, 99];
-        assert_eq!(
-            unpack_gray(&down, 2, 3, 3, 256).unwrap(),
-            vec![1, 2, 3, 4, 5, 6]
-        );
-        // Negative pitch stores the bottom logical row at the buffer
-        // start. Reading row * pitch would step before the buffer.
-        let up = [5, 6, 99, 3, 4, 99, 1, 2, 99];
-        assert_eq!(
-            unpack_gray(&up, 2, 3, -3, 256).unwrap(),
-            vec![1, 2, 3, 4, 5, 6]
-        );
-        // Rejections happen before any row is copied.
-        assert!(unpack_gray(&up, 2, 3, 0, 256).is_err());
-        assert!(unpack_gray(&up, 4, 3, 3, 256).is_err());
-        assert!(unpack_gray(&up[..5], 2, 3, -3, 256).is_err());
-        assert!(unpack_gray(&up, 2, 3, -3, 4).is_err());
-        assert!(unpack_gray(&up, 2, 3, -3, 0).is_err());
-        assert!(unpack_gray(&up, 2, 3, -3, 257).is_err());
-        // Samples below 256 grey levels scale to the full 0..255 range.
-        assert_eq!(
-            unpack_gray(&[0, 1, 2, 3], 2, 2, 2, 4).unwrap(),
-            vec![0, 85, 170, 255]
-        );
-        assert_eq!(unpack_gray(&[0, 3], 2, 1, -2, 4).unwrap(), vec![0, 255]);
     }
 
     #[test]
