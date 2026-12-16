@@ -11,6 +11,21 @@ const GOLD: Color = [255, 187, 71, 255];
 const TEAL: Color = [26, 196, 191, 255];
 const WHITE: Color = [255, 242, 194, 255];
 const INK: Color = [35, 35, 61, 255];
+const SUN_AZIMUTH: f32 = 0.41;
+const SUN_DIRECTION: [f32; 2] = [0.3986093, -0.9171208];
+const BLOCK_NORMALS: [[f32; 2]; 4] = [[0., -1.], [1., 0.], [0., 1.], [-1., 0.]];
+
+const fn shade_amount(normal: [f32; 2]) -> f32 {
+    let light = normal[0] * SUN_DIRECTION[0] + normal[1] * SUN_DIRECTION[1];
+    0.43 - (if light > 0. { light } else { 0. }) * 0.37
+}
+
+const BLOCK_SHADES: [f32; 4] = [
+    shade_amount(BLOCK_NORMALS[0]),
+    shade_amount(BLOCK_NORMALS[1]),
+    shade_amount(BLOCK_NORMALS[2]),
+    shade_amount(BLOCK_NORMALS[3]),
+];
 
 fn mix(a: Color, b: Color, t: f32) -> Color {
     std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t) as u8)
@@ -19,6 +34,20 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
 fn shade(c: Color, t: f32) -> Color {
     mix(c, [36, 26, 68, 255], t)
 }
+
+fn sun_shade(c: Color, normal: [f32; 2]) -> Color {
+    shade(c, shade_amount(normal))
+}
+
+fn shadow_offset(distance: f32) -> [f32; 2] {
+    [-distance * SUN_DIRECTION[0], -distance * SUN_DIRECTION[1]]
+}
+
+fn shadow_center([x, z]: [f32; 2], distance: f32) -> [f32; 2] {
+    let [dx, dz] = shadow_offset(distance);
+    [x + dx, z + dz]
+}
+
 fn face(b: &mut Batch, points: [P; 4], c: Color) -> DrawResult {
     b.quad(points.map(|p| Vertex::new(p, c)))
 }
@@ -39,7 +68,7 @@ fn block(b: &mut Batch, [x, y, z]: P, [w, h, d]: P, c: Color) -> DrawResult {
         face(
             b,
             [corners[i], corners[j], top[j], top[i]],
-            shade(c, [0.12, 0.43, 0.27, 0.06][i]),
+            shade(c, BLOCK_SHADES[i]),
         )?;
     }
     face(b, corners, shade(c, 0.5))
@@ -59,10 +88,11 @@ fn frustum(
         let a = TAU * i as f32 / n as f32;
         let next = TAU * (i + 1) as f32 / n as f32;
         let (c, d) = (ring(top, cap, next), ring(top, cap, a));
+        let angle = (a + next) * 0.5;
         face(
             b,
             [ring(p, r, a), ring(p, r, next), c, d],
-            shade(color, 0.25 + 0.21 * (a - 0.35).cos()),
+            sun_shade(color, [angle.cos(), angle.sin()]),
         )?;
         if cap > 0. {
             tri(b, [top, d, c], color)?;
@@ -132,7 +162,7 @@ fn sky(batch: &mut Batch, [w, h]: [f32; 2], yaw: f32, pitch: f32) -> DrawResult 
     batch.quad([a, b, d, c])?;
     batch.quad([c, d, f, e])?;
     batch.rect(0., horizon + 0.08 * h, w, h * 2.5, [255, 204, 137, 255])?;
-    let angle = yaw + 0.41;
+    let angle = yaw + SUN_AZIMUTH;
     if angle.cos() > 0. {
         let center = Point {
             x: w * 0.5 + angle.tan() * h,
@@ -257,9 +287,10 @@ fn landscape(rings: &Rings) -> DrawResult<Batch> {
         }
     }
     for &([x, z], r) in &ROCKS {
+        let [sx, sz] = shadow_center([x, z], 0.455);
         rings.disc(
             &mut b,
-            [x + 0.38, 0.016, z + 0.25],
+            [sx, 0.016, sz],
             r * 1.34,
             r * 1.16,
             [169, 90, 87, 255],
@@ -501,10 +532,12 @@ impl World {
         for (i, (&[ex, ez], instance)) in g.foes.iter().zip(&mut self.drones).enumerate() {
             *instance = Matrix::translation([ex, 1.05 + (t * 3.8 + i as f32).sin() * 0.14, ez])
                 * Matrix::rotation_y((x - ex).atan2(z - ez));
-            rings.disc(b, [ex, 0.05, ez], 0.64, 0.43, [150, 71, 76, 255])?;
+            let [sx, sz] = shadow_center([ex, ez], 0.24);
+            rings.disc(b, [sx, 0.05, sz], 0.64, 0.43, [150, 71, 76, 255])?;
             rings.hoop(b, [ex, 0.055, ez], 0.85, 0.061, [254, 72, 64, 255])?;
         }
-        rings.disc(b, [x, 0.061, z], 0.53, 0.4, [155, 84, 78, 255])?;
+        let [sx, sz] = shadow_center([x, z], 0.32);
+        rings.disc(b, [sx, 0.061, sz], 0.53, 0.4, [155, 84, 78, 255])?;
         let speed = if g.dash > 0. { 1. } else { 0. };
         let bob = (session.stride.sin() * 0.065).abs() + speed * 0.12;
         let base = Matrix::translation([x, 0.08 + bob, z]) * Matrix::rotation_y(g.facing);
@@ -558,5 +591,15 @@ mod tests {
             assert_eq!(rings.dirs[2 * i].0.to_bits(), a.cos().to_bits());
             assert_eq!(rings.dirs[2 * i].1.to_bits(), a.sin().to_bits());
         }
+    }
+
+    #[test]
+    fn ground_shadows_point_away_from_the_sky_sun() {
+        let sun = [SUN_AZIMUTH.sin(), -SUN_AZIMUTH.cos()];
+        assert!((sun[0] - SUN_DIRECTION[0]).abs() < f32::EPSILON);
+        assert!((sun[1] - SUN_DIRECTION[1]).abs() < f32::EPSILON);
+        let shadow = shadow_offset(1.);
+        assert!((sun[0] + shadow[0]).abs() < f32::EPSILON);
+        assert!((sun[1] + shadow[1]).abs() < f32::EPSILON);
     }
 }
