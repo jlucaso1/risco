@@ -2,6 +2,7 @@
 
 use crate::{DrawResult, Error, Rect, Size, Texture, TexturedBatch};
 use std::{
+    cell::{Cell, OnceCell},
     ffi::CString,
     iter::Peekable,
     marker::PhantomData,
@@ -19,6 +20,32 @@ const MAX_CHARSET: usize = 1024;
 const MAX_STAGED_AREA: usize = 4096 * 4096;
 const GLYPH_MARGIN: u32 = 1;
 const SUBPIXEL_SCALE: f32 = 64.;
+const KERN_CACHE_SLOTS: usize = 256;
+const _: () = assert!(MAX_CHARSET <= 1024 && KERN_CACHE_SLOTS.is_power_of_two());
+const KERN_SLOT_SHIFT: u32 = 32 - KERN_CACHE_SLOTS.trailing_zeros();
+
+fn kern_slot(key: u32) -> usize {
+    (key.wrapping_mul(0x9E37_79B1) >> KERN_SLOT_SHIFT) as usize
+}
+
+fn alloc_kern_cache() -> Option<Box<[Cell<KernSlot>]>> {
+    let mut slots: Vec<Cell<KernSlot>> = Vec::new();
+    slots.try_reserve_exact(KERN_CACHE_SLOTS).ok()?;
+    slots.resize_with(KERN_CACHE_SLOTS, || {
+        Cell::new(KernSlot {
+            key: u32::MAX,
+            value: 0.,
+        })
+    });
+    Some(slots.into_boxed_slice())
+}
+
+#[derive(Clone, Copy)]
+struct KernSlot {
+    key: u32,
+    value: f32,
+}
+
 // FreeType constants, checked against the system headers.
 const FT_LOAD_RENDER: c_int = 1 << 2;
 const FT_PIXEL_MODE_GRAY: u8 = 2;
@@ -128,6 +155,10 @@ pub(crate) fn coverage_to_rgba(coverage: &[u8]) -> DrawResult<Vec<u8>> {
 pub struct VectorFont {
     coverage: FontCoverage,
     glyphs: Vec<GlyphRecord>,
+    ascii_index: [i16; 128],
+    // Allocated on the first kerned pair. Initialization runs at most
+    // once, and a failed allocation stores None to stay uncached.
+    kern_cache: OnceCell<Option<Box<[Cell<KernSlot>]>>>,
     // Drop order follows declaration order. The face must close before
     // the library it borrows.
     face: Face,
@@ -161,7 +192,8 @@ impl VectorFont {
     /// the limits above. FreeType keeps the font stream open and may
     /// read the file again during later kerning queries. On Windows a non-ASCII
     /// path requires keeping the font file in memory. Keep the file
-    /// in place while the font lives. No pair table is built.
+    /// in place while the font lives. Kerning results are memoized in a
+    /// bounded cache, so measured sizes stay exact for repeated text.
     pub fn load(
         path: &Path,
         pixel_size: u32,
@@ -300,9 +332,18 @@ impl VectorFont {
             });
         }
 
+        let mut ascii_index = [-1i16; 128];
+        for (index, glyph) in glyphs.iter().enumerate() {
+            if (glyph.ch as u32) < 128 {
+                ascii_index[glyph.ch as usize] =
+                    i16::try_from(index).map_err(|_| Error::InvalidFont)?;
+            }
+        }
         Ok(Self {
             coverage,
             glyphs,
+            ascii_index,
+            kern_cache: OnceCell::new(),
             face,
             _library: library,
             thread: PhantomData,
@@ -408,6 +449,15 @@ impl VectorFont {
     }
 
     fn find(&self, ch: char) -> Option<(usize, &GlyphRecord)> {
+        if (ch as u32) < 128 {
+            // The table holds every ASCII glyph record, so a miss here
+            // is a miss overall and needs no search.
+            let index = self.ascii_index[ch as usize];
+            return (index >= 0).then(|| {
+                let index = index as usize;
+                (index, &self.glyphs[index])
+            });
+        }
         let index = self.glyphs.binary_search_by_key(&ch, |g| g.ch).ok()?;
         Some((index, &self.glyphs[index]))
     }
@@ -426,6 +476,17 @@ impl VectorFont {
     }
 
     fn kern(&self, left: usize, right: usize) -> DrawResult<f32> {
+        debug_assert!(left < MAX_CHARSET && right < MAX_CHARSET);
+        // Record indices stay below MAX_CHARSET, so the pair packs
+        // into 20 bits and u32::MAX marks an empty slot.
+        let key = ((left as u32) << 10) | right as u32;
+        let slot = kern_slot(key);
+        if let Some(slots) = self.kern_cache.get().and_then(|slots| slots.as_deref())
+            && let hit = slots[slot].get()
+            && hit.key == key
+        {
+            return Ok(hit.value);
+        }
         let mut pair = FtVector { x: 0, y: 0 };
         // SAFETY: both records carry indices from FT_Get_Char_Index on
         // this face. The font is confined to one thread, and no other
@@ -442,11 +503,16 @@ impl VectorFont {
         if status != 0 {
             return Err(Error::InvalidFont);
         }
-        Ok(pair.x as f32 / SUBPIXEL_SCALE)
+        let value = pair.x as f32 / SUBPIXEL_SCALE;
+        if let Some(slots) = self.kern_cache.get_or_init(alloc_kern_cache).as_deref() {
+            slots[slot].set(KernSlot { key, value });
+        }
+        Ok(value)
     }
 
     fn scan(&self, text: &str, x: f32, y: f32) -> DrawResult<(Size, usize)> {
         let mut scanner = Scanner::new(self, text, x, y);
+        scanner.want_uv = false;
         let mut quads = 0usize;
         while let Some(step) = scanner.next_step() {
             let placement = step?;
@@ -559,6 +625,7 @@ struct Scanner<'a> {
     previous: Option<usize>,
     finished: bool,
     bad_origin: bool,
+    want_uv: bool,
 }
 
 impl<'a> Scanner<'a> {
@@ -577,6 +644,7 @@ impl<'a> Scanner<'a> {
             // Reported once, on the first step, so a caller that only
             // ever sees items still hears about a bad origin.
             bad_origin: !(text.is_empty() || x.is_finite() && y.is_finite()),
+            want_uv: true,
         }
     }
 
@@ -639,13 +707,19 @@ impl<'a> Scanner<'a> {
                 record.cell_width as f32,
                 record.cell_height as f32,
             );
-            let info = record.info(self.font.atlas_width, self.font.atlas_height);
+            let uv = if self.want_uv {
+                record
+                    .info(self.font.atlas_width, self.font.atlas_height)
+                    .uv
+            } else {
+                [0.; 4]
+            };
             self.pen += record.advance;
             return Some(Ok(GlyphPlacement {
                 ch,
                 glyph: record.ch,
                 dst,
-                uv: info.uv,
+                uv,
             }));
         }
     }
@@ -1503,6 +1577,218 @@ mod tests {
                 .is_err()
         );
         assert_eq!(batch.vertices().len(), before);
+    }
+
+    fn direct_kern(font: &VectorFont, left: usize, right: usize) -> f32 {
+        let mut pair = super::FtVector { x: 0, y: 0 };
+        // SAFETY: both indices came from FT_Get_Char_Index on this face.
+        let status = unsafe {
+            super::FT_Get_Kerning(
+                font.face.raw,
+                font.glyphs[left].glyph_index,
+                font.glyphs[right].glyph_index,
+                0,
+                &mut pair,
+            )
+        };
+        assert_eq!(status, 0);
+        pair.x as f32 / super::SUBPIXEL_SCALE
+    }
+
+    // Placements recomputed through the uncached FreeType kern path.
+    fn direct_placements(
+        font: &VectorFont,
+        text: &str,
+        x: f32,
+        y: f32,
+    ) -> Vec<crate::GlyphPlacement> {
+        use std::iter::Peekable;
+        use std::str::Chars;
+        let mut chars: Peekable<Chars<'_>> = text.chars().peekable();
+        let (mut pen, mut line, mut previous): (f32, f32, Option<usize>) = (0f32, 0f32, None);
+        let mut out = Vec::new();
+        while let Some(ch) = chars.next() {
+            if ch == '\n' || (ch == '\r' && chars.peek() == Some(&'\n')) {
+                if ch == '\r' {
+                    chars.next();
+                }
+                pen = 0.;
+                line += font.line_height();
+                previous = None;
+                continue;
+            }
+            let (index, record) = font.resolve(ch).unwrap();
+            if let Some(previous_index) = previous {
+                pen += direct_kern(font, previous_index, index);
+            }
+            previous = Some(index);
+            if record.cell_width == 0 || record.cell_height == 0 {
+                pen += record.advance;
+                continue;
+            }
+            let dst = crate::Rect::new(
+                x + pen + record.bearing_x as f32 - super::GLYPH_MARGIN as f32,
+                y + line + font.ascent() - record.bearing_top as f32 - super::GLYPH_MARGIN as f32,
+                record.cell_width as f32,
+                record.cell_height as f32,
+            );
+            out.push(crate::GlyphPlacement {
+                ch,
+                glyph: record.ch,
+                dst,
+                uv: record.info(font.atlas_width, font.atlas_height).uv,
+            });
+            pen += record.advance;
+        }
+        out
+    }
+
+    fn assert_bit_exact(font: &VectorFont, text: &str, x: f32, y: f32) {
+        let expected = direct_placements(font, text, x, y);
+        let got: Vec<crate::GlyphPlacement> = font
+            .placements(text, x, y)
+            .collect::<DrawResult<_>>()
+            .unwrap();
+        assert_eq!(got.len(), expected.len(), "placement count for {text:?}");
+        for (g, e) in got.iter().zip(&expected) {
+            assert_eq!((g.ch, g.glyph), (e.ch, e.glyph), "{text:?}");
+            assert_eq!(
+                g.dst.origin.x.to_bits(),
+                e.dst.origin.x.to_bits(),
+                "{text:?}"
+            );
+            assert_eq!(
+                g.dst.origin.y.to_bits(),
+                e.dst.origin.y.to_bits(),
+                "{text:?}"
+            );
+            assert_eq!(g.dst.size.width.to_bits(), e.dst.size.width.to_bits());
+            assert_eq!(g.dst.size.height.to_bits(), e.dst.size.height.to_bits());
+            for i in 0..4 {
+                assert_eq!(g.uv[i].to_bits(), e.uv[i].to_bits(), "uv {i} for {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn kern_cache_allocates_on_first_kerned_pair() {
+        let Some(font) = load_font() else { return };
+        assert!(font.kern_cache.get().is_none());
+        font.measure("A").unwrap();
+        assert!(font.kern_cache.get().is_none(), "one glyph kerns nothing");
+        font.measure("AV").unwrap();
+        assert!(font.kern_cache.get().is_some());
+    }
+
+    #[test]
+    fn kern_cache_survives_forced_hash_collisions() -> DrawResult {
+        let Some(font) = load_font() else {
+            return Ok(());
+        };
+        let mut by_slot: std::collections::HashMap<usize, Vec<(usize, usize)>> = Default::default();
+        for left in 0..font.glyphs.len() {
+            for right in 0..font.glyphs.len() {
+                let key = ((left as u32) << 10) | right as u32;
+                by_slot
+                    .entry(super::kern_slot(key))
+                    .or_default()
+                    .push((left, right));
+            }
+        }
+        let colliding: Vec<Vec<(usize, usize)>> = by_slot
+            .into_values()
+            .filter(|pairs| pairs.len() > 1)
+            .collect();
+        assert!(colliding.len() > 10, "expected many forced collisions");
+        for pairs in colliding.iter().take(4) {
+            let texts: Vec<String> = pairs
+                .iter()
+                .take(3)
+                .map(|&(left, right)| {
+                    let mut text = String::new();
+                    text.push(font.glyphs[left].ch);
+                    text.push(font.glyphs[right].ch);
+                    text
+                })
+                .collect();
+            for _ in 0..8 {
+                for text in &texts {
+                    assert_bit_exact(&font, text, 3., -2.);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kern_cache_matches_direct_freetype_on_mixed_text() -> DrawResult {
+        let Some(font) = load_font() else {
+            return Ok(());
+        };
+        assert_bit_exact(&font, "ÁÉÍÓÚÂÊÔÃÕÇáéíóúâêôãõç€AVVA", 0., 0.);
+        // Missing characters resolve through the fallback record, and
+        // DEL exercises the ASCII table miss.
+        assert_bit_exact(&font, "\u{1f642}AV\u{7f}To\u{1f642}\u{7f}", 10., 20.);
+        assert_bit_exact(&font, "AV\r\nVA\nTo\rTa", -5., 7.);
+        let pool = charset();
+        let mut seed: u64 = 0x2545_F491;
+        let mut text = String::new();
+        for _ in 0..2000 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            text.push(pool[(seed >> 33) as usize % pool.len()]);
+        }
+        assert_bit_exact(&font, &text, 0., 0.);
+        assert_bit_exact(&font, &text, 123.5, -40.25);
+        Ok(())
+    }
+
+    #[test]
+    fn drawn_glyph_bytes_match_direct_placements() -> DrawResult {
+        let Some(font) = load_font() else {
+            return Ok(());
+        };
+        let text = "AVÁv\u{1f642}To\u{7f}ÁV";
+        let tint = [10u8, 20, 30, 128];
+        let mut batch = TexturedBatch::default();
+        let size = font.draw(&mut batch, dummy_texture(), text, 3.5, 4.5, tint)?;
+        assert_eq!(size, font.measure(text)?);
+        let mut expected = Vec::new();
+        for placement in direct_placements(&font, text, 3.5, 4.5) {
+            let [a, b, c, d] = crate::TexturedVertex::image_quad(
+                placement.dst.checked_corners()?,
+                placement.uv,
+                tint,
+            )?;
+            expected.extend([a, b, c, a, c, d]);
+        }
+        let got = batch.vertices();
+        assert_eq!(got.len(), expected.len());
+        for (g, e) in got.iter().zip(&expected) {
+            assert_eq!(g.color, e.color);
+            for i in 0..3 {
+                assert_eq!(g.position[i].to_bits(), e.position[i].to_bits());
+            }
+            for i in 0..2 {
+                assert_eq!(g.uv[i].to_bits(), e.uv[i].to_bits());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ascii_miss_uses_the_fallback_or_none() {
+        let Some(font) = load_font() else { return };
+        // DEL is ASCII but absent from the test charset.
+        let mut placements = font.placements("\u{7f}A", 0., 0.);
+        let placed = placements.next().expect("one placement").unwrap();
+        assert_eq!(placed.ch, '\u{7f}');
+        assert_eq!(placed.glyph, '?');
+        for byte in 32u8..127 {
+            let ch = char::from(byte);
+            assert!(font.glyph(ch).is_some(), "{ch}");
+        }
     }
 
     #[test]
