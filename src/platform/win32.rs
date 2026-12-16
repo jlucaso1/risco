@@ -11,6 +11,8 @@ use super::input::{InputEvent, InputTracker, Key, PointerAxis, PointerButton, wh
 use crate::{DrawResult, Error};
 #[cfg(feature = "input")]
 use std::cell::RefCell;
+#[cfg(feature = "wake")]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::{
     cell::Cell,
     ffi::CStr,
@@ -264,6 +266,50 @@ unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> Hinstance;
     fn GetLastError() -> u32;
     fn GetTickCount64() -> u64;
+    #[cfg(feature = "wake")]
+    fn CreateEventW(
+        attrs: *const std::ffi::c_void,
+        manual: i32,
+        initial: i32,
+        name: *const u16,
+    ) -> RawHandle;
+    #[cfg(feature = "wake")]
+    fn SetEvent(event: RawHandle) -> i32;
+    #[cfg(feature = "wake")]
+    fn ResetEvent(event: RawHandle) -> i32;
+}
+
+#[cfg(feature = "wake")]
+pub(super) struct Signal(OwnedHandle);
+
+#[cfg(feature = "wake")]
+impl Signal {
+    pub fn new() -> DrawResult<Self> {
+        // SAFETY: The unnamed event starts clear. Reset it at delivery so
+        // poll and simultaneous native redraws consume the same request.
+        let raw = unsafe { CreateEventW(null(), 1, 0, null()) };
+        if raw.is_null() {
+            return Err(Error::Wake);
+        }
+        // SAFETY: CreateEventW returned a new handle owned by this signal.
+        Ok(Self(unsafe { OwnedHandle::from_raw_handle(raw) }))
+    }
+
+    pub fn set(&self) -> DrawResult {
+        // SAFETY: The shared owner keeps the event live through SetEvent.
+        if unsafe { SetEvent(self.0.as_raw_handle()) } == 0 {
+            return Err(Error::Wake);
+        }
+        Ok(())
+    }
+
+    pub fn reset(&self) -> DrawResult {
+        // SAFETY: Only the window thread resets this live event.
+        if unsafe { ResetEvent(self.0.as_raw_handle()) } == 0 {
+            return Err(Error::Disconnected);
+        }
+        Ok(())
+    }
 }
 
 #[link(name = "dwmapi")]
@@ -487,6 +533,8 @@ const fn key_code(vk: u32, scan: u32, extended: bool) -> Option<u32> {
 }
 
 struct State {
+    #[cfg(feature = "wake")]
+    wake: super::wake::Wake,
     logical: Cell<[i32; 2]>,
     pixels: Cell<[i32; 2]>,
     #[cfg(test)]
@@ -506,6 +554,8 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "wake")]
+            wake: super::wake::Wake::default(),
             logical: Cell::new([0, 0]),
             pixels: Cell::new([0, 0]),
             #[cfg(test)]
@@ -816,6 +866,8 @@ impl Connection {
     fn pending(&self) -> Event {
         let s = &self.state;
         if s.close.get() {
+            #[cfg(feature = "wake")]
+            s.wake.close();
             return Event::Close;
         }
         #[cfg(feature = "input")]
@@ -839,15 +891,29 @@ impl Connection {
     fn pump(&self, block: bool) -> DrawResult {
         unsafe {
             if block {
+                #[cfg(feature = "wake")]
+                let signal = self
+                    .state
+                    .wake
+                    .signal()
+                    .filter(|_| self.size().iter().all(|&d| d > 0))
+                    .map(|s| s.0.as_raw_handle());
+                #[cfg(not(feature = "wake"))]
+                let signal: Option<*mut std::ffi::c_void> = None;
+                // SAFETY: The window owns the event throughout the wait.
+                let handles = signal.as_slice();
                 let waited = MsgWaitForMultipleObjectsEx(
-                    0,
-                    null(),
+                    handles.len() as u32,
+                    handles.as_ptr(),
                     INFINITE,
                     QS_ALLINPUT,
                     MWMO_INPUTAVAILABLE,
                 );
                 if waited == WAIT_FAILED {
                     return Err(Error::Disconnected);
+                }
+                if signal.is_some() && waited == WAIT_OBJECT_0 {
+                    self.state.dirty.set(true);
                 }
             }
             loop {
@@ -925,7 +991,11 @@ impl Connection {
                         self.pump(true)?;
                     }
                 }
-                event => return Ok(event),
+                event => {
+                    #[cfg(feature = "wake")]
+                    self.state.wake.acknowledge()?;
+                    return Ok(event);
+                }
             }
         }
     }
@@ -941,7 +1011,22 @@ impl Connection {
             self.state.frame_pending.set(false);
             self.state.dirty.set(true);
         }
+        #[cfg(feature = "wake")]
+        if !self.state.frame_pending.get()
+            && self.size().iter().all(|&d| d > 0)
+            && self.state.wake.poll()?
+        {
+            self.state.dirty.set(true);
+        }
         Ok(self.pending())
+    }
+
+    #[cfg(feature = "wake")]
+    pub fn redraw_handle(&self) -> DrawResult<super::RedrawHandle> {
+        if self.state.close.get() {
+            return Err(Error::Disconnected);
+        }
+        self.state.wake.handle()
     }
 
     pub fn request_frame(&self) -> DrawResult {
@@ -1516,6 +1601,8 @@ mod tests {
             );
             assert_eq!(window.poll()?, Event::Idle);
             assert_eq!(window.size(), [0, 0]);
+            #[cfg(feature = "wake")]
+            window.redraw_handle()?.request_redraw()?;
             assert_eq!(window.poll()?, Event::Idle);
             assert_ne!(
                 unsafe { PostMessageW(hwnd, WM_SIZE, 0, (240 << 16) | 320) },
@@ -1525,6 +1612,16 @@ mod tests {
             match window.poll()? {
                 Event::Redraw { size, .. } => assert_eq!(size, [320, 240]),
                 other => panic!("expected redraw after restore, got {other:?}"),
+            }
+            #[cfg(feature = "wake")]
+            {
+                let handle = window.redraw_handle()?;
+                handle.request_redraw()?;
+                // SAFETY: Post only to the live window owned by this test.
+                assert_ne!(unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) }, 0);
+                assert_eq!(window.wait()?, Event::Close);
+                assert_eq!(handle.request_redraw(), Err(Error::Disconnected));
+                assert_eq!(window.redraw_handle().unwrap_err(), Error::Disconnected);
             }
             Ok(())
         });

@@ -2,12 +2,16 @@ use super::Event;
 #[cfg(feature = "input")]
 use super::input::{InputEvent, InputTracker, Key, PointerAxis, PointerButton};
 use crate::{DrawResult, Error};
+#[cfg(feature = "wake")]
+mod wake;
 use std::{
     cell::{Cell, RefCell},
     ffi::{CStr, c_char, c_long, c_void},
     os::fd::{FromRawFd, OwnedFd},
     ptr::{null, null_mut},
 };
+#[cfg(feature = "wake")]
+pub(super) use wake::Signal;
 
 pub(super) type Ptr = *mut c_void;
 type Dispatch =
@@ -276,6 +280,8 @@ impl Outputs {
 
 #[derive(Default)]
 struct State {
+    #[cfg(feature = "wake")]
+    wake: super::wake::Wake,
     registry: Cell<Ptr>,
     wm: Cell<Ptr>,
     compositor: Cell<Ptr>,
@@ -1139,6 +1145,12 @@ impl Connection {
     }
 
     fn dispatch(&self) -> DrawResult {
+        #[cfg(feature = "wake")]
+        if self.state.callback.get().is_null()
+            && let Some(signal) = self.state.wake.signal()
+        {
+            return signal.dispatch(self);
+        }
         if unsafe { wl_display_dispatch(self.display) } < 0 || self.state.failed.get() {
             return Err(Error::Disconnected);
         }
@@ -1176,6 +1188,8 @@ impl Connection {
     fn pending(&self) -> Event {
         let s = &self.state;
         if s.close.get() {
+            #[cfg(feature = "wake")]
+            s.wake.close();
             return Event::Close;
         }
         #[cfg(feature = "input")]
@@ -1210,7 +1224,11 @@ impl Connection {
         loop {
             match self.pending() {
                 Event::Idle => self.dispatch()?,
-                event => return Ok(event),
+                event => {
+                    #[cfg(feature = "wake")]
+                    self.state.wake.acknowledge()?;
+                    return Ok(event);
+                }
             }
         }
     }
@@ -1225,7 +1243,19 @@ impl Connection {
         {
             return Err(Error::Disconnected);
         }
+        #[cfg(feature = "wake")]
+        if self.state.callback.get().is_null() && self.state.wake.poll()? {
+            self.state.dirty.set(true);
+        }
         Ok(self.pending())
+    }
+
+    #[cfg(feature = "wake")]
+    pub fn redraw_handle(&self) -> DrawResult<super::RedrawHandle> {
+        if self.state.close.get() {
+            return Err(Error::Disconnected);
+        }
+        self.state.wake.handle()
     }
 
     pub fn request_frame(&self) -> DrawResult {

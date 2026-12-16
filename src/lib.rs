@@ -11,6 +11,8 @@
 
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
 mod platform;
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "wake"))]
+pub use platform::RedrawHandle;
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
 pub use platform::{Control, Event, Frame, Renderer, Window, run, with_window};
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "input"))]

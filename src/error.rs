@@ -68,10 +68,13 @@ pub enum Error {
     /// and window management protocols this crate needs, then open again.
     /// No window was created.
     MissingProtocol,
-    /// Event dispatch or waiting failed on Wayland or Windows. The
-    /// window is not usable after this error. End the session and open
-    /// a new window when the platform is available again.
+    /// Event dispatch or waiting failed, or a redraw handle outlived
+    /// its window. End the session and open a new window if needed.
     Disconnected,
+    /// The native redraw signal could not be created or signaled.
+    /// The window remains usable and the caller may retry.
+    #[cfg(feature = "wake")]
+    Wake,
     /// A frame callback could not be created because the connection is in
     /// a failed state. Treat it like [`Error::Disconnected`]. End the
     /// session and open a new window if possible.
@@ -169,7 +172,9 @@ impl std::fmt::Display for Error {
             }
             Self::WaylandUnavailable => "no Wayland display connection was available",
             Self::MissingProtocol => "a required Wayland protocol is unavailable",
-            Self::Disconnected => "disconnected during event dispatch. The window is not usable",
+            Self::Disconnected => "the window closed or event dispatch failed",
+            #[cfg(feature = "wake")]
+            Self::Wake => "could not create or send a window redraw signal",
             Self::FrameCallback => "frame callback creation failed after a connection failure",
             Self::UnsupportedFormat => "no supported pixel, surface, or texture format was offered",
             Self::UnsupportedMemory => "no Vulkan memory type fits the required allocation",

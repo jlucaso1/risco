@@ -13,6 +13,7 @@ include = ["/src/**", "/examples/**", "/bench/**", "/tools/**", "/README.md", "/
 [features]
 default = ["window"]
 window = []
+wake = ["window"]
 wayland = ["window"]
 text = []
 input = ["window"]
