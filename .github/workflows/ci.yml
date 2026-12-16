@@ -18,18 +18,21 @@ env:
 jobs:
   check:
     name: Format, Clippy, tests and docs
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.95.0"
           components: rustfmt, clippy
-      - name: Install native libraries
+      - name: Install native libraries and shader tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libwayland-dev libegl-dev libopengl-dev libvulkan-dev
+            libwayland-dev libegl-dev libopengl-dev libvulkan-dev \
+            glslc spirv-tools
+      - name: Validate shaders
+        run: ./tools/shaders.sh --check
       - name: Run checks
         run: |
           cargo fmt --check

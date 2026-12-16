@@ -274,7 +274,9 @@ This optional executable needs the system Vulkan loader. It samples memory befor
 
 ## Test
 
-[CI](.github/workflows/ci.yml) runs Cargo with Rust 1.95.0 on Ubuntu. The graphics builds need `libwayland-dev`, `libegl-dev`, `libopengl-dev` and `libvulkan-dev`. The CPU build needs none of them.
+[CI](.github/workflows/ci.yml) uses Rust 1.95.0 and Ubuntu 26.04. The graphics tests link `wl_display_dispatch_timeout`, which Ubuntu 26.04 provides through Wayland 1.24. Install `libwayland-dev`, `libegl-dev`, `libopengl-dev` and `libvulkan-dev` for the graphics builds. CPU-only builds need none of them.
+
+Run `./tools/shaders.sh --check` with `glslc` and `spirv-tools` to validate both the checked-in shaders and a fresh compilation. This leaves the working tree unchanged.
 
 Run the same checks locally with Forge.
 
