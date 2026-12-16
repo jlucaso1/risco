@@ -705,6 +705,28 @@ impl Offscreen {
     }
     #[inline(never)]
     fn rasterize_stepped(&mut self, span: &SteppedSpan, y_start: u32, y_end: u32) {
+        // One shared vertex alpha makes the direct source alpha that
+        // same value at every pixel, up to the weight-sum rounding
+        // the area guard already bounds, so the stepped source can
+        // carry premultiplied RGB and skip the per-pixel product.
+        // Clipped fan vertices keep a shared alpha exactly, since
+        // interpolation between equal values is exact.
+        if span.tri[0].color[3] == span.tri[1].color[3]
+            && span.tri[1].color[3] == span.tri[2].color[3]
+        {
+            self.rasterize_stepped_inner::<true>(span, y_start, y_end);
+        } else {
+            self.rasterize_stepped_inner::<false>(span, y_start, y_end);
+        }
+    }
+
+    #[inline(never)]
+    fn rasterize_stepped_inner<const CONSTANT_ALPHA: bool>(
+        &mut self,
+        span: &SteppedSpan,
+        y_start: u32,
+        y_end: u32,
+    ) {
         let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
         let top_left = &span.top_left;
         let area = span.area;
@@ -735,19 +757,35 @@ impl Offscreen {
         // pixel by about 2^24, so extrapolated sources and steps
         // stay under 2^49 in Q16, far inside i64 even outside the
         // triangle; the blend product only runs on covered pixels,
-        // where the source is in range.
+        // where the source is in range. With a constant alpha the
+        // stepped RGB is premultiplied by that alpha instead: the
+        // direct alpha differs from it only by the weight-sum
+        // rounding above, which moves a blended byte by under
+        // 255 * 2^-26, and the premultiplied rounding and drift
+        // stay inside the same 65 Q16 units, so the half-step band
+        // still decides every rounding.
+        let alpha = f64::from(v0.color[3]);
+        let premultiply = if CONSTANT_ALPHA { alpha } else { 1. };
         let step_q = [
-            (step_src[0] * 255. * 65536.).round() as i64,
-            (step_src[1] * 255. * 65536.).round() as i64,
-            (step_src[2] * 255. * 65536.).round() as i64,
-            (step_src[3] * 16777216.).round() as i64,
+            (step_src[0] * premultiply * 255. * 65536.).round() as i64,
+            (step_src[1] * premultiply * 255. * 65536.).round() as i64,
+            (step_src[2] * premultiply * 255. * 65536.).round() as i64,
+            if CONSTANT_ALPHA {
+                0
+            } else {
+                (step_src[3] * 16777216.).round() as i64
+            },
         ];
         let to_q = |src: [f64; 4]| {
             [
-                (src[0] * 255. * 65536.).round() as i64,
-                (src[1] * 255. * 65536.).round() as i64,
-                (src[2] * 255. * 65536.).round() as i64,
-                (src[3] * 16777216.).round() as i64,
+                (src[0] * premultiply * 255. * 65536.).round() as i64,
+                (src[1] * premultiply * 255. * 65536.).round() as i64,
+                (src[2] * premultiply * 255. * 65536.).round() as i64,
+                if CONSTANT_ALPHA {
+                    (alpha * 16777216.).round() as i64
+                } else {
+                    (src[3] * 16777216.).round() as i64
+                },
             ]
         };
         // A spanned row starts stepping from its corrected interval,
@@ -810,7 +848,12 @@ impl Offscreen {
                     let mut fallback = false;
                     for channel in 0..3 {
                         let dst = i64::from(self.pixels[index + channel]);
-                        let value = ((src_q[channel] * alpha_q) >> 24) + ((dst * rest_q) >> 8);
+                        let source = if CONSTANT_ALPHA {
+                            src_q[channel]
+                        } else {
+                            (src_q[channel] * alpha_q) >> 24
+                        };
+                        let value = source + ((dst * rest_q) >> 8);
                         let value = value.clamp(0, 255 << 16);
                         if ((value & 0xffff) - 32768).abs() < 256 {
                             fallback = true;
