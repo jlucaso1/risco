@@ -16,6 +16,9 @@ if [[ ${RUNNER_OS:-$(uname -s)} == Windows* || ${OSTYPE:-} == msys* ]]; then
     # the CPU-safe tests that need neither runtime. Windowed tests run
     # on Linux and on Windows machines with a Vulkan driver installed.
     runtime=$(without window vulkan-probe)
+    "$cargo" clippy --locked --all-targets --no-default-features -- -D warnings
+    "$cargo" clippy --locked --all-targets --no-default-features --features "$runtime" -- -D warnings
+    "$cargo" clippy --locked --all-targets --all-features -- -D warnings
     "$cargo" test --locked --release --all-targets --no-default-features --features "$runtime"
     # --all-targets --no-run compiles every target, including the Win32
     # platform test binaries, linking the import stubs without running
