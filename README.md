@@ -381,7 +381,6 @@ fn main() -> DrawResult {
         let mut cursor_on = true;
         let mut next_blink = Instant::now() + Duration::from_millis(500);
         let mut frame_outstanding = false;
-        let mut dirty = true;
         loop {
             match window.wait_until(next_blink)? {
                 Event::Close => break,
@@ -390,18 +389,17 @@ fn main() -> DrawResult {
                     if size[0] <= 0 || size[1] <= 0 {
                         continue;
                     }
-                    if !dirty && Instant::now() < next_blink {
-                        continue;
-                    }
+                    // A redraw always presents: resize, restore and
+                    // scale changes need a frame even when the cursor
+                    // state did not change.
                 }
                 Event::Idle => {
                     cursor_on = !cursor_on;
                     next_blink += Duration::from_millis(500);
-                    dirty = true;
                     // Expiry does not pierce frame pacing or invent
                     // a drawable size. While minimized or while a
                     // frame callback is outstanding, keep the state
-                    // dirty and let the restore or callback redraw
+                    // pending and let the restore or callback redraw
                     // present it.
                     let size = window.size();
                     if frame_outstanding || size[0] <= 0 || size[1] <= 0 {
@@ -417,7 +415,6 @@ fn main() -> DrawResult {
             window.request_frame()?;
             frame_outstanding = true;
             renderer.present(&scene.composition())?;
-            dirty = false;
         }
         Ok(())
     })
