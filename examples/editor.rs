@@ -1,6 +1,6 @@
 use risco::{
-    Color, DrawResult, Error, InputEvent, Key, PointerAxis, PointerButton, Rect, RectRun, Scene,
-    run,
+    Color, DrawResult, Error, InputEvent, Key, Point, PointerAxis, PointerButton, Rect, RectRun,
+    Scene, run,
 };
 
 const CLEAR: Color = [9, 16, 33, 255];
@@ -83,8 +83,9 @@ impl Editor {
     }
 
     fn hit(&self, [x, y]: [f32; 2]) -> Option<usize> {
+        // Reverse order keeps the last drawn shape on top.
         self.shapes.iter().rposition(|shape| {
-            x >= shape.x && x < shape.x + shape.w && y >= shape.y && y < shape.y + shape.h
+            Rect::new(shape.x, shape.y, shape.w, shape.h).contains(Point { x, y })
         })
     }
 
