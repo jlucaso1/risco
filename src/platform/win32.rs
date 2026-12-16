@@ -32,6 +32,14 @@ const WM_ERASEBKGND: u32 = 0x0014;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_KEYUP: u32 = 0x0101;
 #[cfg(feature = "input")]
+const WM_SYSKEYDOWN: u32 = 0x0104;
+#[cfg(feature = "input")]
+const WM_SYSKEYUP: u32 = 0x0105;
+#[cfg(feature = "input")]
+const WM_CANCELMODE: u32 = 0x001f;
+#[cfg(feature = "input")]
+const WM_CAPTURECHANGED: u32 = 0x0215;
+#[cfg(feature = "input")]
 const WM_SETFOCUS: u32 = 0x0007;
 #[cfg(feature = "input")]
 const WM_KILLFOCUS: u32 = 0x0008;
@@ -247,6 +255,8 @@ unsafe extern "system" {
     fn MapVirtualKeyW(code: u32, mode: u32) -> u32;
     #[cfg(feature = "input")]
     fn SetCapture(hwnd: Hwnd) -> Hwnd;
+    #[cfg(feature = "input")]
+    fn GetCapture() -> Hwnd;
     #[cfg(feature = "input")]
     fn ReleaseCapture() -> i32;
 }
@@ -592,6 +602,32 @@ impl State {
     fn press_button(&self, code: u32) -> bool {
         let mut held = self.held_buttons.borrow_mut();
         held.contains(code) || held.press(code)
+    }
+
+    // Ordinary and system key messages share this tracking. The
+    // system-key arms forward to the default procedure afterwards, so
+    // native accelerators keep working.
+    fn key_down(&self, code: u32, repeat: bool) {
+        if self.keyboard_focused.get() && !repeat {
+            if self.press_key(code) {
+                self.queue(InputEvent::Key {
+                    key: Key(code),
+                    pressed: true,
+                });
+            } else {
+                self.queue_reset();
+            }
+        }
+    }
+
+    fn key_up(&self, code: u32) {
+        self.held_keys.borrow_mut().release(code);
+        if self.keyboard_focused.get() {
+            self.queue(InputEvent::Key {
+                key: Key(code),
+                pressed: false,
+            });
+        }
     }
 
     fn seed_focus(&self) {
@@ -1145,16 +1181,7 @@ unsafe extern "system" fn window_proc(
                         }
                     }
                     #[cfg(feature = "input")]
-                    if state.keyboard_focused.get() && !repeat {
-                        if state.press_key(code) {
-                            state.queue(InputEvent::Key {
-                                key: Key(code),
-                                pressed: true,
-                            });
-                        } else {
-                            state.queue_reset();
-                        }
-                    }
+                    state.key_down(code, repeat);
                 }
                 0
             }
@@ -1164,16 +1191,46 @@ unsafe extern "system" fn window_proc(
                     let scan = ((l_param >> 16) & 0xff) as u32;
                     let extended = l_param >> 24 & 1 != 0;
                     if let Some(code) = key_code(w_param as u32, scan, extended) {
-                        state.held_keys.borrow_mut().release(code);
-                        if state.keyboard_focused.get() {
-                            state.queue(InputEvent::Key {
-                                key: Key(code),
-                                pressed: false,
-                            });
-                        }
+                        state.key_up(code);
                     }
                 }
                 0
+            }
+            #[cfg(feature = "input")]
+            m @ (WM_SYSKEYDOWN | WM_SYSKEYUP) => {
+                let scan = ((l_param >> 16) & 0xff) as u32;
+                let extended = l_param >> 24 & 1 != 0;
+                if let Some(code) = key_code(w_param as u32, scan, extended) {
+                    if m == WM_SYSKEYDOWN {
+                        state.key_down(code, l_param & (1 << 30) != 0);
+                    } else {
+                        state.key_up(code);
+                    }
+                }
+                // Forward so native shortcuts such as Alt+F4 and the
+                // system menu keep working. No borrow is live here.
+                DefWindowProcW(hwnd, msg, w_param, l_param)
+            }
+            #[cfg(feature = "input")]
+            WM_CAPTURECHANGED => {
+                // Capture moved to another window or was released
+                // without a button up. Release held buttons once. The
+                // pointer may still be inside, so this is not a leave.
+                // A change naming this window is not a loss. Ordinary
+                // ups remove their button first, so they never duplicate.
+                if l_param as Hwnd != hwnd {
+                    state.release_buttons();
+                }
+                0
+            }
+            #[cfg(feature = "input")]
+            WM_CANCELMODE => {
+                state.release_buttons();
+                // Forward after the release: the default procedure
+                // cancels any menu and releases capture. No borrow is
+                // live across the call, and the capture change it sends
+                // back finds nothing held.
+                DefWindowProcW(hwnd, msg, w_param, l_param)
             }
             #[cfg(feature = "input")]
             WM_SETFOCUS => {
@@ -1245,16 +1302,21 @@ unsafe extern "system" fn window_proc(
                     WM_RBUTTONUP => PointerButton::RIGHT,
                     _ => PointerButton::MIDDLE,
                 };
-                state.held_buttons.borrow_mut().release(button.0);
-                state.queue(InputEvent::PointerButton {
-                    button,
-                    pressed: false,
-                });
+                // A physical up after capture loss already synthesized
+                // its release must not dispatch a second one.
+                if state.held_buttons.borrow_mut().release(button.0) {
+                    state.queue(InputEvent::PointerButton {
+                        button,
+                        pressed: false,
+                    });
+                }
                 // The borrow ends with this statement. ReleaseCapture
                 // sends a message synchronously, and its handler may
-                // borrow the held set again.
+                // borrow the held set again. Release only capture this
+                // window owns, never another window's.
                 let none_held = state.held_buttons.borrow().codes().is_empty();
-                if none_held {
+                // GetCapture only reads this thread's capture.
+                if none_held && GetCapture() == hwnd {
                     ReleaseCapture();
                 }
                 0
@@ -1565,6 +1627,169 @@ mod tests {
         let after = unsafe { GetThreadDpiAwarenessContext() };
         assert_eq!(after, before, "thread DPI context restored");
         result
+    }
+
+    // SAFETY: Only posts to windows this test owns on this thread.
+    #[cfg(feature = "input")]
+    fn post(hwnd: Hwnd, msg: u32, w_param: usize, l_param: isize) {
+        assert_ne!(unsafe { PostMessageW(hwnd, msg, w_param, l_param) }, 0);
+    }
+
+    #[cfg(feature = "input")]
+    fn released(button: PointerButton) -> InputEvent {
+        InputEvent::PointerButton {
+            button,
+            pressed: false,
+        }
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    #[ignore = "requires a window station (desktop or Wine on Xvfb)"]
+    fn lost_capture_releases_held_buttons_once() -> DrawResult {
+        Connection::with_window(c"Capture audit", [320, 240], |window| {
+            let mut events = [InputEvent::PointerLeave; 64];
+            window.poll()?;
+            window.drain_input(&mut events);
+            let point = (10usize << 16) | 10;
+            post(window.hwnd, WM_LBUTTONDOWN, 1, point as isize);
+            post(window.hwnd, WM_RBUTTONDOWN, 2, point as isize);
+            window.poll()?;
+            window.drain_input(&mut events);
+            // SAFETY: ReleaseCapture only affects this thread's capture.
+            assert_ne!(unsafe { ReleaseCapture() }, 0, "capture was held");
+            window.poll()?;
+            let count = window.drain_input(&mut events);
+            assert_eq!(
+                &events[..count],
+                &[
+                    released(PointerButton::LEFT),
+                    released(PointerButton::RIGHT)
+                ],
+                "capture loss releases each held button once, in press order"
+            );
+            post(window.hwnd, WM_LBUTTONUP, 0, point as isize);
+            post(window.hwnd, WM_RBUTTONUP, 0, point as isize);
+            window.poll()?;
+            assert_eq!(window.drain_input(&mut events), 0);
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    #[ignore = "requires a window station (desktop or Wine on Xvfb)"]
+    fn cancel_mode_releases_buttons_and_capture() -> DrawResult {
+        Connection::with_window(c"Cancel audit", [320, 240], |window| {
+            let mut events = [InputEvent::PointerLeave; 64];
+            window.poll()?;
+            window.drain_input(&mut events);
+            let point = (10usize << 16) | 10;
+            post(window.hwnd, WM_LBUTTONDOWN, 1, point as isize);
+            post(window.hwnd, WM_RBUTTONDOWN, 2, point as isize);
+            window.poll()?;
+            window.drain_input(&mut events);
+            // SAFETY: GetCapture only reads this thread's capture.
+            assert_eq!(unsafe { GetCapture() }, window.hwnd);
+            post(window.hwnd, WM_CANCELMODE, 0, 0);
+            window.poll()?;
+            let count = window.drain_input(&mut events);
+            assert_eq!(
+                &events[..count],
+                &[
+                    released(PointerButton::LEFT),
+                    released(PointerButton::RIGHT)
+                ],
+                "cancel releases each held button once, in press order"
+            );
+            // The forwarded default procedure released capture.
+            assert!(unsafe { GetCapture() }.is_null(), "capture released");
+            post(window.hwnd, WM_LBUTTONUP, 0, point as isize);
+            window.poll()?;
+            assert_eq!(window.drain_input(&mut events), 0);
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    #[ignore = "requires a window station (desktop or Wine on Xvfb)"]
+    fn capture_transfer_releases_once_and_late_up_keeps_new_capture() -> DrawResult {
+        let private = private_window();
+        assert!(!private.is_null(), "private test window");
+        let result = Connection::with_window(c"Transfer audit", [320, 240], |window| {
+            let mut events = [InputEvent::PointerLeave; 64];
+            window.poll()?;
+            window.drain_input(&mut events);
+            let point = (10usize << 16) | 10;
+            post(window.hwnd, WM_LBUTTONDOWN, 1, point as isize);
+            window.poll()?;
+            window.drain_input(&mut events);
+            // Transfer capture to the private window on this thread.
+            // SAFETY: These calls only affect this thread's capture to
+            // windows this test owns.
+            assert_eq!(unsafe { SetCapture(private) }, window.hwnd);
+            window.poll()?;
+            let count = window.drain_input(&mut events);
+            assert_eq!(
+                &events[..count],
+                &[released(PointerButton::LEFT)],
+                "transfer releases the held button once"
+            );
+            assert_eq!(unsafe { GetCapture() }, private);
+            // A late physical up delivered here is untracked. It must
+            // neither dispatch a duplicate nor release the private
+            // window's capture.
+            post(window.hwnd, WM_LBUTTONUP, 0, point as isize);
+            window.poll()?;
+            assert_eq!(window.drain_input(&mut events), 0);
+            assert_eq!(unsafe { GetCapture() }, private);
+            unsafe { ReleaseCapture() };
+            Ok(())
+        });
+        // SAFETY: The private window is ours and still alive.
+        unsafe {
+            DestroyWindow(private);
+        }
+        result
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    #[ignore = "requires a window station (desktop or Wine on Xvfb)"]
+    fn system_keys_track_alt_state() -> DrawResult {
+        Connection::with_window(c"System key audit", [320, 240], |window| {
+            let mut events = [InputEvent::PointerLeave; 64];
+            post(window.hwnd, WM_SETFOCUS, 0, 0);
+            window.poll()?;
+            window.drain_input(&mut events);
+            let scan38 = (0x38usize << 16) as isize;
+            post(window.hwnd, WM_SYSKEYDOWN, 0x12, scan38);
+            window.poll()?;
+            let count = window.drain_input(&mut events);
+            let alt_down = InputEvent::Key {
+                key: Key::LEFT_ALT,
+                pressed: true,
+            };
+            assert!(
+                events[..count].contains(&alt_down),
+                "syskeydown tracks left alt, got {:?}",
+                &events[..count]
+            );
+            post(window.hwnd, WM_SYSKEYUP, 0x12, scan38);
+            window.poll()?;
+            let count = window.drain_input(&mut events);
+            let alt_up = InputEvent::Key {
+                key: Key::LEFT_ALT,
+                pressed: false,
+            };
+            assert!(
+                events[..count].contains(&alt_up),
+                "syskeyup releases left alt, got {:?}",
+                &events[..count]
+            );
+            Ok(())
+        })
     }
 
     #[test]
