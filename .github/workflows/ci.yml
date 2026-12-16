@@ -29,7 +29,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libwayland-dev libegl-dev libopengl-dev libvulkan-dev \
+            libwayland-dev libegl-dev libopengl-dev libvulkan-dev libfreetype-dev \
             glslc spirv-tools
       - name: Validate shaders
         run: ./tools/shaders.sh --check

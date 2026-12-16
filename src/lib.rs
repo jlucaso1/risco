@@ -37,6 +37,10 @@ mod texture;
 pub use canvas::TextureCanvas;
 #[cfg(feature = "textures")]
 pub use texture::{Image, Texture, TexturedBatch, TexturedVertex};
+#[cfg(all(target_os = "linux", feature = "vector-font"))]
+mod vector_font;
+#[cfg(all(target_os = "linux", feature = "vector-font"))]
+pub use vector_font::{GlyphPlacement, GlyphPlacements, VectorFont, VectorGlyphInfo};
 
 /// Result type returned by drawing, window and renderer calls.
 pub type DrawResult<T = ()> = Result<T, Error>;

@@ -198,6 +198,19 @@ Pass `scale` as the pixel size of one cell. It must be positive and finite. `mea
 
 One Unicode scalar maps to one glyph. There is no shaping, combining or grapheme clustering, so supply a glyph for each composed character your text uses. `'\n'` starts a new line and `'\r\n'` counts as one line ending. Glyphs draw in flat batch coordinates at the given origin. For transformed or clipped bitmap text, use `batch.canvas().clipped(bounds).translated(x, y).text(&font, label, origin, scale, color)?`. The returned size stays in local coordinates.
 
+## Draw scalable vector text
+
+The optional `vector-font` feature uses the system FreeType library on Linux and enables `textures`. Supply a font path or let [vector-text](examples/vector-text.rs) look for a system font.
+
+```sh
+forge run --locked --release --features vector-font --example vector-text
+forge run --locked --release --features vulkan,vector-font --example vector-text /path/to/font.ttf
+```
+
+`VectorFont::load(path, pixel_size, charset, fallback)` rasterizes the selected glyphs into a single RGBA image. Upload `font.image()` once per renderer. Load another atlas for a different size. Font sizes range from 1 to 256 pixels. Each set accepts up to 1,024 characters and each atlas side is limited to 4,096 pixels.
+
+`measure` and `draw` use the glyph advances and FreeType pair kerning. The font keeps its native face on the thread that loaded it. Text maps one Unicode scalar to one glyph, without shaping. Missing characters use the configured fallback or return `Error::InvalidFont`. Use `placements` for individual positions and UV coordinates.
+
 ## Drive the window yourself
 
 Use `with_window` to control when to process events and present a frame. The window and renderer live inside the callback. The layer count is a const generic. Pick the maximum at compile time and use `Layer::Empty` to leave slots unused. The composition borrows batches, so changing their order needs no vertex copies on the CPU.
@@ -290,7 +303,7 @@ This optional executable needs the system Vulkan loader. It samples memory befor
 
 ## Test
 
-[CI](.github/workflows/ci.yml) uses Rust 1.95.0 and Ubuntu 26.04. The graphics tests link `wl_display_dispatch_timeout`, which Ubuntu 26.04 provides through Wayland 1.24. Install `libwayland-dev`, `libegl-dev`, `libopengl-dev` and `libvulkan-dev` for the graphics builds. CPU-only builds need none of them.
+[CI](.github/workflows/ci.yml) uses Rust 1.95.0 and Ubuntu 26.04. The graphics tests link `wl_display_dispatch_timeout`, which Ubuntu 26.04 provides through Wayland 1.24. Install `libwayland-dev`, `libegl-dev`, `libopengl-dev` and `libvulkan-dev` for the graphics builds. The `vector-font` feature also needs `libfreetype-dev`. CPU-only builds need none of them. The vector font tests skip when no system font file is present.
 
 Run `./tools/shaders.sh --check` with `glslc` and `spirv-tools` to validate both the checked-in shaders and a fresh compilation. This leaves the working tree unchanged.
 
@@ -308,6 +321,7 @@ forge test --locked --release --all-targets
 forge test --locked --release --all-targets --features vulkan
 forge test --locked --release --all-targets --no-default-features --features text
 forge test --locked --release --all-targets --features input,text,textures
+forge test --locked --release --all-targets --features vector-font
 forge test --locked --release --all-targets --all-features
 forge build --locked --release --no-default-features --features vulkan-probe --example vulkan
 forge test --locked --doc --no-default-features

@@ -27,24 +27,38 @@ impl Image {
     /// Copy packed RGBA bytes into an owned image. The length must be exactly
     /// `width * height * 4` and both dimensions must be nonzero.
     pub fn new(width: u32, height: u32, pixels: &[u8]) -> DrawResult<Self> {
-        let texels = u64::from(width)
-            .checked_mul(u64::from(height))
-            .ok_or(Error::InvalidImage)?;
-        let bytes = texels.checked_mul(4).ok_or(Error::InvalidImage)?;
-        if width == 0 || height == 0 || bytes != pixels.len() as u64 {
-            return Err(Error::InvalidImage);
-        }
+        Self::validate_len(width, height, pixels.len())?;
         let mut owned = Vec::new();
         owned
             .try_reserve_exact(pixels.len())
             .map_err(|_| Error::OutOfMemory)?;
         owned.extend_from_slice(pixels);
+        Self::from_validated(width, height, owned)
+    }
+
+    /// Adopt packed RGBA bytes with the first row at the top.
+    pub fn from_vec(width: u32, height: u32, pixels: Vec<u8>) -> DrawResult<Self> {
+        Self::validate_len(width, height, pixels.len())?;
+        Self::from_validated(width, height, pixels)
+    }
+
+    fn validate_len(width: u32, height: u32, len: usize) -> DrawResult {
+        let bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4));
+        if len == 0 || bytes != Some(len) {
+            return Err(Error::InvalidImage);
+        }
+        Ok(())
+    }
+
+    fn from_validated(width: u32, height: u32, pixels: Vec<u8>) -> DrawResult<Self> {
         Ok(Self {
             id: next_id()?,
             revision: 0,
             width,
             height,
-            pixels: owned.into_boxed_slice(),
+            pixels: pixels.into_boxed_slice(),
         })
     }
 
@@ -362,6 +376,25 @@ mod tests {
         let image = Image::new(2, 1, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
         assert_eq!((image.width(), image.height()), (2, 1));
         assert_eq!(image.pixels(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn image_from_vec_validates_without_copying() {
+        let image = Image::from_vec(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        assert_eq!((image.width(), image.height()), (2, 1));
+        assert_eq!(image.pixels(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            Image::from_vec(0, 1, vec![]).err(),
+            Some(Error::InvalidImage)
+        );
+        assert_eq!(
+            Image::from_vec(2, 1, vec![0; 7]).err(),
+            Some(Error::InvalidImage)
+        );
+        assert_eq!(
+            Image::from_vec(u32::MAX, u32::MAX, vec![0; 4]).err(),
+            Some(Error::InvalidImage)
+        );
     }
 
     #[test]

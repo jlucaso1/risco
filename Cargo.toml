@@ -18,6 +18,7 @@ input = ["wayland"]
 vulkan = ["wayland"]
 vulkan-probe = []
 textures = ["wayland"]
+vector-font = ["textures"]
 
 [[example]]
 name = "prism"
@@ -52,6 +53,11 @@ path = "bench/compare.rs"
 [[example]]
 name = "text"
 required-features = ["wayland", "text"]
+
+[[example]]
+name = "vector-text"
+test = true
+required-features = ["wayland", "vector-font"]
 
 [[example]]
 name = "vulkan"

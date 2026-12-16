@@ -43,6 +43,9 @@ pub enum Error {
     /// Fix the font, text or scale and retry.
     #[cfg(feature = "text")]
     InvalidText,
+    /// The scalable font, glyph set, fallback or requested raster size is invalid.
+    #[cfg(feature = "vector-font")]
+    InvalidFont,
     /// Window title or size is invalid, or the window size is not positive
     /// when a frame is presented. Fix the title or size and open again. A
     /// failed open creates no window. If this comes from presentation, the
