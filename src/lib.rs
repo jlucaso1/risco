@@ -38,7 +38,7 @@ pub use text::{BitmapFont, Glyph};
 mod error;
 pub use error::Error;
 mod offscreen;
-pub use offscreen::Offscreen;
+pub use offscreen::{Offscreen, SurfaceMut};
 #[cfg(feature = "textures")]
 mod texture;
 #[cfg(feature = "vector")]
