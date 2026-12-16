@@ -170,3 +170,23 @@ impl Drop for Context {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vulkan_results_map_to_typed_errors() {
+        assert_eq!(check(vk::SUCCESS), Ok(()));
+        assert_eq!(check(vk::ERROR_DEVICE_LOST), Err(Error::DeviceLost));
+        assert_eq!(check(vk::ERROR_SURFACE_LOST), Err(Error::SurfaceLost));
+        assert_eq!(
+            check(vk::ERROR_OUT_OF_DEVICE_MEMORY),
+            Err(Error::OutOfMemory)
+        );
+        assert_eq!(
+            check(vk::ERROR_OUT_OF_DATE),
+            Err(Error::Vulkan(vk::ERROR_OUT_OF_DATE))
+        );
+    }
+}

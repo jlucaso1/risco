@@ -30,6 +30,7 @@ unsafe extern "C" {
     fn eglMakeCurrent(display: Ptr, draw: Ptr, read: Ptr, context: Ptr) -> u32;
     fn eglSwapInterval(display: Ptr, interval: i32) -> u32;
     fn eglSwapBuffers(display: Ptr, surface: Ptr) -> u32;
+    fn eglGetError() -> i32;
     fn eglDestroySurface(display: Ptr, surface: Ptr) -> u32;
     fn eglDestroyContext(display: Ptr, context: Ptr) -> u32;
     fn eglTerminate(display: Ptr) -> u32;
@@ -78,6 +79,8 @@ const DEPTH_BUFFER_BIT: u32 = 0x0100;
 const FLOAT: u32 = 0x1406;
 const UNSIGNED_BYTE: u32 = 0x1401;
 const TRIANGLES: u32 = 4;
+const EGL_BAD_SURFACE: i32 = 0x300d;
+const EGL_CONTEXT_LOST: i32 = 0x300e;
 const PROJECTION: u32 = 0x1701;
 const MODELVIEW: u32 = 0x1700;
 const DEPTH_TEST: u32 = 0x0b71;
@@ -90,6 +93,14 @@ pub(super) struct Gpu<'a> {
     context: Ptr,
     surface: Ptr,
     size: Cell<[i32; 2]>,
+}
+
+fn egl_failure(code: i32) -> Error {
+    match code {
+        EGL_CONTEXT_LOST => Error::DeviceLost,
+        EGL_BAD_SURFACE => Error::SurfaceLost,
+        _ => Error::Presentation,
+    }
 }
 
 impl<'a> Gpu<'a> {
@@ -175,6 +186,9 @@ impl<'a> Gpu<'a> {
 
     pub fn draw<const N: usize>(&self, scene: &Composition<'_, N>) -> DrawResult {
         let [w, h] = self.connection.size();
+        if w <= 0 || h <= 0 {
+            return Err(Error::InvalidWindow);
+        }
         unsafe {
             if self.size.get() != [w, h] {
                 wl_egl_window_resize(self.window, w, h, 0, 0);
@@ -229,7 +243,7 @@ impl<'a> Gpu<'a> {
     pub fn present(&self) -> DrawResult {
         unsafe {
             if eglSwapBuffers(self.display, self.surface) == 0 {
-                return Err(Error::Presentation);
+                return Err(egl_failure(eglGetError()));
             }
         }
         Ok(())
@@ -320,5 +334,18 @@ impl Gpu<'_> {
         }
         self.present()?;
         Ok(rgba)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn egl_failures_map_to_typed_errors() {
+        assert_eq!(egl_failure(EGL_CONTEXT_LOST), Error::DeviceLost);
+        assert_eq!(egl_failure(EGL_BAD_SURFACE), Error::SurfaceLost);
+        assert_eq!(egl_failure(0x3000), Error::Presentation);
+        assert_eq!(egl_failure(0), Error::Presentation);
     }
 }

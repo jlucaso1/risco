@@ -48,6 +48,9 @@ impl<'a, const N: usize> Gpu<'a, N> {
 
     pub fn render(&mut self, scene: &Composition<'_, N>) -> Result<()> {
         let size = self.window.size();
+        if size[0] <= 0 || size[1] <= 0 {
+            return Err(Error::InvalidWindow);
+        }
         for _ in 0..3 {
             if self.chain.size != size || self.chain.stale {
                 self.chain = Chain::new(&self.ctx, size, self.chain.swapchain)?;
@@ -113,6 +116,22 @@ fn image_count(min: u32, max: u32) -> u32 {
     }
 }
 
+fn swapchain_extent(caps: &vk::SurfaceCapabilities, size: [i32; 2]) -> Option<vk::Extent2D> {
+    let extent = if caps.current_extent.width == u32::MAX {
+        if size[0] <= 0 || size[1] <= 0 {
+            return None;
+        }
+        vk::Extent2D {
+            width: (size[0] as u32).clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+            height: (size[1] as u32)
+                .clamp(caps.min_image_extent.height, caps.max_image_extent.height),
+        }
+    } else {
+        caps.current_extent
+    };
+    (extent.width > 0 && extent.height > 0).then_some(extent)
+}
+
 fn config(
     ctx: &Context,
     size: [i32; 2],
@@ -130,15 +149,7 @@ fn config(
         vk::get_physical_device_surface_present_modes(physical, surface, n, p)
     })?;
     let image_format = choose_format(&formats)?;
-    let image_extent = if caps.current_extent.width == u32::MAX {
-        vk::Extent2D {
-            width: (size[0] as u32).clamp(caps.min_image_extent.width, caps.max_image_extent.width),
-            height: (size[1] as u32)
-                .clamp(caps.min_image_extent.height, caps.max_image_extent.height),
-        }
-    } else {
-        caps.current_extent
-    };
+    let image_extent = swapchain_extent(&caps, size).ok_or(Error::OutOfDate)?;
     let composite_alpha = [
         vk::COMPOSITE_ALPHA_OPAQUE_BIT,
         vk::COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT,
@@ -320,6 +331,40 @@ impl<const N: usize> Gpu<'_, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_extent_is_rejected_before_swapchain_creation() {
+        let mut caps = vk::SurfaceCapabilities {
+            min_image_extent: vk::Extent2D {
+                width: 1,
+                height: 1,
+            },
+            max_image_extent: vk::Extent2D {
+                width: 4096,
+                height: 4096,
+            },
+            ..Default::default()
+        };
+        let size_of = |e: Option<vk::Extent2D>| e.map(|e| (e.width, e.height));
+        assert_eq!(size_of(swapchain_extent(&caps, [0, 240])), None);
+        caps.current_extent = vk::Extent2D {
+            width: 0,
+            height: 0,
+        };
+        assert_eq!(size_of(swapchain_extent(&caps, [320, 240])), None);
+        caps.current_extent = vk::Extent2D {
+            width: u32::MAX,
+            height: u32::MAX,
+        };
+        assert_eq!(
+            size_of(swapchain_extent(&caps, [320, 240])),
+            Some((320, 240))
+        );
+        assert_eq!(
+            size_of(swapchain_extent(&caps, [8192, 240])),
+            Some((4096, 240))
+        );
+    }
 
     #[test]
     fn respect_image_limits() {

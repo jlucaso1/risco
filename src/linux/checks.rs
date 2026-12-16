@@ -202,6 +202,58 @@ fn manual_loop_and_custom_layers() -> DrawResult {
 }
 
 #[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn repeated_resize_and_restart_after_failure() -> DrawResult {
+    let mut scene = Scene {
+        clear: [0, 0, 255, 255],
+        ..Scene::default()
+    };
+    scene.overlay.rect(0., 0., 16., 16., [255; 4])?;
+    scene.overlay.retain();
+    for session in 0..2 {
+        crate::with_window::<3, _>(c"Resize", [320, 240], |window, renderer| {
+            for i in 0..24 {
+                assert!(matches!(window.wait()?, super::Event::Redraw { .. }));
+                let size = if i % 2 == 0 { [320, 240] } else { [416, 272] };
+                window.0.resize_for_test(size);
+                #[cfg(feature = "vulkan")]
+                if i == 7 {
+                    renderer.gpu.invalidate();
+                }
+                window.request_frame()?;
+                let pixels = renderer.gpu.render_pixels(&scene.composition())?;
+                let [w, h] = size.map(|n| n as usize);
+                assert_eq!(pixels.len(), w * h * 4);
+                let corner = (h - 1) * w * 4;
+                assert_eq!(&pixels[corner..corner + 3], &[255; 3]);
+                let center = (h / 2 * w + w / 2) * 4;
+                assert_eq!(&pixels[center..center + 3], &scene.clear[..3]);
+            }
+            assert!(matches!(window.wait()?, super::Event::Redraw { .. }));
+            if session == 0 {
+                window.0.resize_for_test([0, 0]);
+                assert_eq!(
+                    renderer.present(&scene.composition()),
+                    Err(crate::Error::InvalidWindow)
+                );
+                window.0.resize_for_test([320, 240]);
+                assert_eq!(
+                    renderer.present(&scene.composition()),
+                    Err(crate::Error::Presentation)
+                );
+            } else {
+                window.request_frame()?;
+                renderer.present(&scene.composition())?;
+                assert!(matches!(window.wait()?, super::Event::Redraw { .. }));
+            }
+            Ok(())
+        })?;
+        scene.clear = [255, 0, 0, 255];
+    }
+    Ok(())
+}
+
+#[test]
 fn invalid_size_is_rejected_before_connecting() {
     let error = super::run(c"Bad size", [0, 32], |_, _| unreachable!());
     assert_eq!(error, Err(crate::Error::InvalidWindow));
@@ -263,6 +315,7 @@ fn offscreen_matches_gpu_flat_rendering() -> DrawResult {
         };
         window.request_frame()?;
         let gpu_pixels = gpu.render_pixels(&composition)?;
+        assert!(matches!(window.wait()?, super::Event::Redraw { .. }));
         let [w, h] = window.size();
         let mut cpu = Offscreen::new(w as u32, h as u32)?;
         cpu.draw_composition(&composition)?;
