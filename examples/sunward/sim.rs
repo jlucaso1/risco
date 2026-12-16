@@ -173,13 +173,19 @@ impl Game {
     }
 
     pub fn demo_input(&self, next: &mut usize) -> ([f32; 2], bool) {
-        while *next < SHARDS.len() && dist(self.pos, SHARDS[*next]) < 0.8 {
+        let (target, target_dist) = loop {
+            let Some(&shard) = SHARDS.get(*next) else {
+                break (GATE, dist(self.pos, GATE));
+            };
+            let distance = dist(self.pos, shard);
+            if distance >= 0.8 {
+                break (shard, distance);
+            }
             *next += 1;
-        }
-        let target = SHARDS.get(*next).copied().unwrap_or(GATE);
+        };
         (
             Self::steer(self, target),
-            self.cooldown <= 0. && dist(self.pos, target) > 4.,
+            self.cooldown <= 0. && target_dist > 4.,
         )
     }
 

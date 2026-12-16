@@ -71,33 +71,50 @@ fn frustum(
     Ok(())
 }
 
-fn disc(b: &mut Batch, [x, y, z]: P, rx: f32, rz: f32, color: Color) -> DrawResult {
-    let edge = |i| {
-        let a = TAU * i as f32 / 16.;
-        [x + rx * a.cos(), y, z + rz * a.sin()]
-    };
-    for i in 0..16 {
-        tri(b, [[x, y, z], edge(i), edge(i + 1)], color)?;
-    }
-    Ok(())
+// The closing entry avoids a wraparound branch. Discs use every other direction.
+struct Rings {
+    dirs: [(f32, f32); 33],
 }
 
-fn hoop(b: &mut Batch, center: P, r: f32, width: f32, c: Color) -> DrawResult {
-    for i in 0..32 {
-        let a = TAU * i as f32 / 32.;
-        let d = TAU * (i + 1) as f32 / 32.;
-        face(
-            b,
-            [
-                ring(center, r, a),
-                ring(center, r, d),
-                ring(center, r - width, d),
-                ring(center, r - width, a),
-            ],
-            c,
-        )?;
+impl Rings {
+    fn new() -> Self {
+        Self {
+            dirs: std::array::from_fn(|i| {
+                let a = TAU * i as f32 / 32.;
+                (a.cos(), a.sin())
+            }),
+        }
     }
-    Ok(())
+
+    fn disc(&self, b: &mut Batch, [x, y, z]: P, rx: f32, rz: f32, color: Color) -> DrawResult {
+        let edge = |i: usize| {
+            let dir = self.dirs[2 * i];
+            [x + rx * dir.0, y, z + rz * dir.1]
+        };
+        for i in 0..16 {
+            tri(b, [[x, y, z], edge(i), edge(i + 1)], color)?;
+        }
+        Ok(())
+    }
+
+    fn hoop(&self, b: &mut Batch, center: P, r: f32, width: f32, c: Color) -> DrawResult {
+        let point = |dir: (f32, f32), rad: f32| {
+            [center[0] + rad * dir.0, center[1], center[2] + rad * dir.1]
+        };
+        for i in 0..32 {
+            face(
+                b,
+                [
+                    point(self.dirs[i], r),
+                    point(self.dirs[i + 1], r),
+                    point(self.dirs[i + 1], r - width),
+                    point(self.dirs[i], r - width),
+                ],
+                c,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 fn sky(batch: &mut Batch, [w, h]: [f32; 2], yaw: f32, pitch: f32) -> DrawResult {
@@ -148,7 +165,7 @@ fn sky(batch: &mut Batch, [w, h]: [f32; 2], yaw: f32, pitch: f32) -> DrawResult 
     Ok(())
 }
 
-fn landscape() -> DrawResult<Batch> {
+fn landscape(rings: &Rings) -> DrawResult<Batch> {
     let mut b = Batch::default();
     b.reserve_triangles(4700)?;
     let mut seed = 1543u32;
@@ -212,7 +229,7 @@ fn landscape() -> DrawResult<Batch> {
             block(&mut b, [x, 1.27, z], [0.59, 0.15, 0.59], GOLD)?;
         }
     }
-    hoop(&mut b, [0., 0.01, 0.], 16.7, 0.1, [255, 217, 139, 255])?;
+    rings.hoop(&mut b, [0., 0.01, 0.], 16.7, 0.1, [255, 217, 139, 255])?;
     for i in 0..170 {
         let [x, _, z] = ring([0.; 3], noise().sqrt() * 16., noise() * TAU);
         let r = 0.035 + noise() * 0.12;
@@ -240,7 +257,7 @@ fn landscape() -> DrawResult<Batch> {
         }
     }
     for &([x, z], r) in &ROCKS {
-        disc(
+        rings.disc(
             &mut b,
             [x + 0.38, 0.016, z + 0.25],
             r * 1.34,
@@ -249,8 +266,8 @@ fn landscape() -> DrawResult<Batch> {
         )?;
     }
     let [x, z] = GATE;
-    disc(&mut b, [x, 0.02, z], 2.1, 2.1, [139, 81, 80, 255])?;
-    hoop(&mut b, [x, 0.032, z], 2., 0.13, GOLD)?;
+    rings.disc(&mut b, [x, 0.02, z], 2.1, 2.1, [139, 81, 80, 255])?;
+    rings.hoop(&mut b, [x, 0.032, z], 2., 0.13, GOLD)?;
     for side in [-1., 1.] {
         let x = x + side * 1.86;
         block(&mut b, [x, 0., z], [0.78, 4.4, 0.82], DARK)?;
@@ -392,15 +409,17 @@ pub struct World {
     body: Mesh,
     boot: Mesh,
     sky_key: [f32; 4],
+    rings: Rings,
 }
 
 impl World {
     pub fn new() -> DrawResult<Self> {
         let mut actors = Batch::default();
         actors.reserve_triangles(1100)?;
+        let rings = Rings::new();
         Ok(Self {
             sky: Batch::default(),
-            land: indexed(&landscape()?)?,
+            land: indexed(&landscape(&rings)?)?,
             actors,
             rock: model(pillar)?,
             rocks: [Matrix::IDENTITY; ROCKS.len()],
@@ -416,6 +435,7 @@ impl World {
                 block(b, [0., 0.04, 0.14], [0.18, 0.06, 0.04], GOLD)
             })?,
             sky_key: [0.; 4],
+            rings,
         })
     }
 
@@ -426,6 +446,7 @@ impl World {
             sky(&mut self.sky, [w, h], cam.yaw, cam.pitch)?;
             self.sky_key = key;
         }
+        let rings = &self.rings;
         let g = &session.game;
         let [x, z] = g.pos;
         let t = g.time;
@@ -448,13 +469,13 @@ impl World {
             self.crystals[self.count] = Matrix::translation([cx, 1.07 + angle.sin() * 0.12, cz])
                 * Matrix::rotation_y(angle);
             self.count += 1;
-            disc(b, [cx, 0.035, cz], 0.4, 0.32, [182, 102, 78, 255])?;
-            hoop(b, [cx, 0.043, cz], 0.61, 0.067, [75, 255, 225, 255])?;
+            rings.disc(b, [cx, 0.035, cz], 0.4, 0.32, [182, 102, 78, 255])?;
+            rings.hoop(b, [cx, 0.043, cz], 0.61, 0.067, [75, 255, 225, 255])?;
         }
         if let Some(([px, pz], at)) = session.pickup {
             let u = (t - at) / 0.48;
             if u < 1. {
-                hoop(b, [px, 0.08, pz], 0.55 + u * 1.7, 0.10 * (1. - u), WHITE)?;
+                rings.hoop(b, [px, 0.08, pz], 0.55 + u * 1.7, 0.10 * (1. - u), WHITE)?;
                 for i in 0..9 {
                     let a = TAU * i as f32 / 9.;
                     let y = 0.55 + 1.52 * (u * PI).sin();
@@ -474,16 +495,16 @@ impl World {
         if self.count == 0 {
             for k in 0..5 {
                 let u = (t * 0.6 + k as f32 / 5.).fract();
-                hoop(b, [gx, 0.06 + 3.2 * u, gz], 1.37, 0.08, gate_color)?;
+                rings.hoop(b, [gx, 0.06 + 3.2 * u, gz], 1.37, 0.08, gate_color)?;
             }
         }
         for (i, (&[ex, ez], instance)) in g.foes.iter().zip(&mut self.drones).enumerate() {
             *instance = Matrix::translation([ex, 1.05 + (t * 3.8 + i as f32).sin() * 0.14, ez])
                 * Matrix::rotation_y((x - ex).atan2(z - ez));
-            disc(b, [ex, 0.05, ez], 0.64, 0.43, [150, 71, 76, 255])?;
-            hoop(b, [ex, 0.055, ez], 0.85, 0.061, [254, 72, 64, 255])?;
+            rings.disc(b, [ex, 0.05, ez], 0.64, 0.43, [150, 71, 76, 255])?;
+            rings.hoop(b, [ex, 0.055, ez], 0.85, 0.061, [254, 72, 64, 255])?;
         }
-        disc(b, [x, 0.061, z], 0.53, 0.4, [155, 84, 78, 255])?;
+        rings.disc(b, [x, 0.061, z], 0.53, 0.4, [155, 84, 78, 255])?;
         let speed = if g.dash > 0. { 1. } else { 0. };
         let bob = (session.stride.sin() * 0.065).abs() + speed * 0.12;
         let base = Matrix::translation([x, 0.08 + bob, z]) * Matrix::rotation_y(g.facing);
@@ -514,8 +535,28 @@ impl World {
             } else {
                 [255, 56, 66, 255]
             };
-            hoop(b, [x, 0.1, z], 0.75 + (t * PI * 6.).sin() * 0.13, 0.09, c)?;
+            rings.hoop(b, [x, 0.1, z], 0.75 + (t * PI * 6.).sin() * 0.13, 0.09, c)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_table_matches_disc_and_hoop_formulas_bit_for_bit() {
+        let rings = Rings::new();
+        for (i, dir) in rings.dirs.iter().enumerate() {
+            let a = TAU * i as f32 / 32.;
+            assert_eq!(dir.0.to_bits(), a.cos().to_bits());
+            assert_eq!(dir.1.to_bits(), a.sin().to_bits());
+        }
+        for i in 0..=16 {
+            let a = TAU * i as f32 / 16.;
+            assert_eq!(rings.dirs[2 * i].0.to_bits(), a.cos().to_bits());
+            assert_eq!(rings.dirs[2 * i].1.to_bits(), a.sin().to_bits());
+        }
     }
 }
