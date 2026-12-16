@@ -341,6 +341,9 @@ impl Upload {
     fn write(&mut self, dst: &mut [MaybeUninit<Vertex>], offset: usize, batch: &Batch) {
         let vertices = batch.vertices();
         let mut copy = |range: std::ops::Range<usize>| {
+            // A journaled suffix can run past a shorter refill. Vertices
+            // beyond the retained length are never drawn.
+            let range = range.start.min(vertices.len())..range.end.min(vertices.len());
             #[cfg(test)]
             crate::platform::checks::upload(range.len());
             dst[offset + range.start..offset + range.end].write_copy_of_slice(&vertices[range]);
@@ -1333,9 +1336,12 @@ mod tests {
         assert_eq!(read(&b[..6]), batch.vertices());
         batch.triangle([Vertex::new([1.; 3], [5; 4]); 3]).unwrap();
         batch.retain();
-        assert!(batch.upload.edits[0].is_empty());
+        // Appending journals only the appended suffix.
+        assert_eq!(batch.upload.edits[0], 6..9);
         batch.edit(8..9).unwrap()[0].color = [7; 4];
+        crate::platform::checks::take_upload();
         second.write(&mut b, 0, &batch);
+        assert_eq!(crate::platform::checks::take_upload(), 48);
         assert_eq!(read(&b[..9]), batch.vertices());
         second = Upload::default();
         b.fill(blank);
@@ -1635,11 +1641,11 @@ mod tests {
     #[test]
     fn truncation_refill_and_saturation_match_full_copy() {
         use crate::{Rect, platform::checks::take_upload};
-        // Truncation above every tracked handle keeps the key, so the revision
-        // floor is what forces the full copy after a same-length refill.
+        // Truncation above every tracked handle keeps the key and journals
+        // the discarded suffix, so a same-length refill copies only it.
         let mut batch = retained_batch(4, 20000);
         let mut slot = Upload::default();
-        let mut dst = blank_dst(12);
+        let mut dst = blank_dst(18);
         slot.write(&mut dst, 0, &batch);
         take_upload();
         batch.truncate_triangles(2);
@@ -1648,7 +1654,38 @@ mod tests {
             .unwrap();
         batch.retain();
         slot.write(&mut dst, 0, &batch);
-        assert_eq!(take_upload(), 12 * 16);
+        assert_eq!(take_upload(), 6 * 16);
+        assert_matches(&dst, 0, &batch, 0, 0);
+
+        // A shorter refill copies its suffix and nothing past its end; a
+        // longer refill and a plain append copy only what they added.
+        batch.truncate_triangles(2);
+        batch
+            .triangles(&[[Vertex::new([78., 0., 0.], [8; 4]); 3]])
+            .unwrap();
+        batch.retain();
+        slot.write(&mut dst, 0, &batch);
+        assert_eq!(take_upload(), 3 * 16);
+        assert_matches(&dst, 0, &batch, 0, 0);
+        batch.truncate_triangles(2);
+        batch
+            .triangles(&[[Vertex::new([79., 0., 0.], [7; 4]); 3]; 3])
+            .unwrap();
+        batch.retain();
+        slot.write(&mut dst, 0, &batch);
+        assert_eq!(take_upload(), 9 * 16);
+        assert_matches(&dst, 0, &batch, 0, 0);
+        // A plain append to a retained batch copies only the append.
+        let mut batch = retained_batch(4, 21000);
+        let mut slot = Upload::default();
+        slot.write(&mut dst, 0, &batch);
+        take_upload();
+        batch
+            .triangles(&[[Vertex::new([80., 0., 0.], [6; 4]); 3]])
+            .unwrap();
+        batch.retain();
+        slot.write(&mut dst, 0, &batch);
+        assert_eq!(take_upload(), 3 * 16);
         assert_matches(&dst, 0, &batch, 0, 0);
 
         // Truncation through a tracked rectangle also replaces the key.

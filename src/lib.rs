@@ -315,21 +315,36 @@ impl Batch {
         Ok(())
     }
 
-    /// Keep the current geometry through frame resets. Clearing or appending
-    /// vertices makes the batch transient again. In-place edits keep it retained.
+    /// Keep the current geometry through frame resets. Appending or
+    /// shortening above tracked geometry makes the batch transient until
+    /// the next `retain`, which then uploads only the changed suffix: the
+    /// prefix kept its key, and every prefix edit since was journaled.
+    /// Clearing, or shortening through tracked geometry, drops the key
+    /// and the next `retain` uploads the whole batch again.
     pub fn retain(&mut self) {
         if let Some(len) = u32::try_from(self.vertices.len())
             .ok()
             .and_then(NonZeroU32::new)
             && self.retained != Some(len)
         {
-            self.retained = Some(len);
+            let previous = self.retained.replace(len);
+            #[cfg(not(all(any(target_os = "linux", target_os = "windows"), feature = "window")))]
+            let _ = previous;
             #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
-            {
-                // A missing key after exhaustion forces a full copy on each draw.
-                let fresh = self.key.is_none();
-                let _ = self.ensure_key();
-                self.upload.reset(fresh);
+            match previous {
+                Some(old) if self.key.is_some() => {
+                    // Truncation already journaled its suffix. Journaling
+                    // the length delta covers appends past the old end.
+                    let (old, new) = (old.get() as usize, len.get() as usize);
+                    self.upload.mark(old.min(new)..old.max(new));
+                }
+                _ => {
+                    // A missing key after exhaustion forces a full copy
+                    // on each draw.
+                    let fresh = self.key.is_none();
+                    let _ = self.ensure_key();
+                    self.upload.reset(fresh);
+                }
             }
         }
     }
@@ -473,16 +488,29 @@ impl Batch {
             .expect("full vertex range")
     }
 
-    /// Discard triangles beyond the requested length. Shortening ends retention.
-    /// Removing a mark or tracked rectangle invalidates all handles for this batch.
+    /// Discard triangles beyond the requested length. Shortening above
+    /// tracked geometry keeps the prefix and its handles; refilling and
+    /// retaining uploads only the new suffix. Removing a mark or tracked
+    /// rectangle invalidates all handles for this batch.
     pub fn truncate_triangles(&mut self, count: usize) {
         let len = count.saturating_mul(3);
         if len < self.vertices.len() || len == 0 {
             if len == 0 || len < self.tracked as usize {
                 self.key = None;
                 self.tracked = 0;
+                self.retained = None;
+            } else if let Some(old) = self.retained {
+                // Journal the discarded suffix now, while its start is
+                // known. The range may run past a shorter refill; the
+                // upload copy clamps it to the retained length.
+                #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+                self.upload.mark(len..old.get() as usize);
+                #[cfg(not(all(
+                    any(target_os = "linux", target_os = "windows"),
+                    feature = "window"
+                )))]
+                let _ = old;
             }
-            self.retained = None;
             self.vertices.truncate(len);
         }
     }
@@ -823,7 +851,7 @@ mod tests {
     }
 
     #[test]
-    fn shortening_and_refilling_cannot_revive_a_retained_batch() {
+    fn shortening_above_tracked_geometry_keeps_the_prefix_retained() {
         let mut b = Batch::default();
         b.rect(0., 0., 1., 1., [255; 4]).unwrap();
         b.retain();
@@ -831,7 +859,13 @@ mod tests {
         assert!(b.retained());
         b.truncate_triangles(1);
         assert_eq!(b.vertices().len(), 3);
+        assert!(!b.retained(), "shortened batch is transient");
         b.triangle([Vertex::default(); 3]).unwrap();
+        assert!(b.retained(), "same-length refill revives the prefix");
+        // Clearing still drops retention for good.
+        b.clear();
+        assert!(b.retained.is_none());
+        b.rect(0., 0., 1., 1., [255; 4]).unwrap();
         assert!(!b.retained());
     }
 
@@ -961,7 +995,7 @@ mod tests {
                     4 => {
                         let kept = rng.below(model.len() / 3 + 2);
                         batch.truncate_triangles(kept);
-                        if kept * 3 < model.len() {
+                        if kept == 0 {
                             retained_len = None;
                         }
                         model.truncate(kept * 3);
