@@ -208,9 +208,11 @@ fn config(
     })?;
     let image_format = choose_format(&formats)?;
     let image_extent = swapchain_extent(&caps, size).ok_or(Error::OutOfDate)?;
+    // The framebuffer holds premultiplied color, so tell the
+    // compositor to treat it that way when the surface allows it.
     let composite_alpha = [
-        vk::COMPOSITE_ALPHA_OPAQUE_BIT,
         vk::COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT,
+        vk::COMPOSITE_ALPHA_OPAQUE_BIT,
     ]
     .into_iter()
     .find(|bit| caps.supported_composite_alpha & bit != 0)
@@ -403,6 +405,13 @@ impl<const N: usize> Gpu<'_, N> {
 
     pub(super) fn image_index(&self) -> usize {
         self.chain.last
+    }
+
+    pub(super) fn two_bit_alpha(&self) -> bool {
+        matches!(
+            self.chain.format,
+            vk::FORMAT_A2R10G10B10_UNORM_PACK32 | vk::FORMAT_A2B10G10R10_UNORM_PACK32
+        )
     }
 
     pub(super) fn render_pixels(&mut self, scene: &Composition<'_, N>) -> Result<Vec<u8>> {

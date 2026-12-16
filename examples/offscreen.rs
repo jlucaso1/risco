@@ -20,7 +20,7 @@ fn main() -> DrawResult {
 
     // Translucent red over the opaque panel, blended once.
     let blended = target.pixel(16, 20).expect("inside the panel");
-    let expect: Color = [171, 124, 103, 191];
+    let expect: Color = [171, 124, 103, 255];
     assert_eq!(blended, expect);
     assert_eq!(target.pixel(0, 0), Some([9, 16, 33, 255]));
     assert_eq!(target.pixel(40, 20), Some([87, 248, 206, 255]));

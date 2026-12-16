@@ -269,6 +269,61 @@ fn textured_chunks_read_their_own_uv_ranges() -> DrawResult {
     })
 }
 
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn textured_layer_over_a_transparent_destination() -> DrawResult {
+    use crate::{Composition, Image, Layer, Rect, TexturedBatch};
+    Connection::with_window(c"Transparent texture test", [320, 240], |window| {
+        let mut gpu = Gpu::open(window)?;
+        // Straight texels. The tint halves the straight alpha again,
+        // so the drawn source premultiplies to alpha 64 on the left.
+        let image = Image::new(2, 1, &[255, 0, 0, 128, 0, 255, 0, 0])?;
+        let texture = gpu.create_texture(&image)?;
+        let mut batch = TexturedBatch::default();
+        batch.draw_image(texture, Rect::new(0., 0., 320., 240.), [255, 255, 255, 128])?;
+        let plan = Composition {
+            clear: [9, 16, 33, 0],
+            camera: crate::Camera::default(),
+            layers: [Layer::TexturedFlat(&batch)],
+        };
+        window.request_frame()?;
+        let pixels = gpu.render_pixels(&plan)?;
+        assert!(matches!(window.wait()?, Event::Redraw { .. }));
+        let [w, h] = window.size();
+        let sample = |x: usize, y: usize| {
+            let index = ((h as usize - 1 - y) * w as usize + x) * 4;
+            [
+                pixels[index],
+                pixels[index + 1],
+                pixels[index + 2],
+                pixels[index + 3],
+            ]
+        };
+        #[cfg(feature = "vulkan")]
+        let alpha_tolerance = if gpu.two_bit_alpha() { 43 } else { 2 };
+        #[cfg(not(feature = "vulkan"))]
+        let alpha_tolerance = 2;
+        let left = sample(80, 120);
+        assert!(
+            left[0].abs_diff(64) <= 2
+                && left[1] <= 2
+                && left[2] <= 2
+                && left[3].abs_diff(64) <= alpha_tolerance,
+            "left premultiplied texel {left:?}"
+        );
+        // The zero alpha texel leaves the transparent clear alone.
+        let right = sample(240, 120);
+        assert!(
+            right[0] <= 2
+                && right[1] <= 2
+                && right[2] <= 2
+                && right[3].abs_diff(0) <= alpha_tolerance,
+            "right transparent texel {right:?}"
+        );
+        Ok(())
+    })
+}
+
 #[cfg(not(feature = "vulkan"))]
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]

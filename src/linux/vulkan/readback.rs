@@ -87,18 +87,21 @@ impl<const N: usize> Gpu<'_, N> {
         let mut rgba = Vec::with_capacity(data.bytes);
         for row in mapped.rchunks_exact(self.chain.extent.width as usize * 4) {
             for &texel in row.as_chunks::<4>().0 {
-                let [a, b, c, _] = texel;
+                let [a, b, c, alpha] = texel;
                 let color = match self.chain.format {
-                    vk::FORMAT_R8G8B8A8_UNORM => [a, b, c, 255],
-                    vk::FORMAT_B8G8R8A8_UNORM => [c, b, a, 255],
+                    vk::FORMAT_R8G8B8A8_UNORM => [a, b, c, alpha],
+                    vk::FORMAT_B8G8R8A8_UNORM => [c, b, a, alpha],
                     format => {
                         let v = u32::from_le_bytes(texel);
                         let channel =
                             |shift: u32| ((((v >> shift) & 1023) * 255 + 511) / 1023) as u8;
+                        // The A2 formats carry only two alpha bits.
+                        // Expand them instead of inventing full alpha.
+                        let alpha = (((v >> 30) & 3) * 85) as u8;
                         if format == vk::FORMAT_A2R10G10B10_UNORM_PACK32 {
-                            [channel(20), channel(10), channel(0), 255]
+                            [channel(20), channel(10), channel(0), alpha]
                         } else {
-                            [channel(0), channel(10), channel(20), 255]
+                            [channel(0), channel(10), channel(20), alpha]
                         }
                     }
                 };

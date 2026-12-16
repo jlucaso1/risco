@@ -589,6 +589,42 @@ fn vulkan_gpu_timing_and_memory_evidence() -> DrawResult {
     })
 }
 
+/// Compare GPU readback bytes against expected premultiplied bytes.
+/// GPU rows start at the bottom. RGB and alpha carry separate
+/// tolerances because A2 swapchain formats quantize alpha to two
+/// bits while keeping RGB at ten bits.
+fn assert_readback_matches(
+    gpu_pixels: &[u8],
+    expected: &[u8],
+    width: i32,
+    rgb_tolerance: u8,
+    alpha_tolerance: u8,
+) {
+    assert_eq!(gpu_pixels.len(), expected.len());
+    let stride = width as usize * 4;
+    let rows = gpu_pixels
+        .rchunks_exact(stride)
+        .zip(expected.chunks_exact(stride));
+    for (y, (gpu_row, cpu_row)) in rows.enumerate() {
+        for (x, (actual, want)) in gpu_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(cpu_row.as_chunks::<4>().0)
+            .enumerate()
+        {
+            assert!(
+                actual[..3]
+                    .iter()
+                    .zip(want)
+                    .all(|(&a, &b)| a.abs_diff(b) <= rgb_tolerance)
+                    && actual[3].abs_diff(want[3]) <= alpha_tolerance,
+                "GPU {actual:?} and CPU {want:?} differ at ({x},{y})"
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn offscreen_matches_gpu_flat_rendering() -> DrawResult {
@@ -633,28 +669,115 @@ fn offscreen_matches_gpu_flat_rendering() -> DrawResult {
         let mut cpu = Offscreen::new(w as u32, h as u32)?;
         cpu.draw_composition(&composition)?;
         assert_eq!(gpu_pixels.len(), cpu.pixels().len());
-        // GPU readback starts at the bottom. Vulkan readback forces opaque alpha.
-        let stride = w as usize * 4;
-        let rows = gpu_pixels
-            .rchunks_exact(stride)
-            .zip(cpu.pixels().chunks_exact(stride));
-        for (y, (gpu, cpu)) in rows.enumerate() {
-            for (x, (actual, expected)) in gpu
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(cpu.as_chunks::<4>().0)
-                .enumerate()
-            {
-                assert!(
-                    actual[..3]
-                        .iter()
-                        .zip(expected)
-                        .all(|(&a, &b)| a.abs_diff(b) <= 1),
-                    "GPU {actual:?} and CPU {expected:?} differ at ({x},{y})"
-                );
+        // GPU readback starts at the bottom and carries the same
+        // premultiplied bytes as the CPU target. A2 swapchain formats
+        // quantize alpha to two bits, so only that channel loosens.
+        #[cfg(feature = "vulkan")]
+        let alpha_tolerance = if gpu.two_bit_alpha() { 43 } else { 1 };
+        #[cfg(not(feature = "vulkan"))]
+        let alpha_tolerance = 1;
+        assert_readback_matches(&gpu_pixels, cpu.pixels(), w, 1, alpha_tolerance);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn transparent_destination_layers_match_offscreen() -> DrawResult {
+    use crate::{Batch, Camera, Composition, Layer, Offscreen};
+    Connection::with_window(c"Transparent destination", [64, 48], |window| {
+        let gpu = Gpu::open(window)?;
+        #[cfg(feature = "vulkan")]
+        let mut gpu = gpu;
+        // A transparent clear, translucent layers over it, and a
+        // zero alpha layer on top. Straight inputs composite
+        // source-over into premultiplied storage on both paths.
+        let mut red = Batch::default();
+        red.rect(0., 0., 32., 48., [255, 0, 0, 128])?;
+        let mut green = Batch::default();
+        green.rect(16., 0., 32., 48., [0, 255, 0, 128])?;
+        let mut clear_color = Batch::default();
+        clear_color.rect(32., 0., 32., 48., [255, 255, 0, 0])?;
+        let composition = Composition {
+            clear: [10, 20, 30, 0],
+            camera: Camera::default(),
+            layers: [
+                Layer::Flat(&red),
+                Layer::Flat(&green),
+                Layer::Flat(&clear_color),
+            ],
+        };
+        window.request_frame()?;
+        let gpu_pixels = gpu.render_pixels(&composition)?;
+        assert!(matches!(window.wait()?, super::Event::Redraw { .. }));
+        let [w, h] = window.size();
+        let mut cpu = Offscreen::new(w as u32, h as u32)?;
+        cpu.draw_composition(&composition)?;
+        // Two alpha bits quantize each layer. The stored alpha read
+        // back into the next blend can push the result one full
+        // two-bit step from the CPU byte, while RGB stays exact.
+        #[cfg(feature = "vulkan")]
+        let alpha_tolerance = if gpu.two_bit_alpha() { 85 } else { 1 };
+        #[cfg(not(feature = "vulkan"))]
+        let alpha_tolerance = 1;
+        assert_readback_matches(&gpu_pixels, cpu.pixels(), w, 2, alpha_tolerance);
+        // The zero alpha layer leaves the far right fully transparent.
+        let [w, h] = window.size();
+        let index = ((h as usize - 1) * w as usize + w as usize - 1) * 4;
+        assert_eq!(&cpu.pixels()[index..index + 4], &[0, 0, 0, 0]);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn two_bit_alpha_matches_per_step_quantization() -> DrawResult {
+    use crate::{Batch, Camera, Composition, Layer, Offscreen};
+    Connection::with_window(c"Two bit alpha", [64, 48], |window| {
+        let gpu = Gpu::open(window)?;
+        #[cfg(feature = "vulkan")]
+        let mut gpu = gpu;
+        // Alphas 85 and 170 are exact in two bits. Their blend lands
+        // at 198 on the CPU, far from every two-bit rounding boundary,
+        // and quantizes to 170 after the second layer. The first
+        // layer stores its exact 85, so per-step quantization and
+        // final quantization agree here.
+        let mut red = Batch::default();
+        red.rect(0., 0., 32., 48., [255, 0, 0, 85])?;
+        let mut green = Batch::default();
+        green.rect(16., 0., 32., 48., [0, 255, 0, 170])?;
+        let mut blue = Batch::default();
+        blue.rect(32., 0., 16., 48., [0, 0, 255, 255])?;
+        let composition = Composition {
+            clear: [0, 0, 0, 0],
+            camera: Camera::default(),
+            layers: [Layer::Flat(&red), Layer::Flat(&green), Layer::Flat(&blue)],
+        };
+        window.request_frame()?;
+        let gpu_pixels = gpu.render_pixels(&composition)?;
+        assert!(matches!(window.wait()?, super::Event::Redraw { .. }));
+        let [w, h] = window.size();
+        let mut cpu = Offscreen::new(w as u32, h as u32)?;
+        cpu.draw_composition(&composition)?;
+        // An opaque source over a translucent destination reaches
+        // alpha 255 exactly on every format, two bits included.
+        let index = ((h as usize - 1 - 24) * w as usize + 40) * 4;
+        assert_eq!(gpu_pixels[index + 3], 255);
+        assert!(gpu_pixels[index].abs_diff(0) <= 1);
+        assert!(gpu_pixels[index + 1].abs_diff(0) <= 1);
+        assert!(gpu_pixels[index + 2].abs_diff(255) <= 1);
+        #[cfg(feature = "vulkan")]
+        let two_bit = gpu.two_bit_alpha();
+        #[cfg(not(feature = "vulkan"))]
+        let two_bit = false;
+        let mut expected = cpu.pixels().to_vec();
+        if two_bit {
+            for pixel in expected.as_chunks_mut::<4>().0 {
+                pixel[3] = (((u16::from(pixel[3]) * 3 + 127) / 255) * 85) as u8;
             }
         }
+        let alpha_tolerance = if two_bit { 0 } else { 1 };
+        assert_readback_matches(&gpu_pixels, &expected, w, 1, alpha_tolerance);
         Ok(())
     })
 }

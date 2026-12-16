@@ -221,11 +221,13 @@ impl Pipelines {
             depth_compare_op: vk::COMPARE_OP_LESS,
             ..Default::default()
         };
+        // Source-over into premultiplied storage for flat and world
+        // alike. The world pipelines keep their depth test and write.
         let blend = vk::PipelineColorBlendAttachmentState {
-            blend_enable: (!world) as u32,
+            blend_enable: 1,
             src_color_blend_factor: vk::BLEND_FACTOR_SRC_ALPHA,
             dst_color_blend_factor: vk::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-            src_alpha_blend_factor: vk::BLEND_FACTOR_SRC_ALPHA,
+            src_alpha_blend_factor: vk::BLEND_FACTOR_ONE,
             dst_alpha_blend_factor: vk::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
             color_write_mask: 0xf,
             ..Default::default()

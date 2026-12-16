@@ -105,6 +105,7 @@ pub const SHADER_STAGE_FRAGMENT_BIT: u32 = 16;
 pub const PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: u32 = 3;
 pub const SAMPLE_COUNT_1_BIT: u32 = 1;
 pub const COMPARE_OP_LESS: u32 = 1;
+pub const BLEND_FACTOR_ONE: u32 = 1;
 pub const BLEND_FACTOR_SRC_ALPHA: u32 = 6;
 pub const BLEND_FACTOR_ONE_MINUS_SRC_ALPHA: u32 = 7;
 pub const IMAGE_VIEW_TYPE_2D: u32 = 1;

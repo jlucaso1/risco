@@ -445,7 +445,7 @@ impl<const N: usize> Frame<N> {
         key: DrawKey<N>,
         #[cfg(feature = "textures")] textures: &TextureStore,
     ) -> Result<()> {
-        let clear = [key.clear.map(|c| c as f32 / 255.), [1., 0., 0., 0.]];
+        let clear = [crate::premultiplied(key.clear), [1., 0., 0., 0.]];
         let begin = vk::RenderPassBeginInfo {
             render_pass: pipes.pass,
             framebuffer: self.framebuffer,

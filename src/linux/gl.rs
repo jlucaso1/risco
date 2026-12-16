@@ -58,7 +58,7 @@ unsafe extern "C" {
     fn glFrustum(l: f64, r: f64, b: f64, t: f64, n: f64, f: f64);
     fn glTranslatef(x: f32, y: f32, z: f32);
     fn glRotatef(angle: f32, x: f32, y: f32, z: f32);
-    fn glBlendFunc(src: u32, dst: u32);
+    fn glBlendFuncSeparate(src_rgb: u32, dst_rgb: u32, src_alpha: u32, dst_alpha: u32);
     #[cfg(feature = "textures")]
     fn glDisableClientState(array: u32);
     #[cfg(feature = "textures")]
@@ -98,10 +98,12 @@ const EGL_NONE: i32 = 0x3038;
 const EGL_WINDOW_BIT: i32 = 4;
 const EGL_OPENGL_BIT: i32 = 8;
 const EGL_RED_SIZE: i32 = 0x3024;
+const EGL_ALPHA_SIZE: i32 = 0x3021;
 const EGL_GREEN_SIZE: i32 = 0x3023;
 const EGL_BLUE_SIZE: i32 = 0x3022;
 const VERTEX_ARRAY: u32 = 0x8074;
 const COLOR_ARRAY: u32 = 0x8076;
+const ONE: u32 = 1;
 const SRC_ALPHA: u32 = 0x0302;
 const ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
 const RENDERER: u32 = 0x1f01;
@@ -170,6 +172,24 @@ pub(super) struct Gpu<'a> {
     max_texture: i32,
 }
 
+const EGL_ATTRS: [i32; 15] = [
+    EGL_ALPHA_SIZE,
+    8,
+    EGL_SURFACE_TYPE,
+    EGL_WINDOW_BIT,
+    EGL_RENDERABLE_TYPE,
+    EGL_OPENGL_BIT,
+    EGL_RED_SIZE,
+    8,
+    EGL_GREEN_SIZE,
+    8,
+    EGL_BLUE_SIZE,
+    8,
+    EGL_DEPTH_SIZE,
+    16,
+    EGL_NONE,
+];
+
 fn egl_failure(code: i32) -> Error {
     match code {
         EGL_CONTEXT_LOST | EGL_BAD_CONTEXT => Error::DeviceLost,
@@ -213,28 +233,21 @@ impl<'a> Gpu<'a> {
                 #[cfg(feature = "textures")]
                 max_texture: 0,
             };
-            let attrs = [
-                EGL_SURFACE_TYPE,
-                EGL_WINDOW_BIT,
-                EGL_RENDERABLE_TYPE,
-                EGL_OPENGL_BIT,
-                EGL_RED_SIZE,
-                8,
-                EGL_GREEN_SIZE,
-                8,
-                EGL_BLUE_SIZE,
-                8,
-                EGL_DEPTH_SIZE,
-                16,
-                EGL_NONE,
-            ];
             let mut config = null_mut();
             let mut found = 0;
-            if eglBindAPI(EGL_OPENGL) == 0
-                || eglChooseConfig(display, attrs.as_ptr(), &mut config, 1, &mut found) == 0
-                || found != 1
-            {
+            if eglBindAPI(EGL_OPENGL) == 0 {
                 return Err(Error::UnsupportedFormat);
+            }
+            if eglChooseConfig(display, EGL_ATTRS.as_ptr(), &mut config, 1, &mut found) == 0 {
+                return Err(Error::UnsupportedFormat);
+            }
+            if found == 0 {
+                let attrs = &EGL_ATTRS[2..];
+                if eglChooseConfig(display, attrs.as_ptr(), &mut config, 1, &mut found) == 0
+                    || found != 1
+                {
+                    return Err(Error::UnsupportedFormat);
+                }
             }
             gpu.window = wl_egl_window_create(connection.surface, size[0], size[1]);
             if gpu.window.is_null() {
@@ -257,7 +270,10 @@ impl<'a> Gpu<'a> {
             glEnable(BLEND);
             glEnableClientState(VERTEX_ARRAY);
             glEnableClientState(COLOR_ARRAY);
-            glBlendFunc(SRC_ALPHA, ONE_MINUS_SRC_ALPHA);
+            // Source-over into premultiplied storage. Color scales
+            // the straight source by its alpha, while alpha adds the
+            // source alpha to the surviving destination share.
+            glBlendFuncSeparate(SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA);
             if glGetError() != 0 {
                 return Err(Error::UnsupportedProfile);
             }
@@ -325,7 +341,7 @@ impl<'a> Gpu<'a> {
             }
             #[cfg(feature = "textures")]
             self.validate(scene)?;
-            let [r, g, b, a] = scene.clear.map(|v| v as f32 / 255.);
+            let [r, g, b, a] = crate::premultiplied(scene.clear);
             glClearColor(r, g, b, a);
 
             glClear(COLOR_BUFFER_BIT | DEPTH_BUFFER_BIT);
@@ -379,8 +395,10 @@ impl<'a> Gpu<'a> {
         // SAFETY: The context is current. The world state is fully
         // restored before the draw result propagates.
         unsafe {
+            // Blending stays on so world fragments premultiply into
+            // the same storage as flat layers. Depth decides which
+            // fragments reach the blend.
             glEnable(DEPTH_TEST);
-            glDisable(BLEND);
             glLoadIdentity();
             let right = super::half_width(w, h);
             glFrustum(
@@ -397,7 +415,6 @@ impl<'a> Gpu<'a> {
             let result = draw(self);
             glLoadIdentity();
             orthographic(w, h);
-            glEnable(BLEND);
             glDisable(DEPTH_TEST);
             result
         }
@@ -734,6 +751,27 @@ mod tests {
         assert_eq!(egl_failure(EGL_BAD_SURFACE), Error::SurfaceLost);
         assert_eq!(egl_failure(0x3000), Error::Presentation);
         assert_eq!(egl_failure(0), Error::Presentation);
+    }
+
+    #[test]
+    fn dropping_alpha_size_keeps_rgb_and_depth_requests() {
+        let attrs = &EGL_ATTRS;
+        let pair = |attrs: &[i32], key: i32| {
+            attrs
+                .windows(2)
+                .find(|pair| pair[0] == key)
+                .map(|pair| pair[1])
+        };
+        assert_eq!(pair(attrs, EGL_ALPHA_SIZE), Some(8));
+        let attrs = &EGL_ATTRS[2..];
+        assert_eq!(pair(attrs, EGL_ALPHA_SIZE), None);
+        assert_eq!(pair(attrs, EGL_RED_SIZE), Some(8));
+        assert_eq!(pair(attrs, EGL_GREEN_SIZE), Some(8));
+        assert_eq!(pair(attrs, EGL_BLUE_SIZE), Some(8));
+        assert_eq!(pair(attrs, EGL_DEPTH_SIZE), Some(16));
+        assert_eq!(pair(attrs, EGL_SURFACE_TYPE), Some(EGL_WINDOW_BIT));
+        assert_eq!(pair(attrs, EGL_RENDERABLE_TYPE), Some(EGL_OPENGL_BIT));
+        assert!(attrs.contains(&EGL_NONE));
     }
 
     #[test]

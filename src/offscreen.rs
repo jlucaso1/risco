@@ -1,9 +1,16 @@
-use crate::{Batch, Color, Composition, DrawResult, Error, Layer, Vertex};
+use crate::{
+    Batch, Color, Composition, DrawResult, Error, Layer, Vertex, premultiplied_bytes,
+    straight_bytes,
+};
 
 /// A reusable RGBA8 image that draws flat batches on the CPU.
 ///
 /// Rows run from the top of the image. Each pixel is four bytes in red,
-/// green, blue, alpha order. The width and height stay fixed until
+/// green, blue, alpha order. Input colors are straight RGBA, as
+/// [`Color`] defines. Storage is premultiplied so layered drawing
+/// composites correctly over translucent pixels, and the exported
+/// bytes from [`Offscreen::pixels`] and [`Offscreen::pixel`] are those
+/// premultiplied bytes. The width and height stay fixed until
 /// [`Offscreen::resize`] succeeds, and drawing never allocates.
 pub struct Offscreen {
     width: u32,
@@ -57,12 +64,16 @@ impl Offscreen {
         self.height
     }
 
-    /// The RGBA8 bytes, top row first.
+    /// The stored premultiplied RGBA8 bytes, top row first. Color
+    /// channels carry the alpha scale, so opaque pixels match the
+    /// straight input and translucent pixels read back darker than
+    /// the straight color that produced them.
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
     }
 
-    /// One pixel by coordinates with the origin at the top left.
+    /// One stored premultiplied pixel by coordinates with the origin
+    /// at the top left.
     pub fn pixel(&self, x: u32, y: u32) -> Option<Color> {
         if x >= self.width || y >= self.height {
             return None;
@@ -73,6 +84,34 @@ impl Offscreen {
             .checked_mul(4)?;
         let pixel = self.pixels.get(index..index + 4)?;
         Some([pixel[0], pixel[1], pixel[2], pixel[3]])
+    }
+
+    /// Convert the stored premultiplied bytes to straight bytes in a
+    /// caller supplied buffer. This allocates nothing and writes
+    /// nothing on failure. The buffer length must equal
+    /// [`Offscreen::pixels`] length, or the call returns
+    /// [`Error::InvalidSize`].
+    ///
+    /// Each color channel divides by alpha with rounding, so opaque
+    /// pixels come back exact. Translucent pixels recover the straight
+    /// color within the premultiplied rounding step, which grows as
+    /// alpha shrinks. Alpha zero becomes `[0, 0, 0, 0]`. The result is
+    /// the byte form that `Image::new` accepts under the textures
+    /// feature, so an offscreen result can move into a GPU texture
+    /// through a buffer the caller owns.
+    pub fn write_straight(&self, out: &mut [u8]) -> DrawResult {
+        if out.len() != self.pixels.len() {
+            return Err(Error::InvalidSize);
+        }
+        for (dst, src) in out
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(self.pixels.as_chunks::<4>().0)
+        {
+            dst.copy_from_slice(&straight_bytes(*src));
+        }
+        Ok(())
     }
 
     /// Replace the size and clear to zero, including at the same size.
@@ -93,10 +132,11 @@ impl Offscreen {
         Ok(())
     }
 
-    /// Fill every pixel with one color.
+    /// Fill every pixel with one straight color, stored premultiplied.
     pub fn clear(&mut self, color: Color) {
+        let stored = premultiplied_bytes(color);
         for pixel in self.pixels.as_chunks_mut::<4>().0 {
-            pixel.copy_from_slice(&color);
+            pixel.copy_from_slice(&stored);
         }
     }
 
@@ -106,10 +146,13 @@ impl Offscreen {
     /// flat projection of both backends. A pixel is covered when its
     /// center lies inside a triangle. Centers on an edge follow the
     /// top-left rule, so the two triangles of a quad never draw the
-    /// shared diagonal twice. Colors interpolate across the triangle
-    /// and then blend as `src * src_alpha + dst * (1 - src_alpha)` for
-    /// every channel, including alpha. That is the blend state both
-    /// backends use for flat layers.
+    /// shared diagonal twice. Straight vertex colors interpolate
+    /// across the triangle, each pixel premultiplies, and the result
+    /// blends source-over: color `src * src_alpha + dst_premult *
+    /// (1 - src_alpha)` and alpha `src_alpha + dst_alpha *
+    /// (1 - src_alpha)`. Both GPU backends use the same blend state
+    /// for flat and world layers, so translucent destinations layer
+    /// the same way everywhere.
     ///
     /// The Z coordinate clips against the flat projection range, so
     /// vertices need Z in [-1, 1] to draw in full. Triangles touching
@@ -249,11 +292,17 @@ impl Offscreen {
                 }
                 let alpha = src[3];
                 let rest = 1. - alpha;
-                for (channel, value) in src.iter().enumerate() {
+                // Stored destination bytes are premultiplied. Source
+                // color scales by its own alpha before the over step,
+                // and result alpha accumulates instead of scaling.
+                for channel in 0..3 {
                     let dst = f64::from(self.pixels[index + channel]) / 255.;
-                    let blended = (value * alpha + dst * rest).clamp(0., 1.);
+                    let blended = (src[channel] * alpha + dst * rest).clamp(0., 1.);
                     self.pixels[index + channel] = (blended * 255.).round() as u8;
                 }
+                let dst_alpha = f64::from(self.pixels[index + 3]) / 255.;
+                let blended = (alpha + dst_alpha * rest).clamp(0., 1.);
+                self.pixels[index + 3] = (blended * 255.).round() as u8;
             }
         }
     }
@@ -409,7 +458,9 @@ mod tests {
             Err(Error::CapacityOverflow)
         );
         assert_eq!((offscreen.width(), offscreen.height()), (2, 2));
-        assert_eq!(offscreen.pixel(1, 1), Some([1, 2, 3, 4]));
+        // Clear stores premultiplied bytes, so tiny channels at alpha
+        // 4 round to zero while alpha stays exact.
+        assert_eq!(offscreen.pixel(1, 1), Some([0, 0, 0, 4]));
         offscreen.resize(1, 3).unwrap();
         assert_eq!((offscreen.width(), offscreen.height()), (1, 3));
         assert_eq!(offscreen.pixels(), &[0; 12]);
@@ -448,7 +499,7 @@ mod tests {
             Err(Error::CapacityOverflow)
         );
         assert_eq!((offscreen.width(), offscreen.height()), (2, 8));
-        assert_eq!(offscreen.pixel(0, 0), Some([4; 4]));
+        assert_eq!(offscreen.pixel(0, 0), Some([0, 0, 0, 4]));
         assert_eq!(offscreen.pixels().as_ptr(), ptr);
     }
 
@@ -500,8 +551,105 @@ mod tests {
             })
             .unwrap();
         for pixel in offscreen.pixels().as_chunks::<4>().0 {
-            assert_eq!(pixel, &[128, 127, 0, 191]);
+            assert_eq!(pixel, &[128, 127, 0, 255]);
         }
+    }
+
+    #[test]
+    fn source_over_on_a_transparent_destination_keeps_the_source_color() {
+        // Input colors are straight RGBA. Storage and export are
+        // premultiplied, so red at alpha 128 over a fully transparent
+        // clear exports as [128, 0, 0, 128], not the darkened result a
+        // straight blend against stored RGB would give.
+        let mut red = Batch::default();
+        red.rect(0., 0., 2., 2., [255, 0, 0, 128]).unwrap();
+        let mut offscreen = target(2, 2, [10, 20, 30, 0]);
+        // A zero alpha clear stores no color at all.
+        assert_eq!(offscreen.pixel(0, 0), Some([0, 0, 0, 0]));
+        offscreen.draw_batch(&red);
+        assert_eq!(offscreen.pixel(0, 0), Some([128, 0, 0, 128]));
+        assert_eq!(offscreen.pixel(1, 1), Some([128, 0, 0, 128]));
+    }
+
+    #[test]
+    fn source_over_on_a_translucent_destination_scales_the_destination() {
+        // Straight clear [0, 255, 0, 128] stores premultiplied
+        // [0, 128, 0, 128]. Red at alpha 128 over it keeps only
+        // 127/255 of that stored green and reaches alpha 192.
+        let mut red = Batch::default();
+        red.rect(0., 0., 2., 2., [255, 0, 0, 128]).unwrap();
+        let mut offscreen = target(2, 2, [0, 255, 0, 128]);
+        assert_eq!(offscreen.pixel(0, 0), Some([0, 128, 0, 128]));
+        offscreen.draw_batch(&red);
+        assert_eq!(offscreen.pixel(0, 0), Some([128, 64, 0, 192]));
+    }
+
+    #[test]
+    fn zero_alpha_source_leaves_every_destination_unchanged() {
+        let mut clear_color = Batch::default();
+        clear_color.rect(0., 0., 2., 2., [255, 255, 0, 0]).unwrap();
+        let mut offscreen = target(2, 2, [0, 0, 255, 128]);
+        offscreen.draw_batch(&clear_color);
+        assert_eq!(offscreen.pixel(0, 0), Some([0, 0, 128, 128]));
+        let mut opaque = target(2, 2, [9, 16, 33, 255]);
+        opaque.draw_batch(&clear_color);
+        assert_eq!(opaque.pixel(0, 0), Some([9, 16, 33, 255]));
+    }
+
+    #[test]
+    fn layered_translucency_accumulates_premultiplied_color_and_alpha() {
+        let mut red = Batch::default();
+        red.rect(0., 0., 2., 2., [255, 0, 0, 128]).unwrap();
+        let mut green = Batch::default();
+        green.rect(0., 0., 2., 2., [0, 255, 0, 128]).unwrap();
+        let mut offscreen = Offscreen::new(2, 2).unwrap();
+        offscreen
+            .draw_composition(&Composition {
+                clear: [0, 0, 0, 0],
+                camera: Camera::default(),
+                layers: [Layer::Flat(&red), Layer::Flat(&green)],
+            })
+            .unwrap();
+        assert_eq!(offscreen.pixel(0, 0), Some([64, 128, 0, 192]));
+    }
+
+    #[test]
+    fn clear_premultiplies_and_opaque_colors_round_trip_exactly() {
+        let mut offscreen = target(1, 1, [255, 0, 0, 128]);
+        assert_eq!(offscreen.pixel(0, 0), Some([128, 0, 0, 128]));
+        offscreen.clear([10, 20, 30, 255]);
+        assert_eq!(offscreen.pixel(0, 0), Some([10, 20, 30, 255]));
+        offscreen.clear([1, 2, 3, 4]);
+        // Premultiplied storage rounds each color channel against the
+        // alpha, so tiny colors at tiny alpha export as zero. Alpha
+        // itself stays exact.
+        assert_eq!(offscreen.pixel(0, 0), Some([0, 0, 0, 4]));
+    }
+
+    #[test]
+    fn write_straight_converts_premultiplied_storage_without_allocating() {
+        let mut offscreen = Offscreen::new(3, 1).unwrap();
+        let mut batch = Batch::default();
+        batch.rect(0., 0., 1., 1., [200, 100, 50, 0]).unwrap();
+        batch.rect(1., 0., 1., 1., [255, 0, 0, 128]).unwrap();
+        batch.rect(2., 0., 1., 1., [10, 20, 30, 255]).unwrap();
+        offscreen.draw_batch(&batch);
+        let mut straight = [9u8; 12];
+        assert_eq!(offscreen.write_straight(&mut straight), Ok(()));
+        assert_eq!(straight, [0, 0, 0, 0, 255, 0, 0, 128, 10, 20, 30, 255]);
+        // A translucent round trip loses at most the premultiplied
+        // rounding step in each channel.
+        offscreen.clear([200, 100, 50, 128]);
+        let mut straight = [0u8; 12];
+        offscreen.write_straight(&mut straight).unwrap();
+        assert_eq!(&straight[..4], &[199, 100, 50, 128]);
+        // A wrong length buffer fails before anything is written.
+        let mut short = [7u8; 8];
+        assert_eq!(
+            offscreen.write_straight(&mut short),
+            Err(Error::InvalidSize)
+        );
+        assert_eq!(short, [7; 8]);
     }
 
     #[test]
@@ -509,7 +657,7 @@ mod tests {
         // Clipping this triangle leaves a fan triangle whose area is
         // about 1e-14 at coordinates near 20. Its computed weights at
         // pixel (14, 8) sum to 1.625 rather than one, and the general
-        // blend below is the output the original arithmetic produces.
+        // premultiplied blend below is what that arithmetic produces.
         // A direct fill of the uniform color would differ here, so the
         // fast path must stay off triangles this thin relative to
         // their coordinate spans.
@@ -524,7 +672,7 @@ mod tests {
             .unwrap();
         let mut offscreen = target(20, 10, [58, 109, 85, 55]);
         offscreen.draw_batch(&batch);
-        assert_eq!(offscreen.pixel(14, 8), Some([32, 67, 0, 255]));
+        assert_eq!(offscreen.pixel(14, 8), Some([61, 120, 36, 255]));
     }
 
     #[test]
@@ -544,7 +692,7 @@ mod tests {
         assert_close(offscreen.pixel(2, 2).unwrap(), [113, 71, 71, 255]);
         // Center (0.5, 0.5) sits close to the red vertex.
         assert_close(offscreen.pixel(0, 0).unwrap(), [227, 14, 14, 255]);
-        assert_eq!(offscreen.pixel(8, 8), Some([9; 4]));
+        assert_eq!(offscreen.pixel(8, 8), Some([0, 0, 0, 9]));
     }
 
     #[test]
@@ -562,7 +710,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(offscreen.pixel(0, 0), Some([255, 0, 0, 255]));
-        assert_close(offscreen.pixel(3, 1).unwrap(), [127, 0, 128, 191]);
+        assert_close(offscreen.pixel(3, 1).unwrap(), [127, 0, 128, 255]);
         // Reversing the layers reverses which color lands on top.
         offscreen
             .draw_composition(&Composition {

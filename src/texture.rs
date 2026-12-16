@@ -11,9 +11,10 @@ pub(crate) fn next_id() -> DrawResult<u64> {
         .ok_or(Error::CapacityOverflow)
 }
 
-/// Owned RGBA pixels, row-major with the first row at the top. The size is
-/// fixed at creation. Mutating the pixels advances the revision, which tells
-/// a renderer holding a [`Texture`] of this image to upload the new pixels
+/// Owned straight RGBA pixels, row-major with the first row at the top.
+/// The size is fixed at creation. Mutating the pixels advances the
+/// revision, which tells a renderer holding a [`Texture`] of this
+/// image to upload the new pixels
 /// once. Nothing is uploaded while the revision stays the same.
 pub struct Image {
     id: u64,
@@ -24,8 +25,11 @@ pub struct Image {
 }
 
 impl Image {
-    /// Copy packed RGBA bytes into an owned image. The length must be exactly
-    /// `width * height * 4` and both dimensions must be nonzero.
+    /// Copy packed straight RGBA bytes into an owned image. The length
+    /// must be exactly `width * height * 4` and both dimensions must
+    /// be nonzero. Premultiplied offscreen bytes convert with
+    /// [`Offscreen::write_straight`](crate::Offscreen::write_straight)
+    /// into a caller supplied buffer first.
     pub fn new(width: u32, height: u32, pixels: &[u8]) -> DrawResult<Self> {
         Self::validate_len(width, height, pixels.len())?;
         let mut owned = Vec::new();
@@ -263,7 +267,8 @@ impl TexturedBatch {
     }
 
     /// Draw the whole image into an axis-aligned destination in layer
-    /// coordinates. The tint multiplies every texel, including alpha.
+    /// coordinates. The straight tint multiplies every straight texel,
+    /// including alpha, and the product composites source-over.
     pub fn draw_image(&mut self, texture: Texture, dst: Rect, tint: Color) -> DrawResult {
         self.draw_image_region(texture, dst, [0., 0., 1., 1.], tint)
     }
@@ -394,6 +399,24 @@ mod tests {
         assert_eq!(
             Image::from_vec(u32::MAX, u32::MAX, vec![0; 4]).err(),
             Some(Error::InvalidImage)
+        );
+    }
+
+    #[test]
+    fn offscreen_straight_bytes_feed_an_image() {
+        use crate::{Batch, Offscreen};
+        let mut batch = Batch::default();
+        batch.rect(0., 0., 1., 1., [200, 100, 50, 0]).unwrap();
+        batch.rect(1., 0., 1., 1., [255, 0, 0, 128]).unwrap();
+        batch.rect(2., 0., 1., 1., [10, 20, 30, 255]).unwrap();
+        let mut offscreen = Offscreen::new(3, 1).unwrap();
+        offscreen.draw_batch(&batch);
+        let mut straight = [0u8; 12];
+        offscreen.write_straight(&mut straight).unwrap();
+        let image = Image::new(3, 1, &straight).unwrap();
+        assert_eq!(
+            image.pixels(),
+            &[0, 0, 0, 0, 255, 0, 0, 128, 10, 20, 30, 255]
         );
     }
 

@@ -45,8 +45,51 @@ pub use vector_font::{GlyphPlacement, GlyphPlacements, VectorFont, VectorGlyphIn
 /// Result type returned by drawing, window and renderer calls.
 pub type DrawResult<T = ()> = Result<T, Error>;
 
-/// RGBA color. The bytes run red, green, blue and alpha.
+/// Straight RGBA bytes for vertices, clear colors, texels and tints.
+///
+/// Risco composites into premultiplied storage. Use [`Offscreen::write_straight`]
+/// to convert a rendered image back to this format before uploading it.
 pub type Color = [u8; 4];
+
+/// Premultiply one straight color into unit float channels.
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+pub(crate) fn premultiplied(color: Color) -> [f32; 4] {
+    let alpha = f32::from(color[3]) / 255.;
+    [
+        f32::from(color[0]) / 255. * alpha,
+        f32::from(color[1]) / 255. * alpha,
+        f32::from(color[2]) / 255. * alpha,
+        alpha,
+    ]
+}
+
+/// Convert stored premultiplied bytes back to straight bytes. Alpha
+/// zero has no straight color to recover and becomes `[0, 0, 0, 0]`.
+pub(crate) fn straight_bytes(color: Color) -> Color {
+    let alpha = u16::from(color[3]);
+    if alpha == 0 {
+        return [0, 0, 0, 0];
+    }
+    std::array::from_fn(|channel| {
+        if channel == 3 {
+            color[3]
+        } else {
+            ((u16::from(color[channel]) * 255 + alpha / 2) / alpha).min(255) as u8
+        }
+    })
+}
+
+/// Premultiply one straight color into stored RGBA8 bytes.
+pub(crate) fn premultiplied_bytes(color: Color) -> Color {
+    let alpha = u16::from(color[3]);
+    std::array::from_fn(|channel| {
+        if channel == 3 {
+            color[3]
+        } else {
+            ((u16::from(color[channel]) * alpha + 127) / 255) as u8
+        }
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 #[repr(C)]
@@ -368,7 +411,9 @@ impl Camera {
 /// Layers share the frame's color and depth attachments and render in array order.
 /// A batch stores plain coordinates. The layer decides their unit. Flat
 /// layers use pixels with positive Y down. World layers use camera units
-/// with positive Y up and depth testing against the shared camera.
+/// with positive Y up and depth testing against the shared camera. World
+/// fragments test and write depth even at alpha zero, so an invisible
+/// world triangle still occludes fragments behind it that arrive later.
 #[derive(Clone, Copy, Default)]
 pub enum Layer<'a> {
     #[default]
