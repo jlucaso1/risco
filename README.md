@@ -159,6 +159,23 @@ The Vulkan renderer and `Offscreen` both blend straight RGBA input using Porter-
 
 `draw_composition` clears to the composition color, then draws flat layers in order. A nonempty world or textured layer returns `Error::UnsupportedLayer` and leaves the target untouched. An empty world layer is accepted, as the renderer skips it. `resize` always zeroes the image, reuses storage when capacity fits, and keeps the old target when the new size fails. See the [offscreen example](examples/offscreen.rs).
 
+Callers that already own compatible memory draw into it in place with `SurfaceMut` instead of copying an `Offscreen` frame. Wrap a framebuffer, a staging buffer or a subarea of a larger image with its width, height and byte stride between row starts. The memory holds the same premultiplied RGBA8 bytes, top row first. The stride may exceed the visible row and may be odd, the slice may start at any byte offset, and no padding is required after the last row. Construction preserves the bytes, drawing writes only visible pixels, and padding, prefix and trailing bytes stay untouched. Translucent drawing blends against the premultiplied contents already there, so the buffer does not need zeroing first. Straight-alpha and BGRA data are not converted. `clear`, `fill_rgb_rect`, `draw_batch` and `draw_composition` match the `Offscreen` calls, including layer validation before clearing, and allocate nothing. See the [surface example](examples/surface.rs).
+
+```rust
+use risco::{DrawResult, SurfaceMut};
+
+fn main() -> DrawResult {
+    // A 64 by 40 panel inside a wider 96 pixel framebuffer.
+    let mut framebuffer = vec![0u8; 96 * 64 * 4];
+    let stride = 96 * 4;
+    let start = 8 * stride + 10 * 4;
+    let mut panel = SurfaceMut::new(&mut framebuffer[start..], 64, 40, stride)?;
+    panel.clear([16, 20, 28, 255]);
+    panel.fill_rgb_rect(0, 0, 64, 6, [58, 66, 84]);
+    Ok(())
+}
+```
+
 Vulkan A2 swapchain formats store four alpha levels. Each layer rounds to one of those levels, so differences from the CPU result can accumulate. Window transparency also depends on the compositor and the surface format.
 
 ## Clip drawing to a rectangle
