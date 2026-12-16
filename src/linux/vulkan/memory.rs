@@ -5,7 +5,7 @@ use super::{
 use crate::Error;
 use std::ptr::null;
 
-fn allocate(
+pub(super) fn allocate(
     ctx: &Context,
     requirements: vk::MemoryRequirements,
     flags: u32,

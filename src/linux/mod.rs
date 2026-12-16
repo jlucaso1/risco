@@ -105,6 +105,39 @@ impl<const N: usize> Renderer<'_, N> {
         self.gpu.renderer()
     }
 
+    /// Upload an image into a new GPU texture slot owned by this renderer.
+    /// The handle stays valid until [`Renderer::destroy_texture`] or until
+    /// this renderer is dropped. Presenting a handle from another renderer
+    /// returns `Error::InvalidTexture`.
+    #[cfg(feature = "textures")]
+    pub fn create_texture(&mut self, image: &crate::Image) -> DrawResult<crate::Texture> {
+        if self.failed {
+            return Err(crate::Error::Presentation);
+        }
+        self.gpu.create_texture(image)
+    }
+
+    /// Re-upload an image into its texture when its revision changed since
+    /// the last upload. An unchanged revision is a no-op and allocates
+    /// nothing. The image must be the one the texture was created from.
+    #[cfg(feature = "textures")]
+    pub fn update_texture(&mut self, texture: crate::Texture, image: &crate::Image) -> DrawResult {
+        if self.failed {
+            return Err(crate::Error::Presentation);
+        }
+        self.gpu.update_texture(texture, image)
+    }
+
+    /// Free a texture slot. Later textures may reuse the slot, but old
+    /// handles stay invalid through the generation counter.
+    #[cfg(feature = "textures")]
+    pub fn destroy_texture(&mut self, texture: crate::Texture) -> DrawResult {
+        if self.failed {
+            return Err(crate::Error::Presentation);
+        }
+        self.gpu.destroy_texture(texture)
+    }
+
     /// A failed submission ends the session. Reopen the window before retrying.
     pub fn present(&mut self, frame: &crate::Composition<'_, N>) -> DrawResult {
         if self.failed {

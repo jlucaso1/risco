@@ -8,6 +8,18 @@ thread_local! {
     static UPLOAD: Cell<usize> = const { Cell::new(0) };
     #[cfg(feature = "vulkan")]
     static ALLOCATED: Cell<usize> = const { Cell::new(0) };
+    #[cfg(feature = "textures")]
+    static TEXTURE_UPLOADS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(feature = "textures")]
+pub(super) fn texture_upload() {
+    TEXTURE_UPLOADS.set(TEXTURE_UPLOADS.get() + 1);
+}
+
+#[cfg(feature = "textures")]
+pub(super) fn take_texture_uploads() -> usize {
+    TEXTURE_UPLOADS.take()
 }
 
 pub(super) fn draw(vertices: usize) {
@@ -200,6 +212,9 @@ fn manual_loop_and_custom_layers() -> DrawResult {
         Ok(())
     })
 }
+
+#[cfg(feature = "textures")]
+mod textures;
 
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]

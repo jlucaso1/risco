@@ -122,7 +122,7 @@ impl Offscreen {
     /// Clear to the composition color, then draw each flat layer in
     /// array order.
     ///
-    /// A world layer with vertices returns
+    /// A world or textured layer with vertices returns
     /// [`Error::UnsupportedLayer`] without touching the target. The
     /// CPU path skips empty world layers.
     pub fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
@@ -131,6 +131,12 @@ impl Offscreen {
                 Layer::Flat(_) | Layer::Empty => {}
                 Layer::World(batch) if batch.vertices().is_empty() => {}
                 Layer::World(_) => return Err(Error::UnsupportedLayer),
+                #[cfg(feature = "textures")]
+                Layer::TexturedFlat(batch) | Layer::TexturedWorld(batch) => {
+                    if !batch.vertices().is_empty() {
+                        return Err(Error::UnsupportedLayer);
+                    }
+                }
             }
         }
         self.clear(scene.clear);

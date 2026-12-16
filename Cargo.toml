@@ -10,6 +10,7 @@ text = []
 input = ["wayland"]
 vulkan = ["wayland"]
 vulkan-probe = []
+textures = ["wayland"]
 
 [[example]]
 name = "prism"
@@ -23,6 +24,10 @@ required-features = ["wayland"]
 [[example]]
 name = "editor"
 required-features = ["wayland", "input"]
+
+[[example]]
+name = "textures"
+required-features = ["wayland", "textures"]
 
 [[example]]
 name = "rotate"

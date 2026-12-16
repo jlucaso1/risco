@@ -1,6 +1,6 @@
 # Risco
 
-Risco is a small Rust drawing library for Linux games and applications. Its default scene draws two pixel-space layers around a 3D scene. You can also choose your own layer order. Each nonempty layer submits one triangle batch. The renderer reuses its vertex storage across frames.
+Risco is a small Rust drawing library for Linux games and applications. Its default scene draws two pixel-space layers around a 3D scene. You can also choose your own layer order. Each nonempty plain layer submits one triangle batch. A textured layer submits one draw per run of matching texture handles. The renderer reuses its vertex storage across frames.
 
 Risco uses no third-party Rust crates. Both renderers use native Wayland, xdg-shell and the system `wayland-client` library. OpenGL is the default. It uses `wayland-egl`, `EGL` and desktop `OpenGL` with a compatibility profile. Enable `vulkan` to link the system Vulkan loader instead. Prism prints the active backend and renderer.
 
@@ -104,7 +104,7 @@ fn main() -> DrawResult {
 
 Coverage follows pixel centers and the top-left rule. Vertex colors interpolate, and blending is `src * src_alpha + dst * (1 - src_alpha)` on every channel, including alpha. Z clips to [-1, 1] and triangles with a non-finite coordinate draw nothing.
 
-`draw_composition` clears to the composition color, then draws flat layers in order. A nonempty world layer returns `Error::UnsupportedLayer` and leaves the target untouched. An empty world layer is accepted, as both backends skip it. `resize` always zeroes the image, reuses storage when capacity fits, and keeps the old target when the new size fails. See the [offscreen example](examples/offscreen.rs).
+`draw_composition` clears to the composition color, then draws flat layers in order. A nonempty world or textured layer returns `Error::UnsupportedLayer` and leaves the target untouched. An empty world layer is accepted, as both backends skip it. `resize` always zeroes the image, reuses storage when capacity fits, and keeps the old target when the new size fails. See the [offscreen example](examples/offscreen.rs).
 
 The GPU comparison allows one step of rounding per RGB channel. It skips alpha because the Vulkan test readback always returns 255 for that channel.
 
@@ -237,6 +237,21 @@ Coordinates are surface-local pixels with positive Y down. `Key` holds Linux evd
 
 The queue holds 64 events and coalesces consecutive motion. Under pressure it drops motion and scroll first. If a key or button transition cannot fit, the queue resets. Holding more than 32 keys or 32 buttons also generates `InputEvent::Reset`. Cancel active drags and clear held input on reset. `window.dropped_input()` counts drops and resets. Focus loss normally emits releases before the leave event.
 
+## Draw textures
+
+The [textures example](examples/textures.rs) uploads an RGBA image, draws it under a flat overlay and changes its colors on Space.
+
+```sh
+forge run --locked --release --features textures --example textures
+forge run --locked --release --features vulkan,textures --example textures
+```
+
+`Image::new(width, height, pixels)` copies packed RGBA bytes with the top row first. The dimensions must be nonzero and the slice must contain exactly four bytes per pixel. Use `with_window` and call `renderer.create_texture(&image)` once. The renderer checks the device size limit.
+
+Add the handle to a `TexturedBatch` with `draw_image` or `draw_image_region`. Each vertex stores a position, tint and UV in 24 bytes. Consecutive draws using the same texture share one draw call. Both backends use linear sampling with clamped edges. UV coordinates run from (0, 0) at the top left to (1, 1) at the bottom right. Use `Layer::TexturedFlat` for blended images or `Layer::TexturedWorld` for depth testing.
+
+After editing `image.pixels_mut()`, call `renderer.update_texture(texture, &image)`. Unchanged images skip the upload. A different image returns `Error::InvalidImage`. Vulkan waits for the upload fence on update and waits for device idle on explicit destruction. `renderer.destroy_texture(texture)` invalidates the handle. A stale handle or one belonging to another renderer returns `Error::InvalidTexture`.
+
 ## Compare CPU rotation
 
 ```sh
@@ -267,14 +282,19 @@ Run the same checks locally with Forge.
 forge fmt --check
 forge clippy --locked --all-targets --no-default-features -- -D warnings
 forge clippy --locked --all-targets -- -D warnings
+forge clippy --locked --all-targets --features input,text,textures -- -D warnings
+forge clippy --locked --all-targets --features vulkan -- -D warnings
 forge clippy --locked --all-targets --all-features -- -D warnings
 forge test --locked --release --all-targets --no-default-features
 forge test --locked --release --all-targets
 forge test --locked --release --all-targets --features vulkan
+forge test --locked --release --all-targets --no-default-features --features text
+forge test --locked --release --all-targets --features input,text,textures
 forge test --locked --release --all-targets --all-features
 forge build --locked --release --no-default-features --features vulkan-probe --example vulkan
 forge test --locked --doc --no-default-features
 forge test --locked --doc
+forge test --locked --doc --all-features
 forge test --locked --doc --features vulkan
 ```
 
@@ -297,9 +317,11 @@ See the [Vulkan scale benchmark](bench/scale.md) for a deterministic comparison 
 
 ### GPU checks
 
-Run the GPU tests in a Wayland session. They cover the callback loop and a five-layer composition. The 48-frame test reads pixels after presentation work. It checks depth, blending, clipping, resize, layer order and draw counts. Vulkan requires transfer-source support. Each reused image in the retained fixture needs one 96-byte update, no new vertex buffer and no command recording. A separate grid test changes the same three cells among 16,384 rectangles in one, two and 64 retained layers. It verifies the rendered colors and checks that Vulkan copies only 288 vertex bytes per reused image when the edits span multiple batches. The checks count application work. Driver memory and GPU time require separate measurements.
+Run the GPU tests in a Wayland session. They cover the callback loop and a five-layer composition. The 48-frame test reads pixels after presentation work. It checks depth, blending, clipping, resize, layer order and draw counts. Vulkan requires transfer-source support. Each reused image in the retained fixture needs one 96-byte update, no new vertex buffer and no command recording. A separate grid test changes the same three cells among 16,384 rectangles in one, two and 64 retained layers. It verifies the rendered colors and checks that Vulkan copies only 288 vertex bytes per reused image when the edits span multiple batches. The checks count application work. Run them with optional features to cover textured layers and nested OpenGL contexts. Driver memory and GPU time require separate measurements.
 
 ```sh
 forge test --locked --release --lib -- --ignored --test-threads=1
 forge test --locked --release --lib --features vulkan -- --ignored --test-threads=1
+forge test --locked --release --lib --features input,text,textures linux::checks -- --ignored --test-threads=1
+forge test --locked --release --lib --all-features linux::checks -- --ignored --test-threads=1
 ```

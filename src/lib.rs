@@ -26,6 +26,10 @@ mod error;
 pub use error::Error;
 mod offscreen;
 pub use offscreen::Offscreen;
+#[cfg(feature = "textures")]
+mod texture;
+#[cfg(feature = "textures")]
+pub use texture::{Image, Texture, TexturedBatch, TexturedVertex};
 
 pub type DrawResult<T = ()> = Result<T, Error>;
 
@@ -137,38 +141,38 @@ pub struct Batch {
     tracked: u32,
 }
 
+#[cold]
+fn grow_vertices<T>(vertices: &mut Vec<T>, additional: usize) -> DrawResult {
+    let len = vertices.len();
+    let required = len.checked_add(additional).ok_or(Error::CapacityOverflow)?;
+    // Round the required count on resize so a small change cannot double
+    // an arbitrary initial allocation.
+    let capacity = vertices.capacity();
+    if required > u32::MAX as usize {
+        return Err(Error::CapacityOverflow);
+    }
+    let target = if capacity == 0 {
+        required
+    } else {
+        required
+            .checked_next_power_of_two()
+            .ok_or(Error::CapacityOverflow)?
+            .min((capacity * 2).max(required))
+    };
+    vertices
+        .try_reserve_exact(target.min(u32::MAX as usize) - len)
+        .map_err(|_| Error::OutOfMemory)
+}
+
 impl Batch {
     /// Ensures that at least this many more triangles fit without reallocating.
     /// Each quad or rectangle takes two triangles. Clearing the batch keeps the storage.
     pub fn reserve_triangles(&mut self, additional: usize) -> DrawResult {
         let free = self.vertices.capacity() - self.vertices.len();
         if additional > free / 3 {
-            self.grow(additional.saturating_mul(3))?;
+            grow_vertices(&mut self.vertices, additional.saturating_mul(3))?;
         }
         Ok(())
-    }
-
-    #[cold]
-    fn grow(&mut self, additional: usize) -> DrawResult {
-        let len = self.vertices.len();
-        let required = len.checked_add(additional).ok_or(Error::CapacityOverflow)?;
-        // Round the required count on resize so a small change cannot double
-        // an arbitrary initial allocation.
-        let capacity = self.vertices.capacity();
-        if required > u32::MAX as usize {
-            return Err(Error::CapacityOverflow);
-        }
-        let target = if capacity == 0 {
-            required
-        } else {
-            required
-                .checked_next_power_of_two()
-                .ok_or(Error::CapacityOverflow)?
-                .min((capacity * 2).max(required))
-        };
-        self.vertices
-            .try_reserve_exact(target.min(u32::MAX as usize) - len)
-            .map_err(|_| Error::OutOfMemory)
     }
 
     /// Keep the current geometry through frame resets. Clearing or appending
@@ -219,7 +223,7 @@ impl Batch {
 
     #[cold]
     fn grow_and_append(&mut self, vertices: &[Vertex]) -> DrawResult {
-        self.grow(vertices.len())?;
+        grow_vertices(&mut self.vertices, vertices.len())?;
         self.vertices.extend_from_slice(vertices);
         Ok(())
     }
@@ -344,6 +348,12 @@ pub enum Layer<'a> {
     Empty,
     Flat(&'a Batch),
     World(&'a Batch),
+    /// Pixel-space textured layer. Blending and depth state match `Flat`.
+    #[cfg(feature = "textures")]
+    TexturedFlat(&'a TexturedBatch),
+    /// World-space textured layer. Depth test and write match `World`.
+    #[cfg(feature = "textures")]
+    TexturedWorld(&'a TexturedBatch),
 }
 
 #[cfg(all(target_os = "linux", feature = "vulkan"))]
@@ -352,6 +362,16 @@ impl<'a> Layer<'a> {
         match self {
             Self::Flat(b) | Self::World(b) => Some(b),
             Self::Empty => None,
+            #[cfg(feature = "textures")]
+            Self::TexturedFlat(_) | Self::TexturedWorld(_) => None,
+        }
+    }
+
+    #[cfg(feature = "textures")]
+    fn textured(self) -> Option<&'a TexturedBatch> {
+        match self {
+            Self::TexturedFlat(b) | Self::TexturedWorld(b) => Some(b),
+            Self::Empty | Self::Flat(_) | Self::World(_) => None,
         }
     }
 }

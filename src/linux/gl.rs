@@ -1,5 +1,7 @@
 use super::wayland::{Connection, Ptr};
 use crate::{Batch, Composition, DrawResult, Error, Layer, Vertex};
+#[cfg(feature = "textures")]
+use crate::{Image, Texture, TexturedBatch, TexturedVertex};
 use std::{
     cell::Cell,
     ffi::{CStr, c_void},
@@ -28,6 +30,7 @@ unsafe extern "C" {
     fn eglCreateContext(display: Ptr, config: Ptr, share: Ptr, attrs: *const i32) -> Ptr;
     fn eglCreateWindowSurface(display: Ptr, config: Ptr, window: Ptr, attrs: *const i32) -> Ptr;
     fn eglMakeCurrent(display: Ptr, draw: Ptr, read: Ptr, context: Ptr) -> u32;
+    fn eglGetCurrentContext() -> Ptr;
     fn eglSwapInterval(display: Ptr, interval: i32) -> u32;
     fn eglSwapBuffers(display: Ptr, surface: Ptr) -> u32;
     fn eglGetError() -> i32;
@@ -56,6 +59,34 @@ unsafe extern "C" {
     fn glTranslatef(x: f32, y: f32, z: f32);
     fn glRotatef(angle: f32, x: f32, y: f32, z: f32);
     fn glBlendFunc(src: u32, dst: u32);
+    #[cfg(feature = "textures")]
+    fn glDisableClientState(array: u32);
+    #[cfg(feature = "textures")]
+    fn glGenTextures(count: i32, textures: *mut u32);
+    #[cfg(feature = "textures")]
+    fn glDeleteTextures(count: i32, textures: *const u32);
+    #[cfg(feature = "textures")]
+    fn glBindTexture(target: u32, texture: u32);
+    #[cfg(feature = "textures")]
+    fn glTexImage2D(
+        target: u32,
+        level: i32,
+        internal_format: i32,
+        width: i32,
+        height: i32,
+        border: i32,
+        format: u32,
+        kind: u32,
+        pixels: *const c_void,
+    );
+    #[cfg(feature = "textures")]
+    fn glTexParameteri(target: u32, name: u32, param: i32);
+    #[cfg(feature = "textures")]
+    fn glPixelStorei(name: u32, param: i32);
+    #[cfg(feature = "textures")]
+    fn glTexCoordPointer(size: i32, kind: u32, stride: i32, ptr: *const c_void);
+    #[cfg(feature = "textures")]
+    fn glGetIntegerv(name: u32, params: *mut i32);
 }
 
 const EGL_WAYLAND: u32 = 0x31d8;
@@ -85,6 +116,39 @@ const PROJECTION: u32 = 0x1701;
 const MODELVIEW: u32 = 0x1700;
 const DEPTH_TEST: u32 = 0x0b71;
 const BLEND: u32 = 0x0be2;
+#[cfg(feature = "textures")]
+const RGBA: u32 = 0x1908;
+#[cfg(feature = "textures")]
+const RGBA8: i32 = 0x8058;
+#[cfg(feature = "textures")]
+const TEXTURE_2D: u32 = 0x0de1;
+#[cfg(feature = "textures")]
+const TEXCOORD_ARRAY: u32 = 0x8078;
+#[cfg(feature = "textures")]
+const TEXTURE_MIN_FILTER: u32 = 0x2801;
+#[cfg(feature = "textures")]
+const TEXTURE_MAG_FILTER: u32 = 0x2800;
+#[cfg(feature = "textures")]
+const TEXTURE_WRAP_S: u32 = 0x2802;
+#[cfg(feature = "textures")]
+const TEXTURE_WRAP_T: u32 = 0x2803;
+#[cfg(feature = "textures")]
+const LINEAR_FILTER: i32 = 0x2601;
+#[cfg(feature = "textures")]
+const CLAMP_TO_EDGE: i32 = 0x812f;
+#[cfg(feature = "textures")]
+const UNPACK_ALIGNMENT: u32 = 0x0cf5;
+#[cfg(feature = "textures")]
+const MAX_TEXTURE_SIZE: u32 = 0x0d33;
+
+#[cfg(feature = "textures")]
+struct GlTexture {
+    generation: u32,
+    image_id: u64,
+    revision: u64,
+    name: u32,
+    alive: bool,
+}
 
 pub(super) struct Gpu<'a> {
     connection: &'a Connection,
@@ -93,6 +157,12 @@ pub(super) struct Gpu<'a> {
     context: Ptr,
     surface: Ptr,
     size: Cell<[i32; 2]>,
+    #[cfg(feature = "textures")]
+    session: u64,
+    #[cfg(feature = "textures")]
+    textures: Vec<GlTexture>,
+    #[cfg(feature = "textures")]
+    max_texture: i32,
 }
 
 fn egl_failure(code: i32) -> Error {
@@ -105,6 +175,8 @@ fn egl_failure(code: i32) -> Error {
 
 impl<'a> Gpu<'a> {
     pub fn open(connection: &'a Connection) -> DrawResult<Self> {
+        #[cfg(feature = "textures")]
+        let session = crate::texture::next_id()?;
         let size = connection.size();
         unsafe {
             let display = eglGetPlatformDisplay(EGL_WAYLAND, connection.display, null());
@@ -118,6 +190,12 @@ impl<'a> Gpu<'a> {
                 context: null_mut(),
                 surface: null_mut(),
                 size: Cell::new(size),
+                #[cfg(feature = "textures")]
+                session,
+                #[cfg(feature = "textures")]
+                textures: Vec::new(),
+                #[cfg(feature = "textures")]
+                max_texture: 0,
             };
             let attrs = [
                 EGL_SURFACE_TYPE,
@@ -167,16 +245,36 @@ impl<'a> Gpu<'a> {
             if glGetError() != 0 {
                 return Err(Error::UnsupportedProfile);
             }
+            #[cfg(feature = "textures")]
+            glGetIntegerv(MAX_TEXTURE_SIZE, &mut gpu.max_texture);
             Ok(gpu)
         }
     }
 
+    // A nested window can leave another context current on this thread.
+    fn make_current(&self) -> DrawResult {
+        unsafe {
+            if eglGetCurrentContext() == self.context {
+                return Ok(());
+            }
+            if eglMakeCurrent(self.display, self.surface, self.surface, self.context) == 0 {
+                return Err(Error::ContextCreation);
+            }
+        }
+        Ok(())
+    }
+
     pub fn renderer(&self) -> &CStr {
-        let ptr = unsafe { glGetString(RENDERER) };
-        if ptr.is_null() {
+        if self.make_current().is_err() {
             return c"unknown";
         }
-        unsafe { CStr::from_ptr(ptr.cast()) }
+        // GL owns the renderer string for the lifetime of this context.
+        let ptr = unsafe { glGetString(RENDERER) };
+        if ptr.is_null() {
+            c"unknown"
+        } else {
+            unsafe { CStr::from_ptr(ptr.cast()) }
+        }
     }
 
     pub fn render<const N: usize>(&self, scene: &Composition<'_, N>) -> DrawResult {
@@ -189,6 +287,7 @@ impl<'a> Gpu<'a> {
         if w <= 0 || h <= 0 {
             return Err(Error::InvalidWindow);
         }
+        self.make_current()?;
         unsafe {
             if self.size.get() != [w, h] {
                 wl_egl_window_resize(self.window, w, h, 0, 0);
@@ -196,44 +295,29 @@ impl<'a> Gpu<'a> {
                 orthographic(w, h);
                 self.size.set([w, h]);
             }
+            #[cfg(feature = "textures")]
+            self.validate(scene)?;
             let [r, g, b, a] = scene.clear.map(|v| v as f32 / 255.);
             glClearColor(r, g, b, a);
 
             glClear(COLOR_BUFFER_BIT | DEPTH_BUFFER_BIT);
             for &layer in &scene.layers {
-                let batch = match layer {
-                    Layer::Empty => continue,
-                    Layer::Flat(batch) => {
-                        submit(batch)?;
-                        continue;
+                match layer {
+                    Layer::Empty => {}
+                    Layer::Flat(batch) => submit(batch)?,
+                    #[cfg(feature = "textures")]
+                    Layer::TexturedFlat(batch) => self.submit_textured(batch)?,
+                    Layer::World(batch) if !batch.vertices().is_empty() => {
+                        self.world_pass(scene, w, h, |_| submit(batch))?
                     }
-                    Layer::World(batch) if batch.vertices().is_empty() => continue,
-                    Layer::World(batch) => batch,
-                };
-                // Only a nonempty world layer reaches this point. Reject a
-                // bad camera before projection and before presentation.
-                scene.camera.validate()?;
-                glEnable(DEPTH_TEST);
-                glDisable(BLEND);
-                glLoadIdentity();
-                let right = super::half_width(w, h);
-                glFrustum(
-                    -right,
-                    right,
-                    -super::HALF_HEIGHT,
-                    super::HALF_HEIGHT,
-                    super::NEAR,
-                    super::FAR,
-                );
-                glMatrixMode(MODELVIEW);
-                glTranslatef(0., 0., -scene.camera.distance);
-                glRotatef(scene.camera.pitch_degrees, 1., 0., 0.);
-                let result = submit(batch);
-                glLoadIdentity();
-                orthographic(w, h);
-                glEnable(BLEND);
-                glDisable(DEPTH_TEST);
-                result?;
+                    #[cfg(feature = "textures")]
+                    Layer::TexturedWorld(batch) if !batch.vertices().is_empty() => {
+                        self.world_pass(scene, w, h, |gpu| gpu.submit_textured(batch))?
+                    }
+                    Layer::World(_) => {}
+                    #[cfg(feature = "textures")]
+                    Layer::TexturedWorld(_) => {}
+                }
             }
 
             if cfg!(debug_assertions) && glGetError() != 0 {
@@ -250,6 +334,267 @@ impl<'a> Gpu<'a> {
             }
         }
         Ok(())
+    }
+
+    fn world_pass<const N: usize>(
+        &self,
+        scene: &Composition<'_, N>,
+        w: i32,
+        h: i32,
+        draw: impl FnOnce(&Self) -> DrawResult,
+    ) -> DrawResult {
+        scene.camera.validate()?;
+        // SAFETY: The context is current. The world state is fully
+        // restored before the draw result propagates.
+        unsafe {
+            glEnable(DEPTH_TEST);
+            glDisable(BLEND);
+            glLoadIdentity();
+            let right = super::half_width(w, h);
+            glFrustum(
+                -right,
+                right,
+                -super::HALF_HEIGHT,
+                super::HALF_HEIGHT,
+                super::NEAR,
+                super::FAR,
+            );
+            glMatrixMode(MODELVIEW);
+            glTranslatef(0., 0., -scene.camera.distance);
+            glRotatef(scene.camera.pitch_degrees, 1., 0., 0.);
+            let result = draw(self);
+            glLoadIdentity();
+            orthographic(w, h);
+            glEnable(BLEND);
+            glDisable(DEPTH_TEST);
+            result
+        }
+    }
+
+    #[cfg(feature = "textures")]
+    fn slot_ref(&self, texture: Texture) -> DrawResult<&GlTexture> {
+        if texture.session() != self.session {
+            return Err(Error::InvalidTexture);
+        }
+        self.textures
+            .get(texture.slot() as usize)
+            .filter(|slot| slot.alive && slot.generation == texture.generation())
+            .ok_or(Error::InvalidTexture)
+    }
+
+    #[cfg(feature = "textures")]
+    fn validate<const N: usize>(&self, scene: &Composition<'_, N>) -> DrawResult {
+        for layer in &scene.layers {
+            if let Layer::TexturedFlat(batch) | Layer::TexturedWorld(batch) = layer {
+                for chunk in batch.chunks() {
+                    self.slot_ref(chunk.texture)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "textures")]
+    pub(super) fn create_texture(&mut self, image: &Image) -> DrawResult<Texture> {
+        check_texture_size(image, self.max_texture)?;
+        let slot = self
+            .textures
+            .iter()
+            .position(|s| !s.alive && s.generation != u32::MAX);
+        if slot.is_none() {
+            self.textures
+                .try_reserve(1)
+                .map_err(|_| Error::OutOfMemory)?;
+        }
+        self.make_current()?;
+        let mut name = 0u32;
+        // SAFETY: The context is current on this thread, `name` outlives the
+        // call, and the image bytes stay valid through glTexImage2D.
+        unsafe {
+            glGenTextures(1, &mut name);
+            if name == 0 {
+                return Err(Error::DrawFailed);
+            }
+            glBindTexture(TEXTURE_2D, name);
+            glTexParameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, LINEAR_FILTER);
+            glTexParameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, LINEAR_FILTER);
+            glTexParameteri(TEXTURE_2D, TEXTURE_WRAP_S, CLAMP_TO_EDGE);
+            glTexParameteri(TEXTURE_2D, TEXTURE_WRAP_T, CLAMP_TO_EDGE);
+            glBindTexture(TEXTURE_2D, 0);
+        }
+        if let Err(error) = upload_texture(name, image) {
+            unsafe {
+                glDeleteTextures(1, &name);
+            }
+            return Err(error);
+        }
+        let (index, generation) = match slot {
+            Some(index) => {
+                let slot = &mut self.textures[index];
+                slot.generation += 1;
+                slot.image_id = image.id();
+                slot.revision = image.revision();
+                slot.name = name;
+                slot.alive = true;
+                (index, slot.generation)
+            }
+            None => {
+                self.textures.push(GlTexture {
+                    generation: 0,
+                    image_id: image.id(),
+                    revision: image.revision(),
+                    name,
+                    alive: true,
+                });
+                (self.textures.len() - 1, 0)
+            }
+        };
+        Ok(Texture::new(
+            self.session,
+            u32::try_from(index).map_err(|_| Error::CapacityOverflow)?,
+            generation,
+        ))
+    }
+
+    #[cfg(feature = "textures")]
+    pub(super) fn update_texture(&mut self, texture: Texture, image: &Image) -> DrawResult {
+        let slot = self.slot_ref(texture)?;
+        if slot.image_id != image.id() {
+            return Err(Error::InvalidImage);
+        }
+        if slot.revision == image.revision() && image.revision() != u64::MAX {
+            return Ok(());
+        }
+        self.make_current()?;
+        upload_texture(slot.name, image)?;
+        self.textures[texture.slot() as usize].revision = image.revision();
+        Ok(())
+    }
+
+    #[cfg(feature = "textures")]
+    pub(super) fn destroy_texture(&mut self, texture: Texture) -> DrawResult {
+        self.make_current()?;
+        let slot = self.slot_ref(texture)?;
+        let name = slot.name;
+        // SAFETY: The name came from glGenTextures on this context and is
+        // deleted exactly once because the slot flips to dead below.
+        unsafe {
+            glDeleteTextures(1, &name);
+        }
+        let slot = &mut self.textures[texture.slot() as usize];
+        slot.alive = false;
+        slot.name = 0;
+        Ok(())
+    }
+
+    #[cfg(feature = "textures")]
+    fn submit_textured(&self, batch: &TexturedBatch) -> DrawResult {
+        let vertices = batch.vertices();
+        if vertices.is_empty() {
+            return Ok(());
+        }
+        let stride = size_of::<TexturedVertex>() as i32;
+        // SAFETY: All client arrays borrow the same repr(C) slice through
+        // glDrawArrays. Texture names were validated before the clear.
+        unsafe {
+            glVertexPointer(3, FLOAT, stride, vertices.as_ptr().cast());
+            glColorPointer(
+                4,
+                UNSIGNED_BYTE,
+                stride,
+                vertices
+                    .as_ptr()
+                    .byte_add(std::mem::offset_of!(TexturedVertex, color))
+                    .cast(),
+            );
+            glEnable(TEXTURE_2D);
+            glEnableClientState(TEXCOORD_ARRAY);
+            // All three arrays start at vertex zero. glDrawArrays applies
+            // the chunk's first vertex exactly once, to every array.
+            glTexCoordPointer(
+                2,
+                FLOAT,
+                stride,
+                vertices
+                    .as_ptr()
+                    .byte_add(std::mem::offset_of!(TexturedVertex, uv))
+                    .cast(),
+            );
+            let mut result = Ok(());
+            for chunk in batch.chunks() {
+                let (slot, first, count) = match (
+                    self.slot_ref(chunk.texture),
+                    i32::try_from(chunk.first),
+                    i32::try_from(chunk.count),
+                ) {
+                    (Ok(slot), Ok(first), Ok(count)) => (slot, first, count),
+                    (Err(error), _, _) => {
+                        result = Err(error);
+                        break;
+                    }
+                    _ => {
+                        result = Err(Error::CapacityOverflow);
+                        break;
+                    }
+                };
+                glBindTexture(TEXTURE_2D, slot.name);
+                #[cfg(test)]
+                super::checks::draw(chunk.count as usize);
+                glDrawArrays(TRIANGLES, first, count);
+            }
+            glBindTexture(TEXTURE_2D, 0);
+            glDisableClientState(TEXCOORD_ARRAY);
+            glDisable(TEXTURE_2D);
+            result
+        }
+    }
+}
+
+#[cfg(feature = "textures")]
+fn check_texture_size(image: &Image, max: i32) -> DrawResult {
+    match (i32::try_from(image.width()), i32::try_from(image.height())) {
+        (Ok(w), Ok(h)) if max >= 1 && w <= max && h <= max => Ok(()),
+        _ => Err(Error::InvalidImage),
+    }
+}
+
+#[cfg(feature = "textures")]
+fn upload_texture(name: u32, image: &Image) -> DrawResult {
+    // SAFETY: The context is current on this thread and the image bytes
+    // stay valid through glTexImage2D. Redefining a bound texture is
+    // defined by OpenGL even with draws still queued.
+    unsafe {
+        glBindTexture(TEXTURE_2D, name);
+        glPixelStorei(UNPACK_ALIGNMENT, 1);
+        upload(image);
+        let failed = glGetError() != 0;
+        glBindTexture(TEXTURE_2D, 0);
+        if failed {
+            return Err(Error::DrawFailed);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "textures")]
+unsafe fn upload(image: &Image) {
+    #[cfg(test)]
+    super::checks::texture_upload();
+    // SAFETY: Image guarantees width * height * 4 bytes, nonzero dimensions.
+    // Row zero is uploaded first, so v=0 samples the top image row on both
+    // backends. Tight rows need alignment 1, set by the caller.
+    unsafe {
+        glTexImage2D(
+            TEXTURE_2D,
+            0,
+            RGBA8,
+            i32::try_from(image.width()).unwrap_or(i32::MAX),
+            i32::try_from(image.height()).unwrap_or(i32::MAX),
+            0,
+            RGBA,
+            UNSIGNED_BYTE,
+            image.pixels().as_ptr().cast(),
+        );
     }
 }
 
@@ -294,7 +639,11 @@ unsafe fn submit(batch: &Batch) -> DrawResult {
 impl Drop for Gpu<'_> {
     fn drop(&mut self) {
         unsafe {
-            eglMakeCurrent(self.display, null_mut(), null_mut(), null_mut());
+            // This unshared context owns its texture names. Deleting names
+            // here could affect another window that is still current.
+            if !self.context.is_null() && eglGetCurrentContext() == self.context {
+                eglMakeCurrent(self.display, null_mut(), null_mut(), null_mut());
+            }
             if !self.surface.is_null() {
                 eglDestroySurface(self.display, self.surface);
             }

@@ -5,6 +5,8 @@ mod memory;
 mod pipeline;
 #[cfg(test)]
 mod readback;
+#[cfg(feature = "textures")]
+mod texture;
 
 use super::wayland::Connection;
 use crate::{Composition, Error};
@@ -17,8 +19,11 @@ use pipeline::Pipelines;
 use std::{ffi::CStr, ptr::null};
 
 pub(super) struct Gpu<'a, const N: usize = 3> {
-    // The chain must drop before its device, and the surface before the Wayland connection.
+    // The chain and textures must drop before the device, and the surface
+    // before the Wayland connection.
     chain: Chain<N>,
+    #[cfg(feature = "textures")]
+    textures: texture::TextureStore,
     ctx: Context,
     window: &'a Connection,
 }
@@ -35,8 +40,22 @@ impl<'a, const N: usize> Gpu<'a, N> {
             create(|out| unsafe { vk::create_wayland_surface(ctx.instance, &info, null(), out) })?;
         for physical in ctx.devices()? {
             if ctx.connect(physical)? {
-                let chain = Chain::new(&ctx, window.size(), Default::default())?;
-                return Ok(Self { chain, ctx, window });
+                #[cfg(feature = "textures")]
+                let textures = texture::TextureStore::new(&ctx)?;
+                let chain = Chain::new(
+                    &ctx,
+                    window.size(),
+                    Default::default(),
+                    #[cfg(feature = "textures")]
+                    textures.set_layout(),
+                )?;
+                return Ok(Self {
+                    chain,
+                    #[cfg(feature = "textures")]
+                    textures,
+                    ctx,
+                    window,
+                });
             }
         }
         Err(Error::NoDevice)
@@ -47,13 +66,29 @@ impl<'a, const N: usize> Gpu<'a, N> {
     }
 
     pub fn render(&mut self, scene: &Composition<'_, N>) -> Result<()> {
+        if scene.layers.iter().any(|layer| match layer {
+            crate::Layer::World(b) => !b.vertices().is_empty(),
+            #[cfg(feature = "textures")]
+            crate::Layer::TexturedWorld(b) => !b.vertices().is_empty(),
+            _ => false,
+        }) {
+            scene.camera.validate()?;
+        }
+        #[cfg(feature = "textures")]
+        self.validate_textures(scene)?;
         let size = self.window.size();
         if size[0] <= 0 || size[1] <= 0 {
             return Err(Error::InvalidWindow);
         }
         for _ in 0..3 {
             if self.chain.size != size || self.chain.stale {
-                self.chain = Chain::new(&self.ctx, size, self.chain.swapchain)?;
+                self.chain = Chain::new(
+                    &self.ctx,
+                    size,
+                    self.chain.swapchain,
+                    #[cfg(feature = "textures")]
+                    self.textures.set_layout(),
+                )?;
             }
             let mut index = 0;
             let acquired = unsafe {
@@ -74,7 +109,13 @@ impl<'a, const N: usize> Gpu<'a, N> {
                 vk::SUBOPTIMAL => self.chain.stale = true,
                 code => check(code)?,
             }
-            self.chain.submit(&self.ctx, index, scene)?;
+            self.chain.submit(
+                &self.ctx,
+                index,
+                scene,
+                #[cfg(feature = "textures")]
+                &self.textures,
+            )?;
             let result = self.chain.present(self.ctx.queue, index);
             match result {
                 vk::ERROR_OUT_OF_DATE => self.chain.stale = true,
@@ -203,7 +244,12 @@ struct Chain<const N: usize> {
 }
 
 impl<const N: usize> Chain<N> {
-    fn new(ctx: &Context, size: [i32; 2], old: vk::Swapchain) -> Result<Self> {
+    fn new(
+        ctx: &Context,
+        size: [i32; 2],
+        old: vk::Swapchain,
+        #[cfg(feature = "textures")] set_layout: vk::DescriptorSetLayout,
+    ) -> Result<Self> {
         let info = config(ctx, size, old)?;
         let extent = info.image_extent;
         let device = ctx.device;
@@ -227,7 +273,13 @@ impl<const N: usize> Chain<N> {
             create(|out| unsafe { vk::create_swapchain(device, &info, null(), out) })?;
         let images =
             enumerate(|n, p| unsafe { vk::get_swapchain_images(device, chain.swapchain, n, p) })?;
-        chain.pipes = Pipelines::new(device, info.image_format, extent)?;
+        chain.pipes = Pipelines::new(
+            device,
+            info.image_format,
+            extent,
+            #[cfg(feature = "textures")]
+            set_layout,
+        )?;
         chain.depth = Depth::new(ctx, extent)?;
         let pool = vk::CommandPoolCreateInfo {
             queue_family_index: ctx.family,
@@ -257,9 +309,22 @@ impl<const N: usize> Chain<N> {
     }
 
     #[inline(always)]
-    fn submit(&mut self, ctx: &Context, index: u32, scene: &Composition<'_, N>) -> Result<()> {
+    fn submit(
+        &mut self,
+        ctx: &Context,
+        index: u32,
+        scene: &Composition<'_, N>,
+        #[cfg(feature = "textures")] textures: &texture::TextureStore,
+    ) -> Result<()> {
         let frame = &mut self.frames[index as usize];
-        frame.prepare(ctx, &self.pipes, self.extent, scene)?;
+        frame.prepare(
+            ctx,
+            &self.pipes,
+            self.extent,
+            scene,
+            #[cfg(feature = "textures")]
+            textures,
+        )?;
         // Acquisition chooses the image. Its previous submission fence proves that
         // the old wait semaphore has been consumed and can be the next spare.
         std::mem::swap(&mut self.spare, &mut frame.acquired);

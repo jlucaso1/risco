@@ -35,12 +35,17 @@ jobs:
           cargo fmt --check
           cargo clippy --locked --all-targets --no-default-features -- -D warnings
           cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --features input,text,textures -- -D warnings
+          cargo clippy --locked --all-targets --features vulkan -- -D warnings
           cargo clippy --locked --all-targets --all-features -- -D warnings
           cargo test --locked --release --all-targets --no-default-features
           cargo test --locked --release --all-targets
           cargo test --locked --release --all-targets --features vulkan
+          cargo test --locked --release --all-targets --no-default-features --features text
+          cargo test --locked --release --all-targets --features input,text,textures
           cargo test --locked --release --all-targets --all-features
           cargo build --locked --release --no-default-features --features vulkan-probe --example vulkan
           cargo test --locked --doc --no-default-features
           cargo test --locked --doc
+          cargo test --locked --doc --all-features
           cargo test --locked --doc --features vulkan

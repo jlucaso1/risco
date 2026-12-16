@@ -24,9 +24,47 @@ pub const COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT: u32 = 2;
 pub const IMAGE_USAGE_COLOR_ATTACHMENT_BIT: u32 = 16;
 #[cfg(test)]
 pub const IMAGE_USAGE_TRANSFER_SRC_BIT: u32 = 1;
+#[cfg(feature = "textures")]
+pub const IMAGE_USAGE_TRANSFER_DST_BIT: u32 = 2;
+#[cfg(feature = "textures")]
+pub const IMAGE_USAGE_SAMPLED_BIT: u32 = 4;
+#[cfg(feature = "textures")]
+pub const IMAGE_TILING_OPTIMAL: u32 = 0;
+#[cfg(feature = "textures")]
+pub const IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: u32 = 7;
+#[cfg(feature = "textures")]
+pub const IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
+#[cfg(feature = "textures")]
+pub const SHARING_MODE_EXCLUSIVE: u32 = 0;
+#[cfg(feature = "textures")]
+pub const QUEUE_FAMILY_IGNORED: u32 = u32::MAX;
+#[cfg(feature = "textures")]
+pub const FILTER_LINEAR: u32 = 1;
+#[cfg(feature = "textures")]
+pub const SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE: u32 = 2;
+#[cfg(feature = "textures")]
+pub const SAMPLER_MIPMAP_MODE_LINEAR: u32 = 1;
+#[cfg(feature = "textures")]
+pub const BORDER_COLOR_FLOAT_TRANSPARENT_BLACK: u32 = 0;
+#[cfg(feature = "textures")]
+pub const DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: u32 = 1;
+#[cfg(feature = "textures")]
+pub const PIPELINE_STAGE_FRAGMENT_SHADER_BIT: u32 = 128;
+#[cfg(feature = "textures")]
+pub const ACCESS_SHADER_READ_BIT: u32 = 32;
+#[cfg(feature = "textures")]
+pub const BUFFER_USAGE_TRANSFER_SRC_BIT: u32 = 1;
+#[cfg(feature = "textures")]
+pub const FORMAT_FEATURE_SAMPLED_IMAGE_BIT: u32 = 0x1;
+#[cfg(feature = "textures")]
+pub const FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT: u32 = 0x1000;
+#[cfg(feature = "textures")]
+pub const FORMAT_FEATURE_TRANSFER_DST_BIT: u32 = 0x8000;
 pub const IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT: u32 = 32;
 pub const FORMAT_D16_UNORM: u32 = 124;
 pub const FORMAT_R32G32B32_SFLOAT: u32 = 106;
+#[cfg(feature = "textures")]
+pub const FORMAT_R32G32_SFLOAT: u32 = 103;
 pub const IMAGE_LAYOUT_UNDEFINED: u32 = 0;
 pub const IMAGE_LAYOUT_PRESENT_SRC: u32 = 1000001002;
 pub const IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: u32 = 2;
@@ -41,7 +79,7 @@ pub const PIPELINE_BIND_POINT_GRAPHICS: u32 = 0;
 pub const PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT: u32 = 1024;
 pub const PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT: u32 = 256;
 pub const PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT: u32 = 512;
-#[cfg(test)]
+#[cfg(any(test, feature = "textures"))]
 pub const PIPELINE_STAGE_TRANSFER_BIT: u32 = 4096;
 #[cfg(test)]
 pub const PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: u32 = 8192;
@@ -50,7 +88,7 @@ pub const ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT: u32 = 1024;
 pub const ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT: u32 = 512;
 #[cfg(test)]
 pub const ACCESS_TRANSFER_READ_BIT: u32 = 2048;
-#[cfg(test)]
+#[cfg(any(test, feature = "textures"))]
 pub const ACCESS_TRANSFER_WRITE_BIT: u32 = 4096;
 #[cfg(test)]
 pub const ACCESS_HOST_READ_BIT: u32 = 8192;
@@ -150,6 +188,8 @@ handles!(
     Surface,
     Swapchain
 );
+#[cfg(feature = "textures")]
+handles!(DescriptorPool, DescriptorSet, Sampler);
 info! { InstanceCreateInfo, size = 64, align = 8, s_type = 1;
     flags: u32,
     p_application_info: *const ApplicationInfo,
@@ -177,11 +217,29 @@ pub struct PhysicalDeviceProperties {
     pub device_type: u32,
     pub device_name: [c_char; 256],
     pub pipeline_cache_uuid: [u8; 16],
-    pub limits: [u64; 63],
+    pub limits: PhysicalDeviceLimits,
     pub sparse_properties: [u32; 5],
 }
 zero_default!(PhysicalDeviceProperties);
 layout!(PhysicalDeviceProperties, 824, 8);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PhysicalDeviceLimits {
+    // Named so the 2D offset is provable. Nothing reads the 1D value.
+    #[allow(dead_code)]
+    pub max_image_dimension_1d: u32,
+    pub max_image_dimension_2d: u32,
+    pub tail: [u64; 62],
+}
+zero_default!(PhysicalDeviceLimits);
+layout!(PhysicalDeviceLimits, 504, 8);
+const _: () = {
+    assert!(std::mem::offset_of!(PhysicalDeviceProperties, limits) == 296);
+    assert!(std::mem::offset_of!(PhysicalDeviceProperties, sparse_properties) == 800);
+    assert!(std::mem::offset_of!(PhysicalDeviceLimits, max_image_dimension_1d) == 0);
+    assert!(std::mem::offset_of!(PhysicalDeviceLimits, max_image_dimension_2d) == 4);
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -753,6 +811,105 @@ info! { ImageMemoryBarrier, size = 72, align = 8, s_type = 45;
     subresource_range: ImageSubresourceRange,
 }
 
+#[cfg(feature = "textures")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PhysicalDeviceFormatProperties {
+    pub core_features: u32,
+    pub optimal_tiling_features: u32,
+    pub buffer_features: u32,
+}
+#[cfg(feature = "textures")]
+layout!(PhysicalDeviceFormatProperties, 12, 4);
+
+#[cfg(feature = "textures")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DescriptorSetLayoutBinding {
+    pub binding: u32,
+    pub descriptor_type: u32,
+    pub descriptor_count: u32,
+    pub stage_flags: u32,
+    pub p_immutable_samplers: *const c_void,
+}
+#[cfg(feature = "textures")]
+layout!(DescriptorSetLayoutBinding, 24, 8);
+
+#[cfg(feature = "textures")]
+info! { DescriptorSetLayoutCreateInfo, size = 32, align = 8, s_type = 32;
+    flags: u32,
+    binding_count: u32,
+    p_bindings: *const DescriptorSetLayoutBinding,
+}
+
+#[cfg(feature = "textures")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DescriptorPoolSize {
+    pub descriptor_type: u32,
+    pub descriptor_count: u32,
+}
+#[cfg(feature = "textures")]
+layout!(DescriptorPoolSize, 8, 4);
+
+#[cfg(feature = "textures")]
+info! { DescriptorPoolCreateInfo, size = 40, align = 8, s_type = 33;
+    flags: u32,
+    max_sets: u32,
+    pool_size_count: u32,
+    p_pool_sizes: *const DescriptorPoolSize,
+}
+
+#[cfg(feature = "textures")]
+info! { DescriptorSetAllocateInfo, size = 40, align = 8, s_type = 34;
+    descriptor_pool: DescriptorPool,
+    descriptor_set_count: u32,
+    p_set_layouts: *const DescriptorSetLayout,
+}
+
+#[cfg(feature = "textures")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DescriptorImageInfo {
+    pub sampler: Sampler,
+    pub image_view: ImageView,
+    pub image_layout: u32,
+}
+#[cfg(feature = "textures")]
+layout!(DescriptorImageInfo, 24, 8);
+
+#[cfg(feature = "textures")]
+info! { WriteDescriptorSet, size = 64, align = 8, s_type = 35;
+    dst_set: DescriptorSet,
+    dst_binding: u32,
+    dst_array_element: u32,
+    descriptor_count: u32,
+    descriptor_type: u32,
+    p_image_info: *const DescriptorImageInfo,
+    p_buffer_info: *const c_void,
+    p_texel_buffer_view: *const c_void,
+}
+
+#[cfg(feature = "textures")]
+info! { SamplerCreateInfo, size = 80, align = 8, s_type = 31;
+    flags: u32,
+    mag_filter: u32,
+    min_filter: u32,
+    mipmap_mode: u32,
+    address_mode_u: u32,
+    address_mode_v: u32,
+    address_mode_w: u32,
+    mip_lod_bias: f32,
+    anisotropy_enable: u32,
+    max_anisotropy: f32,
+    compare_enable: u32,
+    compare_op: u32,
+    min_lod: f32,
+    max_lod: f32,
+    border_color: u32,
+    unnormalized_coordinates: u32,
+}
+
 #[link(name = "vulkan")]
 unsafe extern "C" {
     #[link_name = "vkCreateInstance"]
@@ -1117,7 +1274,7 @@ unsafe extern "C" {
         region_count: u32,
         p_regions: *const BufferImageCopy,
     );
-    #[cfg(test)]
+    #[cfg(any(test, feature = "textures"))]
     #[link_name = "vkCmdPipelineBarrier"]
     pub fn cmd_pipeline_barrier(
         command_buffer: CommandBuffer,
@@ -1130,5 +1287,99 @@ unsafe extern "C" {
         p_buffer_memory_barriers: *const c_void,
         image_memory_barrier_count: u32,
         p_image_memory_barriers: *const ImageMemoryBarrier,
+    );
+    #[cfg(feature = "textures")]
+    #[link_name = "vkCreateDescriptorSetLayout"]
+    pub fn create_descriptor_set_layout(
+        device: Device,
+        p_create_info: *const DescriptorSetLayoutCreateInfo,
+        p_allocator: *const c_void,
+        p_set_layout: *mut DescriptorSetLayout,
+    ) -> i32;
+    #[cfg(feature = "textures")]
+    #[link_name = "vkDestroyDescriptorSetLayout"]
+    pub fn destroy_descriptor_set_layout(
+        device: Device,
+        layout: DescriptorSetLayout,
+        p_allocator: *const c_void,
+    );
+    #[cfg(feature = "textures")]
+    #[link_name = "vkCreateDescriptorPool"]
+    pub fn create_descriptor_pool(
+        device: Device,
+        p_create_info: *const DescriptorPoolCreateInfo,
+        p_allocator: *const c_void,
+        p_descriptor_pool: *mut DescriptorPool,
+    ) -> i32;
+    #[cfg(feature = "textures")]
+    #[link_name = "vkDestroyDescriptorPool"]
+    pub fn destroy_descriptor_pool(
+        device: Device,
+        descriptor_pool: DescriptorPool,
+        p_allocator: *const c_void,
+    );
+    #[cfg(feature = "textures")]
+    #[link_name = "vkAllocateDescriptorSets"]
+    pub fn allocate_descriptor_sets(
+        device: Device,
+        p_allocate_info: *const DescriptorSetAllocateInfo,
+        p_descriptor_sets: *mut DescriptorSet,
+    ) -> i32;
+    #[cfg(feature = "textures")]
+    #[link_name = "vkUpdateDescriptorSets"]
+    pub fn update_descriptor_sets(
+        device: Device,
+        write_descriptor_set_count: u32,
+        p_descriptor_writes: *const WriteDescriptorSet,
+        descriptor_copy_count: u32,
+        p_descriptor_copies: *const c_void,
+    );
+    #[cfg(feature = "textures")]
+    #[link_name = "vkCreateSampler"]
+    pub fn create_sampler(
+        device: Device,
+        p_create_info: *const SamplerCreateInfo,
+        p_allocator: *const c_void,
+        p_sampler: *mut Sampler,
+    ) -> i32;
+    #[cfg(feature = "textures")]
+    #[link_name = "vkDestroySampler"]
+    pub fn destroy_sampler(device: Device, sampler: Sampler, p_allocator: *const c_void);
+    #[cfg(feature = "textures")]
+    #[link_name = "vkCmdBindDescriptorSets"]
+    pub fn cmd_bind_descriptor_sets(
+        command_buffer: CommandBuffer,
+        pipeline_bind_point: u32,
+        layout: PipelineLayout,
+        first_set: u32,
+        descriptor_set_count: u32,
+        p_descriptor_sets: *const DescriptorSet,
+        dynamic_offset_count: u32,
+        p_dynamic_offsets: *const u32,
+    );
+    #[cfg(feature = "textures")]
+    #[link_name = "vkCmdCopyBufferToImage"]
+    pub fn cmd_copy_buffer_to_image(
+        command_buffer: CommandBuffer,
+        src_buffer: Buffer,
+        dst_image: Image,
+        dst_image_layout: u32,
+        region_count: u32,
+        p_regions: *const BufferImageCopy,
+    );
+    #[cfg(feature = "textures")]
+    #[link_name = "vkGetPhysicalDeviceFormatProperties"]
+    pub fn get_physical_device_format_properties(
+        physical_device: PhysicalDevice,
+        format: u32,
+        p_format_properties: *mut PhysicalDeviceFormatProperties,
+    );
+    #[cfg(feature = "textures")]
+    #[link_name = "vkFreeCommandBuffers"]
+    pub fn free_command_buffers(
+        device: Device,
+        command_pool: CommandPool,
+        command_buffer_count: u32,
+        p_command_buffers: *const CommandBuffer,
     );
 }

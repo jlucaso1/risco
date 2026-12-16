@@ -29,6 +29,10 @@ pub enum Error {
     DeviceLost,
     SurfaceLost,
     Vulkan(i32),
+    #[cfg(feature = "textures")]
+    InvalidImage,
+    #[cfg(feature = "textures")]
+    InvalidTexture,
 }
 
 impl std::fmt::Display for Error {

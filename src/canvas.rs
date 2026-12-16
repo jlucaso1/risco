@@ -31,7 +31,7 @@ pub struct Rect {
     pub size: Size,
 }
 
-fn check_rect(r: Rect) -> DrawResult {
+pub(crate) fn check_rect(r: Rect) -> DrawResult {
     let right = r.origin.x + r.size.width;
     let bottom = r.origin.y + r.size.height;
     if r.size.width >= 0. && r.size.height >= 0. && right.is_finite() && bottom.is_finite() {

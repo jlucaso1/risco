@@ -1,0 +1,360 @@
+use super::{Connection, DrawResult, Gpu};
+use crate::linux::Event;
+
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn textured_layer_orientation_alpha_and_update() -> DrawResult {
+    use crate::{Batch, Composition, Image, Layer, Rect, TexturedBatch};
+    Connection::with_window(c"Risco texture test", [320, 240], |window| {
+        let mut gpu = Gpu::open(window)?;
+        // Row zero is the top row. The last texel is half transparent white.
+        let mut image = Image::new(
+            2,
+            2,
+            &[
+                255, 0, 0, 255, //
+                0, 255, 0, 255, //
+                0, 0, 255, 255, //
+                255, 255, 255, 128,
+            ],
+        )?;
+        let texture = gpu.create_texture(&image)?;
+        let wide = Image::new(1 << 20, 1, &vec![0; (1 << 20) * 4])?;
+        assert_eq!(gpu.create_texture(&wide), Err(crate::Error::InvalidImage));
+        let other = Image::new(2, 2, &[0; 16])?;
+        assert_eq!(
+            gpu.update_texture(texture, &other),
+            Err(crate::Error::InvalidImage)
+        );
+        gpu.update_texture(texture, &image)?;
+        let mut empty = Batch::default();
+        empty.retain();
+        let mut textured = TexturedBatch::default();
+        textured.draw_image(texture, Rect::new(32., 32., 128., 128.), [255; 4])?;
+        let mut overlay = Batch::default();
+        overlay.rect(32., 32., 64., 64., [255, 255, 0, 128])?;
+        overlay.retain();
+        let plan = Composition {
+            clear: [0, 0, 0, 255],
+            camera: crate::Camera::default(),
+            layers: [
+                Layer::Flat(&empty),
+                Layer::TexturedFlat(&textured),
+                Layer::Flat(&overlay),
+            ],
+        };
+        let sample = |pixels: &[u8], x: usize, y: usize| {
+            let [w, h] = window.size();
+            let index = ((h as usize - 1 - y) * w as usize + x) * 4;
+            [pixels[index], pixels[index + 1], pixels[index + 2]]
+        };
+        let close =
+            |got: [u8; 3], want: [u8; 3]| got.iter().zip(want).all(|(&a, b)| a.abs_diff(b) <= 2);
+        window.request_frame()?;
+        let pixels = gpu.render_pixels(&plan)?;
+        assert!(matches!(window.wait()?, Event::Redraw { .. }));
+        // Top left texel under the translucent yellow overlay.
+        assert!(
+            close(sample(&pixels, 64, 64), [255, 128, 0]),
+            "{:?}",
+            sample(&pixels, 64, 64)
+        );
+        assert!(
+            close(sample(&pixels, 128, 64), [0, 255, 0]),
+            "{:?}",
+            sample(&pixels, 128, 64)
+        );
+        assert!(
+            close(sample(&pixels, 64, 128), [0, 0, 255]),
+            "{:?}",
+            sample(&pixels, 64, 128)
+        );
+        // Half transparent white over the black clear color.
+        assert!(
+            close(sample(&pixels, 128, 128), [128, 128, 128]),
+            "{:?}",
+            sample(&pixels, 128, 128)
+        );
+        super::take_texture_uploads();
+        for texel in image.pixels_mut().as_chunks_mut::<4>().0 {
+            *texel = [0, 255, 255, 255];
+        }
+        gpu.update_texture(texture, &image)?;
+        assert_eq!(super::take_texture_uploads(), 1);
+        gpu.update_texture(texture, &image)?;
+        assert_eq!(super::take_texture_uploads(), 0);
+        window.request_frame()?;
+        let pixels = gpu.render_pixels(&plan)?;
+        assert!(matches!(window.wait()?, Event::Redraw { .. }));
+        assert!(
+            close(sample(&pixels, 128, 128), [0, 255, 255]),
+            "{:?}",
+            sample(&pixels, 128, 128)
+        );
+        gpu.destroy_texture(texture)?;
+        assert_eq!(
+            gpu.update_texture(texture, &image),
+            Err(crate::Error::InvalidTexture)
+        );
+        window.request_frame()?;
+        assert_eq!(
+            gpu.render_pixels(&plan).map(|_| ()),
+            Err(crate::Error::InvalidTexture)
+        );
+        // A fresh texture may reuse the destroyed slot. The old handle must
+        // stay invalid even then, while the new one renders.
+        let texture2 = gpu.create_texture(&image)?;
+        assert_eq!(
+            gpu.update_texture(texture, &image),
+            Err(crate::Error::InvalidTexture)
+        );
+        let mut textured2 = TexturedBatch::default();
+        textured2.draw_image(texture2, Rect::new(32., 32., 128., 128.), [255; 4])?;
+        let plan2 = Composition {
+            layers: [
+                Layer::Flat(&empty),
+                Layer::TexturedFlat(&textured2),
+                Layer::Empty,
+            ],
+            ..plan
+        };
+        window.request_frame()?;
+        let pixels = gpu.render_pixels(&plan2)?;
+        assert!(matches!(window.wait()?, Event::Redraw { .. }));
+        assert!(
+            close(sample(&pixels, 128, 128), [0, 255, 255]),
+            "{:?}",
+            sample(&pixels, 128, 128)
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn textured_layer_projection_switch_with_same_counts() -> DrawResult {
+    use crate::{Composition, Image, Layer, TexturedBatch, TexturedVertex};
+    Connection::with_window(c"Risco texture projection test", [320, 240], |window| {
+        let mut gpu = Gpu::open(window)?;
+        let image = Image::new(1, 1, &[0, 255, 0, 255])?;
+        let texture = gpu.create_texture(&image)?;
+        let mut batch = TexturedBatch::default();
+        let corner = |x: f32, y: f32, uv: [f32; 2]| TexturedVertex::new([x, y, 0.], [255; 4], uv);
+        batch.quad(
+            texture,
+            [
+                corner(-2., -2., [0., 0.]),
+                corner(2., -2., [1., 0.]),
+                corner(2., 2., [1., 1.]),
+                corner(-2., 2., [0., 1.]),
+            ],
+        )?;
+        let mut plan = Composition {
+            clear: [0, 0, 0, 255],
+            camera: crate::Camera::default(),
+            layers: [Layer::TexturedFlat(&batch)],
+        };
+        let center = |pixels: &[u8]| {
+            let [w, h] = window.size();
+            let index = ((h as usize / 2) * w as usize + w as usize / 2) * 4;
+            [pixels[index], pixels[index + 1], pixels[index + 2]]
+        };
+        // Alternate long runs so each swapchain image sees both projections.
+        for i in 0..24 {
+            let world = (8..16).contains(&i);
+            plan.layers[0] = if world {
+                Layer::TexturedWorld(&batch)
+            } else {
+                Layer::TexturedFlat(&batch)
+            };
+            window.request_frame()?;
+            let pixels = gpu.render_pixels(&plan)?;
+            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            let expected = if world { [0, 255, 0] } else { [0; 3] };
+            let got = center(&pixels);
+            assert!(
+                got.iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= 2),
+                "frame {i} center {got:?}"
+            );
+        }
+        plan.layers[0] = Layer::TexturedWorld(&batch);
+        plan.camera.distance = 0.;
+        assert_eq!(gpu.render(&plan), Err(crate::Error::InvalidCamera));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn textured_chunks_read_their_own_uv_ranges() -> DrawResult {
+    use crate::{Composition, Image, Layer, Rect, Texture, TexturedBatch};
+    Connection::with_window(c"Risco texture chunks test", [320, 240], |window| {
+        let mut gpu = Gpu::open(window)?;
+        let a = Image::new(
+            4,
+            1,
+            &[
+                255, 0, 0, 255, //
+                0, 255, 0, 255, //
+                0, 0, 255, 255, //
+                255, 255, 255, 255,
+            ],
+        )?;
+        let b = Image::new(
+            4,
+            1,
+            &[
+                255, 255, 0, 255, //
+                255, 0, 255, 255, //
+                0, 255, 255, 255, //
+                0, 0, 0, 255,
+            ],
+        )?;
+        let tex_a = gpu.create_texture(&a)?;
+        let tex_b = gpu.create_texture(&b)?;
+        let sample = |pixels: &[u8], x: usize, y: usize| {
+            let [w, h] = window.size();
+            let index = ((h as usize - 1 - y) * w as usize + x) * 4;
+            [pixels[index], pixels[index + 1], pixels[index + 2]]
+        };
+        // A2 swapchain formats quantize the readback by a few steps.
+        let close =
+            |got: [u8; 3], want: [u8; 3]| got.iter().zip(want).all(|(&v, w)| v.abs_diff(w) <= 8);
+        // Each chunk shows two texels of one image. Reused textures appear
+        // in chunk one and three with different UV ranges.
+        type ChunkExpect = (Texture, [f32; 2], [[u8; 3]; 2]);
+        let sequences: [[ChunkExpect; 3]; 2] = [
+            [
+                (tex_a, [0., 0.5], [[255, 0, 0], [0, 255, 0]]),
+                (tex_b, [0.5, 1.], [[0, 255, 255], [0, 0, 0]]),
+                (tex_a, [0.5, 1.], [[0, 0, 255], [255, 255, 255]]),
+            ],
+            [
+                (tex_b, [0., 0.5], [[255, 255, 0], [255, 0, 255]]),
+                (tex_a, [0.5, 1.], [[0, 0, 255], [255, 255, 255]]),
+                (tex_b, [0., 0.5], [[255, 255, 0], [255, 0, 255]]),
+            ],
+        ];
+        for sequence in sequences.into_iter().cycle().take(16) {
+            let mut batch = TexturedBatch::default();
+            for (i, (texture, [u0, u1], _)) in sequence.iter().enumerate() {
+                let x = 32. + i as f32 * 64.;
+                batch.draw_image_region(
+                    *texture,
+                    Rect::new(x, 32., 64., 32.),
+                    [*u0, 0., *u1, 1.],
+                    [255; 4],
+                )?;
+            }
+            let plan = Composition {
+                clear: [0, 0, 0, 255],
+                camera: crate::Camera::default(),
+                layers: [Layer::TexturedFlat(&batch)],
+            };
+            window.request_frame()?;
+            let pixels = gpu.render_pixels(&plan)?;
+            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            for (i, (_, _, texels)) in sequence.iter().enumerate() {
+                for (half, want) in texels.iter().enumerate() {
+                    let x = 32 + i * 64 + half * 32 + 16;
+                    let got = sample(&pixels, x, 48);
+                    assert!(
+                        close(got, *want),
+                        "chunk {i} half {half} at x={x}: got {got:?}, want {want:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(not(feature = "vulkan"))]
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn nested_gl_contexts_keep_textures_on_their_own_gpu() -> DrawResult {
+    use crate::{Composition, Image, Layer, Rect, TexturedBatch};
+    // Two live GPUs, interleaved operations. Opening the inner GPU makes
+    // its context current. Each GPU must rebind its own context before
+    // texture and draw calls, the renderer name must stay valid
+    // with no context guarantee, and dropping the inner GPU while the
+    // outer context is current must not disturb the outer one.
+    fn render_center(gpu: &Gpu, window: &Connection, batch: &TexturedBatch) -> DrawResult<[u8; 3]> {
+        let plan = Composition {
+            clear: [0, 0, 0, 255],
+            camera: crate::Camera::default(),
+            layers: [Layer::TexturedFlat(batch)],
+        };
+        window.request_frame()?;
+        let pixels = gpu.render_pixels(&plan)?;
+        assert!(matches!(window.wait()?, Event::Redraw { .. }));
+        let [w, h] = window.size();
+        let index = ((h as usize / 2) * w as usize + w as usize / 2) * 4;
+        Ok([pixels[index], pixels[index + 1], pixels[index + 2]])
+    }
+    fn close(got: [u8; 3], want: [u8; 3]) -> bool {
+        got.iter().zip(want).all(|(&v, w)| v.abs_diff(w) <= 8)
+    }
+    Connection::with_window(c"Outer", [320, 240], |outer_window| {
+        let mut outer = Gpu::open(outer_window)?;
+        let outer_name = outer.renderer().to_bytes().to_vec();
+        assert!(!outer_name.is_empty());
+        let mut outer_image = Image::new(1, 1, &[255, 0, 0, 255])?;
+        let outer_texture = outer.create_texture(&outer_image)?;
+        let mut outer_batch = TexturedBatch::default();
+        outer_batch.draw_image(outer_texture, Rect::new(0., 0., 320., 240.), [255; 4])?;
+        assert!(close(
+            render_center(&outer, outer_window, &outer_batch)?,
+            [255, 0, 0]
+        ));
+        Connection::with_window(c"Inner", [320, 240], |inner_window| {
+            let mut inner = Gpu::open(inner_window)?;
+            assert!(!inner.renderer().to_bytes().is_empty());
+            let mut inner_image = Image::new(1, 1, &[0, 255, 0, 255])?;
+            let inner_texture = inner.create_texture(&inner_image)?;
+            let mut inner_batch = TexturedBatch::default();
+            inner_batch.draw_image(inner_texture, Rect::new(0., 0., 320., 240.), [255; 4])?;
+            assert!(close(
+                render_center(&inner, inner_window, &inner_batch)?,
+                [0, 255, 0]
+            ));
+            // Outer update and render while the inner GPU is still alive.
+            for texel in outer_image.pixels_mut().as_chunks_mut::<4>().0 {
+                *texel = [0, 0, 255, 255];
+            }
+            outer.update_texture(outer_texture, &outer_image)?;
+            assert!(close(
+                render_center(&outer, outer_window, &outer_batch)?,
+                [0, 0, 255]
+            ));
+            // Inner again after the outer context took over.
+            for texel in inner_image.pixels_mut().as_chunks_mut::<4>().0 {
+                *texel = [255, 255, 0, 255];
+            }
+            inner.update_texture(inner_texture, &inner_image)?;
+            assert!(close(
+                render_center(&inner, inner_window, &inner_batch)?,
+                [255, 255, 0]
+            ));
+            // Outer once more, so its context is current, then drop the
+            // inner GPU. Its drop must not unbind the outer context or
+            // delete names through it.
+            assert!(close(
+                render_center(&outer, outer_window, &outer_batch)?,
+                [0, 0, 255]
+            ));
+            drop(inner);
+            assert_eq!(outer.renderer().to_bytes(), outer_name.as_slice());
+            for texel in outer_image.pixels_mut().as_chunks_mut::<4>().0 {
+                *texel = [255, 0, 255, 255];
+            }
+            outer.update_texture(outer_texture, &outer_image)?;
+            assert!(close(
+                render_center(&outer, outer_window, &outer_batch)?,
+                [255, 0, 255]
+            ));
+            Ok(())
+        })?;
+        outer.destroy_texture(outer_texture)
+    })
+}

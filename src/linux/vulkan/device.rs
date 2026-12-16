@@ -149,6 +149,13 @@ impl Context {
         Ok(false)
     }
 
+    // The probe example includes this file without the texture store.
+    #[cfg(feature = "textures")]
+    #[allow(dead_code)]
+    pub fn max_image_dimension_2d(&self) -> u32 {
+        self.properties.limits.max_image_dimension_2d
+    }
+
     pub fn name(&self) -> &CStr {
         // Vulkan guarantees a null-terminated deviceName.
         unsafe { CStr::from_ptr(self.properties.device_name.as_ptr()) }

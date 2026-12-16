@@ -1,0 +1,507 @@
+use super::{
+    device::{Context, Result, check, create},
+    ffi as vk,
+    memory::{self, Buffer},
+};
+use crate::{Composition, DrawResult, Error, Image, Layer, Texture};
+use std::ptr::null;
+
+#[derive(Default)]
+pub(super) struct VkSlot {
+    pub generation: u32,
+    image_id: u64,
+    revision: u64,
+    width: u32,
+    height: u32,
+    alive: bool,
+    device: vk::Device,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    pub view: vk::ImageView,
+    pool: vk::DescriptorPool,
+    pub set: vk::DescriptorSet,
+}
+
+impl VkSlot {
+    fn dead(device: vk::Device, generation: u32) -> Self {
+        Self {
+            device,
+            generation,
+            ..Self::default()
+        }
+    }
+}
+
+impl Drop for VkSlot {
+    fn drop(&mut self) {
+        if self.device.0.is_null() {
+            return;
+        }
+        unsafe {
+            if !self.pool.0.is_null() {
+                vk::destroy_descriptor_pool(self.device, self.pool, null());
+            }
+            if !self.view.0.is_null() {
+                vk::destroy_image_view(self.device, self.view, null());
+            }
+            if !self.image.0.is_null() {
+                vk::destroy_image(self.device, self.image, null());
+            }
+            if !self.memory.0.is_null() {
+                vk::free_memory(self.device, self.memory, null());
+            }
+        }
+    }
+}
+
+/// Device-owned texture storage. It outlives swapchain rebuilds, unlike the
+/// pipelines in `Chain`. One descriptor pool per texture keeps pool sizing
+/// trivial. Slots drop before the sampler and set layout in `Handles`
+/// because allocated sets reference both.
+pub(super) struct TextureStore {
+    slots: Vec<VkSlot>,
+    handles: Handles,
+    session: u64,
+    max_dimension: u32,
+}
+
+#[derive(Default)]
+struct Handles {
+    sampler: vk::Sampler,
+    set_layout: vk::DescriptorSetLayout,
+    upload_pool: vk::CommandPool,
+    device: vk::Device,
+}
+
+impl Drop for Handles {
+    fn drop(&mut self) {
+        if self.device.0.is_null() {
+            return;
+        }
+        unsafe {
+            if !self.upload_pool.0.is_null() {
+                vk::destroy_command_pool(self.device, self.upload_pool, null());
+            }
+            if !self.set_layout.0.is_null() {
+                vk::destroy_descriptor_set_layout(self.device, self.set_layout, null());
+            }
+            if !self.sampler.0.is_null() {
+                vk::destroy_sampler(self.device, self.sampler, null());
+            }
+        }
+    }
+}
+
+impl TextureStore {
+    pub fn new(ctx: &Context) -> Result<Self> {
+        let device = ctx.device;
+        // The guard owns every handle from the first acquisition on. Any
+        // later failure drops it and destroys only what exists so far.
+        let mut handles = Handles {
+            device,
+            ..Handles::default()
+        };
+        let sampler_info = vk::SamplerCreateInfo {
+            mag_filter: vk::FILTER_LINEAR,
+            min_filter: vk::FILTER_LINEAR,
+            mipmap_mode: vk::SAMPLER_MIPMAP_MODE_LINEAR,
+            address_mode_u: vk::SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            address_mode_v: vk::SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            address_mode_w: vk::SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            border_color: vk::BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+            ..Default::default()
+        };
+        handles.sampler =
+            create(|out| unsafe { vk::create_sampler(device, &sampler_info, null(), out) })?;
+        let binding = vk::DescriptorSetLayoutBinding {
+            binding: 0,
+            descriptor_type: vk::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            descriptor_count: 1,
+            stage_flags: vk::SHADER_STAGE_FRAGMENT_BIT,
+            ..Default::default()
+        };
+        let layout_info = vk::DescriptorSetLayoutCreateInfo {
+            binding_count: 1,
+            p_bindings: &binding,
+            ..Default::default()
+        };
+        handles.set_layout = create(|out| unsafe {
+            vk::create_descriptor_set_layout(device, &layout_info, null(), out)
+        })?;
+        let pool_info = vk::CommandPoolCreateInfo {
+            queue_family_index: ctx.family,
+            flags: vk::COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+            ..Default::default()
+        };
+        handles.upload_pool =
+            create(|out| unsafe { vk::create_command_pool(device, &pool_info, null(), out) })?;
+        Ok(Self {
+            slots: Vec::new(),
+            handles,
+            session: crate::texture::next_id()?,
+            max_dimension: ctx.max_image_dimension_2d(),
+        })
+    }
+
+    pub(super) fn set_layout(&self) -> vk::DescriptorSetLayout {
+        self.handles.set_layout
+    }
+
+    pub(super) fn slot(&self, texture: Texture) -> Result<&VkSlot> {
+        if texture.session() != self.session {
+            return Err(Error::InvalidTexture);
+        }
+        self.slots
+            .get(texture.slot() as usize)
+            .filter(|slot| slot.alive && slot.generation == texture.generation())
+            .ok_or(Error::InvalidTexture)
+    }
+
+    fn create_slot(&self, ctx: &Context, image: &Image) -> Result<VkSlot> {
+        if image.width() > self.max_dimension || image.height() > self.max_dimension {
+            return Err(Error::InvalidImage);
+        }
+        let mut properties = vk::PhysicalDeviceFormatProperties::default();
+        unsafe {
+            vk::get_physical_device_format_properties(
+                ctx.physical,
+                vk::FORMAT_R8G8B8A8_UNORM,
+                &mut properties,
+            );
+        }
+        let needed = vk::FORMAT_FEATURE_SAMPLED_IMAGE_BIT
+            | vk::FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
+            | vk::FORMAT_FEATURE_TRANSFER_DST_BIT;
+        if properties.optimal_tiling_features & needed != needed {
+            return Err(Error::UnsupportedFormat);
+        }
+        let device = ctx.device;
+        let mut slot = VkSlot {
+            device,
+            image_id: image.id(),
+            revision: image.revision(),
+            width: image.width(),
+            height: image.height(),
+            alive: true,
+            ..VkSlot::default()
+        };
+        let info = vk::ImageCreateInfo {
+            image_type: vk::IMAGE_TYPE_2D,
+            format: vk::FORMAT_R8G8B8A8_UNORM,
+            extent: vk::Extent3D {
+                width: slot.width,
+                height: slot.height,
+                depth: 1,
+            },
+            mip_levels: 1,
+            array_layers: 1,
+            samples: vk::SAMPLE_COUNT_1_BIT,
+            tiling: vk::IMAGE_TILING_OPTIMAL,
+            usage: vk::IMAGE_USAGE_TRANSFER_DST_BIT | vk::IMAGE_USAGE_SAMPLED_BIT,
+            sharing_mode: vk::SHARING_MODE_EXCLUSIVE,
+            initial_layout: vk::IMAGE_LAYOUT_UNDEFINED,
+            ..Default::default()
+        };
+        unsafe {
+            slot.image = create(|out| vk::create_image(device, &info, null(), out))?;
+            let mut requirements = vk::MemoryRequirements::default();
+            vk::get_image_memory_requirements(device, slot.image, &mut requirements);
+            slot.memory =
+                memory::allocate(ctx, requirements, vk::MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?;
+            check(vk::bind_image_memory(device, slot.image, slot.memory, 0))?;
+        }
+        slot.view = memory::view(
+            device,
+            slot.image,
+            vk::FORMAT_R8G8B8A8_UNORM,
+            vk::IMAGE_ASPECT_COLOR_BIT,
+        )?;
+        let size = vk::DescriptorPoolSize {
+            descriptor_type: vk::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            descriptor_count: 1,
+        };
+        let pool_info = vk::DescriptorPoolCreateInfo {
+            max_sets: 1,
+            pool_size_count: 1,
+            p_pool_sizes: &size,
+            ..Default::default()
+        };
+        slot.pool =
+            create(|out| unsafe { vk::create_descriptor_pool(device, &pool_info, null(), out) })?;
+        let alloc_info = vk::DescriptorSetAllocateInfo {
+            descriptor_pool: slot.pool,
+            descriptor_set_count: 1,
+            p_set_layouts: &self.handles.set_layout,
+            ..Default::default()
+        };
+        unsafe {
+            check(vk::allocate_descriptor_sets(
+                device,
+                &alloc_info,
+                &mut slot.set,
+            ))?;
+        }
+        let image_info = vk::DescriptorImageInfo {
+            sampler: self.handles.sampler,
+            image_view: slot.view,
+            image_layout: vk::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        let write = vk::WriteDescriptorSet {
+            dst_set: slot.set,
+            dst_binding: 0,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type: vk::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            p_image_info: &image_info,
+            ..Default::default()
+        };
+        unsafe {
+            vk::update_descriptor_sets(device, 1, &write, 0, null());
+        }
+        Ok(slot)
+    }
+
+    fn upload(
+        &self,
+        ctx: &Context,
+        image: vk::Image,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+        fresh: bool,
+    ) -> Result<()> {
+        #[cfg(test)]
+        crate::linux::checks::texture_upload();
+        let device = ctx.device;
+        let staging = Buffer::new(ctx, pixels.len(), vk::BUFFER_USAGE_TRANSFER_SRC_BIT)?;
+        // SAFETY: The staging allocation is host visible and exactly
+        // pixels.len() bytes of mapped storage. copy_nonoverlapping
+        // initializes it without forming a reference to uninitialized
+        // bytes. It lives until the fence wait below, and fresh images
+        // cannot be bound by any submission yet.
+        unsafe {
+            std::ptr::copy_nonoverlapping(pixels.as_ptr(), staging.data, pixels.len());
+        }
+        let alloc = vk::CommandBufferAllocateInfo {
+            command_pool: self.handles.upload_pool,
+            level: vk::COMMAND_BUFFER_LEVEL_PRIMARY,
+            command_buffer_count: 1,
+            ..Default::default()
+        };
+        let cmd = create(|out| unsafe { vk::allocate_command_buffers(device, &alloc, out) })?;
+        let subresource = vk::ImageSubresourceRange {
+            aspect_mask: vk::IMAGE_ASPECT_COLOR_BIT,
+            level_count: 1,
+            layer_count: 1,
+            ..Default::default()
+        };
+        let to_transfer = vk::ImageMemoryBarrier {
+            old_layout: if fresh {
+                vk::IMAGE_LAYOUT_UNDEFINED
+            } else {
+                vk::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            },
+            new_layout: vk::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            src_access_mask: if fresh { 0 } else { vk::ACCESS_SHADER_READ_BIT },
+            dst_access_mask: vk::ACCESS_TRANSFER_WRITE_BIT,
+            src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+            image,
+            subresource_range: subresource,
+            ..Default::default()
+        };
+        let to_sampled = vk::ImageMemoryBarrier {
+            old_layout: vk::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            new_layout: vk::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            src_access_mask: vk::ACCESS_TRANSFER_WRITE_BIT,
+            dst_access_mask: vk::ACCESS_SHADER_READ_BIT,
+            ..to_transfer
+        };
+        let region = vk::BufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::IMAGE_ASPECT_COLOR_BIT,
+                layer_count: 1,
+                ..Default::default()
+            },
+            image_offset: Default::default(),
+            image_extent: vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            },
+        };
+        let fence = match create(|out| unsafe {
+            vk::create_fence(device, &Default::default(), null(), out)
+        }) {
+            Ok(fence) => fence,
+            Err(error) => {
+                unsafe {
+                    vk::free_command_buffers(device, self.handles.upload_pool, 1, &cmd);
+                }
+                return Err(error);
+            }
+        };
+        let recorded = (|| -> Result<()> {
+            unsafe {
+                check(vk::begin_command_buffer(cmd, &Default::default()))?;
+                vk::cmd_pipeline_barrier(
+                    cmd,
+                    if fresh {
+                        vk::PIPELINE_STAGE_TRANSFER_BIT
+                    } else {
+                        vk::PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                    },
+                    vk::PIPELINE_STAGE_TRANSFER_BIT,
+                    0,
+                    0,
+                    null(),
+                    0,
+                    null(),
+                    1,
+                    &to_transfer,
+                );
+                vk::cmd_copy_buffer_to_image(
+                    cmd,
+                    staging.handle,
+                    image,
+                    vk::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    1,
+                    &region,
+                );
+                vk::cmd_pipeline_barrier(
+                    cmd,
+                    vk::PIPELINE_STAGE_TRANSFER_BIT,
+                    vk::PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                    0,
+                    0,
+                    null(),
+                    0,
+                    null(),
+                    1,
+                    &to_sampled,
+                );
+                check(vk::end_command_buffer(cmd))?;
+                let submit = vk::SubmitInfo {
+                    command_buffer_count: 1,
+                    p_command_buffers: &cmd,
+                    ..Default::default()
+                };
+                check(vk::queue_submit(ctx.queue, 1, &submit, fence))
+            }
+        })();
+        // Vulkan devsandqueues-lost-device treats device loss as success
+        // for pending state. An infinite wait settles the submission even
+        // on loss. Other submit failures leave the fence unsignaled.
+        let needs_wait = recorded.is_ok() || matches!(recorded, Err(Error::DeviceLost));
+        let wait_error = if needs_wait {
+            check(unsafe { vk::wait_for_fences(device, 1, &fence, 1, u64::MAX) }).err()
+        } else {
+            None
+        };
+        if let Some(error) = &wait_error
+            && *error != Error::DeviceLost
+        {
+            let _ = check(unsafe { vk::device_wait_idle(device) });
+        }
+        unsafe {
+            vk::destroy_fence(device, fence, null());
+            vk::free_command_buffers(device, self.handles.upload_pool, 1, &cmd);
+        }
+        match (recorded, wait_error) {
+            (Ok(()), None) => Ok(()),
+            (Ok(()), Some(error)) => Err(error),
+            (Err(error), _) => Err(error),
+        }
+    }
+}
+
+impl<const N: usize> super::Gpu<'_, N> {
+    pub(crate) fn create_texture(&mut self, image: &Image) -> DrawResult<Texture> {
+        let reuse = self
+            .textures
+            .slots
+            .iter()
+            .position(|slot| !slot.alive && slot.generation != u32::MAX);
+        if reuse.is_none() {
+            self.textures
+                .slots
+                .try_reserve(1)
+                .map_err(|_| Error::OutOfMemory)?;
+        }
+        let mut slot = self.textures.create_slot(&self.ctx, image)?;
+        self.textures.upload(
+            &self.ctx,
+            slot.image,
+            slot.width,
+            slot.height,
+            image.pixels(),
+            true,
+        )?;
+        let index = match reuse {
+            Some(index) => {
+                slot.generation = self.textures.slots[index].generation + 1;
+                self.textures.slots[index] = slot;
+                index
+            }
+            None => {
+                self.textures.slots.push(slot);
+                self.textures.slots.len() - 1
+            }
+        };
+        Ok(Texture::new(
+            self.textures.session,
+            u32::try_from(index).map_err(|_| Error::CapacityOverflow)?,
+            self.textures.slots[index].generation,
+        ))
+    }
+
+    pub(crate) fn update_texture(&mut self, texture: Texture, image: &Image) -> DrawResult {
+        let (image_handle, width, height) = {
+            let slot = self.textures.slot(texture)?;
+            if slot.image_id != image.id() {
+                return Err(Error::InvalidImage);
+            }
+            if slot.revision == image.revision() && image.revision() != u64::MAX {
+                return Ok(());
+            }
+            (slot.image, slot.width, slot.height)
+        };
+        // The opening barrier orders the copy after fragment reads from
+        // earlier submissions on this queue. Its fence protects staging.
+        self.textures.upload(
+            &self.ctx,
+            image_handle,
+            width,
+            height,
+            image.pixels(),
+            false,
+        )?;
+        self.textures.slots[texture.slot() as usize].revision = image.revision();
+        Ok(())
+    }
+
+    pub(crate) fn destroy_texture(&mut self, texture: Texture) -> DrawResult {
+        self.textures.slot(texture)?;
+        check(unsafe { vk::device_wait_idle(self.ctx.device) })?;
+        let index = texture.slot() as usize;
+        let generation = self.textures.slots[index].generation;
+        let dead = VkSlot::dead(self.ctx.device, generation);
+        let old = std::mem::replace(&mut self.textures.slots[index], dead);
+        drop(old);
+        Ok(())
+    }
+
+    pub(crate) fn validate_textures(&self, scene: &Composition<'_, N>) -> Result<()> {
+        for layer in &scene.layers {
+            if let Layer::TexturedFlat(batch) | Layer::TexturedWorld(batch) = layer {
+                for chunk in batch.chunks() {
+                    self.textures.slot(chunk.texture)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}

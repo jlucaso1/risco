@@ -1,9 +1,13 @@
+#[cfg(feature = "textures")]
+use super::texture::TextureStore;
 use super::{
     device::{Context, Result, check, create},
     ffi as vk,
     memory::{self, Buffer},
     pipeline::{self, Matrix, Pipelines},
 };
+#[cfg(feature = "textures")]
+use crate::TexturedVertex;
 use crate::{Batch, Color, Composition, Error, Layer, Vertex};
 use std::{mem::MaybeUninit, num::NonZeroUsize, ptr::null};
 
@@ -11,8 +15,46 @@ use std::{mem::MaybeUninit, num::NonZeroUsize, ptr::null};
 struct DrawKey<const N: usize> {
     counts: [u32; N],
     world: [bool; N],
+    #[cfg(feature = "textures")]
+    tex_counts: [u32; N],
     clear: Color,
     camera: [u32; 2],
+}
+
+#[cfg(feature = "textures")]
+#[derive(PartialEq, Clone, Copy)]
+struct ChunkSig {
+    layer: u32,
+    first: u32,
+    count: u32,
+    slot: u32,
+    generation: u32,
+}
+
+#[cfg(feature = "textures")]
+#[derive(Default, Clone, Copy)]
+struct TexSlot {
+    batch_id: u64,
+    revision: u64,
+    offset: u32,
+    len: u32,
+    uploaded: bool,
+}
+
+#[cfg(feature = "textures")]
+fn chunk_signatures<'a, const N: usize>(
+    scene: &'a Composition<'_, N>,
+) -> impl Iterator<Item = ChunkSig> + 'a {
+    scene.layers.iter().enumerate().flat_map(|(layer, entry)| {
+        let chunks = entry.textured().map_or(&[][..], |batch| batch.chunks());
+        chunks.iter().map(move |chunk| ChunkSig {
+            layer: layer as u32,
+            first: chunk.first,
+            count: chunk.count,
+            slot: chunk.texture.slot(),
+            generation: chunk.texture.generation(),
+        })
+    })
 }
 
 #[derive(Default)]
@@ -113,6 +155,12 @@ pub(super) struct Frame<const N: usize> {
     upload: Buffer,
     recorded: Option<DrawKey<N>>,
     uploaded: [Upload; N],
+    #[cfg(feature = "textures")]
+    tex_upload: Buffer,
+    #[cfg(feature = "textures")]
+    tex_uploaded: [TexSlot; N],
+    #[cfg(feature = "textures")]
+    recorded_chunks: Vec<ChunkSig>,
     #[cfg(test)]
     pub readback: Buffer,
     #[cfg(test)]
@@ -141,6 +189,12 @@ impl<const N: usize> Frame<N> {
             upload: Default::default(),
             recorded: None,
             uploaded: std::array::from_fn(|_| Upload::default()),
+            #[cfg(feature = "textures")]
+            tex_upload: Default::default(),
+            #[cfg(feature = "textures")]
+            tex_uploaded: std::array::from_fn(|_| TexSlot::default()),
+            #[cfg(feature = "textures")]
+            recorded_chunks: Vec::new(),
             #[cfg(test)]
             readback: Default::default(),
             #[cfg(test)]
@@ -203,22 +257,12 @@ impl<const N: usize> Frame<N> {
         pipes: &Pipelines,
         extent: vk::Extent2D,
         scene: &Composition<'_, N>,
+        #[cfg(feature = "textures")] textures: &TextureStore,
     ) -> Result<()> {
         self.wait()?;
         let counts = scene
             .layers
             .map(|layer| layer.batch().map_or(0, |b| b.vertices().len()));
-        // The camera only enters the projection when a world layer draws.
-        // Reject bad values here, before any upload or recording for this
-        // frame reaches presentation. Flat-only frames keep working.
-        let world_used = scene
-            .layers
-            .iter()
-            .zip(&counts)
-            .any(|(layer, &count)| count > 0 && matches!(layer, Layer::World(_)));
-        if world_used {
-            scene.camera.validate()?;
-        }
         let total = counts
             .iter()
             .try_fold(0usize, |n, &len| n.checked_add(len))
@@ -254,18 +298,118 @@ impl<const N: usize> Frame<N> {
                 }
             }
         }
+        #[cfg(feature = "textures")]
+        let tex_counts = scene
+            .layers
+            .map(|layer| layer.textured().map_or(0, |b| b.vertices().len()));
+        #[cfg(feature = "textures")]
+        {
+            let total_tex = tex_counts
+                .iter()
+                .try_fold(0usize, |n, &len| n.checked_add(len))
+                .filter(|&n| n <= u32::MAX as usize)
+                .ok_or(Error::CapacityOverflow)?;
+            let bytes = total_tex * size_of::<TexturedVertex>();
+            if bytes > self.tex_upload.bytes {
+                let capacity = bytes
+                    .checked_next_power_of_two()
+                    .ok_or(Error::CapacityOverflow)?;
+                #[cfg(test)]
+                crate::linux::checks::allocated(capacity);
+                self.tex_upload = Buffer::new(ctx, capacity, vk::BUFFER_USAGE_VERTEX_BUFFER_BIT)?;
+                self.recorded = None;
+                self.tex_uploaded = std::array::from_fn(|_| TexSlot::default());
+            }
+            if total_tex != 0 {
+                // SAFETY: The fence completed in wait() above, and the
+                // mapping capacity covers every textured vertex.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        self.tex_upload.data.cast::<MaybeUninit<TexturedVertex>>(),
+                        total_tex,
+                    )
+                };
+                let mut offset = 0usize;
+                for (slot, layer) in self.tex_uploaded.iter_mut().zip(scene.layers) {
+                    match layer.textured() {
+                        Some(batch) => {
+                            let len = batch.vertices().len();
+                            let fresh = slot.uploaded
+                                && slot.batch_id == batch.id()
+                                && slot.revision == batch.revision()
+                                && batch.revision() != u64::MAX
+                                && slot.offset as usize == offset
+                                && slot.len as usize == len;
+                            if !fresh {
+                                dst[offset..offset + len].write_copy_of_slice(batch.vertices());
+                                *slot = TexSlot {
+                                    batch_id: batch.id(),
+                                    revision: batch.revision(),
+                                    offset: offset as u32,
+                                    len: len as u32,
+                                    uploaded: true,
+                                };
+                            }
+                            offset += len;
+                        }
+                        None => *slot = TexSlot::default(),
+                    }
+                }
+            }
+        }
         let key = DrawKey {
             counts: counts.map(|n| n as u32),
-            world: scene.layers.map(|l| matches!(l, Layer::World(_))),
+            world: scene.layers.map(|l| match l {
+                Layer::World(_) => true,
+                #[cfg(feature = "textures")]
+                Layer::TexturedWorld(_) => true,
+                _ => false,
+            }),
             clear: scene.clear,
             camera: [
                 scene.camera.distance.to_bits(),
                 scene.camera.pitch_degrees.to_bits(),
             ],
+            #[cfg(feature = "textures")]
+            tex_counts: tex_counts.map(|n| n as u32),
         };
-        if self.recorded != Some(key) {
-            self.record(pipes, extent, scene, key)?;
+        #[cfg(feature = "textures")]
+        let chunks_changed = !chunk_signatures(scene).eq(self.recorded_chunks.iter().copied());
+        #[cfg(feature = "textures")]
+        let record_needed = self.recorded != Some(key) || chunks_changed;
+        #[cfg(not(feature = "textures"))]
+        let record_needed = self.recorded != Some(key);
+        if record_needed {
+            #[cfg(feature = "textures")]
+            if chunks_changed {
+                // Reserve before recording so the signature rebuild below
+                // cannot allocate infallibly after commands were written
+                // against a stale signature.
+                let count: usize = scene
+                    .layers
+                    .iter()
+                    .map(|l| l.textured().map_or(0, |b| b.chunks().len()))
+                    .sum();
+                if self.recorded_chunks.capacity() < count {
+                    self.recorded_chunks
+                        .try_reserve_exact(count - self.recorded_chunks.len())
+                        .map_err(|_| Error::OutOfMemory)?;
+                }
+            }
+            self.record(
+                pipes,
+                extent,
+                scene,
+                key,
+                #[cfg(feature = "textures")]
+                textures,
+            )?;
             self.recorded = Some(key);
+            #[cfg(feature = "textures")]
+            if chunks_changed {
+                self.recorded_chunks.clear();
+                self.recorded_chunks.extend(chunk_signatures(scene));
+            }
         }
         Ok(())
     }
@@ -278,6 +422,7 @@ impl<const N: usize> Frame<N> {
         extent: vk::Extent2D,
         scene: &Composition<'_, N>,
         key: DrawKey<N>,
+        #[cfg(feature = "textures")] textures: &TextureStore,
     ) -> Result<()> {
         let clear = [key.clear.map(|c| c as f32 / 255.), [1., 0., 0., 0.]];
         let begin = vk::RenderPassBeginInfo {
@@ -298,11 +443,56 @@ impl<const N: usize> Frame<N> {
         unsafe {
             check(vk::begin_command_buffer(cmd, &Default::default()))?;
             vk::cmd_begin_render_pass(cmd, &begin, vk::SUBPASS_CONTENTS_INLINE);
+            #[cfg(not(feature = "textures"))]
             if !self.upload.handle.0.is_null() {
                 vk::cmd_bind_vertex_buffers(cmd, 0, 1, &self.upload.handle, &0);
             }
             let mut first = 0;
+            #[cfg(feature = "textures")]
+            let mut tex_first = 0u32;
             for (i, count) in key.counts.into_iter().enumerate() {
+                #[cfg(feature = "textures")]
+                {
+                    let tex_count = key.tex_counts[i];
+                    if tex_count != 0 {
+                        let batch = scene.layers[i].textured().ok_or(Error::InvalidTexture)?;
+                        let (pipeline, matrix) = if key.world[i] {
+                            (pipes.tex_world, &world)
+                        } else {
+                            (pipes.tex_flat, &flat)
+                        };
+                        if !self.tex_upload.handle.0.is_null() {
+                            vk::cmd_bind_vertex_buffers(cmd, 0, 1, &self.tex_upload.handle, &0);
+                        }
+                        vk::cmd_bind_pipeline(cmd, vk::PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+                        vk::cmd_push_constants(
+                            cmd,
+                            pipes.tex_layout,
+                            vk::SHADER_STAGE_VERTEX_BIT,
+                            0,
+                            size_of::<Matrix>() as u32,
+                            std::ptr::from_ref(matrix).cast(),
+                        );
+                        for chunk in batch.chunks() {
+                            let slot = textures.slot(chunk.texture)?;
+                            vk::cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PIPELINE_BIND_POINT_GRAPHICS,
+                                pipes.tex_layout,
+                                0,
+                                1,
+                                &slot.set,
+                                0,
+                                null(),
+                            );
+                            #[cfg(test)]
+                            crate::linux::checks::draw(chunk.count as usize);
+                            vk::cmd_draw(cmd, chunk.count, 1, tex_first + chunk.first, 0);
+                        }
+                        tex_first += tex_count;
+                        continue;
+                    }
+                }
                 if count == 0 {
                     continue;
                 }
@@ -311,6 +501,10 @@ impl<const N: usize> Frame<N> {
                 } else {
                     (pipes.flat, &flat)
                 };
+                #[cfg(feature = "textures")]
+                if !self.upload.handle.0.is_null() {
+                    vk::cmd_bind_vertex_buffers(cmd, 0, 1, &self.upload.handle, &0);
+                }
                 vk::cmd_bind_pipeline(cmd, vk::PIPELINE_BIND_POINT_GRAPHICS, pipeline);
                 vk::cmd_push_constants(
                     cmd,

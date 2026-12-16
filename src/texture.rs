@@ -1,0 +1,534 @@
+use crate::{Color, DrawResult, Error, Rect};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_id() -> DrawResult<u64> {
+    NEXT_ID
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .ok()
+        .filter(|&n| n != 0)
+        .ok_or(Error::CapacityOverflow)
+}
+
+/// Owned RGBA pixels, row-major with the first row at the top. The size is
+/// fixed at creation. Mutating the pixels advances the revision, which tells
+/// a renderer holding a [`Texture`] of this image to upload the new pixels
+/// once. Nothing is uploaded while the revision stays the same.
+pub struct Image {
+    id: u64,
+    revision: u64,
+    width: u32,
+    height: u32,
+    pixels: Box<[u8]>,
+}
+
+impl Image {
+    /// Copy packed RGBA bytes into an owned image. The length must be exactly
+    /// `width * height * 4` and both dimensions must be nonzero.
+    pub fn new(width: u32, height: u32, pixels: &[u8]) -> DrawResult<Self> {
+        let texels = u64::from(width)
+            .checked_mul(u64::from(height))
+            .ok_or(Error::InvalidImage)?;
+        let bytes = texels.checked_mul(4).ok_or(Error::InvalidImage)?;
+        if width == 0 || height == 0 || bytes != pixels.len() as u64 {
+            return Err(Error::InvalidImage);
+        }
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(pixels.len())
+            .map_err(|_| Error::OutOfMemory)?;
+        owned.extend_from_slice(pixels);
+        Ok(Self {
+            id: next_id()?,
+            revision: 0,
+            width,
+            height,
+            pixels: owned.into_boxed_slice(),
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    /// Borrow the pixels for writing. Each call advances the revision once,
+    /// no matter how many bytes change, so a renderer uploads at most once
+    /// per edit batch.
+    pub fn pixels_mut(&mut self) -> &mut [u8] {
+        // The counter saturates at the maximum, which renderers treat as
+        // always dirty instead of trusting an unchanged cache.
+        self.revision = self.revision.saturating_add(1);
+        &mut self.pixels
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
+/// Handle to one GPU texture slot owned by the renderer that created it.
+/// Handles follow an image across moves and become invalid when the owning
+/// renderer is gone or the texture is destroyed. A destroyed slot can be
+/// reused by a later texture on the same renderer. The generation counter
+/// keeps an old handle from silently pointing at the replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Texture {
+    session: u64,
+    slot: u32,
+    generation: u32,
+}
+
+impl Texture {
+    pub(crate) const fn new(session: u64, slot: u32, generation: u32) -> Self {
+        Self {
+            session,
+            slot,
+            generation,
+        }
+    }
+
+    pub(crate) const fn session(&self) -> u64 {
+        self.session
+    }
+
+    pub(crate) const fn slot(&self) -> u32 {
+        self.slot
+    }
+
+    pub(crate) const fn generation(&self) -> u32 {
+        self.generation
+    }
+}
+
+/// One textured vertex. The layout is 24 bytes and stays separate from the
+/// 16-byte untextured [`Vertex`](crate::Vertex), so plain batches are
+/// untouched by this feature. UV `(0, 0)` is the first texel of the image
+/// (top left in image rows) and `(1, 1)` is the last texel.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[repr(C)]
+pub struct TexturedVertex {
+    pub position: [f32; 3],
+    pub color: Color,
+    pub uv: [f32; 2],
+}
+
+const _: () = {
+    assert!(size_of::<TexturedVertex>() == 24);
+    assert!(std::mem::offset_of!(TexturedVertex, color) == 12);
+    assert!(std::mem::offset_of!(TexturedVertex, uv) == 16);
+};
+
+impl TexturedVertex {
+    pub const fn new(position: [f32; 3], color: Color, uv: [f32; 2]) -> Self {
+        Self {
+            position,
+            color,
+            uv,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Chunk {
+    pub texture: Texture,
+    pub first: u32,
+    pub count: u32,
+}
+
+/// Triangles tagged with the texture each chunk samples. Consecutive draws
+/// with the same texture merge into one chunk, so a batch of one image stays
+/// a single draw call per layer on both backends.
+#[derive(Default)]
+pub struct TexturedBatch {
+    vertices: Vec<TexturedVertex>,
+    chunks: Vec<Chunk>,
+    revision: u64,
+    id: u64,
+}
+
+impl TexturedBatch {
+    /// Ensures room for more triangles and for one new chunk per triangle.
+    pub fn reserve_triangles(&mut self, additional: usize) -> DrawResult {
+        let free = self.vertices.capacity() - self.vertices.len();
+        if additional > free / 3 {
+            crate::grow_vertices(&mut self.vertices, additional.saturating_mul(3))?;
+        }
+        let free_chunks = self.chunks.capacity() - self.chunks.len();
+        if additional > free_chunks {
+            // try_reserve counts past the current length, not past the
+            // current capacity.
+            self.chunks
+                .try_reserve(additional)
+                .map_err(|_| Error::OutOfMemory)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn grow_chunks(&mut self) -> DrawResult {
+        self.chunks.try_reserve(1).map_err(|_| Error::OutOfMemory)
+    }
+
+    fn touch(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    fn append(&mut self, texture: Texture, vertices: &[TexturedVertex]) -> DrawResult {
+        if self.id == 0 {
+            self.id = next_id()?;
+        }
+        let start = self.vertices.len();
+        let merged = self.chunks.last().is_some_and(|chunk| {
+            chunk.texture == texture && chunk.first + chunk.count == start as u32
+        });
+        if start + vertices.len() > self.vertices.capacity() {
+            crate::grow_vertices(&mut self.vertices, vertices.len())?;
+        }
+        if !merged && self.chunks.len() == self.chunks.capacity() {
+            self.grow_chunks()?;
+        }
+        self.vertices.extend_from_slice(vertices);
+        if merged {
+            self.chunks.last_mut().expect("checked above").count += vertices.len() as u32;
+        } else {
+            self.chunks.push(Chunk {
+                texture,
+                first: start as u32,
+                count: vertices.len() as u32,
+            });
+        }
+        self.touch();
+        Ok(())
+    }
+
+    pub fn triangle(&mut self, texture: Texture, points: [TexturedVertex; 3]) -> DrawResult {
+        self.append(texture, &points)
+    }
+
+    pub fn quad(&mut self, texture: Texture, [a, b, c, d]: [TexturedVertex; 4]) -> DrawResult {
+        self.append(texture, &[a, b, c, a, c, d])
+    }
+
+    /// Draw the whole image into an axis-aligned destination in layer
+    /// coordinates. The tint multiplies every texel, including alpha.
+    pub fn draw_image(&mut self, texture: Texture, dst: Rect, tint: Color) -> DrawResult {
+        self.draw_image_region(texture, dst, [0., 0., 1., 1.], tint)
+    }
+
+    /// Draw a UV sub-rectangle of the image. `[u0, v0, u1, v1]` follows the
+    /// same convention as [`TexturedVertex::uv`].
+    pub fn draw_image_region(
+        &mut self,
+        texture: Texture,
+        dst: Rect,
+        [u0, v0, u1, v1]: [f32; 4],
+        tint: Color,
+    ) -> DrawResult {
+        crate::canvas::check_rect(dst)?;
+        if ![u0, v0, u1, v1].into_iter().all(f32::is_finite) {
+            return Err(Error::InvalidGeometry);
+        }
+        let x = dst.origin.x;
+        let y = dst.origin.y;
+        let right = x + dst.size.width;
+        let bottom = y + dst.size.height;
+        let corner = |x, y, uv| TexturedVertex::new([x, y, 0.], tint, uv);
+        self.quad(
+            texture,
+            [
+                corner(x, y, [u0, v0]),
+                corner(right, y, [u1, v0]),
+                corner(right, bottom, [u1, v1]),
+                corner(x, bottom, [u0, v1]),
+            ],
+        )
+    }
+
+    pub fn vertices(&self) -> &[TexturedVertex] {
+        &self.vertices
+    }
+
+    pub(crate) fn chunks(&self) -> &[Chunk] {
+        &self.chunks
+    }
+
+    // Only the Vulkan backend compares these. The GL backend resubmits
+    // the vertices it is handed on every draw.
+    #[cfg(any(feature = "vulkan", test))]
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Mutably borrow a vertex range. Any successful borrow counts as one
+    /// edit for upload purposes.
+    pub fn edit(&mut self, range: std::ops::Range<usize>) -> Option<&mut [TexturedVertex]> {
+        let empty = range.is_empty();
+        let slice = self.vertices.get_mut(range)?;
+        if !empty {
+            self.revision = self.revision.saturating_add(1);
+        }
+        Some(slice)
+    }
+
+    pub fn vertices_mut(&mut self) -> &mut [TexturedVertex] {
+        self.edit(0..self.vertices.len())
+            .expect("full vertex range")
+    }
+
+    /// Discard triangles beyond the requested count and the chunks that
+    /// covered them.
+    pub fn truncate_triangles(&mut self, count: usize) {
+        let len = count.saturating_mul(3);
+        if len >= self.vertices.len() {
+            return;
+        }
+        self.vertices.truncate(len);
+        while let Some(chunk) = self.chunks.last_mut() {
+            if (chunk.first + chunk.count) as usize <= len {
+                break;
+            }
+            if chunk.first as usize >= len {
+                self.chunks.pop();
+            } else {
+                chunk.count = (len - chunk.first as usize) as u32;
+                break;
+            }
+        }
+        self.touch();
+    }
+
+    pub fn clear(&mut self) {
+        if !self.vertices.is_empty() {
+            self.chunks.clear();
+            self.vertices.clear();
+            self.touch();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texture(slot: u32) -> Texture {
+        Texture::new(1, slot, 0)
+    }
+
+    #[test]
+    fn image_rejects_bad_sizes_before_allocating() {
+        assert_eq!(Image::new(0, 2, &[0; 8]).err(), Some(Error::InvalidImage));
+        assert_eq!(Image::new(2, 0, &[0; 8]).err(), Some(Error::InvalidImage));
+        assert_eq!(Image::new(2, 2, &[0; 15]).err(), Some(Error::InvalidImage));
+        assert_eq!(Image::new(2, 2, &[0; 17]).err(), Some(Error::InvalidImage));
+        assert_eq!(
+            Image::new(u32::MAX, u32::MAX, &[0; 4]).err(),
+            Some(Error::InvalidImage)
+        );
+        assert_eq!(
+            Image::new(u32::MAX, 2, &[0; 8]).err(),
+            Some(Error::InvalidImage)
+        );
+        let image = Image::new(2, 1, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        assert_eq!((image.width(), image.height()), (2, 1));
+        assert_eq!(image.pixels(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn image_ids_are_unique_and_revision_tracks_edits() {
+        let mut a = Image::new(1, 1, &[0; 4]).unwrap();
+        let b = Image::new(1, 1, &[0; 4]).unwrap();
+        assert_ne!(a.id(), b.id());
+        assert_eq!(a.revision(), 0);
+        a.pixels_mut()[0] = 9;
+        assert_eq!(a.revision(), 1);
+        let _ = a.pixels();
+        assert_eq!(a.revision(), 1);
+    }
+
+    #[test]
+    fn invalid_image_geometry_does_not_change_the_batch() {
+        let mut batch = TexturedBatch::default();
+        let rect = Rect::new(0., 0., 2., 2.);
+        batch.draw_image(texture(0), rect, [255; 4]).unwrap();
+        let revision = batch.revision();
+        assert_eq!(
+            batch.draw_image_region(texture(1), rect, [0., 0., f32::NAN, 1.], [255; 4]),
+            Err(Error::InvalidGeometry)
+        );
+        assert_eq!(
+            batch.draw_image(texture(1), Rect::new(0., 0., -1., 2.), [255; 4]),
+            Err(Error::InvalidGeometry)
+        );
+        assert_eq!(batch.revision(), revision);
+        assert_eq!(batch.vertices().len(), 6);
+        assert_eq!(batch.chunks().len(), 1);
+    }
+
+    #[test]
+    fn offscreen_rejects_gpu_textures_before_clear() -> DrawResult {
+        let mut target = crate::Offscreen::new(2, 2)?;
+        let mut batch = TexturedBatch::default();
+        batch.draw_image(texture(0), Rect::new(0., 0., 2., 2.), [255; 4])?;
+        for layer in [
+            crate::Layer::TexturedFlat(&batch),
+            crate::Layer::TexturedWorld(&batch),
+        ] {
+            let scene = crate::Composition {
+                clear: [255; 4],
+                camera: crate::Camera::default(),
+                layers: [layer],
+            };
+            assert_eq!(
+                target.draw_composition(&scene),
+                Err(Error::UnsupportedLayer)
+            );
+            assert_eq!(target.pixels(), &[0; 16]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn draw_image_maps_corners_to_uv_without_flipping_rows() {
+        let mut batch = TexturedBatch::default();
+        batch
+            .draw_image(texture(0), Rect::new(10., 20., 30., 40.), [9; 4])
+            .unwrap();
+        let v = batch.vertices();
+        assert_eq!(v.len(), 6);
+        // Triangle order ABC, ACD. A is the top left (smallest x and y).
+        assert_eq!(v[0].position, [10., 20., 0.]);
+        assert_eq!(v[0].uv, [0., 0.]);
+        assert_eq!(v[1].position, [40., 20., 0.]);
+        assert_eq!(v[1].uv, [1., 0.]);
+        assert_eq!(v[2].position, [40., 60., 0.]);
+        assert_eq!(v[2].uv, [1., 1.]);
+        assert_eq!(v[5].position, [10., 60., 0.]);
+        assert_eq!(v[5].uv, [0., 1.]);
+        assert!(v.iter().all(|v| v.color == [9; 4]));
+        assert_eq!(
+            batch.chunks(),
+            &[Chunk {
+                texture: texture(0),
+                first: 0,
+                count: 6
+            }]
+        );
+    }
+
+    #[test]
+    fn same_texture_merges_and_other_texture_splits_chunks() {
+        let mut batch = TexturedBatch::default();
+        let dst = Rect::new(0., 0., 8., 8.);
+        batch.draw_image(texture(0), dst, [255; 4]).unwrap();
+        batch.draw_image(texture(0), dst, [255; 4]).unwrap();
+        batch
+            .triangle(texture(1), [TexturedVertex::default(); 3])
+            .unwrap();
+        batch
+            .triangle(texture(0), [TexturedVertex::default(); 3])
+            .unwrap();
+        assert_eq!(
+            batch.chunks(),
+            &[
+                Chunk {
+                    texture: texture(0),
+                    first: 0,
+                    count: 12
+                },
+                Chunk {
+                    texture: texture(1),
+                    first: 12,
+                    count: 3
+                },
+                Chunk {
+                    texture: texture(0),
+                    first: 15,
+                    count: 3
+                },
+            ]
+        );
+        batch.truncate_triangles(4);
+        assert_eq!(batch.chunks().len(), 1);
+        assert_eq!(batch.chunks()[0].count, 12);
+        batch.truncate_triangles(2);
+        assert_eq!(batch.chunks()[0].count, 6);
+        batch.truncate_triangles(1);
+        assert_eq!(batch.chunks()[0].count, 3);
+        batch.clear();
+        assert!(batch.vertices().is_empty() && batch.chunks().is_empty());
+    }
+
+    #[test]
+    fn failed_reservation_leaves_the_batch_intact() {
+        let mut batch = TexturedBatch::default();
+        batch
+            .draw_image(texture(0), Rect::new(0., 0., 1., 1.), [255; 4])
+            .unwrap();
+        let before = batch.vertices().to_vec();
+        let revision = batch.revision();
+        for n in [usize::MAX, usize::MAX / 3, usize::MAX / 32] {
+            assert!(batch.reserve_triangles(n).is_err());
+        }
+        assert_eq!(batch.vertices(), before.as_slice());
+        assert_eq!(batch.chunks().len(), 1);
+        assert_eq!(batch.revision(), revision);
+    }
+
+    #[test]
+    fn reserving_chunks_keeps_later_draws_allocation_free() {
+        let mut batch = TexturedBatch::default();
+        batch
+            .draw_image(texture(0), Rect::new(0., 0., 1., 1.), [255; 4])
+            .unwrap();
+        batch.reserve_triangles(64).unwrap();
+        assert!(batch.chunks.capacity() >= batch.chunks.len() + 64);
+        let chunks = batch.chunks().as_ptr();
+        let vertices = batch.vertices().as_ptr();
+        for slot in 1..=8 {
+            batch
+                .triangle(texture(slot), [TexturedVertex::default(); 3])
+                .unwrap();
+        }
+        assert_eq!(batch.chunks().len(), 9);
+        assert_eq!(batch.chunks().as_ptr(), chunks);
+        assert_eq!(batch.vertices().as_ptr(), vertices);
+    }
+
+    #[test]
+    fn gpu_revision_follows_mutation_rules() {
+        let mut batch = TexturedBatch::default();
+        batch
+            .draw_image(texture(0), Rect::new(0., 0., 4., 4.), [255; 4])
+            .unwrap();
+        let revision = batch.revision();
+        assert!(batch.edit(6..7).is_none());
+        assert_eq!(batch.revision(), revision);
+        batch.edit(0..3).unwrap()[0].uv = [0.5, 0.5];
+        assert_eq!(batch.revision(), revision + 1);
+        batch
+            .triangle(texture(0), [TexturedVertex::default(); 3])
+            .unwrap();
+        assert_eq!(batch.revision(), revision + 2);
+        batch.truncate_triangles(2);
+        assert_eq!(batch.revision(), revision + 3);
+        assert_eq!(batch.chunks()[0].count, 6);
+    }
+}

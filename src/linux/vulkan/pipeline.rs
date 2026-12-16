@@ -2,6 +2,8 @@ use super::{
     device::{Result, create},
     ffi as vk,
 };
+#[cfg(feature = "textures")]
+use crate::TexturedVertex;
 use crate::{
     Camera, Vertex,
     linux::{FAR, HALF_HEIGHT, NEAR, half_width},
@@ -40,10 +42,21 @@ pub(super) struct Pipelines {
     pub layout: vk::PipelineLayout,
     pub flat: vk::Pipeline,
     pub world: vk::Pipeline,
+    #[cfg(feature = "textures")]
+    pub tex_layout: vk::PipelineLayout,
+    #[cfg(feature = "textures")]
+    pub tex_flat: vk::Pipeline,
+    #[cfg(feature = "textures")]
+    pub tex_world: vk::Pipeline,
 }
 
 impl Pipelines {
-    pub fn new(device: vk::Device, format: u32, extent: vk::Extent2D) -> Result<Self> {
+    pub fn new(
+        device: vk::Device,
+        format: u32,
+        extent: vk::Extent2D,
+        #[cfg(feature = "textures")] set_layout: vk::DescriptorSetLayout,
+    ) -> Result<Self> {
         let mut pipelines = Self {
             device,
             ..Default::default()
@@ -67,21 +80,6 @@ impl Pipelines {
             vertex.stage(vk::SHADER_STAGE_VERTEX_BIT),
             fragment.stage(vk::SHADER_STAGE_FRAGMENT_BIT),
         ];
-        pipelines.flat = pipelines.build(&stages, extent, false)?;
-        pipelines.world = pipelines.build(&stages, extent, true)?;
-        Ok(pipelines)
-    }
-
-    fn build(
-        &self,
-        stages: &[vk::PipelineShaderStageCreateInfo; 2],
-        extent: vk::Extent2D,
-        world: bool,
-    ) -> Result<vk::Pipeline> {
-        let binding = vk::VertexInputBindingDescription {
-            stride: size_of::<Vertex>() as u32,
-            ..Default::default()
-        };
         let attributes = [
             vk::VertexInputAttributeDescription {
                 format: vk::FORMAT_R32G32B32_SFLOAT,
@@ -94,10 +92,97 @@ impl Pipelines {
                 ..Default::default()
             },
         ];
+        pipelines.flat = pipelines.build(
+            &stages,
+            extent,
+            false,
+            pipelines.layout,
+            &attributes,
+            size_of::<Vertex>() as u32,
+        )?;
+        pipelines.world = pipelines.build(
+            &stages,
+            extent,
+            true,
+            pipelines.layout,
+            &attributes,
+            size_of::<Vertex>() as u32,
+        )?;
+        #[cfg(feature = "textures")]
+        {
+            // The descriptor set layout lives in the texture store, not
+            // here. Pipelines drop on resize while texture sets stay alive,
+            // so this layout only borrows the set layout.
+            let info = vk::PipelineLayoutCreateInfo {
+                set_layout_count: 1,
+                p_set_layouts: &set_layout,
+                push_constant_range_count: 1,
+                p_push_constant_ranges: &range,
+                ..Default::default()
+            };
+            pipelines.tex_layout =
+                create(|out| unsafe { vk::create_pipeline_layout(device, &info, null(), out) })?;
+            let vertex = Shader::new(device, include_bytes!("texture.vert.spv"))?;
+            let fragment = Shader::new(device, include_bytes!("texture.frag.spv"))?;
+            let stages = [
+                vertex.stage(vk::SHADER_STAGE_VERTEX_BIT),
+                fragment.stage(vk::SHADER_STAGE_FRAGMENT_BIT),
+            ];
+            let attributes = [
+                vk::VertexInputAttributeDescription {
+                    format: vk::FORMAT_R32G32B32_SFLOAT,
+                    ..Default::default()
+                },
+                vk::VertexInputAttributeDescription {
+                    location: 1,
+                    offset: std::mem::offset_of!(TexturedVertex, color) as u32,
+                    format: vk::FORMAT_R8G8B8A8_UNORM,
+                    ..Default::default()
+                },
+                vk::VertexInputAttributeDescription {
+                    location: 2,
+                    offset: std::mem::offset_of!(TexturedVertex, uv) as u32,
+                    format: vk::FORMAT_R32G32_SFLOAT,
+                    ..Default::default()
+                },
+            ];
+            pipelines.tex_flat = pipelines.build(
+                &stages,
+                extent,
+                false,
+                pipelines.tex_layout,
+                &attributes,
+                size_of::<TexturedVertex>() as u32,
+            )?;
+            pipelines.tex_world = pipelines.build(
+                &stages,
+                extent,
+                true,
+                pipelines.tex_layout,
+                &attributes,
+                size_of::<TexturedVertex>() as u32,
+            )?;
+        }
+        Ok(pipelines)
+    }
+
+    fn build(
+        &self,
+        stages: &[vk::PipelineShaderStageCreateInfo; 2],
+        extent: vk::Extent2D,
+        world: bool,
+        layout: vk::PipelineLayout,
+        attributes: &[vk::VertexInputAttributeDescription],
+        stride: u32,
+    ) -> Result<vk::Pipeline> {
+        let binding = vk::VertexInputBindingDescription {
+            stride,
+            ..Default::default()
+        };
         let input = vk::PipelineVertexInputStateCreateInfo {
             vertex_binding_description_count: 1,
             p_vertex_binding_descriptions: &binding,
-            vertex_attribute_description_count: 2,
+            vertex_attribute_description_count: attributes.len() as u32,
             p_vertex_attribute_descriptions: attributes.as_ptr(),
             ..Default::default()
         };
@@ -160,7 +245,7 @@ impl Pipelines {
             p_multisample_state: &samples,
             p_depth_stencil_state: &depth,
             p_color_blend_state: &color,
-            layout: self.layout,
+            layout,
             render_pass: self.pass,
             ..Default::default()
         };
@@ -178,6 +263,12 @@ impl Drop for Pipelines {
         unsafe {
             vk::destroy_pipeline(self.device, self.world, null());
             vk::destroy_pipeline(self.device, self.flat, null());
+            #[cfg(feature = "textures")]
+            {
+                vk::destroy_pipeline(self.device, self.tex_world, null());
+                vk::destroy_pipeline(self.device, self.tex_flat, null());
+                vk::destroy_pipeline_layout(self.device, self.tex_layout, null());
+            }
             vk::destroy_pipeline_layout(self.device, self.layout, null());
             vk::destroy_render_pass(self.device, self.pass, null());
         }
