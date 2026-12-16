@@ -340,3 +340,7 @@ The allocator total counts cumulative requests per heap, including test readback
 ```sh
 forge test --locked --release --lib --features vulkan vulkan_gpu_timing_and_memory_evidence -- --ignored --nocapture --test-threads=1
 ```
+
+## License
+
+Risco is available under the [MIT License](LICENSE).
