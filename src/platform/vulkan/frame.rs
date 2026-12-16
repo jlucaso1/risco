@@ -478,7 +478,19 @@ impl<const N: usize> Frame<N> {
         uses_camera: bool,
         #[cfg(feature = "textures")] textures: &TextureStore,
     ) -> Result<()> {
+        #[cfg(test)]
+        crate::platform::checks::profile::profile_begin(
+            crate::platform::checks::profile::Phase::Fence,
+        );
         self.wait()?;
+        #[cfg(test)]
+        crate::platform::checks::profile::profile_end(
+            crate::platform::checks::profile::Phase::Fence,
+        );
+        #[cfg(test)]
+        crate::platform::checks::profile::profile_begin(
+            crate::platform::checks::profile::Phase::Prepare,
+        );
         let counts = scene
             .layers
             .map(|layer| layer.batch().map_or(0, |b| b.vertices().len()));
@@ -802,6 +814,14 @@ impl<const N: usize> Frame<N> {
                         .map_err(|_| Error::OutOfMemory)?;
                 }
             }
+            #[cfg(test)]
+            crate::platform::checks::profile::profile_end(
+                crate::platform::checks::profile::Phase::Prepare,
+            );
+            #[cfg(test)]
+            crate::platform::checks::profile::profile_begin(
+                crate::platform::checks::profile::Phase::Record,
+            );
             self.record(
                 pipes,
                 extent,
@@ -810,12 +830,22 @@ impl<const N: usize> Frame<N> {
                 #[cfg(feature = "textures")]
                 textures,
             )?;
+            #[cfg(test)]
+            crate::platform::checks::profile::profile_end(
+                crate::platform::checks::profile::Phase::Record,
+            );
             self.recorded = (!custom).then_some(key);
             #[cfg(feature = "textures")]
             if chunks_changed {
                 self.recorded_chunks.clear();
                 self.recorded_chunks.extend(chunk_signatures(scene));
             }
+        }
+        #[cfg(test)]
+        if !record_needed {
+            crate::platform::checks::profile::profile_end(
+                crate::platform::checks::profile::Phase::Prepare,
+            );
         }
         Ok(())
     }

@@ -79,6 +79,9 @@ pub(super) unsafe fn record(
 
 impl<const N: usize> Gpu<'_, N> {
     pub(crate) fn pixels(&self) -> Result<Vec<u8>> {
+        crate::platform::checks::profile::profile_begin(
+            crate::platform::checks::profile::Phase::Readback,
+        );
         let frame = &self.chain.frames[self.chain.last];
         frame.wait()?;
         let data = &frame.readback;
@@ -108,6 +111,9 @@ impl<const N: usize> Gpu<'_, N> {
                 rgba.extend_from_slice(&color);
             }
         }
+        crate::platform::checks::profile::profile_end(
+            crate::platform::checks::profile::Phase::Readback,
+        );
         Ok(rgba)
     }
 }

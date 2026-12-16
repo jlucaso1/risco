@@ -129,6 +129,10 @@ impl<'a, const N: usize> Gpu<'a, N> {
                 )?;
             }
             let mut index = 0;
+            #[cfg(test)]
+            crate::platform::checks::profile::profile_begin(
+                crate::platform::checks::profile::Phase::Acquire,
+            );
             let acquired = unsafe {
                 vk::acquire_next_image(
                     self.ctx.device,
@@ -139,6 +143,10 @@ impl<'a, const N: usize> Gpu<'a, N> {
                     &mut index,
                 )
             };
+            #[cfg(test)]
+            crate::platform::checks::profile::profile_end(
+                crate::platform::checks::profile::Phase::Acquire,
+            );
             match acquired {
                 vk::ERROR_OUT_OF_DATE => {
                     self.chain.stale = true;
@@ -155,7 +163,15 @@ impl<'a, const N: usize> Gpu<'a, N> {
                 #[cfg(feature = "textures")]
                 &self.textures,
             )?;
+            #[cfg(test)]
+            crate::platform::checks::profile::profile_begin(
+                crate::platform::checks::profile::Phase::Present,
+            );
             let result = self.chain.present(self.ctx.queue, index);
+            #[cfg(test)]
+            crate::platform::checks::profile::profile_end(
+                crate::platform::checks::profile::Phase::Present,
+            );
             match result {
                 vk::ERROR_OUT_OF_DATE => self.chain.stale = true,
                 vk::SUBOPTIMAL => {
@@ -398,10 +414,19 @@ impl<const N: usize> Chain<N> {
         {
             self.last = index as usize;
         }
-        unsafe {
+        #[cfg(test)]
+        crate::platform::checks::profile::profile_begin(
+            crate::platform::checks::profile::Phase::Submit,
+        );
+        let submitted = unsafe {
             check(vk::reset_fences(ctx.device, 1, &frame.fence))?;
             check(vk::queue_submit(ctx.queue, 1, &info, frame.fence))
-        }
+        };
+        #[cfg(test)]
+        crate::platform::checks::profile::profile_end(
+            crate::platform::checks::profile::Phase::Submit,
+        );
+        submitted
     }
 
     fn present(&self, queue: vk::Queue, index: u32) -> i32 {
@@ -440,6 +465,14 @@ impl<const N: usize> Gpu<'_, N> {
 
     pub(super) fn image_index(&self) -> usize {
         self.chain.last
+    }
+
+    pub(super) fn image_count(&self) -> usize {
+        self.chain.frames.len()
+    }
+
+    pub(super) fn framebuffer_extent(&self) -> [u32; 2] {
+        [self.chain.extent.width, self.chain.extent.height]
     }
 
     pub(super) fn two_bit_alpha(&self) -> bool {

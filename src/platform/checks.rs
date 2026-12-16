@@ -7,6 +7,8 @@ thread_local! {
     #[cfg(feature = "vulkan")]
     static UPLOAD: Cell<usize> = const { Cell::new(0) };
     #[cfg(feature = "vulkan")]
+    static UPLOAD_COPIES: Cell<usize> = const { Cell::new(0) };
+    #[cfg(feature = "vulkan")]
     static ALLOCATED: Cell<usize> = const { Cell::new(0) };
     #[cfg(feature = "vulkan")]
     static REQUESTED: Cell<[u64; 16]> = const { Cell::new([0; 16]) };
@@ -43,11 +45,18 @@ pub(super) fn draw(vertices: usize) {
 #[cfg(feature = "vulkan")]
 pub(super) fn upload(vertices: usize) {
     UPLOAD.set(UPLOAD.get() + vertices * size_of::<Vertex>());
+    UPLOAD_COPIES.set(UPLOAD_COPIES.get() + 1);
 }
 
 #[cfg(feature = "vulkan")]
 pub(super) fn take_upload() -> usize {
+    UPLOAD_COPIES.take();
     UPLOAD.take()
+}
+
+#[cfg(feature = "vulkan")]
+pub(super) fn take_upload_stats() -> (usize, usize) {
+    (UPLOAD.take(), UPLOAD_COPIES.take())
 }
 
 #[cfg(feature = "vulkan")]
@@ -531,6 +540,8 @@ mod bindings;
 mod grid;
 #[cfg(feature = "mesh3d")]
 mod instances;
+#[cfg(feature = "vulkan")]
+pub(super) mod profile;
 
 #[cfg(feature = "vulkan")]
 #[test]
