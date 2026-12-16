@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo=${CARGO:-forge}
 metadata=$("$cargo" metadata --locked --no-deps --format-version 1)
+./tools/features-test.sh
 
 without() {
     jq -er -L tools 'include "features"; .packages[0] | without($ARGS.positional)' \
@@ -19,6 +20,7 @@ fi
 
 "$cargo" fmt --check
 ./tools/shaders.sh --check
+./tools/shaders-test.sh
 cpu=$(without window vulkan-probe)
 gl=$(without vulkan vulkan-probe)
 
@@ -38,4 +40,4 @@ check --all-features
 for mode in --no-default-features --all-features; do
     "$cargo" rustdoc --locked --lib "$mode" -- -D warnings -D missing-docs
 done
-"$cargo" package --offline --locked --all-features
+./tools/package-smoke.sh
