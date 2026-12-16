@@ -39,14 +39,18 @@ mod error;
 pub use error::Error;
 mod offscreen;
 pub use offscreen::{Offscreen, SurfaceMut};
+#[cfg(feature = "image")]
+mod image;
 #[cfg(feature = "textures")]
 mod texture;
 #[cfg(feature = "vector")]
 mod vector;
 #[cfg(feature = "textures")]
 pub use canvas::TextureCanvas;
+#[cfg(feature = "image")]
+pub use image::{Image, ImageRect};
 #[cfg(feature = "textures")]
-pub use texture::{Image, ImageRect, Texture, TexturedBatch, TexturedVertex};
+pub use texture::{Texture, TexturedBatch, TexturedVertex};
 #[cfg(all(
     any(target_os = "linux", target_os = "windows"),
     feature = "vector-font"
