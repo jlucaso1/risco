@@ -1556,6 +1556,38 @@ mod tests {
         }
     }
 
+    // A real cursor under a window manager legitimately delivers
+    // pointer motion beside the synthesized releases. Removing only
+    // motion keeps every other event exact in count and order, so a
+    // duplicate or missing button release still fails.
+    #[cfg(feature = "input")]
+    fn without_motion(events: &[InputEvent]) -> Vec<InputEvent> {
+        events
+            .iter()
+            .copied()
+            .filter(|event| !matches!(event, InputEvent::PointerMotion { .. }))
+            .collect()
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn without_motion_keeps_button_events_exact() {
+        let events = [
+            released(PointerButton::LEFT),
+            InputEvent::PointerMotion { position: [0., 0.] },
+            released(PointerButton::RIGHT),
+            released(PointerButton::RIGHT),
+        ];
+        assert_eq!(
+            without_motion(&events),
+            [
+                released(PointerButton::LEFT),
+                released(PointerButton::RIGHT),
+                released(PointerButton::RIGHT),
+            ]
+        );
+    }
+
     #[cfg(feature = "input")]
     #[test]
     #[ignore = "requires a window station (desktop or Wine on Xvfb)"]
@@ -1574,8 +1606,8 @@ mod tests {
             window.poll()?;
             let count = window.drain_input(&mut events);
             assert_eq!(
-                &events[..count],
-                &[
+                without_motion(&events[..count]),
+                [
                     released(PointerButton::LEFT),
                     released(PointerButton::RIGHT)
                 ],
@@ -1584,7 +1616,8 @@ mod tests {
             post(window.hwnd, WM_LBUTTONUP, 0, point as isize);
             post(window.hwnd, WM_RBUTTONUP, 0, point as isize);
             window.poll()?;
-            assert_eq!(window.drain_input(&mut events), 0);
+            let count = window.drain_input(&mut events);
+            assert!(without_motion(&events[..count]).is_empty());
             Ok(())
         })
     }
@@ -1608,8 +1641,8 @@ mod tests {
             window.poll()?;
             let count = window.drain_input(&mut events);
             assert_eq!(
-                &events[..count],
-                &[
+                without_motion(&events[..count]),
+                [
                     released(PointerButton::LEFT),
                     released(PointerButton::RIGHT)
                 ],
@@ -1619,7 +1652,8 @@ mod tests {
             assert!(unsafe { GetCapture() }.is_null(), "capture released");
             post(window.hwnd, WM_LBUTTONUP, 0, point as isize);
             window.poll()?;
-            assert_eq!(window.drain_input(&mut events), 0);
+            let count = window.drain_input(&mut events);
+            assert!(without_motion(&events[..count]).is_empty());
             Ok(())
         })
     }
@@ -1645,8 +1679,8 @@ mod tests {
             window.poll()?;
             let count = window.drain_input(&mut events);
             assert_eq!(
-                &events[..count],
-                &[released(PointerButton::LEFT)],
+                without_motion(&events[..count]),
+                [released(PointerButton::LEFT)],
                 "transfer releases the held button once"
             );
             assert_eq!(unsafe { GetCapture() }, private);
@@ -1655,7 +1689,8 @@ mod tests {
             // window's capture.
             post(window.hwnd, WM_LBUTTONUP, 0, point as isize);
             window.poll()?;
-            assert_eq!(window.drain_input(&mut events), 0);
+            let count = window.drain_input(&mut events);
+            assert!(without_motion(&events[..count]).is_empty());
             assert_eq!(unsafe { GetCapture() }, private);
             unsafe { ReleaseCapture() };
             Ok(())
