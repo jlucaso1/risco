@@ -224,6 +224,8 @@ unsafe extern "system" {
     fn LoadCursorW(instance: Hinstance, name: *const u16) -> *mut std::ffi::c_void;
     #[cfg(test)]
     fn PostMessageW(hwnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> i32;
+    #[cfg(all(test, feature = "input"))]
+    fn PostQuitMessage(exit_code: i32);
     fn PeekMessageW(
         msg: *mut Msg,
         hwnd: Hwnd,
@@ -571,6 +573,38 @@ impl Default for State {
             #[cfg(feature = "input")]
             input: RefCell::new(InputTracker::default()),
         }
+    }
+}
+
+impl State {
+    /// A fresh Escape press closes unless the caller disabled that
+    /// with the `input` feature. Without the feature there is no
+    /// policy to consult and Escape always closes, as before. The
+    /// queued key event is the caller's either way, and a close
+    /// already received is never undone here.
+    fn escape_pressed(&self) {
+        #[cfg(feature = "input")]
+        if !self.input.borrow().close_on_escape() {
+            return;
+        }
+        self.close.set(true);
+    }
+
+    /// One ordinary key press, fresh or repeated. Only a fresh
+    /// press fires the legacy Escape and Space actions, so holding
+    /// Escape across a policy change cannot close on a repeat.
+    /// System keys never reach this path: they keep forwarding to
+    /// the default procedure, which is what makes Alt+F4 close.
+    fn ordinary_key_down(&self, code: u32, repeat: bool) {
+        if !repeat {
+            match code {
+                1 => self.escape_pressed(),
+                57 => self.space.set(true),
+                _ => {}
+            }
+        }
+        #[cfg(feature = "input")]
+        self.key_down(code, repeat);
     }
 }
 
@@ -1155,6 +1189,13 @@ impl Connection {
     pub fn dropped_input(&self) -> u32 {
         self.state.input.borrow().dropped()
     }
+
+    /// Set whether a fresh Escape press dispatched after this call
+    /// closes the window. A close already received stands.
+    #[cfg(feature = "input")]
+    pub fn set_close_on_escape(&self, enabled: bool) {
+        self.state.input.borrow_mut().set_close_on_escape(enabled);
+    }
 }
 
 impl Drop for Connection {
@@ -1277,15 +1318,7 @@ unsafe extern "system" fn window_proc(
                 let scan = ((l_param >> 16) & 0xff) as u32;
                 let extended = l_param >> 24 & 1 != 0;
                 if let Some(code) = key_code(vk, scan, extended) {
-                    if !repeat {
-                        match code {
-                            1 => state.close.set(true),
-                            57 => state.space.set(true),
-                            _ => {}
-                        }
-                    }
-                    #[cfg(feature = "input")]
-                    state.key_down(code, repeat);
+                    state.ordinary_key_down(code, repeat);
                 }
                 0
             }
@@ -1480,6 +1513,126 @@ mod tests {
             &[InputEvent::Reset, InputEvent::KeyboardEnter]
         );
         assert!(state.input.borrow().held_keys().codes().is_empty());
+    }
+
+    #[cfg(feature = "input")]
+    fn drained(state: &State) -> Vec<InputEvent> {
+        let mut events = [InputEvent::Reset; 64];
+        let count = state.input.borrow_mut().drain_into(&mut events);
+        events[..count].to_vec()
+    }
+
+    #[cfg(feature = "input")]
+    fn escape_event(pressed: bool) -> InputEvent {
+        InputEvent::Key {
+            key: Key::ESCAPE,
+            pressed,
+        }
+    }
+
+    #[cfg(feature = "input")]
+    fn focused_state() -> State {
+        let state = State::default();
+        state.input.borrow_mut().seed_keyboard([]);
+        drained(&state);
+        state
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn disabled_escape_is_ordinary_and_repeat_is_suppressed() {
+        let state = focused_state();
+        state.input.borrow_mut().set_close_on_escape(false);
+        state.ordinary_key_down(1, false);
+        state.ordinary_key_down(1, true);
+        state.key_up(1);
+        assert!(!state.close.get());
+        assert_eq!(drained(&state), [escape_event(true), escape_event(false)]);
+        state.ordinary_key_down(57, false);
+        assert!(state.space.get());
+        assert!(!state.close.get());
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn toggling_escape_policy_while_held_never_closes_on_repeat() {
+        let state = focused_state();
+        state.input.borrow_mut().set_close_on_escape(false);
+        state.ordinary_key_down(1, false);
+        state.input.borrow_mut().set_close_on_escape(true);
+        state.ordinary_key_down(1, true);
+        state.key_up(1);
+        assert!(!state.close.get());
+        assert_eq!(drained(&state), [escape_event(true), escape_event(false)]);
+        // A fresh press under the enabled policy closes, and
+        // disabling afterwards does not cancel that close.
+        state.ordinary_key_down(1, false);
+        assert!(state.close.get());
+        state.input.borrow_mut().set_close_on_escape(false);
+        assert!(state.close.get());
+        state.key_up(1);
+        assert_eq!(drained(&state), [escape_event(true), escape_event(false)]);
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn held_escape_at_focus_never_closes_under_either_policy() {
+        for enabled in [true, false] {
+            let state = State::default();
+            state.input.borrow_mut().set_close_on_escape(enabled);
+            state.input.borrow_mut().seed_keyboard([Key::ESCAPE.0]);
+            assert!(!state.close.get(), "enabled={enabled}");
+            assert_eq!(
+                drained(&state),
+                [
+                    InputEvent::HeldKey { key: Key::ESCAPE },
+                    InputEvent::KeyboardEnter,
+                ],
+                "enabled={enabled}"
+            );
+            state.ordinary_key_down(1, true);
+            assert!(!state.close.get(), "enabled={enabled}");
+            assert!(drained(&state).is_empty(), "enabled={enabled}");
+            state.input.borrow_mut().lose_keyboard();
+            assert_eq!(
+                drained(&state),
+                [escape_event(false), InputEvent::KeyboardLeave],
+                "enabled={enabled}"
+            );
+        }
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn full_queue_escape_resets_and_only_closes_when_enabled() {
+        for enabled in [false, true] {
+            let state = focused_state();
+            state.input.borrow_mut().set_close_on_escape(enabled);
+            for _ in 0..super::super::input::INPUT_QUEUE_CAPACITY {
+                state.input.borrow_mut().queue(InputEvent::Key {
+                    key: Key::A,
+                    pressed: true,
+                });
+            }
+            state.ordinary_key_down(1, false);
+            assert_eq!(state.close.get(), enabled, "enabled={enabled}");
+            assert_eq!(drained(&state), [InputEvent::Reset], "enabled={enabled}");
+            assert_eq!(state.input.borrow().dropped(), 1, "enabled={enabled}");
+        }
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn escape_policy_is_per_window() {
+        let disabled = focused_state();
+        disabled.input.borrow_mut().set_close_on_escape(false);
+        let plain = focused_state();
+        disabled.ordinary_key_down(1, false);
+        plain.ordinary_key_down(1, false);
+        assert!(!disabled.close.get());
+        assert!(plain.close.get());
+        assert_eq!(drained(&disabled), [escape_event(true)]);
+        assert_eq!(drained(&plain), [escape_event(true)]);
     }
 
     #[cfg(feature = "input")]
@@ -2024,6 +2177,80 @@ mod tests {
                 "syskeyup releases left alt, got {:?}",
                 &events[..count]
             );
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    #[ignore = "requires a window station (desktop or Wine on Xvfb)"]
+    fn escape_policy_and_native_close_sources() -> DrawResult {
+        // Disabled Escape is ordinary input, Space still fires, a
+        // fresh press after re-enabling closes, and disabling after
+        // that close does not cancel it.
+        Connection::with_window(c"Escape audit", [320, 240], |window| {
+            let mut events = [InputEvent::PointerLeave; 64];
+            window.set_close_on_escape(false);
+            post(window.hwnd, WM_SETFOCUS, 0, 0);
+            window.poll()?;
+            window.drain_input(&mut events);
+            let escape_scan = (1usize << 16) as isize;
+            post(window.hwnd, WM_KEYDOWN, 0x1b, escape_scan);
+            assert!(matches!(window.poll()?, Event::Redraw { .. }));
+            let count = window.drain_input(&mut events);
+            assert!(events[..count].contains(&escape_event(true)));
+            post(window.hwnd, WM_KEYDOWN, 0x1b, escape_scan | (1 << 30));
+            assert_eq!(window.poll()?, Event::Idle);
+            assert_eq!(window.drain_input(&mut events), 0);
+            post(window.hwnd, WM_KEYUP, 0x1b, escape_scan);
+            assert!(matches!(window.poll()?, Event::Redraw { .. }));
+            let count = window.drain_input(&mut events);
+            assert!(events[..count].contains(&escape_event(false)));
+            post(window.hwnd, WM_KEYDOWN, 0x20, (57usize << 16) as isize);
+            assert!(matches!(
+                window.poll()?,
+                Event::Redraw {
+                    space_pressed: true,
+                    ..
+                }
+            ));
+            window.drain_input(&mut events);
+            post(window.hwnd, WM_KEYUP, 0x20, (57usize << 16) as isize);
+            window.poll()?;
+            window.drain_input(&mut events);
+            window.set_close_on_escape(true);
+            post(window.hwnd, WM_KEYDOWN, 0x1b, escape_scan);
+            assert_eq!(window.poll()?, Event::Close);
+            let count = window.drain_input(&mut events);
+            assert!(events[..count].contains(&escape_event(true)));
+            window.set_close_on_escape(false);
+            assert_eq!(window.poll()?, Event::Close);
+            Ok(())
+        })?;
+        // The close button path closes under the disabled policy.
+        Connection::with_window(c"Close audit", [320, 240], |window| {
+            window.set_close_on_escape(false);
+            post(window.hwnd, WM_CLOSE, 0, 0);
+            assert_eq!(window.poll()?, Event::Close);
+            Ok(())
+        })?;
+        // Alt+F4 forwards to the default procedure and closes
+        // under the disabled policy.
+        Connection::with_window(c"Alt F4 audit", [320, 240], |window| {
+            window.set_close_on_escape(false);
+            let f4 = ((0x3eusize << 16) | (1 << 29)) as isize;
+            post(window.hwnd, WM_SYSKEYDOWN, 0x73, f4);
+            assert_eq!(window.poll()?, Event::Close);
+            Ok(())
+        })?;
+        // WM_QUIT closes under the disabled policy. It is consumed
+        // by the drain, so no later window inherits it.
+        Connection::with_window(c"Quit audit", [320, 240], |window| {
+            window.set_close_on_escape(false);
+            // SAFETY: Posts WM_QUIT to this thread's queue, which
+            // this window's drain is about to consume.
+            unsafe { PostQuitMessage(0) };
+            assert_eq!(window.poll()?, Event::Close);
             Ok(())
         })
     }
