@@ -2790,6 +2790,30 @@ mod tests {
     }
 
     #[test]
+    fn subpixel_strips_match_direct_scan_at_every_phase() {
+        // Strips a tenth of a pixel wide cross most rows between
+        // centers, so the margin window proves those rows empty and
+        // the rest blend. Sweeping the phase in hundredths walks the
+        // interval across centers and ties on the stepped and
+        // uniform-span paths.
+        let colors: [Color; 3] = [[255, 0, 0, 200], [0, 255, 0, 200], [0, 0, 255, 200]];
+        for phase in 0..100 {
+            let offset = phase as f32 * 0.01 - 0.5;
+            let tri = [(offset, 0.), (256. + offset, 128.), (256.1 + offset, 128.)];
+            assert!(stepping_eligible(256, 128, &tri, &colors), "{tri:?}");
+            assert_stepped_matches_direct(256, 128, tri, colors);
+            assert_public_uniform_matches(
+                256,
+                128,
+                &[(
+                    [(offset, 0.), (256. + offset, 128.), (256.2 + offset, 128.)],
+                    [200, 90, 40, 255],
+                )],
+            );
+        }
+    }
+
+    #[test]
     fn thin_gradient_matches_direct_scan_on_diagonal_strips() {
         let colors: [Color; 3] = [[255, 17, 3, 200], [3, 249, 61, 170], [19, 23, 251, 90]];
         let cases = [
