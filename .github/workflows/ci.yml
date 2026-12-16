@@ -19,46 +19,12 @@ env:
   CARGO_TERM_COLOR: always
   # Forge's backend plugin links against one exact rustc, so both the
   # Forge release and its toolchain are pinned and part of every store
-  # cache key. The check job above stays on the crate's MSRV with plain
-  # Cargo; the forge job runs the same tools/ci.sh gates on the pinned
-  # toolchain through Forge.
+  # cache key. The crate's MSRV is that same toolchain, so every job
+  # runs through Forge and no plain-Cargo job is needed.
   FORGE_VERSION: v0.2.1
   FORGE_TOOLCHAIN: 1.100.1
 
 jobs:
-  check:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-26.04, windows-latest]
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-      - name: Read minimum Rust version
-        id: rust
-        run: |
-          cargo metadata --locked --no-deps --format-version 1 |
-            jq -er '.packages[0].rust_version | "version=\(.)"' >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ steps.rust.outputs.version }}
-          components: rustfmt, clippy
-      - name: Install native libraries and shader tools
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwayland-dev libvulkan-dev libfreetype-dev fonts-dejavu-core \
-            glslc spirv-tools
-      # Full gates run in the forge job on its pinned toolchain; this
-      # job only proves the MSRV from Cargo.toml still builds, lints
-      # and passes the CPU-safe tests, which Forge cannot serve.
-      - name: Run MSRV checks
-        run: CARGO=cargo RISCO_CI_MODE=msrv ./tools/ci.sh
-
   forge:
     strategy:
       fail-fast: false
