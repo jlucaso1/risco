@@ -21,6 +21,21 @@ pub(super) fn screen([w, h]: [i32; 2]) -> Matrix {
     ]
 }
 
+/// The flat screen matrix with every fragment at the far plane,
+/// ignoring vertex Z. X and Y match `screen` exactly, so coverage
+/// and interpolation match a flat draw pixel for pixel; only the
+/// depth differs. The depth sits one D16 step below the clear
+/// value: it passes where nothing wrote depth and fails behind
+/// any world fragment closer than the far plane.
+pub(super) fn backdrop([w, h]: [i32; 2]) -> Matrix {
+    [
+        [2. / w as f32, 0., 0., 0.],
+        [0., 2. / h as f32, 0., 0.],
+        [0., 0., 0., 0.],
+        [-1., -1., 65_534. / 65_535., 1.],
+    ]
+}
+
 #[cfg(feature = "mesh3d")]
 #[inline]
 pub(super) fn multiply(a: &Matrix, b: &Matrix) -> Matrix {
@@ -63,17 +78,25 @@ pub(super) fn projected(size: [i32; 2], view: &crate::Transform3D) -> Matrix {
 /// draws whose fragments all have alpha one: source-over with a
 /// source alpha of one writes the source color and alpha unchanged,
 /// so skipping the blend is pixel-identical and avoids the
-/// framebuffer read-modify-write.
+/// framebuffer read-modify-write. `Backdrop` keeps flat blending
+/// and tests depth at the far plane without writing it, so a
+/// background placed after opaque world layers only shades the
+/// pixels they left uncovered.
 #[derive(Clone, Copy, PartialEq)]
 enum State {
     Flat,
+    Backdrop,
     World,
     OpaqueWorld,
 }
 
 impl State {
-    fn world(self) -> bool {
+    fn depth_test(self) -> bool {
         self != State::Flat
+    }
+
+    fn depth_write(self) -> bool {
+        matches!(self, State::World | State::OpaqueWorld)
     }
 
     fn blend(self) -> bool {
@@ -88,6 +111,9 @@ pub(super) struct Pipelines {
     pub pass: vk::RenderPass,
     pub layout: vk::PipelineLayout,
     pub flat: vk::Pipeline,
+    // Built on first use, like the opaque variant, so scenes
+    // without a backdrop layer never pay for it.
+    pub backdrop: vk::Pipeline,
     pub world: vk::Pipeline,
     // Built on first use, like the instanced pipelines, so scenes
     // without an opaque world draw never pay for the variant.
@@ -190,6 +216,13 @@ impl Pipelines {
             )?;
         }
         Ok(pipelines)
+    }
+
+    pub(super) fn ensure_backdrop(&mut self) -> Result<vk::Pipeline> {
+        if self.backdrop.0.is_null() {
+            self.backdrop = self.scene_pipeline(State::Backdrop)?;
+        }
+        Ok(self.backdrop)
     }
 
     pub(super) fn ensure_world_opaque(&mut self) -> Result<vk::Pipeline> {
@@ -323,8 +356,8 @@ impl Pipelines {
             ..Default::default()
         };
         let depth = vk::PipelineDepthStencilStateCreateInfo {
-            depth_test_enable: state.world() as u32,
-            depth_write_enable: state.world() as u32,
+            depth_test_enable: state.depth_test() as u32,
+            depth_write_enable: state.depth_write() as u32,
             depth_compare_op: vk::COMPARE_OP_LESS,
             ..Default::default()
         };
@@ -383,6 +416,9 @@ impl Drop for Pipelines {
             }
             if !self.world_opaque.0.is_null() {
                 vk::destroy_pipeline(self.device, self.world_opaque, null());
+            }
+            if !self.backdrop.0.is_null() {
+                vk::destroy_pipeline(self.device, self.backdrop, null());
             }
             vk::destroy_pipeline(self.device, self.world, null());
             vk::destroy_pipeline(self.device, self.flat, null());

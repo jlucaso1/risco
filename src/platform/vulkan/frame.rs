@@ -11,12 +11,22 @@ use crate::TexturedVertex;
 use crate::{Batch, Color, Composition, Error, Layer, Vertex};
 use std::{mem::MaybeUninit, num::NonZeroUsize, ptr::null};
 
+/// Which matrix and depth state a plain layer records with. Part
+/// of the draw key because switching a slot between spaces changes
+/// the pipeline and push constants without changing any count.
+#[derive(PartialEq, Clone, Copy)]
+enum Space {
+    Flat,
+    Backdrop,
+    World,
+}
+
 #[derive(PartialEq, Clone, Copy)]
 struct DrawKey<const N: usize> {
     counts: [u32; N],
     #[cfg(feature = "mesh3d")]
     instance_counts: [u32; N],
-    world: [bool; N],
+    space: [Space; N],
     // The layer draws only alpha-255 vertices, so its recording
     // binds the blend-disabled world pipeline. Part of the key
     // because an in-place alpha edit changes the pipeline without
@@ -160,7 +170,7 @@ fn opaque(vertices: &[Vertex]) -> bool {
 }
 
 /// Whether the layer's draw is proven opaque. Only world draws are
-/// checked: flat layers keep blending, and a textured draw's texel
+/// checked: flat and backdrop layers keep blending, and a textured draw's texel
 /// alpha is unknown, so neither is ever proven opaque. A batch is
 /// scanned on every prepare because appends and in-place edits can
 /// change any alpha between frames; the scan reads one byte per
@@ -187,12 +197,12 @@ struct Upload {
 }
 
 /// Which pipeline and matrix the recording currently holds bound.
-/// Plain layers select between the flat and world matrices. Custom
+/// Plain layers select between the flat, backdrop and world matrices. Custom
 /// layers push a different matrix on every draw, so consecutive
 /// draws on the same pipeline only push constants, never rebind.
 #[derive(Clone, Copy, PartialEq)]
 enum Cached {
-    Plain(vk::Pipeline, bool),
+    Plain(vk::Pipeline, Space),
     #[cfg(feature = "mesh3d")]
     Custom(vk::Pipeline),
     #[cfg(feature = "mesh3d")]
@@ -202,6 +212,7 @@ enum Cached {
 struct Binder {
     cmd: vk::CommandBuffer,
     flat: Matrix,
+    backdrop: Matrix,
     world: Matrix,
     buffer: vk::Buffer,
     #[cfg(feature = "mesh3d")]
@@ -210,10 +221,11 @@ struct Binder {
 }
 
 impl Binder {
-    fn new(cmd: vk::CommandBuffer, flat: Matrix, world: Matrix) -> Self {
+    fn new(cmd: vk::CommandBuffer, flat: Matrix, backdrop: Matrix, world: Matrix) -> Self {
         Self {
             cmd,
             flat,
+            backdrop,
             world,
             buffer: Default::default(),
             #[cfg(feature = "mesh3d")]
@@ -264,17 +276,21 @@ impl Binder {
         &mut self,
         pipeline: vk::Pipeline,
         layout: vk::PipelineLayout,
-        world_space: bool,
+        space: Space,
         buffer: vk::Buffer,
     ) {
         self.bind_buffer(buffer);
-        if self.bound == Some(Cached::Plain(pipeline, world_space)) {
+        if self.bound == Some(Cached::Plain(pipeline, space)) {
             return;
         }
         self.bind_pipeline(pipeline);
-        let matrix = if world_space { &self.world } else { &self.flat };
+        let matrix = match space {
+            Space::Flat => &self.flat,
+            Space::Backdrop => &self.backdrop,
+            Space::World => &self.world,
+        };
         self.push(layout, matrix);
-        self.bound = Some(Cached::Plain(pipeline, world_space));
+        self.bound = Some(Cached::Plain(pipeline, space));
     }
 
     #[cfg(feature = "mesh3d")]
@@ -878,13 +894,14 @@ impl<const N: usize> Frame<N> {
             counts: counts.map(|n| n as u32),
             #[cfg(feature = "mesh3d")]
             instance_counts,
-            world: scene.layers.map(|l| match l {
-                Layer::World(_) => true,
+            space: scene.layers.map(|l| match l {
+                Layer::Backdrop(_) => Space::Backdrop,
+                Layer::World(_) => Space::World,
                 #[cfg(feature = "mesh3d")]
-                Layer::WorldView(_, _) => true,
+                Layer::WorldView(_, _) | Layer::IndexedWorld(..) => Space::World,
                 #[cfg(feature = "textures")]
-                Layer::TexturedWorld(_) => true,
-                _ => false,
+                Layer::TexturedWorld(_) => Space::World,
+                _ => Space::Flat,
             }),
             opaque: scene.layers.map(|layer| layer_opaque(&layer)),
             clear: scene.clear,
@@ -918,6 +935,14 @@ impl<const N: usize> Frame<N> {
         let need_world_opaque = key.opaque.iter().any(|&opaque| opaque);
         if need_world_opaque {
             pipes.ensure_world_opaque()?;
+        }
+        if key
+            .space
+            .iter()
+            .zip(&key.counts)
+            .any(|(&space, &count)| space == Space::Backdrop && count != 0)
+        {
+            pipes.ensure_backdrop()?;
         }
         let record_needed = self.recorded != Some(key);
         // Only pushed matrices are baked into commands. Instanced draws
@@ -994,6 +1019,7 @@ impl<const N: usize> Frame<N> {
         let cmd = self.command;
         let size = [extent.width as i32, extent.height as i32];
         let flat = pipeline::screen(size);
+        let backdrop = pipeline::backdrop(size);
         let world = pipeline::perspective(size, scene.camera);
         unsafe {
             check(vk::begin_command_buffer(cmd, &Default::default()))?;
@@ -1016,7 +1042,7 @@ impl<const N: usize> Frame<N> {
             vk::cmd_set_viewport(cmd, 0, 1, &viewport);
             vk::cmd_set_scissor(cmd, 0, 1, &scissor);
             // Flat and world pipelines share their vertex buffer.
-            let mut binder = Binder::new(cmd, flat, world);
+            let mut binder = Binder::new(cmd, flat, backdrop, world);
             #[cfg(feature = "mesh3d")]
             let mut bound_index = vk::Buffer::default();
             let mut first = 0;
@@ -1032,7 +1058,7 @@ impl<const N: usize> Frame<N> {
                     let tex_count = key.tex_counts[i];
                     if tex_count != 0 {
                         let batch = scene.layers[i].textured().ok_or(Error::InvalidTexture)?;
-                        let pipeline = if key.world[i] {
+                        let pipeline = if key.space[i] == Space::World {
                             pipes.tex_world
                         } else {
                             pipes.tex_flat
@@ -1040,7 +1066,7 @@ impl<const N: usize> Frame<N> {
                         binder.plain(
                             pipeline,
                             pipes.tex_layout,
-                            key.world[i],
+                            key.space[i],
                             self.tex_upload.handle,
                         );
                         for chunk in batch.chunks() {
@@ -1153,10 +1179,12 @@ impl<const N: usize> Frame<N> {
                 }
                 let pipeline = if key.opaque[i] {
                     pipes.world_opaque
-                } else if key.world[i] {
-                    pipes.world
                 } else {
-                    pipes.flat
+                    match key.space[i] {
+                        Space::Flat => pipes.flat,
+                        Space::Backdrop => pipes.backdrop,
+                        Space::World => pipes.world,
+                    }
                 };
                 #[cfg(feature = "mesh3d")]
                 let custom = match scene.layers[i] {
@@ -1167,10 +1195,10 @@ impl<const N: usize> Frame<N> {
                 if let Some(matrix) = &custom {
                     binder.custom(pipeline, pipes.layout, matrix, self.upload.handle);
                 } else {
-                    binder.plain(pipeline, pipes.layout, key.world[i], self.upload.handle);
+                    binder.plain(pipeline, pipes.layout, key.space[i], self.upload.handle);
                 }
                 #[cfg(not(feature = "mesh3d"))]
-                binder.plain(pipeline, pipes.layout, key.world[i], self.upload.handle);
+                binder.plain(pipeline, pipes.layout, key.space[i], self.upload.handle);
                 #[cfg(test)]
                 crate::platform::checks::draw(count as usize);
                 vk::cmd_draw(cmd, count, 1, first, 0);
