@@ -4,10 +4,8 @@ use super::input::{
     HeldCodes, INPUT_QUEUE_CAPACITY, InputEvent, InputQueue, Key, PointerAxis, PointerButton,
 };
 use crate::{DrawResult, Error};
-#[cfg(feature = "input")]
-use std::cell::RefCell;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::{CStr, c_char, c_long, c_void},
     os::fd::{FromRawFd, OwnedFd},
     ptr::{null, null_mut},
@@ -93,6 +91,7 @@ unsafe extern "C" {
     static wl_surface_interface: Interface;
     static wl_callback_interface: Interface;
     static wl_seat_interface: Interface;
+    static wl_output_interface: Interface;
     #[cfg(feature = "input")]
     static wl_pointer_interface: Interface;
     static wl_keyboard_interface: Interface;
@@ -101,6 +100,7 @@ unsafe extern "C" {
     fn wl_display_roundtrip(display: Ptr) -> i32;
     fn wl_display_dispatch(display: Ptr) -> i32;
     fn wl_proxy_destroy(proxy: Ptr);
+    fn wl_proxy_get_version(proxy: Ptr) -> u32;
     fn wl_proxy_add_dispatcher(proxy: Ptr, cb: Dispatch, state: *const c_void, data: Ptr) -> i32;
     fn wl_proxy_marshal_flags(
         proxy: Ptr,
@@ -223,6 +223,59 @@ impl Default for Scale120 {
     }
 }
 
+/// Compositors from version 3 to 5 can set a buffer scale but send no
+/// preferred scale event. Without fractional globals they fall back to
+/// the scale of the output under the surface.
+fn output_fallback_needed(compositor_version: u32, fractional_ready: bool) -> bool {
+    (3..6).contains(&compositor_version) && !fractional_ready
+}
+
+const MAX_OUTPUTS: usize = 8;
+
+#[derive(Clone, Copy, Default)]
+struct OutputSlot {
+    present: bool,
+    proxy: Ptr,
+    name: u32,
+    version: u32,
+    scale: i32,
+}
+
+#[derive(Default)]
+struct Outputs {
+    slots: [OutputSlot; MAX_OUTPUTS],
+    entered: [u8; MAX_OUTPUTS],
+    entered_len: usize,
+}
+
+impl Outputs {
+    fn effective_scale(&self) -> Option<i32> {
+        self.entered
+            .get(..self.entered_len)
+            .and_then(|entered| entered.last())
+            .map(|&idx| self.slots[idx as usize].scale.max(1))
+    }
+
+    fn enter(&mut self, idx: usize) {
+        self.leave(idx);
+        // Removing any previous entry guarantees a free slot.
+        self.entered[self.entered_len] = idx as u8;
+        self.entered_len += 1;
+    }
+
+    fn leave(&mut self, idx: usize) {
+        let Some(position) = self.entered[..self.entered_len]
+            .iter()
+            .position(|&entered| entered as usize == idx)
+        else {
+            return;
+        };
+        self.entered
+            .copy_within(position + 1..self.entered_len, position);
+        self.entered_len -= 1;
+    }
+}
+
 #[derive(Default)]
 struct State {
     registry: Cell<Ptr>,
@@ -248,6 +301,9 @@ struct State {
     pixels: Cell<[i32; 2]>,
     scale120: Cell<Scale120>,
     fractional_active: Cell<bool>,
+    outputs: RefCell<Outputs>,
+    output_fallback: Cell<bool>,
+    output_decided: Cell<bool>,
     ready: Cell<bool>,
     close: Cell<bool>,
     space: Cell<bool>,
@@ -366,6 +422,143 @@ impl State {
             return false;
         }
         self.set_scale120(scale120 as u64)
+    }
+
+    /// Record one output global without binding it yet. Returns the
+    /// slot index when the caller must bind it now, which is only the
+    /// case after the fallback decision. Before the decision the
+    /// caller binds recorded outputs, and after a negative decision
+    /// outputs stay unbound for the life of the connection.
+    fn note_output(&self, name: u32, version: u32) -> Option<usize> {
+        if self.output_decided.get() && !self.output_fallback.get() {
+            return None;
+        }
+        let (idx, bind_now) = {
+            let mut outputs = self.outputs.borrow_mut();
+            if outputs
+                .slots
+                .iter()
+                .any(|slot| slot.present && slot.name == name)
+            {
+                return None;
+            }
+            let idx = outputs.slots.iter().position(|slot| !slot.present)?;
+            outputs.slots[idx] = OutputSlot {
+                present: true,
+                proxy: null_mut(),
+                name,
+                version,
+                scale: 1,
+            };
+            (idx, self.output_fallback.get())
+        };
+        bind_now.then_some(idx)
+    }
+
+    fn pending_output(&self, idx: usize) -> Option<(u32, u32)> {
+        let slot = self.outputs.borrow().slots[idx];
+        (slot.present && slot.proxy.is_null()).then_some((slot.name, slot.version))
+    }
+
+    // SAFETY: The proxy must be newly bound on this connection, or null
+    // on a failed bind. State outlives every attached dispatcher.
+    unsafe fn watch_output(&self, idx: usize, proxy: Ptr) {
+        self.outputs.borrow_mut().slots[idx].proxy = proxy;
+        if proxy.is_null()
+            || unsafe {
+                wl_proxy_add_dispatcher(proxy, event, std::ptr::from_ref(self).cast(), null_mut())
+            } != 0
+        {
+            self.failed.set(true);
+        }
+    }
+
+    fn output_index(&self, proxy: Ptr) -> Option<usize> {
+        if proxy.is_null() {
+            return None;
+        }
+        self.outputs
+            .borrow()
+            .slots
+            .iter()
+            .position(|slot| slot.present && !slot.proxy.is_null() && slot.proxy == proxy)
+    }
+
+    /// Apply one legacy output scale factor. Returns the factor when
+    /// the caller must send `wl_surface.set_buffer_scale`.
+    fn apply_output_scale(&self, factor: i32) -> Option<i32> {
+        if factor <= 0 || !self.output_fallback.get() || self.fractional_active.get() {
+            return None;
+        }
+        self.set_scale120(factor as u64 * 120).then_some(factor)
+    }
+
+    fn output_enter(&self, proxy: Ptr) -> Option<i32> {
+        if !self.output_fallback.get() {
+            return None;
+        }
+        let effective = {
+            let idx = self.output_index(proxy)?;
+            let mut outputs = self.outputs.borrow_mut();
+            outputs.enter(idx);
+            outputs.effective_scale()?
+        };
+        self.apply_output_scale(effective)
+    }
+
+    fn output_leave(&self, proxy: Ptr) -> Option<i32> {
+        if !self.output_fallback.get() {
+            return None;
+        }
+        let effective = {
+            let idx = self.output_index(proxy)?;
+            let mut outputs = self.outputs.borrow_mut();
+            outputs.leave(idx);
+            outputs.effective_scale()
+        };
+        effective.and_then(|factor| self.apply_output_scale(factor))
+    }
+
+    fn output_scale_changed(&self, idx: usize, factor: i32) -> Option<i32> {
+        if !self.output_fallback.get() || factor <= 0 {
+            return None;
+        }
+        let effective = {
+            let mut outputs = self.outputs.borrow_mut();
+            let slot = outputs.slots.get_mut(idx)?;
+            if !slot.present {
+                return None;
+            }
+            slot.scale = factor;
+            let is_effective =
+                outputs.entered_len > 0 && outputs.entered[outputs.entered_len - 1] as usize == idx;
+            is_effective.then_some(factor)
+        };
+        effective.and_then(|factor| self.apply_output_scale(factor))
+    }
+
+    /// Forget one output global. Returns its proxy for the caller to
+    /// destroy, and a scale factor when the replacement output under
+    /// the surface changes the effective scale.
+    fn remove_output(&self, name: u32) -> (Option<Ptr>, Option<i32>) {
+        let (proxy, effective) = {
+            let mut outputs = self.outputs.borrow_mut();
+            let Some(idx) = outputs
+                .slots
+                .iter()
+                .position(|slot| slot.present && slot.name == name)
+            else {
+                return (None, None);
+            };
+            let slot = std::mem::take(&mut outputs.slots[idx]);
+            outputs.leave(idx);
+            (
+                (!slot.proxy.is_null()).then_some(slot.proxy),
+                outputs.effective_scale(),
+            )
+        };
+        let factor = effective.and_then(|factor| self.apply_output_scale(factor));
+        (proxy, factor)
     }
 
     #[cfg(feature = "input")]
@@ -669,6 +862,55 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
     }
 }
 
+/// Send one pending `wl_surface.set_buffer_scale` request, opcode 8
+/// since compositor version 3.
+///
+/// # Safety
+/// `s` must own a live surface proxy on this connection, or no surface.
+unsafe fn marshal_buffer_scale(s: &State, factor: i32) {
+    if s.compositor_version.get() >= 3 && !s.surface.get().is_null() {
+        // SAFETY: The surface proxy belongs to this connection.
+        unsafe {
+            wl_proxy_marshal_flags(
+                s.surface.get(),
+                8,
+                null(),
+                s.compositor_version.get(),
+                0,
+                factor,
+            )
+        };
+    }
+}
+
+/// Bind one recorded output global that has no proxy yet.
+///
+/// # Safety
+/// `registry` must be this connection's `wl_registry` proxy, and `idx`
+/// must name a slot in `s.outputs`.
+unsafe fn bind_pending_output(s: &State, registry: Ptr, idx: usize) {
+    let Some((name, version)) = s.pending_output(idx) else {
+        return;
+    };
+    let bind_version = version.clamp(1, 4);
+    // SAFETY: The registry proxy belongs to this connection, and the
+    // output interface descriptor is immutable static data.
+    let proxy = unsafe {
+        wl_proxy_marshal_flags(
+            registry,
+            0,
+            &wl_output_interface,
+            bind_version,
+            0,
+            name,
+            wl_output_interface.name,
+            bind_version,
+            null_mut::<c_void>(),
+        )
+    };
+    unsafe { s.watch_output(idx, proxy) };
+}
+
 // SAFETY: Every dispatcher belongs to this connection on the calling thread.
 // The shared State outlives the proxies. Opcodes and argument layouts follow
 // the bound interface versions, checked against the installed headers.
@@ -692,14 +934,33 @@ unsafe extern "C" fn event(
             }
             return 0;
         }
+        // wl_output.scale is opcode 3. Frame callbacks and input events
+        // need no output lookup.
+        if op == 3
+            && s.output_fallback.get()
+            && let Some(idx) = s.output_index(object)
+        {
+            if let Some(factor) = s.output_scale_changed(idx, (*args).int) {
+                marshal_buffer_scale(s, factor);
+            }
+            return 0;
+        }
         if !s.surface.get().is_null() && object == s.surface.get() {
-            // wl_surface events since v6 carry the preferred scale at
-            // opcode 2. Enter and leave at opcodes 0 and 1 need no state.
-            if op == 2
+            // Enter and leave at opcodes 0 and 1 drive the legacy
+            // output fallback. Since version 6 the preferred scale
+            // arrives at opcode 2 instead.
+            if op == 0 {
+                if let Some(factor) = s.output_enter((*args).object) {
+                    marshal_buffer_scale(s, factor);
+                }
+            } else if op == 1 {
+                if let Some(factor) = s.output_leave((*args).object) {
+                    marshal_buffer_scale(s, factor);
+                }
+            } else if op == 2
                 && let Some(factor) = s.preferred_buffer_scale((*args).int)
-                && s.compositor_version.get() >= 3
             {
-                wl_proxy_marshal_flags(object, 8, null(), s.compositor_version.get(), 0, factor);
+                marshal_buffer_scale(s, factor);
             }
             return 0;
         }
@@ -723,14 +984,34 @@ unsafe extern "C" fn event(
                         }
                     }
                 }
+                let (proxy, factor) = s.remove_output((*args).uint);
+                if let Some(proxy) = proxy {
+                    let version = wl_proxy_get_version(proxy);
+                    if version >= 3 {
+                        // wl_output.release with WL_MARSHAL_FLAG_DESTROY.
+                        wl_proxy_marshal_flags(proxy, 0, null(), version, 1);
+                    } else {
+                        wl_proxy_destroy(proxy);
+                    }
+                }
+                if let Some(factor) = factor {
+                    marshal_buffer_scale(s, factor);
+                }
             } else if op == 0 {
                 let name = CStr::from_ptr((*args.add(1)).string);
                 #[cfg(feature = "input")]
                 let is_seat = name.to_bytes() == b"wl_seat";
                 let is_compositor = name.to_bytes() == b"wl_compositor";
-                // The compositor binds at most v6, which adds the surface
-                // preferred scale events. Older compositors keep the v1
-                // behavior of a scale fixed at 1.
+                if name.to_bytes() == b"wl_output" {
+                    // Outputs bind only when the legacy fallback is
+                    // needed. Recording them here lets the decision
+                    // after the roundtrip bind each pending output,
+                    // and later outputs bind at once when it is active.
+                    if let Some(idx) = s.note_output((*args).uint, (*args.add(2)).uint) {
+                        bind_pending_output(s, object, idx);
+                    }
+                    return 0;
+                }
                 let advertised = (*args.add(2)).uint;
                 let (slot, api, bind_version) = match name.to_bytes() {
                     b"wl_compositor" => (
@@ -860,6 +1141,22 @@ impl Connection {
                 || s.wm.get().is_null()
             {
                 return Err(Error::MissingProtocol);
+            }
+            // Compositors from version 3 to 5 send no preferred scale
+            // and may offer no fractional scaling. Bind the recorded
+            // outputs only for that case, before the surface exists
+            // to enter one of them.
+            let fractional_ready =
+                !s.fractional_manager.get().is_null() && !s.viewporter.get().is_null();
+            s.output_decided.set(true);
+            if output_fallback_needed(s.compositor_version.get(), fractional_ready) {
+                s.output_fallback.set(true);
+                for idx in 0..MAX_OUTPUTS {
+                    bind_pending_output(s, s.registry.get(), idx);
+                }
+                if s.failed.get() {
+                    return Err(Error::MissingProtocol);
+                }
             }
             this.surface = wl_proxy_marshal_flags(
                 s.compositor.get(),
@@ -1049,6 +1346,11 @@ impl Drop for Connection {
     fn drop(&mut self) {
         let s = &self.state;
         unsafe {
+            for slot in &s.outputs.borrow().slots {
+                if !slot.proxy.is_null() {
+                    wl_proxy_destroy(slot.proxy);
+                }
+            }
             for proxy in [
                 s.callback.get(),
                 s.top.get(),
@@ -1803,5 +2105,152 @@ mod tests {
                 position: [302., 152.]
             }]
         );
+    }
+
+    #[test]
+    fn legacy_fallback_decision_covers_only_v3_to_v5_without_fractional() {
+        assert!(!output_fallback_needed(1, false));
+        assert!(!output_fallback_needed(2, false));
+        assert!(output_fallback_needed(3, false));
+        assert!(output_fallback_needed(4, false));
+        assert!(output_fallback_needed(5, false));
+        assert!(!output_fallback_needed(6, false));
+        assert!(!output_fallback_needed(5, true));
+        assert!(!output_fallback_needed(6, true));
+    }
+
+    fn bound_output(s: &State, name: u32, scale: i32, offset: usize) -> (usize, Ptr) {
+        s.output_fallback.set(true);
+        let idx = s.note_output(name, 4).expect("output slot recorded");
+        let proxy = fake(s, offset);
+        let mut outputs = s.outputs.borrow_mut();
+        outputs.slots[idx].proxy = proxy;
+        outputs.slots[idx].scale = scale;
+        (idx, proxy)
+    }
+
+    #[test]
+    fn outputs_record_pending_until_the_fallback_decision() {
+        let s = State::default();
+        // Before the decision the global is only recorded. The caller
+        // binds it later if the fallback turns out to be needed.
+        assert_eq!(s.note_output(7, 4), None);
+        assert_eq!(s.pending_output(0), Some((7, 4)));
+        assert_eq!(s.note_output(7, 4), None);
+        // After a negative decision later outputs are never recorded.
+        s.output_decided.set(true);
+        assert_eq!(s.note_output(8, 4), None);
+        assert_eq!(
+            s.outputs
+                .borrow()
+                .slots
+                .iter()
+                .filter(|slot| slot.present)
+                .count(),
+            1
+        );
+        // With the fallback active a late output binds at once, and a
+        // duplicate announcement of the same name does not rebind.
+        let active = State::default();
+        active.output_fallback.set(true);
+        active.output_decided.set(true);
+        assert_eq!(active.note_output(9, 4), Some(0));
+        assert_eq!(active.note_output(9, 4), None);
+        // The table is bounded. A ninth output has nowhere to go.
+        for name in 10..10 + MAX_OUTPUTS as u32 {
+            active.note_output(name, 4);
+        }
+        assert_eq!(active.note_output(99, 4), None);
+    }
+
+    #[test]
+    fn output_enter_leave_and_scale_follow_the_last_entered_output() {
+        let s = scaled_state();
+        let (ia, pa) = bound_output(&s, 11, 2, 8);
+        let (ib, pb) = bound_output(&s, 12, 3, 16);
+        assert_eq!(s.output_enter(pa), Some(2));
+        assert_eq!(s.pixels.get(), [400, 200]);
+        assert!(s.dirty.get());
+        s.dirty.set(false);
+        assert_eq!(s.output_enter(pb), Some(3));
+        assert_eq!(s.pixels.get(), [600, 300]);
+        // A scale change on the output under the surface applies. One
+        // on another output is only stored.
+        assert_eq!(s.output_scale_changed(ib, 2), Some(2));
+        assert_eq!(s.pixels.get(), [400, 200]);
+        assert_eq!(s.output_scale_changed(ia, 4), None);
+        assert_eq!(s.pixels.get(), [400, 200]);
+        // Leaving falls back to the previous entered output. Leaving
+        // the last one keeps the current scale instead of resetting.
+        assert_eq!(s.output_leave(pb), Some(4));
+        assert_eq!(s.pixels.get(), [800, 400]);
+        s.dirty.set(false);
+        assert_eq!(s.output_leave(pa), None);
+        assert_eq!(s.pixels.get(), [800, 400]);
+        assert!(!s.dirty.get());
+        assert_eq!(s.output_enter(pa), None);
+    }
+
+    #[test]
+    fn output_removal_returns_the_proxy_and_restores_the_previous_output() {
+        let s = scaled_state();
+        let (_ia, pa) = bound_output(&s, 21, 2, 8);
+        let (_ib, pb) = bound_output(&s, 22, 5, 16);
+        assert_eq!(s.output_enter(pa), Some(2));
+        assert_eq!(s.output_enter(pb), Some(5));
+        assert_eq!(s.remove_output(22), (Some(pb), Some(2)));
+        assert_eq!(s.pixels.get(), [400, 200]);
+        assert_eq!(s.remove_output(99), (None, None));
+        assert_eq!(s.remove_output(21), (Some(pa), None));
+        assert_eq!(s.pixels.get(), [400, 200]);
+        assert_eq!(s.output_index(pa), None);
+    }
+
+    #[test]
+    fn output_fallback_stays_off_without_the_decision_or_with_fractional() {
+        let s = scaled_state();
+        let (_ia, pa) = bound_output(&s, 31, 2, 8);
+        s.output_fallback.set(false);
+        assert_eq!(s.output_enter(pa), None);
+        assert_eq!(s.scale120.get().0, 120);
+        s.output_fallback.set(true);
+        s.fractional_active.set(true);
+        assert_eq!(s.output_enter(pa), None);
+        assert_eq!(s.scale120.get().0, 120);
+    }
+
+    #[test]
+    fn output_scale_event_routes_through_the_dispatcher() {
+        let s = scaled_state();
+        s.compositor_version.set(5);
+        let (idx, pa) = bound_output(&s, 41, 2, 8);
+        assert_eq!(s.output_enter(pa), Some(2));
+        s.dirty.set(false);
+        let args = [Argument { int: 3 }];
+        // SAFETY: This mirrors wl_output.scale with factor 3. The
+        // surface slot is null, so no buffer scale request is sent to
+        // a fake proxy. Enter already applied the change path.
+        unsafe { send(&s, pa, 3, &args) };
+        assert_eq!(idx, s.output_index(pa).expect("bound output"));
+        assert_eq!(s.pixels.get(), [600, 300]);
+        assert!(s.dirty.get());
+    }
+
+    #[test]
+    fn surface_enter_applies_the_output_scale() {
+        let s = scaled_state();
+        let surface = fake(&s, 32);
+        s.surface.set(surface);
+        let (_idx, pa) = bound_output(&s, 51, 2, 40);
+        // wl_surface.enter carries the output as its only argument.
+        let args = [Argument { object: pa }];
+        // SAFETY: This mirrors wl_surface.enter. The compositor
+        // version is still 0, so no request goes to the fake surface.
+        unsafe { send(&s, surface, 0, &args) };
+        assert_eq!(s.pixels.get(), [400, 200]);
+        let args = [Argument { object: pa }];
+        // SAFETY: This mirrors wl_surface.leave for the same output.
+        unsafe { send(&s, surface, 1, &args) };
+        assert_eq!(s.pixels.get(), [400, 200]);
     }
 }

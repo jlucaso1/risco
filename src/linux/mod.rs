@@ -105,7 +105,9 @@ impl Window<'_> {
 
     /// Buffer pixels per logical unit, as preferred by the compositor.
     /// This is 1.0 on 1x displays, with v1 compositors and until the
-    /// first preferred scale arrives.
+    /// first preferred scale arrives. On compositors from version 3
+    /// to 5 without fractional scaling, the scale follows the output
+    /// under the surface instead.
     pub fn buffer_scale(&self) -> f32 {
         self.0.buffer_scale()
     }
