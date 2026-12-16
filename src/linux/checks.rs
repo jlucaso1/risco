@@ -16,16 +16,22 @@ thread_local! {
     #[cfg(feature = "vulkan")]
     static MEASURING: Cell<bool> = const { Cell::new(false) };
     #[cfg(feature = "textures")]
-    static TEXTURE_UPLOADS: Cell<usize> = const { Cell::new(0) };
+    static TEXTURE_UPLOADS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
 #[cfg(feature = "textures")]
-pub(super) fn texture_upload() {
-    TEXTURE_UPLOADS.set(TEXTURE_UPLOADS.get() + 1);
+pub(super) fn texture_upload(bytes: usize) {
+    let (count, total) = TEXTURE_UPLOADS.get();
+    TEXTURE_UPLOADS.set((count + 1, total + bytes));
 }
 
 #[cfg(feature = "textures")]
 pub(super) fn take_texture_uploads() -> usize {
+    TEXTURE_UPLOADS.take().0
+}
+
+#[cfg(feature = "textures")]
+pub(super) fn take_texture_upload_stats() -> (usize, usize) {
     TEXTURE_UPLOADS.take()
 }
 

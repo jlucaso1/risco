@@ -176,7 +176,10 @@ impl<const N: usize> Renderer<'_, N> {
 
     /// Re-upload an image into its texture when its revision changed since
     /// the last upload. An unchanged revision is a no-op and allocates
-    /// nothing. The image must be the one the texture was created from.
+    /// nothing. Edits made through `Image::write_rect` or `Image::edit_rect`
+    /// upload only their bounding rectangle when this texture's history
+    /// still covers them, and the whole image otherwise. The image must be
+    /// the one the texture was created from.
     #[cfg(feature = "textures")]
     pub fn update_texture(&mut self, texture: crate::Texture, image: &crate::Image) -> DrawResult {
         self.check()?;

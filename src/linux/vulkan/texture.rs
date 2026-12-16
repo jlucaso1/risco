@@ -3,7 +3,12 @@ use super::{
     ffi as vk,
     memory::{self, Buffer},
 };
-use crate::{Composition, DrawResult, Error, Image, Layer, Texture};
+use crate::{Composition, DrawResult, Error, Image, ImageRect, Layer, Texture};
+
+// Retained staging never grows past this. Bigger uploads use a one-off
+// buffer, so a single large image cannot pin a large staging allocation
+// for the life of the renderer.
+const MAX_STAGING: usize = 4 * 1024 * 1024;
 use std::ptr::null;
 
 #[derive(Default)]
@@ -61,6 +66,9 @@ impl Drop for VkSlot {
 pub(super) struct TextureStore {
     slots: Vec<VkSlot>,
     handles: Handles,
+    // Reusable host-visible copy source. It drops with the store, before
+    // the device in `Gpu`, and only grows up to MAX_STAGING bytes.
+    staging: Buffer,
     session: u64,
     max_dimension: u32,
 }
@@ -138,6 +146,7 @@ impl TextureStore {
         Ok(Self {
             slots: Vec::new(),
             handles,
+            staging: Buffer::default(),
             session: crate::texture::next_id()?,
             max_dimension: ctx.max_image_dimension_2d(),
         })
@@ -262,25 +271,65 @@ impl TextureStore {
     }
 
     fn upload(
-        &self,
+        &mut self,
         ctx: &Context,
         image: vk::Image,
-        width: u32,
-        height: u32,
-        pixels: &[u8],
+        source: &Image,
+        rect: ImageRect,
         fresh: bool,
     ) -> Result<()> {
+        let bytes = (rect.width as usize)
+            .checked_mul(rect.height as usize)
+            .and_then(|texels| texels.checked_mul(4))
+            .ok_or(Error::InvalidImage)?;
+        let offset_x = i32::try_from(rect.x).map_err(|_| Error::InvalidImage)?;
+        let offset_y = i32::try_from(rect.y).map_err(|_| Error::InvalidImage)?;
         #[cfg(test)]
-        crate::linux::checks::texture_upload();
+        crate::linux::checks::texture_upload(bytes);
         let device = ctx.device;
-        let staging = Buffer::new(ctx, pixels.len(), vk::BUFFER_USAGE_TRANSFER_SRC_BIT)?;
-        // SAFETY: The staging allocation is host visible and exactly
-        // pixels.len() bytes of mapped storage. copy_nonoverlapping
-        // initializes it without forming a reference to uninitialized
-        // bytes. It lives until the fence wait below, and fresh images
-        // cannot be bound by any submission yet.
+        let mut temp = Buffer::default();
+        if bytes > self.staging.bytes {
+            // Creation uploads never pin the retained buffer. A texture
+            // that is created once and never updated leaves staging empty,
+            // and only updates grow it, up to MAX_STAGING.
+            if !fresh && bytes <= MAX_STAGING {
+                self.staging = Buffer::new(ctx, bytes, vk::BUFFER_USAGE_TRANSFER_SRC_BIT)?;
+            } else {
+                temp = Buffer::new(ctx, bytes, vk::BUFFER_USAGE_TRANSFER_SRC_BIT)?;
+            }
+        }
+        let staging = if temp.data.is_null() {
+            &self.staging
+        } else {
+            &temp
+        };
+        // SAFETY: The staging allocation is host visible with capacity at
+        // least `bytes` of mapped storage. Each row copy initializes its
+        // slice of that storage from the validated source rows without
+        // forming a reference to uninitialized bytes. Both staging forms
+        // live until the fence wait below, and fresh images cannot be bound
+        // by any submission yet.
         unsafe {
-            std::ptr::copy_nonoverlapping(pixels.as_ptr(), staging.data, pixels.len());
+            let row_bytes = rect.width as usize * 4;
+            let stride = source.width() as usize * 4;
+            if rect.x == 0 && rect.width == source.width() {
+                // Full-width rows are contiguous in the source, so one
+                // copy replaces the per-row loop.
+                let src = source.pixels().as_ptr().add(rect.y as usize * stride);
+                std::ptr::copy_nonoverlapping(src, staging.data, bytes);
+            } else {
+                for row in 0..rect.height as usize {
+                    let src = source
+                        .pixels()
+                        .as_ptr()
+                        .add(((rect.y as usize + row) * stride) + rect.x as usize * 4);
+                    std::ptr::copy_nonoverlapping(
+                        src,
+                        staging.data.add(row * row_bytes),
+                        row_bytes,
+                    );
+                }
+            }
         }
         let alloc = vk::CommandBufferAllocateInfo {
             command_pool: self.handles.upload_pool,
@@ -326,10 +375,14 @@ impl TextureStore {
                 layer_count: 1,
                 ..Default::default()
             },
-            image_offset: Default::default(),
+            image_offset: vk::Offset3D {
+                x: offset_x,
+                y: offset_y,
+                z: 0,
+            },
             image_extent: vk::Extent3D {
-                width,
-                height,
+                width: rect.width,
+                height: rect.height,
                 depth: 1,
             },
         };
@@ -436,14 +489,10 @@ impl<const N: usize> super::Gpu<'_, N> {
                 .map_err(|_| Error::OutOfMemory)?;
         }
         let mut slot = self.textures.create_slot(&self.ctx, image)?;
-        self.textures.upload(
-            &self.ctx,
-            slot.image,
-            slot.width,
-            slot.height,
-            image.pixels(),
-            true,
-        )?;
+        let full = ImageRect::new(0, 0, slot.width, slot.height);
+        let slot_image = slot.image;
+        self.textures
+            .upload(&self.ctx, slot_image, image, full, true)?;
         let index = match reuse {
             Some(index) => {
                 slot.generation = self.textures.slots[index].generation + 1;
@@ -467,28 +516,30 @@ impl<const N: usize> super::Gpu<'_, N> {
         if let Some(error) = self.fail_next.take() {
             return Err(error);
         }
-        let (image_handle, width, height) = {
+        let (image_handle, revision) = {
             let slot = self.textures.slot(texture)?;
             if slot.image_id != image.id() {
                 return Err(Error::InvalidImage);
             }
-            if slot.revision == image.revision() && image.revision() != u64::MAX {
-                return Ok(());
-            }
-            (slot.image, slot.width, slot.height)
+            (slot.image, slot.revision)
         };
         // The opening barrier orders the copy after fragment reads from
         // earlier submissions on this queue. Its fence protects staging.
-        self.textures.upload(
-            &self.ctx,
-            image_handle,
-            width,
-            height,
-            image.pixels(),
-            false,
-        )?;
+        let rect = match image.upload_plan(revision) {
+            crate::texture::UploadPlan::Unchanged => return Ok(()),
+            crate::texture::UploadPlan::Partial(rect) => rect,
+            crate::texture::UploadPlan::Full => ImageRect::new(0, 0, image.width(), image.height()),
+        };
+        self.textures
+            .upload(&self.ctx, image_handle, image, rect, false)?;
         self.textures.slots[texture.slot() as usize].revision = image.revision();
         Ok(())
+    }
+
+    // Resident retained staging bytes. Creation leaves this at zero.
+    #[cfg(test)]
+    pub(crate) fn texture_staging_bytes(&self) -> usize {
+        self.textures.staging.bytes
     }
 
     pub(crate) fn destroy_texture(&mut self, texture: Texture) -> DrawResult {

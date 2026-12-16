@@ -1,5 +1,40 @@
 use super::{Connection, DrawResult, Gpu};
+#[cfg(feature = "textures")]
+use crate::Texture;
 use crate::linux::Event;
+
+#[cfg(feature = "textures")]
+fn render_texture(gpu: &mut Gpu, window: &Connection, texture: Texture) -> DrawResult<Vec<u8>> {
+    use crate::{Composition, Layer, Rect, TexturedBatch};
+    let mut batch = TexturedBatch::default();
+    batch.draw_image(texture, Rect::new(32., 16., 128., 128.), [255; 4])?;
+    let plan = Composition {
+        clear: [0, 0, 0, 255],
+        camera: crate::Camera::default(),
+        layers: [Layer::TexturedFlat(&batch), Layer::Empty, Layer::Empty],
+    };
+    window.request_frame()?;
+    let pixels = gpu.render_pixels(&plan)?;
+    assert!(matches!(window.wait()?, Event::Redraw { .. }));
+    Ok(pixels)
+}
+
+#[cfg(feature = "textures")]
+fn texel(pixels: &[u8], window: &Connection, x: usize, y: usize) -> [u8; 3] {
+    let [w, h] = window.size();
+    let sx = 32 + x * 16 + 8;
+    let sy = 16 + y * 16 + 8;
+    let index = ((h as usize - 1 - sy) * w as usize + sx) * 4;
+    [pixels[index], pixels[index + 1], pixels[index + 2]]
+}
+
+#[cfg(feature = "textures")]
+fn close_texel(got: [u8; 3], want: [u8; 3]) -> bool {
+    // Pixel centers sit half a pixel off each texel center, so linear
+    // filtering blends a few percent of the neighboring texel. A2
+    // swapchain formats quantize further. Stale texels differ by far more.
+    got.iter().zip(want).all(|(&a, b)| a.abs_diff(b) <= 20)
+}
 
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
@@ -471,6 +506,122 @@ fn clipped_image_samples_the_same_texels_after_rotation() -> DrawResult {
             );
         }
         assert!(matches!(window.wait()?, Event::Redraw { .. }));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn partial_texture_updates_upload_only_the_dirty_rect() -> DrawResult {
+    use crate::{Image, ImageRect};
+    Connection::with_window(c"Risco partial texture test", [320, 240], |window| {
+        let mut gpu = Gpu::open(window)?;
+        let mut pixels = Vec::with_capacity(8 * 8 * 4);
+        for y in 0..8u8 {
+            for x in 0..8u8 {
+                pixels.extend_from_slice(&[x * 30, y * 30, 90, 255]);
+            }
+        }
+        let mut image = Image::new(8, 8, &pixels)?;
+        let tex_a = gpu.create_texture(&image)?;
+        assert_eq!(super::take_texture_upload_stats(), (1, 256));
+        #[cfg(feature = "vulkan")]
+        assert_eq!(
+            gpu.texture_staging_bytes(),
+            0,
+            "creation must not pin retained staging"
+        );
+        let base = |x: u8, y: u8| [x * 30, y * 30, 90];
+
+        image.write_rect(ImageRect::new(2, 2, 2, 2), &[255, 0, 0, 255].repeat(4))?;
+        gpu.update_texture(tex_a, &image)?;
+        assert_eq!(super::take_texture_upload_stats(), (1, 16));
+        #[cfg(feature = "vulkan")]
+        assert_eq!(gpu.texture_staging_bytes(), 16);
+        gpu.update_texture(tex_a, &image)?;
+        assert_eq!(super::take_texture_upload_stats(), (0, 0));
+        let shown = render_texture(&mut gpu, window, tex_a)?;
+        assert!(close_texel(texel(&shown, window, 2, 2), [255, 0, 0]));
+        assert!(close_texel(texel(&shown, window, 3, 3), [255, 0, 0]));
+        assert!(close_texel(texel(&shown, window, 0, 0), base(0, 0)));
+        assert!(close_texel(texel(&shown, window, 7, 7), base(7, 7)));
+
+        image.edit_rect(ImageRect::new(6, 0, 1, 2), |row| {
+            for px in row.as_chunks_mut::<4>().0 {
+                *px = [0, 255, 0, 255];
+            }
+        })?;
+        gpu.update_texture(tex_a, &image)?;
+        assert_eq!(super::take_texture_upload_stats(), (1, 8));
+        let shown = render_texture(&mut gpu, window, tex_a)?;
+        assert!(close_texel(texel(&shown, window, 6, 0), [0, 255, 0]));
+        assert!(close_texel(texel(&shown, window, 6, 1), [0, 255, 0]));
+        assert!(close_texel(texel(&shown, window, 6, 2), base(6, 2)));
+        assert!(close_texel(texel(&shown, window, 2, 2), [255, 0, 0]));
+
+        // A second texture created now shares the current revision. Both
+        // textures then miss the same two edits and each uploads their
+        // bounding rect of 6 by 3 texels.
+        let tex_b = gpu.create_texture(&image)?;
+        assert_eq!(super::take_texture_upload_stats(), (1, 256));
+        #[cfg(feature = "vulkan")]
+        assert_eq!(
+            gpu.texture_staging_bytes(),
+            16,
+            "creation reuses or bypasses staging without growing it"
+        );
+        image.write_rect(ImageRect::new(0, 7, 2, 1), &[0, 0, 255, 255].repeat(2))?;
+        image.write_rect(ImageRect::new(5, 5, 1, 1), &[255, 255, 0, 255])?;
+        gpu.update_texture(tex_a, &image)?;
+        assert_eq!(super::take_texture_upload_stats(), (1, 72));
+        gpu.update_texture(tex_b, &image)?;
+        assert_eq!(super::take_texture_upload_stats(), (1, 72));
+        let shown = render_texture(&mut gpu, window, tex_b)?;
+        assert!(close_texel(texel(&shown, window, 0, 7), [0, 0, 255]));
+        assert!(close_texel(texel(&shown, window, 5, 5), [255, 255, 0]));
+        assert!(close_texel(texel(&shown, window, 2, 2), [255, 0, 0]));
+        assert!(close_texel(texel(&shown, window, 6, 0), [0, 255, 0]));
+
+        // Three more edits push the oldest retained rects out. Both
+        // textures missed dropped history, so each falls back to a full
+        // upload instead of reading back stale texels.
+        image.write_rect(ImageRect::new(0, 0, 1, 1), &[255; 4])?;
+        image.write_rect(ImageRect::new(7, 7, 1, 1), &[255, 0, 255, 255])?;
+        image.write_rect(ImageRect::new(3, 3, 1, 1), &[0, 255, 255, 255])?;
+        gpu.update_texture(tex_a, &image)?;
+        assert_eq!(super::take_texture_upload_stats(), (1, 256));
+        gpu.update_texture(tex_b, &image)?;
+        assert_eq!(super::take_texture_upload_stats(), (1, 256));
+        let shown = render_texture(&mut gpu, window, tex_a)?;
+        assert!(close_texel(texel(&shown, window, 0, 0), [255, 255, 255]));
+        assert!(close_texel(texel(&shown, window, 7, 7), [255, 0, 255]));
+        assert!(close_texel(texel(&shown, window, 3, 3), [0, 255, 255]));
+        assert!(close_texel(texel(&shown, window, 2, 2), [255, 0, 0]));
+
+        #[cfg(feature = "vulkan")]
+        let requested_before: u64 = super::requested_by_heap().iter().sum();
+        image.write_rect(ImageRect::new(1, 5, 2, 1), &[9, 9, 9, 255].repeat(2))?;
+        gpu.update_texture(tex_a, &image)?;
+        assert_eq!(super::take_texture_upload_stats(), (1, 8));
+        #[cfg(feature = "vulkan")]
+        assert_eq!(
+            super::requested_by_heap().iter().sum::<u64>(),
+            requested_before,
+            "a partial upload inside retained staging must not allocate"
+        );
+        let shown = render_texture(&mut gpu, window, tex_a)?;
+        assert!(close_texel(texel(&shown, window, 1, 5), [9, 9, 9]));
+        assert!(close_texel(texel(&shown, window, 0, 5), base(0, 5)));
+
+        // Whole-image mutation still uploads in full and reaches tex_b,
+        // which missed every edit since its last update.
+        for px in image.pixels_mut().as_chunks_mut::<4>().0 {
+            *px = [10, 20, 30, 255];
+        }
+        gpu.update_texture(tex_b, &image)?;
+        assert_eq!(super::take_texture_upload_stats(), (1, 256));
+        let shown = render_texture(&mut gpu, window, tex_b)?;
+        assert!(close_texel(texel(&shown, window, 4, 4), [10, 20, 30]));
         Ok(())
     })
 }

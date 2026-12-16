@@ -328,6 +328,9 @@ fn crop(batch: &mut risco::TexturedBatch, image: risco::Texture) -> risco::DrawR
 }
 ```
 
+For a smaller upload, edit one rectangle. `image.write_rect(ImageRect::new(x, y, width, height), pixels)` copies tight RGBA rows into the image and `image.edit_rect(rect, |row| ...)` runs the closure once per row with that row's slice. Both methods validate the rectangle and the byte count before changing any pixel, and both return `Error::InvalidImage` on bad input. The image keeps the last two edited rectangles. `update_texture` then uploads the smallest rectangle covering every edit since that texture's last upload, which is a different rectangle for each texture of the same image. A texture that missed more edits than the history holds takes a full upload. Editing through `pixels_mut()` counts as the whole image.
+Vulkan retains up to 4 MiB of staging storage for updates. Creating a static texture leaves this buffer unchanged.
+
 ## Compare CPU rotation
 
 ```sh

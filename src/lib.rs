@@ -40,7 +40,7 @@ mod vector;
 #[cfg(feature = "textures")]
 pub use canvas::TextureCanvas;
 #[cfg(feature = "textures")]
-pub use texture::{Image, Texture, TexturedBatch, TexturedVertex};
+pub use texture::{Image, ImageRect, Texture, TexturedBatch, TexturedVertex};
 #[cfg(all(target_os = "linux", feature = "vector-font"))]
 mod vector_font;
 #[cfg(all(target_os = "linux", feature = "vector-font"))]

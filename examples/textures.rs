@@ -1,5 +1,6 @@
 use risco::{
-    Batch, Camera, Composition, DrawResult, Event, Image, Layer, Rect, TexturedBatch, with_window,
+    Batch, Camera, Composition, DrawResult, Event, Image, ImageRect, Layer, Rect, TexturedBatch,
+    with_window,
 };
 
 fn checker() -> DrawResult<Image> {
@@ -32,9 +33,13 @@ fn main() -> DrawResult {
             let [w, h] = size.map(|n| n as f32);
             if space_pressed {
                 inverted = !inverted;
-                for texel in image.pixels_mut().as_chunks_mut::<4>().0 {
-                    *texel = [255 - texel[0], 255 - texel[1], 255 - texel[2], texel[3]];
-                }
+                // Only the top-left quadrant changes, so the update uploads
+                // that 4 by 4 rectangle instead of the whole 8 by 8 image.
+                image.edit_rect(ImageRect::new(0, 0, 4, 4), |row| {
+                    for texel in row.as_chunks_mut::<4>().0 {
+                        *texel = [255 - texel[0], 255 - texel[1], 255 - texel[2], texel[3]];
+                    }
+                })?;
                 renderer.update_texture(texture, &image)?;
             }
             textured.clear();

@@ -1,7 +1,7 @@
 use super::wayland::{Connection, Ptr};
 use crate::{Batch, Composition, DrawResult, Error, Layer, Vertex};
 #[cfg(feature = "textures")]
-use crate::{Image, Texture, TexturedBatch, TexturedVertex};
+use crate::{Image, ImageRect, Texture, TexturedBatch, TexturedVertex, texture::UploadPlan};
 use std::{
     cell::Cell,
     ffi::{CStr, c_void},
@@ -80,6 +80,18 @@ unsafe extern "C" {
         pixels: *const c_void,
     );
     #[cfg(feature = "textures")]
+    fn glTexSubImage2D(
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        kind: u32,
+        pixels: *const c_void,
+    );
+    #[cfg(feature = "textures")]
     fn glTexParameteri(target: u32, name: u32, param: i32);
     #[cfg(feature = "textures")]
     fn glPixelStorei(name: u32, param: i32);
@@ -143,6 +155,8 @@ const LINEAR_FILTER: i32 = 0x2601;
 const CLAMP_TO_EDGE: i32 = 0x812f;
 #[cfg(feature = "textures")]
 const UNPACK_ALIGNMENT: u32 = 0x0cf5;
+#[cfg(feature = "textures")]
+const UNPACK_ROW_LENGTH: u32 = 0x0cf2;
 #[cfg(feature = "textures")]
 const MAX_TEXTURE_SIZE: u32 = 0x0d33;
 
@@ -507,15 +521,27 @@ impl<'a> Gpu<'a> {
 
     #[cfg(feature = "textures")]
     pub(super) fn update_texture(&mut self, texture: Texture, image: &Image) -> DrawResult {
-        let slot = self.slot_ref(texture)?;
-        if slot.image_id != image.id() {
-            return Err(Error::InvalidImage);
+        let (name, revision) = {
+            let slot = self.slot_ref(texture)?;
+            if slot.image_id != image.id() {
+                return Err(Error::InvalidImage);
+            }
+            (slot.name, slot.revision)
+        };
+        // The plan is decided before touching the context, so an unchanged
+        // texture stays a no-op even when the context is lost.
+        let plan = image.upload_plan(revision);
+        match plan {
+            UploadPlan::Unchanged => return Ok(()),
+            UploadPlan::Partial(rect) => {
+                self.make_current()?;
+                upload_partial(name, image, rect)?;
+            }
+            UploadPlan::Full => {
+                self.make_current()?;
+                upload_texture(name, image)?;
+            }
         }
-        if slot.revision == image.revision() && image.revision() != u64::MAX {
-            return Ok(());
-        }
-        self.make_current()?;
-        upload_texture(slot.name, image)?;
         self.textures[texture.slot() as usize].revision = image.revision();
         Ok(())
     }
@@ -628,9 +654,44 @@ fn upload_texture(name: u32, image: &Image) -> DrawResult {
 }
 
 #[cfg(feature = "textures")]
+fn upload_partial(name: u32, image: &Image, rect: ImageRect) -> DrawResult {
+    #[cfg(test)]
+    super::checks::texture_upload(rect.width as usize * rect.height as usize * 4);
+    let offset = ((rect.y as usize * image.width() as usize) + rect.x as usize) * 4;
+    // SAFETY: The context is current and the image bytes stay valid through
+    // glTexSubImage2D. The rect was validated against the image size, its
+    // dimensions fit i32 because create_texture checked them against
+    // MAX_TEXTURE_SIZE, and UNPACK_ROW_LENGTH gives the source row stride.
+    // Row length resets to zero before any later upload can observe it.
+    unsafe {
+        glBindTexture(TEXTURE_2D, name);
+        glPixelStorei(UNPACK_ALIGNMENT, 1);
+        glPixelStorei(UNPACK_ROW_LENGTH, image.width() as i32);
+        glTexSubImage2D(
+            TEXTURE_2D,
+            0,
+            rect.x as i32,
+            rect.y as i32,
+            rect.width as i32,
+            rect.height as i32,
+            RGBA,
+            UNSIGNED_BYTE,
+            image.pixels().as_ptr().add(offset).cast(),
+        );
+        glPixelStorei(UNPACK_ROW_LENGTH, 0);
+        let gl_error = glGetError();
+        glBindTexture(TEXTURE_2D, 0);
+        if gl_error != 0 {
+            return Err(gl_failure(gl_error));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "textures")]
 unsafe fn upload(image: &Image) {
     #[cfg(test)]
-    super::checks::texture_upload();
+    super::checks::texture_upload(image.pixels().len());
     // SAFETY: Image guarantees width * height * 4 bytes, nonzero dimensions.
     // Row zero is uploaded first, so v=0 samples the top image row on both
     // backends. Tight rows need alignment 1, set by the caller.
@@ -639,7 +700,7 @@ unsafe fn upload(image: &Image) {
             TEXTURE_2D,
             0,
             RGBA8,
-            i32::try_from(image.width()).unwrap_or(i32::MAX),
+            image.width() as i32,
             i32::try_from(image.height()).unwrap_or(i32::MAX),
             0,
             RGBA,
