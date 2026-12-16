@@ -59,7 +59,7 @@ The checked-in SPIR-V files let ordinary builds run without a shader compiler. A
 
 ## Compact example builds
 
-On Linux x86-64 with glibc, the optional [compact build](tools/compact.sh) keeps debug information in separate files. It needs Forge with the `nightly-2026-11-13` backend, the matching `rust-src` component and `llvm-objcopy`. The first build recompiles the standard library. The regular release build keeps its existing toolchain and settings.
+On Linux x86-64 with glibc, the optional [compact build](tools/compact.sh) keeps debug information in separate files. It needs Forge with the `nightly-2026-11-13` backend, the matching `rust-src` component, `jq`, `llvm-objcopy` and the [native development libraries](#test). The first build recompiles the standard library. The regular release build keeps its existing toolchain and settings.
 
 ```sh
 ./tools/compact.sh
@@ -67,6 +67,8 @@ On Linux x86-64 with glibc, the optional [compact build](tools/compact.sh) keeps
 ./tools/compact.sh vulkan
 ./target/compact/vulkan/prism
 ```
+
+The script discovers executable examples through Cargo metadata, including targets under `bench/`. It enables each example's required features and selects the requested backend for windowed applications. OpenGL builds go to `target/compact/` and Vulkan builds to `target/compact/vulkan/`. The standalone `vulkan` diagnostic is named `vulkan-probe` in both directories so its name stays distinct from the directory.
 
 Ship the executable and archive its matching `.debug` file. The compact build prints addresses in panic backtraces. For source locations, put the matching file beside the executable and open the executable and core dump in GDB. Keep both files from the same build, since rebuilding can change addresses.
 
