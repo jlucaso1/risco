@@ -461,34 +461,17 @@ This optional executable needs the system Vulkan loader. It samples memory befor
 
 ## Test
 
-[CI](.github/workflows/ci.yml) uses Rust 1.95.0 and Ubuntu 26.04. The graphics tests link `wl_display_dispatch_timeout`, which Ubuntu 26.04 provides through Wayland 1.24. Install `libwayland-dev`, `libegl-dev`, `libopengl-dev` and `libvulkan-dev` for the graphics builds. The `vector-font` feature also needs `libfreetype-dev`. CPU-only builds need none of them. CI installs `fonts-dejavu-core`. Local tests that load fonts skip when no supported system font is present. Run the package check from a clean checkout.
+[CI](.github/workflows/ci.yml) reads the minimum Rust version from `Cargo.toml` and checks Ubuntu 26.04 and Windows. The graphics tests link `wl_display_dispatch_timeout`, which Ubuntu 26.04 provides through Wayland 1.24. Install `libwayland-dev`, `libegl-dev`, `libopengl-dev` and `libvulkan-dev` for the graphics builds. The `vector-font` feature also needs `libfreetype-dev`. CPU-only builds need none of them. CI installs `fonts-dejavu-core`. Local tests that load fonts skip when no supported system font is present. Run the package check from a clean checkout.
 
 Run `./tools/shaders.sh --check` with `glslc` and `spirv-tools` to validate both the checked-in shaders and a fresh compilation. This leaves the working tree unchanged.
 
-Run the same checks locally with Forge.
+Run the same checks locally with Forge, Bash and jq.
 
 ```sh
-forge fmt --check
-forge clippy --locked --all-targets --no-default-features -- -D warnings
-forge clippy --locked --all-targets -- -D warnings
-forge clippy --locked --all-targets --features input,text,vector,vector-font,mesh3d -- -D warnings
-forge clippy --locked --all-targets --features vulkan -- -D warnings
-forge clippy --locked --all-targets --all-features -- -D warnings
-forge test --locked --release --all-targets --no-default-features
-forge test --locked --release --all-targets
-forge test --locked --release --all-targets --features vulkan
-forge test --locked --release --all-targets --no-default-features --features text,vector,mesh3d
-forge test --locked --release --all-targets --features input,text,vector,vector-font,mesh3d
-forge test --locked --release --all-targets --all-features
-forge build --locked --release --no-default-features --features vulkan-probe --example vulkan
-forge test --locked --doc --no-default-features
-forge test --locked --doc
-forge test --locked --doc --all-features
-forge test --locked --doc --features vulkan
-forge rustdoc --locked --lib --no-default-features -- -D warnings -D missing-docs
-forge rustdoc --locked --lib --all-features -- -D warnings -D missing-docs
-forge package --offline --locked --all-features
+./tools/ci.sh
 ```
+
+The script reads the Cargo feature graph. Linux checks the bare library, CPU features, default and extended OpenGL, Vulkan and all features. Windows runs tests without Vulkan and FreeType DLLs and builds all targets with every feature. Cargo discovers examples through `--all-targets`. Declare their `required-features` in `Cargo.toml`. If a new feature needs a separate native runtime, update the exclusions in the script.
 
 The window builds use this guide for doctests. Window examples compile with `no_run`. Run the GPU and instruction checks below separately on a machine with the required hardware.
 
@@ -527,7 +510,8 @@ Run the GPU tests in a Wayland session on Linux. They cover the callback loop an
 ```sh
 forge test --locked --release --lib -- --ignored --test-threads=1
 forge test --locked --release --lib --features vulkan -- --ignored --test-threads=1
-forge test --locked --release --lib --features input,text,vector,vector-font,mesh3d platform::checks -- --ignored --test-threads=1
+gl=$(forge metadata --locked --no-deps --format-version 1 | jq -r -L tools 'include "features"; .packages[0] | without(["vulkan","vulkan-probe"])')
+forge test --locked --release --lib --features "$gl" platform::checks -- --ignored --test-threads=1
 forge test --locked --release --lib --all-features platform::checks -- --ignored --test-threads=1
 ```
 

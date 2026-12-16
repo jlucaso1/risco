@@ -14,17 +14,8 @@ mkdir -p "$out"
 stage=$(mktemp -d "$out/.compact.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 
-# Sunward enables the window indirectly through input. Follow the feature graph
-# so CPU examples and the standalone probe stay independent of the renderer.
 forge metadata --locked --no-deps --format-version 1 |
-    jq -er --arg backend "$backend" '
-        .packages[] | .features as $graph | .targets[]
-        | select(.kind == ["example"] and .crate_types == ["bin"])
-        | (."required-features" // []) as $required
-        | ([$required[] | recurse($graph[.][]?)] | index("window")) as $window
-        | (if $backend == "vulkan" and $window then $required + ["vulkan"] else $required end) as $enabled
-        | [.name, ($enabled | join(","))] | @tsv
-    ' |
+    jq -er -L tools --arg backend "$backend" 'include "features"; .packages[] | examples($backend) | @tsv' |
 while IFS=$'\t' read -r example features; do
     forge +nightly-2026-11-13 rustc --locked --release --no-llvm-fallback \
         --target "$target" --no-default-features --features "$features" --example "$example" \
