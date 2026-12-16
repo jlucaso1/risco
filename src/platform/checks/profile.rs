@@ -216,16 +216,20 @@ fn record_frame(
     bucket.draw_calls += draws.0;
     bucket.draw_vertices += draws.1;
     let binds = BINDS.take();
-    for index in 0..3 {
-        bucket.binds[index] += binds[index];
+    for (dst, src) in bucket.binds.iter_mut().zip(binds) {
+        *dst += src;
     }
     let (upload_bytes, upload_copies) = take_upload_stats();
     bucket.upload_bytes += upload_bytes;
     bucket.upload_copies += upload_copies;
     bucket.allocated += ALLOCATED.take();
     let heap_now = requested_by_heap();
-    for index in 0..16 {
-        bucket.heap_delta[index] += heap_now[index].saturating_sub(heap_prev[index]);
+    for (dst, (&now, &prev)) in bucket
+        .heap_delta
+        .iter_mut()
+        .zip(heap_now.iter().zip(heap_prev.iter()))
+    {
+        *dst += now.saturating_sub(prev);
     }
     *heap_prev = heap_now;
     FrameMeters {
