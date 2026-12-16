@@ -22,6 +22,8 @@ pub(super) fn allocate(
             requirements.memory_type_bits & (1 << i) != 0 && t.property_flags & flags == flags
         })
         .ok_or(Error::UnsupportedMemory)?;
+    #[cfg(test)]
+    crate::linux::checks::requested(requirements.size, types[index].heap_index);
     let info = vk::MemoryAllocateInfo {
         allocation_size: requirements.size,
         memory_type_index: index as u32,

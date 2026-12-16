@@ -94,6 +94,12 @@ pub const ACCESS_TRANSFER_WRITE_BIT: u32 = 4096;
 pub const ACCESS_HOST_READ_BIT: u32 = 8192;
 #[cfg(test)]
 pub const PIPELINE_STAGE_HOST_BIT: u32 = 16384;
+#[cfg(test)]
+pub const PIPELINE_STAGE_TOP_OF_PIPE_BIT: u32 = 1;
+#[cfg(test)]
+pub const QUERY_TYPE_TIMESTAMP: u32 = 2;
+#[cfg(test)]
+pub const QUERY_RESULT_64_BIT: u32 = 1;
 pub const SHADER_STAGE_VERTEX_BIT: u32 = 1;
 pub const SHADER_STAGE_FRAGMENT_BIT: u32 = 16;
 pub const PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: u32 = 3;
@@ -190,6 +196,8 @@ handles!(
 );
 #[cfg(feature = "textures")]
 handles!(DescriptorPool, DescriptorSet, Sampler);
+#[cfg(test)]
+handles!(QueryPool);
 info! { InstanceCreateInfo, size = 64, align = 8, s_type = 1;
     flags: u32,
     p_application_info: *const ApplicationInfo,
@@ -910,6 +918,30 @@ info! { SamplerCreateInfo, size = 80, align = 8, s_type = 31;
     unnormalized_coordinates: u32,
 }
 
+#[cfg(test)]
+info! { QueryPoolCreateInfo, size = 32, align = 8, s_type = 11;
+    flags: u32,
+    query_type: u32,
+    query_count: u32,
+    pipeline_statistics: u32,
+}
+
+#[cfg(test)]
+info! { PhysicalDeviceMemoryProperties2, size = 536, align = 8, s_type = 1000059006;
+    memory_properties: PhysicalDeviceMemoryProperties,
+}
+
+#[cfg(test)]
+info! { PhysicalDeviceMemoryBudgetPropertiesEXT, size = 272, align = 8, s_type = 1000237000;
+    heap_budget: [u64; 16],
+    heap_usage: [u64; 16],
+}
+
+// Offset of timestampPeriod in VkPhysicalDeviceLimits in vulkan_core.h.
+// Layout assertions in device.rs keep the surrounding struct honest.
+#[cfg(test)]
+pub const TIMESTAMP_PERIOD_OFFSET: usize = 424;
+
 #[link(name = "vulkan")]
 unsafe extern "C" {
     #[link_name = "vkCreateInstance"]
@@ -1382,4 +1414,60 @@ unsafe extern "C" {
         command_buffer_count: u32,
         p_command_buffers: *const CommandBuffer,
     );
+    #[cfg(test)]
+    #[link_name = "vkCreateQueryPool"]
+    pub fn create_query_pool(
+        device: Device,
+        p_create_info: *const QueryPoolCreateInfo,
+        p_allocator: *const c_void,
+        p_query_pool: *mut QueryPool,
+    ) -> i32;
+    #[cfg(test)]
+    #[link_name = "vkDestroyQueryPool"]
+    pub fn destroy_query_pool(device: Device, query_pool: QueryPool, p_allocator: *const c_void);
+    #[cfg(test)]
+    #[link_name = "vkGetQueryPoolResults"]
+    pub fn get_query_pool_results(
+        device: Device,
+        query_pool: QueryPool,
+        first_query: u32,
+        query_count: u32,
+        data_size: usize,
+        p_data: *mut c_void,
+        stride: u64,
+        flags: u32,
+    ) -> i32;
+    #[cfg(test)]
+    #[link_name = "vkCmdResetQueryPool"]
+    pub fn cmd_reset_query_pool(
+        command_buffer: CommandBuffer,
+        query_pool: QueryPool,
+        first_query: u32,
+        query_count: u32,
+    );
+    #[cfg(test)]
+    #[link_name = "vkCmdWriteTimestamp"]
+    pub fn cmd_write_timestamp(
+        command_buffer: CommandBuffer,
+        pipeline_stage: u32,
+        query_pool: QueryPool,
+        query: u32,
+    );
+    #[cfg(test)]
+    #[link_name = "vkEnumerateInstanceExtensionProperties"]
+    pub fn enumerate_instance_extension_properties(
+        p_layer_name: *const c_char,
+        p_property_count: *mut u32,
+        p_properties: *mut ExtensionProperties,
+    ) -> i32;
+    #[cfg(test)]
+    #[link_name = "vkGetInstanceProcAddr"]
+    pub fn get_instance_proc_addr(
+        instance: Instance,
+        p_name: *const c_char,
+    ) -> Option<unsafe extern "C" fn()>;
 }
+
+#[cfg(test)]
+pub type GetMemoryProperties2Khr =
+    unsafe extern "C" fn(PhysicalDevice, *mut PhysicalDeviceMemoryProperties2);

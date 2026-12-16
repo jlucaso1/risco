@@ -1,4 +1,6 @@
 mod device;
+#[cfg(test)]
+mod evidence;
 mod ffi;
 mod frame;
 mod memory;

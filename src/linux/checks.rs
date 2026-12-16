@@ -8,6 +8,10 @@ thread_local! {
     static UPLOAD: Cell<usize> = const { Cell::new(0) };
     #[cfg(feature = "vulkan")]
     static ALLOCATED: Cell<usize> = const { Cell::new(0) };
+    #[cfg(feature = "vulkan")]
+    static REQUESTED: Cell<[u64; 16]> = const { Cell::new([0; 16]) };
+    #[cfg(feature = "vulkan")]
+    static MEASURING: Cell<bool> = const { Cell::new(false) };
     #[cfg(feature = "textures")]
     static TEXTURE_UPLOADS: Cell<usize> = const { Cell::new(0) };
 }
@@ -40,6 +44,60 @@ pub(super) fn take_upload() -> usize {
 #[cfg(feature = "vulkan")]
 pub(super) fn allocated(bytes: usize) {
     ALLOCATED.set(ALLOCATED.get() + bytes);
+}
+
+#[cfg(feature = "vulkan")]
+pub(super) fn measuring() -> bool {
+    MEASURING.get()
+}
+
+#[cfg(feature = "vulkan")]
+pub(super) struct MeasuringGuard;
+
+#[cfg(feature = "vulkan")]
+impl MeasuringGuard {
+    pub(super) fn new() -> Self {
+        assert!(!MEASURING.replace(true));
+        REQUESTED.take();
+        Self
+    }
+}
+
+#[cfg(feature = "vulkan")]
+impl Drop for MeasuringGuard {
+    fn drop(&mut self) {
+        MEASURING.set(false);
+    }
+}
+
+/// Cumulative exact bytes passed as allocationSize to vkAllocateMemory,
+/// summed per heap. This counts every allocation on the thread since it
+/// last reset, including test readback buffers. It is not live memory.
+#[cfg(feature = "vulkan")]
+pub(super) fn requested(bytes: u64, heap: u32) {
+    let mut heaps = REQUESTED.get();
+    heaps[heap as usize] += bytes;
+    REQUESTED.set(heaps);
+}
+
+#[cfg(feature = "vulkan")]
+pub(super) fn requested_by_heap() -> [u64; 16] {
+    REQUESTED.get()
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn requested_bytes_accumulate_per_heap() {
+    REQUESTED.take();
+    requested(100, 0);
+    requested(23, 0);
+    requested(7, 2);
+    let heaps = requested_by_heap();
+    assert_eq!(heaps[0], 123);
+    assert_eq!(heaps[2], 7);
+    assert_eq!(heaps.iter().sum::<u64>(), 130);
+    REQUESTED.take();
+    assert_eq!(requested_by_heap(), [0; 16]);
 }
 
 #[test]
@@ -332,6 +390,71 @@ fn animation_uses_callbacks_and_propagates_paint_errors() {
 }
 
 mod grid;
+
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn vulkan_gpu_timing_and_memory_evidence() -> DrawResult {
+    use crate::{Batch, Camera, Composition, Layer, Rect};
+    let _guard = MeasuringGuard::new();
+    Connection::with_window(c"Risco GPU evidence", [320, 240], |window| {
+        let mut gpu = Gpu::open(window)?;
+        let mut batch = Batch::default();
+        batch.reserve_triangles(128 * 128 * 2)?;
+        for row in 0..128 {
+            for col in 0..128 {
+                batch.canvas().rect(
+                    Rect::new(col as f32 * 2., row as f32 * 2., 2., 2.),
+                    [col as u8, row as u8, 128, 255],
+                )?;
+            }
+        }
+        batch.retain();
+        let composition = Composition {
+            clear: [0, 0, 0, 255],
+            camera: Camera::default(),
+            layers: [Layer::Flat(&batch), Layer::Empty, Layer::Empty],
+        };
+        let (valid_bits, period_ns) = gpu.timestamp_support();
+        let mut samples = [0.; 11];
+        for frame in 0..samples.len() + 5 {
+            window.request_frame()?;
+            let pixels = gpu.render_pixels(&composition)?;
+            let [w, h] = window.size().map(|n| n as usize);
+            assert_eq!(pixels.len(), w * h * 4);
+            let top = (h - 1) * w * 4;
+            assert!(pixels[top + 2].abs_diff(128) <= 1);
+            if frame >= 5 && valid_bits > 0 && period_ns.is_finite() && period_ns > 0. {
+                samples[frame - 5] = gpu.gpu_duration_ns()?;
+            }
+            assert!(matches!(window.wait()?, super::Event::Redraw { .. }));
+        }
+        if valid_bits > 0 && period_ns.is_finite() && period_ns > 0. {
+            samples.sort_by(f64::total_cmp);
+            eprintln!(
+                "RISCO_GPU_TIMING device={:?} valid_bits={valid_bits} period_ns={period_ns} median_ns={} samples_ns={samples:?}",
+                gpu.renderer(),
+                samples[samples.len() / 2]
+            );
+        } else {
+            eprintln!("RISCO_GPU_TIMING device={:?} unsupported", gpu.renderer());
+        }
+        let evidence = gpu.memory_evidence();
+        let total: u64 = evidence
+            .heaps
+            .iter()
+            .map(|h| h.requested_cumulative_bytes)
+            .sum();
+        assert!(total > 0);
+        eprintln!(
+            "RISCO_GPU_MEMORY device={:?} device_type={} requested_bytes={total} heaps={:?}",
+            gpu.renderer(),
+            evidence.device_type,
+            evidence.heaps
+        );
+        Ok(())
+    })
+}
 
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]

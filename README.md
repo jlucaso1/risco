@@ -319,11 +319,21 @@ See the [Vulkan scale benchmark](bench/scale.md) for a deterministic comparison 
 
 ### GPU checks
 
-Run the GPU tests in a Wayland session. They cover the callback loop and a five-layer composition. The 48-frame test reads pixels after presentation work. It checks depth, blending, clipping, resize, layer order and draw counts. Vulkan requires transfer-source support. Each reused image in the retained fixture needs one 96-byte update, no new vertex buffer and no command recording. A separate grid test changes the same three cells among 16,384 rectangles in one, two and 64 retained layers. It verifies the rendered colors and checks that Vulkan copies only 288 vertex bytes per reused image when the edits span multiple batches. The checks count application work. Run them with optional features to cover textured layers and nested OpenGL contexts. Driver memory and GPU time require separate measurements.
+Run the GPU tests in a Wayland session. They cover the callback loop and a five-layer composition. The 48-frame test reads pixels after presentation work. It checks depth, blending, clipping, resize, layer order and draw counts. Vulkan requires transfer-source support. Each reused image in the retained fixture needs one 96-byte update, no new vertex buffer and no command recording. A separate grid test changes the same three cells among 16,384 rectangles in one, two and 64 retained layers. It verifies the rendered colors and checks that Vulkan copies only 288 vertex bytes per reused image when the edits span multiple batches. The checks count application work. Run them with optional features to cover textured layers and nested OpenGL contexts.
 
 ```sh
 forge test --locked --release --lib -- --ignored --test-threads=1
 forge test --locked --release --lib --features vulkan -- --ignored --test-threads=1
 forge test --locked --release --lib --features input,text,textures linux::checks -- --ignored --test-threads=1
 forge test --locked --release --lib --all-features linux::checks -- --ignored --test-threads=1
+```
+
+### Vulkan timing and memory
+
+This test draws 16,384 rectangles. It records timestamps around the render pass before readback, waits for each image fence and reports the median of 11 samples after five warmups. Queues without usable timestamps still report memory.
+
+The allocator total counts cumulative requests per heap, including test readback buffers and excluding driver-owned swapchain images. The optional `VK_EXT_memory_budget` figures estimate current usage and budget. A discrete GPU can also expose host-visible device memory.
+
+```sh
+forge test --locked --release --lib --features vulkan vulkan_gpu_timing_and_memory_evidence -- --ignored --nocapture --test-threads=1
 ```

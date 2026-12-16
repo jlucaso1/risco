@@ -64,6 +64,12 @@ pub(super) struct Context {
     pub queue: vk::Queue,
     pub memory: vk::PhysicalDeviceMemoryProperties,
     properties: vk::PhysicalDeviceProperties,
+    #[cfg(test)]
+    pub timestamp_valid_bits: u32,
+    #[cfg(test)]
+    pub memory_budget_enabled: bool,
+    #[cfg(test)]
+    pub properties2_enabled: bool,
 }
 
 impl Context {
@@ -74,15 +80,37 @@ impl Context {
             api_version: 1 << 22,
             ..Default::default()
         };
+        #[cfg(test)]
+        let mut names: Vec<*const std::ffi::c_char> = extensions.to_vec();
+        #[cfg(test)]
+        let mut properties2_enabled = false;
+        #[cfg(test)]
+        if let Ok(props) =
+            enumerate(|n, p| unsafe { vk::enumerate_instance_extension_properties(null(), n, p) })
+            && props.iter().any(|ext| {
+                // SAFETY: extension_name is a null-terminated Vulkan string.
+                (unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) })
+                    == c"VK_KHR_get_physical_device_properties2"
+            })
+        {
+            properties2_enabled = true;
+            names.push(c"VK_KHR_get_physical_device_properties2".as_ptr());
+        }
+        #[cfg(test)]
+        let (extension_count, extension_names) = (names.len() as u32, names.as_ptr());
+        #[cfg(not(test))]
+        let (extension_count, extension_names) = (extensions.len() as u32, extensions.as_ptr());
         let info = vk::InstanceCreateInfo {
             p_application_info: &app,
-            enabled_extension_count: extensions.len() as u32,
-            pp_enabled_extension_names: extensions.as_ptr(),
+            enabled_extension_count: extension_count,
+            pp_enabled_extension_names: extension_names,
             ..Default::default()
         };
         let instance = create(|out| unsafe { vk::create_instance(&info, null(), out) })?;
         Ok(Self {
             instance,
+            #[cfg(test)]
+            properties2_enabled,
             ..Self::default()
         })
     }
@@ -95,6 +123,8 @@ impl Context {
         let present = !self.surface.0.is_null();
         let swapchain = c"VK_KHR_swapchain";
         unsafe {
+            #[cfg(test)]
+            let mut budget_enabled = false;
             if present {
                 let extensions = enumerate(|n, p| {
                     vk::enumerate_device_extension_properties(physical, null(), n, p)
@@ -104,6 +134,14 @@ impl Context {
                     .any(|ext| CStr::from_ptr(ext.extension_name.as_ptr()) == swapchain)
                 {
                     return Ok(false);
+                }
+                #[cfg(test)]
+                if self.properties2_enabled
+                    && extensions.iter().any(|ext| {
+                        CStr::from_ptr(ext.extension_name.as_ptr()) == c"VK_EXT_memory_budget"
+                    })
+                {
+                    budget_enabled = true;
                 }
             }
             let families = enumerate(|n, p| {
@@ -129,15 +167,29 @@ impl Context {
                     p_queue_priorities: &1.,
                     ..Default::default()
                 };
+                #[cfg(test)]
+                let budget_name = c"VK_EXT_memory_budget";
+                #[cfg(test)]
+                let names = [swapchain.as_ptr(), budget_name.as_ptr()];
+                #[cfg(not(test))]
                 let names = [swapchain.as_ptr()];
+                #[cfg(test)]
+                let extension_count = present as u32 + budget_enabled as u32;
+                #[cfg(not(test))]
+                let extension_count = present as u32;
                 let info = vk::DeviceCreateInfo {
                     queue_create_info_count: 1,
                     p_queue_create_infos: &queue,
-                    enabled_extension_count: present as u32,
+                    enabled_extension_count: extension_count,
                     pp_enabled_extension_names: names.as_ptr(),
                     ..Default::default()
                 };
                 self.device = create(|out| vk::create_device(physical, &info, null(), out))?;
+                #[cfg(test)]
+                {
+                    self.timestamp_valid_bits = q.timestamp_valid_bits;
+                    self.memory_budget_enabled = budget_enabled;
+                }
                 self.physical = physical;
                 self.family = family;
                 vk::get_device_queue(self.device, family, 0, &mut self.queue);
@@ -159,6 +211,27 @@ impl Context {
     pub fn name(&self) -> &CStr {
         // Vulkan guarantees a null-terminated deviceName.
         unsafe { CStr::from_ptr(self.properties.device_name.as_ptr()) }
+    }
+
+    #[cfg(test)]
+    pub fn device_type(&self) -> u32 {
+        self.properties.device_type
+    }
+
+    #[cfg(test)]
+    pub fn timestamp_period(&self) -> f32 {
+        const _: () =
+            assert!(vk::TIMESTAMP_PERIOD_OFFSET + 4 <= size_of::<vk::PhysicalDeviceLimits>());
+        // SAFETY: The offset is timestampPeriod in VkPhysicalDeviceLimits,
+        // verified against vulkan_core.h. The limits value lives in
+        // self.properties for the life of the context.
+        unsafe {
+            std::ptr::addr_of!(self.properties.limits)
+                .cast::<u8>()
+                .add(vk::TIMESTAMP_PERIOD_OFFSET)
+                .cast::<f32>()
+                .read_unaligned()
+        }
     }
 }
 

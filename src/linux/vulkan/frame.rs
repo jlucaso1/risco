@@ -165,6 +165,8 @@ pub(super) struct Frame<const N: usize> {
     pub readback: Buffer,
     #[cfg(test)]
     image: vk::Image,
+    #[cfg(test)]
+    pub queries: vk::QueryPool,
 }
 
 impl<const N: usize> Frame<N> {
@@ -199,6 +201,8 @@ impl<const N: usize> Frame<N> {
             readback: Default::default(),
             #[cfg(test)]
             image,
+            #[cfg(test)]
+            queries: Default::default(),
         };
         frame.color = memory::view(device, image, format, vk::IMAGE_ASPECT_COLOR_BIT)?;
         let views = [frame.color, depth];
@@ -237,6 +241,18 @@ impl<const N: usize> Frame<N> {
                 extent.width as usize * extent.height as usize * 4,
                 vk::BUFFER_USAGE_TRANSFER_DST_BIT,
             )?;
+            if crate::linux::checks::measuring()
+                && ctx.timestamp_valid_bits > 0
+                && ctx.timestamp_period() > 0.
+            {
+                let info = vk::QueryPoolCreateInfo {
+                    query_type: vk::QUERY_TYPE_TIMESTAMP,
+                    query_count: 2,
+                    ..Default::default()
+                };
+                frame.queries =
+                    create(|out| unsafe { vk::create_query_pool(device, &info, null(), out) })?;
+            }
         }
         Ok(frame)
     }
@@ -447,6 +463,11 @@ impl<const N: usize> Frame<N> {
         let world = pipeline::perspective(size, scene.camera);
         unsafe {
             check(vk::begin_command_buffer(cmd, &Default::default()))?;
+            #[cfg(test)]
+            if !self.queries.0.is_null() {
+                vk::cmd_reset_query_pool(cmd, self.queries, 0, 2);
+                vk::cmd_write_timestamp(cmd, vk::PIPELINE_STAGE_TOP_OF_PIPE_BIT, self.queries, 0);
+            }
             vk::cmd_begin_render_pass(cmd, &begin, vk::SUBPASS_CONTENTS_INLINE);
             #[cfg(not(feature = "textures"))]
             if !self.upload.handle.0.is_null() {
@@ -526,6 +547,16 @@ impl<const N: usize> Frame<N> {
             }
             vk::cmd_end_render_pass(cmd);
             #[cfg(test)]
+            if !self.queries.0.is_null() {
+                // Before the readback copy, so the interval covers rendering only.
+                vk::cmd_write_timestamp(
+                    cmd,
+                    vk::PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                    self.queries,
+                    1,
+                );
+            }
+            #[cfg(test)]
             super::readback::record(cmd, self.image, extent, self.readback.handle);
             check(vk::end_command_buffer(cmd))
         }
@@ -538,6 +569,10 @@ impl<const N: usize> Drop for Frame<N> {
             return;
         }
         unsafe {
+            #[cfg(test)]
+            if !self.queries.0.is_null() {
+                vk::destroy_query_pool(self.device, self.queries, null());
+            }
             vk::destroy_semaphore(self.device, self.acquired, null());
             vk::destroy_semaphore(self.device, self.rendered, null());
             vk::destroy_fence(self.device, self.fence, null());
