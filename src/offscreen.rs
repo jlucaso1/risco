@@ -210,10 +210,17 @@ impl Offscreen {
     /// a non-finite coordinate draw nothing. Fully offscreen geometry
     /// draws nothing and costs no per-pixel work.
     pub fn draw_batch(&mut self, batch: &Batch) {
+        self.draw_batch_z::<false>(batch);
+    }
+
+    // A backdrop batch ignores vertex Z, matching the GPU matrix
+    // that places every fragment at the far plane. The const flag
+    // keeps the flat path free of the extra check.
+    fn draw_batch_z<const IGNORE_Z: bool>(&mut self, batch: &Batch) {
         let triangles = batch.vertices().as_chunks::<3>().0;
         let mut index = 0;
         while index + 1 < triangles.len() {
-            if let Some((x_start, x_end, y_start, y_end, color)) = rect_span(
+            if let Some((x_start, x_end, y_start, y_end, color)) = rect_span_z::<IGNORE_Z>(
                 &triangles[index],
                 &triangles[index + 1],
                 self.width,
@@ -222,12 +229,12 @@ impl Offscreen {
                 self.fill_rect_span(x_start, x_end, y_start, y_end, color);
                 index += 2;
             } else {
-                self.draw_triangle(&triangles[index]);
+                self.draw_triangle_z::<IGNORE_Z>(&triangles[index]);
                 index += 1;
             }
         }
         if index < triangles.len() {
-            self.draw_triangle(&triangles[index]);
+            self.draw_triangle_z::<IGNORE_Z>(&triangles[index]);
         }
     }
 
@@ -272,7 +279,9 @@ impl Offscreen {
     }
 
     /// Clear to the composition color, then draw each flat layer in
-    /// array order.
+    /// array order. A backdrop layer draws like `Flat` here: the CPU
+    /// target has no depth, and a nonempty world layer is rejected
+    /// below, so nothing can occlude it.
     ///
     /// A world or textured layer with vertices returns
     /// [`Error::UnsupportedLayer`] without touching the target. The
@@ -280,7 +289,7 @@ impl Offscreen {
     pub fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
         for layer in &scene.layers {
             match layer {
-                Layer::Flat(_) | Layer::Empty => {}
+                Layer::Flat(_) | Layer::Backdrop(_) | Layer::Empty => {}
                 Layer::World(batch) if batch.vertices().is_empty() => {}
                 Layer::World(_) => return Err(Error::UnsupportedLayer),
                 #[cfg(feature = "mesh3d")]
@@ -302,14 +311,32 @@ impl Offscreen {
         }
         self.clear(scene.clear);
         for layer in &scene.layers {
-            if let Layer::Flat(batch) = layer {
-                self.draw_batch(batch);
+            match layer {
+                Layer::Flat(batch) => self.draw_batch(batch),
+                Layer::Backdrop(batch) => self.draw_batch_z::<true>(batch),
+                _ => {}
             }
         }
         Ok(())
     }
 
-    fn draw_triangle(&mut self, tri: &[Vertex; 3]) {
+    fn draw_triangle_z<const IGNORE_Z: bool>(&mut self, tri: &[Vertex; 3]) {
+        // Flattening Z up front reuses the whole clip and coverage
+        // path; only backdrop triangles pay the copy.
+        let flattened;
+        let tri = if IGNORE_Z {
+            flattened = tri.map(|mut vertex| {
+                // A non-finite Z stays non-finite and draws nothing,
+                // as it does through the GPU matrix multiply.
+                if vertex.position[2].is_finite() {
+                    vertex.position[2] = 0.;
+                }
+                vertex
+            });
+            &flattened
+        } else {
+            tri
+        };
         // Z clipping stays within the original bounds. Strict comparisons
         // keep centers on a top-left edge eligible for coverage.
         let [x, y, z] = tri[0].position;
@@ -1102,7 +1129,18 @@ fn covered_weights(
 /// a byte from a rounding boundary, so that margin keeps the rounding the
 /// same. A pair too thin for the ratio keeps the general path.
 #[inline]
+#[cfg(test)]
 fn rect_span(
+    first: &[Vertex; 3],
+    second: &[Vertex; 3],
+    width: u32,
+    height: u32,
+) -> Option<(u32, u32, u32, u32, Color)> {
+    rect_span_z::<false>(first, second, width, height)
+}
+
+#[inline]
+fn rect_span_z<const IGNORE_Z: bool>(
     first: &[Vertex; 3],
     second: &[Vertex; 3],
     width: u32,
@@ -1127,7 +1165,11 @@ fn rect_span(
     {
         return None;
     }
-    if z != 0. || z1 != 0. || z2 != 0. || z3 != 0. || z4 != 0. || z5 != 0. {
+    if IGNORE_Z {
+        if ![z, z1, z2, z3, z4, z5].iter().all(|z| z.is_finite()) {
+            return None;
+        }
+    } else if z != 0. || z1 != 0. || z2 != 0. || z3 != 0. || z4 != 0. || z5 != 0. {
         return None;
     }
     if !x.is_finite() || !y.is_finite() || !right.is_finite() || !bottom.is_finite() {
@@ -2518,6 +2560,46 @@ mod tests {
             })
             .unwrap();
         assert_eq!(offscreen.pixel(3, 1), Some([255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn backdrop_draws_like_flat_and_ignores_z_offscreen() {
+        // A translucent rect (the span path) plus a triangle (the
+        // general path), both with Z outside the flat clip range.
+        // The backdrop ignores Z, so its pixels match the same
+        // geometry at Z zero drawn flat, diagonal included.
+        let raised = |z| {
+            let mut batch = Batch::default();
+            batch.rect(0., 0., 4., 3., [255, 0, 0, 128]).unwrap();
+            batch
+                .triangle(
+                    [[0., 3., z], [4., 3., z], [2., 0., z]]
+                        .map(|p| Vertex::new(p, [0, 0, 255, 128])),
+                )
+                .unwrap();
+            for vertex in batch.edit(0..6).unwrap() {
+                vertex.position[2] = z;
+            }
+            batch
+        };
+        let flat = raised(0.);
+        let backdrop = raised(7.);
+        let mut want = Offscreen::new(4, 3).unwrap();
+        want.draw_composition(&Composition {
+            clear: [0, 255, 0, 255],
+            camera: Camera::default(),
+            layers: [Layer::Flat(&flat)],
+        })
+        .unwrap();
+        let mut got = Offscreen::new(4, 3).unwrap();
+        got.draw_composition(&Composition {
+            clear: [0, 255, 0, 255],
+            camera: Camera::default(),
+            layers: [Layer::Backdrop(&backdrop)],
+        })
+        .unwrap();
+        assert_eq!(got.pixels(), want.pixels());
+        assert_ne!(got.pixel(0, 0), Some([0, 255, 0, 255]));
     }
 
     #[test]

@@ -559,6 +559,9 @@ impl Camera {
 /// world triangle still occludes fragments behind it that arrive later.
 /// A world draw whose vertices all have alpha 255 may skip blending,
 /// where source-over is the identity; the pixels are the same either way.
+/// A backdrop layer tests depth at the far plane and writes none, so
+/// placing it after opaque world layers fills only the pixels they
+/// left uncovered instead of shading a background under all of them.
 #[derive(Clone, Copy, Default)]
 pub enum Layer<'a> {
     #[default]
@@ -566,6 +569,16 @@ pub enum Layer<'a> {
     Empty,
     /// Draw the batch in pixel space with +Y down.
     Flat(&'a Batch),
+    /// Draw the batch in pixel space with +Y down, like `Flat`, but
+    /// depth-test every fragment at the far plane and write no depth.
+    /// Vertex Z is ignored. Placed after opaque world layers, the
+    /// backdrop fills only pixels no earlier depth-writing layer
+    /// covered; world geometry exactly at the far plane does not
+    /// occlude it. A translucent world layer drawn before the
+    /// backdrop still writes depth and occludes it, so draw the
+    /// backdrop first when translucent world geometry should blend
+    /// over it. Blending matches `Flat`.
+    Backdrop(&'a Batch),
     /// Draw the batch in camera space with +Y up and depth testing on.
     World(&'a Batch),
     /// Pixel-space textured layer. Blending and depth state match `Flat`.
@@ -593,7 +606,7 @@ pub enum Layer<'a> {
 impl<'a> Layer<'a> {
     fn batch(self) -> Option<&'a Batch> {
         match self {
-            Self::Flat(b) | Self::World(b) => Some(b),
+            Self::Flat(b) | Self::Backdrop(b) | Self::World(b) => Some(b),
             #[cfg(feature = "mesh3d")]
             Self::WorldView(b, _) => Some(b),
             Self::Empty => None,
@@ -608,7 +621,7 @@ impl<'a> Layer<'a> {
     fn textured(self) -> Option<&'a TexturedBatch> {
         match self {
             Self::TexturedFlat(b) | Self::TexturedWorld(b) => Some(b),
-            Self::Empty | Self::Flat(_) | Self::World(_) => None,
+            Self::Empty | Self::Flat(_) | Self::Backdrop(_) | Self::World(_) => None,
             #[cfg(feature = "mesh3d")]
             Self::WorldView(_, _) | Self::IndexedWorld(_, _, _) => None,
         }
