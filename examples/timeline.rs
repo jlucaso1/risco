@@ -658,9 +658,8 @@ impl Timeline {
 
     fn render(&mut self, size: [f32; 2]) -> DrawResult<Composition<'_, 4>> {
         let lay = layout(size);
-        let layout_changed =
-            !self.built || self.built_layout != lay || self.built_origin != self.origin;
-        if layout_changed {
+        let size_changed = !self.built || self.built_layout != lay;
+        if size_changed {
             // Scrolling owns the origin here. Navigation recenters in
             // select() when the event arrives, never in render.
             self.clamp_origin(lay);
@@ -670,6 +669,20 @@ impl Timeline {
             self.rebuild_text(lay)?;
             self.pending_len = 0;
             self.pending_overflow = false;
+        } else if self.built_origin != self.origin {
+            // A scroll moves the cells, the chrome scrollbars and the
+            // selection box, but the header, footer and status text
+            // depend only on the layout, so they keep their retained
+            // glyphs instead of paying a text rebuild per scroll step.
+            self.clamp_origin(lay);
+            self.rebuild_cells(lay)?;
+            self.rebuild_chrome(lay)?;
+            self.rebuild_selection(lay)?;
+            self.pending_len = 0;
+            self.pending_overflow = false;
+            if self.selected != self.built_selected || self.selected_value() != self.built_value {
+                self.rebuild_status(lay)?;
+            }
         } else {
             if self.pending_overflow {
                 self.rebuild_cells(lay)?;
@@ -1040,6 +1053,35 @@ mod tests {
             lay.cols * lay.rows * 6,
             "visible cells rebuild at the new viewport"
         );
+        let mut fresh = app.fresh_like();
+        fresh.render(SIZE).unwrap();
+        assert_same_batches(&app, &fresh);
+    }
+
+    #[test]
+    fn scroll_does_not_rebuild_the_text_batch() {
+        let mut app = Timeline::new(font());
+        app.render(SIZE).unwrap();
+        let text_ptr = app.text.vertices().as_ptr();
+        let text_before = app.text.vertices().to_vec();
+        app.handle(
+            InputEvent::PointerAxis {
+                axis: PointerAxis::VERTICAL,
+                value: 5.,
+            },
+            SIZE,
+        );
+        app.render(SIZE).unwrap();
+        assert_eq!(app.origin.1, 3);
+        // The retained glyphs survive the scroll untouched: text
+        // depends on the layout, not on the scroll origin.
+        assert_eq!(app.text.vertices().as_ptr(), text_ptr);
+        assert_eq!(app.text.vertices(), text_before.as_slice());
+        // A later selection change still redraws only the status line
+        // on top of the kept prefix.
+        key(&mut app, Key::RIGHT, SIZE);
+        app.render(SIZE).unwrap();
+        assert_ne!(app.text.vertices(), text_before.as_slice());
         let mut fresh = app.fresh_like();
         fresh.render(SIZE).unwrap();
         assert_same_batches(&app, &fresh);
