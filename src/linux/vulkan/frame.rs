@@ -208,6 +208,17 @@ impl<const N: usize> Frame<N> {
         let counts = scene
             .layers
             .map(|layer| layer.batch().map_or(0, |b| b.vertices().len()));
+        // The camera only enters the projection when a world layer draws.
+        // Reject bad values here, before any upload or recording for this
+        // frame reaches presentation. Flat-only frames keep working.
+        let world_used = scene
+            .layers
+            .iter()
+            .zip(&counts)
+            .any(|(layer, &count)| count > 0 && matches!(layer, Layer::World(_)));
+        if world_used {
+            scene.camera.validate()?;
+        }
         let total = counts
             .iter()
             .try_fold(0usize, |n, &len| n.checked_add(len))
@@ -431,6 +442,42 @@ mod tests {
             // Every element started initialized and writes copy complete vertices.
             assert_eq!(unsafe { v.assume_init_ref() }, want);
         }
+    }
+
+    #[test]
+    fn invalid_set_width_does_not_mark_an_upload() -> Result<()> {
+        use crate::Rect;
+        let mut batch = Batch::default();
+        let bar = batch
+            .canvas()
+            .track_rect(Rect::new(3e38, 0., 0., 2.), [1; 4])?;
+        batch.retain();
+        let blank = MaybeUninit::new(Vertex::default());
+        let mut memory = [blank; 6];
+        let mut slot = Upload::default();
+        slot.write(&mut memory, 0, &batch);
+        crate::linux::checks::take_upload();
+        let upload = (
+            batch.upload.version,
+            batch.upload.floor,
+            batch.upload.edits.clone(),
+        );
+        let vertices = batch.vertices().to_vec();
+        for width in [-1., f32::NAN, f32::INFINITY, 3e38] {
+            assert_eq!(batch.set_width(bar, width), Err(Error::InvalidGeometry));
+        }
+        assert_eq!(
+            (
+                batch.upload.version,
+                batch.upload.floor,
+                batch.upload.edits.clone(),
+            ),
+            upload
+        );
+        assert_eq!(batch.vertices(), vertices.as_slice());
+        slot.write(&mut memory, 0, &batch);
+        assert_eq!(crate::linux::checks::take_upload(), 0);
+        Ok(())
     }
 
     #[test]

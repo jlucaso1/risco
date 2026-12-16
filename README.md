@@ -75,9 +75,11 @@ fn main() -> DrawResult {
 }
 ```
 
-The callback returns `DrawResult<Control>`. Return `Ok(Control::Animate)` for another frame, `Ok(Control::Wait)` to redraw on input or configuration changes, or `Ok(Control::Exit)` to exit without presenting. Use `?` on drawing and reservation calls. A failed allocation preserves the batch. A callback error ends the loop before submission. Match `risco::Error` variants such as `OutOfMemory`, `CapacityOverflow` and `DeviceLost` to handle failures.
+The callback returns `DrawResult<Control>`. Return `Ok(Control::Animate)` for another frame, `Ok(Control::Wait)` to redraw on input or configuration changes, or `Ok(Control::Exit)` to exit without presenting. Use `?` on drawing and reservation calls. A failed allocation preserves the batch. A callback error ends the loop before submission. Match `risco::Error` variants such as `OutOfMemory`, `CapacityOverflow`, `InvalidGeometry`, `InvalidCamera` and `DeviceLost` to handle failures.
 
-`scene.canvas()` borrows the overlay. Use `batch.canvas()` for other pixel-space layers. A translated or transformed canvas borrows its parent and applies a local affine transform. Dropping that borrow restores the parent coordinates. [Panel](examples/panel.rs) positions the knob relative to its track.
+`scene.canvas()` borrows the overlay. Use `batch.canvas()` for other pixel-space layers. Canvas coordinates are pixels with positive Y down. A translated or transformed canvas borrows its parent and applies a local affine transform. Dropping that borrow restores the parent coordinates. [Panel](examples/panel.rs) positions the knob relative to its track.
+
+Canvas drawing checks points and rectangle sizes in every build. A non-finite point, a negative width or height, or an overflowing right or bottom edge returns `InvalidGeometry` and appends nothing. Zero width or height stays valid. The raw `Batch` appends take coordinates in the unit of the layer that submits them and store values as given, with the same behavior in debug and release builds. Negative sizes and non-finite coordinates pass through the raw calls. Callers that need checks on those paths validate before appending.
 
 A batch stores triangles with per-vertex RGBA bytes. Two triangles form each quad or rectangle. For a known count, call `batch.reserve_triangles(count)?` before drawing. For a fixed mesh, prepare an array once and use `batch.triangles(&faces)?`. The batch owns its copy. Each batch and the combined Vulkan vertex stream must fit a 32-bit unsigned vertex count. OpenGL accepts at most a signed 32-bit count per batch.
 
@@ -153,7 +155,7 @@ fn main() -> DrawResult {
 }
 ```
 
-A handle follows its batch when the batch moves. Clearing or truncating through any tracked rectangle or mark invalidates all handles for that batch. Using a stale handle or one from another batch returns `Error::InvalidHandle`. Appending or shortening the batch ends retention. Call `retain()` again after rebuilding.
+A handle follows its batch when the batch moves. Clearing or truncating through any tracked rectangle or mark invalidates all handles for that batch. Using a stale handle or one from another batch returns `Error::InvalidHandle`. Appending or shortening the batch ends retention. Call `retain()` again after rebuilding. `set_width` takes a finite, non-negative width in batch coordinates. Zero resets the bar to the degenerate rectangle from `track_rect`. A bad width returns `InvalidGeometry` and leaves the bar unchanged.
 
 Use `batch.edit(start..end)` to edit raw vertices in place. An invalid range returns `None`. Calling `vertices_mut()` marks the entire batch for upload. Both methods preserve retention. Keep tracked rectangles axis-aligned when editing their vertices directly.
 
@@ -189,7 +191,7 @@ fn main() -> DrawResult {
 
 For animation, call `window.request_frame()?` before presenting. For an external event loop, `window.poll()?` returns `Event::Idle` when there is no work. This method needs a Wayland client library with `wl_display_dispatch_timeout`. Avoid spinning on idle. Escape closes the window and Space sets `space_pressed`. Propagate presentation errors and reopen the window before retrying.
 
-Flat layers use pixel coordinates with positive Y down. World layers share one camera and depth buffer, with positive Y up and a view toward negative Z. Camera pitch uses degrees. `RotationY::radians` takes radians. Use `scene.composition()` for the default order of background, world and overlay.
+Flat layers use pixel coordinates with positive Y down. World layers share one camera and depth buffer, with positive Y up and a view toward negative Z. `Camera::new(distance, pitch_degrees)` takes world units and degrees. It rejects a zero or negative distance and any non-finite value with `InvalidCamera`. Presenting a nonempty world layer checks the camera in both backends and fails with `InvalidCamera` before presentation. Flat-only frames do not consult the camera. `RotationY::radians` takes radians. `RotationY::degrees` takes degrees. Use `scene.composition()` for the default order of background, world and overlay.
 
 ## Compare CPU rotation
 

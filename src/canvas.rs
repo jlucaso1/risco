@@ -15,17 +15,57 @@ pub struct Point {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Size {
+    /// Extent along X in the drawing space of the target layer. Drawing
+    /// checks reject negative values. Zero stays valid for bars and lines.
     pub width: f32,
+    /// Extent along Y. Same rules as `width`.
     pub height: f32,
 }
 
+/// An axis-aligned rectangle in pixel coordinates for canvas drawing.
+/// `Rect::new` only stores the values. The drawing calls check them and
+/// return `InvalidGeometry` without appending on bad input.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Rect {
     pub origin: Point,
     pub size: Size,
 }
 
+fn check_rect(r: Rect) -> DrawResult {
+    let right = r.origin.x + r.size.width;
+    let bottom = r.origin.y + r.size.height;
+    if r.size.width >= 0. && r.size.height >= 0. && right.is_finite() && bottom.is_finite() {
+        Ok(())
+    } else {
+        Err(Error::InvalidGeometry)
+    }
+}
+
+fn check_points(points: &[Point]) -> DrawResult {
+    if points.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+        Ok(())
+    } else {
+        Err(Error::InvalidGeometry)
+    }
+}
+
 impl Rect {
+    fn checked_corners(self) -> DrawResult<[Point; 4]> {
+        check_rect(self)?;
+        let Point { x, y } = self.origin;
+        let right = x + self.size.width;
+        let bottom = y + self.size.height;
+        Ok([
+            Point { x, y },
+            Point { x: right, y },
+            Point {
+                x: right,
+                y: bottom,
+            },
+            Point { x, y: bottom },
+        ])
+    }
+
     pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
         Self {
             origin: Point { x, y },
@@ -81,6 +121,10 @@ pub struct Mark {
     end: u32,
 }
 
+/// Pixel-space drawing over a batch. Coordinates use pixels with positive
+/// Y down when the batch goes to a flat layer. Canvas calls validate
+/// points and rectangle sizes here, then delegate to the raw batch
+/// appends. The raw batch calls store values as given in every build.
 pub struct Canvas<'a> {
     batch: &'a mut Batch,
 }
@@ -126,15 +170,37 @@ impl Batch {
     }
 
     /// Update the right edge of an axis-aligned rectangle in batch coordinates.
+    /// Width uses the batch coordinate unit and must be finite and
+    /// non-negative. Zero keeps the useful degenerate bar from `track_rect`.
+    /// A bad width or a stale handle leaves every vertex unchanged.
     #[inline]
     pub fn set_width(&mut self, rect: RectId, width: f32) -> DrawResult {
         let Mark { key, end } = rect.0;
         if self.key != Some(key) {
             return Err(Error::InvalidHandle);
         }
+        if width < 0. {
+            return Err(Error::InvalidGeometry);
+        }
         let end = end as usize;
-        let fill = self.edit(end - 6..end).ok_or(Error::InvalidHandle)?;
+        // A live RectId comes from track_rect on this batch, so its end
+        // covers at least the six rectangle vertices.
+        let start = end - 6;
+        let fill = self
+            .vertices
+            .get_mut(start..end)
+            .ok_or(Error::InvalidHandle)?;
         let right = fill[0].position[0] + width;
+        // A NaN or infinite width lands here as a non-finite right edge.
+        // Validate before marking or writing. A failed update must not
+        // mark a Vulkan upload revision for vertices that stay unchanged.
+        if !right.is_finite() {
+            return Err(Error::InvalidGeometry);
+        }
+        #[cfg(all(target_os = "linux", feature = "vulkan"))]
+        if self.retained.is_some() {
+            self.upload.mark(start..end);
+        }
         // B and both copies of C form the right edge in ABC, ACD order.
         for i in [1, 2, 4] {
             fill[i].position[0] = right;
@@ -145,22 +211,27 @@ impl Batch {
 
 impl Canvas<'_> {
     pub fn triangle(&mut self, points: [Point; 3], color: Color) -> DrawResult {
+        check_points(&points)?;
         self.batch
             .triangle(points.map(|p| Vertex::new([p.x, p.y, 0.], color)))
     }
 
     pub fn quad(&mut self, points: [Point; 4], color: Color) -> DrawResult {
+        check_points(&points)?;
         self.batch
             .quad(points.map(|p| Vertex::new([p.x, p.y, 0.], color)))
     }
 
     #[inline]
     pub fn rect(&mut self, r: Rect, color: Color) -> DrawResult {
+        check_rect(r)?;
         self.batch
             .rect(r.origin.x, r.origin.y, r.size.width, r.size.height, color)
     }
 
     /// Track an axis-aligned rectangle for later updates with Batch::set_width.
+    /// A zero width rectangle stays valid and later grows through
+    /// `set_width`. Invalid input appends nothing and returns no handle.
     pub fn track_rect(&mut self, r: Rect, color: Color) -> DrawResult<RectId> {
         let key = self.batch.ensure_key()?;
         self.rect(r, color)?;
@@ -211,19 +282,11 @@ impl Transformed<'_> {
         }
     }
 
+    /// Draw a rectangle in local coordinates. The size rules match
+    /// `Canvas::rect`. The transform itself stays unchecked at setup.
+    /// Overflow or non-finite results fail in the delegated canvas call.
     pub fn rect(&mut self, r: Rect, color: Color) -> DrawResult {
-        let Point { x, y } = r.origin;
-        let w = x + r.size.width;
-        let h = y + r.size.height;
-        self.quad(
-            [
-                Point { x, y },
-                Point { x: w, y },
-                Point { x: w, y: h },
-                Point { x, y: h },
-            ],
-            color,
-        )
+        self.quad(r.checked_corners()?, color)
     }
 }
 
@@ -263,6 +326,81 @@ mod tests {
         b.clear();
         b.canvas().track_rect(rect, [1; 4])?;
         assert_eq!(b.rewind(mark), Err(Error::InvalidHandle));
+        Ok(())
+    }
+
+    #[test]
+    fn canvas_rejects_bad_geometry_without_appending() -> DrawResult {
+        let mut batch = Batch::default();
+        batch.rect(0., 0., 4., 4., [255; 4])?;
+        let before = batch.vertices().to_vec();
+        let point = Point { x: 1., y: 2. };
+        for rect in [
+            Rect::new(f32::NAN, 0., 1., 1.),
+            Rect::new(0., f32::INFINITY, 1., 1.),
+            Rect::new(0., 0., -1., 1.),
+            Rect::new(0., 0., 1., -1.),
+            Rect::new(3e38, 0., 3e38, 1.),
+        ] {
+            assert_eq!(
+                batch.canvas().rect(rect, [255; 4]),
+                Err(Error::InvalidGeometry)
+            );
+            assert_eq!(
+                batch.canvas().track_rect(rect, [255; 4]),
+                Err(Error::InvalidGeometry)
+            );
+        }
+        let bad = Point { x: f32::NAN, y: 0. };
+        assert_eq!(
+            batch.canvas().triangle([bad, point, point], [255; 4]),
+            Err(Error::InvalidGeometry)
+        );
+        assert_eq!(
+            batch.canvas().quad([point, point, point, bad], [255; 4]),
+            Err(Error::InvalidGeometry)
+        );
+        assert_eq!(
+            batch
+                .canvas()
+                .translated(f32::INFINITY, 0.)
+                .triangle([point, point, point], [255; 4]),
+            Err(Error::InvalidGeometry)
+        );
+        assert_eq!(
+            batch
+                .canvas()
+                .translated(0., 0.)
+                .rect(Rect::new(0., 0., -2., 1.), [255; 4]),
+            Err(Error::InvalidGeometry)
+        );
+        assert_eq!(batch.vertices(), before.as_slice());
+        batch.canvas().rect(Rect::new(0., 0., 0., 4.), [255; 4])?;
+        assert_eq!(batch.vertices().len(), before.len() + 6);
+        Ok(())
+    }
+
+    #[test]
+    fn set_width_rejects_bad_widths_and_keeps_the_bar() -> DrawResult {
+        let mut batch = Batch::default();
+        let bar = batch
+            .canvas()
+            .track_rect(Rect::new(3e38, 0., 0., 2.), [255; 4])?;
+        let before = batch.vertices().to_vec();
+        for width in [f32::NAN, f32::INFINITY, -1., 3e38] {
+            assert_eq!(batch.set_width(bar, width), Err(Error::InvalidGeometry));
+            assert_eq!(batch.vertices(), before.as_slice());
+        }
+        batch.set_width(bar, 0.)?;
+        assert_eq!(batch.vertices(), before.as_slice());
+        let mut narrow = Batch::default();
+        let keep = narrow
+            .canvas()
+            .track_rect(Rect::new(0., 0., 0., 2.), [255; 4])?;
+        narrow.set_width(keep, 5.)?;
+        assert_eq!(narrow.vertices()[1].position[0], 5.);
+        narrow.set_width(keep, 0.)?;
+        assert_eq!(narrow.vertices()[1].position[0], 0.);
         Ok(())
     }
 

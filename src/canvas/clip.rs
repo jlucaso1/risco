@@ -46,18 +46,8 @@ fn normalized(left: f32, top: f32, right: f32, bottom: f32) -> Option<Bounds> {
     })
 }
 
-fn corners(r: Rect) -> [Point; 4] {
-    let Point { x, y } = r.origin;
-    let (w, h) = (x + r.size.width, y + r.size.height);
-    [pt(x, y), pt(w, y), pt(w, h), pt(x, h)]
-}
-
 fn pt(x: f32, y: f32) -> Point {
     Point { x, y }
-}
-
-fn finite(p: &Point) -> bool {
-    p.x.is_finite() && p.y.is_finite()
 }
 
 /// A borrowed canvas that clips drawing to a rectangle in pixel space.
@@ -69,7 +59,7 @@ fn finite(p: &Point) -> bool {
 /// A rectangle with a negative width or height covers the span between its
 /// corners. An empty rectangle, or one with a non-finite coordinate, clips
 /// everything away. A primitive with any non-finite point after
-/// transformation is dropped whole, before a quad is split into triangles,
+/// transformation returns `Error::InvalidGeometry`
 /// and leaves the batch unchanged. Degenerate pieces from clipping are
 /// omitted. The view has no `track_rect`, because a clipped rectangle no
 /// longer has the six vertices that `Batch::set_width` edits.
@@ -93,28 +83,20 @@ impl Canvas<'_> {
 impl Clipped<'_> {
     pub fn triangle(&mut self, points: [Point; 3], color: Color) -> DrawResult {
         let points = points.map(|p| self.transform.apply(p));
-        if points.iter().all(finite) {
-            self.draw(&[points], color)
-        } else {
-            Ok(())
-        }
+        super::check_points(&points)?;
+        self.draw(&[points], color)
     }
 
     pub fn quad(&mut self, points: [Point; 4], color: Color) -> DrawResult {
         let points = points.map(|p| self.transform.apply(p));
-        // Validate all four points before splitting. Dropping a triangle
-        // per point would emit the other half of an invalid quad.
-        if points.iter().all(finite) {
-            let [a, b, c, d] = points;
-            self.draw(&[[a, b, c], [a, c, d]], color)
-        } else {
-            Ok(())
-        }
+        super::check_points(&points)?;
+        let [a, b, c, d] = points;
+        self.draw(&[[a, b, c], [a, c, d]], color)
     }
 
     #[inline]
     pub fn rect(&mut self, r: Rect, color: Color) -> DrawResult {
-        self.quad(corners(r), color)
+        self.quad(r.checked_corners()?, color)
     }
 
     fn draw(&mut self, tris: &[[Point; 3]], color: Color) -> DrawResult {
@@ -504,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_and_nonfinite_clips_and_geometry_are_noops() -> DrawResult {
+    fn empty_clips_hide_geometry_and_invalid_points_return_an_error() -> DrawResult {
         for clip_rect in [
             Rect::new(10., 10., 0., 10.),
             Rect::new(10., 10., 10., 0.),
@@ -535,17 +517,28 @@ mod tests {
         let before = batch.vertices().to_vec();
         let mut canvas = batch.canvas();
         let mut clipped = canvas.clipped(CLIP);
-        clipped.triangle([pt(f32::NAN, 15.), pt(20., 15.), pt(15., 20.)], RED)?;
-        clipped.quad(
-            [
-                pt(12., 12.),
-                pt(28., 12.),
-                pt(28., f32::INFINITY),
-                pt(12., 28.),
-            ],
-            RED,
-        )?;
-        clipped.rect(Rect::new(12., 12., f32::NAN, 4.), RED)?;
+        let invalid = Err(crate::Error::InvalidGeometry);
+        assert_eq!(
+            clipped.triangle([pt(f32::NAN, 15.), pt(20., 15.), pt(15., 20.)], RED),
+            invalid
+        );
+        assert_eq!(
+            clipped.quad(
+                [
+                    pt(12., 12.),
+                    pt(28., 12.),
+                    pt(28., f32::INFINITY),
+                    pt(12., 28.)
+                ],
+                RED
+            ),
+            invalid
+        );
+        assert_eq!(
+            clipped.rect(Rect::new(12., 12., f32::NAN, 4.), RED),
+            invalid
+        );
+        assert_eq!(clipped.rect(Rect::new(12., 12., -2., 4.), RED), invalid);
         clipped.rect(Rect::new(12., 12., 4., 4.), RED)?;
         assert_eq!(&batch.vertices()[..before.len()], before.as_slice());
         assert_eq!(batch.vertices().len(), before.len() + 6);
@@ -564,10 +557,13 @@ mod tests {
             let mut batch = Batch::default();
             batch.canvas().rect(Rect::new(12., 12., 4., 4.), RED)?;
             let before = batch.vertices().len();
-            batch
-                .canvas()
-                .clipped(Rect::new(0., 0., 100., 100.))
-                .quad(quad, RED)?;
+            assert_eq!(
+                batch
+                    .canvas()
+                    .clipped(Rect::new(0., 0., 100., 100.))
+                    .quad(quad, RED),
+                Err(crate::Error::InvalidGeometry)
+            );
             assert_eq!(batch.vertices().len(), before);
         }
 
@@ -579,11 +575,14 @@ mod tests {
             y_axis: pt(0., 1.),
             translation: Point::default(),
         };
-        batch
-            .canvas()
-            .clipped(Rect::new(-1e38, -10., 3e38, 30.))
-            .transformed(scale)
-            .quad([pt(0., 0.), pt(1., 0.), pt(1., 1.), pt(100., 0.)], RED)?;
+        assert_eq!(
+            batch
+                .canvas()
+                .clipped(Rect::new(-1e38, -10., 3e38, 30.))
+                .transformed(scale)
+                .quad([pt(0., 0.), pt(1., 0.), pt(1., 1.), pt(100., 0.)], RED),
+            Err(crate::Error::InvalidGeometry)
+        );
         assert!(batch.vertices().is_empty());
         Ok(())
     }

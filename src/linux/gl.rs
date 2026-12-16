@@ -210,6 +210,9 @@ impl<'a> Gpu<'a> {
                     Layer::World(batch) if batch.vertices().is_empty() => continue,
                     Layer::World(batch) => batch,
                 };
+                // Only a nonempty world layer reaches this point. Reject a
+                // bad camera before projection and before presentation.
+                scene.camera.validate()?;
                 glEnable(DEPTH_TEST);
                 glDisable(BLEND);
                 glLoadIdentity();

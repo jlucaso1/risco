@@ -6,6 +6,8 @@ pub enum Error {
     InvalidHandle,
     InvalidSize,
     UnsupportedLayer,
+    InvalidGeometry,
+    InvalidCamera,
     InvalidWindow,
     WaylandUnavailable,
     MissingProtocol,

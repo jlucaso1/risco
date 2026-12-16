@@ -254,6 +254,44 @@ fn repeated_resize_and_restart_after_failure() -> DrawResult {
 }
 
 #[test]
+#[ignore = "requires a Wayland compositor"]
+fn invalid_camera_fails_only_with_a_nonempty_world_layer() -> DrawResult {
+    use crate::{Batch, Camera, Composition, Error, Event, Layer, Rect, with_window};
+    with_window::<2, _>(c"Camera", [320, 240], |window, renderer| {
+        assert!(matches!(window.wait()?, Event::Redraw { .. }));
+        let mut batch = Batch::default();
+        batch.canvas().rect(Rect::new(0., 0., 16., 16.), [255; 4])?;
+        batch.retain();
+        let empty = Batch::default();
+        let bad = Camera {
+            distance: 0.,
+            pitch_degrees: 0.,
+        };
+        let flat_only = Composition {
+            clear: [0, 0, 255, 255],
+            camera: bad,
+            layers: [Layer::Flat(&batch), Layer::Empty],
+        };
+        renderer.present(&flat_only)?;
+        let empty_world = Composition {
+            clear: [0, 0, 255, 255],
+            camera: bad,
+            layers: [Layer::Flat(&batch), Layer::World(&empty)],
+        };
+        window.request_frame()?;
+        renderer.present(&empty_world)?;
+        assert!(matches!(window.wait()?, Event::Redraw { .. }));
+        let world = Composition {
+            clear: [0, 0, 255, 255],
+            camera: bad,
+            layers: [Layer::Flat(&batch), Layer::World(&batch)],
+        };
+        assert_eq!(renderer.present(&world), Err(Error::InvalidCamera));
+        Ok(())
+    })
+}
+
+#[test]
 fn invalid_size_is_rejected_before_connecting() {
     let error = super::run(c"Bad size", [0, 32], |_, _| unreachable!());
     assert_eq!(error, Err(crate::Error::InvalidWindow));

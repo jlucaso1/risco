@@ -58,12 +58,21 @@ pub struct RotationY {
 }
 
 impl RotationY {
+    /// Build a rotation from an angle in radians. The angle must be finite.
     #[inline]
     pub fn radians(angle: f32) -> Self {
         let (sin, cos) = angle.sin_cos();
         Self { sin, cos }
     }
 
+    /// Build a rotation from an angle in degrees. The angle must be finite.
+    /// Camera pitch uses degrees, so this matches that unit.
+    #[inline]
+    pub fn degrees(angle: f32) -> Self {
+        Self::radians(angle.to_radians())
+    }
+
+    /// Pass a finite unit pair. A different magnitude scales the XZ plane.
     pub const fn from_sin_cos(sin: f32, cos: f32) -> Self {
         Self { sin, cos }
     }
@@ -181,11 +190,13 @@ impl Batch {
             .is_some_and(|len| len.get() as usize == self.vertices.len())
     }
 
+    /// Append one triangle. Positions are stored as given.
     pub fn triangle(&mut self, points: [Vertex; 3]) -> DrawResult {
         self.append(&points)
     }
 
     /// Appends complete triangles in order. The batch owns the copy.
+    /// Positions are stored as given.
     #[inline]
     pub fn triangles(&mut self, triangles: &[[Vertex; 3]]) -> DrawResult {
         self.append(triangles.as_flattened())
@@ -207,10 +218,18 @@ impl Batch {
         Ok(())
     }
 
+    /// Append a quad as two triangles in `a, b, c, a, c, d` order.
+    /// Positions are stored as given.
     pub fn quad(&mut self, [a, b, c, d]: [Vertex; 4]) -> DrawResult {
         self.append(&[a, b, c, a, c, d])
     }
 
+    /// Append an axis-aligned rectangle. Coordinates use the layer unit the
+    /// batch will be submitted with. The raw call stores values as given,
+    /// including negative sizes and non-finite coordinates, with the same
+    /// behavior in debug and release builds. `Canvas::rect` validates
+    /// before delegating here. Zero width or height draws a degenerate
+    /// rectangle, which progress bars rely on.
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Color) -> DrawResult {
         let corner = |x, y| Vertex::new([x, y, 0.], color);
         self.quad([
@@ -263,9 +282,18 @@ impl Batch {
     }
 }
 
+/// Camera for world layers. The camera looks toward negative Z from a
+/// positive distance on the Z axis. Fields stay public for direct setup.
+/// Use [`Camera::new`] or call [`Camera::validate`] after changing a field
+/// when the values come from input or saved state. Presenting a composition
+/// with a nonempty world layer also validates in both backends.
 #[derive(Debug, Clone, Copy)]
 pub struct Camera {
+    /// Distance from the world origin in world units. Must be finite and
+    /// greater than zero. Larger values than the far plane clip the scene.
     pub distance: f32,
+    /// Pitch around the X axis in degrees. Must be finite. Values past a
+    /// full turn wrap through the sine and cosine in each backend.
     pub pitch_degrees: f32,
 }
 
@@ -278,7 +306,32 @@ impl Default for Camera {
     }
 }
 
+impl Camera {
+    /// Build a camera and reject values the backends cannot project with.
+    /// Returns [`Error::InvalidCamera`] and builds nothing on bad input.
+    pub fn new(distance: f32, pitch_degrees: f32) -> DrawResult<Self> {
+        let camera = Self {
+            distance,
+            pitch_degrees,
+        };
+        camera.validate()?;
+        Ok(camera)
+    }
+
+    /// Check values set through the public fields or read from storage.
+    pub fn validate(&self) -> DrawResult {
+        if self.distance.is_finite() && self.distance > 0. && self.pitch_degrees.is_finite() {
+            Ok(())
+        } else {
+            Err(Error::InvalidCamera)
+        }
+    }
+}
+
 /// Layers share the frame's color and depth attachments and render in array order.
+/// A batch stores plain coordinates. The layer decides their unit. Flat
+/// layers use pixels with positive Y down. World layers use camera units
+/// with positive Y up and depth testing against the shared camera.
 #[derive(Clone, Copy, Default)]
 pub enum Layer<'a> {
     #[default]
@@ -358,6 +411,42 @@ mod tests {
         assert_eq!(y, 4.);
         assert_eq!(v[0].color, [1, 2, 3, 4]);
         RotationY::radians(0.).apply(&mut []);
+    }
+
+    #[test]
+    fn degrees_match_radians_for_a_quarter_turn() {
+        let mut v = [Vertex::new([1., 4., 2.], [1, 2, 3, 4])];
+        RotationY::degrees(90.).apply(&mut v);
+        let [x, y, z] = v[0].position;
+        assert!(x > 1.9 && (z + 1.).abs() < 1e-6 && y == 4.);
+        assert_eq!(v[0].color, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn camera_construction_rejects_unprojectable_values() {
+        assert_eq!(Camera::new(6., 18.).unwrap().validate(), Ok(()));
+        assert!(
+            Camera::new(100., 0.).is_ok(),
+            "past the far plane still projects"
+        );
+        for camera in [
+            Camera::new(0., 0.),
+            Camera::new(-6., 0.),
+            Camera::new(f32::NAN, 0.),
+            Camera::new(f32::INFINITY, 0.),
+            Camera::new(6., f32::NAN),
+            Camera::new(6., f32::INFINITY),
+        ] {
+            assert_eq!(camera.unwrap_err(), Error::InvalidCamera);
+        }
+        let mut camera = Camera {
+            distance: -1.,
+            pitch_degrees: 0.,
+        };
+        assert_eq!(camera.validate(), Err(Error::InvalidCamera));
+        camera.distance = 6.;
+        camera.pitch_degrees = f32::NAN;
+        assert_eq!(camera.validate(), Err(Error::InvalidCamera));
     }
 
     #[test]

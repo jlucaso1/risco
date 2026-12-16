@@ -68,7 +68,7 @@ fn draw(
         ui.retain();
         dial.paused = paused;
     }
-    ui.set_width(bar, (w - 48.) * angle / TAU)?;
+    ui.set_width(bar, (w - 48.).max(0.) * angle / TAU)?;
     Ok(())
 }
 
@@ -185,7 +185,7 @@ fn overlay(ui: &mut Batch, w: f32, h: f32) -> DrawResult<(RectId, Mark)> {
     ui.reserve_triangles(2 * (CELLS + 2 + PALETTE.len()))?;
     label(ui, TITLE, 24., 22., 4., ICE)?;
     label(ui, MODE, w - 57., 24., 3., MINT)?;
-    ui.rect(24., h - 48., w - 48., 1., GRID)?;
+    ui.rect(24., h - 48., (w - 48.).max(0.), 1., GRID)?;
     let bar = ui
         .canvas()
         .track_rect(Rect::new(24., h - 48., 0., 2.), MINT)?;
@@ -275,6 +275,9 @@ mod tests {
             ([320., 240.], 0.1, true),
             ([320., 240.], 1., false),
             ([800., 520.], 2., false),
+            ([47., 20.], 0.1, false),
+            ([32., 24.], 1., true),
+            ([1., 1.], 0., false),
         ] {
             scene.reset();
             draw(&mut scene, size, angle, paused, &mut dial).unwrap();
