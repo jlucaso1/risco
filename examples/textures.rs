@@ -15,7 +15,7 @@ fn checker() -> DrawResult<Image> {
             });
         }
     }
-    Image::new(8, 8, &pixels)
+    Image::from_vec(8, 8, pixels)
 }
 
 fn main() -> DrawResult {

@@ -735,7 +735,6 @@ impl<const N: usize> Frame<N> {
                 vk::cmd_write_timestamp(cmd, vk::PIPELINE_STAGE_TOP_OF_PIPE_BIT, self.queries, 0);
             }
             vk::cmd_begin_render_pass(cmd, &begin, vk::SUBPASS_CONTENTS_INLINE);
-            // Each pipeline uses one layout and matrix throughout this pass.
             // Flat and world pipelines share their vertex buffer.
             let mut binder = Binder::new(cmd, flat, world);
             #[cfg(feature = "mesh3d")]

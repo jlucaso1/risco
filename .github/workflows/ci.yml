@@ -29,7 +29,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libwayland-dev libegl-dev libopengl-dev libvulkan-dev libfreetype-dev \
+            libwayland-dev libegl-dev libopengl-dev libvulkan-dev libfreetype-dev fonts-dejavu-core \
             glslc spirv-tools
       - name: Validate shaders
         run: ./tools/shaders.sh --check
@@ -38,17 +38,20 @@ jobs:
           cargo fmt --check
           cargo clippy --locked --all-targets --no-default-features -- -D warnings
           cargo clippy --locked --all-targets -- -D warnings
-          cargo clippy --locked --all-targets --features input,text,textures -- -D warnings
+          cargo clippy --locked --all-targets --features input,text,vector,vector-font,mesh3d -- -D warnings
           cargo clippy --locked --all-targets --features vulkan -- -D warnings
           cargo clippy --locked --all-targets --all-features -- -D warnings
           cargo test --locked --release --all-targets --no-default-features
           cargo test --locked --release --all-targets
           cargo test --locked --release --all-targets --features vulkan
-          cargo test --locked --release --all-targets --no-default-features --features text
-          cargo test --locked --release --all-targets --features input,text,textures
+          cargo test --locked --release --all-targets --no-default-features --features text,vector,mesh3d
+          cargo test --locked --release --all-targets --features input,text,vector,vector-font,mesh3d
           cargo test --locked --release --all-targets --all-features
           cargo build --locked --release --no-default-features --features vulkan-probe --example vulkan
           cargo test --locked --doc --no-default-features
           cargo test --locked --doc
           cargo test --locked --doc --all-features
           cargo test --locked --doc --features vulkan
+          cargo rustdoc --locked --lib --no-default-features -- -D warnings -D missing-docs
+          cargo rustdoc --locked --lib --all-features -- -D warnings -D missing-docs
+          cargo package --offline --locked --all-features

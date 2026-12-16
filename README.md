@@ -374,7 +374,7 @@ This optional executable needs the system Vulkan loader. It samples memory befor
 
 ## Test
 
-[CI](.github/workflows/ci.yml) uses Rust 1.95.0 and Ubuntu 26.04. The graphics tests link `wl_display_dispatch_timeout`, which Ubuntu 26.04 provides through Wayland 1.24. Install `libwayland-dev`, `libegl-dev`, `libopengl-dev` and `libvulkan-dev` for the graphics builds. The `vector-font` feature also needs `libfreetype-dev`. CPU-only builds need none of them. The vector font tests skip when no system font file is present.
+[CI](.github/workflows/ci.yml) uses Rust 1.95.0 and Ubuntu 26.04. The graphics tests link `wl_display_dispatch_timeout`, which Ubuntu 26.04 provides through Wayland 1.24. Install `libwayland-dev`, `libegl-dev`, `libopengl-dev` and `libvulkan-dev` for the graphics builds. The `vector-font` feature also needs `libfreetype-dev`. CPU-only builds need none of them. CI installs `fonts-dejavu-core`. Local tests that load fonts skip when no supported system font is present. Run the package check from a clean checkout.
 
 Run `./tools/shaders.sh --check` with `glslc` and `spirv-tools` to validate both the checked-in shaders and a fresh compilation. This leaves the working tree unchanged.
 
@@ -384,23 +384,23 @@ Run the same checks locally with Forge.
 forge fmt --check
 forge clippy --locked --all-targets --no-default-features -- -D warnings
 forge clippy --locked --all-targets -- -D warnings
-forge clippy --locked --all-targets --features input,text,textures -- -D warnings
+forge clippy --locked --all-targets --features input,text,vector,vector-font,mesh3d -- -D warnings
 forge clippy --locked --all-targets --features vulkan -- -D warnings
 forge clippy --locked --all-targets --all-features -- -D warnings
 forge test --locked --release --all-targets --no-default-features
 forge test --locked --release --all-targets
 forge test --locked --release --all-targets --features vulkan
-forge test --locked --release --all-targets --no-default-features --features text
-forge test --locked --release --all-targets --features input,text,textures
-forge test --locked --release --all-targets --features vector-font
-forge test --locked --release --all-targets --features mesh3d
-forge test --locked --release --all-targets --features vulkan,mesh3d
+forge test --locked --release --all-targets --no-default-features --features text,vector,mesh3d
+forge test --locked --release --all-targets --features input,text,vector,vector-font,mesh3d
 forge test --locked --release --all-targets --all-features
 forge build --locked --release --no-default-features --features vulkan-probe --example vulkan
 forge test --locked --doc --no-default-features
 forge test --locked --doc
 forge test --locked --doc --all-features
 forge test --locked --doc --features vulkan
+forge rustdoc --locked --lib --no-default-features -- -D warnings -D missing-docs
+forge rustdoc --locked --lib --all-features -- -D warnings -D missing-docs
+forge package --offline --locked --all-features
 ```
 
 The Wayland builds use this guide for doctests. Window examples compile with `no_run`. Run the GPU and instruction checks below separately on a machine with the required hardware.
@@ -435,12 +435,12 @@ The graphics paths call native libraries and stay outside Miri. Run those throug
 
 ### GPU checks
 
-Run the GPU tests in a Wayland session. They cover the callback loop and a five-layer composition. The 48-frame test reads pixels after presentation work. It checks depth, blending, clipping, resize, layer order and draw counts. Vulkan requires transfer-source support. Each reused image in the retained fixture needs one 96-byte update, no new vertex buffer and no command recording. A separate grid test changes the same three cells among 16,384 rectangles in one, two and 64 retained layers. It verifies the rendered colors and checks that Vulkan copies only 288 vertex bytes per reused image when the edits span multiple batches. The checks count application work. Run them with optional features to cover textured layers and nested OpenGL contexts.
+Run the GPU tests in a Wayland session. They cover the callback loop and a five-layer composition. The 48-frame test reads pixels after presentation work. It checks depth, blending, clipping, resize, layer order and draw counts. Vulkan requires transfer-source support. Each reused image in the retained fixture needs one 96-byte update, no new vertex buffer and no command recording. A separate grid test changes the same three cells among 16,384 rectangles in one, two and 64 retained layers. It verifies the rendered colors and checks that Vulkan copies only 288 vertex bytes per reused image when the edits span multiple batches. The checks count application work. The extended checks cover partial texture updates, indexed meshes, camera changes and nested OpenGL contexts. The glyph readback test requires a system font such as DejaVu Sans.
 
 ```sh
 forge test --locked --release --lib -- --ignored --test-threads=1
 forge test --locked --release --lib --features vulkan -- --ignored --test-threads=1
-forge test --locked --release --lib --features input,text,textures linux::checks -- --ignored --test-threads=1
+forge test --locked --release --lib --features input,text,vector,vector-font,mesh3d linux::checks -- --ignored --test-threads=1
 forge test --locked --release --lib --all-features linux::checks -- --ignored --test-threads=1
 ```
 

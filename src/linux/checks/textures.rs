@@ -625,3 +625,53 @@ fn partial_texture_updates_upload_only_the_dirty_rect() -> DrawResult {
         Ok(())
     })
 }
+
+#[cfg(feature = "vector-font")]
+#[test]
+#[ignore = "requires a Wayland compositor, a system font and GPU readback"]
+fn clipped_glyph_matches_atlas_coverage() -> DrawResult {
+    use crate::{Camera, Composition, Layer, Point, Rect, TexturedBatch, VectorFont};
+    let path = crate::vector_font::system_font().expect("install DejaVu Sans for the glyph check");
+    let font = VectorFont::load(&path, 32, &['A'], None)?;
+    let atlas = font.image();
+    let glyph = font.placements("A", 16., 8.).next().unwrap()?;
+    let u = (glyph.uv[0] * atlas.width() as f32).round() as usize;
+    let v = (glyph.uv[1] * atlas.height() as f32).round() as usize;
+    Connection::with_window(c"Glyph coverage", [128, 96], |window| {
+        let mut gpu = Gpu::open(window)?;
+        let texture = gpu.create_texture(atlas)?;
+        let mut batch = TexturedBatch::default();
+        let cut = glyph.dst.origin.x as usize + glyph.dst.size.width as usize / 2;
+        batch
+            .canvas()
+            .clipped(Rect::new(cut as f32, 0., 128., 96.))
+            .translated(16., 8.)
+            .draw_text(&font, texture, "A", Point { x: 0., y: 0. }, [255; 4])?;
+        window.request_frame()?;
+        let pixels = gpu.render_pixels(&Composition {
+            clear: [0, 0, 0, 255],
+            camera: Camera::default(),
+            layers: [Layer::TexturedFlat(&batch)],
+        })?;
+        let [w, h] = window.size().map(|n| n as usize);
+        let mut partial = false;
+        for row in 0..glyph.dst.size.height as usize {
+            for col in 0..glyph.dst.size.width as usize {
+                let x = glyph.dst.origin.x as usize + col;
+                let y = glyph.dst.origin.y as usize + row;
+                let a = atlas.pixels()[((v + row) * atlas.width() as usize + u + col) * 4 + 3];
+                let expected = if x < cut { 0 } else { a };
+                partial |= expected > 0 && expected < 255;
+                let at = ((h - 1 - y) * w + x) * 4;
+                assert!(
+                    pixels[at..at + 3].iter().all(|c| c.abs_diff(expected) <= 1),
+                    "at {x},{y} got {:?} expected {expected}",
+                    &pixels[at..at + 3]
+                );
+            }
+        }
+        assert!(partial);
+        assert!(matches!(window.wait()?, Event::Redraw { .. }));
+        Ok(())
+    })
+}
