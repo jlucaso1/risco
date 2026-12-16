@@ -71,6 +71,36 @@ struct Pipeline {
 #[derive(Default)]
 pub(super) struct Instances(OnceCell<Option<Pipeline>>);
 
+// Test builds only. RISCO_GL_INSTANCING_MODE picks the path a dense
+// group must take in GPU validation. Unset and "auto" keep the
+// backend choice. "required" fails when the accelerated pipeline is
+// unavailable. "legacy" forces the per-instance path. Any other
+// value fails closed. The variable is read once, when the pipeline
+// is first initialized, and the OnceCell caches the outcome.
+#[cfg(test)]
+const MODE_ENV: &str = "RISCO_GL_INSTANCING_MODE";
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestMode {
+    Auto,
+    Required,
+    Legacy,
+    Invalid,
+}
+
+#[cfg(test)]
+fn mode_from(value: Option<&std::ffi::OsStr>) -> TestMode {
+    use std::ffi::OsStr;
+    match value {
+        None => TestMode::Auto,
+        Some(v) if v == OsStr::new("auto") => TestMode::Auto,
+        Some(v) if v == OsStr::new("required") => TestMode::Required,
+        Some(v) if v == OsStr::new("legacy") => TestMode::Legacy,
+        Some(_) => TestMode::Invalid,
+    }
+}
+
 fn failure(code: u32) -> Error {
     match code {
         0x0505 => Error::OutOfMemory,
@@ -255,7 +285,29 @@ impl Instances {
         if models.len() >= 32 {
             if self.0.get().is_none() {
                 // SAFETY: The renderer made this window's context current.
+                #[cfg(not(test))]
                 let _ = self.0.set(unsafe { Pipeline::create(ctx) }?);
+                #[cfg(test)]
+                {
+                    let mode = mode_from(std::env::var_os(MODE_ENV).as_deref());
+                    match mode {
+                        TestMode::Legacy => {
+                            let _ = self.0.set(None);
+                        }
+                        TestMode::Invalid => {
+                            let _ = self.0.set(None);
+                            return Err(Error::UnsupportedProfile);
+                        }
+                        TestMode::Auto | TestMode::Required => {
+                            let created = unsafe { Pipeline::create(ctx) }?;
+                            let missing = created.is_none();
+                            let _ = self.0.set(created);
+                            if missing && mode == TestMode::Required {
+                                return Err(Error::UnsupportedProfile);
+                            }
+                        }
+                    }
+                }
             }
             if let Some(Some(pipeline)) = self.0.get() {
                 return unsafe { pipeline.submit(mesh, models) };
@@ -281,5 +333,19 @@ mod tests {
         assert!(!supports(c"3.2", extensions));
         assert!(!supports(c"OpenGL ES 3.1", extensions));
         assert!(!supports(c"4.6", c"GL_ARB_vertex_program_extra"));
+    }
+
+    fn value(s: &str) -> Option<&std::ffi::OsStr> {
+        Some(std::ffi::OsStr::new(s))
+    }
+
+    #[test]
+    fn test_modes_parse_deterministically() {
+        assert_eq!(mode_from(None), TestMode::Auto);
+        assert_eq!(mode_from(value("auto")), TestMode::Auto);
+        assert_eq!(mode_from(value("required")), TestMode::Required);
+        assert_eq!(mode_from(value("legacy")), TestMode::Legacy);
+        assert_eq!(mode_from(value("yes")), TestMode::Invalid);
+        assert_eq!(mode_from(value("1")), TestMode::Invalid);
     }
 }

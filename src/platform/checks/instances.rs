@@ -14,7 +14,7 @@ pub(super) fn calls(count: usize) -> usize {
 }
 
 #[test]
-#[ignore = "requires Wayland and GPU readback"]
+#[ignore = "requires Wayland and GPU readback. GL only: pin one path per invocation with RISCO_GL_INSTANCING_MODE=required or =legacy"]
 fn instance_ranges_survive_growth_reordering_and_reuse() -> DrawResult {
     Connection::with_window(c"Instance ranges", [256, 256], |window| {
         let gpu = Gpu::open(window)?;
