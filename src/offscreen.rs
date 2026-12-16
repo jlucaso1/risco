@@ -442,6 +442,28 @@ impl Offscreen {
                 return;
             }
         }
+        // Integer blend for one shared color. The guard keeps the f64
+        // weights within about 2^-38 of the exact barycentric weights,
+        // so with the f32 color within 2^-24 of byte / 255 the f64
+        // blend lands within 1e-4 byte of the exact rational value the
+        // integer path rounds. That value keeps at least 0.5 / 255
+        // byte from every half step. The recovered byte must also
+        // reproduce the stored f32 color exactly, which excludes
+        // colors interpolated during clipping.
+        let uniform_color: Option<Color> = if uniform.is_none()
+            && v0.color == v1.color
+            && v1.color == v2.color
+            && area * 4096. >= (max_x - min_x + 1.) * (max_y - min_y + 1.)
+        {
+            let color = std::array::from_fn(|i| (v0.color[i] * 255.).round() as u8);
+            if std::array::from_fn(|i| f32::from(color[i]) / 255.) == v0.color {
+                Some(color)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         // Stepping keeps byte-identical output only under this guard,
         // and only on rows wide enough to repay the per-row direct
         // initialization at each row start. The ratio keeps each direct
@@ -453,7 +475,11 @@ impl Offscreen {
         // blended byte by under 0.001. Pixels inside either band
         // recompute from the direct edge functions.
         let span_prod = (max_x - min_x + 1.) * (max_y - min_y + 1.);
-        if uniform.is_none() && area * 4096. >= span_prod && x_end - x_start >= 32 {
+        if uniform.is_none()
+            && uniform_color.is_none()
+            && area * 4096. >= span_prod
+            && x_end - x_start >= 32
+        {
             let info = SteppedSpan {
                 tri: [*v0, *v1, *v2],
                 top_left,
@@ -476,6 +502,18 @@ impl Offscreen {
                 let index = (y as usize * self.width as usize + x as usize) * 4;
                 if let Some(color) = uniform {
                     self.pixels[index..index + 4].copy_from_slice(&color);
+                    continue;
+                }
+                if let Some(fg) = uniform_color {
+                    let alpha = u32::from(fg[3]);
+                    let rest = 255 - alpha;
+                    for channel in 0..3 {
+                        let bg = u32::from(self.pixels[index + channel]);
+                        self.pixels[index + channel] =
+                            ((u32::from(fg[channel]) * alpha + bg * rest + 127) / 255) as u8;
+                    }
+                    let bg_alpha = u32::from(self.pixels[index + 3]);
+                    self.pixels[index + 3] = ((alpha * 255 + bg_alpha * rest + 127) / 255) as u8;
                     continue;
                 }
                 let weights = [w0 / area, w1 / area, w2 / area];
@@ -1701,6 +1739,49 @@ mod tests {
                 "fuzz hostile {tri:?} does not force stepping"
             );
             assert_stepped_matches_direct(width, height, tri, colors);
+        }
+    }
+
+    #[test]
+    fn integer_uniform_blend_matches_f64_reference_on_varied_destinations() {
+        let mut rng = TestRng::new(0x592a_0004);
+        let cases: [(f32, f32); 3] = [(2., 2.), (46., 5.), (20., 30.)];
+        let clipped: [(f32, f32); 3] = [(-10., -5.), (60., 8.), (20., 40.)];
+        for (tri, src) in [
+            (cases, [200, 90, 40, 0]),
+            (cases, [200, 90, 40, 1]),
+            (cases, [200, 90, 40, 128]),
+            (cases, [200, 90, 40, 254]),
+            (clipped, [17, 231, 99, 128]),
+        ] {
+            let mut offscreen = Offscreen::new(48, 32).unwrap();
+            for pixel in offscreen.pixels.as_chunks_mut::<4>().0 {
+                *pixel = std::array::from_fn(|_| rng.next() as u8);
+            }
+            let before = offscreen.pixels().to_vec();
+            let mut batch = Batch::default();
+            batch
+                .triangle(tri.map(|(x, y)| Vertex::new([x, y, 0.], src)))
+                .unwrap();
+            offscreen.draw_batch(&batch);
+            let tri64 = tri.map(|(x, y)| (f64::from(x), f64::from(y)));
+            for y in 0..32u32 {
+                for x in 0..48u32 {
+                    let index = (y as usize * 48 + x as usize) * 4;
+                    let dst: Color = before[index..index + 4].try_into().unwrap();
+                    let want = if reference_covered(&tri64, f64::from(x) + 0.5, f64::from(y) + 0.5)
+                    {
+                        reference_blend(dst, src)
+                    } else {
+                        dst
+                    };
+                    assert_eq!(
+                        &offscreen.pixels()[index..index + 4],
+                        &want,
+                        "{src:?} at ({x}, {y})"
+                    );
+                }
+            }
         }
     }
 
