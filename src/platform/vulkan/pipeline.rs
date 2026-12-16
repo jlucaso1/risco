@@ -438,6 +438,12 @@ impl Drop for Pipelines {
             if !self.world_opaque.0.is_null() {
                 vk::destroy_pipeline(self.device, self.world_opaque, null());
             }
+            if !self.backdrop_opaque.0.is_null() {
+                vk::destroy_pipeline(self.device, self.backdrop_opaque, null());
+            }
+            if !self.flat_opaque.0.is_null() {
+                vk::destroy_pipeline(self.device, self.flat_opaque, null());
+            }
             if !self.backdrop.0.is_null() {
                 vk::destroy_pipeline(self.device, self.backdrop, null());
             }
