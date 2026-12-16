@@ -19,6 +19,29 @@ forge run --release --features input,text --example timeline
 
 [Timeline](examples/timeline.rs) displays a scrollable grid of 8,192 cells. Four retained batches hold the panels, visible cells, selection and text. Click or drag to select a cell. Use the wheel to scroll independently. The arrow keys, Tab, Home and End bring the selection back into view. Space and Enter cycle values. Keys 1 through 4 set a value directly.
 
+## Play Sunward
+
+[Sunward](examples/sunward/main.rs) is a third-person game. Collect six turquoise shards, avoid the red sentries and return to the gold gate. You have three hearts. The radar rotates with the camera. The white marker points along the character's heading.
+
+```sh
+forge run --locked --release --features input,text,vector,mesh3d --example sunward
+forge run --locked --release --features vulkan,input,text,vector,mesh3d --example sunward
+```
+
+| Action | Controls |
+|---|---|
+| Play, resume or retry | Click the button or press Enter |
+| Move relative to the camera | W, A, S, D |
+| Orbit and tilt | Drag with the right mouse button. Q and E also turn the camera. |
+| Zoom | Mouse wheel |
+| Dash in the current direction | Space or left click. The meter refills in 1.6 seconds. |
+| Pause | P or the pause button. Losing keyboard focus also pauses the game. |
+| Exit | Escape |
+
+The [simulation](examples/sunward/sim.rs) advances at 120 ticks per second. It owns collision, pursuit, health and pickup rules. The [environment](examples/sunward/art.rs) uses indexed terrain and repeated mesh instances. The [HUD](examples/sunward/ui.rs) retains the panels and labels separately from moving markers. The game uses the public drawing and input APIs without extra dependencies.
+
+Append `-- --replay` to either command to run a deterministic route and exit. The replay advances two ticks per redraw. It prints the outcome and mean microseconds per frame for simulation and geometry together (`build_us`) and the call to `Renderer::present` (`present_us`). Window waits and initial asset construction are outside both timers. Presentation can include driver waits. Use GPU timestamps to measure GPU execution separately.
+
 ## Vulkan
 
 ```sh

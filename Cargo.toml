@@ -45,6 +45,11 @@ name = "textures"
 required-features = ["wayland", "textures"]
 
 [[example]]
+name = "sunward"
+test = true
+required-features = ["input", "mesh3d", "text", "vector"]
+
+[[example]]
 name = "mesh"
 required-features = ["wayland", "mesh3d"]
 
