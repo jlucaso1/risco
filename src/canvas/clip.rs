@@ -1,5 +1,5 @@
 use super::{Canvas, Point, Rect, Transform2D};
-use crate::{Color, DrawResult, Vertex};
+use crate::{Color, DrawResult, Error, Vertex};
 
 #[cfg(feature = "textures")]
 mod image;
@@ -127,7 +127,9 @@ fn pt(x: f32, y: f32) -> Point {
 /// transformation returns `Error::InvalidGeometry`
 /// and leaves the batch unchanged. Degenerate pieces from clipping are
 /// omitted. The view has no `track_rect`, because a clipped rectangle no
-/// longer has the six vertices that `Batch::set_width` edits.
+/// longer has the six vertices that `Batch::set_width` edits. Externally
+/// tessellated triangles with per-vertex color enter through
+/// [`Clipped::triangles`].
 pub struct Clipped<'a> {
     canvas: Canvas<'a>,
     clip: Option<Bounds>,
@@ -262,6 +264,79 @@ impl Clipped<'_> {
         self.quad(r.checked_corners()?, color)
     }
 
+    /// Append triangles tessellated outside the library, clipped to the
+    /// current bounds. This is the checked, clipped counterpart of
+    /// [`Batch::triangles`](crate::Batch::triangles), which stays raw and
+    /// stores values as given. Input order is preserved. A triangle fully
+    /// inside is appended with its attributes unchanged, a triangle fully
+    /// outside is dropped, and a partial triangle becomes a fan of at most
+    /// five triangles with degenerate pieces omitted.
+    ///
+    /// The view transform applies to X and Y before clipping in pixel
+    /// space. Z is not transformed: it is carried through and interpolated
+    /// at clip crossings, so a triangle crossing the flat layer Z range
+    /// keeps the same depth field and the renderer still cuts it at those
+    /// planes. Colors are straight RGBA, matching the shader and CPU
+    /// rasterizer, which interpolate the straight channels and premultiply
+    /// per pixel. A vertex created at a crossing therefore stores the
+    /// interpolated straight color rounded to the nearest byte, within one
+    /// byte step of the exact field; a pixel can differ from an unclipped
+    /// render masked to the same rectangle by about one byte step per
+    /// overlapping clipped layer, and a pixel center lying exactly on a
+    /// cut edge follows the stored f32 crossing, as it does for the
+    /// uniform-color clip. Uniform colors stay exact. A crossing on
+    /// an edge shared by two triangles is identical bit for bit from
+    /// either direction when the shared endpoints match, so translucent
+    /// neighbours neither gap nor double-blend along the cut.
+    ///
+    /// Every vertex is checked: a non-finite Z, or an X or Y that is
+    /// non-finite after transformation, anywhere in the slice returns
+    /// `Error::InvalidGeometry`. The check runs even when the clip is
+    /// empty. Any failure, including allocation failure partway through,
+    /// leaves the batch exactly as it was: prefix vertices, marks, tracked
+    /// handles and retention are unchanged, although the allocation may
+    /// have grown. Only emitted vertices can grow the allocation, so a
+    /// mostly invisible slice reserves nothing for the dropped part.
+    pub fn triangles(&mut self, triangles: &[[Vertex; 3]]) -> DrawResult {
+        let (clip, transform) = (self.clip, self.transform);
+        // One rollback for the whole slice: appends only extend the vertex
+        // storage, so truncating back to the starting length on failure
+        // restores the prefix without touching the key, the tracked
+        // boundary, retention or the upload journal.
+        self.canvas.batch.try_append(|batch| {
+            for tri in triangles {
+                // The identity view is the common case and needs no
+                // arithmetic; it also keeps -0.0 coordinates bit-exact.
+                let tri = if transform == Transform2D::IDENTITY {
+                    *tri
+                } else {
+                    tri.map(|v| {
+                        let p = transform.apply(pt(v.position[0], v.position[1]));
+                        Vertex::new([p.x, p.y, v.position[2]], v.color)
+                    })
+                };
+                if !tri.iter().all(|v| v.position.iter().all(|c| c.is_finite())) {
+                    return Err(Error::InvalidGeometry);
+                }
+                let Some(bounds) = clip else {
+                    continue;
+                };
+                match classify(&tri.map(|v| v.point()), bounds) {
+                    Class::Inside => batch.triangle(tri)?,
+                    Class::Outside => {}
+                    Class::Partial => {
+                        // Bounded stack scratch per primitive: a clipped
+                        // triangle fans into at most five triangles.
+                        let mut out = [[Vertex::default(); 3]; 5];
+                        let len = clip_triangle_partial(tri, bounds, &mut out);
+                        batch.triangles(&out[..len])?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn draw(&mut self, tris: &[[Point; 3]], color: Color) -> DrawResult {
         let Some(bounds) = self.clip else {
             return Ok(());
@@ -341,11 +416,34 @@ trait ClipPoint: Copy + Default {
 }
 
 impl ClipPoint for Point {
+    #[inline]
     fn point(self) -> Point {
         self
     }
+    #[inline]
     fn crossing(self, _: Self, _: f64, point: Point) -> Self {
         point
+    }
+}
+
+impl ClipPoint for Vertex {
+    #[inline]
+    fn point(self) -> Point {
+        pt(self.position[0], self.position[1])
+    }
+
+    /// Interpolate Z and the straight color in f64, in the same space the
+    /// shader and CPU rasterizer interpolate, then repack the color into
+    /// RGBA8. Interpolating premultiplied channels and unpremultiplying
+    /// for storage would instead blow up the error at low alpha.
+    fn crossing(self, other: Self, t: f64, point: Point) -> Self {
+        let z = f64::from(self.position[2])
+            + (f64::from(other.position[2]) - f64::from(self.position[2])) * t;
+        let color = std::array::from_fn(|i| {
+            let (a, b) = (f64::from(self.color[i]), f64::from(other.color[i]));
+            (a + (b - a) * t).round() as u8
+        });
+        Vertex::new([point.x, point.y, z as f32], color)
     }
 }
 
@@ -995,6 +1093,531 @@ mod tests {
                     "{rect:?} {transform:?} quad={use_quad}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    fn vtx(x: f32, y: f32, z: f32, color: Color) -> Vertex {
+        Vertex::new([x, y, z], color)
+    }
+
+    /// Render `clipped` and the same input unclipped, mask the unclipped
+    /// render to the pixel centers inside `clip`, and return the largest
+    /// byte difference plus the count of coverage flips at ambiguous
+    /// centers. A center within 1e-3 of a raw edge, of the clip boundary
+    /// or of a Z plane contour can flip coverage because the stored f32
+    /// crossing shifts the edge by about 1e-6; the uniform-color clip has
+    /// the same behavior. A center exactly on a fan diagonal of a piece
+    /// whose Z crosses a layer plane can also drop in the CPU rasterizer,
+    /// which already happens for the same fan submitted raw. Every other
+    /// pixel must match within the byte
+    /// bound the caller asserts, and pixels outside the mask must stay at
+    /// the clear color in the clipped render, exactly.
+    fn masked_oracle_diff(
+        clipped: &Batch,
+        raw: &[[Vertex; 3]],
+        clip: Rect,
+        extent: u32,
+    ) -> DrawResult<(u8, usize)> {
+        const CLEAR: Color = [12, 14, 20, 255];
+        let mut got = crate::Offscreen::new(extent, extent)?;
+        got.clear(CLEAR);
+        got.draw_batch(clipped);
+        let mut raw_batch = Batch::default();
+        raw_batch.triangles(raw)?;
+        let mut want = crate::Offscreen::new(extent, extent)?;
+        want.clear(CLEAR);
+        want.draw_batch(&raw_batch);
+        let bounds = Bounds::from_rect(clip).unwrap();
+        let ambiguous = |cx: f64, cy: f64| {
+            let near = |v: f64| v.abs() < 1e-3;
+            if near(cx - f64::from(bounds.left))
+                || near(cx - f64::from(bounds.right))
+                || near(cy - f64::from(bounds.top))
+                || near(cy - f64::from(bounds.bottom))
+            {
+                return true;
+            }
+            raw.iter().any(|tri| {
+                let p: [[f64; 3]; 3] = tri.map(|v| v.position.map(f64::from));
+                let edge = |a: [f64; 3], b: [f64; 3]| {
+                    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                    let len2 = dx * dx + dy * dy;
+                    let t = if len2 == 0. {
+                        0.
+                    } else {
+                        (((cx - a[0]) * dx + (cy - a[1]) * dy) / len2).clamp(0., 1.)
+                    };
+                    let (ex, ey) = (a[0] + dx * t - cx, a[1] + dy * t - cy);
+                    ex * ex + ey * ey < 1e-6
+                };
+                if edge(p[0], p[1]) || edge(p[1], p[2]) || edge(p[2], p[0]) {
+                    return true;
+                }
+                // Z at the center, when inside, near a layer plane.
+                let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1])
+                    - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
+                if area == 0. {
+                    return false;
+                }
+                let w = [
+                    ((p[1][0] - cx) * (p[2][1] - cy) - (p[1][1] - cy) * (p[2][0] - cx)) / area,
+                    ((p[2][0] - cx) * (p[0][1] - cy) - (p[2][1] - cy) * (p[0][0] - cx)) / area,
+                    ((p[0][0] - cx) * (p[1][1] - cy) - (p[0][1] - cy) * (p[1][0] - cx)) / area,
+                ];
+                if w.iter().any(|w| *w < 0.) {
+                    return false;
+                }
+                let z: f64 = w.iter().zip(p).map(|(w, v)| w * v[2]).sum();
+                near(z - 1.) || near(z + 1.)
+            }) || clipped.vertices().as_chunks::<3>().0.iter().any(|tri| {
+                let crosses = tri.iter().any(|v| v.position[2] < -1.)
+                    || tri.iter().any(|v| v.position[2] > 1.);
+                crosses
+                    && [(0, 1), (1, 2), (2, 0)].iter().any(|&(i, j)| {
+                        let (a, b) = (tri[i].position, tri[j].position);
+                        let (dx, dy) = (f64::from(b[0] - a[0]), f64::from(b[1] - a[1]));
+                        let len2 = dx * dx + dy * dy;
+                        if len2 == 0. {
+                            return false;
+                        }
+                        let t = (((cx - f64::from(a[0])) * dx + (cy - f64::from(a[1])) * dy)
+                            / len2)
+                            .clamp(0., 1.);
+                        let (ex, ey) =
+                            (f64::from(a[0]) + dx * t - cx, f64::from(a[1]) + dy * t - cy);
+                        ex * ex + ey * ey < 1e-6
+                    })
+            })
+        };
+        let (mut max_diff, mut flips) = (0u8, 0usize);
+        for y in 0..extent {
+            for x in 0..extent {
+                let center = pt(x as f32 + 0.5, y as f32 + 0.5);
+                let expected = if bounds.contains(center) {
+                    want.pixel(x, y).unwrap()
+                } else {
+                    assert_eq!(got.pixel(x, y), Some(CLEAR), "painted outside clip");
+                    CLEAR
+                };
+                let diff = got
+                    .pixel(x, y)
+                    .unwrap()
+                    .iter()
+                    .zip(expected)
+                    .map(|(g, w)| g.abs_diff(w))
+                    .max()
+                    .unwrap();
+                if diff > 1 && ambiguous(f64::from(center.x), f64::from(center.y)) {
+                    flips += 1;
+                } else {
+                    max_diff = max_diff.max(diff);
+                }
+            }
+        }
+        Ok((max_diff, flips))
+    }
+
+    #[test]
+    fn external_triangles_inside_verbatim_outside_dropped_empty_ok() -> DrawResult {
+        let inside = [
+            vtx(12., 12., -0.5, [255, 0, 0, 128]),
+            vtx(28., 14., 0.25, [0, 255, 0, 200]),
+            vtx(14., 28., 0.75, [0, 0, 255, 255]),
+        ];
+        let outside = [
+            vtx(-40., 12., 0., RED),
+            vtx(-20., 12., 0., RED),
+            vtx(-40., 28., 0., RED),
+        ];
+        let mut batch = Batch::default();
+        batch.canvas().clipped(CLIP).triangles(&[])?;
+        batch
+            .canvas()
+            .clipped(CLIP)
+            .triangles(&[outside, inside, outside])?;
+        assert_eq!(batch.vertices(), inside.as_slice());
+
+        // An empty clip drops valid input but still validates it, matching
+        // the uniform-color calls.
+        let mut batch = Batch::default();
+        batch
+            .canvas()
+            .clipped(Rect::new(10., 10., 0., 20.))
+            .triangles(&[inside])?;
+        assert!(batch.vertices().is_empty());
+        let mut bad = inside;
+        bad[1].position[2] = f32::NAN;
+        assert_eq!(
+            batch
+                .canvas()
+                .clipped(Rect::new(10., 10., 0., 20.))
+                .triangles(&[bad]),
+            Err(Error::InvalidGeometry)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn external_crossings_interpolate_straight_color_and_z() -> DrawResult {
+        // A is transparent red, B opaque blue, C opaque green. The left
+        // plane cuts A-B and A-C at their midpoints. Straight-space
+        // interpolation gives [128, 0, 128, 128] on A-B; premultiplied
+        // interpolation repacked to straight would give [0, 0, 255, 128]
+        // and visibly shift the gradient. Z runs past both flat layer
+        // planes (-1 and 1) and must keep its field through the cut.
+        let tri = [
+            vtx(0., 20., -2., [255, 0, 0, 0]),
+            vtx(20., 20., 2., [0, 0, 255, 255]),
+            vtx(20., 30., 0.5, [0, 255, 0, 255]),
+        ];
+        let mut batch = Batch::default();
+        batch.canvas().clipped(CLIP).triangles(&[tri])?;
+        within(&batch, Bounds::from_rect(CLIP).unwrap());
+        for expected in [
+            vtx(10., 20., 0., [128, 0, 128, 128]),
+            vtx(10., 25., -0.75, [128, 128, 0, 128]),
+            tri[1],
+            tri[2],
+        ] {
+            assert!(
+                batch.vertices().contains(&expected),
+                "missing {expected:?} in {:?}",
+                batch.vertices()
+            );
+        }
+        let (diff, flips) = masked_oracle_diff(&batch, &[tri], CLIP, 40)?;
+        assert!(diff <= 1 && flips == 0, "diff {diff} flips {flips}");
+        Ok(())
+    }
+
+    #[test]
+    fn external_shared_edge_crossing_is_identical_in_both_directions() {
+        let a = vtx(-3., 7., -1.5, [255, 10, 0, 0]);
+        let b = vtx(11., 29., 1.5, [0, 20, 255, 255]);
+        for (axis, bound) in [(0, 5.), (1, 20.)] {
+            let ab = intersect(a, b, axis, bound);
+            let ba = intersect(b, a, axis, bound);
+            assert_eq!(ab.position.map(f32::to_bits), ba.position.map(f32::to_bits));
+            assert_eq!(ab.color, ba.color);
+        }
+    }
+
+    #[test]
+    fn external_translucent_quad_has_no_seam_in_either_diagonal_order() -> DrawResult {
+        // Gradient quad larger than the clip, translucent, cut on all four
+        // sides. Either diagonal, clipped piece by piece, must match the
+        // masked unclipped render within one byte step: a gap or a double
+        // blend along the shared diagonal or the cut would exceed that.
+        let corners = [
+            vtx(-10., -10., 0., [255, 0, 0, 160]),
+            vtx(50., -10., 0., [0, 255, 0, 160]),
+            vtx(50., 50., 0., [0, 0, 255, 160]),
+            vtx(-10., 50., 0., [255, 255, 0, 160]),
+        ];
+        let [a, b, c, d] = corners;
+        for tris in [[[a, b, c], [a, c, d]], [[a, b, d], [b, c, d]]] {
+            let mut batch = Batch::default();
+            batch.canvas().clipped(CLIP).triangles(&tris)?;
+            assert_eq!(area(batch.vertices()), 400.);
+            assert_eq!(covered_pixels(&batch, 40), 400);
+            let (diff, flips) = masked_oracle_diff(&batch, &tris, CLIP, 40)?;
+            assert!(diff <= 1 && flips == 0, "diff {diff} flips {flips}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn external_late_failure_leaves_prefix_handles_and_retention() -> DrawResult {
+        let mut batch = Batch::default();
+        let handle = batch
+            .canvas()
+            .track_rect(Rect::new(12., 12., 4., 4.), RED)?;
+        let mark = batch.mark()?;
+        batch.retain();
+        let before = batch.vertices().to_vec();
+        let (key, tracked) = (batch.key, batch.tracked);
+        assert!(batch.retained());
+
+        let inside = [
+            vtx(12., 12., 0., [255, 0, 0, 128]),
+            vtx(28., 12., 0., [0, 255, 0, 128]),
+            vtx(12., 28., 0., [0, 0, 255, 128]),
+        ];
+        let partial = [
+            vtx(0., 20., 0., RED),
+            vtx(40., 20., 0., RED),
+            vtx(20., 40., 0., RED),
+        ];
+        // Valid pieces first, failure in the last triangle: nothing from
+        // this call may survive, and nothing before it may change.
+        for bad in [
+            vtx(f32::NAN, 20., 0., RED),
+            vtx(20., f32::INFINITY, 0., RED),
+            vtx(20., 20., f32::NAN, RED),
+            vtx(20., 20., f32::NEG_INFINITY, RED),
+        ] {
+            assert_eq!(
+                batch.canvas().clipped(CLIP).triangles(&[
+                    inside,
+                    partial,
+                    [bad, inside[1], inside[2]]
+                ]),
+                Err(Error::InvalidGeometry)
+            );
+            assert_eq!(batch.vertices(), before.as_slice());
+            assert_eq!((batch.key, batch.tracked), (key, tracked));
+            assert!(batch.retained());
+        }
+        // The handle and mark from before the failures still work, and a
+        // later valid call appends normally.
+        batch.set_color(handle, [9, 9, 9, 255])?;
+        batch.rewind(mark)?;
+        batch.canvas().clipped(CLIP).triangles(&[inside])?;
+        assert_eq!(batch.vertices().len(), before.len() + 3);
+
+        // A transform that overflows only the last triangle fails the
+        // same way.
+        let mut batch = Batch::default();
+        batch.canvas().rect(Rect::new(12., 12., 4., 4.), RED)?;
+        let before = batch.vertices().to_vec();
+        let scale = Transform2D {
+            x_axis: pt(1e38, 0.),
+            ..Transform2D::IDENTITY
+        };
+        let small = [
+            vtx(0., 0., 0., RED),
+            vtx(1., 0., 0., RED),
+            vtx(0., 1., 0., RED),
+        ];
+        let far = [
+            vtx(100., 0., 0., RED),
+            vtx(101., 0., 0., RED),
+            vtx(100., 1., 0., RED),
+        ];
+        assert_eq!(
+            batch
+                .canvas()
+                .clipped(Rect::new(-1e38, -10., 3e38, 30.))
+                .transformed(scale)
+                .triangles(&[small, far]),
+            Err(Error::InvalidGeometry)
+        );
+        assert_eq!(batch.vertices(), before.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn external_capacity_tracks_emitted_vertices_only() -> DrawResult {
+        let outside = [
+            vtx(-40., 0., 0., RED),
+            vtx(-20., 0., 0., RED),
+            vtx(-40., 20., 0., RED),
+        ];
+        let inside = [
+            vtx(12., 12., 0., RED),
+            vtx(28., 12., 0., RED),
+            vtx(12., 28., 0., RED),
+        ];
+        // A wholly invisible slice grows nothing.
+        let mut batch = Batch::default();
+        batch.canvas().clipped(CLIP).triangles(&[outside; 1000])?;
+        assert!(batch.vertices().is_empty());
+        assert_eq!(batch.vertices.capacity(), 0);
+        // One visible triangle among a thousand outside ones reserves for
+        // the emitted vertices, not for the input.
+        let mut input = vec![outside; 999];
+        input.push(inside);
+        batch.canvas().clipped(CLIP).triangles(&input)?;
+        assert_eq!(batch.vertices().len(), 3);
+        assert!(
+            batch.vertices.capacity() <= 12,
+            "{}",
+            batch.vertices.capacity()
+        );
+        // A late failure after growth keeps the capacity but no vertices.
+        let mut batch = Batch::default();
+        let mut input = vec![inside; 100];
+        input.push([vtx(f32::NAN, 0., 0., RED), inside[1], inside[2]]);
+        assert_eq!(
+            batch.canvas().clipped(CLIP).triangles(&input),
+            Err(Error::InvalidGeometry)
+        );
+        assert!(batch.vertices().is_empty());
+        assert!(batch.vertices.capacity() > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn external_transform_applies_to_xy_before_clipping_z_carried() -> DrawResult {
+        let tri = [
+            vtx(0., 0., -0.25, [255, 0, 0, 255]),
+            vtx(30., 0., 0.5, [0, 255, 0, 255]),
+            vtx(0., 30., 1.5, [0, 0, 255, 128]),
+        ];
+        // Nested: translate, then quarter-turn inside the clip. Compare
+        // against the same composed transform applied by hand and clipped
+        // with no view transform.
+        let turn = Transform2D {
+            x_axis: pt(0., 1.),
+            y_axis: pt(-1., 0.),
+            translation: pt(0., 0.),
+        };
+        let mut batch = Batch::default();
+        batch
+            .canvas()
+            .clipped(CLIP)
+            .translated(40., 10.)
+            .transformed(turn)
+            .triangles(&[tri])?;
+        let composed = Transform2D {
+            translation: pt(40., 10.),
+            ..Transform2D::IDENTITY
+        }
+        .compose(turn);
+        let moved = tri.map(|v| {
+            let p = composed.apply(pt(v.position[0], v.position[1]));
+            vtx(p.x, p.y, v.position[2], v.color)
+        });
+        let mut expected = Batch::default();
+        expected.canvas().clipped(CLIP).triangles(&[moved])?;
+        assert_eq!(batch.vertices(), expected.vertices());
+        assert!(!batch.vertices().is_empty());
+        within(&batch, Bounds::from_rect(CLIP).unwrap());
+        Ok(())
+    }
+
+    #[test]
+    fn external_uniform_matches_uniform_triangle_and_degenerates() -> DrawResult {
+        // Uniform color at z 0 must reproduce Clipped::triangle exactly,
+        // so the existing path and the external path cannot drift apart.
+        for points in [
+            [pt(0., 0.), pt(40., 0.), pt(0., 40.)],
+            [pt(12., 12.), pt(28., 14.), pt(14., 28.)],
+            [pt(-10., 20.), pt(50., 20.), pt(20., 50.)],
+            [pt(10., 5.), pt(10., 35.), pt(25., 20.)],
+        ] {
+            let mut uniform = Batch::default();
+            uniform.canvas().clipped(CLIP).triangle(points, RED)?;
+            let mut external = Batch::default();
+            external
+                .canvas()
+                .clipped(CLIP)
+                .triangles(&[points.map(|p| vtx(p.x, p.y, 0., RED))])?;
+            assert_eq!(external.vertices(), uniform.vertices(), "{points:?}");
+        }
+        // A degenerate triangle fully inside is kept verbatim, like the
+        // uniform path; a degenerate partial produces no pieces.
+        let flat = [
+            vtx(12., 20., 0., RED),
+            vtx(20., 20., 0., RED),
+            vtx(28., 20., 0., RED),
+        ];
+        let mut batch = Batch::default();
+        batch.canvas().clipped(CLIP).triangles(&[flat])?;
+        assert_eq!(batch.vertices(), flat.as_slice());
+        let crossing = [
+            vtx(0., 20., 0., RED),
+            vtx(40., 20., 0., RED),
+            vtx(20., 20., 0., RED),
+        ];
+        let duplicate = [
+            vtx(0., 20., 0., [255, 0, 0, 255]),
+            vtx(0., 20., 0., [0, 255, 0, 255]),
+            vtx(40., 20., 0., [0, 0, 255, 255]),
+        ];
+        let mut batch = Batch::default();
+        batch
+            .canvas()
+            .clipped(CLIP)
+            .triangles(&[crossing, duplicate])?;
+        assert!(batch.vertices().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn external_extremes_stay_finite_and_fractional_bounds_match_oracle() -> DrawResult {
+        let big = 1e38;
+        let tri = [
+            vtx(-big, -big, -big, [255, 0, 0, 0]),
+            vtx(big, -big, big, [0, 255, 0, 128]),
+            vtx(0., big, 0., [0, 0, 255, 255]),
+        ];
+        let mut batch = Batch::default();
+        batch.canvas().clipped(CLIP).triangles(&[tri])?;
+        assert!(!batch.vertices().is_empty());
+        assert!(
+            batch
+                .vertices()
+                .iter()
+                .all(|v| v.position.iter().all(|c| c.is_finite()))
+        );
+        within(&batch, Bounds::from_rect(CLIP).unwrap());
+
+        // Fractional clip bounds: coverage follows pixel centers, and the
+        // gradient matches the masked oracle within one byte step.
+        let clip = Rect::new(10.3, 9.7, 20.4, 18.9);
+        let tri = [
+            vtx(-5., -5., 0., [255, 0, 0, 200]),
+            vtx(45., 5., 0., [0, 255, 0, 200]),
+            vtx(5., 45., 0., [0, 0, 255, 200]),
+        ];
+        let mut batch = Batch::default();
+        batch.canvas().clipped(clip).triangles(&[tri])?;
+        within(&batch, Bounds::from_rect(clip).unwrap());
+        let (diff, flips) = masked_oracle_diff(&batch, &[tri], clip, 40)?;
+        assert!(diff <= 1 && flips == 0, "diff {diff} flips {flips}");
+        Ok(())
+    }
+
+    #[test]
+    fn external_reserved_capacity_needs_no_allocation() -> DrawResult {
+        let mut batch = Batch::default();
+        batch.reserve_triangles(64)?;
+        let ptr = batch.vertices().as_ptr();
+        let partial = [
+            vtx(0., 0., 0., [255, 0, 0, 128]),
+            vtx(40., 0., 0., [0, 255, 0, 128]),
+            vtx(0., 40., 0., [0, 0, 255, 128]),
+        ];
+        for _ in 0..8 {
+            batch.canvas().clipped(CLIP).triangles(&[partial; 4])?;
+        }
+        assert_eq!(batch.vertices().as_ptr(), ptr);
+        Ok(())
+    }
+
+    #[test]
+    fn external_random_triangles_match_masked_oracle() -> DrawResult {
+        let coords = [-30., -5., 0., 9.5, 10., 15.25, 20., 29.75, 30., 45.];
+        let depths = [-2., -0.5, 0., 0.7, 2.];
+        let mut rng = TestRng::new(0xe11e);
+        for _ in 0..300 {
+            let tri = std::array::from_fn(|_| {
+                vtx(
+                    *rng.pick(&coords),
+                    *rng.pick(&coords),
+                    *rng.pick(&depths),
+                    std::array::from_fn(|_| rng.below(256) as u8),
+                )
+            });
+            let mut batch = Batch::default();
+            batch.canvas().clipped(CLIP).triangles(&[tri])?;
+            assert_eq!(batch.vertices().len() % 3, 0);
+            assert!(batch.vertices().len() <= 15);
+            assert!(
+                batch
+                    .vertices()
+                    .iter()
+                    .all(|v| v.position.iter().all(|c| c.is_finite()))
+            );
+            within(&batch, Bounds::from_rect(CLIP).unwrap());
+            let (diff, flips) = masked_oracle_diff(&batch, &[tri], CLIP, 40)?;
+            assert!(
+                diff <= 1 && flips <= 8,
+                "diff {diff} flips {flips} {tri:?} -> {:?}",
+                batch.vertices()
+            );
         }
         Ok(())
     }
