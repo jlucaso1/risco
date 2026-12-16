@@ -381,6 +381,106 @@ fn opaque_world_draws_skip_blending() -> DrawResult {
     })
 }
 
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn backdrop_fills_only_uncovered_pixels() -> DrawResult {
+    use crate::{Batch, Camera, Composition, Event, Layer, with_window};
+    with_window::<3, _>(c"Backdrop", [320, 240], |window, renderer| {
+        assert!(matches!(window.wait()?, Event::Redraw { .. }));
+        let [w, h] = window.size();
+        let center = ((h / 2 * w + w / 2) * 4) as usize;
+        let corner = 0usize;
+        // An opaque world triangle over the center, on the
+        // blend-disabled pipeline from the opaque check.
+        let mut world = Batch::default();
+        world.triangle(
+            [[-2., -2., 0.], [2., -2., 0.], [0., 2., 0.]].map(|p| Vertex::new(p, [0, 200, 0, 255])),
+        )?;
+        world.retain();
+        let mut backdrop = Batch::default();
+        backdrop.rect(0., 0., w as f32, h as f32, [255, 0, 0, 255])?;
+        backdrop.retain();
+        let mut veil = Batch::default();
+        veil.rect(0., 0., w as f32, h as f32, [0, 0, 255, 128])?;
+        veil.retain();
+        let render = |window: &mut crate::Window<'_>,
+                      renderer: &mut crate::Renderer<'_, 3>,
+                      layers: [Layer<'_>; 3]|
+         -> DrawResult<Vec<u8>> {
+            let plan = Composition {
+                clear: [0, 0, 255, 255],
+                camera: Camera::default(),
+                layers,
+            };
+            window.request_frame()?;
+            let pixels = renderer.gpu.render_pixels(&plan)?;
+            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            Ok(pixels)
+        };
+        // Backdrop after the world: the triangle keeps its exact
+        // color where it covered the pixel, the backdrop fills the
+        // uncovered corner. Alternating the same slot between Flat
+        // and Backdrop at equal counts must re-record each time:
+        // flat red paints over the triangle, backdrop red does not.
+        for i in 0..8 {
+            let sky = if i % 2 == 0 {
+                Layer::Backdrop(&backdrop)
+            } else {
+                Layer::Flat(&backdrop)
+            };
+            let pixels = render(window, renderer, [Layer::World(&world), sky, Layer::Empty])?;
+            assert_eq!(pixels[corner..corner + 3], [255, 0, 0], "frame {i}");
+            let want_center = if i % 2 == 0 { [0, 200, 0] } else { [255, 0, 0] };
+            assert_eq!(pixels[center..center + 3], want_center, "frame {i}");
+        }
+        // A translucent backdrop blends over the clear color where
+        // uncovered and still loses to the world triangle.
+        let pixels = render(
+            window,
+            renderer,
+            [Layer::World(&world), Layer::Backdrop(&veil), Layer::Empty],
+        )?;
+        assert_eq!(pixels[center..center + 3], [0, 200, 0]);
+        assert!(
+            pixels[corner + 2] > 200,
+            "{:?}",
+            &pixels[corner..corner + 4]
+        );
+        // Backdrops write no depth: a second backdrop at the same
+        // far depth still blends over the first instead of failing
+        // the depth test against it.
+        let pixels = render(
+            window,
+            renderer,
+            [
+                Layer::World(&world),
+                Layer::Backdrop(&backdrop),
+                Layer::Backdrop(&veil),
+            ],
+        )?;
+        assert_eq!(pixels[center..center + 3], [0, 200, 0]);
+        assert!(
+            pixels[corner].abs_diff(127) <= 1 && pixels[corner + 2].abs_diff(128) <= 1,
+            "{:?}",
+            &pixels[corner..corner + 4]
+        );
+        // Backdrop before the world also works: it writes no depth
+        // for the world triangle to fight, and fills the corner.
+        let pixels = render(
+            window,
+            renderer,
+            [
+                Layer::Backdrop(&backdrop),
+                Layer::World(&world),
+                Layer::Empty,
+            ],
+        )?;
+        assert_eq!(pixels[center..center + 3], [0, 200, 0]);
+        assert_eq!(pixels[corner..corner + 3], [255, 0, 0]);
+        Ok(())
+    })
+}
+
 #[cfg(feature = "textures")]
 mod textures;
 
