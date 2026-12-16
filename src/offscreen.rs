@@ -530,7 +530,15 @@ impl Offscreen {
                 span_prod,
                 x_start,
                 x_end,
-                thin: thin_stepped_eligible(&span, span_prod, y_end - y_start),
+                // Corrected row spans repay their boundary probes
+                // when most of the box is waste, or when the row is
+                // wide enough that skipping the per-pixel edge
+                // stepping inside the span covers the probes. The
+                // waste estimate also rejects huge coordinates,
+                // whose slope bounds would fall back row after row.
+                row_spans: thin_stepped_eligible(&span, span_prod, y_end - y_start)
+                    || (x_end - x_start >= 64
+                        && clipped_waste(&span, span_prod, y_end - y_start).is_some()),
             };
             self.rasterize_stepped(&info, y_start, y_end);
             return;
@@ -735,11 +743,16 @@ impl Offscreen {
                 (src[3] * 16777216.).round() as i64,
             ]
         };
-        // A thin row starts stepping from its corrected interval. The
-        // first pixel is a direct evaluation and the 128-step resync
-        // below still bounds every stepped run, so the stepped values
-        // keep the same error band as a run from the box edge.
-        let edges = if span.thin {
+        // A spanned row starts stepping from its corrected interval,
+        // whose boundary pixels corrected_row_span rechecked with
+        // the exact covered() path, so every pixel in the interval
+        // is covered and the edge weights need no stepping there.
+        // The first pixel is a direct evaluation and the 128-step
+        // resync below still bounds every stepped run, so the
+        // stepped values keep the same error band as a run from the
+        // box edge. A row whose interval guess falls back steps the
+        // full box row with the edge weights, as before.
+        let edges = if span.row_spans {
             let data = EdgeData::new(&span.tri);
             if data.slopes.iter().all(|slope| slope.is_finite()) {
                 Some(data)
@@ -751,15 +764,15 @@ impl Offscreen {
         };
         for y in y_start..y_end {
             let py = f64::from(y) + 0.5;
-            let (row_start, row_end) = match &edges {
+            let (row_start, row_end, spanned) = match &edges {
                 Some(data) => {
                     match corrected_row_span(&span.tri, top_left, data, x_start, x_end, py) {
                         RowSpan::Empty => continue,
-                        RowSpan::Fallback => (x_start, x_end),
-                        RowSpan::Span(start, end) => (start, end),
+                        RowSpan::Fallback => (x_start, x_end, false),
+                        RowSpan::Span(start, end) => (start, end, true),
                     }
                 }
-                None => (x_start, x_end),
+                None => (x_start, x_end, false),
             };
             let px0 = f64::from(row_start) + 0.5;
             let (mut w, src) = direct_at(v0, v1, v2, px0, py, area);
@@ -767,9 +780,10 @@ impl Offscreen {
             let mut steps = 0u32;
             for x in row_start..row_end {
                 if steps >= 128
-                    || w[0].abs() <= w_epsilon
-                    || w[1].abs() <= w_epsilon
-                    || w[2].abs() <= w_epsilon
+                    || (!spanned
+                        && (w[0].abs() <= w_epsilon
+                            || w[1].abs() <= w_epsilon
+                            || w[2].abs() <= w_epsilon))
                 {
                     let px = f64::from(x) + 0.5;
                     let (direct_w, direct_src) = direct_at(v0, v1, v2, px, py, area);
@@ -777,9 +791,10 @@ impl Offscreen {
                     src_q = to_q(direct_src);
                     steps = 0;
                 }
-                let inside = (w[0] > 0. || (w[0] == 0. && top_left[0]))
-                    && (w[1] > 0. || (w[1] == 0. && top_left[1]))
-                    && (w[2] > 0. || (w[2] == 0. && top_left[2]));
+                let inside = spanned
+                    || ((w[0] > 0. || (w[0] == 0. && top_left[0]))
+                        && (w[1] > 0. || (w[1] == 0. && top_left[1]))
+                        && (w[2] > 0. || (w[2] == 0. && top_left[2])));
                 if inside {
                     let index = (y as usize * self.width as usize + x as usize) * 4;
                     let alpha_q = src_q[3];
@@ -821,8 +836,10 @@ impl Offscreen {
                     }
                     self.pixels[index..index + 4].copy_from_slice(&out);
                 }
-                for i in 0..3 {
-                    w[i] += step_w[i];
+                if !spanned {
+                    for i in 0..3 {
+                        w[i] += step_w[i];
+                    }
                 }
                 for channel in 0..4 {
                     src_q[channel] += step_q[channel];
@@ -875,7 +892,7 @@ struct SteppedSpan {
     span_prod: f64,
     x_start: u32,
     x_end: u32,
-    thin: bool,
+    row_spans: bool,
 }
 
 /// Ordered triangle and clamped row bounds for the general scan and
