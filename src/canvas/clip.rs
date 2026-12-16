@@ -278,13 +278,15 @@ impl Clipped<'_> {
     /// keeps the same depth field and the renderer still cuts it at those
     /// planes. Colors are straight RGBA, matching the shader and CPU
     /// rasterizer, which interpolate the straight channels and premultiply
-    /// per pixel. A vertex created at a crossing therefore stores the
-    /// interpolated straight color rounded to the nearest byte, within one
-    /// byte step of the exact field; a pixel can differ from an unclipped
-    /// render masked to the same rectangle by about one byte step per
-    /// overlapping clipped layer, and a pixel center lying exactly on a
-    /// cut edge follows the stored f32 crossing, as it does for the
-    /// uniform-color clip. Uniform colors stay exact. A crossing on
+    /// per pixel. Color and Z stay in f64 through every clip plane and
+    /// round only when the final vertex is emitted, so a vertex created
+    /// at a crossing stores the exact field value at that crossing
+    /// rounded to the nearest byte, however many planes produced it; a
+    /// pixel can still differ from an unclipped render masked to the same
+    /// rectangle by about one byte step per overlapping clipped layer,
+    /// and a pixel center lying exactly on a cut edge follows the stored
+    /// f32 crossing, as it does for the uniform-color clip. Uniform
+    /// colors stay exact. A crossing on
     /// an edge shared by two triangles is identical bit for bit from
     /// either direction when the shared endpoints match, so translucent
     /// neighbours neither gap nor double-blend along the cut.
@@ -321,15 +323,20 @@ impl Clipped<'_> {
                 let Some(bounds) = clip else {
                     continue;
                 };
-                match classify(&tri.map(|v| v.point()), bounds) {
+                match classify(&tri.map(|v| pt(v.position[0], v.position[1])), bounds) {
                     Class::Inside => batch.triangle(tri)?,
                     Class::Outside => {}
                     Class::Partial => {
                         // Bounded stack scratch per primitive: a clipped
                         // triangle fans into at most five triangles.
-                        let mut out = [[Vertex::default(); 3]; 5];
-                        let len = clip_triangle_partial(tri, bounds, &mut out);
-                        batch.triangles(&out[..len])?;
+                        let mut out = [[WideVertex::default(); 3]; 5];
+                        let len =
+                            clip_triangle_partial(tri.map(WideVertex::from), bounds, &mut out);
+                        let mut verts = [[Vertex::default(); 3]; 5];
+                        for (vert, wide) in verts[..len].iter_mut().zip(&out) {
+                            *vert = wide.map(WideVertex::vertex);
+                        }
+                        batch.triangles(&verts[..len])?;
                     }
                 }
             }
@@ -426,24 +433,56 @@ impl ClipPoint for Point {
     }
 }
 
-impl ClipPoint for Vertex {
+/// A vertex carried through the clip planes with Z and the straight color
+/// still wide. The point stays f32, exactly as the uniform-color clip
+/// stores it, so geometry, coverage and the shared-edge crossing are bit
+/// identical to that path. Only the attributes a final vertex would
+/// quantize stay in f64: rounding the color to RGBA8 at each plane would
+/// let the next plane interpolate already rounded bytes, and the error
+/// would grow with every plane a vertex is cut by. Interpolating
+/// premultiplied channels and unpremultiplying for storage would instead
+/// blow up the error at low alpha, so the wide color is straight, in the
+/// same space the shader and CPU rasterizer interpolate.
+#[derive(Clone, Copy, Default)]
+struct WideVertex {
+    point: Point,
+    z: f64,
+    color: [f64; 4],
+}
+
+impl From<Vertex> for WideVertex {
+    fn from(vertex: Vertex) -> Self {
+        Self {
+            point: pt(vertex.position[0], vertex.position[1]),
+            z: f64::from(vertex.position[2]),
+            color: vertex.color.map(f64::from),
+        }
+    }
+}
+
+impl WideVertex {
+    /// Quantize once, at emission. An original vertex round-trips exactly:
+    /// f32 and byte values are exact in f64.
+    fn vertex(self) -> Vertex {
+        Vertex::new(
+            [self.point.x, self.point.y, self.z as f32],
+            self.color.map(|channel| channel.round() as u8),
+        )
+    }
+}
+
+impl ClipPoint for WideVertex {
     #[inline]
     fn point(self) -> Point {
-        pt(self.position[0], self.position[1])
+        self.point
     }
 
-    /// Interpolate Z and the straight color in f64, in the same space the
-    /// shader and CPU rasterizer interpolate, then repack the color into
-    /// RGBA8. Interpolating premultiplied channels and unpremultiplying
-    /// for storage would instead blow up the error at low alpha.
     fn crossing(self, other: Self, t: f64, point: Point) -> Self {
-        let z = f64::from(self.position[2])
-            + (f64::from(other.position[2]) - f64::from(self.position[2])) * t;
-        let color = std::array::from_fn(|i| {
-            let (a, b) = (f64::from(self.color[i]), f64::from(other.color[i]));
-            (a + (b - a) * t).round() as u8
-        });
-        Vertex::new([point.x, point.y, z as f32], color)
+        Self {
+            point,
+            z: self.z + (other.z - self.z) * t,
+            color: std::array::from_fn(|i| self.color[i] + (other.color[i] - self.color[i]) * t),
+        }
     }
 }
 
@@ -1104,15 +1143,18 @@ mod tests {
     /// Render `clipped` and the same input unclipped, mask the unclipped
     /// render to the pixel centers inside `clip`, and return the largest
     /// byte difference plus the count of coverage flips at ambiguous
-    /// centers. A center within 1e-3 of a raw edge, of the clip boundary
-    /// or of a Z plane contour can flip coverage because the stored f32
-    /// crossing shifts the edge by about 1e-6; the uniform-color clip has
-    /// the same behavior. A center exactly on a fan diagonal of a piece
-    /// whose Z crosses a layer plane can also drop in the CPU rasterizer,
-    /// which already happens for the same fan submitted raw. Every other
-    /// pixel must match within the byte
-    /// bound the caller asserts, and pixels outside the mask must stay at
-    /// the clear color in the clipped render, exactly.
+    /// centers. A center within about one f32 ulp of a raw edge or of
+    /// the clip boundary can flip coverage because the stored f32
+    /// crossing shifts the edge by that much; the uniform-color clip has
+    /// the same behavior. A center on a Z plane contour, or exactly on
+    /// a fan diagonal of a piece whose Z crosses a layer plane, can also
+    /// flip or drop in the CPU rasterizer, which already happens for the
+    /// same fan submitted raw. Auditing the random suite below showed
+    /// every flip is one of those exact-boundary centers, so the radii
+    /// here are the ulp scale itself, not a blanket tolerance. Every
+    /// other pixel must match within the byte bound the caller asserts,
+    /// and pixels outside the mask must stay at the clear color in the
+    /// clipped render, exactly.
     fn masked_oracle_diff(
         clipped: &Batch,
         raw: &[[Vertex; 3]],
@@ -1130,7 +1172,9 @@ mod tests {
         want.draw_batch(&raw_batch);
         let bounds = Bounds::from_rect(clip).unwrap();
         let ambiguous = |cx: f64, cy: f64| {
-            let near = |v: f64| v.abs() < 1e-3;
+            // One f32 ulp at these coordinates is under 4e-6 pixels; a Z
+            // contour shifts by the f32 rounding of the crossing Z.
+            let near = |v: f64| v.abs() < 4e-6;
             if near(cx - f64::from(bounds.left))
                 || near(cx - f64::from(bounds.right))
                 || near(cy - f64::from(bounds.top))
@@ -1149,7 +1193,7 @@ mod tests {
                         (((cx - a[0]) * dx + (cy - a[1]) * dy) / len2).clamp(0., 1.)
                     };
                     let (ex, ey) = (a[0] + dx * t - cx, a[1] + dy * t - cy);
-                    ex * ex + ey * ey < 1e-6
+                    ex * ex + ey * ey < 1.6e-11
                 };
                 if edge(p[0], p[1]) || edge(p[1], p[2]) || edge(p[2], p[0]) {
                     return true;
@@ -1186,7 +1230,7 @@ mod tests {
                             .clamp(0., 1.);
                         let (ex, ey) =
                             (f64::from(a[0]) + dx * t - cx, f64::from(a[1]) + dy * t - cy);
-                        ex * ex + ey * ey < 1e-6
+                        ex * ex + ey * ey < 1.6e-11
                     })
             })
         };
@@ -1293,14 +1337,148 @@ mod tests {
 
     #[test]
     fn external_shared_edge_crossing_is_identical_in_both_directions() {
-        let a = vtx(-3., 7., -1.5, [255, 10, 0, 0]);
-        let b = vtx(11., 29., 1.5, [0, 20, 255, 255]);
+        let a = WideVertex::from(vtx(-3., 7., -1.5, [255, 10, 0, 0]));
+        let b = WideVertex::from(vtx(11., 29., 1.5, [0, 20, 255, 255]));
         for (axis, bound) in [(0, 5.), (1, 20.)] {
             let ab = intersect(a, b, axis, bound);
             let ba = intersect(b, a, axis, bound);
-            assert_eq!(ab.position.map(f32::to_bits), ba.position.map(f32::to_bits));
-            assert_eq!(ab.color, ba.color);
+            // Wide attributes match bit for bit, so the emitted vertices
+            // match too, whichever neighbour computes the crossing.
+            assert_eq!(
+                (ab.point.x.to_bits(), ab.point.y.to_bits(), ab.z.to_bits()),
+                (ba.point.x.to_bits(), ba.point.y.to_bits(), ba.z.to_bits())
+            );
+            assert_eq!(ab.color.map(f64::to_bits), ba.color.map(f64::to_bits));
+            assert_eq!(ab.vertex(), ba.vertex());
         }
+    }
+
+    #[test]
+    fn external_multi_plane_corners_store_the_exact_field_rounded_once() -> DrawResult {
+        // The triangle covers the whole clip, so every emitted vertex is
+        // a clip corner cut by two or more planes in sequence. The exact
+        // straight field at the corners is [105, 40.75, 119.25, 124.25],
+        // [108.05, 58.70, 177.30, 49.54], [76.81, 55.94, 188.06, 32.11]
+        // and [73.76, 37.99, 130.01, 106.82]. Quantizing the color at
+        // each plane instead stored 40, 49, 187 and 129 in the channels
+        // that round up here: one byte off the correctly rounded field,
+        // accumulated over the planes.
+        let tri = [
+            vtx(-25., -5., 0., [165, 77, 202, 24]),
+            vtx(55., 15., 0., [37, 48, 187, 29]),
+            vtx(5., 55., 0., [109, 19, 44, 222]),
+        ];
+        let mut batch = Batch::default();
+        batch.canvas().clipped(CLIP).triangles(&[tri])?;
+        assert_eq!(area(batch.vertices()), 400.);
+        for expected in [
+            vtx(10., 30., 0., [105, 41, 119, 124]),
+            vtx(10., 10., 0., [108, 59, 177, 50]),
+            vtx(30., 10., 0., [77, 56, 188, 32]),
+            vtx(30., 30., 0., [74, 38, 130, 107]),
+        ] {
+            assert!(
+                batch.vertices().contains(&expected),
+                "missing {expected:?} in {:?}",
+                batch.vertices()
+            );
+        }
+        let (diff, flips) = masked_oracle_diff(&batch, &[tri], CLIP, 40)?;
+        assert!(diff <= 1 && flips == 0, "diff {diff} flips {flips}");
+        Ok(())
+    }
+
+    #[test]
+    fn external_covering_triangles_round_the_field_once_at_any_rotation() -> DrawResult {
+        // Equilateral triangles of radius 40 around the clip center cover
+        // the clip at any rotation, so all four planes cut and every
+        // emitted vertex is a corner produced by several planes. The
+        // channel gradient is at most 255 over the 60 pixel altitude, so
+        // the f32 crossing position moves the field by far less than the
+        // slack: a stored channel more than half a byte from the exact
+        // field at its position can only be rounding accumulated over
+        // planes, which quantizing per plane produced in about half of
+        // random cases like these.
+        let mut rng = TestRng::new(0xbeef);
+        for _ in 0..200 {
+            let base = rng.below(360) as f64;
+            let tri: [Vertex; 3] = std::array::from_fn(|i| {
+                let angle = (base + 120. * i as f64).to_radians();
+                vtx(
+                    (20. + 40. * angle.cos()) as f32,
+                    (20. + 40. * angle.sin()) as f32,
+                    0.,
+                    std::array::from_fn(|_| rng.below(256) as u8),
+                )
+            });
+            let mut batch = Batch::default();
+            batch.canvas().clipped(CLIP).triangles(&[tri])?;
+            assert_eq!(batch.vertices().len(), 6);
+            let [a, b, c] = tri.map(|v| v.position.map(f64::from));
+            let area2 = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            for vertex in batch.vertices() {
+                let (x, y) = (f64::from(vertex.position[0]), f64::from(vertex.position[1]));
+                let w = [
+                    ((b[0] - x) * (c[1] - y) - (b[1] - y) * (c[0] - x)) / area2,
+                    ((c[0] - x) * (a[1] - y) - (c[1] - y) * (a[0] - x)) / area2,
+                    ((a[0] - x) * (b[1] - y) - (a[1] - y) * (b[0] - x)) / area2,
+                ];
+                for channel in 0..4 {
+                    let exact: f64 = w
+                        .iter()
+                        .zip(&tri)
+                        .map(|(w, v)| w * f64::from(v.color[channel]))
+                        .sum();
+                    let error = (f64::from(vertex.color[channel]) - exact).abs();
+                    assert!(
+                        error <= 0.51,
+                        "channel {channel} error {error} at ({x}, {y}) for {tri:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn external_thin_and_tessellated_pieces_match_the_masked_oracle() -> DrawResult {
+        // A thin sliver crossing the bottom corners, steep in alpha.
+        let sliver = [
+            vtx(0., 28.9, 0., [255, 0, 0, 30]),
+            vtx(40., 29.1, 0., [0, 255, 0, 220]),
+            vtx(20., 31.05, 0., [0, 0, 255, 255]),
+        ];
+        let mut batch = Batch::default();
+        batch.canvas().clipped(CLIP).triangles(&[sliver])?;
+        let (diff, flips) = masked_oracle_diff(&batch, &[sliver], CLIP, 40)?;
+        assert!(diff <= 1 && flips == 0, "sliver diff {diff} flips {flips}");
+
+        // A tessellated arc fan whose shared edges cross the clip corner:
+        // neighbours must agree on every shared crossing, or the
+        // translucent fan gaps or double-blends along the cut.
+        let center = vtx(5., 5., 0., [255, 255, 255, 90]);
+        let arc: Vec<Vertex> = (0..13)
+            .map(|k| {
+                let angle = (-20. + 10. * k as f64).to_radians();
+                vtx(
+                    (5. + 38. * angle.cos()) as f32,
+                    (5. + 38. * angle.sin()) as f32,
+                    0.,
+                    [
+                        (255 * k / 12) as u8,
+                        (255 * (12 - k) / 12) as u8,
+                        128,
+                        60 + 15 * k as u8,
+                    ],
+                )
+            })
+            .collect();
+        let fan: Vec<[Vertex; 3]> = (0..12).map(|k| [center, arc[k], arc[k + 1]]).collect();
+        let mut batch = Batch::default();
+        batch.canvas().clipped(CLIP).triangles(&fan)?;
+        let (diff, flips) = masked_oracle_diff(&batch, &fan, CLIP, 40)?;
+        assert!(diff <= 1 && flips == 0, "fan diff {diff} flips {flips}");
+        Ok(())
     }
 
     #[test]
@@ -1613,8 +1791,12 @@ mod tests {
             );
             within(&batch, Bounds::from_rect(CLIP).unwrap());
             let (diff, flips) = masked_oracle_diff(&batch, &[tri], CLIP, 40)?;
+            // Flips are pixel centers lying exactly on a raw edge, a Z
+            // contour or a fan diagonal (see masked_oracle_diff): the
+            // worst case is the centers along one raw edge crossing the
+            // clip, seven for this coordinate set, 28 across all cases.
             assert!(
-                diff <= 1 && flips <= 8,
+                diff <= 1 && flips <= 7,
                 "diff {diff} flips {flips} {tri:?} -> {:?}",
                 batch.vertices()
             );
