@@ -498,9 +498,9 @@ impl Offscreen {
         // weight. Stepped edge values then stay within span_prod *
         // 2^-40 of the direct values for the 128 steps before each
         // resync, so a stepped weight outside that band has the same
-        // sign as the direct weight, and a stepped source moves the
-        // blended byte by under 0.001. Pixels inside either band
-        // recompute from the direct edge functions.
+        // sign as the direct weight. Pixels inside that band recompute
+        // from the direct edge functions. The fixed-point blend in
+        // rasterize_stepped carries its own error band and fallback.
         let span_prod = (max_x - min_x + 1.) * (max_y - min_y + 1.);
         let span = ThinSpan {
             tri: [*v0, *v1, *v2],
@@ -521,7 +521,7 @@ impl Offscreen {
         if uniform.is_none()
             && uniform_color.is_none()
             && area * 4096. >= span_prod
-            && x_end - x_start >= 32
+            && x_end - x_start >= 8
         {
             let info = SteppedSpan {
                 tri: [*v0, *v1, *v2],
@@ -530,7 +530,15 @@ impl Offscreen {
                 span_prod,
                 x_start,
                 x_end,
-                thin: thin_stepped_eligible(&span, span_prod, y_end - y_start),
+                // Corrected row spans repay their boundary probes
+                // when most of the box is waste, or when the row is
+                // wide enough that skipping the per-pixel edge
+                // stepping inside the span covers the probes. The
+                // waste estimate also rejects huge coordinates,
+                // whose slope bounds would fall back row after row.
+                row_spans: thin_stepped_eligible(&span, span_prod, y_end - y_start)
+                    || (x_end - x_start >= 64
+                        && clipped_waste(&span, span_prod, y_end - y_start).is_some()),
             };
             self.rasterize_stepped(&info, y_start, y_end);
             return;
@@ -706,11 +714,45 @@ impl Offscreen {
                 *channel += coeff * f64::from(value);
             }
         }
-        // A thin row starts stepping from its corrected interval. The
-        // first pixel is a direct evaluation and the 128-step resync
-        // below still bounds every stepped run, so the stepped values
-        // keep the same error band as a run from the box edge.
-        let edges = if span.thin {
+        // Fixed-point source: RGB in Q16 byte units, alpha as a Q24
+        // fraction. Rounding the direct source and each of the at
+        // most 128 steps before a resync moves RGB by under 65 Q16
+        // units (0.001 byte) and alpha by under 65 Q24 units, which
+        // moves a blended byte by under 255 * 65 / 2^24 (0.001 byte).
+        // Shift truncation adds under 3 Q16 units, so the integer
+        // value stays within 0.002 byte of the direct f64 blend.
+        // Pixels whose fraction lands within 256 Q16 units of the
+        // half step recompute through the direct f64 path, which
+        // keeps every stored byte identical to that path. The area
+        // guard bounds each barycentric weight at a bounding-box
+        // pixel by about 4096, so extrapolated sources and steps
+        // stay far inside i64 even outside the triangle; the blend
+        // product only runs on covered pixels, where the source is
+        // in range.
+        let step_q = [
+            (step_src[0] * 255. * 65536.).round() as i64,
+            (step_src[1] * 255. * 65536.).round() as i64,
+            (step_src[2] * 255. * 65536.).round() as i64,
+            (step_src[3] * 16777216.).round() as i64,
+        ];
+        let to_q = |src: [f64; 4]| {
+            [
+                (src[0] * 255. * 65536.).round() as i64,
+                (src[1] * 255. * 65536.).round() as i64,
+                (src[2] * 255. * 65536.).round() as i64,
+                (src[3] * 16777216.).round() as i64,
+            ]
+        };
+        // A spanned row starts stepping from its corrected interval,
+        // whose boundary pixels corrected_row_span rechecked with
+        // the exact covered() path, so every pixel in the interval
+        // is covered and the edge weights need no stepping there.
+        // The first pixel is a direct evaluation and the 128-step
+        // resync below still bounds every stepped run, so the
+        // stepped values keep the same error band as a run from the
+        // box edge. A row whose interval guess falls back steps the
+        // full box row with the edge weights, as before.
+        let edges = if span.row_spans {
             let data = EdgeData::new(&span.tri);
             if data.slopes.iter().all(|slope| slope.is_finite()) {
                 Some(data)
@@ -722,59 +764,64 @@ impl Offscreen {
         };
         for y in y_start..y_end {
             let py = f64::from(y) + 0.5;
-            let (row_start, row_end) = match &edges {
+            let (row_start, row_end, spanned) = match &edges {
                 Some(data) => {
                     match corrected_row_span(&span.tri, top_left, data, x_start, x_end, py) {
                         RowSpan::Empty => continue,
-                        RowSpan::Fallback => (x_start, x_end),
-                        RowSpan::Span(start, end) => (start, end),
+                        RowSpan::Fallback => (x_start, x_end, false),
+                        RowSpan::Span(start, end) => (start, end, true),
                     }
                 }
-                None => (x_start, x_end),
+                None => (x_start, x_end, false),
             };
             let px0 = f64::from(row_start) + 0.5;
-            let (mut w, mut src) = direct_at(v0, v1, v2, px0, py, area);
+            let (mut w, src) = direct_at(v0, v1, v2, px0, py, area);
+            let mut src_q = to_q(src);
             let mut steps = 0u32;
             for x in row_start..row_end {
                 if steps >= 128
-                    || w[0].abs() <= w_epsilon
-                    || w[1].abs() <= w_epsilon
-                    || w[2].abs() <= w_epsilon
+                    || (!spanned
+                        && (w[0].abs() <= w_epsilon
+                            || w[1].abs() <= w_epsilon
+                            || w[2].abs() <= w_epsilon))
                 {
                     let px = f64::from(x) + 0.5;
-                    (w, src) = direct_at(v0, v1, v2, px, py, area);
+                    let (direct_w, direct_src) = direct_at(v0, v1, v2, px, py, area);
+                    w = direct_w;
+                    src_q = to_q(direct_src);
                     steps = 0;
                 }
-                let inside = (w[0] > 0. || (w[0] == 0. && top_left[0]))
-                    && (w[1] > 0. || (w[1] == 0. && top_left[1]))
-                    && (w[2] > 0. || (w[2] == 0. && top_left[2]));
+                let inside = spanned
+                    || ((w[0] > 0. || (w[0] == 0. && top_left[0]))
+                        && (w[1] > 0. || (w[1] == 0. && top_left[1]))
+                        && (w[2] > 0. || (w[2] == 0. && top_left[2])));
                 if inside {
                     let index = (y as usize * self.width as usize + x as usize) * 4;
-                    let alpha = src[3];
-                    let rest = 1. - alpha;
+                    let alpha_q = src_q[3];
+                    let rest_q = 16777216 - alpha_q;
                     let mut out = [0u8; 4];
                     let mut fallback = false;
                     for channel in 0..3 {
-                        let dst = byte_to_f64(self.pixels[index + channel]);
-                        let value = (src[channel] * alpha + dst * rest).clamp(0., 1.) * 255.;
-                        let iv = value as u32;
-                        let frac = value - f64::from(iv);
-                        if steps > 0 && (frac - 0.5).abs() < 0.001 {
+                        let dst = i64::from(self.pixels[index + channel]);
+                        let value = ((src_q[channel] * alpha_q) >> 24) + ((dst * rest_q) >> 8);
+                        let value = value.clamp(0, 255 << 16);
+                        if ((value & 0xffff) - 32768).abs() < 256 {
                             fallback = true;
                         }
-                        out[channel] = (iv + u32::from(frac >= 0.5)) as u8;
+                        out[channel] = ((value + 32768) >> 16) as u8;
                     }
-                    let dst_alpha = byte_to_f64(self.pixels[index + 3]);
-                    let value = (alpha + dst_alpha * rest).clamp(0., 1.) * 255.;
-                    let iv = value as u32;
-                    let frac = value - f64::from(iv);
-                    if steps > 0 && (frac - 0.5).abs() < 0.001 {
+                    let dst_alpha = i64::from(self.pixels[index + 3]);
+                    let value = ((alpha_q * 255) >> 8) + ((dst_alpha * rest_q) >> 8);
+                    let value = value.clamp(0, 255 << 16);
+                    if ((value & 0xffff) - 32768).abs() < 256 {
                         fallback = true;
                     }
-                    out[3] = (iv + u32::from(frac >= 0.5)) as u8;
+                    out[3] = ((value + 32768) >> 16) as u8;
                     if fallback {
                         let px = f64::from(x) + 0.5;
-                        (w, src) = direct_at(v0, v1, v2, px, py, area);
+                        let (direct_w, src) = direct_at(v0, v1, v2, px, py, area);
+                        w = direct_w;
+                        src_q = to_q(src);
                         steps = 0;
                         let alpha = src[3];
                         let rest = 1. - alpha;
@@ -789,11 +836,13 @@ impl Offscreen {
                     }
                     self.pixels[index..index + 4].copy_from_slice(&out);
                 }
-                for i in 0..3 {
-                    w[i] += step_w[i];
+                if !spanned {
+                    for i in 0..3 {
+                        w[i] += step_w[i];
+                    }
                 }
                 for channel in 0..4 {
-                    src[channel] += step_src[channel];
+                    src_q[channel] += step_q[channel];
                 }
                 steps += 1;
             }
@@ -843,7 +892,7 @@ struct SteppedSpan {
     span_prod: f64,
     x_start: u32,
     x_end: u32,
-    thin: bool,
+    row_spans: bool,
 }
 
 /// Ordered triangle and clamped row bounds for the general scan and
@@ -1810,7 +1859,7 @@ mod tests {
         let x_start = min_x.floor().clamp(0., f64::from(width)) as u32;
         let x_end = max_x.ceil().clamp(0., f64::from(width)) as u32;
         let _ = height;
-        x_end - x_start >= 32 && area.abs() * 4096. >= (max_x - min_x + 1.) * (max_y - min_y + 1.)
+        x_end - x_start >= 8 && area.abs() * 4096. >= (max_x - min_x + 1.) * (max_y - min_y + 1.)
     }
 
     fn assert_stepped_matches_direct(
@@ -1969,7 +2018,7 @@ mod tests {
         if uniform.is_none()
             && span.uniform_color.is_none()
             && area * 4096. >= span_prod
-            && x_end - x_start >= 32
+            && x_end - x_start >= 8
         {
             thin_stepped_eligible(&span, span_prod, clipped_height)
         } else {
@@ -2268,6 +2317,25 @@ mod tests {
     }
 
     #[test]
+    fn stepped_gradient_matches_direct_scan_on_narrow_triangles() {
+        // Widths from the stepped gate at 8 up to the old gate at
+        // 32, including fractional edges that put pixel centers on
+        // the shared diagonal of a quad.
+        let colors: [Color; 3] = [[255, 17, 3, 200], [3, 249, 61, 170], [19, 23, 251, 90]];
+        for width in [8., 9.25, 12.5, 16., 24.75, 31.5] {
+            for tri in [
+                [(0., 0.), (width, 0.), (width, 16.)],
+                [(0., 0.), (width, 16.), (0., 16.)],
+                [(0.5, 0.5), (width, 3.25), (2.75, 16.)],
+                [(width, 0.), (0., 8.5), (width, 16.)],
+            ] {
+                assert!(stepping_eligible(64, 48, &tri, &colors), "{tri:?}");
+                assert_stepped_matches_direct(64, 48, tri, colors);
+            }
+        }
+    }
+
+    #[test]
     fn thin_gradient_matches_direct_scan_on_diagonal_strips() {
         let colors: [Color; 3] = [[255, 17, 3, 200], [3, 249, 61, 170], [19, 23, 251, 90]];
         let cases = [
@@ -2280,7 +2348,13 @@ mod tests {
             (128, 128, [(70., 2.), (58., 122.), (62., 122.)]),
         ];
         for (width, height, tri) in cases {
-            assert!(thin_forced(width, height, &tri, &colors), "{tri:?}");
+            // The narrow vertical strips step instead of taking the
+            // thin path since the stepped gate dropped to 8.
+            assert!(
+                thin_forced(width, height, &tri, &colors)
+                    || stepping_eligible(width, height, &tri, &colors),
+                "{tri:?}"
+            );
             assert_thin_matches_direct(width, height, tri, colors);
         }
     }
