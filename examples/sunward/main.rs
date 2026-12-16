@@ -1,13 +1,17 @@
 mod art;
+mod replay;
 mod sim;
 mod ui;
+
+#[path = "../../bench/profile.rs"]
+mod profile;
 
 use risco::{
     Camera, Composition, DrawResult, Event, INPUT_QUEUE_CAPACITY, InputEvent, Key, Layer,
     PointerAxis, PointerButton, Transform3D, with_window,
 };
 use sim::{Game, Phase};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 const STEP: f64 = 1. / 120.;
 const LAYERS: usize = 8;
@@ -242,52 +246,12 @@ impl Painter {
     }
 }
 
-fn replay(
-    window: &mut risco::Window<'_>,
-    renderer: &mut risco::Renderer<'_, LAYERS>,
-    painter: &mut Painter,
-) -> DrawResult {
-    let mut session = Session::new();
-    session.toggle();
-    let mut draw = Duration::ZERO;
-    let mut present = Duration::ZERO;
-    let mut frames = 0;
-    let mut next = 0;
-    while let Event::Redraw { size, .. } = window.wait()? {
-        let now = Instant::now();
-        session.demo_frame(&mut next);
-        let frame = painter.render(&session, size.map(|n| n as f32))?;
-        draw += now.elapsed();
-        let finished = session.game.phase != Phase::Playing;
-        if !finished {
-            window.request_frame()?;
-        }
-        let now = Instant::now();
-        renderer.present(&frame)?;
-        present += now.elapsed();
-        frames += 1;
-        if finished || frames >= 1800 {
-            println!(
-                "Sunward {:?} {:?} frames={} hearts={} build_us={:.2} present_us={:.2}",
-                renderer.name(),
-                session.game.phase,
-                frames,
-                session.game.hearts,
-                draw.as_secs_f64() * 1e6 / frames as f64,
-                present.as_secs_f64() * 1e6 / frames as f64
-            );
-            break;
-        }
-    }
-    Ok(())
-}
-
-fn main() -> DrawResult {
+fn run() -> DrawResult<bool> {
     with_window::<LAYERS, _>(c"Sunward | Risco", [1152, 720], |window, renderer| {
         let mut session = Session::new();
         let mut painter = Painter::new()?;
         if std::env::args_os().nth(1).is_some_and(|a| a == "--replay") {
-            return replay(window, renderer, &mut painter);
+            return replay::replay(window, renderer, &mut painter);
         }
         let mut events = [InputEvent::Reset; INPUT_QUEUE_CAPACITY];
         let mut last = Instant::now();
@@ -310,8 +274,16 @@ fn main() -> DrawResult {
             }
             renderer.present(&frame)?;
         }
-        Ok(())
+        Ok(true)
     })
+}
+
+fn main() -> DrawResult {
+    if !run()? {
+        eprintln!("sunward replay incomplete");
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -3,6 +3,11 @@ use risco::{
 };
 use std::time::Instant;
 
+#[path = "alloc_meter.rs"]
+mod alloc_meter;
+#[path = "profile.rs"]
+mod profile;
+
 const WIDTH: f32 = 800.;
 const HEIGHT: f32 = 520.;
 const CLEAR: Color = [9, 16, 33, 255];
@@ -29,16 +34,30 @@ struct Base {
     phase: [f32; 3],
 }
 
+#[derive(Default)]
 struct Summary {
     renderer_name: String,
     size: [i32; 2],
     warmup_presented: usize,
     presented: usize,
     resized: bool,
+    early_close: bool,
     cold_ns: u128,
     first_present_ns: u128,
     geometry_ns: u128,
     present_ns: u128,
+    geometry_stats: profile::Stats,
+    present_stats: profile::Stats,
+    frame_stats: profile::Stats,
+    alloc_calls: usize,
+    alloc_bytes: usize,
+    alloc_measured: bool,
+    rss_kib: u64,
+    hwm_kib: u64,
+}
+
+fn self_memory() -> (u64, u64) {
+    profile::self_memory_kib().unwrap_or((0, 0))
 }
 
 fn color_for(p: [f32; 3]) -> Color {
@@ -225,24 +244,6 @@ fn usage_text() -> String {
     )
 }
 
-fn sanitize_renderer(name: &str) -> String {
-    let cleaned: String = name
-        .bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_') {
-                b as char
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.is_empty() {
-        "unknown".to_owned()
-    } else {
-        cleaned
-    }
-}
-
 fn composition<'a>(mesh: &'a Mesh, instances: &'a [Transform3D]) -> Composition<'a, 1> {
     Composition {
         clear: CLEAR,
@@ -272,22 +273,21 @@ fn main() -> DrawResult {
     let cold_start = Instant::now();
     let summary = with_window::<1, _>(c"Risco | Instances", [800, 520], |window, renderer| {
         let mut instances = vec![Transform3D::IDENTITY; config.count];
-        let renderer_name = sanitize_renderer(renderer.name().to_str().unwrap_or("unknown"));
+        let renderer_name =
+            profile::sanitize_renderer(renderer.name().to_str().unwrap_or("unknown"));
         // Block for the first usable size instead of polling for it.
         let mut size = [0, 0];
         loop {
             match window.wait()? {
                 Event::Close => {
+                    let (rss_kib, hwm_kib) = self_memory();
                     return Ok(Summary {
                         renderer_name,
                         size,
-                        warmup_presented: 0,
-                        presented: 0,
-                        resized: false,
-                        cold_ns: 0,
-                        first_present_ns: 0,
-                        geometry_ns: 0,
-                        present_ns: 0,
+                        early_close: true,
+                        rss_kib,
+                        hwm_kib,
+                        ..Default::default()
                     });
                 }
                 Event::Redraw { size: seen, .. } if seen[0] > 0 && seen[1] > 0 => {
@@ -305,16 +305,33 @@ fn main() -> DrawResult {
         renderer.present(&composition(&mesh, &instances))?;
         let first_present_ns = present_start.elapsed().as_nanos();
         let cold_ns = cold_start.elapsed().as_nanos();
-        let (mut warmup_presented, mut presented, mut resized) = (0, 0, false);
+        let (mut warmup_presented, mut presented, mut resized, mut early_close) =
+            (0, 0, false, false);
         let (mut geometry_ns, mut present_ns) = (0u128, 0u128);
+        // Sample storage is reserved before the timed loop so pushing a
+        // measured sample cannot allocate inside it.
+        let mut geometry_samples = profile::Samples::with_capacity(config.frames);
+        let mut present_samples = profile::Samples::with_capacity(config.frames);
+        let mut frame_samples = profile::Samples::with_capacity(config.frames);
+        let mut alloc_measured = false;
         for i in 0..config.warmup + config.frames {
             match window.poll()? {
-                Event::Close => break,
+                Event::Close => {
+                    early_close = true;
+                    break;
+                }
                 Event::Redraw { size: seen, .. } if seen != size => {
                     resized = true;
                     break;
                 }
                 _ => {}
+            }
+            if i == config.warmup {
+                // Bracket only the measured frames for the counting
+                // allocator. This binary is benchmark-only, so the
+                // meter may live here. It charges the calling thread.
+                alloc_meter::reset_cost();
+                alloc_measured = true;
             }
             let geometry_start = Instant::now();
             update_instances(&mut instances, &bases, i + 1);
@@ -328,37 +345,76 @@ fn main() -> DrawResult {
                 presented += 1;
                 geometry_ns += geometry;
                 present_ns += present;
+                geometry_samples.push(geometry);
+                present_samples.push(present);
+                frame_samples.push(geometry + present);
             }
         }
+        let (alloc_calls, alloc_bytes) = if alloc_measured {
+            alloc_meter::cost()
+        } else {
+            (0, 0)
+        };
+        let (rss_kib, hwm_kib) = self_memory();
         Ok(Summary {
             renderer_name,
             size,
             warmup_presented,
             presented,
             resized,
+            early_close,
             cold_ns,
             first_present_ns,
             geometry_ns,
             present_ns,
+            geometry_stats: geometry_samples.stats(),
+            present_stats: present_samples.stats(),
+            frame_stats: frame_samples.stats(),
+            alloc_calls,
+            alloc_bytes,
+            alloc_measured,
+            rss_kib,
+            hwm_kib,
         })
     })?;
-    let complete = u8::from(summary.presented == config.frames && !summary.resized);
-    let geometry_per_frame = summary.geometry_ns / summary.presented.max(1) as u128;
-    let present_per_frame = summary.present_ns / summary.presented.max(1) as u128;
-    println!(
-        "instances-v1 renderer={} renderer_name={} count={} warmup={} frames={} presented={} warmup_presented={} complete={complete} resized={} width={} height={} vertices={} indices={} prep_ns={prep_ns} cold_ns={} first_present_ns={} geometry_ns={} present_ns={} geometry_ns_per_frame={geometry_per_frame} present_ns_per_frame={present_per_frame} checksum={checksum:016x}",
-        if cfg!(feature = "vulkan") {
-            "vulkan"
-        } else {
-            "opengl"
-        },
+    let software = profile::is_software_renderer(&summary.renderer_name);
+    let complete = profile::is_complete(
+        config.warmup,
+        summary.warmup_presented,
+        config.frames,
+        summary.presented,
+        summary.resized || summary.early_close || software,
+        true,
+    );
+    let outcome = if complete {
+        "complete"
+    } else if summary.early_close {
+        "early_close"
+    } else if summary.resized {
+        "resized"
+    } else if software {
+        "software_rendering"
+    } else {
+        "incomplete"
+    };
+    let backend = if cfg!(feature = "vulkan") {
+        "vulkan"
+    } else {
+        "opengl"
+    };
+    let mut row = format!(
+        "instances-v1 renderer={backend} renderer_name={} commit={} count={} warmup={} frames={} presented={} warmup_presented={} complete={} outcome={outcome} resized={} early_close={} software={} width={} height={} vertices={} indices={} prep_ns={prep_ns} cold_ns={} first_present_ns={} geometry_ns={} present_ns={} geometry_ns_per_frame={} present_ns_per_frame={}",
         summary.renderer_name,
+        profile::commit_id(),
         config.count,
         config.warmup,
         config.frames,
         summary.presented,
         summary.warmup_presented,
+        u8::from(complete),
         u8::from(summary.resized),
+        u8::from(summary.early_close),
+        u8::from(software),
         summary.size[0],
         summary.size[1],
         mesh.vertices().len(),
@@ -367,7 +423,34 @@ fn main() -> DrawResult {
         summary.first_present_ns,
         summary.geometry_ns,
         summary.present_ns,
+        summary.geometry_ns / summary.presented.max(1) as u128,
+        summary.present_ns / summary.presented.max(1) as u128,
     );
+    for (prefix, stats) in [
+        ("geometry", summary.geometry_stats),
+        ("present", summary.present_stats),
+        ("frame", summary.frame_stats),
+    ] {
+        profile::push_stats(&mut row, prefix, stats);
+    }
+    row.push_str(&format!(
+        " alloc_calls={} alloc_bytes={} alloc_measured={} rss_kib={} hwm_kib={} mem_source={} checksum={checksum:016x}",
+        summary.alloc_calls,
+        summary.alloc_bytes,
+        u8::from(summary.alloc_measured),
+        summary.rss_kib,
+        summary.hwm_kib,
+        if summary.rss_kib > 0 || summary.hwm_kib > 0 {
+            "proc_self_status"
+        } else {
+            "unavailable"
+        },
+    ));
+    println!("{row}");
+    if !complete {
+        eprintln!("instances run incomplete: outcome={outcome}");
+        std::process::exit(1);
+    }
     Ok(())
 }
 
@@ -490,9 +573,9 @@ mod tests {
             assert_eq!(parse_args(&bad), Err(()), "{bad:?}");
         }
         assert_eq!(
-            sanitize_renderer("llvmpipe (LLVM 17)"),
+            profile::sanitize_renderer("llvmpipe (LLVM 17)"),
             "llvmpipe__LLVM_17_"
         );
-        assert_eq!(sanitize_renderer(""), "unknown");
+        assert_eq!(profile::sanitize_renderer(""), "unknown");
     }
 }

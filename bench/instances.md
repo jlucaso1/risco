@@ -27,8 +27,12 @@ For an external profiler, build once and run the executable directly. Measure ap
 The binary prints one data line after the window closes, after a
 resize abort, or after the frame budget ends. A close or resize
 before the budget ends still prints the line, with `complete=0` and
-the counts presented so far. Errors from window or present calls
-return through `main` and print no data line.
+the counts presented so far. The exit code is part of the gate. A
+complete run exits 0. Any incomplete run, including early close,
+resize, unfinished warmup and software rendering, prints the line
+and exits 1, so a caller that only checks the exit code cannot
+mistake an aborted run for a measurement. Errors from window or
+present calls return through `main` and print no data line.
 
 The run starts with a blocking `wait` that ignores unusable sizes
 until the first redraw reports a positive width and height. The main
@@ -55,8 +59,16 @@ Field meanings follow.
   measured frames that reached `present`, `warmup_presented` counts
   warmup frames and the preamble present counts in neither. Total
   presents on a finished run are 1 plus warmup plus frames.
-  `complete` is 1 only when `presented` equals `frames` and no resize
-  aborted the run. `resized` is 1 when a poll reported a new size.
+  `complete` is 1 only when `presented` equals `frames`, all warmup
+  frames presented, no resize or early close aborted the run and the
+  renderer is not a software fallback. `resized` is 1 when a poll
+  reported a new size. `early_close` is 1 when the window closed
+  before the budget ended. `software` is 1 when `renderer_name`
+  contains llvmpipe, softpipe, swrast or software. `outcome` is one
+  of `complete`, `early_close`, `resized`, `software_rendering` or
+  `incomplete`. `commit` echoes the `RISCO_COMMIT` environment
+  variable when the external runner sets it, otherwise `unknown`.
+  A row never claims a commit it did not run against.
 - `width` and `height` are the buffer size the run started with.
   Layout uses the requested 800 by 520 aspect.
 - `prep_ns` covers mesh construction, layout and signature work before
@@ -71,6 +83,26 @@ Field meanings follow.
   Poll time and loop overhead sit in neither bucket. Present calls
   include driver and compositor waits, so these numbers measure CPU
   submission and blocking, never GPU execution time.
+- Per-frame samples also give nearest-rank distributions for geometry,
+  present and frame, where frame is geometry plus present for the same
+  frame. `geometry_p50_ns`, `geometry_p95_ns`, `geometry_p99_ns` and
+  `geometry_worst_ns` follow the same pattern for `present_*` and
+  `frame_*`. Rank is ceil(p/100 * n) clamped to 1..=n, so on short
+  runs p95, p99 and worst coincide. Sample storage is reserved before
+  the timed loop, so recording a sample allocates nothing.
+  Distributions never include the preamble, warmup or an aborted
+  frame that did not reach `present`.
+- `alloc_calls` and `alloc_bytes` count requested allocations on the
+  calling thread during measured frames only, from the benchmark-only
+  counting allocator in this binary. The counter resets at the first
+  measured frame and is read after the loop. `alloc_measured` is 0 when the
+  run aborted before any measured frame, in which case the counts are
+  0 and carry no meaning. Driver-thread allocations are not counted.
+- `rss_kib` and `hwm_kib` are resident and peak resident memory in
+  KiB from `/proc/self/status`, read once after the loop.
+  `mem_source` is `proc_self_status`, or `unavailable` with both
+  counts 0 off Linux. These are process totals, including driver
+  mappings the process owns, not renderer heap accounting.
 
 ## Checksum
 
@@ -94,6 +126,64 @@ Check that the signature matches across backends and revisions before comparing 
 the config, the mesh and the sampled animation frames including the
 last one. Pixels need separate readback outside this binary.
 
+## Sunward replay
+
+`--replay` runs the fixed demo route (two ticks per frame) from
+`examples/sunward/replay.rs`. It prints the legacy summary line
+(`Sunward ... Won frames=744 hearts=2 build_us=... present_us=...`,
+means over all presented frames, as before) followed by one
+`sunward-replay-v1` line. Frame 1 is the cold frame, the next 30 are
+warmup. The gate is exact, not "any win". `complete=1` requires 744
+total frames, 713 measured, `Phase::Won`, 2 hearts, all 6 shards, no
+early close, resize or software renderer. Anything else exits 1.
+Buckets split simulation (`sim_*`) from scene build (`scene_*`).
+`build_*` sums them, `frame_*` is build plus present, and `wait_*` is
+compositor pacing outside the frame sample. `state_checksum` covers
+every `Game` field, including `cooldown`, `dash` and `invulnerable`.
+No allocation counts are measured in the replay binary, so
+interactive runs pay no benchmark cost. The test
+`replay_reuses_geometry_after_warmup` covers steady-state allocation
+in a test build instead.
+
+## Running headless
+
+There is no tracked runner script. Display wrapper, driver selection
+and exit-code separation are local setup kept outside the repo. One
+`timeout` invocation per binary, with `RISCO_COMMIT` from git:
+
+```sh
+forge build --locked --release --features mesh3d --example instances
+RISCO_COMMIT=$(git rev-parse HEAD) timeout 180 "$RISCO_DISPLAY_SCRIPT" \
+  bash -c 'target/release/examples/instances --count 48 --warmup 20 --frames 120; echo $? > target/instances.code'
+echo "wrapper exit: $? (timeout and compositor only, not the child)"
+echo "child exit: $(cat target/instances.code)"
+```
+
+The `$?` after `timeout` is the wrapper status only. Record the
+child exit separately, as above, by having the wrapped command write
+its code to a file. Set
+driver variables such as `VK_DRIVER_FILES` in the calling
+environment when the host needs them. Validate every row before
+comparing timings. A usable row has `complete=1`, the expected
+`outcome` and `presented` count, matching `commit`,
+`mem_source=proc_self_status`, a hardware renderer, and a 16-hex
+`checksum` or `state_checksum`. Across backends at one config,
+checksums and the Sunward measured count must match exactly. Record
+load average. No competitive timing claims under concurrent load.
+
+## Not measured here
+
+Neither binary can split `Renderer::present` into acquire, fence
+wait, upload, command recording and submit, report GPU execution
+time, or count recorded draws, reused commands, transferred bytes
+and per-heap requested bytes. Those need internal instrumentation
+behind a benchmark-only switch in the backends, with the counters
+kept out of shipping builds. `present_*` therefore stays a CPU
+submission plus blocking bucket. Compositor pacing appears only as
+the Sunward `wait_*` bucket and as blocking inside `present_*` for
+instances, which requests no frame callback and measures unpaced
+submission throughput.
+
 ## Reading the results
 
 The loop polls the window and presents without requesting a frame
@@ -101,7 +191,11 @@ callback, so it measures unpaced submission throughput rather than
 display rate. Present may still block inside the driver or compositor.
 Compare identical count, warmup and frame budgets, alternate backend
 order between runs, and keep the same machine, driver and display
-setup. Report CPU time and memory from outside the binary next to the
-printed buckets. A change in `present_ns` with an unchanged checksum
-and unchanged pixels points at submission cost. A change in pixels at
-an unchanged checksum points at the raster path, not at this workload.
+setup. Small counts such as 16 and 48 stand in for Sunward-sized
+instance groups. The 96-index mesh here is still denser than
+Sunward's smallest groups, so read small-count rows as submission
+cost, not as a Sunward prediction. Report CPU time and memory from
+outside the binary next to the printed buckets. A change in
+`present_ns` with an unchanged checksum and unchanged pixels points
+at submission cost. A change in pixels at an unchanged checksum
+points at the raster path, not at this workload.
