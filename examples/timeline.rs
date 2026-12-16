@@ -105,22 +105,31 @@ fn layout(size: [f32; 2]) -> Layout {
 // Snap thumb start and end to pixel boundaries inside the snapped track.
 // Length rounds to a positive size and the offset reaches the track ends.
 fn thumb(start: f32, len: f32, visible: usize, total: usize, origin: usize) -> (f32, f32) {
+    fn clamp_f32(value: f32, min: f32, max: f32) -> f32 {
+        if value < min {
+            min
+        } else if value > max {
+            max
+        } else {
+            value
+        }
+    }
     let track_start = start.round();
     let track_len = ((start + len).round() - track_start).max(0.);
     if track_len == 0. || total == 0 || visible == 0 {
         return (track_start, 0.);
     }
-    let thumb_len = (track_len * visible as f32 / total as f32)
-        .round()
-        .clamp(1., track_len);
+    let thumb_len = clamp_f32(
+        (track_len * visible as f32 / total as f32).round(),
+        1.,
+        track_len,
+    );
     let span = total.saturating_sub(visible);
     let travel = track_len - thumb_len;
     let offset = if span == 0 {
         0.
     } else {
-        (travel * origin as f32 / span as f32)
-            .round()
-            .clamp(0., travel)
+        clamp_f32((travel * origin as f32 / span as f32).round(), 0., travel)
     };
     (track_start + offset, thumb_len)
 }

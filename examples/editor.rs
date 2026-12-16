@@ -89,10 +89,19 @@ impl Editor {
     }
 
     fn clamp(shape: &mut Shape, [w, h]: [f32; 2]) {
-        shape.w = shape.w.clamp(MIN_SIZE, w.max(MIN_SIZE));
-        shape.h = shape.h.clamp(MIN_SIZE, h.max(MIN_SIZE));
-        shape.x = shape.x.clamp(0., (w - shape.w).max(0.));
-        shape.y = shape.y.clamp(0., (h - shape.h).max(0.));
+        fn bound(value: f32, min: f32, max: f32) -> f32 {
+            if value < min {
+                min
+            } else if value > max {
+                max
+            } else {
+                value
+            }
+        }
+        shape.w = bound(shape.w, MIN_SIZE, w.max(MIN_SIZE));
+        shape.h = bound(shape.h, MIN_SIZE, h.max(MIN_SIZE));
+        shape.x = bound(shape.x, 0., (w - shape.w).max(0.));
+        shape.y = bound(shape.y, 0., (h - shape.h).max(0.));
     }
 
     fn selected_shape(&mut self) -> Option<&mut Shape> {
