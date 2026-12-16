@@ -27,6 +27,13 @@ fn instance_ranges_survive_growth_reordering_and_reuse() -> DrawResult {
         let mut expanded = Batch::default();
         let mut markers = Batch::default();
         let mut grid = Vec::with_capacity(4096);
+        // Recording is per swapchain image. An image re-acquired for an
+        // indexed render with the same draw key as its last submit
+        // legally skips recording when both indexed groups stream
+        // matrices. Track each image's last recorded key here, cleared
+        // by custom renders, reference submits, and the invalidate
+        // rebuild below.
+        let mut recorded: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
         // At z=0 the projection maps 1/64 unit to one pixel. The translation
         // changes on consecutive equal counts without moving the source slice.
         for (phase, n) in [
@@ -63,16 +70,26 @@ fn instance_ranges_survive_growth_reordering_and_reuse() -> DrawResult {
             };
             if phase == 8 {
                 gpu.invalidate();
+                recorded.clear();
             }
             DRAWS.take();
             window.request_frame()?;
             let got = gpu.render_pixels(&indexed)?;
             assert!(matches!(window.wait()?, Event::Redraw { .. }));
-            assert_eq!(
-                DRAWS.take(),
-                (calls(n) + 1 + calls(fixed.len()), 6 * (n + 1 + fixed.len())),
-                "phase {phase}"
-            );
+            let custom = (1..256).contains(&n);
+            let run_key = if n >= 256 { n as u32 } else { 0 };
+            let image = gpu.image_index();
+            let expected = if !custom && recorded.get(&image) == Some(&run_key) {
+                (0, 0)
+            } else {
+                (calls(n) + 1 + calls(fixed.len()), 6 * (n + 1 + fixed.len()))
+            };
+            assert_eq!(DRAWS.take(), expected, "phase {phase}");
+            if custom {
+                recorded.remove(&image);
+            } else {
+                recorded.insert(image, run_key);
+            }
             expanded.clear();
             markers.clear();
             expanded.mesh_instances(a, &grid)?;
@@ -89,6 +106,7 @@ fn instance_ranges_survive_growth_reordering_and_reuse() -> DrawResult {
             window.request_frame()?;
             let wanted = gpu.render_pixels(&reference)?;
             assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            recorded.remove(&gpu.image_index());
             assert_eq!(got.len(), wanted.len());
             let diff = got
                 .iter()
