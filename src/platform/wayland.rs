@@ -1,14 +1,16 @@
-use super::Event;
 #[cfg(feature = "input")]
 use super::input::{InputEvent, InputTracker, Key, PointerAxis, PointerButton};
+use super::{Event, capped_wait, remaining};
 use crate::{DrawResult, Error};
 #[cfg(feature = "wake")]
 mod wake;
 use std::{
     cell::{Cell, RefCell},
     ffi::{CStr, c_char, c_long, c_void},
+    io::{self, ErrorKind},
     os::fd::{FromRawFd, OwnedFd},
     ptr::{null, null_mut},
+    time::{Duration, Instant},
 };
 #[cfg(feature = "wake")]
 pub(super) use wake::Signal;
@@ -101,6 +103,16 @@ unsafe extern "C" {
     fn wl_display_disconnect(display: Ptr);
     fn wl_display_roundtrip(display: Ptr) -> i32;
     fn wl_display_dispatch(display: Ptr) -> i32;
+    // The prepare/flush/poll/read set is as old as libwayland
+    // itself, unlike wl_display_dispatch_timeout (1.24), so timed
+    // waits built on it add no new link requirement for callers
+    // that only use wait().
+    fn wl_display_get_fd(display: Ptr) -> i32;
+    fn wl_display_prepare_read(display: Ptr) -> i32;
+    fn wl_display_flush(display: Ptr) -> i32;
+    fn wl_display_cancel_read(display: Ptr);
+    fn wl_display_read_events(display: Ptr) -> i32;
+    fn wl_display_dispatch_pending(display: Ptr) -> i32;
     fn wl_proxy_destroy(proxy: Ptr);
     fn wl_proxy_get_version(proxy: Ptr) -> u32;
     fn wl_proxy_add_dispatcher(proxy: Ptr, cb: Dispatch, state: *const c_void, data: Ptr) -> i32;
@@ -112,6 +124,29 @@ unsafe extern "C" {
         flags: u32,
         ...
     ) -> Ptr;
+}
+
+const POLLIN: i16 = 1;
+const POLLOUT: i16 = 4;
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+const _: () = assert!(size_of::<PollFd>() == 8 && align_of::<PollFd>() == 4);
+
+unsafe extern "C" {
+    // ppoll takes a timespec, so the timed wait keeps
+    // sub-millisecond deadlines instead of rounding up to whole
+    // milliseconds. It is as old as the prepare/read set above.
+    fn ppoll(
+        fds: *mut PollFd,
+        count: usize,
+        timeout: *const Timespec,
+        sigmask: *const c_void,
+    ) -> i32;
 }
 
 // Most interfaces bind v1. Unused slots keep the wire opcodes of the requests we send.
@@ -1157,6 +1192,112 @@ impl Connection {
         Ok(())
     }
 
+    /// One bounded dispatch turn: flush, wait at most `timeout`
+    /// for the display (and the wake descriptor, when supplied) to
+    /// become readable, then read and dispatch what arrived. No
+    /// timeout waits without a deadline and is how the wake path
+    /// of `wait` blocks. Every successful prepare ends in
+    /// exactly one read or one cancellation, including wake-only
+    /// returns, interrupts, flush failures and timeouts. A wake
+    /// descriptor that fires marks the window dirty but is not
+    /// consumed here; delivery of the redraw consumes it, so a
+    /// request that arrives while a frame callback is outstanding
+    /// stays pending instead of spinning. Callers pass no wake
+    /// descriptor in that state, exactly as `dispatch` does.
+    fn dispatch_timed(&self, timeout: Option<Duration>, wake_fd: Option<i32>) -> DrawResult {
+        let display = self.display;
+        // SAFETY: The connection owns the display and the wake
+        // descriptor throughout the wait. poll writes only the
+        // revents fields of the two supplied entries, and a
+        // negative descriptor is ignored by poll.
+        unsafe {
+            if wl_display_prepare_read(display) == 0 {
+                match self.wait_ready(timeout, wake_fd) {
+                    Ok(true) => {
+                        if wl_display_read_events(display) < 0 {
+                            return Err(Error::Disconnected);
+                        }
+                    }
+                    other => {
+                        wl_display_cancel_read(display);
+                        other?;
+                    }
+                }
+            } else if io::Error::last_os_error().kind() != ErrorKind::WouldBlock {
+                return Err(Error::Disconnected);
+            }
+            if wl_display_dispatch_pending(display) < 0 || self.state.failed.get() {
+                return Err(Error::Disconnected);
+            }
+        }
+        Ok(())
+    }
+
+    /// Wait for the display or wake descriptor after a successful
+    /// prepare. Returns true when display events are ready to read.
+    /// Timeout, interruption and wake-only readiness return false;
+    /// the caller cancels the read and dispatches what is queued.
+    fn wait_ready(&self, timeout: Option<Duration>, wake_fd: Option<i32>) -> DrawResult<bool> {
+        let display = self.display;
+        // SAFETY: Both descriptors stay open for the whole wait.
+        unsafe {
+            let mut events = POLLIN;
+            if wl_display_flush(display) < 0 {
+                match io::Error::last_os_error().kind() {
+                    // A blocked flush waits for writability beside
+                    // readability, bounded by the same timeout.
+                    ErrorKind::WouldBlock => events |= POLLOUT,
+                    ErrorKind::Interrupted => return Ok(false),
+                    _ => return Err(Error::Disconnected),
+                }
+            }
+            let mut fds = [
+                PollFd {
+                    fd: wl_display_get_fd(display),
+                    events,
+                    revents: 0,
+                },
+                PollFd {
+                    fd: wake_fd.unwrap_or(-1),
+                    events: POLLIN,
+                    revents: 0,
+                },
+            ];
+            let timeout = timeout.map(|left| Timespec {
+                sec: left.as_secs() as c_long,
+                nsec: i64::from(left.subsec_nanos()) as c_long,
+            });
+            let timeout_ptr = timeout.as_ref().map_or(null(), |t| t as *const Timespec);
+            if ppoll(fds.as_mut_ptr(), fds.len(), timeout_ptr, null()) < 0 {
+                return match io::Error::last_os_error().kind() {
+                    ErrorKind::Interrupted => Ok(false),
+                    _ => Err(Error::Disconnected),
+                };
+            }
+            if fds.iter().any(|p| p.revents & !p.events != 0) {
+                return Err(Error::Disconnected);
+            }
+            if fds[1].revents & POLLIN != 0 {
+                self.state.dirty.set(true);
+            }
+            Ok(fds[0].revents & POLLIN != 0)
+        }
+    }
+
+    /// Wake descriptor to wait on beside the display, if any. An
+    /// outstanding frame callback excludes it, so a signaled wake
+    /// request cannot busy-loop the wait or pierce frame pacing;
+    /// the request stays pending until the callback delivers the
+    /// redraw. No descriptor is created here: waiting for time
+    /// never forces the wake signal into existence.
+    fn wake_fd(&self) -> Option<i32> {
+        #[cfg(feature = "wake")]
+        if self.state.callback.get().is_null() {
+            return self.state.wake.signal().map(|signal| signal.fd());
+        }
+        None
+    }
+
     /// Buffer size in pixels. The renderer draws and presents at this
     /// size. At scale 1 it equals the logical size. A dimension is 0
     /// when the logical size times the scale does not fit, and
@@ -1230,6 +1371,33 @@ impl Connection {
                     return Ok(event);
                 }
             }
+        }
+    }
+
+    pub fn wait_until(&self, deadline: Instant) -> DrawResult<Event> {
+        loop {
+            // One non-blocking consultation first, so events that
+            // are already available, close included, precede both
+            // the deadline and any redraw state from before the
+            // call. After a timed wait this is also the single
+            // non-blocking consultation an expired deadline gets:
+            // the loop returns Idle below without consulting again.
+            self.dispatch_timed(Some(Duration::ZERO), self.wake_fd())?;
+            match self.pending() {
+                Event::Idle => {}
+                event => {
+                    #[cfg(feature = "wake")]
+                    self.state.wake.acknowledge()?;
+                    return Ok(event);
+                }
+            }
+            // Recompute the remainder from the same absolute
+            // deadline after every interruption, irrelevant event
+            // batch or capped native wait. Nothing here extends it.
+            let Some(left) = remaining(deadline, Instant::now()) else {
+                return Ok(Event::Idle);
+            };
+            self.dispatch_timed(Some(capped_wait(left)), self.wake_fd())?;
         }
     }
 
@@ -1823,6 +1991,32 @@ mod tests {
         s.callback.set(null_mut());
         assert!(matches!(connection.pending(), Event::Redraw { .. }));
         assert!(!s.dirty.get());
+        // The null display was never connected, so Drop must not run.
+        std::mem::forget(connection);
+    }
+
+    #[test]
+    fn close_precedes_redraw_and_callback_holds_it() {
+        // The pending state wait_until consults before and after
+        // every timed dispatch: close wins over a redraw that is
+        // pending at the same time, and an outstanding frame
+        // callback holds the redraw, so expiry reports Idle and
+        // leaves the dirty flag for the callback delivery.
+        let connection = Connection {
+            display: null_mut(),
+            surface: null_mut(),
+            state: State::default(),
+        };
+        let s = &connection.state;
+        s.set_logical([320, 240]);
+        s.dirty.set(true);
+        s.callback.set(fake(s, 8));
+        assert_eq!(connection.pending(), Event::Idle);
+        assert!(s.dirty.get(), "held redraw survives expiry");
+        s.close.set(true);
+        assert_eq!(connection.pending(), Event::Close);
+        s.callback.set(null_mut());
+        assert_eq!(connection.pending(), Event::Close);
         // The null display was never connected, so Drop must not run.
         std::mem::forget(connection);
     }
