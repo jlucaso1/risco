@@ -28,9 +28,9 @@ struct DrawKey<const N: usize> {
     instance_counts: [u32; N],
     space: [Space; N],
     // The layer draws only alpha-255 vertices, so its recording
-    // binds the blend-disabled world pipeline. Part of the key
-    // because an in-place alpha edit changes the pipeline without
-    // changing any count.
+    // binds the blend-disabled variant of its space's pipeline.
+    // Part of the key because an in-place alpha edit changes the
+    // pipeline without changing any count.
     opaque: [bool; N],
     #[cfg(feature = "textures")]
     tex_counts: [u32; N],
@@ -82,6 +82,10 @@ impl RetainedUpload {
         if self.edits[0] != next {
             self.shift(next);
         }
+    }
+
+    pub(crate) fn version_now(&self) -> u32 {
+        self.version
     }
 
     #[cfg(test)]
@@ -169,18 +173,41 @@ fn opaque(vertices: &[Vertex]) -> bool {
     vertices.iter().all(|v| v.color[3] == 255)
 }
 
-/// Whether the layer's draw is proven opaque. Only world draws are
-/// checked: flat and backdrop layers keep blending, and a textured draw's texel
-/// alpha is unknown, so neither is ever proven opaque. A batch is
-/// scanned on every prepare because appends and in-place edits can
-/// change any alpha between frames; the scan reads one byte per
-/// vertex and allocates nothing. A mixed batch falls back to the
-/// blending pipeline as a whole, preserving draw order and depth.
-fn layer_opaque(layer: &Layer<'_>) -> bool {
-    match layer {
-        Layer::World(batch) => !batch.vertices().is_empty() && opaque(batch.vertices()),
+/// Whether the layer's draw is proven opaque. Textured draws stay
+/// unproven because texel alpha is unknown. A mixed batch falls
+/// back to the blending pipeline as a whole, preserving draw order
+/// and depth. For a retained batch the verdict is cached against
+/// its retain stamp (unique key, journal version, length): every
+/// content change to a retained batch journals a version bump, and
+/// appending past the retained length drops the stamp, so a cached
+/// verdict can never outlive the contents it describes. Anything
+/// without a stamp rescans, one byte per vertex.
+fn layer_opaque(layer: &Layer<'_>, cache: &mut Option<(NonZeroUsize, u32, u32, bool)>) -> bool {
+    let batch = match layer {
+        Layer::Flat(batch) | Layer::Backdrop(batch) | Layer::World(batch) => Some(batch),
         #[cfg(feature = "mesh3d")]
-        Layer::WorldView(batch, _) => !batch.vertices().is_empty() && opaque(batch.vertices()),
+        Layer::WorldView(batch, _) => Some(batch),
+        _ => None,
+    };
+    if let Some(batch) = batch {
+        if batch.vertices().is_empty() {
+            *cache = None;
+            return false;
+        }
+        if let Some((key, version, len)) = batch.retain_stamp() {
+            if let Some((k, v, l, verdict)) = *cache
+                && (k, v, l) == (key, version, len)
+            {
+                return verdict;
+            }
+            let verdict = opaque(batch.vertices());
+            *cache = Some((key, version, len, verdict));
+            return verdict;
+        }
+        *cache = None;
+        return opaque(batch.vertices());
+    }
+    match layer {
         #[cfg(feature = "mesh3d")]
         Layer::IndexedWorld(mesh, instances, _) => {
             !instances.is_empty() && !mesh.indices().is_empty() && mesh.opaque()
@@ -435,6 +462,9 @@ fn grow(buffer: &mut Buffer, ctx: &Context, bytes: usize, kind: BufferKind) -> R
 pub(super) struct FrameBuffers<const N: usize> {
     upload: Buffer,
     uploaded: [Upload; N],
+    // Retained-opacity verdicts keyed by batch retain stamp, one per
+    // layer slot. Bounded by the layer count, like the upload slots.
+    opacity: [Option<(NonZeroUsize, u32, u32, bool)>; N],
     #[cfg(feature = "mesh3d")]
     mesh_upload: Buffer,
     #[cfg(feature = "mesh3d")]
@@ -456,6 +486,7 @@ impl<const N: usize> Default for FrameBuffers<N> {
         Self {
             upload: Default::default(),
             uploaded: std::array::from_fn(|_| Upload::default()),
+            opacity: [None; N],
             #[cfg(feature = "mesh3d")]
             mesh_upload: Default::default(),
             #[cfg(feature = "mesh3d")]
@@ -485,6 +516,9 @@ pub(super) struct Frame<const N: usize> {
     upload: Buffer,
     recorded: Option<DrawKey<N>>,
     uploaded: [Upload; N],
+    // Retained-opacity verdicts keyed by batch retain stamp, one per
+    // layer slot. Bounded by the layer count, like the upload slots.
+    opacity: [Option<(NonZeroUsize, u32, u32, bool)>; N],
     #[cfg(feature = "mesh3d")]
     mesh_upload: Buffer,
     #[cfg(feature = "mesh3d")]
@@ -513,6 +547,7 @@ impl<const N: usize> Frame<N> {
                 &mut self.uploaded,
                 std::array::from_fn(|_| Upload::default()),
             ),
+            opacity: std::mem::replace(&mut self.opacity, [None; N]),
             #[cfg(feature = "mesh3d")]
             mesh_upload: std::mem::take(&mut self.mesh_upload),
             #[cfg(feature = "mesh3d")]
@@ -559,6 +594,7 @@ impl<const N: usize> Frame<N> {
             upload: buffers.upload,
             recorded: None,
             uploaded: buffers.uploaded,
+            opacity: buffers.opacity,
             #[cfg(feature = "mesh3d")]
             mesh_upload: buffers.mesh_upload,
             #[cfg(feature = "mesh3d")]
@@ -906,7 +942,7 @@ impl<const N: usize> Frame<N> {
                 Layer::TexturedWorld(_) => Space::World,
                 _ => Space::Flat,
             }),
-            opaque: scene.layers.map(|layer| layer_opaque(&layer)),
+            opaque: std::array::from_fn(|i| layer_opaque(&scene.layers[i], &mut self.opacity[i])),
             clear: scene.clear,
             camera: if uses_camera {
                 [
@@ -926,17 +962,19 @@ impl<const N: usize> Frame<N> {
             }),
         };
         // An opaque instanced run binds its own variant, ensured in
-        // prepare_indexed. Every other opaque draw binds the plain
-        // world variant.
+        // prepare_indexed. Every other opaque draw binds the
+        // blend-disabled variant of its own space.
         #[cfg(feature = "mesh3d")]
-        let need_world_opaque = key
-            .opaque
-            .iter()
-            .zip(&instance_counts)
-            .any(|(&opaque, &run)| opaque && run == 0);
+        let plain_opaque = |i: usize| key.opaque[i] && instance_counts[i] == 0;
         #[cfg(not(feature = "mesh3d"))]
-        let need_world_opaque = key.opaque.iter().any(|&opaque| opaque);
-        if need_world_opaque {
+        let plain_opaque = |i: usize| key.opaque[i];
+        if (0..N).any(|i| plain_opaque(i) && key.space[i] == Space::Flat) {
+            pipes.ensure_flat_opaque()?;
+        }
+        if (0..N).any(|i| plain_opaque(i) && key.space[i] == Space::Backdrop) {
+            pipes.ensure_backdrop_opaque()?;
+        }
+        if (0..N).any(|i| plain_opaque(i) && key.space[i] == Space::World) {
             pipes.ensure_world_opaque()?;
         }
         if key
@@ -1180,14 +1218,13 @@ impl<const N: usize> Frame<N> {
                 if key.opaque[i] {
                     crate::platform::checks::opaque_draw(1);
                 }
-                let pipeline = if key.opaque[i] {
-                    pipes.world_opaque
-                } else {
-                    match key.space[i] {
-                        Space::Flat => pipes.flat,
-                        Space::Backdrop => pipes.backdrop,
-                        Space::World => pipes.world,
-                    }
+                let pipeline = match (key.space[i], key.opaque[i]) {
+                    (Space::Flat, true) => pipes.flat_opaque,
+                    (Space::Flat, false) => pipes.flat,
+                    (Space::Backdrop, true) => pipes.backdrop_opaque,
+                    (Space::Backdrop, false) => pipes.backdrop,
+                    (Space::World, true) => pipes.world_opaque,
+                    (Space::World, false) => pipes.world,
                 };
                 #[cfg(feature = "mesh3d")]
                 let custom = match scene.layers[i] {
@@ -1252,7 +1289,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_world_layers_with_full_alpha_are_opaque() {
+    fn only_layers_with_full_alpha_are_opaque() {
         let batch = |alpha: u8| {
             let mut batch = Batch::default();
             batch
@@ -1263,35 +1300,78 @@ mod tests {
         let full = batch(255);
         let partial = batch(254);
         let empty = Batch::default();
-        assert!(layer_opaque(&Layer::World(&full)));
-        assert!(!layer_opaque(&Layer::World(&partial)));
-        assert!(!layer_opaque(&Layer::World(&empty)));
-        assert!(!layer_opaque(&Layer::Flat(&full)));
-        assert!(!layer_opaque(&Layer::Empty));
+        let mut cache = None;
+        assert!(layer_opaque(&Layer::World(&full), &mut cache));
+        assert!(!layer_opaque(&Layer::World(&partial), &mut cache));
+        assert!(!layer_opaque(&Layer::World(&empty), &mut cache));
+        assert!(layer_opaque(&Layer::Flat(&full), &mut cache));
+        assert!(!layer_opaque(&Layer::Flat(&partial), &mut cache));
+        assert!(layer_opaque(&Layer::Backdrop(&full), &mut cache));
+        assert!(!layer_opaque(&Layer::Backdrop(&partial), &mut cache));
+        assert!(!layer_opaque(&Layer::Empty, &mut cache));
         // A single translucent vertex anywhere keeps the batch on
         // the blending pipeline.
         let mut mixed = batch(255);
         mixed
             .triangle([Vertex::new([0.; 3], [1, 2, 3, 0]); 3])
             .unwrap();
-        assert!(!layer_opaque(&Layer::World(&mixed)));
+        assert!(!layer_opaque(&Layer::World(&mixed), &mut cache));
         #[cfg(feature = "mesh3d")]
         {
             let view = crate::Transform3D::IDENTITY;
-            assert!(layer_opaque(&Layer::WorldView(&full, &view)));
-            assert!(!layer_opaque(&Layer::WorldView(&partial, &view)));
+            assert!(layer_opaque(&Layer::WorldView(&full, &view), &mut cache));
+            assert!(!layer_opaque(
+                &Layer::WorldView(&partial, &view),
+                &mut cache
+            ));
             let mesh = crate::Mesh::new(&full.vertices()[..3], &[0, 1, 2]).unwrap();
             assert!(mesh.opaque());
-            assert!(layer_opaque(&Layer::IndexedWorld(&mesh, &[view], None)));
-            assert!(!layer_opaque(&Layer::IndexedWorld(&mesh, &[], None)));
+            assert!(layer_opaque(
+                &Layer::IndexedWorld(&mesh, &[view], None),
+                &mut cache
+            ));
+            assert!(!layer_opaque(
+                &Layer::IndexedWorld(&mesh, &[], None),
+                &mut cache
+            ));
             let translucent = crate::Mesh::new(&partial.vertices()[..3], &[0, 1, 2]).unwrap();
             assert!(!translucent.opaque());
-            assert!(!layer_opaque(&Layer::IndexedWorld(
-                &translucent,
-                &[view],
-                None
-            )));
+            assert!(!layer_opaque(
+                &Layer::IndexedWorld(&translucent, &[view], None),
+                &mut cache
+            ));
         }
+    }
+
+    #[test]
+    fn opacity_cache_tracks_retained_mutations() {
+        let mut batch = Batch::default();
+        batch.rect(0., 0., 10., 12., [255; 4]).unwrap();
+        batch.retain();
+        let mut cache = None;
+        assert!(layer_opaque(&Layer::Flat(&batch), &mut cache));
+        assert!(cache.is_some());
+        // A repeated verdict comes from the cache.
+        assert!(layer_opaque(&Layer::Flat(&batch), &mut cache));
+        // Appending past the retained length drops the stamp, so the
+        // translucent suffix is seen by a fresh scan.
+        batch
+            .triangle([Vertex::new([0.; 3], [1, 2, 3, 254]); 3])
+            .unwrap();
+        assert!(!layer_opaque(&Layer::Flat(&batch), &mut cache));
+        assert!(cache.is_none());
+        // Truncating back to the retained length restores the stamp.
+        batch.truncate_triangles(2);
+        assert!(layer_opaque(&Layer::Flat(&batch), &mut cache));
+        // An in-place alpha edit journals a version bump and flips
+        // the verdict on the next scan.
+        batch.edit(0..1).unwrap()[0].color[3] = 0;
+        assert!(!layer_opaque(&Layer::Flat(&batch), &mut cache));
+        batch.vertices_mut()[0].color[3] = 255;
+        assert!(layer_opaque(&Layer::Flat(&batch), &mut cache));
+        // Clearing drops retention, and the empty batch is unproven.
+        batch.clear();
+        assert!(!layer_opaque(&Layer::Flat(&batch), &mut cache));
     }
 
     #[test]

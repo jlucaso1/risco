@@ -73,26 +73,28 @@ pub(super) fn projected(size: [i32; 2], view: &crate::Transform3D) -> Matrix {
     multiply(&projection, &view.columns())
 }
 
-/// Depth and blend state for one pipeline variant. `OpaqueWorld`
-/// keeps the world depth test and write but disables blending, for
-/// draws whose fragments all have alpha one: source-over with a
-/// source alpha of one writes the source color and alpha unchanged,
-/// so skipping the blend is pixel-identical and avoids the
-/// framebuffer read-modify-write. `Backdrop` keeps flat blending
-/// and tests depth at the far plane without writing it, so a
-/// background placed after opaque world layers only shades the
-/// pixels they left uncovered.
+/// Depth and blend state for one pipeline variant. The `Opaque*`
+/// variants keep their base variant's depth test and write but
+/// disable blending, for draws whose fragments all have alpha one:
+/// source-over with a source alpha of one writes the source color
+/// and alpha unchanged, so skipping the blend is pixel-identical
+/// and avoids the framebuffer read-modify-write. `Backdrop` tests
+/// depth at the far plane without writing it, so a background
+/// placed after opaque world layers only shades the pixels they
+/// left uncovered.
 #[derive(Clone, Copy, PartialEq)]
 enum State {
     Flat,
     Backdrop,
     World,
+    OpaqueFlat,
+    OpaqueBackdrop,
     OpaqueWorld,
 }
 
 impl State {
     fn depth_test(self) -> bool {
-        self != State::Flat
+        !matches!(self, State::Flat | State::OpaqueFlat)
     }
 
     fn depth_write(self) -> bool {
@@ -100,7 +102,10 @@ impl State {
     }
 
     fn blend(self) -> bool {
-        self != State::OpaqueWorld
+        !matches!(
+            self,
+            State::OpaqueFlat | State::OpaqueBackdrop | State::OpaqueWorld
+        )
     }
 }
 
@@ -111,12 +116,14 @@ pub(super) struct Pipelines {
     pub pass: vk::RenderPass,
     pub layout: vk::PipelineLayout,
     pub flat: vk::Pipeline,
-    // Built on first use, like the opaque variant, so scenes
+    // Built on first use, like the opaque variants, so scenes
     // without a backdrop layer never pay for it.
     pub backdrop: vk::Pipeline,
     pub world: vk::Pipeline,
     // Built on first use, like the instanced pipelines, so scenes
-    // without an opaque world draw never pay for the variant.
+    // without an opaque draw in that space never pay for the variant.
+    pub flat_opaque: vk::Pipeline,
+    pub backdrop_opaque: vk::Pipeline,
     pub world_opaque: vk::Pipeline,
     #[cfg(feature = "mesh3d")]
     pub instanced: vk::Pipeline,
@@ -223,6 +230,20 @@ impl Pipelines {
             self.backdrop = self.scene_pipeline(State::Backdrop)?;
         }
         Ok(self.backdrop)
+    }
+
+    pub(super) fn ensure_flat_opaque(&mut self) -> Result<vk::Pipeline> {
+        if self.flat_opaque.0.is_null() {
+            self.flat_opaque = self.scene_pipeline(State::OpaqueFlat)?;
+        }
+        Ok(self.flat_opaque)
+    }
+
+    pub(super) fn ensure_backdrop_opaque(&mut self) -> Result<vk::Pipeline> {
+        if self.backdrop_opaque.0.is_null() {
+            self.backdrop_opaque = self.scene_pipeline(State::OpaqueBackdrop)?;
+        }
+        Ok(self.backdrop_opaque)
     }
 
     pub(super) fn ensure_world_opaque(&mut self) -> Result<vk::Pipeline> {
