@@ -169,11 +169,25 @@ impl Offscreen {
             return;
         }
         let [red, green, blue] = rgb;
+        self.fill_stored_span(x_start, x_end, y_start, y_end, [red, green, blue, 255]);
+    }
+
+    fn fill_stored_span(
+        &mut self,
+        x_start: usize,
+        x_end: usize,
+        y_start: usize,
+        y_end: usize,
+        stored: Color,
+    ) {
+        if x_start >= x_end || y_start >= y_end {
+            return;
+        }
         let pixels = self.pixels.as_chunks_mut::<4>().0;
         let stride = self.width as usize;
         for row in y_start..y_end {
             let start = row * stride;
-            pixels[start + x_start..start + x_end].fill([red, green, blue, 255]);
+            pixels[start + x_start..start + x_end].fill(stored);
         }
     }
 
@@ -196,8 +210,64 @@ impl Offscreen {
     /// a non-finite coordinate draw nothing. Fully offscreen geometry
     /// draws nothing and costs no per-pixel work.
     pub fn draw_batch(&mut self, batch: &Batch) {
-        for tri in batch.vertices().as_chunks::<3>().0 {
-            self.draw_triangle(tri);
+        let triangles = batch.vertices().as_chunks::<3>().0;
+        let mut index = 0;
+        while index + 1 < triangles.len() {
+            if let Some((x_start, x_end, y_start, y_end, color)) = rect_span(
+                &triangles[index],
+                &triangles[index + 1],
+                self.width,
+                self.height,
+            ) {
+                self.fill_rect_span(x_start, x_end, y_start, y_end, color);
+                index += 2;
+            } else {
+                self.draw_triangle(&triangles[index]);
+                index += 1;
+            }
+        }
+        if index < triangles.len() {
+            self.draw_triangle(&triangles[index]);
+        }
+    }
+
+    fn fill_rect_span(&mut self, x_start: u32, x_end: u32, y_start: u32, y_end: u32, color: Color) {
+        if x_start >= x_end || y_start >= y_end {
+            return;
+        }
+        match color[3] {
+            255 => {
+                self.fill_stored_span(
+                    x_start as usize,
+                    x_end as usize,
+                    y_start as usize,
+                    y_end as usize,
+                    color,
+                );
+            }
+            0 => {}
+            alpha => {
+                let stride = self.width as usize;
+                let pixels = self.pixels.as_chunks_mut::<4>().0;
+                let alpha = u32::from(alpha);
+                let rest = 255 - alpha;
+                let source = [
+                    u32::from(color[0]) * alpha,
+                    u32::from(color[1]) * alpha,
+                    u32::from(color[2]) * alpha,
+                ];
+                for row in y_start..y_end {
+                    let start = row as usize * stride + x_start as usize;
+                    for pixel in &mut pixels[start..start + (x_end - x_start) as usize] {
+                        for channel in 0..3 {
+                            let dst = u32::from(pixel[channel]);
+                            pixel[channel] = ((source[channel] + dst * rest + 127) / 255) as u8;
+                        }
+                        let dst = u32::from(pixel[3]);
+                        pixel[3] = ((alpha * 255 + dst * rest + 127) / 255) as u8;
+                    }
+                }
+            }
         }
     }
 
@@ -586,6 +656,83 @@ fn covered_weights(
     inside.then_some([w0, w1, w2])
 }
 
+/// The pixel span of the exact pair `Batch::rect` emits, `a, b, c, a, c, d`
+/// with `b` and `d` the other corners on the top and left of `a`. Any other
+/// color, depth, vertex order or corner layout stays on the general path.
+/// The top-left rule in `rasterize` covers a center on the left and top
+/// edges and not on the right or bottom, so the covered columns are the
+/// centers in `[left, right)` and the rows are the centers in
+/// `[top, bottom)`. Zero and negative sizes stay on the general path.
+/// Validation checks positions and the offscreen cull before the color
+/// scan, so a culled pair, the common case in spread decks, exits before
+/// the wider color comparison.
+///
+/// Eligibility mirrors `uniform_opaque` below. With the same ratio bound,
+/// the f64 weights of each triangle sum to one closely enough that the
+/// blended byte stays within about `2e-5` of the uniform f64 result. The
+/// integer result in `fill_rect_span` can sit as little as `0.5 / 255` of
+/// a byte from a rounding boundary, so that margin keeps the rounding the
+/// same. A pair too thin for the ratio keeps the general path.
+#[inline]
+fn rect_span(
+    first: &[Vertex; 3],
+    second: &[Vertex; 3],
+    width: u32,
+    height: u32,
+) -> Option<(u32, u32, u32, u32, Color)> {
+    let [x, y, z] = first[0].position;
+    let [right, top, z1] = first[1].position;
+    let [right2, bottom, z2] = first[2].position;
+    let [x3, y3, z3] = second[0].position;
+    let [x4, y4, z4] = second[1].position;
+    let [x5, y5, z5] = second[2].position;
+    if top != y
+        || right2 != right
+        || x3 != x
+        || y3 != y
+        || x4 != right
+        || y4 != bottom
+        || x5 != x
+        || y5 != bottom
+        || right <= x
+        || bottom <= y
+    {
+        return None;
+    }
+    if z != 0. || z1 != 0. || z2 != 0. || z3 != 0. || z4 != 0. || z5 != 0. {
+        return None;
+    }
+    if !x.is_finite() || !y.is_finite() || !right.is_finite() || !bottom.is_finite() {
+        return None;
+    }
+    let left = f64::from(x);
+    let right_edge = f64::from(right);
+    let top_edge = f64::from(y);
+    let bottom_edge = f64::from(bottom);
+    if right_edge <= 0.5
+        || bottom_edge <= 0.5
+        || left > f64::from(width) - 0.5
+        || top_edge > f64::from(height) - 0.5
+    {
+        return Some((0, 0, 0, 0, first[0].color));
+    }
+    let x_span = right_edge - left;
+    let y_span = bottom_edge - top_edge;
+    if x_span * y_span * 1_048_576. < (x_span + 1.) * (y_span + 1.) {
+        return None;
+    }
+    let color = first[0].color;
+    if first[1].color != color || first[2].color != color || second.iter().any(|v| v.color != color)
+    {
+        return None;
+    }
+    let x_start = (left - 0.5).ceil().clamp(0., f64::from(width)) as u32;
+    let x_end = (right_edge - 0.5).ceil().clamp(0., f64::from(width)) as u32;
+    let y_start = (top_edge - 0.5).ceil().clamp(0., f64::from(height)) as u32;
+    let y_end = (bottom_edge - 0.5).ceil().clamp(0., f64::from(height)) as u32;
+    Some((x_start, x_end, y_start, y_end, color))
+}
+
 /// The shared color when every vertex has the same fully opaque color
 /// and the triangle is fat enough that filling it directly returns the
 /// same bytes as blending. Eligibility needs
@@ -676,6 +823,30 @@ mod tests {
         let mut offscreen = Offscreen::new(width, height).unwrap();
         offscreen.clear(clear);
         offscreen
+    }
+
+    fn reference_blend(dst: Color, src: Color) -> Color {
+        let alpha = f64::from(src[3] as f32 / 255.);
+        let rest = 1. - alpha;
+        std::array::from_fn(|channel| {
+            if channel == 3 {
+                ((alpha + f64::from(dst[3]) / 255. * rest).clamp(0., 1.) * 255.).round() as u8
+            } else {
+                let source = f64::from(src[channel] as f32 / 255.);
+                let dst = f64::from(dst[channel]) / 255.;
+                ((source * alpha + dst * rest).clamp(0., 1.) * 255.).round() as u8
+            }
+        })
+    }
+
+    fn rect_covers(x: f32, y: f32, w: f32, h: f32, px: u32, py: u32) -> bool {
+        let left = f64::from(x.min(x + w));
+        let right = f64::from(x.max(x + w));
+        let top = f64::from(y.min(y + h));
+        let bottom = f64::from(y.max(y + h));
+        let cx = f64::from(px) + 0.5;
+        let cy = f64::from(py) + 0.5;
+        cx >= left && cx < right && cy >= top && cy < bottom
     }
 
     fn assert_close(got: Color, want: [i32; 4]) {
@@ -1597,5 +1768,317 @@ mod tests {
                 assert_eq!(direct.pixel(2, 2), Some([9, 9, 9, 255]));
             }
         }
+    }
+
+    #[test]
+    fn rect_span_covers_fractional_centers_and_blends_like_the_general_path() {
+        let rects: &[(f32, f32, f32, f32)] = &[
+            (0., 0., 1., 1.),
+            (2., 2., 1., 1.),
+            (0.25, 0.25, 1., 1.),
+            (0.5, 0., 1., 3.),
+            (0.5, 0.5, 2., 2.),
+            (-0.5, -0.5, 1., 1.),
+            (0.6, 0.6, 1.3, 1.7),
+            (1.1, 0.9, 0.2, 0.2),
+            (-0.75, -1.25, 2., 3.),
+            (-1., -1., 3., 3.),
+            (4., 3., 4., 4.),
+            (2., 2., -1., -1.),
+            (3., 1., -2., 2.),
+            (1., 3., 2., -2.),
+            (1., 0., 0., 3.),
+            (0., 1., 3., 0.),
+            (1., 1., 0., 0.),
+            (-5., 0., 3., 2.),
+            (0., -5., 2., 3.),
+            (9., 0., 2., 2.),
+            (0., 9., 2., 2.),
+        ];
+        for &(x, y, w, h) in rects {
+            for &alpha in &[0u8, 1, 127, 128, 254, 255] {
+                let src = [200, 100, 50, alpha];
+                let mut batch = Batch::default();
+                batch.rect(x, y, w, h, src).unwrap();
+                let mut offscreen = target(6, 5, [30, 60, 90, 200]);
+                let before = offscreen.pixels().to_vec();
+                offscreen.draw_batch(&batch);
+                for py in 0..5u32 {
+                    for px in 0..6u32 {
+                        let index = (py as usize * 6 + px as usize) * 4;
+                        let dst: Color = before[index..index + 4].try_into().unwrap();
+                        let want = if rect_covers(x, y, w, h, px, py) {
+                            reference_blend(dst, src)
+                        } else {
+                            dst
+                        };
+                        assert_eq!(
+                            offscreen.pixel(px, py),
+                            Some(want),
+                            "rect ({x}, {y}, {w}, {h}) alpha {alpha} at ({px}, {py})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn random_fractional_rectangles_match_center_coverage_and_blend() {
+        let mut rng = TestRng::new(0x5eed_1234);
+        for case in 0..200 {
+            let (w, h) = (12u32, 10u32);
+            let quarter =
+                |rng: &mut TestRng, range: usize| ((rng.below(range) as i32) - 12) as f32 * 0.25;
+            let (x, y) = (quarter(&mut rng, 60), quarter(&mut rng, 52));
+            let (rw, rh) = (quarter(&mut rng, 56), quarter(&mut rng, 48));
+            let src = std::array::from_fn(|_| rng.next() as u8);
+            let clear = std::array::from_fn(|_| rng.next() as u8);
+            let mut batch = Batch::default();
+            batch.rect(x, y, rw, rh, src).unwrap();
+            let mut offscreen = target(w, h, clear);
+            let before = offscreen.pixels().to_vec();
+            offscreen.draw_batch(&batch);
+            for py in 0..h {
+                for px in 0..w {
+                    let index = (py as usize * w as usize + px as usize) * 4;
+                    let dst: Color = before[index..index + 4].try_into().unwrap();
+                    let want = if rect_covers(x, y, rw, rh, px, py) {
+                        reference_blend(dst, src)
+                    } else {
+                        dst
+                    };
+                    assert_eq!(
+                        offscreen.pixel(px, py),
+                        Some(want),
+                        "case {case} rect ({x}, {y}, {rw}, {rh}) src {src:?} at ({px}, {py})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_rectangles_blend_in_lay_order() {
+        let rects: &[(f32, f32, f32, f32, Color)] = &[
+            (0., 0., 4., 3., [255, 0, 0, 128]),
+            (1., 1., 4., 3., [0, 255, 0, 77]),
+            (2., 0., 2., 4., [0, 0, 255, 255]),
+            (0.5, 0.5, 3., 2., [200, 100, 50, 200]),
+            (3., 3., -2., -1., [10, 20, 30, 0]),
+        ];
+        for reverse in [false, true] {
+            let mut batch = Batch::default();
+            let ordered: Vec<_> = if reverse {
+                rects.iter().rev().copied().collect()
+            } else {
+                rects.to_vec()
+            };
+            for &(x, y, w, h, color) in &ordered {
+                batch.rect(x, y, w, h, color).unwrap();
+            }
+            let mut offscreen = target(5, 4, [10, 20, 30, 128]);
+            let before = offscreen.pixels().to_vec();
+            offscreen.draw_batch(&batch);
+            for py in 0..4u32 {
+                for px in 0..5u32 {
+                    let index = (py as usize * 5 + px as usize) * 4;
+                    let mut want: Color = before[index..index + 4].try_into().unwrap();
+                    for &(x, y, w, h, color) in &ordered {
+                        if rect_covers(x, y, w, h, px, py) {
+                            want = reference_blend(want, color);
+                        }
+                    }
+                    assert_eq!(
+                        offscreen.pixel(px, py),
+                        Some(want),
+                        "reverse {reverse} at ({px}, {py})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rect_span_accepts_only_the_emitted_rect_pair() {
+        // If the emission order in `Batch::rect` changes, this span
+        // stops matching and the pair falls back instead of drawing
+        // through a stale pattern.
+        let mut batch = Batch::default();
+        batch.rect(0.5, 1., 2., 3., [200, 100, 50, 128]).unwrap();
+        let tris = batch.vertices().as_chunks::<3>().0;
+        assert_eq!(
+            rect_span(&tris[0], &tris[1], 6, 5),
+            Some((0, 2, 1, 4, [200, 100, 50, 128]))
+        );
+        let mut recolored = tris[1];
+        recolored[0].color = [0, 0, 0, 128];
+        assert_eq!(rect_span(&tris[0], &recolored, 6, 5), None);
+        let mut raised = tris[0];
+        raised[1].position[2] = 0.5;
+        assert_eq!(rect_span(&raised, &tris[1], 6, 5), None);
+        let reversed = [tris[0][0], tris[0][2], tris[0][1]];
+        assert_eq!(rect_span(&reversed, &tris[1], 6, 5), None);
+        for (x, y, w, h) in [
+            (2., 1., -1., 2.),
+            (1., 2., 2., -1.),
+            (1., 1., 0., 2.),
+            (1., 1., 2., 0.),
+        ] {
+            let mut other = Batch::default();
+            other.rect(x, y, w, h, [200, 100, 50, 128]).unwrap();
+            let pair = other.vertices().as_chunks::<3>().0;
+            assert_eq!(
+                rect_span(&pair[0], &pair[1], 6, 5),
+                None,
+                "rect ({x}, {y}, {w}, {h})"
+            );
+        }
+    }
+
+    #[test]
+    fn off_pattern_pairs_keep_the_general_path() {
+        let vertex = |x, y, z, color| Vertex::new([x, y, z], color);
+        let red = [255, 0, 0, 255];
+        let frame = |verts: [Vertex; 6]| {
+            let mut batch = Batch::default();
+            batch
+                .triangles(&[
+                    verts[..3].try_into().unwrap(),
+                    verts[3..].try_into().unwrap(),
+                ])
+                .unwrap();
+            batch
+        };
+        // Depth past the flat range draws nothing on the general path. A
+        // span fill that ignored depth would paint the rectangle.
+        let mut offscreen = target(4, 4, [0, 0, 255, 255]);
+        offscreen.draw_batch(&frame([
+            vertex(0., 0., 2., red),
+            vertex(3., 0., 2., red),
+            vertex(3., 3., 2., red),
+            vertex(0., 0., 2., red),
+            vertex(3., 3., 2., red),
+            vertex(0., 3., 2., red),
+        ]));
+        for pixel in offscreen.pixels().as_chunks::<4>().0 {
+            assert_eq!(pixel, &[0, 0, 255, 255]);
+        }
+        // The same corners at an in-range depth draw in full.
+        let mut offscreen = target(4, 4, [0, 0, 255, 255]);
+        offscreen.draw_batch(&frame([
+            vertex(0., 0., 0.5, red),
+            vertex(3., 0., 0.5, red),
+            vertex(3., 3., 0.5, red),
+            vertex(0., 0., 0.5, red),
+            vertex(3., 3., 0.5, red),
+            vertex(0., 3., 0.5, red),
+        ]));
+        assert_eq!(offscreen.pixel(0, 0), Some(red));
+        assert_eq!(offscreen.pixel(2, 2), Some(red));
+        assert_eq!(offscreen.pixel(3, 3), Some([0, 0, 255, 255]));
+        // A non-finite corner draws nothing.
+        let mut offscreen = target(4, 4, [0, 0, 255, 255]);
+        offscreen.draw_batch(&frame([
+            vertex(f32::INFINITY, 0., 0., red),
+            vertex(3., 0., 0., red),
+            vertex(3., 3., 0., red),
+            vertex(f32::INFINITY, 0., 0., red),
+            vertex(3., 3., 0., red),
+            vertex(f32::INFINITY, 3., 0., red),
+        ]));
+        for pixel in offscreen.pixels().as_chunks::<4>().0 {
+            assert_eq!(pixel, &[0, 0, 255, 255]);
+        }
+        // One vertex in another color interpolates on the general path
+        // instead of taking the uniform span fill.
+        let blue = [0, 0, 255, 255];
+        let mut offscreen = target(4, 4, [0, 0, 0, 255]);
+        offscreen.draw_batch(&frame([
+            vertex(0., 0., 0., red),
+            vertex(4., 0., 0., blue),
+            vertex(4., 4., 0., blue),
+            vertex(0., 0., 0., blue),
+            vertex(4., 4., 0., blue),
+            vertex(0., 4., 0., blue),
+        ]));
+        assert_close(offscreen.pixel(0, 0).unwrap(), [223, 0, 32, 255]);
+        // Reversed winding of the same triangles keeps the covered span
+        // on the general path, which normalizes winding.
+        let mut offscreen = target(4, 4, [0, 0, 255, 255]);
+        offscreen.draw_batch(&frame([
+            vertex(1., 1., 0., red),
+            vertex(3., 3., 0., red),
+            vertex(3., 1., 0., red),
+            vertex(1., 1., 0., red),
+            vertex(1., 3., 0., red),
+            vertex(3., 3., 0., red),
+        ]));
+        assert_eq!(offscreen.pixel(1, 1), Some(red));
+        assert_eq!(offscreen.pixel(2, 2), Some(red));
+        assert_eq!(offscreen.pixel(0, 0), Some([0, 0, 255, 255]));
+        assert_eq!(offscreen.pixel(3, 3), Some([0, 0, 255, 255]));
+        // The other diagonal is a different pair of triangles. Centers
+        // on its outer hypotenuse stay out under the top-left rule.
+        let mut offscreen = target(4, 4, [0, 0, 255, 255]);
+        offscreen.draw_batch(&frame([
+            vertex(1., 1., 0., red),
+            vertex(3., 1., 0., red),
+            vertex(1., 3., 0., red),
+            vertex(1., 1., 0., red),
+            vertex(1., 3., 0., red),
+            vertex(3., 3., 0., red),
+        ]));
+        assert_eq!(offscreen.pixel(1, 1), Some(red));
+        assert_eq!(offscreen.pixel(1, 2), Some(red));
+        assert_eq!(offscreen.pixel(2, 1), Some([0, 0, 255, 255]));
+        assert_eq!(offscreen.pixel(2, 2), Some([0, 0, 255, 255]));
+    }
+
+    #[test]
+    fn rect_pairs_at_batch_ends_and_after_a_triangle_keep_their_place() {
+        let vertex = |x, y, color| Vertex::new([x, y, 0.], color);
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let clear = [0, 255, 0, 255];
+        // One triangle, then a rectangle pair at the very end.
+        let mut batch = Batch::default();
+        batch
+            .triangle([
+                vertex(0., 0., red),
+                vertex(2., 0., red),
+                vertex(0., 2., red),
+            ])
+            .unwrap();
+        batch.rect(2., 2., 2., 2., blue).unwrap();
+        assert_eq!(batch.vertices().len(), 9);
+        let mut offscreen = target(4, 4, clear);
+        offscreen.draw_batch(&batch);
+        assert_eq!(offscreen.pixel(0, 0), Some(red));
+        assert_eq!(offscreen.pixel(1, 0), Some(clear));
+        assert_eq!(offscreen.pixel(0, 1), Some(clear));
+        assert_eq!(offscreen.pixel(1, 1), Some(clear));
+        assert_eq!(offscreen.pixel(2, 2), Some(blue));
+        assert_eq!(offscreen.pixel(3, 3), Some(blue));
+        assert_eq!(offscreen.pixel(1, 2), Some(clear));
+        // A rectangle pair first, then one trailing triangle.
+        let mut batch = Batch::default();
+        batch.rect(0., 0., 2., 2., red).unwrap();
+        batch
+            .triangle([
+                vertex(2., 2., blue),
+                vertex(4., 2., blue),
+                vertex(2., 4., blue),
+            ])
+            .unwrap();
+        assert_eq!(batch.vertices().len(), 9);
+        let mut offscreen = target(4, 4, clear);
+        offscreen.draw_batch(&batch);
+        assert_eq!(offscreen.pixel(0, 0), Some(red));
+        assert_eq!(offscreen.pixel(1, 1), Some(red));
+        assert_eq!(offscreen.pixel(2, 2), Some(blue));
+        assert_eq!(offscreen.pixel(3, 2), Some(clear));
+        assert_eq!(offscreen.pixel(2, 3), Some(clear));
+        assert_eq!(offscreen.pixel(3, 3), Some(clear));
     }
 }
