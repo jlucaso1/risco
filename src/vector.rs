@@ -323,14 +323,21 @@ fn emit_filled_circle(
         prev: None,
         prev_v: None,
     };
-    for k in 0..segments {
-        let angle = TAU * k as f64 / segments as f64;
-        let (sin, cos) = angle.sin_cos();
-        let direction = Pt::new(cos, sin);
+    // Rotate the direction by one step per segment instead of calling
+    // sin_cos per segment. Over at most 512 steps the accumulated
+    // rounding stays far below the 0.125 px edge tolerance.
+    let step = TAU / segments as f64;
+    let (step_sin, step_cos) = step.sin_cos();
+    let mut direction = Pt::new(1., 0.);
+    for _ in 0..segments {
         ring.feed(
             centre.add(direction.scale(core_radius)),
             centre.add(direction.scale(outer_radius)),
         )?;
+        direction = Pt::new(
+            direction.x * step_cos - direction.y * step_sin,
+            direction.x * step_sin + direction.y * step_cos,
+        );
     }
     ring.finish()
 }
