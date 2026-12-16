@@ -557,6 +557,8 @@ impl Camera {
 /// with positive Y up and depth testing against the shared camera. World
 /// fragments test and write depth even at alpha zero, so an invisible
 /// world triangle still occludes fragments behind it that arrive later.
+/// A world draw whose vertices all have alpha 255 may skip blending,
+/// where source-over is the identity; the pixels are the same either way.
 #[derive(Clone, Copy, Default)]
 pub enum Layer<'a> {
     #[default]
