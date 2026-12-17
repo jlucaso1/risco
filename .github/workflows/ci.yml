@@ -150,19 +150,13 @@ jobs:
         run: echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
       - name: Run deterministic budget gate
         id: budget
-        env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
         run: |
-          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
-            base=$PR_BASE_SHA
-          elif [[ $GITHUB_EVENT_NAME == push \
-              && $PUSH_BEFORE =~ ^[0-9a-f]{40}$ \
-              && $PUSH_BEFORE != 0000000000000000000000000000000000000000 ]]; then
-            base=$PUSH_BEFORE
-          else
-            base=main
-          fi
+          # The first parent of the checked out commit is the base
+          # this tree was merged against. For pull requests that is
+          # the merge commit's first parent, which stays correct
+          # even when main advances after the event was created
+          # and the payload base sha goes stale.
+          base=$(git rev-parse HEAD^1)
           if [[ -x $HOME/.cargo/bin/cargo ]]; then
             export CARGO=$HOME/.cargo/bin/cargo
           else
