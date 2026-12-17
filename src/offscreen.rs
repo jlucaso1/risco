@@ -403,48 +403,53 @@ impl Target<'_> {
         let triangles = batch.vertices().as_chunks::<3>().0;
         let mut index = 0;
         while index + 1 < triangles.len() {
-            if let Some((x_start, x_end, y_start, y_end, color)) = rect_span_z::<IGNORE_Z>(
+            let mut consumed = false;
+            if let Some((x_start, x_end, y_start, y_end, color, solid)) = rect_span_z::<IGNORE_Z>(
                 &triangles[index],
                 &triangles[index + 1],
                 self.width,
                 self.height,
             ) {
                 if x_start < x_end && y_start < y_end {
-                    match color[3] {
-                        255 => {
-                            self.fill_stored_span(
-                                x_start as usize,
-                                x_end as usize,
-                                y_start as usize,
-                                y_end as usize,
-                                color,
-                            );
+                    if solid {
+                        match color[3] {
+                            255 => {
+                                self.fill_stored_span(
+                                    x_start as usize,
+                                    x_end as usize,
+                                    y_start as usize,
+                                    y_end as usize,
+                                    color,
+                                );
+                            }
+                            0 => {}
+                            _alpha => {
+                                self.fill_rect_span_alpha(x_start, x_end, y_start, y_end, color);
+                            }
                         }
-                        0 => {}
-                        _alpha => {
-                            self.fill_rect_span_alpha(x_start, x_end, y_start, y_end, color);
-                        }
-                    }
-                }
-                index += 2;
-            } else if let Some(gradient) = rect_gradient_span_z(
-                &triangles[index],
-                &triangles[index + 1],
-                self.width,
-                self.height,
-                IGNORE_Z,
-            ) {
-                if gradient.0 < gradient.1
-                    && gradient.2 < gradient.3
-                    && !self.fill_gradient_rect_span(
-                        gradient,
+                        consumed = true;
+                    } else if let Some(gradient) = rect_gradient_span_z(
                         &triangles[index],
                         &triangles[index + 1],
-                    )
-                {
-                    self.draw_triangle_z::<IGNORE_Z>(&triangles[index]);
-                    self.draw_triangle_z::<IGNORE_Z>(&triangles[index + 1]);
+                        self.width,
+                        self.height,
+                        IGNORE_Z,
+                    ) {
+                        if !self.fill_gradient_rect_span(
+                            gradient,
+                            &triangles[index],
+                            &triangles[index + 1],
+                        ) {
+                            self.draw_triangle_z::<IGNORE_Z>(&triangles[index]);
+                            self.draw_triangle_z::<IGNORE_Z>(&triangles[index + 1]);
+                        }
+                        consumed = true;
+                    }
+                } else {
+                    consumed = true;
                 }
+            }
+            if consumed {
                 index += 2;
             } else {
                 self.draw_triangle_z::<IGNORE_Z>(&triangles[index]);
@@ -528,11 +533,12 @@ impl Target<'_> {
 
     /// Fill an opaque vertical gradient rect one row at a time.
     /// Both triangles interpolate the same affine field along y,
-    /// so each row holds one source color. The guard mirrors
-    /// `fill_gradient_rect_span`: a row channel within `1e-5` of
-    /// a half-byte boundary returns false before that row is
-    /// written, and the caller redraws both triangles, which
-    /// repaint every span pixel because the fill is opaque.
+    /// so each row holds one source color. A row with a channel
+    /// within `1e-5` of a half-byte boundary is ambiguous: the
+    /// general path's interpolated alpha and weight rounding can
+    /// land on either side of the boundary, so the row keeps its
+    /// original destination pixels here and is blended by the
+    /// general arithmetic in `fix_gradient_rows` instead.
     fn fill_gradient_columns(
         &mut self,
         gradient: GradientRect,
@@ -549,18 +555,22 @@ impl Target<'_> {
             let py = f64::from(row) + 0.5;
             let t = (py - top) / span;
             let mut color = [0u8; 4];
+            let mut row_ambiguous = false;
             for channel in 0..3 {
                 let value = (from[channel] + t * (to[channel] - from[channel])) * 255.;
-                if (value - value.floor() - 0.5).abs() < 1e-5
-                    && (ambiguous_count == 0 || ambiguous[ambiguous_count - 1] != row)
-                {
-                    if ambiguous_count == ambiguous.len() {
-                        return false;
-                    }
-                    ambiguous[ambiguous_count] = row;
-                    ambiguous_count += 1;
+                if (value - value.floor() - 0.5).abs() < 1e-5 {
+                    row_ambiguous = true;
                 }
                 color[channel] = value.round() as u8;
+            }
+            if row_ambiguous {
+                if ambiguous_count == ambiguous.len() {
+                    self.fix_gradient_rows(&ambiguous, x_start, x_end, first, second);
+                    ambiguous_count = 0;
+                }
+                ambiguous[ambiguous_count] = row;
+                ambiguous_count += 1;
+                continue;
             }
             color[3] = 255;
             self.fill_stored_span(
@@ -572,34 +582,45 @@ impl Target<'_> {
             );
         }
         if ambiguous_count > 0 {
-            let tris = [ordered_nodes(first), ordered_nodes(second)];
-            for &row in &ambiguous[..ambiguous_count] {
-                let py = f64::from(row) + 0.5;
-                for x in x_start..x_end {
-                    let px = f64::from(x) + 0.5;
-                    let mut picked = None;
-                    for (nodes, top_left, area) in &tris {
-                        if let Some(w) =
-                            covered_weights(&nodes[0], &nodes[1], &nodes[2], top_left, px, py)
-                        {
-                            picked = Some((nodes, w, *area));
-                            break;
-                        }
-                    }
-                    let Some((nodes, weights, area)) = picked else {
-                        continue;
-                    };
-                    let src = src_from_weights(weights, area, [&nodes[0], &nodes[1], &nodes[2]]);
-                    let index = row as usize * self.stride + x as usize * 4;
-                    for channel in 0..3 {
-                        self.pixels[index + channel] =
-                            (src[channel].clamp(0., 1.) * 255.).round() as u8;
-                    }
-                    self.pixels[index + 3] = (src[3].clamp(0., 1.) * 255.).round() as u8;
-                }
-            }
+            self.fix_gradient_rows(&ambiguous[..ambiguous_count], x_start, x_end, first, second);
         }
         true
+    }
+
+    /// Blend ambiguous gradient rows through the general path.
+    /// The rows still hold their original destination pixels, so
+    /// `blend_gradient_pixel` sees exactly what the general path
+    /// would see, including its interpolated alpha.
+    fn fix_gradient_rows(
+        &mut self,
+        rows: &[u32],
+        x_start: u32,
+        x_end: u32,
+        first: &[Vertex; 3],
+        second: &[Vertex; 3],
+    ) {
+        let tris = [ordered_nodes(first), ordered_nodes(second)];
+        for &row in rows {
+            let py = f64::from(row) + 0.5;
+            for x in x_start..x_end {
+                let px = f64::from(x) + 0.5;
+                let mut picked = None;
+                for (nodes, top_left, area) in &tris {
+                    if let Some(w) =
+                        covered_weights(&nodes[0], &nodes[1], &nodes[2], top_left, px, py)
+                    {
+                        picked = Some((nodes, w, *area));
+                        break;
+                    }
+                }
+                let Some((nodes, weights, area)) = picked else {
+                    continue;
+                };
+                let index = row as usize * self.stride + x as usize * 4;
+                let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
+                blend_gradient_pixel(pixel, weights, area, [&nodes[0], &nodes[1], &nodes[2]]);
+            }
+        }
     }
 
     fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
@@ -1568,17 +1589,18 @@ fn covered_weights(
     inside.then_some([w0, w1, w2])
 }
 
-/// Geometry of the exact pair `Batch::rect` emits, `a, b, c, a, c, d`
-/// with `b` and `d` the other corners on the top and left of `a`, as
-/// a covered span plus horizontal edges. Any other depth, vertex
-/// order or corner layout stays on the general path. The top-left
-/// rule in `rasterize` covers a center on the left and top edges and
-/// not on the right or bottom, so the covered columns are the
-/// centers in `[left, right)` and the rows are the centers in
-/// `[top, bottom)`. Zero and negative sizes stay on the general
-/// path. Validation checks positions and the offscreen cull before
-/// the depth checks, so a culled pair, the common case in spread
-/// decks, exits before the wider checks with an empty span.
+/// Geometry of a rect pair: six vertices on the four corners of
+/// an axis-aligned rectangle, split by either diagonal in either
+/// winding, with agreeing colors where the triangles share a
+/// corner. The top-left rule in `rasterize` covers a center on the
+/// left and top edges and not on the right or bottom, so the
+/// covered columns are the centers in `[left, right)` and the rows
+/// are the centers in `[top, bottom)` regardless of the diagonal,
+/// since the two triangles partition the rectangle. Zero and
+/// negative sizes stay on the general path. Validation checks
+/// positions and the offscreen cull before the depth checks, so a
+/// culled pair, the common case in spread decks, exits before the
+/// wider checks with an empty span.
 ///
 /// Eligibility mirrors `uniform_opaque` below. With the same ratio
 /// bound, the f64 weights of each triangle sum to one closely
@@ -1590,7 +1612,9 @@ fn covered_weights(
 ///
 /// A macro so the solid span keeps the original inline tuple path
 /// in the batch loop while the cold gradient span reuses the same
-/// checks without a second copy in source.
+/// checks without a second copy in source. The result carries the
+/// span, the four edges and the four corner colors in
+/// top-left, top-right, bottom-left, bottom-right order.
 macro_rules! rect_pair_geometry {
     ($first:expr, $second:expr, $width:expr, $height:expr, $ignore_z:expr) => {{
         'rect_pair_geometry: {
@@ -1604,23 +1628,46 @@ macro_rules! rect_pair_geometry {
             let [x3, y3, z3] = second[0].position;
             let [x4, y4, z4] = second[1].position;
             let [x5, y5, z5] = second[2].position;
-            if top != y
-                || right2 != right
-                || x3 != x
-                || y3 != y
-                || x4 != right
-                || y4 != bottom
-                || x5 != x
-                || y5 != bottom
-                || right <= x
-                || bottom <= y
+            // The canonical emission `Batch::rect` produces keeps
+            // the original cheap checks. Anything else pays for
+            // corner classification, which rejects most non-rect
+            // pairs on the distinct-coordinate counts alone.
+            let (left_f, right_f, top_f, bottom_f, corner_colors) = if top == y
+                && right2 == right
+                && x3 == x
+                && y3 == y
+                && x4 == right
+                && y4 == bottom
+                && x5 == x
+                && y5 == bottom
+                && right > x
+                && bottom > y
+                && second[0].color == first[0].color
+                && second[1].color == first[2].color
             {
-                break 'rect_pair_geometry None;
-            }
-            let left = f64::from(x);
-            let right_edge = f64::from(right);
-            let top_edge = f64::from(y);
-            let bottom_edge = f64::from(bottom);
+                (
+                    x,
+                    right,
+                    y,
+                    bottom,
+                    [
+                        first[0].color,
+                        first[1].color,
+                        second[2].color,
+                        first[2].color,
+                    ],
+                )
+            } else {
+                let Some(classified) = rect_corners(first, second) else {
+                    break 'rect_pair_geometry None;
+                };
+                classified
+            };
+            let left = f64::from(left_f);
+            let right_edge = f64::from(right_f);
+            let top_edge = f64::from(top_f);
+            let bottom_edge = f64::from(bottom_f);
+            let [top_left, top_right, bottom_left, bottom_right] = corner_colors;
             if right_edge <= 0.5
                 || bottom_edge <= 0.5
                 || left > f64::from(width) - 0.5
@@ -1635,16 +1682,25 @@ macro_rules! rect_pair_geometry {
                     right_edge,
                     top_edge,
                     bottom_edge,
+                    top_left,
+                    top_right,
+                    bottom_left,
+                    bottom_right,
                 ));
             }
+            let zs = [z, z1, z2, z3, z4, z5];
             if $ignore_z {
-                if ![z, z1, z2, z3, z4, z5].iter().all(|z| z.is_finite()) {
+                if !zs.iter().all(|z| z.is_finite()) {
                     break 'rect_pair_geometry None;
                 }
-            } else if z != 0. || z1 != 0. || z2 != 0. || z3 != 0. || z4 != 0. || z5 != 0. {
+            } else if zs.iter().any(|z| *z != 0.) {
                 break 'rect_pair_geometry None;
             }
-            if !x.is_finite() || !y.is_finite() || !right.is_finite() || !bottom.is_finite() {
+            if !left.is_finite()
+                || !right_edge.is_finite()
+                || !top_edge.is_finite()
+                || !bottom_edge.is_finite()
+            {
                 break 'rect_pair_geometry None;
             }
             let x_span = right_edge - left;
@@ -1661,9 +1717,110 @@ macro_rules! rect_pair_geometry {
                 right_edge,
                 top_edge,
                 bottom_edge,
+                top_left,
+                top_right,
+                bottom_left,
+                bottom_right,
             ))
         }
     }};
+}
+
+/// Corner classification for a non-canonical rect pair: edges
+/// plus corner colors in top-left, top-right, bottom-left,
+/// bottom-right order, when the six vertices are the corners of
+/// an axis-aligned rectangle split by either diagonal with
+/// agreeing colors on shared corners. Kept out of the macro so
+/// the generic solid span stays small in downstream metadata.
+#[inline(never)]
+fn rect_corners(
+    first: &[Vertex; 3],
+    second: &[Vertex; 3],
+) -> Option<(f32, f32, f32, f32, [Color; 4])> {
+    let xs = [
+        first[0].position[0],
+        first[1].position[0],
+        first[2].position[0],
+        second[0].position[0],
+        second[1].position[0],
+        second[2].position[0],
+    ];
+    let ys = [
+        first[0].position[1],
+        first[1].position[1],
+        first[2].position[1],
+        second[0].position[1],
+        second[1].position[1],
+        second[2].position[1],
+    ];
+    let mut seen_x = [xs[0], xs[0]];
+    let mut nx = 1usize;
+    for &v in &xs[1..] {
+        if v != seen_x[0] && (nx < 2 || v != seen_x[1]) {
+            if nx == 2 {
+                return None;
+            }
+            seen_x[nx] = v;
+            nx += 1;
+        }
+    }
+    let mut seen_y = [ys[0], ys[0]];
+    let mut ny = 1usize;
+    for &v in &ys[1..] {
+        if v != seen_y[0] && (ny < 2 || v != seen_y[1]) {
+            if ny == 2 {
+                return None;
+            }
+            seen_y[ny] = v;
+            ny += 1;
+        }
+    }
+    let left = xs.iter().copied().fold(xs[0], f32::min);
+    let right = xs.iter().copied().fold(xs[0], f32::max);
+    let top = ys.iter().copied().fold(ys[0], f32::min);
+    let bottom = ys.iter().copied().fold(ys[0], f32::max);
+    if !(left < right && top < bottom) {
+        return None;
+    }
+    let verts = [
+        first[0], first[1], first[2], second[0], second[1], second[2],
+    ];
+    let mut colors: [Option<Color>; 4] = [None; 4];
+    let mut triangle_corners = [0u8; 2];
+    for (index, vertex) in verts.iter().enumerate() {
+        let cx = if vertex.position[0] == left {
+            0
+        } else if vertex.position[0] == right {
+            1
+        } else {
+            return None;
+        };
+        let cy = if vertex.position[1] == top {
+            0
+        } else if vertex.position[1] == bottom {
+            2
+        } else {
+            return None;
+        };
+        let corner = cx + cy;
+        triangle_corners[index / 3] |= 1 << corner;
+        match colors[corner] {
+            None => colors[corner] = Some(vertex.color),
+            Some(color) if color == vertex.color => {}
+            Some(_) => return None,
+        }
+    }
+    let shared = triangle_corners[0] & triangle_corners[1];
+    if triangle_corners[0].count_ones() != 3
+        || triangle_corners[1].count_ones() != 3
+        || triangle_corners[0] | triangle_corners[1] != 0b1111
+        || (shared != 0b1001 && shared != 0b0110)
+    {
+        return None;
+    }
+    // The union check above puts a color in every slot.
+    let classified = colors.map(|color| color.unwrap());
+    Some((left, right, top, bottom, classified))
 }
 
 /// The solid span of a rect pair. An empty span keeps the first
@@ -1675,20 +1832,26 @@ fn rect_span_z<const IGNORE_Z: bool>(
     second: &[Vertex; 3],
     width: u32,
     height: u32,
-) -> Option<(u32, u32, u32, u32, Color)> {
-    let (x_start, x_end, y_start, y_end, _, _, _, _) =
-        rect_pair_geometry!(first, second, width, height, IGNORE_Z)?;
-    let color = first[0].color;
-    if x_start >= x_end
-        || y_start >= y_end
-        || (first[1].color == color
-            && first[2].color == color
-            && second.iter().all(|v| v.color == color))
-    {
-        Some((x_start, x_end, y_start, y_end, color))
-    } else {
-        None
-    }
+) -> Option<(u32, u32, u32, u32, Color, bool)> {
+    let (
+        x_start,
+        x_end,
+        y_start,
+        y_end,
+        _,
+        _,
+        _,
+        _,
+        top_left,
+        top_right,
+        bottom_left,
+        bottom_right,
+    ) = rect_pair_geometry!(first, second, width, height, IGNORE_Z)?;
+    let solid = top_left == top_right && top_right == bottom_left && bottom_left == bottom_right;
+    // Geometry matched. The flag tells the caller whether the
+    // span is already filled solid or still needs the gradient
+    // selector, so non-rect pairs pay the geometry checks once.
+    Some((x_start, x_end, y_start, y_end, top_left, solid))
 }
 
 /// Covered span, gradient-axis edges and edge colors of a gradient
@@ -1718,42 +1881,44 @@ fn rect_gradient_span_z(
     height: u32,
     ignore_z: bool,
 ) -> Option<GradientRect> {
-    let (x_start, x_end, y_start, y_end, left, right, top, bottom) =
-        rect_pair_geometry!(first, second, width, height, ignore_z)?;
+    let (
+        x_start,
+        x_end,
+        y_start,
+        y_end,
+        left,
+        right,
+        top,
+        bottom,
+        top_left,
+        top_right,
+        bottom_left,
+        bottom_right,
+    ) = rect_pair_geometry!(first, second, width, height, ignore_z)?;
     let limit = 1_000_000.0 * f64::from(width.max(height));
     if right - left > limit || bottom - top > limit {
         return None;
     }
-    let left_color = first[0].color;
-    let right_color = first[1].color;
-    let horizontal = right_color != left_color
-        && left_color[3] == 255
-        && right_color[3] == 255
-        && first[2].color == right_color
-        && second[0].color == left_color
-        && second[1].color == right_color
-        && second[2].color == left_color;
-    if horizontal || x_start >= x_end || y_start >= y_end {
+    if x_start >= x_end || y_start >= y_end {
         return Some((
-            x_start,
-            x_end,
-            y_start,
-            y_end,
-            left,
-            right,
-            left_color,
-            right_color,
-            false,
+            x_start, x_end, y_start, y_end, left, right, top_left, top_right, false,
         ));
     }
-    let bottom_color = first[2].color;
-    let vertical = bottom_color != left_color
-        && left_color[3] == 255
-        && bottom_color[3] == 255
-        && first[1].color == left_color
-        && second[0].color == left_color
-        && second[1].color == bottom_color
-        && second[2].color == bottom_color;
+    let horizontal = top_left == bottom_left
+        && top_right == bottom_right
+        && top_left != top_right
+        && top_left[3] == 255
+        && top_right[3] == 255;
+    if horizontal {
+        return Some((
+            x_start, x_end, y_start, y_end, left, right, top_left, top_right, false,
+        ));
+    }
+    let vertical = top_left == top_right
+        && bottom_left == bottom_right
+        && top_left != bottom_left
+        && top_left[3] == 255
+        && bottom_left[3] == 255;
     if vertical {
         Some((
             x_start,
@@ -1762,8 +1927,8 @@ fn rect_gradient_span_z(
             y_end,
             top,
             bottom,
-            left_color,
-            bottom_color,
+            top_left,
+            bottom_left,
             true,
         ))
     } else {
@@ -3671,16 +3836,17 @@ mod tests {
     }
 
     #[test]
-    fn rect_span_accepts_only_the_emitted_rect_pair() {
-        // If the emission order in `Batch::rect` changes, this span
-        // stops matching and the pair falls back instead of drawing
-        // through a stale pattern.
+    fn rect_span_accepts_either_diagonal_of_a_rect_pair() {
+        // Either diagonal in either winding spans the same rect.
+        // A shared corner with disagreeing colors, a raised
+        // vertex or a degenerate size still falls back instead of
+        // drawing through a stale pattern.
         let mut batch = Batch::default();
         batch.rect(0.5, 1., 2., 3., [200, 100, 50, 128]).unwrap();
         let tris = batch.vertices().as_chunks::<3>().0;
         assert_eq!(
             rect_span_z::<false>(&tris[0], &tris[1], 6, 5),
-            Some((0, 2, 1, 4, [200, 100, 50, 128]))
+            Some((0, 2, 1, 4, [200, 100, 50, 128], true))
         );
         let mut recolored = tris[1];
         recolored[0].color = [0, 0, 0, 128];
@@ -3689,13 +3855,25 @@ mod tests {
         raised[1].position[2] = 0.5;
         assert!(rect_span_z::<false>(&raised, &tris[1], 6, 5).is_none());
         let reversed = [tris[0][0], tris[0][2], tris[0][1]];
-        assert!(rect_span_z::<false>(&reversed, &tris[1], 6, 5).is_none());
-        for (x, y, w, h) in [
-            (2., 1., -1., 2.),
-            (1., 2., 2., -1.),
-            (1., 1., 0., 2.),
-            (1., 1., 2., 0.),
-        ] {
+        assert_eq!(
+            rect_span_z::<false>(&reversed, &tris[1], 6, 5),
+            Some((0, 2, 1, 4, [200, 100, 50, 128], true))
+        );
+        let (a, b, c, d) = (tris[0][0], tris[0][1], tris[0][2], tris[1][2]);
+        assert_eq!(
+            rect_span_z::<false>(&[a, b, d], &[b, c, d], 6, 5),
+            Some((0, 2, 1, 4, [200, 100, 50, 128], true))
+        );
+        // A mirrored rect is still a rect: its corners classify
+        // the same way with left and right exchanged.
+        let mut mirrored = Batch::default();
+        mirrored.rect(2., 1., -1., 2., [200, 100, 50, 128]).unwrap();
+        let pair = mirrored.vertices().as_chunks::<3>().0;
+        assert_eq!(
+            rect_span_z::<false>(&pair[0], &pair[1], 6, 5),
+            Some((1, 2, 1, 3, [200, 100, 50, 128], true))
+        );
+        for (x, y, w, h) in [(1., 1., 0., 2.), (1., 1., 2., 0.)] {
             let mut other = Batch::default();
             other.rect(x, y, w, h, [200, 100, 50, 128]).unwrap();
             let pair = other.vertices().as_chunks::<3>().0;
@@ -3725,7 +3903,7 @@ mod tests {
             let pair = batch.vertices().as_chunks::<3>().0;
             assert_eq!(
                 rect_span_z::<false>(&pair[0], &pair[1], 6, 5),
-                Some((0, 0, 0, 0, color)),
+                Some((0, 0, 0, 0, color, true)),
                 "rect ({x}, {y}, {w}, {h})"
             );
         }
@@ -3734,14 +3912,14 @@ mod tests {
         let pair = edge.vertices().as_chunks::<3>().0;
         assert_eq!(
             rect_span_z::<false>(&pair[0], &pair[1], 6, 5),
-            Some((0, 0, 0, 0, color))
+            Some((0, 0, 0, 0, color, true))
         );
         let mut inside = Batch::default();
         inside.rect(-1., 0., 1.6, 2., color).unwrap();
         let pair = inside.vertices().as_chunks::<3>().0;
         assert_eq!(
             rect_span_z::<false>(&pair[0], &pair[1], 6, 5),
-            Some((0, 1, 0, 2, color))
+            Some((0, 1, 0, 2, color, true))
         );
         let mut raised = Batch::default();
         raised.rect(10., 1., 2., 2., color).unwrap();
@@ -3750,7 +3928,7 @@ mod tests {
         first[0].position[2] = 0.5;
         assert_eq!(
             rect_span_z::<false>(&first, &second, 6, 5),
-            Some((0, 0, 0, 0, color))
+            Some((0, 0, 0, 0, color, true))
         );
     }
 
@@ -3855,13 +4033,40 @@ mod tests {
     }
 
     #[test]
+    fn vertical_gradient_ambiguous_row_keeps_general_blend_rounding() {
+        // The interpolated alpha at pixel (0, 0) is just under 1,
+        // so the general blend rounds RGB to 42 where the affine
+        // value lands exactly on 42.5. The row must be blended
+        // from its original destination, not prefilled.
+        let vertex = |x, y, color| Vertex::new([x, y, 0.], color);
+        let black = [0, 0, 0, 255];
+        let white = [255, 255, 255, 255];
+        let a = vertex(0., 0., black);
+        let b = vertex(1., 0., black);
+        let c = vertex(1., 3., white);
+        let d = vertex(0., 3., white);
+        let mut paired = target(1, 3, [0, 0, 0, 0]);
+        let mut generic = target(1, 3, [0, 0, 0, 0]);
+        let mut batch = Batch::default();
+        batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
+        paired.draw_batch(&batch);
+        for tri in [[a, b, c], [a, c, d]] {
+            let mut single = Batch::default();
+            single.triangles(&[tri]).unwrap();
+            generic.draw_batch(&single);
+        }
+        assert_eq!(paired.pixel(0, 0), Some([42, 42, 42, 255]));
+        assert_eq!(generic.pixels(), paired.pixels());
+    }
+
+    #[test]
     fn gradient_rects_match_the_general_path_for_random_rectangles() {
         let mut rng = TestRng::new(0x6a17_5eed);
         for _ in 0..200 {
             let width = 1 + rng.below(17);
             let height = 1 + rng.below(13);
             let clear = core::array::from_fn(|_| rng.next() as u8);
-            let rects: Vec<(f32, f32, f32, f32, Color, Color, bool)> = (0..3)
+            let rects: Vec<(f32, f32, f32, f32, Color, Color, bool, usize)> = (0..3)
                 .map(|_| {
                     let x = (rng.below(width * 4 + 24) as f32 - 12.) * 0.25;
                     let y = (rng.below(height * 4 + 24) as f32 - 12.) * 0.25;
@@ -3870,21 +4075,28 @@ mod tests {
                     let left = [rng.next() as u8, rng.next() as u8, rng.next() as u8, 255];
                     let right = [rng.next() as u8, rng.next() as u8, rng.next() as u8, 255];
                     let vertical = rng.below(2) == 1;
-                    (x, y, w, h, left, right, vertical)
+                    let variant = rng.below(4);
+                    (x, y, w, h, left, right, vertical, variant)
                 })
                 .collect();
             let vertex = |x, y, color| Vertex::new([x, y, 0.], color);
             let mut paired = target(width as u32, height as u32, clear);
             let mut generic = target(width as u32, height as u32, clear);
-            for &(x, y, w, h, left, right, vertical) in &rects {
+            for &(x, y, w, h, left, right, vertical, variant) in &rects {
                 let a = vertex(x, y, left);
                 let b = vertex(x + w, y, if vertical { left } else { right });
                 let c = vertex(x + w, y + h, right);
                 let d = vertex(x, y + h, if vertical { right } else { left });
+                let pair = match variant {
+                    0 => [[a, b, c], [a, c, d]],
+                    1 => [[a, c, b], [a, d, c]],
+                    2 => [[a, b, d], [b, c, d]],
+                    _ => [[a, d, b], [b, d, c]],
+                };
                 let mut batch = Batch::default();
-                batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
+                batch.triangles(&pair).unwrap();
                 paired.draw_batch(&batch);
-                for tri in [[a, b, c], [a, c, d]] {
+                for tri in pair {
                     let mut single = Batch::default();
                     single.triangles(&[tri]).unwrap();
                     generic.draw_batch(&single);
