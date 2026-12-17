@@ -635,6 +635,37 @@ fn backdrop_fills_only_uncovered_pixels() -> DrawResult {
     })
 }
 
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn full_opaque_flat_rect_paints_over_the_clear() -> DrawResult {
+    use crate::{Batch, Camera, Composition, Event, Layer, with_window};
+    with_window::<1, _>(c"Full flat rect", [64, 48], |window, renderer| {
+        assert!(matches!(window.wait()?, Event::Redraw { .. }));
+        let [w, h] = window.size();
+        let mut flat = Batch::default();
+        flat.rect(0., 0., w as f32, h as f32, [255, 0, 0, 255])?;
+        flat.retain();
+        let scene = Composition {
+            clear: [0, 255, 0, 255],
+            camera: Camera::default(),
+            layers: [Layer::Flat(&flat)],
+        };
+        window.request_frame()?;
+        let pixels = renderer.gpu.render_pixels(&scene)?;
+        assert!(matches!(window.wait()?, Event::Redraw { .. }));
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[..3] == [255, 0, 0]),
+            "first pixel {:?}",
+            &pixels[..4]
+        );
+        Ok(())
+    })
+}
+
 #[cfg(feature = "textures")]
 mod textures;
 
