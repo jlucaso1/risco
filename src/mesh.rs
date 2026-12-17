@@ -506,6 +506,28 @@ mod tests {
     }
 
     #[test]
+    fn vertex_limit_blocks_mesh_instances_without_touching_the_batch() {
+        let mesh = quad_mesh();
+        let at = Transform3D::translation([10., 0., 0.]);
+        let mut batch = Batch::default();
+        // One quad instance is 6 vertices. A cap of 6 admits the
+        // first instance and rejects the second, through both the
+        // plain and the hoisted expansion paths.
+        batch.set_vertex_limit(Some(6)).unwrap();
+        batch.mesh_instances(&mesh, &[at]).unwrap();
+        let before = batch.vertices().to_vec();
+        assert_eq!(
+            batch.mesh_instances(&mesh, &[at]),
+            Err(crate::Error::CapacityOverflow)
+        );
+        assert_eq!(
+            batch.mesh_instance(&mesh, at),
+            Err(crate::Error::CapacityOverflow)
+        );
+        assert_eq!(batch.vertices(), before.as_slice());
+    }
+
+    #[test]
     fn mesh_instances_expand_in_index_then_instance_order() {
         let mesh = quad_mesh();
         let at = |x: f32| Transform3D::translation([x, 0., 0.]);
