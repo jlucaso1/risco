@@ -1075,7 +1075,16 @@ fn clipped_external_triangles_match_offscreen() -> DrawResult {
         cpu.draw_composition(&composition)?;
         assert_eq!(gpu_pixels.len(), cpu.pixels().len());
         let alpha_tolerance = if gpu.two_bit_alpha() { 43 } else { 1 };
-        assert_readback_matches(&gpu_pixels, cpu.pixels(), w, 1, alpha_tolerance);
+        // A CPU device in an 8-bit swapchain blends through 8-bit
+        // storage at every step and can land two levels from the CPU
+        // reference on gradient fringes. The 10-bit storage the same
+        // device prefers otherwise stays within one level.
+        let rgb_tolerance = if gpu.memory_evidence().device_type == 4 && !gpu.two_bit_alpha() {
+            2
+        } else {
+            1
+        };
+        assert_readback_matches(&gpu_pixels, cpu.pixels(), w, rgb_tolerance, alpha_tolerance);
         // Outside the panel both targets keep the clear color. GPU rows
         // start at the bottom.
         for y in 0..h {
