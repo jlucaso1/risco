@@ -260,32 +260,6 @@ static VIEWPORTER: Interface = interface(
 #[cfg(feature = "input")]
 static TEXT_INPUT_SURFACE_TYPES: [&Interface; 1] = [unsafe { &wl_surface_interface }];
 #[cfg(feature = "input")]
-static TEXT_INPUT_V1: Interface = interface(
-    c"zwp_text_input_v3",
-    &[
-        DESTROY,
-        msg(c"enable", c""),
-        msg(c"disable", c""),
-        msg(c"set_surrounding_text", c"sii"),
-        msg(c"set_cursor_rectangle", c"iiii"),
-        msg(c"commit", c""),
-    ],
-    &[
-        Message {
-            types: TEXT_INPUT_SURFACE_TYPES.as_ptr().cast(),
-            ..msg(c"enter", c"o")
-        },
-        Message {
-            types: TEXT_INPUT_SURFACE_TYPES.as_ptr().cast(),
-            ..msg(c"leave", c"o")
-        },
-        msg(c"preedit_string", c"sii"),
-        msg(c"commit_string", c"s"),
-        msg(c"delete_surrounding_text", c"uu"),
-        msg(c"done", c"u"),
-    ],
-);
-#[cfg(feature = "input")]
 static TEXT_INPUT: Interface = interface(
     c"zwp_text_input_v3",
     &[
@@ -310,8 +284,8 @@ static TEXT_INPUT: Interface = interface(
             types: TEXT_INPUT_SURFACE_TYPES.as_ptr().cast(),
             ..msg(c"leave", c"o")
         },
-        msg(c"preedit_string", c"sii"),
-        msg(c"commit_string", c"s"),
+        msg(c"preedit_string", c"?sii"),
+        msg(c"commit_string", c"?s"),
         msg(c"delete_surrounding_text", c"uu"),
         msg(c"done", c"u"),
         msg(c"action", c"uu"),
@@ -321,20 +295,6 @@ static TEXT_INPUT: Interface = interface(
 );
 #[cfg(feature = "input")]
 static TEXT_INPUT_TYPES: [&Interface; 2] = [&TEXT_INPUT, unsafe { &wl_seat_interface }];
-#[cfg(feature = "input")]
-static TEXT_INPUT_V1_TYPES: [&Interface; 2] = [&TEXT_INPUT_V1, unsafe { &wl_seat_interface }];
-#[cfg(feature = "input")]
-static TEXT_INPUT_MANAGER_V1: Interface = interface(
-    c"zwp_text_input_manager_v3",
-    &[
-        DESTROY,
-        Message {
-            types: TEXT_INPUT_V1_TYPES.as_ptr().cast(),
-            ..msg(c"get_text_input", c"no")
-        },
-    ],
-    &[],
-);
 #[cfg(feature = "input")]
 static TEXT_INPUT_MANAGER: Interface = interface(
     c"zwp_text_input_manager_v3",
@@ -746,7 +706,10 @@ impl State {
         unsafe {
             match (wayland_cursor_shape(shape), device.is_null()) {
                 (Some(value), false) => {
-                    wl_proxy_marshal_flags(device, 1, &CURSOR_DEVICE, 1, 0, serial, value);
+                    // Null interface for the same reason as in
+                    // set_text_input_enabled. This request
+                    // constructs nothing.
+                    wl_proxy_marshal_flags(device, 1, null(), 1, 0, serial, value);
                 }
                 (None, _) => {
                     let pointer = self.pointer.get();
@@ -1064,11 +1027,6 @@ unsafe fn maybe_create_text_input(s: &State) {
         return;
     }
     let version = s.text_input_version.get().clamp(1, 2);
-    let text_input = if version >= 2 {
-        &TEXT_INPUT
-    } else {
-        &TEXT_INPUT_V1
-    };
     // SAFETY: The caller contract covers the manager and seat.
     unsafe {
         bind_new(
@@ -1076,7 +1034,7 @@ unsafe fn maybe_create_text_input(s: &State) {
             &s.text_input,
             s.text_input_manager.get(),
             1,
-            text_input,
+            &TEXT_INPUT,
             version,
             Some(s.seat.get()),
         );
@@ -1116,7 +1074,10 @@ unsafe fn maybe_create_cursor_device(s: &State) {
 
 /// Send `zwp_text_input_v3.enable` or `disable` followed by
 /// `commit`. Both requests are double-buffered and apply only on
-/// the commit, whose opcode depends on the bound version.
+/// the commit. Neither request constructs a new object, so the
+/// interface argument stays null. Passing one would make
+/// libwayland look for a new-id argument, find none, and drop
+/// the request without sending it.
 ///
 /// # Safety
 /// The text input proxy, when present, belongs to this connection.
@@ -1127,22 +1088,10 @@ unsafe fn set_text_input_enabled(s: &State, enabled: bool) {
         return;
     }
     let version = s.text_input_version.get().clamp(1, 2);
-    let (interface, commit_opcode) = if version >= 2 {
-        (&TEXT_INPUT, 7)
-    } else {
-        (&TEXT_INPUT_V1, 5)
-    };
-    // SAFETY: The caller contract covers the text input proxy, and
-    // the descriptor matches the bound version.
+    // SAFETY: The caller contract covers the text input proxy.
     unsafe {
-        wl_proxy_marshal_flags(
-            text_input,
-            if enabled { 1 } else { 2 },
-            interface,
-            version,
-            0,
-        );
-        wl_proxy_marshal_flags(text_input, commit_opcode, interface, version, 0);
+        wl_proxy_marshal_flags(text_input, if enabled { 1 } else { 2 }, null(), version, 0);
+        wl_proxy_marshal_flags(text_input, 7, null(), version, 0);
     }
 }
 
@@ -1310,18 +1259,11 @@ unsafe extern "C" fn event(
                     }
                     b"wp_viewporter" => (&s.viewporter, &VIEWPORTER, 1),
                     #[cfg(feature = "input")]
-                    b"zwp_text_input_manager_v3" => {
-                        let version = (*args.add(2)).uint.clamp(1, 2);
-                        (
-                            &s.text_input_manager,
-                            if version >= 2 {
-                                &TEXT_INPUT_MANAGER
-                            } else {
-                                &TEXT_INPUT_MANAGER_V1
-                            },
-                            version,
-                        )
-                    }
+                    b"zwp_text_input_manager_v3" => (
+                        &s.text_input_manager,
+                        &TEXT_INPUT_MANAGER,
+                        (*args.add(2)).uint.clamp(1, 2),
+                    ),
                     #[cfg(feature = "input")]
                     b"wp_cursor_shape_manager_v1" => (&s.cursor_manager, &CURSOR_MANAGER, 1),
                     _ => return 0,

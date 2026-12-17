@@ -421,6 +421,7 @@ mod wayland {
         serial: u32,
         paste_mime: Option<String>,
         payload: String,
+        pending_write: Option<(i32, usize)>,
     }
 
     /// Clipboard state lives behind a `RefCell` because paste
@@ -446,6 +447,7 @@ mod wayland {
                 serial: 0,
                 paste_mime: None,
                 payload: String::new(),
+                pending_write: None,
             }));
             let this = Self { inner };
             let data = this.data();
@@ -493,19 +495,20 @@ mod wayland {
                 let source = wl_proxy_marshal_flags(
                     inner.manager,
                     0,
-                    &MANAGER,
+                    &SOURCE,
                     version,
                     0,
                     null_mut::<c_void>(),
                 );
                 inner.source = source;
                 watch(source, data);
-                wl_proxy_marshal_flags(source, 0, &SOURCE, version, 0, TEXT_MIME.as_ptr());
-                if version >= 3 {
-                    // One copy action, the dnd_action bit for copy.
-                    wl_proxy_marshal_flags(source, 2, &SOURCE, version, 0, 1u32);
-                }
-                wl_proxy_marshal_flags(inner.device, 1, &DEVICE, version, 0, source, inner.serial);
+                // No set_actions here. The protocol restricts that
+                // request to drag-and-drop sources, and this source
+                // owns the clipboard selection instead. Like the
+                // set_selection below, offer constructs nothing, so
+                // its interface argument stays null.
+                wl_proxy_marshal_flags(source, 0, null(), version, 0, TEXT_MIME.as_ptr());
+                wl_proxy_marshal_flags(inner.device, 1, null(), version, 0, source, inner.serial);
             }
         }
 
@@ -533,7 +536,7 @@ mod wayland {
                     wl_proxy_marshal_flags(
                         offer,
                         1,
-                        &OFFER,
+                        null(),
                         inner.manager_version,
                         0,
                         mime.as_ptr(),
@@ -546,7 +549,7 @@ mod wayland {
                     return None;
                 }
             }
-            let text = read_paste_pipe(fds[0]);
+            let text = self.read_paste_pipe(fds[0]);
             // SAFETY: fds[0] is the open pipe read end.
             unsafe { close(fds[0]) };
             // The offer stays for a repeated paste of the same
@@ -554,8 +557,97 @@ mod wayland {
             String::from_utf8(text).ok()
         }
 
+        /// Read one paste reply while flushing any partial write
+        /// of our own payload. A paste of our own selection larger
+        /// than the pipe fills the pipe during the roundtrip, so
+        /// the send handler writes only what fits and stores the
+        /// rest here. Draining the read end and writing the rest
+        /// alternate until the owner closes its end, with a one
+        /// second idle gap as the bound for a silent owner.
+        fn read_paste_pipe(&self, fd: i32) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            // SAFETY: fcntl reads and sets this descriptor's flags.
+            unsafe {
+                let flags = fcntl(fd, F_GETFL);
+                if flags >= 0 {
+                    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+                }
+            }
+            let mut eof = false;
+            let mut idle_polls = 0u32;
+            while !eof {
+                let mut progressed = false;
+                {
+                    let mut inner = self.inner.borrow_mut();
+                    if let Some((write_fd, offset)) = inner.pending_write {
+                        let left = &inner.payload[offset..];
+                        // SAFETY: write_fd is the open send end and
+                        // left is the unwritten payload suffix.
+                        let written = unsafe { write(write_fd, left.as_ptr().cast(), left.len()) };
+                        if written > 0 {
+                            progressed = true;
+                            let next = offset + written as usize;
+                            if next >= inner.payload.len() {
+                                // SAFETY: write_fd closes exactly once here.
+                                unsafe { close(write_fd) };
+                                inner.pending_write = None;
+                            } else if let Some(pending) = &mut inner.pending_write {
+                                pending.1 = next;
+                            }
+                        }
+                    }
+                }
+                let mut pfd = PollFd {
+                    fd,
+                    events: POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: pfd is owned storage the kernel fills.
+                let ready = unsafe { poll(&mut pfd, 1, 10) };
+                if ready > 0 && pfd.revents & POLLIN != 0 {
+                    loop {
+                        let mut chunk = [0u8; 256];
+                        // SAFETY: chunk is owned writable storage.
+                        let read_now = unsafe { read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+                        match read_now {
+                            1.. => {
+                                progressed = true;
+                                bytes.extend_from_slice(&chunk[..read_now as usize]);
+                            }
+                            0 => {
+                                eof = true;
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                let pending = self.inner.borrow().pending_write.is_some();
+                if eof && !pending {
+                    break;
+                }
+                if progressed {
+                    idle_polls = 0;
+                } else {
+                    idle_polls += 1;
+                    if idle_polls >= 100 {
+                        break;
+                    }
+                }
+            }
+            if let Some((write_fd, _)) = self.inner.borrow_mut().pending_write.take() {
+                // SAFETY: write_fd is still open on this exit path.
+                unsafe { close(write_fd) };
+            }
+            bytes
+        }
+
         pub fn destroy_all(&self) {
             let mut inner = self.inner.borrow_mut();
+            if let Some((write_fd, _)) = inner.pending_write.take() {
+                // SAFETY: write_fd is still open on this path.
+                unsafe { close(write_fd) };
+            }
             let proxies = [
                 std::mem::replace(&mut inner.source, null_mut()),
                 std::mem::replace(&mut inner.offer, null_mut()),
@@ -581,48 +673,6 @@ mod wayland {
         fn drop(&mut self) {
             self.destroy_all();
         }
-    }
-
-    /// Read one paste reply. The owner closes its end after
-    /// sending, as the protocol requires, and a one second idle
-    /// gap also ends the read so a silent owner cannot hang the
-    /// window thread.
-    fn read_paste_pipe(fd: i32) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        // SAFETY: fcntl reads and sets this descriptor's flags.
-        unsafe {
-            let flags = fcntl(fd, F_GETFL);
-            if flags >= 0 {
-                fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-            }
-        }
-        let mut eof = false;
-        while !eof {
-            let mut pfd = PollFd {
-                fd,
-                events: POLLIN,
-                revents: 0,
-            };
-            // SAFETY: pfd is owned storage the kernel fills.
-            let ready = unsafe { poll(&mut pfd, 1, 1000) };
-            if ready <= 0 {
-                break;
-            }
-            loop {
-                let mut chunk = [0u8; 256];
-                // SAFETY: chunk is owned writable storage.
-                let read_now = unsafe { read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
-                match read_now {
-                    1.. => bytes.extend_from_slice(&chunk[..read_now as usize]),
-                    0 => {
-                        eof = true;
-                        break;
-                    }
-                    _ => break,
-                }
-            }
-        }
-        bytes
     }
 
     impl WlInner {
@@ -684,8 +734,8 @@ mod wayland {
             if object == clip.registry {
                 if op == 0 {
                     let name = CStr::from_ptr((*args.add(1)).string).to_bytes();
-                    let global = (*args.add(2)).uint;
-                    let advertised = (*args.add(3)).uint;
+                    let global = (*args).uint;
+                    let advertised = (*args.add(2)).uint;
                     let version = if name == b"wl_data_device_manager" {
                         advertised.clamp(1, 3)
                     } else {
@@ -745,12 +795,16 @@ mod wayland {
                     }
                 }
             } else if object == clip.keyboard {
-                if op == 0 {
+                // Opcode 1 is enter and opcode 3 is key. Both carry
+                // their serial first. Opcode 0 is the keymap, whose
+                // first argument is a format, not a serial.
+                if op == 1 || op == 3 {
                     clip.serial = (*args).uint;
                 }
             } else if !clip.pointer.is_null() && object == clip.pointer {
                 if op == 3 {
-                    clip.serial = (*args.add(1)).uint;
+                    // Button serial first, timestamp second.
+                    clip.serial = (*args).uint;
                 }
             } else if object == clip.device {
                 match op {
@@ -773,30 +827,48 @@ mod wayland {
                 }
             } else if !clip.offer.is_null() && object == clip.offer {
                 if op == 0 {
+                    // An unsupported mime listed after a supported
+                    // one must not erase it. Only replacing or
+                    // removing the offer clears the kept mime.
                     let mime = (*args).string;
-                    clip.paste_mime =
-                        (!mime.is_null())
-                            .then(|| CStr::from_ptr(mime))
-                            .and_then(|text| {
-                                ACCEPTED_MIMES
-                                    .iter()
-                                    .find(|accepted| accepted.to_bytes() == text.to_bytes())
-                                    .map(|accepted| accepted.to_string_lossy().into_owned())
-                            });
+                    if !mime.is_null() {
+                        let text = CStr::from_ptr(mime);
+                        if let Some(accepted) = ACCEPTED_MIMES
+                            .iter()
+                            .find(|accepted| accepted.to_bytes() == text.to_bytes())
+                        {
+                            clip.paste_mime = Some(accepted.to_string_lossy().into_owned());
+                        }
+                    }
                 }
             } else if !clip.source.is_null() && object == clip.source {
                 match op {
                     1 => {
+                        // Write only what fits without blocking.
+                        // A payload larger than the pipe would
+                        // deadlock against a paste that waits for
+                        // this dispatch to return before draining.
+                        // The rest stays pending for the paste loop.
                         let fd = (*args.add(1)).fd;
-                        let mut left = clip.payload.as_bytes();
-                        while !left.is_empty() {
-                            let written = write(fd, left.as_ptr().cast(), left.len());
-                            if written <= 0 {
+                        let flags = fcntl(fd, F_GETFL);
+                        if flags >= 0 {
+                            fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+                        }
+                        let mut offset = 0usize;
+                        loop {
+                            let left = &clip.payload.as_bytes()[offset..];
+                            if left.is_empty() {
+                                close(fd);
+                                clip.pending_write = None;
                                 break;
                             }
-                            left = &left[written as usize..];
+                            let written = write(fd, left.as_ptr().cast(), left.len());
+                            if written <= 0 {
+                                clip.pending_write = Some((fd, offset));
+                                break;
+                            }
+                            offset += written as usize;
                         }
-                        close(fd);
                     }
                     2 => {
                         let source = std::mem::replace(&mut clip.source, null_mut());
