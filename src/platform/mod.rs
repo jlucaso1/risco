@@ -138,10 +138,408 @@ const HALF_HEIGHT: f64 = 0.5;
 /// An empty dimension, an overlong title, or a title that is not
 /// valid UTF-8 fails before any native connection is attempted.
 pub(super) fn check_window(title: &CStr, [w, h]: [u16; 2]) -> DrawResult {
-    if w == 0 || h == 0 || title.to_bytes().len() > 1024 || title.to_str().is_err() {
+    if w == 0 || h == 0 {
+        return Err(crate::Error::InvalidWindow);
+    }
+    check_title(title)
+}
+
+/// The title checks shared by window creation and `Window::set_title`.
+pub(super) fn check_title(title: &CStr) -> DrawResult {
+    if title.to_bytes().len() > 1024 || title.to_str().is_err() {
         return Err(crate::Error::InvalidWindow);
     }
     Ok(())
+}
+
+/// Who draws the window frame. The compositor draws it for
+/// [`Decorations::ServerSide`](Self::ServerSide), which is the
+/// title bar with minimize, maximize and close controls that KWin
+/// and other compositors give normal applications. The window draws
+/// it for [`Decorations::ClientSide`](Self::ClientSide), which
+/// leaves the whole frame to the game or application. A compositor
+/// may enforce a different mode than the one requested. Query
+/// [`Window::decorations`] for the mode in effect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Decorations {
+    /// The compositor draws the title bar and its controls.
+    #[default]
+    ServerSide,
+    /// The window draws its own frame, or none at all.
+    ClientSide,
+}
+
+/// Creation choices for one window. Build with
+/// [`WindowOptions::new`], assign the fields that differ, and pass
+/// the result to [`with_window_options`] or [`run_with_options`].
+/// Every field set here is validated before any native connection
+/// opens, so a rejected option set creates no window. Sizes are
+/// logical units, like the size the plain `run` and `with_window`
+/// calls always took.
+pub struct WindowOptions<'a> {
+    /// Window title. The same checks as [`check_window`] apply.
+    pub title: &'a CStr,
+    /// Application identifier for grouping and icon lookup. On
+    /// Wayland this should match the basename of the application's
+    /// desktop file without the extension, for example
+    /// `org.example.Game` beside `org.example.Game.desktop`. The
+    /// compositor uses it to group windows in the task bar and to
+    /// find their icon. `None` sends `risco`, the identifier the
+    /// plain entry points have always used. Windows has no
+    /// equivalent and ignores the value.
+    pub app_id: Option<&'a CStr>,
+    /// Initial size in logical units. Both dimensions must be
+    /// nonzero.
+    pub size: [u16; 2],
+    /// Smallest size the compositor should offer, in logical
+    /// units. `None` leaves the dimension unconstrained. A zero
+    /// dimension is rejected instead of reading as unconstrained.
+    pub min_size: Option<[u16; 2]>,
+    /// Largest size the compositor should offer, in logical
+    /// units. `None` leaves the dimension unconstrained.
+    pub max_size: Option<[u16; 2]>,
+    /// Whether the user may resize the window by its edges. The
+    /// default is `true`. `false` fixes the window at `size` by
+    /// setting both size bounds to it and refuses explicit bounds.
+    pub resizable: bool,
+    /// Who draws the window frame. The default,
+    /// [`Decorations::ServerSide`], asks the compositor for its
+    /// title bar and controls. [`Decorations::ClientSide`] asks
+    /// for none, for a game that draws its own frame or none.
+    pub decorations: Decorations,
+    /// Start maximized. The compositor may still refuse. Setting
+    /// both this and `fullscreen` is rejected.
+    pub maximized: bool,
+    /// Start fullscreen. On Wayland the compositor picks the
+    /// output and any mode. On Windows the window fills the
+    /// monitor without a frame. Setting both this and
+    /// `maximized` is rejected.
+    pub fullscreen: bool,
+}
+
+impl<'a> WindowOptions<'a> {
+    /// Options for a decorated, resizable window of `size` with no
+    /// size bounds beyond `resizable`. Assign fields to differ.
+    pub fn new(title: &'a CStr, size: [u16; 2]) -> Self {
+        Self {
+            title,
+            app_id: None,
+            size,
+            min_size: None,
+            max_size: None,
+            resizable: true,
+            decorations: Decorations::ServerSide,
+            maximized: false,
+            fullscreen: false,
+        }
+    }
+
+    /// Check every field, including the size bound pair and the
+    /// maximized and fullscreen pair. A failure returns
+    /// [`crate::Error::InvalidWindow`] and leaves nothing open.
+    pub fn validate(&self) -> DrawResult {
+        check_window(self.title, self.size)?;
+        if let Some(app_id) = self.app_id
+            && (app_id.to_bytes().is_empty()
+                || app_id.to_bytes().len() > 1024
+                || app_id.to_str().is_err())
+        {
+            return Err(crate::Error::InvalidWindow);
+        }
+        for bound in [self.min_size, self.max_size] {
+            if let Some(size) = bound
+                && (size[0] == 0 || size[1] == 0)
+            {
+                return Err(crate::Error::InvalidWindow);
+            }
+        }
+        if let (Some(min), Some(max)) = (self.min_size, self.max_size)
+            && (min[0] > max[0] || min[1] > max[1])
+        {
+            return Err(crate::Error::InvalidWindow);
+        }
+        if !self.resizable && (self.min_size.is_some() || self.max_size.is_some()) {
+            return Err(crate::Error::InvalidWindow);
+        }
+        if self.maximized && self.fullscreen {
+            return Err(crate::Error::InvalidWindow);
+        }
+        Ok(())
+    }
+}
+
+/// Effective size bounds for validated options, as signed logical
+/// dimensions. A zero dimension means unconstrained, which is how
+/// both backends store the pair. A fixed window bounds itself.
+pub(super) fn options_bounds(options: &WindowOptions<'_>) -> ([i32; 2], [i32; 2]) {
+    if !options.resizable {
+        let size = [i32::from(options.size[0]), i32::from(options.size[1])];
+        return (size, size);
+    }
+    let bound = |size: Option<[u16; 2]>| {
+        size.map_or([0, 0], |size| [i32::from(size[0]), i32::from(size[1])])
+    };
+    (bound(options.min_size), bound(options.max_size))
+}
+
+/// Validate one runtime size bound against the bound already in
+/// effect. A zero dimension is unconstrained on that axis. The
+/// pair is rejected before anything is sent, because a Wayland
+/// compositor treats a minimum above the maximum as a protocol
+/// error and drops the connection.
+pub(super) fn check_bound_pair(minimum: [i32; 2], maximum: [i32; 2]) -> DrawResult {
+    for axis in 0..2 {
+        let (min, max) = (minimum[axis], maximum[axis]);
+        if min < 0 || max < 0 || (min > 0 && max > 0 && min > max) {
+            return Err(crate::Error::InvalidWindow);
+        }
+    }
+    Ok(())
+}
+
+/// Validate one optional runtime bound. `Some` needs both
+/// dimensions nonzero, matching creation.
+pub(super) fn check_bound(size: Option<[u16; 2]>) -> DrawResult {
+    match size {
+        Some([w, h]) if w > 0 && h > 0 => Ok(()),
+        Some(_) => Err(crate::Error::InvalidWindow),
+        None => Ok(()),
+    }
+}
+
+/// Window state reported by the compositor in its latest
+/// configuration. The bits mirror the `xdg_toplevel.state`
+/// values. Windows derives the same bits from its own messages,
+/// where a bit with no counterpart stays clear.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowState(u32);
+
+impl WindowState {
+    /// The window is maximized.
+    pub const MAXIMIZED: Self = Self(1 << 0);
+    /// The window is fullscreen.
+    pub const FULLSCREEN: Self = Self(1 << 1);
+    /// The window is being resized by the user.
+    pub const RESIZING: Self = Self(1 << 2);
+    /// The window is the active one. On Wayland this does not by
+    /// itself mean keyboard or pointer focus.
+    pub const ACTIVATED: Self = Self(1 << 3);
+    /// The window's left edge is tiled against another window.
+    pub const TILED_LEFT: Self = Self(1 << 4);
+    /// The window's right edge is tiled against another window.
+    pub const TILED_RIGHT: Self = Self(1 << 5);
+    /// The window's top edge is tiled against another window.
+    pub const TILED_TOP: Self = Self(1 << 6);
+    /// The window's bottom edge is tiled against another window.
+    pub const TILED_BOTTOM: Self = Self(1 << 7);
+    /// Repaint is suspended, for example while occluded or locked.
+    pub const SUSPENDED: Self = Self(1 << 8);
+
+    /// Whether the window is maximized.
+    pub const fn is_maximized(self) -> bool {
+        self.0 & Self::MAXIMIZED.0 != 0
+    }
+
+    /// Whether the window is fullscreen.
+    pub const fn is_fullscreen(self) -> bool {
+        self.0 & Self::FULLSCREEN.0 != 0
+    }
+
+    /// Whether the user is resizing the window.
+    pub const fn is_resizing(self) -> bool {
+        self.0 & Self::RESIZING.0 != 0
+    }
+
+    /// Whether the window is the active one.
+    pub const fn is_activated(self) -> bool {
+        self.0 & Self::ACTIVATED.0 != 0
+    }
+
+    /// Whether the left edge is tiled.
+    pub const fn is_tiled_left(self) -> bool {
+        self.0 & Self::TILED_LEFT.0 != 0
+    }
+
+    /// Whether the right edge is tiled.
+    pub const fn is_tiled_right(self) -> bool {
+        self.0 & Self::TILED_RIGHT.0 != 0
+    }
+
+    /// Whether the top edge is tiled.
+    pub const fn is_tiled_top(self) -> bool {
+        self.0 & Self::TILED_TOP.0 != 0
+    }
+
+    /// Whether the bottom edge is tiled.
+    pub const fn is_tiled_bottom(self) -> bool {
+        self.0 & Self::TILED_BOTTOM.0 != 0
+    }
+
+    /// Whether repaint is suspended.
+    pub const fn is_suspended(self) -> bool {
+        self.0 & Self::SUSPENDED.0 != 0
+    }
+
+    /// Whether no state bit is set.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether every bit of `other` is set in this state.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Map `xdg_toplevel.state` wire values to bits. Unknown
+    /// values are ignored, so a newer compositor cannot break an
+    /// older build.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn from_wire(values: &[u32]) -> Self {
+        let mut state = Self(0);
+        for &value in values {
+            state.0 |= match value {
+                1 => Self::MAXIMIZED.0,
+                2 => Self::FULLSCREEN.0,
+                3 => Self::RESIZING.0,
+                4 => Self::ACTIVATED.0,
+                5 => Self::TILED_LEFT.0,
+                6 => Self::TILED_RIGHT.0,
+                7 => Self::TILED_TOP.0,
+                8 => Self::TILED_BOTTOM.0,
+                9 => Self::SUSPENDED.0,
+                _ => 0,
+            };
+        }
+        state
+    }
+
+    /// Set one bit. Internal bookkeeping for the Windows backend,
+    /// which derives the state from messages instead of an array.
+    #[cfg(target_os = "windows")]
+    pub(crate) const fn with_bit(mut self, bit: Self, set: bool) -> Self {
+        if set {
+            self.0 |= bit.0;
+        } else {
+            self.0 &= !bit.0;
+        }
+        self
+    }
+}
+
+impl core::ops::BitOr for WindowState {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl core::ops::BitOrAssign for WindowState {
+    fn bitor_assign(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+}
+
+/// Window operations the compositor advertised support for. On
+/// Wayland these are the `xdg_toplevel.wm_capabilities` values,
+/// present only with compositor protocol version 5 or later.
+/// Windows reports the operations its window style allows. A
+/// request outside this set is ignored by the compositor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowCapabilities(u32);
+
+impl WindowCapabilities {
+    /// Showing the window menu is supported.
+    pub const WINDOW_MENU: Self = Self(1 << 0);
+    /// Maximizing is supported.
+    pub const MAXIMIZE: Self = Self(1 << 1);
+    /// Fullscreen is supported.
+    pub const FULLSCREEN: Self = Self(1 << 2);
+    /// Minimizing is supported.
+    pub const MINIMIZE: Self = Self(1 << 3);
+
+    /// Whether the window menu can be shown.
+    pub const fn can_show_window_menu(self) -> bool {
+        self.0 & Self::WINDOW_MENU.0 != 0
+    }
+
+    /// Whether the window can be maximized.
+    pub const fn can_maximize(self) -> bool {
+        self.0 & Self::MAXIMIZE.0 != 0
+    }
+
+    /// Whether the window can go fullscreen.
+    pub const fn can_fullscreen(self) -> bool {
+        self.0 & Self::FULLSCREEN.0 != 0
+    }
+
+    /// Whether the window can be minimized.
+    pub const fn can_minimize(self) -> bool {
+        self.0 & Self::MINIMIZE.0 != 0
+    }
+
+    /// Whether no capability is advertised.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether every bit of `other` is advertised.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Map `xdg_toplevel.wm_capabilities` wire values to bits.
+    /// Unknown values are ignored.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn from_wire(values: &[u32]) -> Self {
+        let mut capabilities = Self(0);
+        for &value in values {
+            capabilities.0 |= match value {
+                1 => Self::WINDOW_MENU.0,
+                2 => Self::MAXIMIZE.0,
+                3 => Self::FULLSCREEN.0,
+                4 => Self::MINIMIZE.0,
+                _ => 0,
+            };
+        }
+        capabilities
+    }
+}
+
+impl core::ops::BitOr for WindowCapabilities {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl core::ops::BitOrAssign for WindowCapabilities {
+    fn bitor_assign(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+}
+
+/// Edge or corner a user drags to resize a window. Pass one to
+/// the resize call available with the `input` feature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResizeEdge {
+    /// Top edge.
+    Top,
+    /// Bottom edge.
+    Bottom,
+    /// Left edge.
+    Left,
+    /// Right edge.
+    Right,
+    /// Top-left corner.
+    TopLeft,
+    /// Top-right corner.
+    TopRight,
+    /// Bottom-left corner.
+    BottomLeft,
+    /// Bottom-right corner.
+    BottomRight,
 }
 
 /// Buffer pixels for one logical dimension at scale
@@ -269,6 +667,10 @@ pub struct Frame<'a> {
     pub buffer_scale: f32,
     /// True once when Space was pressed since the previous redraw.
     pub space_pressed: bool,
+    /// Compositor state for this frame, such as maximized,
+    /// fullscreen or activated. Query it to adapt drawing or to
+    /// pause work the compositor suspended.
+    pub window_state: WindowState,
     /// Name of the Vulkan device presenting this frame.
     pub renderer: &'a CStr,
     /// Pointer and keyboard events dispatched before this redraw, in
@@ -434,6 +836,137 @@ impl Window<'_> {
     #[cfg(feature = "input")]
     pub fn set_cursor(&mut self, shape: CursorShape) {
         self.0.set_cursor(shape);
+    }
+
+    /// Decoration mode in effect, as last reported by the
+    /// compositor. `None` means no mode has been reported. That
+    /// happens on Wayland compositors without the decoration
+    /// protocol, where the window keeps drawing its own frame.
+    /// The compositor may enforce a mode other than the one
+    /// [`set_decorations`](Self::set_decorations) requested, so
+    /// read this before drawing a custom title bar.
+    pub fn decorations(&self) -> Option<Decorations> {
+        self.0.decorations()
+    }
+
+    /// Ask for a decoration mode. On Wayland the request goes to
+    /// the compositor, which answers with the mode it enforces
+    /// through [`decorations`](Self::decorations) and a redraw.
+    /// Without the decoration protocol the request changes
+    /// nothing and still returns `Ok`. On Windows the caption
+    /// style changes at once, unless the window is fullscreen,
+    /// where the request applies when fullscreen ends.
+    pub fn set_decorations(&mut self, decorations: Decorations) -> DrawResult {
+        self.0.set_decorations(decorations)
+    }
+
+    /// Change the window title. The checks match creation. An
+    /// invalid title returns [`crate::Error::InvalidWindow`] and
+    /// the old title stays in effect.
+    pub fn set_title(&mut self, title: &CStr) -> DrawResult {
+        self.0.set_title(title)
+    }
+
+    /// Set the smallest size the compositor should offer, or
+    /// clear it with `None`. Sizes are logical units. A bound
+    /// above the maximum in effect is rejected with
+    /// [`crate::Error::InvalidWindow`] before anything is sent,
+    /// and the previous bounds stay in effect.
+    pub fn set_min_size(&mut self, size: Option<[u16; 2]>) -> DrawResult {
+        self.0.set_min_size(size)
+    }
+
+    /// Set the largest size the compositor should offer, or
+    /// clear it with `None`. See [`set_min_size`](Self::set_min_size)
+    /// for the validation contract.
+    pub fn set_max_size(&mut self, size: Option<[u16; 2]>) -> DrawResult {
+        self.0.set_max_size(size)
+    }
+
+    /// Allow or fix the window size. `false` sets both bounds to
+    /// the current logical size and removes the resize edges on
+    /// Windows. `true` clears both bounds. Either way custom
+    /// bounds set with [`set_min_size`](Self::set_min_size) or
+    /// [`set_max_size`](Self::set_max_size) are discarded.
+    pub fn set_resizable(&mut self, resizable: bool) -> DrawResult {
+        self.0.set_resizable(resizable)
+    }
+
+    /// Ask to maximize or restore the window. On Wayland the
+    /// compositor decides and reports the result through
+    /// [`window_state`](Self::window_state) on the next redraw.
+    /// On Windows the window maximizes at once. Maximizing a
+    /// fullscreen Windows window leaves fullscreen first.
+    pub fn set_maximized(&mut self, maximized: bool) -> DrawResult {
+        self.0.set_maximized(maximized)
+    }
+
+    /// Ask to enter or leave fullscreen. On Wayland the
+    /// compositor picks the output and any mode, and reports the
+    /// result through [`window_state`](Self::window_state). On
+    /// Windows the window fills its monitor without a frame and
+    /// restores its old placement on exit.
+    pub fn set_fullscreen(&mut self, fullscreen: bool) -> DrawResult {
+        self.0.set_fullscreen(fullscreen)
+    }
+
+    /// Ask the compositor to minimize the window. There is no
+    /// matching un-minimize request. The compositor restores the
+    /// window from its task bar or switcher.
+    pub fn minimize(&mut self) -> DrawResult {
+        self.0.minimize()
+    }
+
+    /// Compositor state from the latest configuration. Read it
+    /// after a redraw to learn whether the window is maximized,
+    /// fullscreen, being resized or suspended.
+    pub fn window_state(&self) -> WindowState {
+        self.0.window_state()
+    }
+
+    /// Operations the compositor advertised for this window.
+    /// `None` means the compositor reported none, which is the
+    /// case on Wayland before protocol version 5.
+    pub fn capabilities(&self) -> Option<WindowCapabilities> {
+        self.0.capabilities()
+    }
+
+    /// Recommended maximum window geometry from the compositor,
+    /// in logical units. A zero dimension means no bound was
+    /// reported. On Windows this is the monitor work area. Use
+    /// it to keep a new window size inside the visible area.
+    pub fn configure_bounds(&self) -> [i32; 2] {
+        self.0.configure_bounds()
+    }
+
+    /// Start a user-driven move of the window. Call this while
+    /// handling a pointer or keyboard press on a custom title
+    /// bar, so the compositor can match the request to that
+    /// press. On Wayland the request fails with
+    /// [`crate::Error::InvalidWindow`] when no press serial has
+    /// been seen yet. On Windows the call enters the system move
+    /// loop and returns when it ends. The compositor may ignore
+    /// the request for a maximized or fullscreen window.
+    #[cfg(feature = "input")]
+    pub fn start_drag(&mut self) -> DrawResult {
+        self.0.start_drag()
+    }
+
+    /// Start a user-driven resize from one edge or corner. The
+    /// contract matches [`start_drag`](Self::start_drag).
+    #[cfg(feature = "input")]
+    pub fn start_resize(&mut self, edge: ResizeEdge) -> DrawResult {
+        self.0.start_resize(edge)
+    }
+
+    /// Ask the compositor to show its window menu at a position
+    /// in buffer pixels, like pointer event positions. Call this
+    /// from a menu key press or a secondary button press on a
+    /// custom title bar. On Windows the system menu opens there.
+    /// The compositor decides whether a menu appears at all.
+    #[cfg(feature = "input")]
+    pub fn show_window_menu(&mut self, position: [f32; 2]) -> DrawResult {
+        self.0.show_window_menu(position)
     }
 
     /// Block until input, a configuration change, a requested
@@ -730,13 +1263,27 @@ impl<const N: usize> Renderer<'_, N> {
     }
 }
 
-/// The scoped borrow keeps the platform dispatch state stable until the GPU drops.
+/// Open a window with `title` and logical `size`, decorated by
+/// the compositor and resizable. The scoped borrow keeps the
+/// platform dispatch state stable until the GPU drops. This is
+/// [`with_window_options`] with default [`WindowOptions`].
 pub fn with_window<const N: usize, T>(
     title: &CStr,
     size: [u16; 2],
     body: impl FnOnce(&mut Window<'_>, &mut Renderer<'_, N>) -> DrawResult<T>,
 ) -> DrawResult<T> {
-    Connection::with_window(title, size, |connection| {
+    with_window_options(WindowOptions::new(title, size), body)
+}
+
+/// Open a window from validated [`WindowOptions`]. The scoped
+/// borrow keeps the platform dispatch state stable until the GPU
+/// drops. Options are checked before any connection opens, so a
+/// rejected set creates no window and no renderer.
+pub fn with_window_options<const N: usize, T>(
+    options: WindowOptions<'_>,
+    body: impl FnOnce(&mut Window<'_>, &mut Renderer<'_, N>) -> DrawResult<T>,
+) -> DrawResult<T> {
+    Connection::with_window_options(&options, |connection| {
         let mut renderer = Renderer {
             gpu: Gpu::open(connection)?,
             failed: false,
@@ -766,9 +1313,21 @@ pub fn with_window<const N: usize, T>(
 pub fn run(
     title: &CStr,
     size: [u16; 2],
+    paint: impl FnMut(Frame<'_>, &mut Scene) -> DrawResult<Control>,
+) -> DrawResult {
+    run_with_options(WindowOptions::new(title, size), paint)
+}
+
+/// Open a window from validated [`WindowOptions`] and drive it
+/// from a paint callback. The loop, controls and errors match
+/// [`run`]. Runtime window changes need the manual
+/// [`with_window_options`] loop, because the callback never sees
+/// the window.
+pub fn run_with_options(
+    options: WindowOptions<'_>,
     mut paint: impl FnMut(Frame<'_>, &mut Scene) -> DrawResult<Control>,
 ) -> DrawResult {
-    with_window::<3, _>(title, size, |window, renderer| {
+    with_window_options::<3, _>(options, |window, renderer| {
         let mut scene = Scene::default();
         #[cfg(feature = "input")]
         let mut events = [InputEvent::PointerLeave; INPUT_QUEUE_CAPACITY];
@@ -785,6 +1344,7 @@ pub fn run(
                 logical_size: window.logical_size().map(|n| n as f32),
                 buffer_scale: window.buffer_scale(),
                 space_pressed,
+                window_state: window.window_state(),
                 renderer: name,
                 #[cfg(feature = "input")]
                 events: &events[..count],
@@ -807,7 +1367,8 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::{
-        FramePacing, MAX_WAIT_MS, NOMINAL_FRAME_MS, capped_wait, frame_pacing, remaining,
+        Decorations, FramePacing, MAX_WAIT_MS, NOMINAL_FRAME_MS, WindowCapabilities, WindowOptions,
+        WindowState, capped_wait, check_bound_pair, frame_pacing, options_bounds, remaining,
         texture_loss, wait_timeout_ms,
     };
     use crate::Error;
@@ -991,6 +1552,72 @@ mod tests {
             let refreshes = (now_ms - 1_000) * 1_000 / period_us;
             assert_eq!(refreshes, expected_refreshes, "{hz} Hz");
         }
+    }
+
+    #[test]
+    fn window_wire_values_map_to_state_and_capabilities() {
+        let state = WindowState::from_wire(&[1, 4, 9, 99, 0]);
+        assert!(state.is_maximized());
+        assert!(state.is_activated());
+        assert!(state.is_suspended());
+        assert!(!state.is_fullscreen());
+        assert!(!state.is_resizing());
+        assert!(state.contains(WindowState::MAXIMIZED | WindowState::SUSPENDED));
+        assert!(WindowState::from_wire(&[]).is_empty());
+        assert!(WindowState::from_wire(&[42]).is_empty());
+
+        let capabilities = WindowCapabilities::from_wire(&[1, 3, 99]);
+        assert!(capabilities.can_show_window_menu());
+        assert!(capabilities.can_fullscreen());
+        assert!(!capabilities.can_maximize());
+        assert!(!capabilities.can_minimize());
+        assert!(capabilities.contains(WindowCapabilities::WINDOW_MENU));
+        assert!(WindowCapabilities::from_wire(&[]).is_empty());
+    }
+
+    #[test]
+    fn window_options_reject_conflicting_choices_before_opening() {
+        let invalid = Error::InvalidWindow;
+        let base = WindowOptions::new(c"Game", [1280, 720]);
+        assert_eq!(base.validate(), Ok(()));
+        assert_eq!(base.decorations, Decorations::ServerSide);
+        assert!(base.resizable);
+        assert_eq!(options_bounds(&base), ([0, 0], [0, 0]));
+
+        let mut both = WindowOptions::new(c"Game", [1280, 720]);
+        both.maximized = true;
+        both.fullscreen = true;
+        assert_eq!(both.validate(), Err(invalid));
+
+        let mut crossed = WindowOptions::new(c"Game", [1280, 720]);
+        crossed.min_size = Some([800, 600]);
+        crossed.max_size = Some([640, 480]);
+        assert_eq!(crossed.validate(), Err(invalid));
+
+        let mut zero = WindowOptions::new(c"Game", [1280, 720]);
+        zero.min_size = Some([0, 600]);
+        assert_eq!(zero.validate(), Err(invalid));
+
+        let mut fixed = WindowOptions::new(c"Game", [1280, 720]);
+        fixed.resizable = false;
+        fixed.max_size = Some([1920, 1080]);
+        assert_eq!(fixed.validate(), Err(invalid));
+        fixed.max_size = None;
+        assert_eq!(fixed.validate(), Ok(()));
+        assert_eq!(options_bounds(&fixed), ([1280, 720], [1280, 720]));
+
+        let mut empty_id = WindowOptions::new(c"Game", [1280, 720]);
+        empty_id.app_id = Some(c"");
+        assert_eq!(empty_id.validate(), Err(invalid));
+
+        let bad_id = std::ffi::CStr::from_bytes_with_nul(&[0xff, 0]).unwrap();
+        let mut bad = WindowOptions::new(c"Game", [1280, 720]);
+        bad.app_id = Some(bad_id);
+        assert_eq!(bad.validate(), Err(invalid));
+
+        assert_eq!(check_bound_pair([800, 600], [640, 480]), Err(invalid));
+        assert_eq!(check_bound_pair([0, 600], [640, 0]), Ok(()));
+        assert_eq!(check_bound_pair([-1, 0], [0, 0]), Err(invalid));
     }
 
     #[test]

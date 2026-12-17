@@ -8,10 +8,13 @@
 #[cfg(feature = "input")]
 use super::CursorShape;
 #[cfg(feature = "input")]
+use super::ResizeEdge;
+#[cfg(feature = "input")]
 use super::input::{InputEvent, InputTracker, PointerAxis, PointerButton};
 use super::{
-    Event, FramePacing, NOMINAL_FRAME_MS, NativeHandle, check_window, frame_pacing,
-    pixel_dimension, remaining, wait_timeout_ms,
+    Decorations, Event, FramePacing, NOMINAL_FRAME_MS, NativeHandle, WindowCapabilities,
+    WindowOptions, WindowState, check_bound, check_bound_pair, check_title, frame_pacing,
+    options_bounds, pixel_dimension, remaining, wait_timeout_ms,
 };
 use crate::{DrawResult, Error};
 #[cfg(feature = "input")]
@@ -78,15 +81,39 @@ const WM_MOUSEHWHEEL: u32 = 0x020e;
 #[cfg(feature = "input")]
 const WM_MOUSELEAVE: u32 = 0x02a3;
 const WM_DPICHANGED: u32 = 0x02e0;
+const WM_GETMINMAXINFO: u32 = 0x0024;
+const WM_ACTIVATE: u32 = 0x0006;
+const WM_ENTERSIZEMOVE: u32 = 0x0231;
+const WM_EXITSIZEMOVE: u32 = 0x0232;
+#[cfg(feature = "input")]
+const WM_SYSCOMMAND: u32 = 0x0112;
+#[cfg(feature = "input")]
+const WM_NCLBUTTONDOWN: u32 = 0x00a1;
+#[cfg(feature = "input")]
+const HTCAPTION: usize = 2;
 const SIZE_MINIMIZED: usize = 1;
 const WS_OVERLAPPEDWINDOW: u32 = 0x00cf_0000;
+const WS_CAPTION: u32 = 0x00c0_0000;
+const WS_THICKFRAME: u32 = 0x0004_0000;
+const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
+const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
+const WS_POPUP: u32 = 0x8000_0000;
+const GWL_STYLE: i32 = -16;
 const GWLP_USERDATA: i32 = -21;
 const CW_USEDEFAULT: i32 = i32::MIN;
 const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_FRAMECHANGED: u32 = 0x0020;
+const SWP_SHOWWINDOW: u32 = 0x0040;
 const SW_SHOWNORMAL: i32 = 1;
+const SW_SHOWMAXIMIZED: i32 = 3;
+const SW_MINIMIZE: i32 = 6;
+const SW_RESTORE: i32 = 9;
+const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
+#[cfg(feature = "input")]
+const TPM_RETURNCMD: u32 = 0x0100;
 const PM_REMOVE: u32 = 0x0001;
 const PM_NOYIELD: u32 = 0x0002;
 const QS_ALLINPUT: u32 = 0x04ff;
@@ -191,6 +218,25 @@ struct TrackMouseEvent {
 const _: () = assert!(size_of::<TrackMouseEvent>() == 16);
 
 #[repr(C)]
+struct MinMaxInfo {
+    pt_reserved: Point,
+    pt_max_size: Point,
+    pt_max_position: Point,
+    pt_min_track_size: Point,
+    pt_max_track_size: Point,
+}
+const _: () = assert!(size_of::<MinMaxInfo>() == 40);
+
+#[repr(C)]
+struct MonitorInfo {
+    cb_size: u32,
+    rc_monitor: Rect,
+    rc_work: Rect,
+    dw_flags: u32,
+}
+const _: () = assert!(size_of::<MonitorInfo>() == 40);
+
+#[repr(C)]
 struct PaintStruct {
     hdc: *mut std::ffi::c_void,
     erase: i32,
@@ -260,6 +306,26 @@ unsafe extern "system" {
     fn UpdateWindow(hwnd: Hwnd) -> i32;
     fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
     fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
+    fn SetWindowTextW(hwnd: Hwnd, text: *const u16) -> i32;
+    fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+    fn IsZoomed(hwnd: Hwnd) -> i32;
+    fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> *mut std::ffi::c_void;
+    fn GetMonitorInfoW(monitor: *mut std::ffi::c_void, info: *mut MonitorInfo) -> i32;
+    #[cfg(feature = "input")]
+    fn SendMessageW(hwnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> isize;
+    #[cfg(feature = "input")]
+    fn GetSystemMenu(hwnd: Hwnd, revert: i32) -> *mut std::ffi::c_void;
+    #[cfg(feature = "input")]
+    fn TrackPopupMenuEx(
+        menu: *mut std::ffi::c_void,
+        flags: u32,
+        x: i32,
+        y: i32,
+        hwnd: Hwnd,
+        rect: *const Rect,
+    ) -> u32;
+    #[cfg(feature = "input")]
+    fn ClientToScreen(hwnd: Hwnd, point: *mut Point) -> i32;
     #[cfg(feature = "input")]
     #[link_name = "TrackMouseEvent"]
     fn track_mouse_event(event: *mut TrackMouseEvent) -> i32;
@@ -579,6 +645,15 @@ struct State {
     space: Cell<bool>,
     frame_pending: Cell<bool>,
     frame_deadline: Cell<u64>,
+    style: Cell<u32>,
+    decorations: Cell<Decorations>,
+    resizable: Cell<bool>,
+    min_size: Cell<[i32; 2]>,
+    max_size: Cell<[i32; 2]>,
+    fullscreen: Cell<bool>,
+    saved_bounds: Cell<[i32; 4]>,
+    resizing: Cell<bool>,
+    activated: Cell<bool>,
     #[cfg(feature = "input")]
     pointer_tracked: Cell<bool>,
     #[cfg(feature = "input")]
@@ -720,6 +795,65 @@ fn logical_dimension(pixels: i32, dpi: u32) -> i32 {
     ((pixels as i64 * 96 + dpi as i64 / 2) / dpi as i64) as i32
 }
 
+/// Window style for one decoration and resize choice. Client
+/// side drops the caption and its system buttons but keeps the
+/// border, so resize edges still work under a custom title bar.
+/// A fixed window also drops the thick frame and maximize box.
+fn style_for(decorations: Decorations, resizable: bool) -> u32 {
+    let mut style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+    if decorations == Decorations::ClientSide {
+        style &= !WS_CAPTION;
+    }
+    if !resizable {
+        style &= !(WS_THICKFRAME | WS_MAXIMIZEBOX);
+    }
+    style
+}
+
+/// `HT*` hit test value for one resize edge, for the system
+/// resize loop. `HTCAPTION` covers a whole-window drag.
+#[cfg(feature = "input")]
+fn ht_for(edge: ResizeEdge) -> usize {
+    match edge {
+        ResizeEdge::Top => 12,
+        ResizeEdge::Bottom => 15,
+        ResizeEdge::Left => 10,
+        ResizeEdge::Right => 11,
+        ResizeEdge::TopLeft => 13,
+        ResizeEdge::TopRight => 14,
+        ResizeEdge::BottomLeft => 16,
+        ResizeEdge::BottomRight => 17,
+    }
+}
+
+/// Outer window size for one logical client size under the
+/// window's current style. `WM_GETMINMAXINFO` track sizes are
+/// outer sizes, while stored bounds are logical client sizes.
+///
+/// # Safety
+/// `hwnd` must be this connection's live window on this thread.
+unsafe fn track_outer(state: &State, hwnd: Hwnd, logical: [i32; 2]) -> [i32; 2] {
+    let dpi = state.dpi.get().max(1);
+    let mut rect = Rect {
+        left: 0,
+        top: 0,
+        right: pixel_dimension(logical[0], u64::from(dpi), 96),
+        bottom: pixel_dimension(logical[1], u64::from(dpi), 96),
+    };
+    // SAFETY: The caller contract covers the window. The style
+    // read names the frame the adjustment must account for.
+    unsafe {
+        let mut style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        if style == 0 {
+            style = state.style.get();
+        }
+        if AdjustWindowRectExForDpi(&mut rect, style, 0, 0, dpi) == 0 {
+            AdjustWindowRectEx(&mut rect, style, 0, 0);
+        }
+    }
+    [rect.right - rect.left, rect.bottom - rect.top]
+}
+
 #[cfg(any(feature = "input", test))]
 fn point_from_lparam(l_param: isize) -> [f32; 2] {
     [(l_param as i16) as f32, ((l_param >> 16) as i16) as f32]
@@ -748,12 +882,21 @@ pub(super) struct Connection {
 }
 
 impl Connection {
+    #[cfg(test)]
     pub fn with_window<T>(
         title: &CStr,
-        [w, h]: [u16; 2],
+        size: [u16; 2],
         use_window: impl FnOnce(&Self) -> DrawResult<T>,
     ) -> DrawResult<T> {
-        check_window(title, [w, h])?;
+        Self::with_window_options(&WindowOptions::new(title, size), use_window)
+    }
+
+    pub fn with_window_options<T>(
+        options: &WindowOptions<'_>,
+        use_window: impl FnOnce(&Self) -> DrawResult<T>,
+    ) -> DrawResult<T> {
+        options.validate()?;
+        let (title, [w, h]) = (options.title, options.size);
         // Declared first so it drops last, after the connection below
         // has destroyed its window.
         let _dpi_guard = DpiGuard::new();
@@ -770,6 +913,14 @@ impl Connection {
         // from the window replaces 96 further below.
         state.dpi.set(96);
         state.dirty.set(true);
+        state
+            .style
+            .set(style_for(options.decorations, options.resizable));
+        state.decorations.set(options.decorations);
+        state.resizable.set(options.resizable);
+        let (min_size, max_size) = options_bounds(options);
+        state.min_size.set(min_size);
+        state.max_size.set(max_size);
         // SAFETY: All pointers are valid for the call. The state pointer
         // passed as create params is heap stable in its Box, and the
         // window proc only dereferences it after WM_NCCREATE stores it.
@@ -778,7 +929,7 @@ impl Connection {
                 0,
                 CLASS_NAME.as_ptr(),
                 wide.as_ptr(),
-                WS_OVERLAPPEDWINDOW | 0x1000_0000,
+                state.style.get(),
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
@@ -799,10 +950,21 @@ impl Connection {
         };
         // SAFETY: The window exists and its proc read the same pointer.
         // These are plain visibility calls on our own live window.
+        // SAFETY: The window exists and its proc read the same pointer.
         unsafe {
             this.state.dpi.set(GetDpiForWindow(hwnd).max(1));
             this.fit_client([i32::from(w), i32::from(h)]);
-            ShowWindow(hwnd, SW_SHOWNORMAL);
+            if options.fullscreen {
+                this.apply_fullscreen(true);
+            }
+            ShowWindow(
+                hwnd,
+                if options.maximized && !options.fullscreen {
+                    SW_SHOWMAXIMIZED
+                } else {
+                    SW_SHOWNORMAL
+                },
+            );
             UpdateWindow(hwnd);
         }
         use_window(&this)
@@ -824,10 +986,9 @@ impl Connection {
         // self.hwnd is this connection's live window with no parent
         // or z-order change wanted.
         unsafe {
-            let ok =
-                AdjustWindowRectExForDpi(&mut rect, WS_OVERLAPPEDWINDOW | 0x1000_0000, 0, 0, dpi)
-                    != 0
-                    || AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW | 0x1000_0000, 0, 0) != 0;
+            let style = self.state.style.get();
+            let ok = AdjustWindowRectExForDpi(&mut rect, style, 0, 0, dpi) != 0
+                || AdjustWindowRectEx(&mut rect, style, 0, 0) != 0;
             if ok {
                 SetWindowPos(
                     self.hwnd,
@@ -876,6 +1037,277 @@ impl Connection {
     pub fn set_cursor(&self, shape: CursorShape) {
         self.state.cursor.set(shape);
         self.state.apply_cursor();
+    }
+
+    /// Rebuild the normal window style from the stored choices
+    /// and keep the current logical client size. A fullscreen
+    /// window keeps its popup style until fullscreen ends.
+    fn apply_style(&self) {
+        if self.state.fullscreen.get() {
+            return;
+        }
+        let style = style_for(self.state.decorations.get(), self.state.resizable.get());
+        self.state.style.set(style);
+        // SAFETY: This connection owns the window on this thread.
+        unsafe {
+            SetWindowLongPtrW(self.hwnd, GWL_STYLE, style as isize);
+            SetWindowPos(
+                self.hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        self.fit_client(self.state.logical.get());
+    }
+
+    /// Swap between the stored normal placement and a frameless
+    /// window covering the whole monitor. The client size after
+    /// the swap comes from the size message the move generates.
+    fn apply_fullscreen(&self, enabled: bool) {
+        let s = &self.state;
+        if s.fullscreen.get() == enabled {
+            return;
+        }
+        // SAFETY: This connection owns the window on this thread.
+        unsafe {
+            if enabled {
+                let mut rect = Rect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                GetWindowRect(self.hwnd, &mut rect);
+                s.saved_bounds
+                    .set([rect.left, rect.top, rect.right, rect.bottom]);
+                let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY);
+                let mut info: MonitorInfo = std::mem::zeroed();
+                info.cb_size = size_of::<MonitorInfo>() as u32;
+                if !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0 {
+                    let area = info.rc_monitor;
+                    SetWindowLongPtrW(self.hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as isize);
+                    SetWindowPos(
+                        self.hwnd,
+                        (-1isize) as Hwnd,
+                        area.left,
+                        area.top,
+                        area.right - area.left,
+                        area.bottom - area.top,
+                        SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    );
+                }
+            } else {
+                SetWindowLongPtrW(self.hwnd, GWL_STYLE, s.style.get() as isize);
+                let bounds = s.saved_bounds.get();
+                SetWindowPos(
+                    self.hwnd,
+                    (-2isize) as Hwnd,
+                    bounds[0],
+                    bounds[1],
+                    bounds[2] - bounds[0],
+                    bounds[3] - bounds[1],
+                    SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
+            }
+        }
+        s.fullscreen.set(enabled);
+        self.sync_client();
+        s.dirty.set(true);
+    }
+
+    pub fn decorations(&self) -> Option<Decorations> {
+        if self.state.fullscreen.get() {
+            return Some(Decorations::ClientSide);
+        }
+        // SAFETY: This connection owns the window on this thread.
+        let style = unsafe { GetWindowLongPtrW(self.hwnd, GWL_STYLE) as u32 };
+        Some(if style & WS_CAPTION != 0 {
+            Decorations::ServerSide
+        } else {
+            Decorations::ClientSide
+        })
+    }
+
+    pub fn set_decorations(&self, decorations: Decorations) -> DrawResult {
+        self.state.decorations.set(decorations);
+        self.apply_style();
+        Ok(())
+    }
+
+    pub fn set_title(&self, title: &CStr) -> DrawResult {
+        check_title(title)?;
+        let mut wide: Vec<u16> = title.to_str().unwrap().encode_utf16().collect();
+        wide.push(0);
+        // SAFETY: The window is ours and the text is terminated.
+        if unsafe { SetWindowTextW(self.hwnd, wide.as_ptr()) } == 0 {
+            return Err(Error::InvalidWindow);
+        }
+        Ok(())
+    }
+
+    fn store_bounds(&self, minimum: [i32; 2], maximum: [i32; 2]) -> DrawResult {
+        check_bound_pair(minimum, maximum)?;
+        self.state.min_size.set(minimum);
+        self.state.max_size.set(maximum);
+        Ok(())
+    }
+
+    pub fn set_min_size(&self, size: Option<[u16; 2]>) -> DrawResult {
+        check_bound(size)?;
+        let minimum = size.map_or([0, 0], |size| [i32::from(size[0]), i32::from(size[1])]);
+        self.store_bounds(minimum, self.state.max_size.get())
+    }
+
+    pub fn set_max_size(&self, size: Option<[u16; 2]>) -> DrawResult {
+        check_bound(size)?;
+        let maximum = size.map_or([0, 0], |size| [i32::from(size[0]), i32::from(size[1])]);
+        self.store_bounds(self.state.min_size.get(), maximum)
+    }
+
+    pub fn set_resizable(&self, resizable: bool) -> DrawResult {
+        self.state.resizable.set(resizable);
+        if resizable {
+            self.store_bounds([0, 0], [0, 0])?;
+        } else {
+            let size = self.state.logical.get();
+            if size[0] <= 0 || size[1] <= 0 {
+                return Err(Error::InvalidWindow);
+            }
+            self.store_bounds(size, size)?;
+        }
+        self.apply_style();
+        Ok(())
+    }
+
+    pub fn set_maximized(&self, maximized: bool) -> DrawResult {
+        if self.state.fullscreen.get() {
+            self.apply_fullscreen(false);
+        }
+        // SAFETY: This connection owns the window on this thread.
+        unsafe {
+            ShowWindow(
+                self.hwnd,
+                if maximized {
+                    SW_SHOWMAXIMIZED
+                } else {
+                    SW_RESTORE
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub fn set_fullscreen(&self, fullscreen: bool) -> DrawResult {
+        self.apply_fullscreen(fullscreen);
+        Ok(())
+    }
+
+    pub fn minimize(&self) -> DrawResult {
+        // SAFETY: This connection owns the window on this thread.
+        unsafe {
+            ShowWindow(self.hwnd, SW_MINIMIZE);
+        }
+        Ok(())
+    }
+
+    pub fn window_state(&self) -> WindowState {
+        // SAFETY: This connection owns the window on this thread.
+        let maximized = unsafe { IsZoomed(self.hwnd) } != 0;
+        WindowState::default()
+            .with_bit(WindowState::MAXIMIZED, maximized)
+            .with_bit(WindowState::FULLSCREEN, self.state.fullscreen.get())
+            .with_bit(WindowState::RESIZING, self.state.resizing.get())
+            .with_bit(WindowState::ACTIVATED, self.state.activated.get())
+    }
+
+    pub fn capabilities(&self) -> Option<WindowCapabilities> {
+        let style = if self.state.fullscreen.get() {
+            self.state.style.get()
+        } else {
+            // SAFETY: This connection owns the window on this thread.
+            unsafe { GetWindowLongPtrW(self.hwnd, GWL_STYLE) as u32 }
+        };
+        let mut bits = WindowCapabilities::WINDOW_MENU.0 | WindowCapabilities::FULLSCREEN.0;
+        if style & WS_MAXIMIZEBOX != 0 {
+            bits |= WindowCapabilities::MAXIMIZE.0;
+        }
+        if style & WS_MINIMIZEBOX != 0 {
+            bits |= WindowCapabilities::MINIMIZE.0;
+        }
+        Some(WindowCapabilities(bits))
+    }
+
+    pub fn configure_bounds(&self) -> [i32; 2] {
+        // SAFETY: This connection owns the window on this thread.
+        unsafe {
+            let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY);
+            let mut info: MonitorInfo = std::mem::zeroed();
+            info.cb_size = size_of::<MonitorInfo>() as u32;
+            if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
+                return [0, 0];
+            }
+            let dpi = self.state.dpi.get();
+            [
+                logical_dimension(info.rc_work.right - info.rc_work.left, dpi),
+                logical_dimension(info.rc_work.bottom - info.rc_work.top, dpi),
+            ]
+        }
+    }
+
+    #[cfg(feature = "input")]
+    pub fn start_drag(&self) -> DrawResult {
+        // SAFETY: This connection owns the window and the call
+        // runs on its thread between waits. Releasing capture
+        // hands the press to the system menu-free move loop.
+        unsafe {
+            ReleaseCapture();
+            SendMessageW(self.hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "input")]
+    pub fn start_resize(&self, edge: ResizeEdge) -> DrawResult {
+        // SAFETY: As in start_drag, with the closed edge enum
+        // mapped to its hit test value.
+        unsafe {
+            ReleaseCapture();
+            SendMessageW(self.hwnd, WM_NCLBUTTONDOWN, ht_for(edge), 0);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "input")]
+    pub fn show_window_menu(&self, position: [f32; 2]) -> DrawResult {
+        if !position[0].is_finite() || !position[1].is_finite() {
+            return Err(Error::InvalidWindow);
+        }
+        // Buffer pixels are physical client pixels on Windows.
+        let mut point = Point {
+            x: position[0] as i32,
+            y: position[1] as i32,
+        };
+        // SAFETY: This connection owns the window on this thread.
+        // The menu belongs to it and dies with the call.
+        unsafe {
+            if ClientToScreen(self.hwnd, &mut point) == 0 {
+                return Err(Error::InvalidWindow);
+            }
+            let menu = GetSystemMenu(self.hwnd, 0);
+            if menu.is_null() {
+                return Ok(());
+            }
+            let command =
+                TrackPopupMenuEx(menu, TPM_RETURNCMD, point.x, point.y, self.hwnd, null());
+            if command != 0 {
+                SendMessageW(self.hwnd, WM_SYSCOMMAND, command as usize, 0);
+            }
+        }
+        Ok(())
     }
 
     pub fn buffer_scale(&self) -> f32 {
@@ -1231,6 +1663,47 @@ unsafe extern "system" fn window_proc(
         }
         let state: &State = &*(raw as *const State);
         match msg {
+            WM_GETMINMAXINFO => {
+                let result = DefWindowProcW(hwnd, msg, w_param, l_param);
+                let info = &mut *(l_param as *mut MinMaxInfo);
+                let minimum = state.min_size.get();
+                let maximum = state.max_size.get();
+                // Stored bounds are logical client sizes. Track
+                // sizes are outer sizes, so convert each set
+                // dimension through the current frame.
+                for axis in 0..2 {
+                    if minimum[axis] > 0 {
+                        let outer = track_outer(state, hwnd, minimum);
+                        if axis == 0 {
+                            info.pt_min_track_size.x = outer[0];
+                        } else {
+                            info.pt_min_track_size.y = outer[1];
+                        }
+                    }
+                    if maximum[axis] > 0 {
+                        let outer = track_outer(state, hwnd, maximum);
+                        if axis == 0 {
+                            info.pt_max_track_size.x = outer[0];
+                        } else {
+                            info.pt_max_track_size.y = outer[1];
+                        }
+                    }
+                }
+                result
+            }
+            WM_ACTIVATE => {
+                state.activated.set(w_param != 0);
+                0
+            }
+            WM_ENTERSIZEMOVE => {
+                state.resizing.set(true);
+                0
+            }
+            WM_EXITSIZEMOVE => {
+                state.resizing.set(false);
+                state.dirty.set(true);
+                0
+            }
             WM_SIZE => {
                 #[cfg(test)]
                 state
@@ -1480,6 +1953,33 @@ mod tests {
     #[cfg(feature = "input")]
     use super::super::input::Key;
     use super::*;
+
+    #[test]
+    fn style_for_choices_drops_only_the_named_controls() {
+        let normal = style_for(Decorations::ServerSide, true);
+        assert_eq!(normal, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+        let client = style_for(Decorations::ClientSide, true);
+        assert_eq!(client & WS_CAPTION, 0, "no caption or buttons");
+        assert_ne!(client & WS_THICKFRAME, 0, "resize edges remain");
+        let fixed = style_for(Decorations::ServerSide, false);
+        assert_ne!(fixed & WS_CAPTION, 0);
+        assert_eq!(fixed & WS_THICKFRAME, 0);
+        assert_eq!(fixed & WS_MAXIMIZEBOX, 0);
+        assert_ne!(fixed & WS_MINIMIZEBOX, 0);
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn resize_edges_map_to_hit_test_values() {
+        assert_eq!(ht_for(ResizeEdge::Top), 12);
+        assert_eq!(ht_for(ResizeEdge::Bottom), 15);
+        assert_eq!(ht_for(ResizeEdge::Left), 10);
+        assert_eq!(ht_for(ResizeEdge::Right), 11);
+        assert_eq!(ht_for(ResizeEdge::TopLeft), 13);
+        assert_eq!(ht_for(ResizeEdge::TopRight), 14);
+        assert_eq!(ht_for(ResizeEdge::BottomLeft), 16);
+        assert_eq!(ht_for(ResizeEdge::BottomRight), 17);
+    }
 
     #[cfg(feature = "input")]
     #[test]
