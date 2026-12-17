@@ -544,18 +544,11 @@ impl InputTracker {
         self.queue(InputEvent::Reset)
     }
 
-    /// Track a press. True when newly or already held, as on repeat.
-    /// False only when a new code cannot join a full held set.
-    pub(crate) fn press_key(&mut self, code: u32) -> bool {
-        self.held_keys.contains(code) || self.held_keys.press(code)
-    }
-
-    pub(crate) fn press_button(&mut self, code: u32) -> bool {
-        self.held_buttons.contains(code) || self.held_buttons.press(code)
-    }
-
+    /// Track a press and queue its event. A code already held counts
+    /// as pressed, as on repeat. The reset queues only when a new
+    /// code cannot join a full held set.
     pub(crate) fn press_key_event(&mut self, code: u32) -> bool {
-        if self.press_key(code) {
+        if self.held_keys.contains(code) || self.held_keys.press(code) {
             self.queue(key_ctor(code, true))
         } else {
             self.queue_reset()
@@ -563,7 +556,7 @@ impl InputTracker {
     }
 
     pub(crate) fn press_button_event(&mut self, code: u32) -> bool {
-        if self.press_button(code) {
+        if self.held_buttons.contains(code) || self.held_buttons.press(code) {
             self.queue(button_ctor(code, true))
         } else {
             self.queue_reset()
@@ -996,7 +989,7 @@ mod tests {
         assert_eq!(drained(&mut tracker), [btn(PointerButton::MIDDLE, false)]);
         assert!(tracker.enter_pointer([1., 2.]));
         for button in [PointerButton::LEFT, PointerButton::RIGHT] {
-            assert!(tracker.press_button(button.0));
+            assert!(tracker.held_buttons_mut().press(button.0));
             assert!(tracker.queue(btn(button, true)));
         }
         assert!(tracker.lose_pointer());
