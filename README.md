@@ -52,7 +52,13 @@ forge run --locked --release --features input,text,vector,mesh3d --example sunwa
 
 The [simulation](examples/sunward/sim.rs) advances at 120 ticks per second. It owns collision, pursuit, health and pickup rules. The [environment](examples/sunward/art.rs) uses indexed terrain and repeated mesh instances. The [HUD](examples/sunward/ui.rs) retains the panels and labels separately from moving markers. The game uses the public drawing and input APIs without extra dependencies.
 
-Append `-- --replay` to the command to run a deterministic route and exit. The replay advances two ticks per redraw. It prints the legacy summary line with mean microseconds per frame for simulation and geometry together (`build_us`) and the call to `Renderer::present` (`present_us`) over all presented frames, followed by a `sunward-replay-v1` row with cold, warmup and measured frame distributions and a strict completeness gate for the known route. Window waits and initial asset construction are outside both legacy timers. Presentation can include driver waits. Use GPU timestamps to measure GPU execution separately.
+Run the separate replay example to run a deterministic route and exit:
+
+```sh
+forge run --locked --release --features input,text,vector,mesh3d --example sunward-replay
+```
+
+The replay advances two ticks per redraw. It prints the legacy summary line with mean microseconds per frame for simulation and geometry together (`build_us`) and the call to `Renderer::present` (`present_us`) over all presented frames, followed by a `sunward-replay-v1` row with cold, warmup and measured frame distributions and a strict completeness gate for the known route. Window waits and initial asset construction are outside both legacy timers. Presentation can include driver waits. Use GPU timestamps to measure GPU execution separately.
 
 ## Vulkan
 

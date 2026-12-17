@@ -328,7 +328,7 @@ fn model(make: impl FnOnce(&mut Batch) -> DrawResult) -> DrawResult<Mesh> {
 fn indexed(b: &Batch) -> DrawResult<Mesh> {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
-    let mut seen = std::collections::HashMap::new();
+    let mut seen = std::collections::BTreeMap::new();
     for &v in b.vertices() {
         let key = (v.position.map(f32::to_bits), v.color);
         let index = seen.entry(key).or_insert_with(|| {

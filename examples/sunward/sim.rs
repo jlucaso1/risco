@@ -172,6 +172,7 @@ impl Game {
         }
     }
 
+    #[allow(dead_code)]
     pub fn demo_input(&self, next: &mut usize) -> ([f32; 2], bool) {
         let (target, target_dist) = loop {
             let Some(&shard) = SHARDS.get(*next) else {
@@ -189,6 +190,7 @@ impl Game {
         )
     }
 
+    #[allow(dead_code)]
     fn steer(g: &Game, target: [f32; 2]) -> [f32; 2] {
         let mut v = [target[0] - g.pos[0], target[1] - g.pos[1]];
         for foe in g.foes {
