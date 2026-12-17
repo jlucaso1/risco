@@ -2703,9 +2703,9 @@ mod tests {
             window.drain_input(&mut events);
             assert_ne!(release_capture(), 0, "capture was held");
             window.poll()?;
-            let count = window.drain_input(&mut events);
+            let drained = window.drain_input(&mut events);
             assert_eq!(
-                without_motion(&events[..count]),
+                without_motion(drained),
                 [
                     released(PointerButton::LEFT),
                     released(PointerButton::RIGHT)
@@ -2715,8 +2715,8 @@ mod tests {
             post(window.hwnd, WM_LBUTTONUP, 0, point as isize);
             post(window.hwnd, WM_RBUTTONUP, 0, point as isize);
             window.poll()?;
-            let count = window.drain_input(&mut events);
-            assert!(without_motion(&events[..count]).is_empty());
+            let drained = window.drain_input(&mut events);
+            assert!(without_motion(drained).is_empty());
             Ok(())
         })
     }
@@ -2737,9 +2737,9 @@ mod tests {
             assert_eq!(capture_window(), window.hwnd);
             post(window.hwnd, WM_CANCELMODE, 0, 0);
             window.poll()?;
-            let count = window.drain_input(&mut events);
+            let drained = window.drain_input(&mut events);
             assert_eq!(
-                without_motion(&events[..count]),
+                without_motion(drained),
                 [
                     released(PointerButton::LEFT),
                     released(PointerButton::RIGHT)
@@ -2750,8 +2750,8 @@ mod tests {
             assert!(capture_window().is_null(), "capture released");
             post(window.hwnd, WM_LBUTTONUP, 0, point as isize);
             window.poll()?;
-            let count = window.drain_input(&mut events);
-            assert!(without_motion(&events[..count]).is_empty());
+            let drained = window.drain_input(&mut events);
+            assert!(without_motion(drained).is_empty());
             Ok(())
         })
     }
@@ -2775,9 +2775,9 @@ mod tests {
             // windows this test owns.
             assert_eq!(unsafe { SetCapture(private) }, window.hwnd);
             window.poll()?;
-            let count = window.drain_input(&mut events);
+            let drained = window.drain_input(&mut events);
             assert_eq!(
-                without_motion(&events[..count]),
+                without_motion(drained),
                 [released(PointerButton::LEFT)],
                 "transfer releases the held button once"
             );
@@ -2787,8 +2787,8 @@ mod tests {
             // window's capture.
             post(window.hwnd, WM_LBUTTONUP, 0, point as isize);
             window.poll()?;
-            let count = window.drain_input(&mut events);
-            assert!(without_motion(&events[..count]).is_empty());
+            let drained = window.drain_input(&mut events);
+            assert!(without_motion(drained).is_empty());
             assert_eq!(capture_window(), private);
             release_capture();
             Ok(())
@@ -2812,27 +2812,27 @@ mod tests {
             let scan38 = (0x38usize << 16) as isize;
             post(window.hwnd, WM_SYSKEYDOWN, 0x12, scan38);
             window.poll()?;
-            let count = window.drain_input(&mut events);
+            let drained = window.drain_input(&mut events);
             let alt_down = InputEvent::Key {
                 key: Key::LEFT_ALT,
                 pressed: true,
             };
             assert!(
-                events[..count].contains(&alt_down),
+                drained.contains(&alt_down),
                 "syskeydown tracks left alt, got {:?}",
-                &events[..count]
+                drained
             );
             post(window.hwnd, WM_SYSKEYUP, 0x12, scan38);
             window.poll()?;
-            let count = window.drain_input(&mut events);
+            let drained = window.drain_input(&mut events);
             let alt_up = InputEvent::Key {
                 key: Key::LEFT_ALT,
                 pressed: false,
             };
             assert!(
-                events[..count].contains(&alt_up),
+                drained.contains(&alt_up),
                 "syskeyup releases left alt, got {:?}",
-                &events[..count]
+                drained
             );
             Ok(())
         })
@@ -2854,15 +2854,15 @@ mod tests {
             let escape_scan = (1usize << 16) as isize;
             post(window.hwnd, WM_KEYDOWN, 0x1b, escape_scan);
             assert!(matches!(window.poll()?, Event::Redraw { .. }));
-            let count = window.drain_input(&mut events);
-            assert!(events[..count].contains(&escape_event(true)));
+            let drained = window.drain_input(&mut events);
+            assert!(drained.contains(&escape_event(true)));
             post(window.hwnd, WM_KEYDOWN, 0x1b, escape_scan | (1 << 30));
             assert_eq!(window.poll()?, Event::Idle);
-            assert_eq!(window.drain_input(&mut events), 0);
+            assert!(window.drain_input(&mut events).is_empty());
             post(window.hwnd, WM_KEYUP, 0x1b, escape_scan);
             assert!(matches!(window.poll()?, Event::Redraw { .. }));
-            let count = window.drain_input(&mut events);
-            assert!(events[..count].contains(&escape_event(false)));
+            let drained = window.drain_input(&mut events);
+            assert!(drained.contains(&escape_event(false)));
             post(window.hwnd, WM_KEYDOWN, 0x20, (57usize << 16) as isize);
             assert!(matches!(
                 window.poll()?,
@@ -2878,8 +2878,8 @@ mod tests {
             window.set_close_on_escape(true);
             post(window.hwnd, WM_KEYDOWN, 0x1b, escape_scan);
             assert_eq!(window.poll()?, Event::Close);
-            let count = window.drain_input(&mut events);
-            assert!(events[..count].contains(&escape_event(true)));
+            let drained = window.drain_input(&mut events);
+            assert!(drained.contains(&escape_event(true)));
             window.set_close_on_escape(false);
             assert_eq!(window.poll()?, Event::Close);
             Ok(())

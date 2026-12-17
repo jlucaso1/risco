@@ -166,11 +166,11 @@ fn main() -> DrawResult {
         let mut events = [InputEvent::PointerLeave; risco::INPUT_QUEUE_CAPACITY];
         while let Event::Redraw { size, .. } = window.wait()? {
             loop {
-                let count = window.drain_input(&mut events);
-                for &event in &events[..count] {
+                let drained = window.drain_input(&mut events);
+                for &event in drained {
                     app.handle(event, size.map(|n| n as f32));
                 }
-                if count < events.len() {
+                if drained.len() < events.len() {
                     break;
                 }
             }

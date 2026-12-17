@@ -433,8 +433,7 @@ fn main() -> risco::DrawResult {
         let mut events = [InputEvent::Reset; INPUT_QUEUE_CAPACITY];
         let mut paused = false;
         while let Event::Redraw { .. } = window.wait()? {
-            let count = window.drain_input(&mut events);
-            for &event in &events[..count] {
+            for &event in window.drain_input(&mut events) {
                 if event
                     == (InputEvent::Key {
                         key: Key::ESCAPE,

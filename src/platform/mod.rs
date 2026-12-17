@@ -58,8 +58,9 @@ macro_rules! connection_methods {
         /// drained by `wait` or `poll`, so a caller that ignores the return
         /// value of this method keeps the events for the next redraw.
         #[cfg(feature = "input")]
-        pub fn drain_input(&self, out: &mut [InputEvent]) -> usize {
-            self.state.input.borrow_mut().drain_into(out)
+        pub fn drain_input<'a>(&self, out: &'a mut [InputEvent]) -> &'a [InputEvent] {
+            let count = self.state.input.borrow_mut().drain_into(out);
+            &out[..count]
         }
 
         #[cfg(feature = "input")]
@@ -1080,13 +1081,14 @@ impl Window<'_> {
         self.0.redraw_handle()
     }
 
-    /// Remove queued input events in arrival order and return how many
-    /// were copied. Events beyond `out` stay queued. Call this after
-    /// `wait` or `poll` reports a redraw, and also after `Close` to read
-    /// events queued before the close, including Escape. Dropped events
-    /// and resets under queue pressure are counted by `dropped_input`.
+    /// Remove queued input events in arrival order and return the
+    /// drained slice of `out`. Events beyond `out` stay queued. Call
+    /// this after `wait` or `poll` reports a redraw, and also after
+    /// `Close` to read events queued before the close, including
+    /// Escape. Dropped events and resets under queue pressure are
+    /// counted by `dropped_input`.
     #[cfg(feature = "input")]
-    pub fn drain_input(&mut self, out: &mut [InputEvent]) -> usize {
+    pub fn drain_input<'a>(&mut self, out: &'a mut [InputEvent]) -> &'a [InputEvent] {
         self.0.drain_input(out)
     }
 
@@ -1368,7 +1370,7 @@ pub fn run_with_options(
         } = window.wait()?
         {
             #[cfg(feature = "input")]
-            let count = window.drain_input(&mut events);
+            let drained = window.drain_input(&mut events);
             let name = renderer.name();
             let frame = Frame {
                 size: size.map(|n| n as f32),
@@ -1378,7 +1380,7 @@ pub fn run_with_options(
                 window_state: window.window_state(),
                 renderer: name,
                 #[cfg(feature = "input")]
-                events: &events[..count],
+                events: drained,
             };
             scene.reset();
             let control = paint(frame, &mut scene)?;

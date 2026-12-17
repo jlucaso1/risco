@@ -2633,8 +2633,8 @@ mod tests {
         key(s, keyboard, 1, 1);
         assert!(matches!(connection.pending(), Event::Redraw { .. }));
         let mut events = [InputEvent::PointerLeave; 4];
-        let count = connection.drain_input(&mut events);
-        assert_eq!(&events[..count], [escape(true)]);
+        let drained = connection.drain_input(&mut events);
+        assert_eq!(drained, [escape(true)]);
         // Enabled: close precedes the same pending redraw, and the
         // Escape event remains drainable after Close.
         connection.set_close_on_escape(true);
@@ -2642,8 +2642,8 @@ mod tests {
         s.dirty.set(true);
         key(s, keyboard, 1, 1);
         assert_eq!(connection.pending(), Event::Close);
-        let count = connection.drain_input(&mut events);
-        assert_eq!(&events[..count], [escape(false), escape(true)]);
+        let drained = connection.drain_input(&mut events);
+        assert_eq!(drained, [escape(false), escape(true)]);
         // The null display was never connected, so Drop must not run.
         std::mem::forget(connection);
     }

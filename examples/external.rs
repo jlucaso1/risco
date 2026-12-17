@@ -129,8 +129,7 @@ fn main() -> DrawResult {
                         let size = window.size().map(|n| n as f32);
                         let scale = window.buffer_scale();
                         let view = layout(size, scale);
-                        let count = window.drain_input(&mut events);
-                        for &event in &events[..count] {
+                        for &event in window.drain_input(&mut events) {
                             match event {
                                 InputEvent::PointerEnter { position }
                                 | InputEvent::PointerMotion { position } => {
