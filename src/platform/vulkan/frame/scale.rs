@@ -269,30 +269,60 @@ fn scale_row(sweep: &'static str, count: usize, per_batch: usize, pattern: Patte
 #[test]
 #[ignore = "opt-in scale benchmark. Set RISCO_SCALE_BENCH=1 and run with --ignored --nocapture"]
 fn scale_benchmark() {
-    if std::env::var_os("RISCO_SCALE_BENCH").as_deref() != Some(std::ffi::OsStr::new("1")) {
+    let mode = std::env::var("RISCO_SCALE_BENCH").unwrap_or_default();
+    if mode != "1" && mode != "budget" {
         return;
     }
     println!(
         "\nsweep,pattern,batches,vertices_per_batch,total_vertices,images,reps_per_round,build_ns_per_frame,upload_ns_per_frame,bytes_per_frame,full_uploads_per_frame,copy_writes_per_frame,peak_live_bytes_measured,setup_allocations_measured,workload_bytes_calculated,destination_bytes"
     );
-    let mut rows = 0usize;
-    for pattern in Pattern::ALL {
-        for count in EQUAL_COUNTS {
-            assert!(EQUAL_TOTAL.is_multiple_of(count));
-            let per_batch = EQUAL_TOTAL / count;
-            assert!(per_batch >= 48 && per_batch.is_multiple_of(3));
-            scale_row("equal", count, per_batch, pattern);
-            rows += 1;
+    // The budget rows are the upload rows gated by tools/budgets.json.
+    // Keep the row set and the budget file in sync.
+    const BUDGET_ROWS: [(&str, Pattern, usize); 9] = [
+        ("equal", Pattern::Idle, 64),
+        ("equal", Pattern::Idle, 1024),
+        ("equal", Pattern::Moving, 64),
+        ("equal", Pattern::Moving, 1024),
+        ("objects", Pattern::Moving, 8192),
+        ("equal", Pattern::Distant3, 64),
+        ("equal", Pattern::ThreeRects, 1),
+        ("equal", Pattern::ThreeRects, 64),
+        ("equal", Pattern::ThreeRects, 1024),
+    ];
+    let mut specs: Vec<(&str, Pattern, usize, usize)> = Vec::new();
+    if mode == "budget" {
+        for &(sweep, pattern, count) in &BUDGET_ROWS {
+            let per_batch = if sweep == "equal" {
+                EQUAL_TOTAL / count
+            } else {
+                OBJECT_VERTICES
+            };
+            specs.push((sweep, pattern, count, per_batch));
         }
-        for count in OBJECT_COUNTS {
-            scale_row("objects", count, OBJECT_VERTICES, pattern);
-            rows += 1;
+    } else {
+        for pattern in Pattern::ALL {
+            for count in EQUAL_COUNTS {
+                assert!(EQUAL_TOTAL.is_multiple_of(count));
+                let per_batch = EQUAL_TOTAL / count;
+                assert!(per_batch >= 48 && per_batch.is_multiple_of(3));
+                specs.push(("equal", pattern, count, per_batch));
+            }
+            for count in OBJECT_COUNTS {
+                specs.push(("objects", pattern, count, OBJECT_VERTICES));
+            }
         }
     }
-    assert_eq!(
-        rows,
+    let expected = if mode == "budget" {
+        BUDGET_ROWS.len()
+    } else {
         Pattern::ALL.len() * (EQUAL_COUNTS.len() + OBJECT_COUNTS.len())
-    );
+    };
+    let mut rows = 0usize;
+    for (sweep, pattern, count, per_batch) in specs {
+        scale_row(sweep, count, per_batch, pattern);
+        rows += 1;
+    }
+    assert_eq!(rows, expected);
     eprintln!(
         "simulated heap copies through Upload::write. No fence wait, mapped upload or queue submission is measured. Timers are medians over five rounds after one warmup round and exclude the full-copy checks that run between cycles. Setup allocations and peak live bytes come from a counting allocator that is active only during setup. Workload bytes calculated is total vertex bytes plus destination bytes."
     );
