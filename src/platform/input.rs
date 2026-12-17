@@ -448,7 +448,7 @@ impl HeldCodes {
 /// decoding and focus snapshots. Accepted events mark the tracker
 /// dirty. Callers fold that into their window state once per pump
 /// through [`InputTracker::take_dirty`].
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct InputTracker {
     queue: InputQueue,
     held_keys: HeldCodes,
@@ -456,25 +456,10 @@ pub(crate) struct InputTracker {
     pointer_focused: bool,
     keyboard_focused: bool,
     dirty: bool,
-    // In the tracker beside the other input booleans, where layout
-    // padding absorbs it: the window state grows by zero bytes on
-    // both platforms. The manual Default below is what keeps a
-    // default-constructed window closing on Escape, as before.
-    close_on_escape: bool,
-}
-
-impl Default for InputTracker {
-    fn default() -> Self {
-        Self {
-            queue: InputQueue::default(),
-            held_keys: HeldCodes::default(),
-            held_buttons: HeldCodes::default(),
-            pointer_focused: false,
-            keyboard_focused: false,
-            dirty: false,
-            close_on_escape: true,
-        }
-    }
+    // Inverted so the derived Default keeps escape-close on. It sits
+    // beside the other input booleans, where layout padding absorbs
+    // it on both platforms.
+    close_on_escape_disabled: bool,
 }
 
 impl InputTracker {
@@ -503,11 +488,11 @@ impl InputTracker {
     /// or successive windows cannot leak the policy into each
     /// other.
     pub(crate) fn close_on_escape(&self) -> bool {
-        self.close_on_escape
+        !self.close_on_escape_disabled
     }
 
     pub(crate) fn set_close_on_escape(&mut self, enabled: bool) {
-        self.close_on_escape = enabled;
+        self.close_on_escape_disabled = !enabled;
     }
 
     pub(crate) fn drain_into(&mut self, out: &mut [InputEvent]) -> usize {
