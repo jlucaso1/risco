@@ -14,7 +14,7 @@ use sim::{Game, Phase};
 use std::time::Instant;
 
 const STEP: f64 = 1. / 120.;
-const LAYERS: usize = 8;
+const LAYERS: usize = 9;
 
 struct Orbit {
     yaw: f32,
@@ -240,9 +240,13 @@ impl Painter {
                 // The sky is a backdrop at the far plane, after the
                 // opaque world layers: it fills only the pixels they
                 // left uncovered instead of shading the full screen
-                // under the terrain first. Actors and HUD still draw
+                // under the terrain first. The band batch holds only
+                // the opaque gradient strips, so the renderer can
+                // prove they cover every pixel the world left and
+                // skip the color clear. Actors and HUD still draw
                 // over it in array order.
                 Layer::Backdrop(&world.sky),
+                Layer::Backdrop(&world.sky_fx),
                 Layer::WorldView(&world.actors, view),
                 Layer::Flat(&self.hud.panel),
                 Layer::Flat(&self.hud.dynamic),
@@ -391,9 +395,10 @@ mod tests {
         let frame = painter.render(&session, SIZE)?;
         assert!(matches!(frame.layers[0], Layer::IndexedWorld(..)));
         assert!(matches!(frame.layers[4], Layer::Backdrop(_)));
-        assert!(matches!(frame.layers[5], Layer::WorldView(..)));
-        assert!(matches!(frame.layers[6], Layer::Flat(_)));
+        assert!(matches!(frame.layers[5], Layer::Backdrop(_)));
+        assert!(matches!(frame.layers[6], Layer::WorldView(..)));
         assert!(matches!(frame.layers[7], Layer::Flat(_)));
+        assert!(matches!(frame.layers[8], Layer::Flat(_)));
         Ok(())
     }
 
