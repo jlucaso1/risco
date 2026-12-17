@@ -57,17 +57,12 @@ impl VkSlot {
 }
 
 impl Drop for VkSlot {
-    fn drop(&mut self) {
-        if self.device.0.is_null() {
-            return;
-        }
-        unsafe {
-            destroy_if_present(self.device, self.pool, vk::destroy_descriptor_pool);
-            destroy_if_present(self.device, self.view, vk::destroy_image_view);
-            destroy_if_present(self.device, self.image, vk::destroy_image);
-            destroy_if_present(self.device, self.memory, vk::free_memory);
-        }
-    }
+    drop_on_device!(self, device, {
+        destroy_if_present(self.device, self.pool, vk::destroy_descriptor_pool);
+        destroy_if_present(self.device, self.view, vk::destroy_image_view);
+        destroy_if_present(self.device, self.image, vk::destroy_image);
+        destroy_if_present(self.device, self.memory, vk::free_memory);
+    });
 }
 
 /// Device-owned texture storage. It outlives swapchain rebuilds, unlike the
@@ -98,21 +93,16 @@ struct Handles {
 }
 
 impl Drop for Handles {
-    fn drop(&mut self) {
-        if self.device.0.is_null() {
-            return;
-        }
-        unsafe {
-            destroy_if_present(self.device, self.upload_fence, vk::destroy_fence);
-            destroy_if_present(self.device, self.upload_pool, vk::destroy_command_pool);
-            destroy_if_present(
-                self.device,
-                self.set_layout,
-                vk::destroy_descriptor_set_layout,
-            );
-            destroy_if_present(self.device, self.sampler, vk::destroy_sampler);
-        }
-    }
+    drop_on_device!(self, device, {
+        destroy_if_present(self.device, self.upload_fence, vk::destroy_fence);
+        destroy_if_present(self.device, self.upload_pool, vk::destroy_command_pool);
+        destroy_if_present(
+            self.device,
+            self.set_layout,
+            vk::destroy_descriptor_set_layout,
+        );
+        destroy_if_present(self.device, self.sampler, vk::destroy_sampler);
+    });
 }
 
 // Error precedence for a settled upload. Confirmed device loss wins

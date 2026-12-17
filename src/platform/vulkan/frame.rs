@@ -1379,20 +1379,15 @@ impl<const N: usize> Frame<N> {
 }
 
 impl<const N: usize> Drop for Frame<N> {
-    fn drop(&mut self) {
-        if self.device.0.is_null() {
-            return;
-        }
-        unsafe {
-            #[cfg(test)]
-            destroy_if_present(self.device, self.queries, vk::destroy_query_pool);
-            vk::destroy_semaphore(self.device, self.acquired, null());
-            vk::destroy_semaphore(self.device, self.rendered, null());
-            vk::destroy_fence(self.device, self.fence, null());
-            vk::destroy_framebuffer(self.device, self.framebuffer, null());
-            vk::destroy_image_view(self.device, self.color, null());
-        }
-    }
+    drop_on_device!(self, device, {
+        #[cfg(test)]
+        destroy_if_present(self.device, self.queries, vk::destroy_query_pool);
+        vk::destroy_semaphore(self.device, self.acquired, null());
+        vk::destroy_semaphore(self.device, self.rendered, null());
+        vk::destroy_fence(self.device, self.fence, null());
+        vk::destroy_framebuffer(self.device, self.framebuffer, null());
+        vk::destroy_image_view(self.device, self.color, null());
+    });
 }
 
 #[cfg(test)]
