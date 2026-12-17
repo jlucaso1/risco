@@ -193,13 +193,26 @@ impl<'a, const N: usize> Gpu<'a, N> {
     }
 }
 
-fn choose_format(formats: &[vk::SurfaceFormat]) -> Result<u32> {
-    for format in [
-        vk::FORMAT_A2R10G10B10_UNORM_PACK32,
-        vk::FORMAT_A2B10G10R10_UNORM_PACK32,
-        vk::FORMAT_B8G8R8A8_UNORM,
-        vk::FORMAT_R8G8B8A8_UNORM,
-    ] {
+fn choose_format(formats: &[vk::SurfaceFormat], software: bool) -> Result<u32> {
+    // A CPU rasterizer packs and blends every fragment itself, so the
+    // smoother 10-bit gradient costs real time there. Hardware stores
+    // 10 bits in the ROPs for free, so keep the depth on that path.
+    let order: [u32; 4] = if software {
+        [
+            vk::FORMAT_B8G8R8A8_UNORM,
+            vk::FORMAT_R8G8B8A8_UNORM,
+            vk::FORMAT_A2R10G10B10_UNORM_PACK32,
+            vk::FORMAT_A2B10G10R10_UNORM_PACK32,
+        ]
+    } else {
+        [
+            vk::FORMAT_A2R10G10B10_UNORM_PACK32,
+            vk::FORMAT_A2B10G10R10_UNORM_PACK32,
+            vk::FORMAT_B8G8R8A8_UNORM,
+            vk::FORMAT_R8G8B8A8_UNORM,
+        ]
+    };
+    for format in order {
         if formats
             .iter()
             .any(|f| f.format == format && f.color_space == vk::COLOR_SPACE_SRGB_NONLINEAR)
@@ -264,7 +277,10 @@ fn config(
     let modes = enumerate(|n, p| unsafe {
         vk::get_physical_device_surface_present_modes(physical, surface, n, p)
     })?;
-    let image_format = choose_format(&formats)?;
+    let image_format = choose_format(
+        &formats,
+        ctx.properties.device_type == vk::PHYSICAL_DEVICE_TYPE_CPU,
+    )?;
     let image_extent =
         swapchain_extent(&caps, size, ctx.max_image_dimension_2d()).ok_or(Error::OutOfDate)?;
     // The framebuffer holds premultiplied color, so tell the
@@ -590,6 +606,44 @@ mod tests {
         );
         caps.current_extent.width = 8192;
         assert_eq!(size_of(swapchain_extent(&caps, [8192, 240], 4096)), None);
+    }
+
+    #[test]
+    fn format_preference_matches_the_device_kind() {
+        let srgb = |format| vk::SurfaceFormat {
+            format,
+            color_space: vk::COLOR_SPACE_SRGB_NONLINEAR,
+        };
+        let all = [
+            srgb(vk::FORMAT_A2R10G10B10_UNORM_PACK32),
+            srgb(vk::FORMAT_A2B10G10R10_UNORM_PACK32),
+            srgb(vk::FORMAT_B8G8R8A8_UNORM),
+            srgb(vk::FORMAT_R8G8B8A8_UNORM),
+        ];
+        assert_eq!(
+            choose_format(&all, true).ok(),
+            Some(vk::FORMAT_B8G8R8A8_UNORM)
+        );
+        assert_eq!(
+            choose_format(&all, false).ok(),
+            Some(vk::FORMAT_A2R10G10B10_UNORM_PACK32)
+        );
+        let ten_bit_only = [srgb(vk::FORMAT_A2R10G10B10_UNORM_PACK32)];
+        assert_eq!(
+            choose_format(&ten_bit_only, true).ok(),
+            Some(vk::FORMAT_A2R10G10B10_UNORM_PACK32)
+        );
+        let eight_bit_only = [srgb(vk::FORMAT_B8G8R8A8_UNORM)];
+        assert_eq!(
+            choose_format(&eight_bit_only, false).ok(),
+            Some(vk::FORMAT_B8G8R8A8_UNORM)
+        );
+        let wrong_color_space = [vk::SurfaceFormat {
+            format: vk::FORMAT_B8G8R8A8_UNORM,
+            color_space: 1,
+        }];
+        assert!(choose_format(&wrong_color_space, true).is_err());
+        assert!(choose_format(&[], false).is_err());
     }
 
     #[test]
