@@ -225,12 +225,12 @@ static NEXT_MESH: AtomicU64 = AtomicU64::new(1);
 pub struct Mesh {
     // Cached GPU buffers use identity rather than the address of a movable mesh.
     #[cfg(any(feature = "window", test))]
-    id: u64,
+    pub(crate) id: u64,
     // Every vertex alpha is 255, checked once here because a mesh
     // never changes after construction. The renderer draws such a
     // mesh without blending, where source-over is the identity.
     #[cfg(feature = "window")]
-    opaque: bool,
+    pub(crate) opaque: bool,
     vertices: Vec<Vertex>,
     indices: Vec<u32>,
 }
@@ -276,16 +276,6 @@ impl Mesh {
     /// Triangle indexes, three per triangle.
     pub fn indices(&self) -> &[u32] {
         &self.indices
-    }
-
-    #[cfg(any(feature = "window", test))]
-    pub(crate) fn id(&self) -> u64 {
-        self.id
-    }
-
-    #[cfg(feature = "window")]
-    pub(crate) fn opaque(&self) -> bool {
-        self.opaque
     }
 }
 
@@ -485,7 +475,7 @@ mod tests {
         assert_eq!(mesh.vertices(), &v);
         assert_eq!(mesh.indices(), &[2, 1, 0]);
         let other = Mesh::new(&v, &[2, 1, 0]).unwrap();
-        assert_ne!(mesh.id(), other.id());
+        assert_ne!(mesh.id, other.id);
         assert!(Mesh::new(&[], &[]).is_ok());
     }
 

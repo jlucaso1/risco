@@ -1205,7 +1205,7 @@ mod tests {
             .draw_text(&font, tex, "AVÀ", crate::Point { x: 1., y: 2. }, [255; 4])?;
         assert_eq!(size, font.measure("AVÀ")?);
         assert!(batch.vertices().is_empty());
-        let revision = batch.revision();
+        let revision = batch.revision;
         let bad = crate::Transform2D {
             x_axis: crate::Point { x: 1e38, y: 0. },
             ..crate::Transform2D::IDENTITY
@@ -1219,7 +1219,7 @@ mod tests {
             Err(crate::Error::InvalidGeometry)
         );
         assert!(batch.vertices().is_empty());
-        assert_eq!(batch.revision(), revision);
+        assert_eq!(batch.revision, revision);
         Ok(())
     }
 

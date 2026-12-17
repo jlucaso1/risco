@@ -200,12 +200,12 @@ impl TextureStore {
     }
 
     pub(super) fn slot(&self, texture: Texture) -> Result<&VkSlot> {
-        if texture.session() != self.session {
+        if texture.session != self.session {
             return Err(Error::InvalidTexture);
         }
         self.slots
-            .get(texture.slot() as usize)
-            .filter(|slot| slot.alive && slot.generation == texture.generation())
+            .get(texture.slot as usize)
+            .filter(|slot| slot.alive && slot.generation == texture.generation)
             .ok_or(Error::InvalidTexture)
     }
 
@@ -565,8 +565,8 @@ impl<const N: usize> super::Gpu<'_, N> {
             SlotSpec {
                 width: image.width(),
                 height: image.height(),
-                image_id: image.id(),
-                revision: image.revision(),
+                image_id: image.id,
+                revision: image.revision,
                 format: vk::FORMAT_R8G8B8A8_UNORM,
                 components: vk::ComponentMapping::default(),
             },
@@ -633,7 +633,7 @@ impl<const N: usize> super::Gpu<'_, N> {
         }
         let (image_handle, revision) = {
             let slot = self.textures.slot(texture)?;
-            if slot.image_id != image.id() {
+            if slot.image_id != image.id {
                 return Err(Error::InvalidImage);
             }
             (slot.image, slot.revision)
@@ -656,7 +656,7 @@ impl<const N: usize> super::Gpu<'_, N> {
                 fresh: false,
             },
         )?;
-        self.textures.slots[texture.slot() as usize].revision = image.revision();
+        self.textures.slots[texture.slot as usize].revision = image.revision;
         Ok(())
     }
 
@@ -673,7 +673,7 @@ impl<const N: usize> super::Gpu<'_, N> {
         }
         self.textures.slot(texture)?;
         check(unsafe { vk::device_wait_idle(self.ctx.device) })?;
-        let index = texture.slot() as usize;
+        let index = texture.slot as usize;
         let generation = self.textures.slots[index].generation;
         let dead = VkSlot::dead(self.ctx.device, generation);
         let old = std::mem::replace(&mut self.textures.slots[index], dead);
@@ -684,7 +684,7 @@ impl<const N: usize> super::Gpu<'_, N> {
     pub(crate) fn validate_textures(&self, scene: &Composition<'_, N>) -> Result<()> {
         for layer in &scene.layers {
             if let Layer::TexturedFlat(batch) | Layer::TexturedWorld(batch) = layer {
-                for chunk in batch.chunks() {
+                for chunk in &batch.chunks {
                     self.textures.slot(chunk.texture)?;
                 }
             }

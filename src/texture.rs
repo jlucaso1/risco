@@ -13,9 +13,9 @@ pub(crate) use crate::image::{UploadPlan, next_id};
 /// keeps an old handle from silently pointing at the replacement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Texture {
-    session: u64,
-    slot: u32,
-    generation: u32,
+    pub(crate) session: u64,
+    pub(crate) slot: u32,
+    pub(crate) generation: u32,
 }
 
 impl Texture {
@@ -25,18 +25,6 @@ impl Texture {
             slot,
             generation,
         }
-    }
-
-    pub(crate) const fn session(&self) -> u64 {
-        self.session
-    }
-
-    pub(crate) const fn slot(&self) -> u32 {
-        self.slot
-    }
-
-    pub(crate) const fn generation(&self) -> u32 {
-        self.generation
     }
 }
 
@@ -99,10 +87,10 @@ pub(crate) struct Chunk {
 #[derive(Default)]
 pub struct TexturedBatch {
     vertices: Vec<TexturedVertex>,
-    chunks: Vec<Chunk>,
-    revision: u64,
-    chunk_epoch: u64,
-    id: u64,
+    pub(crate) chunks: Vec<Chunk>,
+    pub(crate) revision: u64,
+    pub(crate) chunk_epoch: u64,
+    pub(crate) id: u64,
     // Upload journal: the two most recent dirty ranges with the
     // revision each was recorded at, plus the oldest revision whose
     // later changes are still fully covered by those ranges. A
@@ -240,24 +228,6 @@ impl TexturedBatch {
         &self.vertices
     }
 
-    pub(crate) fn chunks(&self) -> &[Chunk] {
-        &self.chunks
-    }
-
-    #[cfg(feature = "window")]
-    pub(crate) fn chunk_epoch(&self) -> u64 {
-        self.chunk_epoch
-    }
-
-    // Only the Vulkan backend compares these.
-    pub(crate) fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    pub(crate) fn id(&self) -> u64 {
-        self.id
-    }
-
     /// Mutably borrow a vertex range. Any successful borrow counts as one
     /// edit for upload purposes.
     pub fn edit(&mut self, range: std::ops::Range<usize>) -> Option<&mut [TexturedVertex]> {
@@ -324,9 +294,9 @@ mod tests {
         let tex = texture(0);
         let tri = [TexturedVertex::default(); 3];
         batch.append(tex, &tri).unwrap();
-        let first = batch.revision();
+        let first = batch.revision;
         batch.append(tex, &tri).unwrap();
-        let second = batch.revision();
+        let second = batch.revision;
         // A consumer at the first revision copies only the append.
         let plan = batch.upload_plan(first).unwrap();
         assert_eq!(plan, [(3, 6), (0, 0)]);
@@ -340,7 +310,7 @@ mod tests {
         assert_eq!(plan, [(6, 9), (3, 6)]);
         // An edit journals exactly the borrowed range.
         batch.edit(1..2);
-        let edited = batch.revision();
+        let edited = batch.revision;
         let plan = batch.upload_plan(second).unwrap();
         assert_eq!(plan, [(1, 2), (6, 9)]);
         assert_eq!(batch.upload_plan(edited), Some([(0, 0), (0, 0)]));
@@ -355,7 +325,7 @@ mod tests {
         let mut batch = TexturedBatch::default();
         let rect = Rect::new(0., 0., 2., 2.);
         batch.draw_image(texture(0), rect, [255; 4]).unwrap();
-        let revision = batch.revision();
+        let revision = batch.revision;
         assert_eq!(
             batch.draw_image_region(texture(1), rect, [0., 0., f32::NAN, 1.], [255; 4]),
             Err(Error::InvalidGeometry)
@@ -364,9 +334,9 @@ mod tests {
             batch.draw_image(texture(1), Rect::new(0., 0., -1., 2.), [255; 4]),
             Err(Error::InvalidGeometry)
         );
-        assert_eq!(batch.revision(), revision);
+        assert_eq!(batch.revision, revision);
         assert_eq!(batch.vertices().len(), 6);
-        assert_eq!(batch.chunks().len(), 1);
+        assert_eq!(batch.chunks.len(), 1);
     }
 
     #[test]
@@ -411,7 +381,7 @@ mod tests {
         assert_eq!(v[5].uv, [0., 1.]);
         assert!(v.iter().all(|v| v.color == [9; 4]));
         assert_eq!(
-            batch.chunks(),
+            batch.chunks,
             &[Chunk {
                 texture: texture(0),
                 first: 0,
@@ -433,7 +403,7 @@ mod tests {
             .triangle(texture(0), [TexturedVertex::default(); 3])
             .unwrap();
         assert_eq!(
-            batch.chunks(),
+            batch.chunks,
             &[
                 Chunk {
                     texture: texture(0),
@@ -453,14 +423,14 @@ mod tests {
             ]
         );
         batch.truncate_triangles(4);
-        assert_eq!(batch.chunks().len(), 1);
-        assert_eq!(batch.chunks()[0].count, 12);
+        assert_eq!(batch.chunks.len(), 1);
+        assert_eq!(batch.chunks[0].count, 12);
         batch.truncate_triangles(2);
-        assert_eq!(batch.chunks()[0].count, 6);
+        assert_eq!(batch.chunks[0].count, 6);
         batch.truncate_triangles(1);
-        assert_eq!(batch.chunks()[0].count, 3);
+        assert_eq!(batch.chunks[0].count, 3);
         batch.clear();
-        assert!(batch.vertices().is_empty() && batch.chunks().is_empty());
+        assert!(batch.vertices().is_empty() && batch.chunks.is_empty());
     }
 
     #[test]
@@ -470,13 +440,13 @@ mod tests {
             .draw_image(texture(0), Rect::new(0., 0., 1., 1.), [255; 4])
             .unwrap();
         let before = batch.vertices().to_vec();
-        let revision = batch.revision();
+        let revision = batch.revision;
         for n in [usize::MAX, usize::MAX / 3, usize::MAX / 32] {
             assert!(batch.reserve_triangles(n).is_err());
         }
         assert_eq!(batch.vertices(), before.as_slice());
-        assert_eq!(batch.chunks().len(), 1);
-        assert_eq!(batch.revision(), revision);
+        assert_eq!(batch.chunks.len(), 1);
+        assert_eq!(batch.revision, revision);
     }
 
     #[test]
@@ -487,15 +457,15 @@ mod tests {
             .unwrap();
         batch.reserve_triangles(64).unwrap();
         assert!(batch.chunks.capacity() >= batch.chunks.len() + 64);
-        let chunks = batch.chunks().as_ptr();
+        let chunks = batch.chunks.as_ptr();
         let vertices = batch.vertices().as_ptr();
         for slot in 1..=8 {
             batch
                 .triangle(texture(slot), [TexturedVertex::default(); 3])
                 .unwrap();
         }
-        assert_eq!(batch.chunks().len(), 9);
-        assert_eq!(batch.chunks().as_ptr(), chunks);
+        assert_eq!(batch.chunks.len(), 9);
+        assert_eq!(batch.chunks.as_ptr(), chunks);
         assert_eq!(batch.vertices().as_ptr(), vertices);
     }
 
@@ -509,7 +479,7 @@ mod tests {
             let mut revision = 0u64;
             for _ in 0..40 {
                 let before = batch.vertices().to_vec();
-                let before_chunks = batch.chunks().to_vec();
+                let before_chunks = batch.chunks.to_vec();
                 match rng.below(8) {
                     0 | 1 => {
                         let tex = texture(rng.below(3) as u32);
@@ -584,8 +554,8 @@ mod tests {
                     6 => {
                         assert!(batch.reserve_triangles(usize::MAX).is_err());
                         assert_eq!(batch.vertices(), before.as_slice());
-                        assert_eq!(batch.chunks(), before_chunks.as_slice());
-                        assert_eq!(batch.revision(), revision);
+                        assert_eq!(batch.chunks, before_chunks.as_slice());
+                        assert_eq!(batch.revision, revision);
                     }
                     _ => {
                         let uv = [0., 0., f32::NAN, 1.];
@@ -599,15 +569,15 @@ mod tests {
                             Err(Error::InvalidGeometry)
                         );
                         assert_eq!(batch.vertices(), before.as_slice());
-                        assert_eq!(batch.chunks(), before_chunks.as_slice());
-                        assert_eq!(batch.revision(), revision);
+                        assert_eq!(batch.chunks, before_chunks.as_slice());
+                        assert_eq!(batch.revision, revision);
                     }
                 }
                 assert_eq!(batch.vertices().len(), vertices);
-                assert_eq!(batch.chunks(), model.as_slice());
-                assert_eq!(batch.revision(), revision);
+                assert_eq!(batch.chunks, model.as_slice());
+                assert_eq!(batch.revision, revision);
                 let mut first = 0u32;
-                for chunk in batch.chunks() {
+                for chunk in &batch.chunks {
                     assert_eq!(chunk.first, first);
                     assert_eq!(chunk.count % 3, 0);
                     first += chunk.count;
@@ -623,17 +593,17 @@ mod tests {
         batch
             .draw_image(texture(0), Rect::new(0., 0., 4., 4.), [255; 4])
             .unwrap();
-        let revision = batch.revision();
+        let revision = batch.revision;
         assert!(batch.edit(6..7).is_none());
-        assert_eq!(batch.revision(), revision);
+        assert_eq!(batch.revision, revision);
         batch.edit(0..3).unwrap()[0].uv = [0.5, 0.5];
-        assert_eq!(batch.revision(), revision + 1);
+        assert_eq!(batch.revision, revision + 1);
         batch
             .triangle(texture(0), [TexturedVertex::default(); 3])
             .unwrap();
-        assert_eq!(batch.revision(), revision + 2);
+        assert_eq!(batch.revision, revision + 2);
         batch.truncate_triangles(2);
-        assert_eq!(batch.revision(), revision + 3);
-        assert_eq!(batch.chunks()[0].count, 6);
+        assert_eq!(batch.revision, revision + 3);
+        assert_eq!(batch.chunks[0].count, 6);
     }
 }

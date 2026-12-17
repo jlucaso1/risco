@@ -213,7 +213,7 @@ fn layer_opaque(layer: &Layer<'_>, cache: &mut Option<(NonZeroUsize, u32, u32, b
     match layer {
         #[cfg(feature = "mesh3d")]
         Layer::IndexedWorld(mesh, instances, _) => {
-            !instances.is_empty() && !mesh.indices().is_empty() && mesh.opaque()
+            !instances.is_empty() && !mesh.indices().is_empty() && mesh.opaque
         }
         _ => false,
     }
@@ -828,7 +828,7 @@ impl<const N: usize> Frame<N> {
                 match drawing_mesh(layer) {
                     Some(mesh) => {
                         let want = MeshSlot {
-                            id: mesh.id(),
+                            id: mesh.id,
                             vertex_offset: voff as u32,
                             index_offset: ioff as u32,
                         };
@@ -864,7 +864,7 @@ impl<const N: usize> Frame<N> {
         if total_instances != 0 {
             for layer in scene.layers.iter() {
                 if instance_run(layer).is_some() {
-                    let opaque = drawing_mesh(layer).is_some_and(|mesh| mesh.opaque());
+                    let opaque = drawing_mesh(layer).is_some_and(|mesh| mesh.opaque);
                     pipes.ensure_instanced(opaque)?;
                 }
             }
@@ -974,17 +974,17 @@ impl<const N: usize> Frame<N> {
                         Some(batch) => {
                             let len = batch.vertices().len();
                             let same_shape = slot.uploaded
-                                && slot.batch_id == batch.id()
+                                && slot.batch_id == batch.id
                                 && slot.offset as usize == offset
                                 && slot.len as usize == len;
                             let fresh = same_shape
-                                && slot.revision == batch.revision()
-                                && batch.revision() != u64::MAX;
+                                && slot.revision == batch.revision
+                                && batch.revision != u64::MAX;
                             if !fresh {
                                 // A same-shape slot at an older revision
                                 // copies only the journaled dirty ranges;
                                 // anything else copies the whole batch.
-                                let plan = if same_shape && batch.revision() != u64::MAX {
+                                let plan = if same_shape && batch.revision != u64::MAX {
                                     batch.upload_plan(slot.revision)
                                 } else {
                                     None
@@ -1007,8 +1007,8 @@ impl<const N: usize> Frame<N> {
                                     }
                                 }
                                 *slot = TexSlot {
-                                    batch_id: batch.id(),
-                                    revision: batch.revision(),
+                                    batch_id: batch.id,
+                                    revision: batch.revision,
                                     offset: offset as u32,
                                     len: len as u32,
                                     uploaded: true,
@@ -1071,7 +1071,7 @@ impl<const N: usize> Frame<N> {
             tex_chunks: scene.layers.map(|layer| {
                 layer
                     .textured()
-                    .map_or((0, 0), |batch| (batch.id(), batch.chunk_epoch()))
+                    .map_or((0, 0), |batch| (batch.id, batch.chunk_epoch))
             }),
         };
         // An opaque instanced run binds its own variant, ensured in
@@ -1216,7 +1216,7 @@ impl<const N: usize> Frame<N> {
                             key.space[i],
                             self.buffers.tex_upload.handle,
                         );
-                        for chunk in batch.chunks() {
+                        for chunk in &batch.chunks {
                             let slot = textures.slot(chunk.texture)?;
                             vk::cmd_bind_descriptor_sets(
                                 cmd,
@@ -1595,7 +1595,7 @@ mod tests {
                 &mut cache
             ));
             let mesh = crate::Mesh::new(&full.vertices()[..3], &[0, 1, 2]).unwrap();
-            assert!(mesh.opaque());
+            assert!(mesh.opaque);
             assert!(layer_opaque(
                 &Layer::IndexedWorld(&mesh, &[view], None),
                 &mut cache
@@ -1605,7 +1605,7 @@ mod tests {
                 &mut cache
             ));
             let translucent = crate::Mesh::new(&partial.vertices()[..3], &[0, 1, 2]).unwrap();
-            assert!(!translucent.opaque());
+            assert!(!translucent.opaque);
             assert!(!layer_opaque(
                 &Layer::IndexedWorld(&translucent, &[view], None),
                 &mut cache
