@@ -222,6 +222,16 @@ pub enum InputEvent {
         /// True for a press, false for a release.
         pressed: bool,
     },
+    /// One committed text scalar. Wayland delivers these from
+    /// `zwp_text_input_v3.commit_string`, split per scalar, while
+    /// Windows delivers them from `WM_CHAR`. Composition previews
+    /// are not delivered on either platform. Control scalars other
+    /// than `'\r'`, `'\n'` and `'\t'` are dropped, and the physical
+    /// key that produced the text still arrives as its own `Key`
+    /// event, so handle one or the other per key, not both. Under
+    /// queue pressure excess scalars drop and count as dropped
+    /// instead of resetting queued key and button state.
+    Text(char),
     /// Input state became unknowable, through queue overflow or a held set
     /// overflow. Clear drags, held keys and pressed buttons on receipt.
     Reset,
@@ -336,6 +346,10 @@ impl InputQueue {
                 (0..self.len).find(|&i| self.at(i).is_some_and(InputEvent::is_expendable))
             {
                 self.remove_at(index);
+            } else if matches!(next, InputEvent::Text(_)) {
+                // Long commits lose their excess here instead of
+                // wiping queued transitions the way Reset does.
+                return false;
             } else {
                 self.head = 0;
                 self.len = 0;
@@ -550,6 +564,16 @@ impl InputTracker {
         } else {
             self.queue_reset()
         }
+    }
+
+    /// Queue one committed text scalar unless it is a control other
+    /// than carriage return, line feed or tab. Callers guard on
+    /// keyboard focus so text never arrives for an unfocused window.
+    pub(crate) fn queue_text(&mut self, text: char) -> bool {
+        if text.is_control() && !matches!(text, '\r' | '\n' | '\t') {
+            return false;
+        }
+        self.queue(InputEvent::Text(text))
     }
 
     /// Stop tracking a key and queue its release while keyboard focus
@@ -950,6 +974,54 @@ mod tests {
             assert_eq!(held.codes(), codes.as_slice());
             assert_eq!(held.contains(code), codes.contains(&code));
         }
+    }
+
+    #[test]
+    fn text_filtering_keeps_newlines_and_tabs_only() {
+        let mut tracker = InputTracker::default();
+        assert!(tracker.queue_text('a'));
+        assert!(!tracker.queue_text('\u{1}'));
+        assert!(!tracker.queue_text('\u{7f}'));
+        assert!(tracker.queue_text('\r'));
+        assert!(tracker.queue_text('\n'));
+        assert!(tracker.queue_text('\t'));
+        assert!(tracker.queue_text('é'));
+        assert_eq!(
+            drained(&mut tracker),
+            [
+                InputEvent::Text('a'),
+                InputEvent::Text('\r'),
+                InputEvent::Text('\n'),
+                InputEvent::Text('\t'),
+                InputEvent::Text('é'),
+            ]
+        );
+    }
+
+    #[test]
+    fn text_evicts_motion_instead_of_dropping() {
+        let mut tracker = InputTracker::default();
+        assert!(tracker.queue(motion(1.)));
+        for i in 0..INPUT_QUEUE_CAPACITY - 1 {
+            assert!(tracker.queue(key(30 + i as u32)));
+        }
+        assert!(tracker.queue_text('x'));
+        let mut events = drained(&mut tracker);
+        assert_eq!(events.len(), INPUT_QUEUE_CAPACITY);
+        assert_eq!(events.pop(), Some(InputEvent::Text('x')));
+        assert!(!events.contains(&motion(1.)));
+    }
+
+    #[test]
+    fn excess_text_drops_without_resetting_a_full_queue() {
+        let mut queue = InputQueue::default();
+        for i in 0..INPUT_QUEUE_CAPACITY {
+            assert!(queue.push(key(30 + i as u32)));
+        }
+        assert!(!queue.push(InputEvent::Text('x')));
+        assert_eq!(queue.dropped(), 1);
+        assert_eq!(queue.pop(), Some(key(30)));
+        assert!(queue.push(InputEvent::Text('y')));
     }
 
     fn drained(tracker: &mut InputTracker) -> Vec<InputEvent> {

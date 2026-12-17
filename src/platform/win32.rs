@@ -6,10 +6,12 @@
 //! touch their own state, so nesting is safe.
 
 #[cfg(feature = "input")]
+use super::CursorShape;
+#[cfg(feature = "input")]
 use super::input::{InputEvent, InputTracker, PointerAxis, PointerButton};
 use super::{
-    Event, FramePacing, NOMINAL_FRAME_MS, check_window, frame_pacing, pixel_dimension, remaining,
-    wait_timeout_ms,
+    Event, FramePacing, NOMINAL_FRAME_MS, NativeHandle, check_window, frame_pacing,
+    pixel_dimension, remaining, wait_timeout_ms,
 };
 use crate::{DrawResult, Error};
 #[cfg(feature = "input")]
@@ -19,6 +21,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::{
     cell::Cell,
     ffi::CStr,
+    marker::PhantomData,
     ptr::{null, null_mut},
     sync::OnceLock,
     time::Instant,
@@ -36,6 +39,12 @@ const WM_QUIT: u32 = 0x0012;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_KEYUP: u32 = 0x0101;
+#[cfg(feature = "input")]
+const WM_CHAR: u32 = 0x0102;
+#[cfg(feature = "input")]
+const WM_SETCURSOR: u32 = 0x0020;
+#[cfg(feature = "input")]
+const HTCLIENT: u16 = 1;
 #[cfg(feature = "input")]
 const WM_SYSKEYDOWN: u32 = 0x0104;
 #[cfg(feature = "input")]
@@ -225,6 +234,8 @@ unsafe extern "system" {
     #[cfg(test)]
     fn GetThreadDpiAwarenessContext() -> isize;
     fn LoadCursorW(instance: Hinstance, name: *const u16) -> *mut std::ffi::c_void;
+    #[cfg(feature = "input")]
+    fn SetCursor(cursor: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
     #[cfg(test)]
     fn PostMessageW(hwnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> i32;
     #[cfg(all(test, feature = "input"))]
@@ -555,6 +566,10 @@ struct State {
     pointer_tracked: Cell<bool>,
     #[cfg(feature = "input")]
     input: RefCell<InputTracker>,
+    #[cfg(feature = "input")]
+    cursor: Cell<CursorShape>,
+    #[cfg(feature = "input")]
+    pending_surrogate: Cell<u16>,
 }
 
 impl State {
@@ -595,6 +610,54 @@ impl State {
         self.input.borrow_mut().release_key(code);
     }
 
+    /// Apply the stored cursor shape. Runs on the window thread,
+    /// from the message procedure or from `Connection::set_cursor`
+    /// between waits. A null cursor removes the pointer from the
+    /// screen, and handling `WM_SETCURSOR` stops the system from
+    /// restoring the class cursor over it.
+    fn apply_cursor(&self) {
+        let shape = self.cursor.get();
+        // SAFETY: LoadCursorW and SetCursor take documented values
+        // on this thread. A null return keeps the current cursor.
+        unsafe {
+            if shape == CursorShape::Hidden {
+                SetCursor(null_mut());
+            } else {
+                let cursor = LoadCursorW(
+                    null_mut(),
+                    usize::from(win32_cursor_id(shape)) as *const u16,
+                );
+                if !cursor.is_null() {
+                    SetCursor(cursor);
+                }
+            }
+        }
+    }
+
+    /// Queue one `WM_CHAR` code unit as committed text. Astral
+    /// scalars arrive as a surrogate pair across two messages, so
+    /// a high surrogate waits for the next unit. A lone surrogate
+    /// of either kind is dropped, never queued.
+    fn queue_wm_char(&self, unit: u16) {
+        if (0xD800..0xDC00).contains(&unit) {
+            self.pending_surrogate.set(unit);
+            return;
+        }
+        let high = self.pending_surrogate.replace(0);
+        let scalar = if high != 0 && (0xDC00..0xE000).contains(&unit) {
+            char::from_u32(
+                0x1_0000 + (((u32::from(high) - 0xD800) << 10) + u32::from(unit - 0xDC00)),
+            )
+        } else {
+            char::from_u32(u32::from(unit))
+        };
+        if let Some(text) = scalar
+            && self.input.borrow().keyboard_focused()
+        {
+            self.input.borrow_mut().queue_text(text);
+        }
+    }
+
     fn seed_focus(&self) {
         // A single queue snapshot avoids counting and then copying a set
         // that can change between calls. Skip aggregate modifiers and buttons.
@@ -613,6 +676,23 @@ impl State {
                 let scan = unsafe { MapVirtualKeyW(vk, 4) };
                 key_code(vk, scan & 0xff, scan >> 8 == 0xe0)
             }));
+    }
+}
+
+/// `MAKEINTRESOURCE` identifier of one shape's system cursor.
+/// `Hidden` never loads one and maps to zero.
+#[cfg(feature = "input")]
+fn win32_cursor_id(shape: CursorShape) -> u16 {
+    match shape {
+        CursorShape::Default => 32512,
+        CursorShape::Pointer => 32649,
+        CursorShape::Text => 32513,
+        CursorShape::Move => 32646,
+        CursorShape::ResizeEw => 32644,
+        CursorShape::ResizeNs => 32645,
+        CursorShape::ResizeNesw => 32643,
+        CursorShape::ResizeNwse => 32642,
+        CursorShape::Hidden => 0,
     }
 }
 
@@ -768,6 +848,19 @@ impl Connection {
     }
 
     connection_methods!();
+
+    pub fn native_handle(&self) -> NativeHandle<'_> {
+        NativeHandle::Win32 {
+            hwnd: self.hwnd,
+            _borrow: PhantomData,
+        }
+    }
+
+    #[cfg(feature = "input")]
+    pub fn set_cursor(&self, shape: CursorShape) {
+        self.state.cursor.set(shape);
+        self.state.apply_cursor();
+    }
 
     pub fn buffer_scale(&self) -> f32 {
         self.state.dpi.get() as f32 / 96.
@@ -1227,6 +1320,23 @@ unsafe extern "system" fn window_proc(
                 state.dirty.set(true);
                 0
             }
+            #[cfg(feature = "input")]
+            WM_SETCURSOR => {
+                // Only the client area takes the requested shape.
+                // Borders, caption and system menu keep the system
+                // cursors the default procedure provides.
+                if w_param as Hwnd == hwnd && (l_param & 0xffff) == usize::from(HTCLIENT) {
+                    state.apply_cursor();
+                    1
+                } else {
+                    DefWindowProcW(hwnd, msg, w_param, l_param)
+                }
+            }
+            #[cfg(feature = "input")]
+            WM_CHAR => {
+                state.queue_wm_char((w_param & 0xffff) as u16);
+                0
+            }
             WM_KEYDOWN => {
                 let vk = w_param as u32;
                 let repeat = l_param & (1 << 30) != 0;
@@ -1291,6 +1401,7 @@ unsafe extern "system" fn window_proc(
             }
             #[cfg(feature = "input")]
             WM_KILLFOCUS => {
+                state.pending_surrogate.set(0);
                 state.input.borrow_mut().lose_keyboard();
                 0
             }
@@ -1440,6 +1551,42 @@ mod tests {
         state.input.borrow_mut().seed_keyboard([]);
         drained(&state);
         state
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn wm_char_combines_surrogates_and_drops_lone_units() {
+        let state = focused_state();
+        state.queue_wm_char(0xd83d);
+        state.queue_wm_char(0xde00);
+        state.queue_wm_char(0x0001);
+        state.queue_wm_char('a' as u16);
+        state.queue_wm_char(0xd83d);
+        state.queue_wm_char('b' as u16);
+        state.queue_wm_char(0xde00);
+        assert_eq!(
+            drained(&state),
+            [
+                InputEvent::Text('😀'),
+                InputEvent::Text('a'),
+                InputEvent::Text('b'),
+            ]
+        );
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn cursor_resource_ids_match_winuser() {
+        use super::super::CursorShape;
+        assert_eq!(win32_cursor_id(CursorShape::Default), 32512);
+        assert_eq!(win32_cursor_id(CursorShape::Pointer), 32649);
+        assert_eq!(win32_cursor_id(CursorShape::Text), 32513);
+        assert_eq!(win32_cursor_id(CursorShape::Move), 32646);
+        assert_eq!(win32_cursor_id(CursorShape::ResizeEw), 32644);
+        assert_eq!(win32_cursor_id(CursorShape::ResizeNs), 32645);
+        assert_eq!(win32_cursor_id(CursorShape::ResizeNesw), 32643);
+        assert_eq!(win32_cursor_id(CursorShape::ResizeNwse), 32642);
+        assert_eq!(win32_cursor_id(CursorShape::Hidden), 0);
     }
 
     #[cfg(feature = "input")]

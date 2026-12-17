@@ -98,7 +98,8 @@ use crate::{DrawResult, Scene};
 #[cfg(feature = "input")]
 pub use input::{INPUT_QUEUE_CAPACITY, InputEvent, Key, PointerAxis, PointerButton};
 use std::{
-    ffi::CStr,
+    ffi::{CStr, c_void},
+    marker::PhantomData,
     time::{Duration, Instant},
 };
 use vulkan::Gpu;
@@ -297,6 +298,65 @@ pub enum Event {
     Close,
 }
 
+/// Borrowed native objects of the open window, for suites the core
+/// does not implement such as clipboard, drag and drop or a custom
+/// text input client. Get one from [`Window::native_handle`]. The
+/// pointers stay owned by the core for the whole `with_window`
+/// call and must never be destroyed, released or freed by the
+/// caller. Use them only on the thread that runs the `with_window`
+/// body, between `wait` calls, and destroy anything created from
+/// them before the body returns. The handle itself is neither
+/// `Send` nor `Sync`, so the type stops it from moving to another
+/// thread. The guide states the full contract under external OS
+/// integration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeHandle<'a> {
+    /// Wayland display and surface proxies on this connection.
+    #[cfg(target_os = "linux")]
+    Wayland {
+        /// The `wl_display` proxy. Bind further globals from a
+        /// registry obtained through it.
+        display: *mut c_void,
+        /// The window `wl_surface` proxy.
+        surface: *mut c_void,
+        _borrow: PhantomData<&'a std::rc::Rc<()>>,
+    },
+    /// The Win32 window handle.
+    #[cfg(target_os = "windows")]
+    Win32 {
+        /// The `HWND` of the window.
+        hwnd: *mut c_void,
+        _borrow: PhantomData<&'a std::rc::Rc<()>>,
+    },
+}
+
+/// Pointer shape requested through [`Window::set_cursor`]. The
+/// caller decides when each shape applies, usually from a hit test
+/// on pointer motion. The backends resolve the theme image.
+#[cfg(feature = "input")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CursorShape {
+    /// Platform default arrow.
+    #[default]
+    Default,
+    /// Pointing hand for links and buttons.
+    Pointer,
+    /// Text caret for editable text.
+    Text,
+    /// Move or drag grip.
+    Move,
+    /// Horizontal resize.
+    ResizeEw,
+    /// Vertical resize.
+    ResizeNs,
+    /// Diagonal resize along the north-east to south-west axis.
+    ResizeNesw,
+    /// Diagonal resize along the north-west to south-east axis.
+    ResizeNwse,
+    /// No pointer shown over the window.
+    Hidden,
+}
+
 /// Handle to the open window. Callers get it inside the `with_window`
 /// callback, and it stays valid only for that call.
 pub struct Window<'a>(&'a Connection);
@@ -327,6 +387,28 @@ impl Window<'_> {
     /// under the surface instead.
     pub fn buffer_scale(&self) -> f32 {
         self.0.buffer_scale()
+    }
+
+    /// Borrowed native objects of this window. The returned handle
+    /// borrows the window and cannot outlive the `with_window`
+    /// call. See [`NativeHandle`] for what the caller may and may
+    /// not do with the pointers.
+    pub fn native_handle(&self) -> NativeHandle<'_> {
+        self.0.native_handle()
+    }
+
+    /// Request a pointer shape over this window. The shape applies
+    /// at once on Windows. On Wayland it applies through the
+    /// cursor-shape protocol when the compositor offers it, using
+    /// the serial of the latest pointer enter event, and a request
+    /// made before any enter applies on the next one. Without that
+    /// protocol only [`CursorShape::Hidden`] applies, through
+    /// `wl_pointer.set_cursor` with no surface. Call it from
+    /// pointer motion hit tests so the shape follows the content
+    /// under the pointer.
+    #[cfg(feature = "input")]
+    pub fn set_cursor(&mut self, shape: CursorShape) {
+        self.0.set_cursor(shape);
     }
 
     /// Block until input, a configuration change, a requested
