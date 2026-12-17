@@ -50,7 +50,7 @@ The owner of `tools/budgets.json` is the Risco maintainers. Each field has a dif
 
 - Instructions and sizes. Raise `block_pct`, `attention_pct` or `min_delta` only with measurements from the failing pull request in the PR body. State the paired delta, what bought the cost, and why the cheaper design was rejected.
 - Allocations. Raise `max_calls` or `max_bytes` only when the new allocation is structural, and record which mode allocates and why warmup cannot absorb it.
-- Upload rows. The nine rows in the budget file must match `BUDGET_ROWS` in `src/platform/vulkan/frame/scale.rs`. Change both in the same PR, with the new byte counts derived from the journal logic, not only observed.
+- Upload rows. The nine rows in the budget file must match `BUDGET_ROWS` in `src/platform/vulkan/frame/scale.rs`. Change both in the same PR, with the new byte counts derived from the journal logic, not only observed. The gate checks the candidate against these declared values. It does not also require the values to stay equal to the base, so a deliberate upload change with an updated budget passes on the budget alone.
 - Pixel changes. A hash mismatch fails until `accepted_pixel_changes` carries one entry per affected mode with `fnv`, `cg_fnv` and a non-empty `reason`. Get the new hashes from a failing report. An entry without a reason never applies.
 
 A budget change merged without the matching justification in the PR body is a review failure, even when the check goes green. Tighten limits when the history shows room. A limit that flakes is a defect in the gate, and the fix is to widen that limit with evidence, never to retry until it passes.

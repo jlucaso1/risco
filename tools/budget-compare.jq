@@ -119,13 +119,10 @@ def num_row($metric; $kind; $base; $cand; $budget; $verdict):
             (if $c then "\($c.bytes_per_frame)/\($c.full_uploads_per_frame)/\($c.copy_writes_per_frame)" else null end);
             "\($want.bytes_per_frame)/\($want.full_uploads_per_frame)/\($want.copy_writes_per_frame)";
             (
-              if $c != null and $b != null
+              if $c != null
                 and $c.bytes_per_frame == $want.bytes_per_frame
                 and $c.full_uploads_per_frame == $want.full_uploads_per_frame
                 and $c.copy_writes_per_frame == $want.copy_writes_per_frame
-                and $c.bytes_per_frame == $b.bytes_per_frame
-                and $c.full_uploads_per_frame == $b.full_uploads_per_frame
-                and $c.copy_writes_per_frame == $b.copy_writes_per_frame
               then "ok" else "exceeded" end
             )
           )

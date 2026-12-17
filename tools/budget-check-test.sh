@@ -111,6 +111,11 @@ compare_case() {
 
 fixture equal 10000000 10000000 0123456789abcdef 0 300000 0 cand0000001
 compare_case equal 0 ok ok
+grep -Fq '| offscreen.many.hash | 0123456789abcdef | 0123456789abcdef |  |  | equal to base | ok |' \
+    "$scratch/out-equal/report.md" || bad "hash row columns shifted in report.md"
+grep -Fq '| offscreen.many.alloc_calls | 0 | 0 | 0 |  | ≤ 0 calls | ok |' \
+    "$scratch/out-equal/report.md" || bad "allocation row columns shifted in report.md"
+ok "report preserves empty delta and change columns"
 
 fixture instr5 10000000 10500000 0123456789abcdef 0 300000 0 cand0000002
 compare_case instr5 1 exceeded instructions
@@ -142,6 +147,13 @@ compare_case size3 1 exceeded size
 
 fixture up288 10000000 10000000 0123456789abcdef 0 300000 288 cand0000007
 compare_case up288 1 exceeded upload
+
+# The same upload change passes when the budget file declares the new
+# values in the same change. The candidate is judged against the
+# declared budget, not against equality with the base upload rows.
+jq '.upload_rows |= map(.bytes_per_frame += 288)' \
+    "$root/tools/budgets.json" >"$scratch/budgets-upload288.json"
+compare_case up288 0 ok ok "$scratch/budgets-upload288.json"
 
 # History: append, dedupe, drift, render, badge.
 history="$scratch/history.jsonl"
@@ -187,6 +199,18 @@ ok "badge turns red past the drift limit"
 grep -q 'Budget history' "$scratch/history.md" || bad "rendered history missing title"
 grep -q 'cand00000' "$scratch/history.md" || bad "rendered history missing commit"
 ok "rendered history table contains recorded commits"
+
+# A relative --out resolves against the caller directory, even
+# though build steps later change into the scratch tree.
+mkdir -p "$scratch/relcwd"
+set +e
+(cd "$scratch/relcwd" && "$root/tools/budget-check.sh" \
+    --compare-only "$scratch/equal.json" --out rel-out >stdout.txt 2>&1)
+rel_code=$?
+set -e
+[[ $rel_code == 0 && -f $scratch/relcwd/rel-out/report.md ]] ||
+    bad "relative --out failed: $(cat "$scratch/relcwd/stdout.txt")"
+ok "relative --out resolves against the caller directory"
 
 # Malformed measurements must not pass as ok.
 printf '{"base_commit":"x"}\n' >"$scratch/broken.json"

@@ -35,6 +35,9 @@ done
 
 [[ -n $out_dir ]] || out_dir="$root/target/budgets"
 mkdir -p "$out_dir"
+# Build and benchmark steps redirect into this directory after
+# changing into the scratch tree, so resolve it before any cd.
+out_dir=$(cd "$out_dir" && pwd)
 
 die() { echo "budget-check: $*" >&2; exit 2; }
 
@@ -57,17 +60,10 @@ render_md() {
         echo
         echo "| Metric | Base | Candidate | Delta | Change | Budget | Verdict |"
         echo "|---|---|---|---|---|---|---|"
-        jq -r '.rows[] | [
-            .metric,
-            (.base | if . == null then "" else tostring end),
-            (.candidate | if . == null then "" else tostring end),
-            (.delta | if . == null then "" else tostring end),
-            (.pct | if . == null then "" else (tostring + "%") end),
-            .budget,
-            .verdict
-        ] | @tsv' "$report" | while IFS=$'\t' read -r a b c d e f g; do
-            echo "| $a | $b | $c | $d | $e | $f | $g |"
-        done
+        # Build each line in jq. Bash IFS collapses consecutive tabs,
+        # which would shift empty delta and pct fields into the wrong
+        # columns on hash, upload and zero-baseline allocation rows.
+        jq -r '.rows[] | "| \(.metric) | \(.base | if . == null then "" else tostring end) | \(.candidate | if . == null then "" else tostring end) | \(.delta | if . == null then "" else tostring end) | \(.pct | if . == null then "" else "\(.)%" end) | \(.budget) | \(.verdict) |"' "$report"
     } >"$outfile"
 }
 
