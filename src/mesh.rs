@@ -1,8 +1,8 @@
 //! Opt-in 3D object transforms and checked indexed meshes.
 
-use crate::{DrawResult, Error, Vertex};
+use crate::{DrawResult, Error, Vertex, try_vec_from_slice};
 #[cfg(any(feature = "window", test))]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
 /// A 4 by 4 affine transform stored in column-major order.
 /// Points transform as `M * p`. The `*` operator applies the right
@@ -232,9 +232,7 @@ static NEXT_MESH: AtomicU64 = AtomicU64::new(1);
 /// counter, so ids can never repeat or become zero.
 #[cfg(any(feature = "window", test))]
 fn next_mesh_id(counter: &AtomicU64) -> DrawResult<u64> {
-    counter
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .map_err(|_| Error::CapacityOverflow)
+    crate::mint_id(counter)
 }
 
 /// A reusable indexed mesh. Vertices are packed [`Vertex`] values and
@@ -276,16 +274,8 @@ impl Mesh {
         }
         #[cfg(any(feature = "window", test))]
         let id = next_mesh_id(&NEXT_MESH)?;
-        let mut owned_vertices = Vec::new();
-        owned_vertices
-            .try_reserve_exact(vertices.len())
-            .map_err(|_| Error::OutOfMemory)?;
-        owned_vertices.extend_from_slice(vertices);
-        let mut owned_indices = Vec::new();
-        owned_indices
-            .try_reserve_exact(indices.len())
-            .map_err(|_| Error::OutOfMemory)?;
-        owned_indices.extend_from_slice(indices);
+        let owned_vertices = try_vec_from_slice(vertices)?;
+        let owned_indices = try_vec_from_slice(indices)?;
         Ok(Self {
             #[cfg(any(feature = "window", test))]
             id,
@@ -321,6 +311,7 @@ impl Mesh {
 mod tests {
     use super::*;
     use crate::{Batch, Camera, Offscreen, Vertex};
+    use std::sync::atomic::Ordering;
 
     fn close(a: [f32; 3], b: [f32; 3]) {
         for (x, y) in a.iter().zip(b) {

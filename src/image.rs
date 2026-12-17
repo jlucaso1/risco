@@ -1,6 +1,6 @@
-use crate::{DrawResult, Error};
+use crate::{DrawResult, Error, checked_rgba_bytes, try_vec_from_slice};
 #[cfg(feature = "textures")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
 // Identity and edit tracking exist only for GPU uploads. With the
 // `image` feature alone an `Image` is plain pixel ownership: no id, no
@@ -13,11 +13,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(feature = "textures")]
 pub(crate) fn next_id() -> DrawResult<u64> {
-    NEXT_ID
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .ok()
-        .filter(|&n| n != 0)
-        .ok_or(Error::CapacityOverflow)
+    crate::mint_id(&NEXT_ID)
 }
 
 /// A rectangle in texels inside an [`Image`]. The first row is the top row.
@@ -146,12 +142,7 @@ impl Image {
     /// into a caller supplied buffer first.
     pub fn new(width: u32, height: u32, pixels: &[u8]) -> DrawResult<Self> {
         Self::validate_len(width, height, pixels.len())?;
-        let mut owned = Vec::new();
-        owned
-            .try_reserve_exact(pixels.len())
-            .map_err(|_| Error::OutOfMemory)?;
-        owned.extend_from_slice(pixels);
-        Self::from_validated(width, height, owned)
+        Self::from_validated(width, height, try_vec_from_slice(pixels)?)
     }
 
     /// Adopt packed straight RGBA bytes with the first row at the top.
@@ -172,10 +163,7 @@ impl Image {
     }
 
     fn validate_len(width: u32, height: u32, len: usize) -> DrawResult {
-        let bytes = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|n| n.checked_mul(4));
-        if len == 0 || bytes != Some(len) {
+        if len == 0 || checked_rgba_bytes(width, height) != Some(len) {
             return Err(Error::InvalidImage);
         }
         Ok(())
@@ -265,18 +253,24 @@ impl Image {
     /// also records the edited rectangle once, so the next texture
     /// update uploads only that rectangle when the texture's history
     /// still proves it current.
+    fn with_rows(&mut self, rect: ImageRect, mut f: impl FnMut(usize, &mut [u8])) {
+        let row_bytes = rect.width as usize * 4;
+        let stride = self.width as usize * 4;
+        for row in 0..rect.height as usize {
+            let start = (rect.y as usize + row) * stride + rect.x as usize * 4;
+            f(row, &mut self.pixels[start..start + row_bytes]);
+        }
+    }
+
     pub fn write_rect(&mut self, rect: ImageRect, pixels: &[u8]) -> DrawResult {
         let bytes = self.validate_rect(rect)?;
         if bytes != pixels.len() {
             return Err(Error::InvalidImage);
         }
         let row_bytes = rect.width as usize * 4;
-        let stride = self.width as usize * 4;
-        for row in 0..rect.height as usize {
-            let dst = (rect.y as usize + row) * stride + rect.x as usize * 4;
-            let src = row * row_bytes;
-            self.pixels[dst..dst + row_bytes].copy_from_slice(&pixels[src..src + row_bytes]);
-        }
+        self.with_rows(rect, |row, dst| {
+            dst.copy_from_slice(&pixels[row * row_bytes..(row + 1) * row_bytes]);
+        });
         self.mark(rect);
         Ok(())
     }
@@ -290,12 +284,7 @@ impl Image {
     pub fn edit_rect(&mut self, rect: ImageRect, mut edit: impl FnMut(&mut [u8])) -> DrawResult {
         self.validate_rect(rect)?;
         self.mark(rect);
-        let row_bytes = rect.width as usize * 4;
-        let stride = self.width as usize * 4;
-        for row in 0..rect.height as usize {
-            let start = (rect.y as usize + row) * stride + rect.x as usize * 4;
-            edit(&mut self.pixels[start..start + row_bytes]);
-        }
+        self.with_rows(rect, |_, row| edit(row));
         Ok(())
     }
 

@@ -276,6 +276,36 @@ pub struct Batch {
     tracked: u32,
 }
 
+pub(crate) fn reserve_exact<T>(values: &mut Vec<T>, count: usize) -> DrawResult {
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| Error::OutOfMemory)
+}
+
+#[cfg(any(feature = "image", feature = "mesh3d"))]
+pub(crate) fn try_vec_from_slice<T: Copy>(source: &[T]) -> DrawResult<Vec<T>> {
+    let mut values = Vec::new();
+    reserve_exact(&mut values, source.len())?;
+    values.extend_from_slice(source);
+    Ok(values)
+}
+
+pub(crate) fn checked_rgba_bytes(width: u32, height: u32) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+}
+
+#[cfg(any(feature = "mesh3d", feature = "textures"))]
+pub(crate) fn mint_id(counter: &std::sync::atomic::AtomicU64) -> DrawResult<u64> {
+    use std::sync::atomic::Ordering;
+    counter
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .ok()
+        .filter(|&n| n != 0)
+        .ok_or(Error::CapacityOverflow)
+}
+
 #[cold]
 fn grow_vertices<T>(vertices: &mut Vec<T>, additional: usize) -> DrawResult {
     let len = vertices.len();
@@ -294,9 +324,7 @@ fn grow_vertices<T>(vertices: &mut Vec<T>, additional: usize) -> DrawResult {
             .ok_or(Error::CapacityOverflow)?
             .min((capacity * 2).max(required))
     };
-    vertices
-        .try_reserve_exact(target.min(u32::MAX as usize) - len)
-        .map_err(|_| Error::OutOfMemory)
+    reserve_exact(vertices, target.min(u32::MAX as usize) - len)
 }
 
 impl Batch {
@@ -454,9 +482,8 @@ impl Batch {
             return Ok(());
         }
         if hoist && self.scratch.len() < vertices.len() {
-            self.scratch
-                .try_reserve_exact(vertices.len() - self.scratch.len())
-                .map_err(|_| Error::OutOfMemory)?;
+            let additional = vertices.len() - self.scratch.len();
+            reserve_exact(&mut self.scratch, additional)?;
         }
         if additional > self.vertices.capacity() - self.vertices.len() {
             grow_vertices(&mut self.vertices, additional)?;

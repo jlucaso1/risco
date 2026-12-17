@@ -1,6 +1,6 @@
 #![deny(missing_docs)]
 
-use crate::{DrawResult, Error, Rect, Size, Texture, TexturedBatch};
+use crate::{DrawResult, Error, Rect, Size, Texture, TexturedBatch, reserve_exact};
 use std::{
     cell::{Cell, OnceCell},
     iter::Peekable,
@@ -42,12 +42,6 @@ fn alloc_kern_cache() -> Option<Box<[Cell<KernSlot>]>> {
         })
     });
     Some(slots.into_boxed_slice())
-}
-
-fn reserve_exact<T>(values: &mut Vec<T>, count: usize) -> DrawResult {
-    values
-        .try_reserve_exact(count)
-        .map_err(|_| Error::OutOfMemory)
 }
 
 #[derive(Clone, Copy)]
@@ -272,34 +266,6 @@ impl VectorFont {
         // zero, so filtering at a glyph edge samples no coverage from
         // outside the glyph.
         pixels.resize(texels, 0);
-        for (glyph, &(cell_x, cell_y)) in staged.iter().zip(positions.iter()) {
-            if glyph.width == 0 {
-                continue;
-            }
-            let width = glyph.width as usize;
-            for row in 0..glyph.height as usize {
-                let dst_row = (cell_y + GLYPH_MARGIN) as usize + row;
-                let dst_col = (cell_x + GLYPH_MARGIN) as usize;
-                let start = dst_row
-                    .checked_mul(atlas_width as usize)
-                    .and_then(|skip| skip.checked_add(dst_col))
-                    .ok_or(Error::InvalidFont)?;
-                let gray = glyph
-                    .gray
-                    .get(row * width..row * width + width)
-                    .ok_or(Error::InvalidFont)?;
-                let dst = pixels
-                    .get_mut(start..start + width)
-                    .ok_or(Error::InvalidFont)?;
-                dst.copy_from_slice(gray);
-            }
-        }
-        let coverage = FontCoverage {
-            width: atlas_width,
-            height: atlas_height,
-            pixels: pixels.into_boxed_slice(),
-        };
-
         let mut glyphs: Vec<GlyphRecord> = Vec::new();
         reserve_exact(&mut glyphs, staged.len())?;
         for (glyph, &(cell_x, cell_y)) in staged.iter().zip(positions.iter()) {
@@ -326,7 +292,32 @@ impl VectorFont {
                 cell_width,
                 cell_height,
             });
+            if glyph.width == 0 {
+                continue;
+            }
+            let width = glyph.width as usize;
+            for row in 0..glyph.height as usize {
+                let dst_row = (cell_y + GLYPH_MARGIN) as usize + row;
+                let dst_col = (cell_x + GLYPH_MARGIN) as usize;
+                let start = dst_row
+                    .checked_mul(atlas_width as usize)
+                    .and_then(|skip| skip.checked_add(dst_col))
+                    .ok_or(Error::InvalidFont)?;
+                let gray = glyph
+                    .gray
+                    .get(row * width..row * width + width)
+                    .ok_or(Error::InvalidFont)?;
+                let dst = pixels
+                    .get_mut(start..start + width)
+                    .ok_or(Error::InvalidFont)?;
+                dst.copy_from_slice(gray);
+            }
         }
+        let coverage = FontCoverage {
+            width: atlas_width,
+            height: atlas_height,
+            pixels: pixels.into_boxed_slice(),
+        };
 
         let mut ascii_index = [-1i16; 128];
         for (index, glyph) in glyphs.iter().enumerate() {
