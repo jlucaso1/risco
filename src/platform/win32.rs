@@ -1153,6 +1153,9 @@ impl Connection {
                     bottom: bounds[3],
                 };
                 SetWindowPlacement(self.hwnd, &placement);
+                // No SWP_NOZORDER here. That flag would make
+                // Windows ignore the HWND_NOTOPMOST insert-after
+                // and keep the fullscreen topmost state alive.
                 SetWindowPos(
                     self.hwnd,
                     (-2isize) as Hwnd,
@@ -1160,7 +1163,7 @@ impl Connection {
                     0,
                     0,
                     0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
                 );
             }
         }

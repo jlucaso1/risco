@@ -1944,18 +1944,14 @@ impl Connection {
         unsafe {
             wl_proxy_marshal_flags(s.top.get(), 8, null(), version, 0, minimum[0], minimum[1]);
             wl_proxy_marshal_flags(s.top.get(), 7, null(), version, 0, maximum[0], maximum[1]);
-            // Bounds apply on the next commit. Commit now with
-            // no attach change, so an idle window that goes back
-            // to wait applies them instead of holding the old
-            // constraints until an unrelated frame presents.
-            wl_proxy_marshal_flags(
-                self.surface,
-                6,
-                null(),
-                s.compositor_version.get().max(1),
-                0,
-            );
         }
+        // Bounds apply on the next commit. Scheduling a redraw
+        // makes the next presented frame carry them, so even an
+        // idle window applies the new constraints right away. A
+        // bare commit here would be wrong after a size-changing
+        // configure that no frame has answered yet, because it
+        // would ack that configure with the old buffer.
+        s.dirty.set(true);
         Ok(())
     }
 
