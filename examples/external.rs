@@ -324,14 +324,30 @@ mod wayland {
                 types: OFFER_TYPES.as_ptr().cast(),
                 ..msg(c"data_offer", c"n")
             },
-            msg(c"enter", c"uoffo"),
+            Message {
+                types: ENTER_TYPES.as_ptr().cast(),
+                ..msg(c"enter", c"uoffo")
+            },
             msg(c"leave", c""),
             msg(c"motion", c"uff"),
             msg(c"drop", c""),
-            msg(c"selection", c"o"),
+            Message {
+                types: SELECTION_TYPES.as_ptr().cast(),
+                ..msg(c"selection", c"?o")
+            },
         ],
     );
     static DEVICE_TYPES: [&Interface; 2] = [&DEVICE, unsafe { &wl_seat_interface }];
+    // The enter event carries objects at argument positions 1 and
+    // 4, and libwayland indexes this table by argument position.
+    static ENTER_TYPES: [&Interface; 5] = [
+        &DEVICE,
+        unsafe { &wl_surface_interface },
+        &DEVICE,
+        &DEVICE,
+        &OFFER,
+    ];
+    static SELECTION_TYPES: [&Interface; 1] = [&OFFER];
     static MANAGER: Interface = interface(
         c"wl_data_device_manager",
         &[
@@ -373,6 +389,7 @@ mod wayland {
     #[link(name = "wayland-client")]
     unsafe extern "C" {
         static wl_registry_interface: Interface;
+        static wl_surface_interface: Interface;
         static wl_seat_interface: Interface;
         static wl_keyboard_interface: Interface;
         static wl_pointer_interface: Interface;
@@ -421,7 +438,6 @@ mod wayland {
         serial: u32,
         paste_mime: Option<String>,
         payload: String,
-        pending_write: Option<(i32, usize)>,
     }
 
     /// Clipboard state lives behind a `RefCell` because paste
@@ -447,7 +463,6 @@ mod wayland {
                 serial: 0,
                 paste_mime: None,
                 payload: String::new(),
-                pending_write: None,
             }));
             let this = Self { inner };
             let data = this.data();
@@ -557,13 +572,11 @@ mod wayland {
             String::from_utf8(text).ok()
         }
 
-        /// Read one paste reply while flushing any partial write
-        /// of our own payload. A paste of our own selection larger
-        /// than the pipe fills the pipe during the roundtrip, so
-        /// the send handler writes only what fits and stores the
-        /// rest here. Draining the read end and writing the rest
-        /// alternate until the owner closes its end, with a one
-        /// second idle gap as the bound for a silent owner.
+        /// Read one paste reply. The owner closes its end after
+        /// sending, as the protocol requires. Our own remainder, if
+        /// any, streams from the writer thread the send handler
+        /// spawned. A one second idle gap bounds a silent owner so
+        /// the window thread cannot hang here.
         fn read_paste_pipe(&self, fd: i32) -> Vec<u8> {
             let mut bytes = Vec::new();
             // SAFETY: fcntl reads and sets this descriptor's flags.
@@ -576,27 +589,6 @@ mod wayland {
             let mut eof = false;
             let mut idle_polls = 0u32;
             while !eof {
-                let mut progressed = false;
-                {
-                    let mut inner = self.inner.borrow_mut();
-                    if let Some((write_fd, offset)) = inner.pending_write {
-                        let left = &inner.payload[offset..];
-                        // SAFETY: write_fd is the open send end and
-                        // left is the unwritten payload suffix.
-                        let written = unsafe { write(write_fd, left.as_ptr().cast(), left.len()) };
-                        if written > 0 {
-                            progressed = true;
-                            let next = offset + written as usize;
-                            if next >= inner.payload.len() {
-                                // SAFETY: write_fd closes exactly once here.
-                                unsafe { close(write_fd) };
-                                inner.pending_write = None;
-                            } else if let Some(pending) = &mut inner.pending_write {
-                                pending.1 = next;
-                            }
-                        }
-                    }
-                }
                 let mut pfd = PollFd {
                     fd,
                     events: POLLIN,
@@ -604,6 +596,7 @@ mod wayland {
                 };
                 // SAFETY: pfd is owned storage the kernel fills.
                 let ready = unsafe { poll(&mut pfd, 1, 10) };
+                let mut progressed = false;
                 if ready > 0 && pfd.revents & POLLIN != 0 {
                     loop {
                         let mut chunk = [0u8; 256];
@@ -622,10 +615,6 @@ mod wayland {
                         }
                     }
                 }
-                let pending = self.inner.borrow().pending_write.is_some();
-                if eof && !pending {
-                    break;
-                }
                 if progressed {
                     idle_polls = 0;
                 } else {
@@ -635,19 +624,11 @@ mod wayland {
                     }
                 }
             }
-            if let Some((write_fd, _)) = self.inner.borrow_mut().pending_write.take() {
-                // SAFETY: write_fd is still open on this exit path.
-                unsafe { close(write_fd) };
-            }
             bytes
         }
 
         pub fn destroy_all(&self) {
             let mut inner = self.inner.borrow_mut();
-            if let Some((write_fd, _)) = inner.pending_write.take() {
-                // SAFETY: write_fd is still open on this path.
-                unsafe { close(write_fd) };
-            }
             let proxies = [
                 std::mem::replace(&mut inner.source, null_mut()),
                 std::mem::replace(&mut inner.offer, null_mut()),
@@ -848,7 +829,6 @@ mod wayland {
                         // A payload larger than the pipe would
                         // deadlock against a paste that waits for
                         // this dispatch to return before draining.
-                        // The rest stays pending for the paste loop.
                         let fd = (*args.add(1)).fd;
                         let flags = fcntl(fd, F_GETFL);
                         if flags >= 0 {
@@ -859,12 +839,34 @@ mod wayland {
                             let left = &clip.payload.as_bytes()[offset..];
                             if left.is_empty() {
                                 close(fd);
-                                clip.pending_write = None;
                                 break;
                             }
                             let written = write(fd, left.as_ptr().cast(), left.len());
                             if written <= 0 {
-                                clip.pending_write = Some((fd, offset));
+                                // The pipe is full. A writer thread
+                                // owns the remainder and this
+                                // descriptor from here, for our own
+                                // paste and for other applications
+                                // alike, while dispatch returns and
+                                // the read side drains.
+                                let rest = clip.payload.as_bytes()[offset..].to_vec();
+                                let spawned = std::thread::Builder::new()
+                                    .name("clipboard-writer".into())
+                                    .spawn(move || {
+                                        let mut left = rest.as_slice();
+                                        while !left.is_empty() {
+                                            let done = write(fd, left.as_ptr().cast(), left.len());
+                                            if done <= 0 {
+                                                break;
+                                            }
+                                            left = &left[done as usize..];
+                                        }
+                                        close(fd);
+                                    })
+                                    .is_ok();
+                                if !spawned {
+                                    close(fd);
+                                }
                                 break;
                             }
                             offset += written as usize;
