@@ -136,26 +136,14 @@ fn arc_segments(radius: f64, sweep: f64, minimum: usize, maximum: usize) -> usiz
     clamp_count((sweep / step).ceil(), minimum, maximum)
 }
 
-fn circle_segments(radius: f64) -> usize {
-    arc_segments(radius, TAU, 8, MAX_CIRCLE_SEGMENTS)
-}
-
-fn corner_segments(radius: f64) -> usize {
-    arc_segments(radius, PI / 2., 1, MAX_CORNER_SEGMENTS)
-}
-
-fn cap_segments(width: f64) -> usize {
-    arc_segments(width / 2. + HALF_FEATHER, PI, 4, MAX_CAP_SEGMENTS)
-}
-
 fn checked_triangles(count: usize, each: usize) -> DrawResult<usize> {
     count.checked_mul(each).ok_or(Error::CapacityOverflow)
 }
 
 fn stroke_plan(segments: usize, width: f64, dot_only: bool) -> DrawResult<(usize, usize, usize)> {
-    let caps = cap_segments(width);
+    let caps = arc_segments(width / 2. + HALF_FEATHER, PI, 4, MAX_CAP_SEGMENTS);
     if dot_only {
-        let dot = circle_segments(width / 2.);
+        let dot = arc_segments(width / 2., TAU, 8, MAX_CIRCLE_SEGMENTS);
         return Ok((checked_triangles(dot, 3)?, caps, dot));
     }
     let strip = checked_triangles(segments, 6)?;
@@ -696,7 +684,7 @@ impl Canvas<'_> {
         }
         let radius = f64::from(radius);
         check_representable(centre, radius + HALF_FEATHER)?;
-        let segments = circle_segments(radius);
+        let segments = arc_segments(radius, TAU, 8, MAX_CIRCLE_SEGMENTS);
         let triangles = checked_triangles(segments, 3)?;
         append_shape(self.batch, triangles, |batch| {
             emit_filled_circle(batch, centre, radius, color, segments)
@@ -726,7 +714,7 @@ impl Canvas<'_> {
         let clamped = f64::from(radius)
             .min(f64::from(rect.size.width) / 2.)
             .min(f64::from(rect.size.height) / 2.);
-        let segments = corner_segments(clamped);
+        let segments = arc_segments(clamped, PI / 2., 1, MAX_CORNER_SEGMENTS);
         let points = segments
             .checked_add(1)
             .and_then(|count| count.checked_mul(4))
