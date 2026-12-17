@@ -114,7 +114,7 @@ pub(crate) enum UploadPlan {
 /// The `image` feature alone is CPU-only pixel ownership: import packed
 /// RGBA bytes, edit a rectangle, and hand [`Image::pixels`] to another
 /// module, with no window, GPU or native library involved. The
-/// `textures` feature additionally tracks edits, so a renderer holding
+/// `textures` feature also tracks edits, so a renderer holding
 /// a texture of this image uploads the new pixels once per edit batch
 /// and several textures of one image catch up independently.
 pub struct Image {
