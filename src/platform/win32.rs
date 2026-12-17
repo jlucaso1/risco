@@ -536,6 +536,7 @@ const fn key_code(vk: u32, scan: u32, extended: bool) -> Option<u32> {
     })
 }
 
+#[derive(Default)]
 struct State {
     #[cfg(feature = "wake")]
     wake: super::wake::Wake,
@@ -553,29 +554,6 @@ struct State {
     pointer_tracked: Cell<bool>,
     #[cfg(feature = "input")]
     input: RefCell<InputTracker>,
-}
-
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            #[cfg(feature = "wake")]
-            wake: super::wake::Wake::default(),
-            logical: Cell::new([0, 0]),
-            pixels: Cell::new([0, 0]),
-            #[cfg(test)]
-            size_serial: Cell::new(0),
-            dpi: Cell::new(96),
-            dirty: Cell::new(true),
-            close: Cell::new(false),
-            space: Cell::new(false),
-            frame_pending: Cell::new(false),
-            frame_deadline: Cell::new(0),
-            #[cfg(feature = "input")]
-            pointer_tracked: Cell::new(false),
-            #[cfg(feature = "input")]
-            input: RefCell::new(InputTracker::default()),
-        }
-    }
 }
 
 impl State {
@@ -698,6 +676,10 @@ impl Connection {
         let state = Box::new(State::default());
         state.logical.set([i32::from(w), i32::from(h)]);
         state.pixels.set([i32::from(w), i32::from(h)]);
+        // The derived Default leaves these at zero. The real DPI
+        // from the window replaces 96 further below.
+        state.dpi.set(96);
+        state.dirty.set(true);
         // SAFETY: All pointers are valid for the call. The state pointer
         // passed as create params is heap stable in its Box, and the
         // window proc only dereferences it after WM_NCCREATE stores it.
