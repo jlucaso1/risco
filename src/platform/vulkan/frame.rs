@@ -8,6 +8,8 @@ use super::{
 };
 #[cfg(feature = "textures")]
 use crate::TexturedVertex;
+#[cfg(test)]
+use crate::platform::checks::profile::Phase;
 use crate::{Batch, Color, Composition, Error, Layer, Vertex};
 use std::{mem::MaybeUninit, num::NonZeroUsize, ptr::null};
 
@@ -647,26 +649,8 @@ pub(super) struct Frame<const N: usize> {
     pub fence: vk::Fence,
     color: vk::ImageView,
     framebuffer: vk::Framebuffer,
-    upload: Buffer,
+    buffers: FrameBuffers<N>,
     recorded: Option<DrawKey<N>>,
-    uploaded: [Upload; N],
-    // Retained-opacity verdicts keyed by batch retain stamp, one per
-    // layer slot. Bounded by the layer count, like the upload slots.
-    opacity: [Option<(NonZeroUsize, u32, u32, bool)>; N],
-    #[cfg(feature = "mesh3d")]
-    mesh_upload: Buffer,
-    #[cfg(feature = "mesh3d")]
-    mesh_index: Buffer,
-    #[cfg(feature = "mesh3d")]
-    mesh_slots: [MeshSlot; N],
-    #[cfg(feature = "mesh3d")]
-    instance_upload: Buffer,
-    #[cfg(feature = "textures")]
-    tex_upload: Buffer,
-    #[cfg(feature = "textures")]
-    tex_uploaded: [TexSlot; N],
-    #[cfg(test)]
-    pub readback: Buffer,
     #[cfg(test)]
     image: vk::Image,
     #[cfg(test)]
@@ -675,34 +659,12 @@ pub(super) struct Frame<const N: usize> {
 
 impl<const N: usize> Frame<N> {
     pub fn take_buffers(&mut self) -> FrameBuffers<N> {
-        FrameBuffers {
-            upload: std::mem::take(&mut self.upload),
-            uploaded: std::mem::replace(
-                &mut self.uploaded,
-                std::array::from_fn(|_| Upload::default()),
-            ),
-            opacity: std::mem::replace(&mut self.opacity, [None; N]),
-            #[cfg(feature = "mesh3d")]
-            mesh_upload: std::mem::take(&mut self.mesh_upload),
-            #[cfg(feature = "mesh3d")]
-            mesh_index: std::mem::take(&mut self.mesh_index),
-            #[cfg(feature = "mesh3d")]
-            mesh_slots: std::mem::replace(
-                &mut self.mesh_slots,
-                std::array::from_fn(|_| MeshSlot::default()),
-            ),
-            #[cfg(feature = "mesh3d")]
-            instance_upload: std::mem::take(&mut self.instance_upload),
-            #[cfg(feature = "textures")]
-            tex_upload: std::mem::take(&mut self.tex_upload),
-            #[cfg(feature = "textures")]
-            tex_uploaded: std::mem::replace(
-                &mut self.tex_uploaded,
-                std::array::from_fn(|_| TexSlot::default()),
-            ),
-            #[cfg(test)]
-            readback: std::mem::take(&mut self.readback),
-        }
+        std::mem::take(&mut self.buffers)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn readback(&self) -> &Buffer {
+        &self.buffers.readback
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -725,24 +687,8 @@ impl<const N: usize> Frame<N> {
             fence: Default::default(),
             color: Default::default(),
             framebuffer: Default::default(),
-            upload: buffers.upload,
+            buffers,
             recorded: None,
-            uploaded: buffers.uploaded,
-            opacity: buffers.opacity,
-            #[cfg(feature = "mesh3d")]
-            mesh_upload: buffers.mesh_upload,
-            #[cfg(feature = "mesh3d")]
-            mesh_index: buffers.mesh_index,
-            #[cfg(feature = "mesh3d")]
-            mesh_slots: buffers.mesh_slots,
-            #[cfg(feature = "mesh3d")]
-            instance_upload: buffers.instance_upload,
-            #[cfg(feature = "textures")]
-            tex_upload: buffers.tex_upload,
-            #[cfg(feature = "textures")]
-            tex_uploaded: buffers.tex_uploaded,
-            #[cfg(test)]
-            readback: buffers.readback,
             #[cfg(test)]
             image,
             #[cfg(test)]
@@ -780,7 +726,7 @@ impl<const N: usize> Frame<N> {
         }
         #[cfg(test)]
         {
-            frame.readback = Buffer::new(
+            frame.buffers.readback = Buffer::new(
                 ctx,
                 extent.width as usize * extent.height as usize * 4,
                 vk::BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -838,21 +784,31 @@ impl<const N: usize> Frame<N> {
                     })
                 })?;
         if total_vertices == 0 {
-            self.mesh_slots = std::array::from_fn(|_| MeshSlot::default());
+            self.buffers.mesh_slots = std::array::from_fn(|_| MeshSlot::default());
         } else {
             let vertex_bytes = total_vertices
                 .checked_mul(size_of::<Vertex>())
                 .ok_or(Error::CapacityOverflow)?;
-            if grow(&mut self.mesh_upload, ctx, vertex_bytes, BufferKind::Vertex)? {
+            if grow(
+                &mut self.buffers.mesh_upload,
+                ctx,
+                vertex_bytes,
+                BufferKind::Vertex,
+            )? {
                 self.recorded = None;
-                self.mesh_slots = std::array::from_fn(|_| MeshSlot::default());
+                self.buffers.mesh_slots = std::array::from_fn(|_| MeshSlot::default());
             }
             let index_bytes = total_indices
                 .checked_mul(size_of::<u32>())
                 .ok_or(Error::CapacityOverflow)?;
-            if grow(&mut self.mesh_index, ctx, index_bytes, BufferKind::Index)? {
+            if grow(
+                &mut self.buffers.mesh_index,
+                ctx,
+                index_bytes,
+                BufferKind::Index,
+            )? {
                 self.recorded = None;
-                self.mesh_slots = std::array::from_fn(|_| MeshSlot::default());
+                self.buffers.mesh_slots = std::array::from_fn(|_| MeshSlot::default());
             }
             // SAFETY: The fence completed in prepare's wait(). Buffer
             // capacities cover both totals and the mappings are
@@ -861,18 +817,18 @@ impl<const N: usize> Frame<N> {
             // still holds the same bytes at the same offset.
             let vertex_dst = unsafe {
                 std::slice::from_raw_parts_mut(
-                    self.mesh_upload.data.cast::<MaybeUninit<Vertex>>(),
+                    self.buffers.mesh_upload.data.cast::<MaybeUninit<Vertex>>(),
                     total_vertices,
                 )
             };
             let index_dst = unsafe {
                 std::slice::from_raw_parts_mut(
-                    self.mesh_index.data.cast::<MaybeUninit<u32>>(),
+                    self.buffers.mesh_index.data.cast::<MaybeUninit<u32>>(),
                     total_indices,
                 )
             };
             let (mut voff, mut ioff) = (0usize, 0usize);
-            for (slot, layer) in self.mesh_slots.iter_mut().zip(scene.layers.iter()) {
+            for (slot, layer) in self.buffers.mesh_slots.iter_mut().zip(scene.layers.iter()) {
                 match drawing_mesh(layer) {
                     Some(mesh) => {
                         let want = MeshSlot {
@@ -919,7 +875,12 @@ impl<const N: usize> Frame<N> {
             let bytes = total_instances
                 .checked_mul(size_of::<Matrix>())
                 .ok_or(Error::CapacityOverflow)?;
-            if grow(&mut self.instance_upload, ctx, bytes, BufferKind::Instances)? {
+            if grow(
+                &mut self.buffers.instance_upload,
+                ctx,
+                bytes,
+                BufferKind::Instances,
+            )? {
                 self.recorded = None;
             }
             // SAFETY: The fence completed in prepare's wait(), so no
@@ -933,7 +894,10 @@ impl<const N: usize> Frame<N> {
             // product the per-instance draws pushed before.
             let dst = unsafe {
                 std::slice::from_raw_parts_mut(
-                    self.instance_upload.data.cast::<MaybeUninit<Matrix>>(),
+                    self.buffers
+                        .instance_upload
+                        .data
+                        .cast::<MaybeUninit<Matrix>>(),
                     total_instances,
                 )
             };
@@ -972,38 +936,32 @@ impl<const N: usize> Frame<N> {
         #[cfg(feature = "textures")] textures: &TextureStore,
     ) -> Result<()> {
         #[cfg(test)]
-        crate::platform::checks::profile::profile_begin(
-            crate::platform::checks::profile::Phase::Fence,
-        );
+        crate::platform::checks::profile::profile_begin(Phase::Fence);
         self.wait()?;
         #[cfg(test)]
-        crate::platform::checks::profile::profile_end(
-            crate::platform::checks::profile::Phase::Fence,
-        );
+        crate::platform::checks::profile::profile_end(Phase::Fence);
         #[cfg(test)]
-        crate::platform::checks::profile::profile_begin(
-            crate::platform::checks::profile::Phase::Prepare,
-        );
+        crate::platform::checks::profile::profile_begin(Phase::Prepare);
         let counts = scene
             .layers
             .map(|layer| layer.batch().map_or(0, |b| b.vertices().len()));
         let total = checked_total(&counts)?;
         let bytes = total * size_of::<Vertex>();
-        if grow(&mut self.upload, ctx, bytes, BufferKind::Vertex)? {
+        if grow(&mut self.buffers.upload, ctx, bytes, BufferKind::Vertex)? {
             self.recorded = None;
-            self.uploaded = std::array::from_fn(|_| Upload::default());
+            self.buffers.uploaded = std::array::from_fn(|_| Upload::default());
         }
         if total != 0 {
             // SAFETY: The image fence has completed, the offset-zero mapping is
             // aligned for Vertex, and its capacity covers the complete draw list.
             let dst = unsafe {
                 std::slice::from_raw_parts_mut(
-                    self.upload.data.cast::<MaybeUninit<Vertex>>(),
+                    self.buffers.upload.data.cast::<MaybeUninit<Vertex>>(),
                     total,
                 )
             };
             let mut offset = 0;
-            for (slot, layer) in self.uploaded.iter_mut().zip(scene.layers) {
+            for (slot, layer) in self.buffers.uploaded.iter_mut().zip(scene.layers) {
                 if let Some(batch) = layer.batch() {
                     slot.write(dst, offset, batch);
                     offset += batch.vertices().len();
@@ -1022,21 +980,24 @@ impl<const N: usize> Frame<N> {
         {
             let total_tex = checked_total(&tex_counts)?;
             let bytes = total_tex * size_of::<TexturedVertex>();
-            if grow(&mut self.tex_upload, ctx, bytes, BufferKind::Vertex)? {
+            if grow(&mut self.buffers.tex_upload, ctx, bytes, BufferKind::Vertex)? {
                 self.recorded = None;
-                self.tex_uploaded = std::array::from_fn(|_| TexSlot::default());
+                self.buffers.tex_uploaded = std::array::from_fn(|_| TexSlot::default());
             }
             if total_tex != 0 {
                 // SAFETY: The fence completed in prepare's wait(), and the
                 // mapping capacity covers every textured vertex.
                 let dst = unsafe {
                     std::slice::from_raw_parts_mut(
-                        self.tex_upload.data.cast::<MaybeUninit<TexturedVertex>>(),
+                        self.buffers
+                            .tex_upload
+                            .data
+                            .cast::<MaybeUninit<TexturedVertex>>(),
                         total_tex,
                     )
                 };
                 let mut offset = 0usize;
-                for (slot, layer) in self.tex_uploaded.iter_mut().zip(scene.layers) {
+                for (slot, layer) in self.buffers.tex_uploaded.iter_mut().zip(scene.layers) {
                     match layer.textured() {
                         Some(batch) => {
                             let len = batch.vertices().len();
@@ -1109,7 +1070,8 @@ impl<const N: usize> Frame<N> {
                 draws[i] |= drawing_mesh(&scene.layers[i]).is_some();
             }
         }
-        let opaque = std::array::from_fn(|i| layer_opaque(&scene.layers[i], &mut self.opacity[i]));
+        let opaque =
+            std::array::from_fn(|i| layer_opaque(&scene.layers[i], &mut self.buffers.opacity[i]));
         let clear_plan = ClearPlan {
             color: !(first_flat_covers(scene, &opaque, &draws, extent)
                 || backdrop_covers(scene, &opaque, &draws, extent)),
@@ -1185,13 +1147,9 @@ impl<const N: usize> Frame<N> {
         let record_needed = record_needed || custom;
         if record_needed {
             #[cfg(test)]
-            crate::platform::checks::profile::profile_end(
-                crate::platform::checks::profile::Phase::Prepare,
-            );
+            crate::platform::checks::profile::profile_end(Phase::Prepare);
             #[cfg(test)]
-            crate::platform::checks::profile::profile_begin(
-                crate::platform::checks::profile::Phase::Record,
-            );
+            crate::platform::checks::profile::profile_begin(Phase::Record);
             self.record(
                 pipes,
                 extent,
@@ -1201,16 +1159,12 @@ impl<const N: usize> Frame<N> {
                 textures,
             )?;
             #[cfg(test)]
-            crate::platform::checks::profile::profile_end(
-                crate::platform::checks::profile::Phase::Record,
-            );
+            crate::platform::checks::profile::profile_end(Phase::Record);
             self.recorded = (!custom).then_some(key);
         }
         #[cfg(test)]
         if !record_needed {
-            crate::platform::checks::profile::profile_end(
-                crate::platform::checks::profile::Phase::Prepare,
-            );
+            crate::platform::checks::profile::profile_end(Phase::Prepare);
         }
         Ok(())
     }
@@ -1288,7 +1242,7 @@ impl<const N: usize> Frame<N> {
                             pipeline,
                             pipes.tex_layout,
                             key.space[i],
-                            self.tex_upload.handle,
+                            self.buffers.tex_upload.handle,
                         );
                         for chunk in batch.chunks() {
                             let slot = textures.slot(chunk.texture)?;
@@ -1313,14 +1267,14 @@ impl<const N: usize> Frame<N> {
                 #[cfg(feature = "mesh3d")]
                 if let crate::Layer::IndexedWorld(mesh, instances, view) = scene.layers[i] {
                     if !instances.is_empty() && !mesh.indices().is_empty() {
-                        if bound_index != self.mesh_index.handle {
+                        if bound_index != self.buffers.mesh_index.handle {
                             vk::cmd_bind_index_buffer(
                                 cmd,
-                                self.mesh_index.handle,
+                                self.buffers.mesh_index.handle,
                                 0,
                                 vk::INDEX_TYPE_UINT32,
                             );
-                            bound_index = self.mesh_index.handle;
+                            bound_index = self.buffers.mesh_index.handle;
                         }
                         let (voff, ioff) = (mesh_voff, mesh_ioff);
                         mesh_voff += mesh.vertices().len() as u32;
@@ -1337,8 +1291,8 @@ impl<const N: usize> Frame<N> {
                                 } else {
                                     pipes.instanced
                                 },
-                                self.mesh_upload.handle,
-                                self.instance_upload.handle,
+                                self.buffers.mesh_upload.handle,
+                                self.buffers.instance_upload.handle,
                             );
                             #[cfg(test)]
                             crate::platform::checks::draw(
@@ -1375,7 +1329,7 @@ impl<const N: usize> Frame<N> {
                                 },
                                 pipes.layout,
                                 &matrix,
-                                self.mesh_upload.handle,
+                                self.buffers.mesh_upload.handle,
                             );
                             #[cfg(test)]
                             crate::platform::checks::draw(mesh.indices().len());
@@ -1413,12 +1367,22 @@ impl<const N: usize> Frame<N> {
                 };
                 #[cfg(feature = "mesh3d")]
                 if let Some(matrix) = &custom {
-                    binder.custom(pipeline, pipes.layout, matrix, self.upload.handle);
+                    binder.custom(pipeline, pipes.layout, matrix, self.buffers.upload.handle);
                 } else {
-                    binder.plain(pipeline, pipes.layout, key.space[i], self.upload.handle);
+                    binder.plain(
+                        pipeline,
+                        pipes.layout,
+                        key.space[i],
+                        self.buffers.upload.handle,
+                    );
                 }
                 #[cfg(not(feature = "mesh3d"))]
-                binder.plain(pipeline, pipes.layout, key.space[i], self.upload.handle);
+                binder.plain(
+                    pipeline,
+                    pipes.layout,
+                    key.space[i],
+                    self.buffers.upload.handle,
+                );
                 #[cfg(test)]
                 crate::platform::checks::draw(count as usize);
                 vk::cmd_draw(cmd, count, 1, first, 0);
@@ -1436,7 +1400,7 @@ impl<const N: usize> Frame<N> {
                 );
             }
             #[cfg(test)]
-            super::readback::record(cmd, self.image, extent, self.readback.handle);
+            super::readback::record(cmd, self.image, extent, self.buffers.readback.handle);
             check(vk::end_command_buffer(cmd))
         }
     }

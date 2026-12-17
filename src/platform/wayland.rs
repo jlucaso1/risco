@@ -1,6 +1,6 @@
 #[cfg(feature = "input")]
 use super::input::{InputEvent, InputTracker, Key, PointerAxis, PointerButton};
-use super::{Event, capped_wait, remaining};
+use super::{Event, capped_wait, check_window, remaining};
 use crate::{DrawResult, Error};
 #[cfg(feature = "wake")]
 mod wake;
@@ -1070,9 +1070,7 @@ impl Connection {
         [w, h]: [u16; 2],
         use_window: impl FnOnce(&Self) -> DrawResult<T>,
     ) -> DrawResult<T> {
-        if w == 0 || h == 0 || title.to_bytes().len() > 1024 || title.to_str().is_err() {
-            return Err(Error::InvalidWindow);
-        }
+        check_window(title, [w, h])?;
         unsafe {
             let display = wl_display_connect(null());
             if display.is_null() {

@@ -1,7 +1,5 @@
-use super::{Connection, DRAWS, Gpu, take_opaque_draws};
-use crate::{
-    Batch, Camera, Composition, DrawResult, Event, Layer, Mesh, Transform3D as Matrix, Vertex,
-};
+use super::{Connection, DRAWS, Gpu, center_rgb, render_frame, take_opaque_draws};
+use crate::{Batch, Camera, Composition, DrawResult, Layer, Mesh, Transform3D as Matrix, Vertex};
 
 fn tile(color: [u8; 4]) -> DrawResult<Mesh> {
     let corners = [[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]];
@@ -73,9 +71,7 @@ fn instance_ranges_survive_growth_reordering_and_reuse() -> DrawResult {
                 recorded.clear();
             }
             DRAWS.take();
-            window.request_frame()?;
-            let got = gpu.render_pixels(&indexed)?;
-            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            let got = render_frame(&mut gpu, window, &indexed)?;
             let custom = (1..256).contains(&n);
             let run_key = if n >= 256 { n as u32 } else { 0 };
             let image = gpu.image_index();
@@ -103,9 +99,7 @@ fn instance_ranges_survive_growth_reordering_and_reuse() -> DrawResult {
                     Layer::WorldView(&markers, &shifted),
                 ],
             };
-            window.request_frame()?;
-            let wanted = gpu.render_pixels(&reference)?;
-            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            let wanted = render_frame(&mut gpu, window, &reference)?;
             recorded.remove(&gpu.image_index());
             assert_eq!(got.len(), wanted.len());
             let diff = got
@@ -167,9 +161,7 @@ fn mixed_instances_preserve_depth_blending_and_texture_bindings() -> DrawResult 
                     Layer::TexturedFlat(&overlay),
                 ],
             };
-            window.request_frame()?;
-            let pixels = gpu.render_pixels(&plan)?;
-            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            let pixels = render_frame(&mut gpu, window, &plan)?;
             expanded.clear();
             expanded.mesh_instances(&gradient, &transforms)?;
             let reference = Composition {
@@ -182,9 +174,7 @@ fn mixed_instances_preserve_depth_blending_and_texture_bindings() -> DrawResult 
                     Layer::TexturedFlat(&overlay),
                 ],
             };
-            window.request_frame()?;
-            let expected = gpu.render_pixels(&reference)?;
-            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            let expected = render_frame(&mut gpu, window, &reference)?;
             assert_eq!(pixels.len(), expected.len());
             assert!(
                 pixels
@@ -234,9 +224,10 @@ fn dense_transforms_refresh_without_recording_the_same_draw() -> DrawResult {
                 clear: [0, 0, 0, 255],
                 layers: [layer],
             })?;
-            let [w, h] = window.size();
-            let center = ((h / 2 * w + w / 2) * 4) as usize;
-            assert_eq!(pixels[center] > 128, i >= 20 || (i < 18 && i % 2 == 0));
+            assert_eq!(
+                center_rgb(&pixels, window)[0] > 128,
+                i >= 20 || (i < 18 && i % 2 == 0)
+            );
             if i < 18 {
                 let new = seen.insert(gpu.image_index());
                 assert_eq!(DRAWS.take().0, usize::from(new));
@@ -275,9 +266,7 @@ fn opaque_meshes_skip_blending_in_both_draw_paths() -> DrawResult {
                 layers: [Layer::IndexedWorld(mesh, instances, None)],
             };
             take_opaque_draws();
-            window.request_frame()?;
-            let pixels = gpu.render_pixels(&plan)?;
-            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            let pixels = render_frame(&mut gpu, window, &plan)?;
             assert_eq!(take_opaque_draws(), want);
             assert!(pixels.iter().any(|&byte| byte > 120));
         }

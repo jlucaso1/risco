@@ -468,6 +468,12 @@ impl Pipelines {
     }
 }
 
+unsafe fn destroy_pipeline_if_present(device: vk::Device, pipeline: vk::Pipeline) {
+    if !pipeline.0.is_null() {
+        unsafe { vk::destroy_pipeline(device, pipeline, null()) };
+    }
+}
+
 impl Drop for Pipelines {
     fn drop(&mut self) {
         if self.device.0.is_null() {
@@ -476,25 +482,13 @@ impl Drop for Pipelines {
         unsafe {
             #[cfg(feature = "mesh3d")]
             {
-                if !self.instanced.0.is_null() {
-                    vk::destroy_pipeline(self.device, self.instanced, null());
-                }
-                if !self.instanced_opaque.0.is_null() {
-                    vk::destroy_pipeline(self.device, self.instanced_opaque, null());
-                }
+                destroy_pipeline_if_present(self.device, self.instanced);
+                destroy_pipeline_if_present(self.device, self.instanced_opaque);
             }
-            if !self.world_opaque.0.is_null() {
-                vk::destroy_pipeline(self.device, self.world_opaque, null());
-            }
-            if !self.backdrop_opaque.0.is_null() {
-                vk::destroy_pipeline(self.device, self.backdrop_opaque, null());
-            }
-            if !self.flat_opaque.0.is_null() {
-                vk::destroy_pipeline(self.device, self.flat_opaque, null());
-            }
-            if !self.backdrop.0.is_null() {
-                vk::destroy_pipeline(self.device, self.backdrop, null());
-            }
+            destroy_pipeline_if_present(self.device, self.world_opaque);
+            destroy_pipeline_if_present(self.device, self.backdrop_opaque);
+            destroy_pipeline_if_present(self.device, self.flat_opaque);
+            destroy_pipeline_if_present(self.device, self.backdrop);
             vk::destroy_pipeline(self.device, self.world, null());
             vk::destroy_pipeline(self.device, self.flat, null());
             #[cfg(feature = "textures")]

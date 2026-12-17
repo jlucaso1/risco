@@ -382,6 +382,16 @@ impl Batch {
         Ok(start..end)
     }
 
+    #[inline]
+    fn rect_slice(&self, range: &std::ops::Range<usize>) -> DrawResult<&[Vertex]> {
+        self.vertices.get(range.clone()).ok_or(Error::InvalidHandle)
+    }
+
+    #[inline]
+    fn rect_slice_mut(&mut self, range: std::ops::Range<usize>) -> DrawResult<&mut [Vertex]> {
+        self.vertices.get_mut(range).ok_or(Error::InvalidHandle)
+    }
+
     fn mark_upload(&mut self, range: std::ops::Range<usize>) {
         #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
         if self.retained.is_some() {
@@ -442,20 +452,16 @@ impl Batch {
             [right, bottom, 0.],
             [x, bottom, 0.],
         ];
-        let unchanged = {
-            let fill = self
-                .vertices
-                .get(range.clone())
-                .ok_or(Error::InvalidHandle)?;
-            fill.iter()
-                .zip(corners)
-                .all(|(v, p)| v.position.map(f32::to_bits) == p.map(f32::to_bits))
-        };
+        let unchanged = self
+            .rect_slice(&range)?
+            .iter()
+            .zip(corners)
+            .all(|(v, p)| v.position.map(f32::to_bits) == p.map(f32::to_bits));
         if unchanged {
             return Ok(());
         }
         self.mark_upload(range.clone());
-        let fill = self.vertices.get_mut(range).ok_or(Error::InvalidHandle)?;
+        let fill = self.rect_slice_mut(range)?;
         for (vertex, corner) in fill.iter_mut().zip(corners) {
             vertex.position = corner;
         }
@@ -468,18 +474,12 @@ impl Batch {
     /// upload range.
     pub fn set_color(&mut self, rect: RectId, color: Color) -> DrawResult {
         let range = self.rect_range(rect)?;
-        let unchanged = {
-            let fill = self
-                .vertices
-                .get(range.clone())
-                .ok_or(Error::InvalidHandle)?;
-            fill.iter().all(|v| v.color == color)
-        };
+        let unchanged = self.rect_slice(&range)?.iter().all(|v| v.color == color);
         if unchanged {
             return Ok(());
         }
         self.mark_upload(range.clone());
-        let fill = self.vertices.get_mut(range).ok_or(Error::InvalidHandle)?;
+        let fill = self.rect_slice_mut(range)?;
         for vertex in fill {
             vertex.color = color;
         }
@@ -498,10 +498,7 @@ impl Batch {
         }
         let mut moved = [[0.; 3]; 6];
         let mut changed = false;
-        let fill = self
-            .vertices
-            .get(range.clone())
-            .ok_or(Error::InvalidHandle)?;
+        let fill = self.rect_slice(&range)?;
         for (slot, vertex) in moved.iter_mut().zip(fill) {
             let [x, y, z] = vertex.position;
             let next = [x + dx, y + dy, z];
@@ -517,7 +514,7 @@ impl Batch {
             return Ok(());
         }
         self.mark_upload(range.clone());
-        let fill = self.vertices.get_mut(range).ok_or(Error::InvalidHandle)?;
+        let fill = self.rect_slice_mut(range)?;
         for (vertex, next) in fill.iter_mut().zip(moved) {
             vertex.position = next;
         }

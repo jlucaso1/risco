@@ -1715,6 +1715,143 @@ mod tests {
         offscreen
     }
 
+    fn test_nodes(tri: &[(f32, f32); 3], colors: &[Color; 3]) -> [Node; 3] {
+        std::array::from_fn(|i| {
+            let (x, y) = tri[i];
+            Node {
+                x: f64::from(x),
+                y: f64::from(y),
+                z: 0.,
+                color: colors[i].map(|c| f32::from(c) / 255.),
+            }
+        })
+    }
+
+    struct Oriented {
+        tri: [Node; 3],
+        area: f64,
+        top_left: [bool; 3],
+    }
+
+    fn oriented(nodes: [Node; 3]) -> Option<Oriented> {
+        let area = edge(nodes[0], nodes[1], nodes[2].x, nodes[2].y);
+        if area == 0. {
+            return None;
+        }
+        let mut tri = nodes;
+        if area < 0. {
+            tri.swap(1, 2);
+        }
+        let top_left = [
+            is_top_left(tri[1], tri[2]),
+            is_top_left(tri[2], tri[0]),
+            is_top_left(tri[0], tri[1]),
+        ];
+        Some(Oriented {
+            tri,
+            area: area.abs(),
+            top_left,
+        })
+    }
+
+    struct PixelBounds {
+        x_start: u32,
+        x_end: u32,
+        y_start: u32,
+        y_end: u32,
+        min_x: f64,
+        max_x: f64,
+        min_y: f64,
+        max_y: f64,
+    }
+
+    fn pixel_bounds(tri: &[Node; 3], width: u32, height: u32) -> PixelBounds {
+        let min_x = tri[0].x.min(tri[1].x).min(tri[2].x);
+        let max_x = tri[0].x.max(tri[1].x).max(tri[2].x);
+        let min_y = tri[0].y.min(tri[1].y).min(tri[2].y);
+        let max_y = tri[0].y.max(tri[1].y).max(tri[2].y);
+        PixelBounds {
+            x_start: clamp_f64(min_x.floor(), 0., f64::from(width)) as u32,
+            x_end: clamp_f64(max_x.ceil(), 0., f64::from(width)) as u32,
+            y_start: clamp_f64(min_y.floor(), 0., f64::from(height)) as u32,
+            y_end: clamp_f64(max_y.ceil(), 0., f64::from(height)) as u32,
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+        }
+    }
+
+    fn filled_pixels(width: u32, height: u32, stored: Color) -> Vec<u8> {
+        let mut expected = vec![0u8; width as usize * height as usize * 4];
+        for chunk in expected.as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&stored);
+        }
+        expected
+    }
+
+    fn uniform_color(
+        tri: &[Node; 3],
+        uniform: Option<Color>,
+        area: f64,
+        span_prod: f64,
+    ) -> Option<Color> {
+        if uniform.is_some() || tri[0].color != tri[1].color || tri[1].color != tri[2].color {
+            return None;
+        }
+        if area * 4096. < span_prod {
+            return None;
+        }
+        let color = std::array::from_fn(|i| (tri[0].color[i] * 255.).round() as u8);
+        (std::array::from_fn(|i| f32::from(color[i]) / 255.) == tri[0].color).then_some(color)
+    }
+
+    fn blend_gradient_pixel(
+        expected: &mut [u8],
+        index: usize,
+        weights: [f64; 3],
+        area: f64,
+        nodes: [&Node; 3],
+    ) {
+        let weights = [weights[0] / area, weights[1] / area, weights[2] / area];
+        let mut src = [0.; 4];
+        for (weight, node) in weights.iter().zip(nodes) {
+            for (channel, value) in src.iter_mut().zip(node.color) {
+                *channel += weight * f64::from(value);
+            }
+        }
+        let alpha = src[3];
+        let rest = 1. - alpha;
+        for channel in 0..3 {
+            let dst = f64::from(expected[index + channel]) / 255.;
+            let blended = (src[channel] * alpha + dst * rest).clamp(0., 1.);
+            expected[index + channel] = (blended * 255.).round() as u8;
+        }
+        let dst_alpha = f64::from(expected[index + 3]) / 255.;
+        let blended = (alpha + dst_alpha * rest).clamp(0., 1.);
+        expected[index + 3] = (blended * 255.).round() as u8;
+    }
+
+    fn assert_draw_matches(
+        width: u32,
+        height: u32,
+        tri: [(f32, f32); 3],
+        colors: [Color; 3],
+        clear: Color,
+        expected: &[u8],
+    ) {
+        let mut batch = Batch::default();
+        batch
+            .triangle(std::array::from_fn(|i| {
+                let (x, y) = tri[i];
+                Vertex::new([x, y, 0.], colors[i])
+            }))
+            .unwrap();
+        let mut offscreen = target(width, height, clear);
+        offscreen.draw_batch(&batch);
+        assert_eq!(offscreen.pixels(), expected, "{tri:?} {colors:?}");
+    }
+
     fn reference_blend(dst: Color, src: Color) -> Color {
         let alpha = f64::from(src[3] as f32 / 255.);
         let rest = 1. - alpha;
@@ -2121,10 +2258,7 @@ mod tests {
 
     fn assert_public_uniform_matches(width: u32, height: u32, draws: &[([(f32, f32); 3], Color)]) {
         const SENTINEL: Color = [9, 16, 33, 255];
-        let mut expected = vec![0u8; width as usize * height as usize * 4];
-        for chunk in expected.as_chunks_mut::<4>().0 {
-            chunk.copy_from_slice(&SENTINEL);
-        }
+        let mut expected = filled_pixels(width, height, SENTINEL);
         for (tri, color) in draws {
             let tri64 = (*tri).map(|(x, y)| (f64::from(x), f64::from(y)));
             for y in 0..height {
@@ -2158,30 +2292,11 @@ mod tests {
                 color: color.map(|c| f32::from(c) / 255.),
             }
         });
-        let area = edge(nodes[0], nodes[1], nodes[2].x, nodes[2].y);
-        if area == 0. {
-            return;
-        }
-        let mut order = [0, 1, 2];
-        if area < 0. {
-            order.swap(1, 2);
-        }
-        let (v0, v1, v2) = (&nodes[order[0]], &nodes[order[1]], &nodes[order[2]]);
-        let width_f = f64::from(width);
-        let height_f = f64::from(height);
-        let min_x = v0.x.min(v1.x).min(v2.x);
-        let max_x = v0.x.max(v1.x).max(v2.x);
-        let min_y = v0.y.min(v1.y).min(v2.y);
-        let max_y = v0.y.max(v1.y).max(v2.y);
-        let x_start = min_x.floor().clamp(0., width_f) as u32;
-        let x_end = max_x.ceil().clamp(0., width_f) as u32;
-        let y_start = min_y.floor().clamp(0., height_f) as u32;
-        let y_end = max_y.ceil().clamp(0., height_f) as u32;
-        let top_left = [
-            is_top_left(*v1, *v2),
-            is_top_left(*v2, *v0),
-            is_top_left(*v0, *v1),
-        ];
+        let Some(o) = oriented(nodes) else { return };
+        let (v0, v1, v2) = (&o.tri[0], &o.tri[1], &o.tri[2]);
+        let b = pixel_bounds(&o.tri, width, height);
+        let (x_start, x_end, y_start, y_end) = (b.x_start, b.x_end, b.y_start, b.y_end);
+        let top_left = o.top_left;
         let mut span = target(width, height, SENTINEL);
         let mut reference = target(width, height, SENTINEL);
         if x_start < x_end && y_start < y_end {
@@ -2206,32 +2321,15 @@ mod tests {
         tri: &[(f32, f32); 3],
         colors: &[Color; 3],
     ) -> bool {
-        let nodes: [Node; 3] = std::array::from_fn(|i| {
-            let (x, y) = tri[i];
-            Node {
-                x: f64::from(x),
-                y: f64::from(y),
-                z: 0.,
-                color: colors[i].map(|c| f32::from(c) / 255.),
-            }
-        });
+        let nodes = test_nodes(tri, colors);
         let area = edge(nodes[0], nodes[1], nodes[2].x, nodes[2].y);
         if area == 0. || uniform_opaque(&nodes[0], &nodes[1], &nodes[2], area.abs()).is_some() {
             return false;
         }
-        let (min_x, max_x) = (
-            nodes[0].x.min(nodes[1].x).min(nodes[2].x),
-            nodes[0].x.max(nodes[1].x).max(nodes[2].x),
-        );
-        let (min_y, max_y) = (
-            nodes[0].y.min(nodes[1].y).min(nodes[2].y),
-            nodes[0].y.max(nodes[1].y).max(nodes[2].y),
-        );
-        let x_start = min_x.floor().clamp(0., f64::from(width)) as u32;
-        let x_end = max_x.ceil().clamp(0., f64::from(width)) as u32;
+        let b = pixel_bounds(&nodes, width, height);
         let _ = height;
-        x_end - x_start >= 2
-            && area.abs() * 16_777_216. >= (max_x - min_x + 1.) * (max_y - min_y + 1.)
+        b.x_end - b.x_start >= 2
+            && area.abs() * 16_777_216. >= (b.max_x - b.min_x + 1.) * (b.max_y - b.min_y + 1.)
     }
 
     fn assert_stepped_matches_direct(
@@ -2241,156 +2339,60 @@ mod tests {
         colors: [Color; 3],
     ) {
         const CLEAR: Color = [58, 109, 85, 55];
-        let nodes: [Node; 3] = std::array::from_fn(|i| {
-            let (x, y) = tri[i];
-            Node {
-                x: f64::from(x),
-                y: f64::from(y),
-                z: 0.,
-                color: colors[i].map(|c| f32::from(c) / 255.),
-            }
-        });
-        let stored = premultiplied_bytes(CLEAR);
-        let mut expected = vec![0u8; width as usize * height as usize * 4];
-        for chunk in expected.as_chunks_mut::<4>().0 {
-            chunk.copy_from_slice(&stored);
-        }
-        let area = edge(nodes[0], nodes[1], nodes[2].x, nodes[2].y);
-        if area != 0. {
-            let mut order = [0, 1, 2];
-            if area < 0. {
-                order.swap(1, 2);
-            }
-            let area = area.abs();
-            let (v0, v1, v2) = (&nodes[order[0]], &nodes[order[1]], &nodes[order[2]]);
-            let top_left = [
-                is_top_left(*v1, *v2),
-                is_top_left(*v2, *v0),
-                is_top_left(*v0, *v1),
-            ];
-            let x_start = v0.x.min(v1.x).min(v2.x).floor().clamp(0., f64::from(width)) as u32;
-            let x_end = v0.x.max(v1.x).max(v2.x).ceil().clamp(0., f64::from(width)) as u32;
-            let y_start =
-                v0.y.min(v1.y)
-                    .min(v2.y)
-                    .floor()
-                    .clamp(0., f64::from(height)) as u32;
-            let y_end = v0.y.max(v1.y).max(v2.y).ceil().clamp(0., f64::from(height)) as u32;
-            for y in y_start..y_end {
-                for x in x_start..x_end {
-                    let px = f64::from(x) + 0.5;
-                    let py = f64::from(y) + 0.5;
-                    let Some([w0, w1, w2]) = covered_weights(v0, v1, v2, &top_left, px, py) else {
-                        continue;
-                    };
-                    let weights = [w0 / area, w1 / area, w2 / area];
-                    let mut src = [0.; 4];
-                    for (weight, node) in weights.iter().zip([v0, v1, v2]) {
-                        for (channel, value) in src.iter_mut().zip(node.color) {
-                            *channel += weight * f64::from(value);
-                        }
-                    }
-                    let alpha = src[3];
-                    let rest = 1. - alpha;
+        let nodes = test_nodes(&tri, &colors);
+        let mut expected = filled_pixels(width, height, premultiplied_bytes(CLEAR));
+        if let Some(o) = oriented(nodes) {
+            let (v0, v1, v2) = (&o.tri[0], &o.tri[1], &o.tri[2]);
+            let b = pixel_bounds(&o.tri, width, height);
+            for y in b.y_start..b.y_end {
+                for x in b.x_start..b.x_end {
+                    let weights = covered_weights(
+                        v0,
+                        v1,
+                        v2,
+                        &o.top_left,
+                        f64::from(x) + 0.5,
+                        f64::from(y) + 0.5,
+                    );
+                    let Some(weights) = weights else { continue };
                     let index = (y as usize * width as usize + x as usize) * 4;
-                    for channel in 0..3 {
-                        let dst = f64::from(expected[index + channel]) / 255.;
-                        let blended = (src[channel] * alpha + dst * rest).clamp(0., 1.);
-                        expected[index + channel] = (blended * 255.).round() as u8;
-                    }
-                    let dst_alpha = f64::from(expected[index + 3]) / 255.;
-                    let blended = (alpha + dst_alpha * rest).clamp(0., 1.);
-                    expected[index + 3] = (blended * 255.).round() as u8;
+                    blend_gradient_pixel(&mut expected, index, weights, o.area, [v0, v1, v2]);
                 }
             }
         }
-        let mut batch = Batch::default();
-        batch
-            .triangle(std::array::from_fn(|i| {
-                let (x, y) = tri[i];
-                Vertex::new([x, y, 0.], colors[i])
-            }))
-            .unwrap();
-        let mut offscreen = target(width, height, CLEAR);
-        offscreen.draw_batch(&batch);
-        assert_eq!(
-            offscreen.pixels(),
-            expected.as_slice(),
-            "{tri:?} {colors:?}"
-        );
+        assert_draw_matches(width, height, tri, colors, CLEAR, &expected);
     }
 
     fn thin_forced(width: u32, height: u32, tri: &[(f32, f32); 3], colors: &[Color; 3]) -> bool {
-        let nodes: [Node; 3] = std::array::from_fn(|i| {
-            let (x, y) = tri[i];
-            Node {
-                x: f64::from(x),
-                y: f64::from(y),
-                z: 0.,
-                color: colors[i].map(|c| f32::from(c) / 255.),
-            }
-        });
-        let area = edge(nodes[0], nodes[1], nodes[2].x, nodes[2].y);
-        if area == 0. {
+        let nodes = test_nodes(tri, colors);
+        let Some(o) = oriented(nodes) else {
             return false;
-        }
-        let mut order = [0, 1, 2];
-        if area < 0. {
-            order.swap(1, 2);
-        }
-        let area = area.abs();
-        let (v0, v1, v2) = (&nodes[order[0]], &nodes[order[1]], &nodes[order[2]]);
-        let top_left = [
-            is_top_left(*v1, *v2),
-            is_top_left(*v2, *v0),
-            is_top_left(*v0, *v1),
-        ];
-        let (min_x, max_x, min_y, max_y) = (
-            v0.x.min(v1.x).min(v2.x),
-            v0.x.max(v1.x).max(v2.x),
-            v0.y.min(v1.y).min(v2.y),
-            v0.y.max(v1.y).max(v2.y),
-        );
-        let x_start = clamp_f64(min_x.floor(), 0., f64::from(width)) as u32;
-        let x_end = clamp_f64(max_x.ceil(), 0., f64::from(width)) as u32;
-        let y_start = clamp_f64(min_y.floor(), 0., f64::from(height)) as u32;
-        let y_end = clamp_f64(max_y.ceil(), 0., f64::from(height)) as u32;
-        if x_start >= x_end || y_start >= y_end {
-            return false;
-        }
-        let uniform = uniform_opaque(v0, v1, v2, area);
-        if uniform.is_some() && x_end - x_start >= 8 {
-            return false;
-        }
-        let span_prod = (max_x - min_x + 1.) * (max_y - min_y + 1.);
-        let uniform_color: Option<Color> = if uniform.is_none()
-            && v0.color == v1.color
-            && v1.color == v2.color
-            && area * 4096. >= span_prod
-        {
-            let color = std::array::from_fn(|i| (v0.color[i] * 255.).round() as u8);
-            if std::array::from_fn(|i| f32::from(color[i]) / 255.) == v0.color {
-                Some(color)
-            } else {
-                None
-            }
-        } else {
-            None
         };
+        let (v0, v1, v2) = (&o.tri[0], &o.tri[1], &o.tri[2]);
+        let b = pixel_bounds(&o.tri, width, height);
+        if b.x_start >= b.x_end || b.y_start >= b.y_end {
+            return false;
+        }
+        let uniform = uniform_opaque(v0, v1, v2, o.area);
+        if uniform.is_some() && b.x_end - b.x_start >= 8 {
+            return false;
+        }
+        let span_prod = (b.max_x - b.min_x + 1.) * (b.max_y - b.min_y + 1.);
+        let uniform_color = uniform_color(&o.tri, uniform, o.area, span_prod);
         let span = ThinSpan {
-            tri: [*v0, *v1, *v2],
-            top_left,
-            area,
-            x_start,
-            x_end,
+            tri: o.tri,
+            top_left: o.top_left,
+            area: o.area,
+            x_start: b.x_start,
+            x_end: b.x_end,
             uniform,
             uniform_color,
         };
-        let clipped_height = y_end - y_start;
+        let clipped_height = b.y_end - b.y_start;
         if uniform.is_none()
             && span.uniform_color.is_none()
-            && area * 16_777_216. >= span_prod
-            && x_end - x_start >= 2
+            && o.area * 16_777_216. >= span_prod
+            && b.x_end - b.x_start >= 2
         {
             thin_stepped_eligible(&span, span_prod, clipped_height)
         } else {
@@ -2405,64 +2407,22 @@ mod tests {
         colors: [Color; 3],
     ) {
         const CLEAR: Color = [58, 109, 85, 55];
-        let nodes: [Node; 3] = std::array::from_fn(|i| {
-            let (x, y) = tri[i];
-            Node {
-                x: f64::from(x),
-                y: f64::from(y),
-                z: 0.,
-                color: colors[i].map(|c| f32::from(c) / 255.),
-            }
-        });
-        let stored = premultiplied_bytes(CLEAR);
-        let mut expected = vec![0u8; width as usize * height as usize * 4];
-        for chunk in expected.as_chunks_mut::<4>().0 {
-            chunk.copy_from_slice(&stored);
-        }
-        let area = edge(nodes[0], nodes[1], nodes[2].x, nodes[2].y);
-        if area != 0. {
-            let mut order = [0, 1, 2];
-            if area < 0. {
-                order.swap(1, 2);
-            }
-            let area = area.abs();
-            let (v0, v1, v2) = (&nodes[order[0]], &nodes[order[1]], &nodes[order[2]]);
-            let top_left = [
-                is_top_left(*v1, *v2),
-                is_top_left(*v2, *v0),
-                is_top_left(*v0, *v1),
-            ];
-            let (min_x, max_x, min_y, max_y) = (
-                v0.x.min(v1.x).min(v2.x),
-                v0.x.max(v1.x).max(v2.x),
-                v0.y.min(v1.y).min(v2.y),
-                v0.y.max(v1.y).max(v2.y),
-            );
-            let x_start = clamp_f64(min_x.floor(), 0., f64::from(width)) as u32;
-            let x_end = clamp_f64(max_x.ceil(), 0., f64::from(width)) as u32;
-            let y_start = clamp_f64(min_y.floor(), 0., f64::from(height)) as u32;
-            let y_end = clamp_f64(max_y.ceil(), 0., f64::from(height)) as u32;
+        let nodes = test_nodes(&tri, &colors);
+        let mut expected = filled_pixels(width, height, premultiplied_bytes(CLEAR));
+        if let Some(o) = oriented(nodes) {
+            let (v0, v1, v2) = (&o.tri[0], &o.tri[1], &o.tri[2]);
+            let b = pixel_bounds(&o.tri, width, height);
+            let (x_start, x_end, y_start, y_end) = (b.x_start, b.x_end, b.y_start, b.y_end);
+            let area = o.area;
+            let top_left = o.top_left;
             let uniform = uniform_opaque(v0, v1, v2, area);
-            let span_prod = (max_x - min_x + 1.) * (max_y - min_y + 1.);
-            let uniform_color: Option<Color> = if uniform.is_none()
-                && v0.color == v1.color
-                && v1.color == v2.color
-                && area * 4096. >= span_prod
-            {
-                let color = std::array::from_fn(|i| (v0.color[i] * 255.).round() as u8);
-                if std::array::from_fn(|i| f32::from(color[i]) / 255.) == v0.color {
-                    Some(color)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let span_prod = (b.max_x - b.min_x + 1.) * (b.max_y - b.min_y + 1.);
+            let uniform_color = uniform_color(&o.tri, uniform, area, span_prod);
             for y in y_start..y_end {
                 for x in x_start..x_end {
                     let px = f64::from(x) + 0.5;
                     let py = f64::from(y) + 0.5;
-                    let Some([w0, w1, w2]) = covered_weights(v0, v1, v2, &top_left, px, py) else {
+                    let Some(weights) = covered_weights(v0, v1, v2, &top_left, px, py) else {
                         continue;
                     };
                     let index = (y as usize * width as usize + x as usize) * 4;
@@ -2481,40 +2441,11 @@ mod tests {
                         expected[index + 3] = ((alpha * 255 + bg_alpha * rest + 127) / 255) as u8;
                         continue;
                     }
-                    let weights = [w0 / area, w1 / area, w2 / area];
-                    let mut src = [0.; 4];
-                    for (weight, node) in weights.iter().zip([v0, v1, v2]) {
-                        for (channel, value) in src.iter_mut().zip(node.color) {
-                            *channel += weight * f64::from(value);
-                        }
-                    }
-                    let alpha = src[3];
-                    let rest = 1. - alpha;
-                    for channel in 0..3 {
-                        let dst = f64::from(expected[index + channel]) / 255.;
-                        let blended = (src[channel] * alpha + dst * rest).clamp(0., 1.);
-                        expected[index + channel] = (blended * 255.).round() as u8;
-                    }
-                    let dst_alpha = f64::from(expected[index + 3]) / 255.;
-                    let blended = (alpha + dst_alpha * rest).clamp(0., 1.);
-                    expected[index + 3] = (blended * 255.).round() as u8;
+                    blend_gradient_pixel(&mut expected, index, weights, area, [v0, v1, v2]);
                 }
             }
         }
-        let mut batch = Batch::default();
-        batch
-            .triangle(std::array::from_fn(|i| {
-                let (x, y) = tri[i];
-                Vertex::new([x, y, 0.], colors[i])
-            }))
-            .unwrap();
-        let mut offscreen = target(width, height, CLEAR);
-        offscreen.draw_batch(&batch);
-        assert_eq!(
-            offscreen.pixels(),
-            expected.as_slice(),
-            "{tri:?} {colors:?}"
-        );
+        assert_draw_matches(width, height, tri, colors, CLEAR, &expected);
     }
 
     fn assert_thin_matches_scan(
@@ -2535,29 +2466,13 @@ mod tests {
                 color: colors[i].map(|c| f32::from(c) / 255.),
             }
         });
-        let area = edge(nodes[0], nodes[1], nodes[2].x, nodes[2].y);
-        if area == 0. {
-            return;
-        }
-        let mut order = [0, 1, 2];
-        if area < 0. {
-            order.swap(1, 2);
-        }
-        let area = area.abs();
-        let (v0, v1, v2) = (&nodes[order[0]], &nodes[order[1]], &nodes[order[2]]);
-        let top_left = [
-            is_top_left(*v1, *v2),
-            is_top_left(*v2, *v0),
-            is_top_left(*v0, *v1),
-        ];
-        let x_start = clamp_f64(v0.x.min(v1.x).min(v2.x).floor(), 0., f64::from(width)) as u32;
-        let x_end = clamp_f64(v0.x.max(v1.x).max(v2.x).ceil(), 0., f64::from(width)) as u32;
-        let y_start = clamp_f64(v0.y.min(v1.y).min(v2.y).floor(), 0., f64::from(height)) as u32;
-        let y_end = clamp_f64(v0.y.max(v1.y).max(v2.y).ceil(), 0., f64::from(height)) as u32;
+        let Some(o) = oriented(nodes) else { return };
+        let b = pixel_bounds(&o.tri, width, height);
+        let (x_start, x_end, y_start, y_end) = (b.x_start, b.x_end, b.y_start, b.y_end);
         let span = ThinSpan {
-            tri: [*v0, *v1, *v2],
-            top_left,
-            area,
+            tri: o.tri,
+            top_left: o.top_left,
+            area: o.area,
             x_start,
             x_end,
             uniform,
