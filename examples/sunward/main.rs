@@ -50,24 +50,8 @@ mod tests {
     use risco::{Key, Layer, PointerAxis, PointerButton};
     use sim::Game;
     const SIZE: [f32; 2] = [1152., 720.];
-    fn key(key: Key, pressed: bool) -> InputEvent {
-        InputEvent::Key { key, pressed }
-    }
-    fn button(button: PointerButton, pressed: bool) -> InputEvent {
-        InputEvent::PointerButton { button, pressed }
-    }
-    fn enter(position: [f32; 2]) -> InputEvent {
-        InputEvent::PointerEnter { position }
-    }
-    fn motion(position: [f32; 2]) -> InputEvent {
-        InputEvent::PointerMotion { position }
-    }
-    fn axis(value: f32) -> InputEvent {
-        InputEvent::PointerAxis {
-            axis: PointerAxis::VERTICAL,
-            value,
-        }
-    }
+
+    include!("../shared/events.rs");
 
     #[test]
     fn pointer_camera_and_focus_follow_the_window() {
@@ -83,7 +67,7 @@ mod tests {
         s.input(enter([800., 600.]), SIZE);
         s.input(motion([810., 603.]), SIZE);
         assert_eq!(s.camera.yaw, yaw);
-        s.input(axis(-999.), SIZE);
+        s.input(axis(PointerAxis::VERTICAL, -999.), SIZE);
         assert_eq!(s.camera.distance, 4.8);
         s.input(key(Key::W, true), SIZE);
         s.input(button(PointerButton::LEFT, true), SIZE);

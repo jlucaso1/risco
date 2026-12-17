@@ -339,28 +339,7 @@ mod tests {
 
     const SIZE: [f32; 2] = [640., 400.];
 
-    fn enter(position: [f32; 2]) -> InputEvent {
-        InputEvent::PointerEnter { position }
-    }
-
-    fn motion(position: [f32; 2]) -> InputEvent {
-        InputEvent::PointerMotion { position }
-    }
-
-    fn button(button: PointerButton, pressed: bool) -> InputEvent {
-        InputEvent::PointerButton { button, pressed }
-    }
-
-    fn key(which: Key, pressed: bool) -> InputEvent {
-        InputEvent::Key {
-            key: which,
-            pressed,
-        }
-    }
-
-    fn axis(axis: PointerAxis, value: f32) -> InputEvent {
-        InputEvent::PointerAxis { axis, value }
-    }
+    include!("shared/events.rs");
 
     fn press(editor: &mut Editor, which: Key) {
         editor.handle(key(which, true), SIZE);
@@ -607,12 +586,7 @@ mod tests {
         }
         assert_eq!(editor.shapes, shapes);
         assert_eq!(editor.selected, Some(0));
-        editor.handle(
-            InputEvent::HeldKey {
-                key: Key::LEFT_SHIFT,
-            },
-            SIZE,
-        );
+        editor.handle(held(Key::LEFT_SHIFT), SIZE);
         assert!(editor.shift_held());
         press(&mut editor, Key::TAB);
         assert_eq!(editor.selected, Some(editor.shapes.len() - 1));
