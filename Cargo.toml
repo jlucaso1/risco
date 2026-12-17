@@ -39,6 +39,11 @@ name = "editor"
 required-features = ["window", "input"]
 
 [[example]]
+name = "external"
+test = true
+required-features = ["window", "input", "wake"]
+
+[[example]]
 name = "timeline"
 test = true
 required-features = ["window", "input", "text"]

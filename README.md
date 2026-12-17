@@ -505,6 +505,18 @@ Moving to a display with a different preferred scale marks the window dirty. The
 
 Layouts that read `frame.size` on each redraw keep working at every scale, because drawing coordinates follow the buffer size. Callers that placed content at fixed logical positions multiply those positions by `frame.buffer_scale` to draw at the same place.
 
+## External OS integration
+
+The core implements no clipboard, drag and drop or accessibility. A caller that needs them gets `window.native_handle()` inside the `with_window` body and talks to the platform itself. On Wayland the handle carries the `wl_display` and the surface. On Windows it carries the `HWND`. The handle borrows the window, so the type stops it from outliving the call, and the pointers stay valid until `with_window` returns.
+
+The contract has four rules. Use the pointers only on the thread that runs the `with_window` body, between `wait` calls. Never destroy, release or resize an object the core owns. Create peer objects from the display or the window yourself, and destroy each one before the body returns. Dispatch stays with the core, because its loop owns the connection. An extra `wl_display_roundtrip` on the window thread between waits only flushes queued requests and dispatches pending events into the same queues, which is how a paste reads its pipe after asking for it. For results that arrive from elsewhere, publish the data first, call `RedrawHandle::request_redraw`, and consume the data on the next redraw. The wake section above states that contract in full.
+
+[External](examples/external.rs) walks the whole route. It keeps a text buffer, copies and pastes through its own Wayland data device or Win32 clipboard, asks for the text or pointer shape by hit test, lays out from `window.buffer_scale()`, and wakes an idle loop after a worker thread publishes text. It needs the manual loop, so `run` users who need a handle or a cursor shape switch to `with_window` as they already do for Escape as input.
+
+```sh
+forge run --locked --release --features input,wake --example external
+```
+
 ## Pointer and keyboard input
 
 Enable `input` for pointer motion, buttons, scrolling, physical keys and focus events. [Editor](examples/editor.rs) reads `frame.events` on each redraw. The manual loop calls `window.drain_input(&mut events)` until the queue is empty, and can drain remaining events after `Close`.
@@ -512,6 +524,10 @@ Enable `input` for pointer motion, buttons, scrolling, physical keys and focus e
 Coordinates are buffer pixels with positive Y down, matching flat layers and `Frame::size`. Wayland reports surface-local logical coordinates, and Risco scales them to buffer pixels. `Key` holds Linux evdev codes on both platforms, and physical keys from either platform translate to those values. Risco does not interpret keymaps, modifiers, keyboard repeat settings or axis frames.
 
 Scroll values use buffer pixels, positive down and right on both platforms. Wayland multiplies the protocol value by the same buffer factor as positions. Windows defines 120 raw units as 15 logical pixels times the buffer scale and converts smaller deltas proportionally. Windows reports wheel up as positive, so vertical deltas are negated.
+
+Committed text arrives as `InputEvent::Text(char)`, one Unicode scalar per event. Windows sends it from `WM_CHAR`. Wayland sends it from a text-input commit string, split per scalar. Composition previews are not delivered on either platform. Control scalars other than `'\r'`, `'\n'` and `'\t'` are dropped, and the physical key still arrives as its own `Key` event, so act on one form per key and not both.
+
+`window.set_cursor(shape)` requests a pointer shape for hit tests on motion. Windows applies every shape. Wayland applies shapes through the cursor-shape protocol when the compositor offers it, and `CursorShape::Hidden` through an empty cursor. Without cursor-shape, shapes other than Hidden do nothing, and the compositor default shows instead.
 
 The queue holds 64 events and coalesces consecutive motion. Under pressure it drops motion and scroll first. If a key or button transition cannot fit, the queue resets, and holding more than 32 keys or 32 buttons also generates `InputEvent::Reset`. Cancel active drags and clear held input on reset. `window.dropped_input()` counts drops and resets the count. Focus loss emits releases before the leave event. Keys already down at focus arrive as `InputEvent::HeldKey` state before `KeyboardEnter`, not as fresh presses.
 
