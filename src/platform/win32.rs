@@ -579,18 +579,7 @@ impl Default for State {
 }
 
 impl State {
-    /// A fresh Escape press closes unless the caller disabled that
-    /// with the `input` feature. Without the feature there is no
-    /// policy to consult and Escape always closes, as before. The
-    /// queued key event is the caller's either way, and a close
-    /// already received is never undone here.
-    fn escape_pressed(&self) {
-        #[cfg(feature = "input")]
-        if !self.input.borrow().close_on_escape() {
-            return;
-        }
-        self.close.set(true);
-    }
+    escape_pressed_method!();
 
     /// One ordinary key press, fresh or repeated. Only a fresh
     /// press fires the legacy Escape and Space actions, so holding
@@ -612,11 +601,7 @@ impl State {
 
 #[cfg(feature = "input")]
 impl State {
-    fn sync_input_dirty(&self) {
-        if self.input.borrow_mut().take_dirty() {
-            self.dirty.set(true);
-        }
-    }
+    sync_input_dirty_method!();
 
     // Ordinary and system key messages share this tracking. The
     // system-key arms forward to the default procedure afterwards, so
@@ -806,17 +791,7 @@ impl Connection {
         }
     }
 
-    pub fn size(&self) -> [i32; 2] {
-        self.state.pixels.get()
-    }
-
-    pub fn logical_size(&self) -> [i32; 2] {
-        self.state.logical.get()
-    }
-
-    pub fn pixel_size(&self) -> [i32; 2] {
-        self.size()
-    }
+    connection_methods!();
 
     pub fn buffer_scale(&self) -> f32 {
         self.state.dpi.get() as f32 / 96.
@@ -1155,14 +1130,6 @@ impl Connection {
         Ok(self.pending())
     }
 
-    #[cfg(feature = "wake")]
-    pub fn redraw_handle(&self) -> DrawResult<super::RedrawHandle> {
-        if self.state.close.get() {
-            return Err(Error::Disconnected);
-        }
-        self.state.wake.handle()
-    }
-
     pub fn request_frame(&self) -> DrawResult {
         if !self.state.frame_pending.get() {
             self.state.frame_pending.set(true);
@@ -1173,23 +1140,6 @@ impl Connection {
                 .set(now.saturating_add(NOMINAL_FRAME_MS));
         }
         Ok(())
-    }
-
-    #[cfg(feature = "input")]
-    pub fn drain_input(&self, out: &mut [super::InputEvent]) -> usize {
-        self.state.input.borrow_mut().drain_into(out)
-    }
-
-    #[cfg(feature = "input")]
-    pub fn dropped_input(&self) -> u32 {
-        self.state.input.borrow().dropped()
-    }
-
-    /// Set whether a fresh Escape press dispatched after this call
-    /// closes the window. A close already received stands.
-    #[cfg(feature = "input")]
-    pub fn set_close_on_escape(&self, enabled: bool) {
-        self.state.input.borrow_mut().set_close_on_escape(enabled);
     }
 }
 
@@ -1465,9 +1415,9 @@ unsafe extern "system" fn window_proc(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     #[cfg(feature = "input")]
     use super::super::input::Key;
+    use super::*;
 
     #[cfg(feature = "input")]
     #[test]
