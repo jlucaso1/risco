@@ -1419,16 +1419,6 @@ fn rect_span_z<const IGNORE_Z: bool>(
     {
         return None;
     }
-    if IGNORE_Z {
-        if ![z, z1, z2, z3, z4, z5].iter().all(|z| z.is_finite()) {
-            return None;
-        }
-    } else if z != 0. || z1 != 0. || z2 != 0. || z3 != 0. || z4 != 0. || z5 != 0. {
-        return None;
-    }
-    if !x.is_finite() || !y.is_finite() || !right.is_finite() || !bottom.is_finite() {
-        return None;
-    }
     let left = f64::from(x);
     let right_edge = f64::from(right);
     let top_edge = f64::from(y);
@@ -1439,6 +1429,16 @@ fn rect_span_z<const IGNORE_Z: bool>(
         || top_edge > f64::from(height) - 0.5
     {
         return Some((0, 0, 0, 0, first[0].color));
+    }
+    if IGNORE_Z {
+        if ![z, z1, z2, z3, z4, z5].iter().all(|z| z.is_finite()) {
+            return None;
+        }
+    } else if z != 0. || z1 != 0. || z2 != 0. || z3 != 0. || z4 != 0. || z5 != 0. {
+        return None;
+    }
+    if !x.is_finite() || !y.is_finite() || !right.is_finite() || !bottom.is_finite() {
+        return None;
     }
     let x_span = right_edge - left;
     let y_span = bottom_edge - top_edge;
