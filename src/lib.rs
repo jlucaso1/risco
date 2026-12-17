@@ -233,8 +233,11 @@ impl RotationY {
     #[inline]
     /// Rotate the X and Z fields of each vertex in place. Y and color stay unchanged.
     pub fn apply(self, vertices: &mut [Vertex]) {
-        #[cfg(target_arch = "x86_64")]
-        let vertices = if vertices.len() >= 4 && core::arch::is_x86_feature_detected!("avx") {
+        // The detection macro exists only in std, so the AVX path
+        // needs the std feature. Without it x86_64 uses the scalar
+        // loop below, with identical results.
+        #[cfg(all(target_arch = "x86_64", feature = "std"))]
+        let vertices = if vertices.len() >= 4 && is_x86_feature_detected!("avx") {
             let (groups, tail) = vertices.as_chunks_mut::<4>();
             // SAFETY: AVX support includes OS register state and was checked above.
             unsafe {
@@ -252,10 +255,10 @@ impl RotationY {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
 #[target_feature(enable = "avx")]
 unsafe fn rotate_groups(groups: &mut [[Vertex; 4]], sin: f32, cos: f32) {
-    use core::arch::x86_64::*;
+    use std::arch::x86_64::*;
     let s = _mm256_set_ps(-sin, sin, -sin, sin, -sin, sin, -sin, sin);
     let c = _mm256_set1_ps(cos);
     // SAFETY: Each group is 64 contiguous bytes. Only the interleaved x,z
