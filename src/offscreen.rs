@@ -528,11 +528,12 @@ impl Target<'_> {
 
     /// Fill an opaque vertical gradient rect one row at a time.
     /// Both triangles interpolate the same affine field along y,
-    /// so each row holds one source color. The guard mirrors
-    /// `fill_gradient_rect_span`: a row channel within `1e-5` of
-    /// a half-byte boundary returns false before that row is
-    /// written, and the caller redraws both triangles, which
-    /// repaint every span pixel because the fill is opaque.
+    /// so each row holds one source color. A row with a channel
+    /// within `1e-5` of a half-byte boundary is ambiguous: the
+    /// general path's interpolated alpha and weight rounding can
+    /// land on either side of the boundary, so the row keeps its
+    /// original destination pixels here and is blended by the
+    /// general arithmetic below instead.
     fn fill_gradient_columns(
         &mut self,
         gradient: GradientRect,
@@ -549,18 +550,21 @@ impl Target<'_> {
             let py = f64::from(row) + 0.5;
             let t = (py - top) / span;
             let mut color = [0u8; 4];
+            let mut row_ambiguous = false;
             for channel in 0..3 {
                 let value = (from[channel] + t * (to[channel] - from[channel])) * 255.;
-                if (value - value.floor() - 0.5).abs() < 1e-5
-                    && (ambiguous_count == 0 || ambiguous[ambiguous_count - 1] != row)
-                {
-                    if ambiguous_count == ambiguous.len() {
-                        return false;
-                    }
-                    ambiguous[ambiguous_count] = row;
-                    ambiguous_count += 1;
+                if (value - value.floor() - 0.5).abs() < 1e-5 {
+                    row_ambiguous = true;
                 }
                 color[channel] = value.round() as u8;
+            }
+            if row_ambiguous {
+                if ambiguous_count == ambiguous.len() {
+                    return false;
+                }
+                ambiguous[ambiguous_count] = row;
+                ambiguous_count += 1;
+                continue;
             }
             color[3] = 255;
             self.fill_stored_span(
@@ -589,13 +593,9 @@ impl Target<'_> {
                     let Some((nodes, weights, area)) = picked else {
                         continue;
                     };
-                    let src = src_from_weights(weights, area, [&nodes[0], &nodes[1], &nodes[2]]);
                     let index = row as usize * self.stride + x as usize * 4;
-                    for channel in 0..3 {
-                        self.pixels[index + channel] =
-                            (src[channel].clamp(0., 1.) * 255.).round() as u8;
-                    }
-                    self.pixels[index + 3] = (src[3].clamp(0., 1.) * 255.).round() as u8;
+                    let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
+                    blend_gradient_pixel(pixel, weights, area, [&nodes[0], &nodes[1], &nodes[2]]);
                 }
             }
         }
@@ -4463,5 +4463,32 @@ mod tests {
             );
             assert_sentinels(&buffer, 2, stride, width, height, 4);
         }
+    }
+
+    #[test]
+    fn vertical_gradient_ambiguous_row_keeps_general_blend_rounding() {
+        // The interpolated alpha at pixel (0, 0) is just under 1,
+        // so the general blend rounds RGB to 42 where the affine
+        // value lands exactly on 42.5. The row must be blended
+        // from its original destination, not prefilled.
+        let vertex = |x, y, color| Vertex::new([x, y, 0.], color);
+        let black = [0, 0, 0, 255];
+        let white = [255, 255, 255, 255];
+        let a = vertex(0., 0., black);
+        let b = vertex(1., 0., black);
+        let c = vertex(1., 3., white);
+        let d = vertex(0., 3., white);
+        let mut paired = target(1, 3, [0, 0, 0, 0]);
+        let mut generic = target(1, 3, [0, 0, 0, 0]);
+        let mut batch = Batch::default();
+        batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
+        paired.draw_batch(&batch);
+        for tri in [[a, b, c], [a, c, d]] {
+            let mut single = Batch::default();
+            single.triangles(&[tri]).unwrap();
+            generic.draw_batch(&single);
+        }
+        assert_eq!(paired.pixel(0, 0), Some([42, 42, 42, 255]));
+        assert_eq!(generic.pixels(), paired.pixels());
     }
 }
