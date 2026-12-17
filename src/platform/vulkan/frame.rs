@@ -353,6 +353,8 @@ fn backdrop_covers<const N: usize>(
             }
             #[cfg(feature = "textures")]
             Layer::TexturedFlat(_) | Layer::TexturedWorld(_) => return false,
+            #[cfg(all(feature = "textures", feature = "mesh3d"))]
+            Layer::TexturedWorldView(_, _) => return false,
             Layer::Backdrop(_) => unreachable!(),
         }
     }
@@ -1188,9 +1190,11 @@ impl<const N: usize> Frame<N> {
             Layer::Backdrop(_) => Space::Backdrop,
             Layer::World(_) => Space::World,
             #[cfg(feature = "mesh3d")]
-            Layer::WorldView(_, _) | Layer::IndexedWorld(..) => Space::World,
+            Layer::IndexedWorld(..) => Space::World,
             #[cfg(feature = "textures")]
             Layer::TexturedWorld(_) => Space::World,
+            #[cfg(feature = "mesh3d")]
+            _ if l.explicit_view().is_some() => Space::World,
             _ => Space::Flat,
         });
         let mut draws = [false; N];
@@ -1266,17 +1270,12 @@ impl<const N: usize> Frame<N> {
         // Only pushed matrices are baked into commands. Instanced draws
         // read fresh matrices from this image's mapping on every submission.
         #[cfg(feature = "mesh3d")]
-        let custom = scene
-            .layers
-            .iter()
-            .enumerate()
-            .any(|(i, layer)| match layer {
-                crate::Layer::WorldView(batch, _) => !batch.vertices().is_empty(),
-                crate::Layer::IndexedWorld(..) => {
-                    instance_counts[i] == 0 && drawing_mesh(layer).is_some()
-                }
-                _ => false,
-            });
+        let custom = scene.layers.iter().enumerate().any(|(i, layer)| {
+            matches!((*layer).explicit_view(), Some((_, true)))
+                || (matches!(layer, crate::Layer::IndexedWorld(..))
+                    && instance_counts[i] == 0
+                    && drawing_mesh(layer).is_some())
+        });
         #[cfg(not(feature = "mesh3d"))]
         let custom = false;
         let record_needed = record_needed || custom;
@@ -1359,6 +1358,27 @@ impl<const N: usize> Frame<N> {
                     } else {
                         pipes.tex_flat
                     };
+                    #[cfg(feature = "mesh3d")]
+                    let custom = scene.layers[i]
+                        .explicit_view()
+                        .map(|(view, _)| pipeline::projected(size, view));
+                    #[cfg(feature = "mesh3d")]
+                    if let Some(matrix) = &custom {
+                        binder.custom(
+                            pipeline,
+                            pipes.tex_layout,
+                            matrix,
+                            self.buffers.tex_upload.handle,
+                        );
+                    } else {
+                        binder.plain(
+                            pipeline,
+                            pipes.tex_layout,
+                            key.space[i],
+                            self.buffers.tex_upload.handle,
+                        );
+                    }
+                    #[cfg(not(feature = "mesh3d"))]
                     binder.plain(
                         pipeline,
                         pipes.tex_layout,
@@ -1457,10 +1477,9 @@ impl<const N: usize> Frame<N> {
                 (Space::World, false) => pipes.world,
             };
             #[cfg(feature = "mesh3d")]
-            let custom = match scene.layers[i] {
-                crate::Layer::WorldView(_, view) => Some(pipeline::projected(size, view)),
-                _ => None,
-            };
+            let custom = scene.layers[i]
+                .explicit_view()
+                .map(|(view, _)| pipeline::projected(size, view));
             #[cfg(feature = "mesh3d")]
             if let Some(matrix) = &custom {
                 binder.custom(pipeline, pipes.layout, matrix, self.buffers.upload.handle);

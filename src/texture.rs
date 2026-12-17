@@ -368,6 +368,20 @@ mod tests {
             );
             assert_eq!(target.pixels(), &[0; 16]);
         }
+        #[cfg(feature = "mesh3d")]
+        {
+            let view = crate::Transform3D::IDENTITY;
+            let scene = crate::Composition {
+                clear: [255; 4],
+                camera: crate::Camera::default(),
+                layers: [crate::Layer::TexturedWorldView(&batch, &view)],
+            };
+            assert_eq!(
+                target.draw_composition(&scene),
+                Err(Error::UnsupportedLayer)
+            );
+            assert_eq!(target.pixels(), &[0; 16]);
+        }
         Ok(())
     }
 

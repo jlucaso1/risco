@@ -72,6 +72,11 @@ name = "mesh"
 required-features = ["window", "mesh3d"]
 
 [[example]]
+name = "vkcube"
+test = true
+required-features = ["window", "input", "textures", "mesh3d"]
+
+[[example]]
 name = "rotate"
 path = "bench/rotate.rs"
 

@@ -1179,10 +1179,12 @@ pub(super) fn validate_mesh_layers<const N: usize>(
     scene: &crate::Composition<'_, N>,
 ) -> DrawResult {
     for layer in &scene.layers {
+        if let Some((view, nonempty)) = (*layer).explicit_view()
+            && nonempty
+        {
+            view.validate().map_err(|_| crate::Error::InvalidCamera)?;
+        }
         match layer {
-            crate::Layer::WorldView(batch, view) if !batch.vertices().is_empty() => {
-                view.validate().map_err(|_| crate::Error::InvalidCamera)?;
-            }
             crate::Layer::IndexedWorld(mesh, instances, view)
                 if !instances.is_empty() && !mesh.indices().is_empty() =>
             {

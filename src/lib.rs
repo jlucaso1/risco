@@ -779,6 +779,14 @@ pub enum Layer<'a> {
     /// the composition camera. The projection matches `World`.
     #[cfg(feature = "mesh3d")]
     WorldView(&'a Batch, &'a Transform3D),
+    /// Textured world layer drawn with an explicit view transform
+    /// instead of the composition camera, like `WorldView` for plain
+    /// batches. Depth test and write match `TexturedWorld`. A
+    /// non-finite view returns `InvalidCamera` at present time. The
+    /// matrix is pushed on every draw, so a changing view records
+    /// again each frame while the batch itself can stay retained.
+    #[cfg(all(feature = "textures", feature = "mesh3d"))]
+    TexturedWorldView(&'a TexturedBatch, &'a Transform3D),
     /// Checked indexed mesh repeated for each transform in
     /// world space. `None` uses the composition camera view. `Some`
     /// supplies an explicit view like `WorldView`, so indexed
@@ -800,6 +808,8 @@ impl<'a> Layer<'a> {
             Self::Empty => None,
             #[cfg(feature = "textures")]
             Self::TexturedFlat(_) | Self::TexturedWorld(_) => None,
+            #[cfg(all(feature = "textures", feature = "mesh3d"))]
+            Self::TexturedWorldView(_, _) => None,
             #[cfg(feature = "mesh3d")]
             Self::IndexedWorld(_, _, _) => None,
         }
@@ -812,6 +822,25 @@ impl<'a> Layer<'a> {
             Self::Empty | Self::Flat(_) | Self::Backdrop(_) | Self::World(_) => None,
             #[cfg(feature = "mesh3d")]
             Self::WorldView(_, _) | Self::IndexedWorld(_, _, _) => None,
+            #[cfg(all(feature = "textures", feature = "mesh3d"))]
+            Self::TexturedWorldView(b, _) => Some(b),
+        }
+    }
+}
+
+/// The explicit view of a view-carrying layer, with whether its batch
+/// would draw. Plain and textured payloads share this one axis, so
+/// validation, space mapping and custom-record detection stay a single
+/// predicate instead of one match arm per payload. Recording itself
+/// stays split by payload, where the differences are real.
+#[cfg(feature = "mesh3d")]
+impl<'a> Layer<'a> {
+    fn explicit_view(self) -> Option<(&'a Transform3D, bool)> {
+        match self {
+            Self::WorldView(batch, view) => Some((view, !batch.vertices().is_empty())),
+            #[cfg(feature = "textures")]
+            Self::TexturedWorldView(batch, view) => Some((view, !batch.vertices().is_empty())),
+            _ => None,
         }
     }
 }
