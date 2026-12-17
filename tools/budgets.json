@@ -22,8 +22,10 @@
     { "sweep": "equal", "pattern": "moving", "batches": 64, "bytes_per_frame": 6144, "full_uploads_per_frame": 0, "copy_writes_per_frame": 64 },
     { "sweep": "equal", "pattern": "moving", "batches": 1024, "bytes_per_frame": 98304, "full_uploads_per_frame": 0, "copy_writes_per_frame": 1024 },
     { "sweep": "objects", "pattern": "moving", "batches": 8192, "bytes_per_frame": 786432, "full_uploads_per_frame": 0, "copy_writes_per_frame": 8192 },
-    { "sweep": "equal", "pattern": "distant3", "batches": 64, "bytes_per_frame": 786432, "full_uploads_per_frame": 64, "copy_writes_per_frame": 64 },
-    { "sweep": "equal", "pattern": "three_rects", "batches": 1, "bytes_per_frame": 786432, "full_uploads_per_frame": 1, "copy_writes_per_frame": 1 },
+    { "sweep": "equal", "pattern": "distant2", "batches": 64, "bytes_per_frame": 6144, "full_uploads_per_frame": 0, "copy_writes_per_frame": 64 },
+    { "sweep": "equal", "pattern": "distant3", "batches": 64, "bytes_per_frame": 9216, "full_uploads_per_frame": 0, "copy_writes_per_frame": 64 },
+    { "sweep": "equal", "pattern": "clustered3", "batches": 1024, "bytes_per_frame": 294912, "full_uploads_per_frame": 0, "copy_writes_per_frame": 1024 },
+    { "sweep": "equal", "pattern": "three_rects", "batches": 1, "bytes_per_frame": 288, "full_uploads_per_frame": 0, "copy_writes_per_frame": 1 },
     { "sweep": "equal", "pattern": "three_rects", "batches": 64, "bytes_per_frame": 288, "full_uploads_per_frame": 0, "copy_writes_per_frame": 3 },
     { "sweep": "equal", "pattern": "three_rects", "batches": 1024, "bytes_per_frame": 288, "full_uploads_per_frame": 0, "copy_writes_per_frame": 3 }
   ],

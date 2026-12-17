@@ -62,7 +62,7 @@ struct TexSlot {
 pub(crate) struct RetainedUpload {
     version: u32,
     floor: u32,
-    edits: [std::ops::Range<u32>; 2],
+    edits: [std::ops::Range<u32>; 3],
 }
 
 impl RetainedUpload {
@@ -76,7 +76,7 @@ impl RetainedUpload {
         *self = Self {
             version,
             floor: version,
-            edits: [0..0, 0..0],
+            edits: [0..0, 0..0, 0..0],
         };
     }
 
@@ -102,13 +102,20 @@ impl RetainedUpload {
     }
 
     #[cfg(test)]
-    pub(crate) fn edits(&self) -> [std::ops::Range<u32>; 2] {
+    pub(crate) fn edits(&self) -> [std::ops::Range<u32>; 3] {
         self.edits.clone()
     }
 
     #[cold]
     fn shift(&mut self, next: std::ops::Range<u32>) {
-        if !self.edits[1].is_empty() && self.edits[1] != next {
+        // The rotation below discards edits[2]. It only needs the
+        // collapse-or-evict handling when that range is lost, that
+        // is, when no retained slot or the incoming range repeats it.
+        let lost = !self.edits[2].is_empty()
+            && self.edits[2] != next
+            && self.edits[2] != self.edits[0]
+            && self.edits[2] != self.edits[1];
+        if lost {
             // Collapsing keeps the floor because the union covers every
             // range a slot at or above the floor can have missed. The cap
             // bounds repeated collapses, since a collapsed range counts
@@ -116,7 +123,7 @@ impl RetainedUpload {
             let mut start = next.start;
             let mut end = next.end;
             let mut parts = (next.end - next.start) as u64;
-            for range in [&self.edits[0], &self.edits[1]] {
+            for range in &self.edits {
                 if !range.is_empty() {
                     start = start.min(range.start);
                     end = end.max(range.end);
@@ -125,13 +132,16 @@ impl RetainedUpload {
             }
             let union = (end - start) as u64;
             if union <= 16_384 && union <= parts.saturating_mul(4) {
-                self.edits = [start..end, 0..0];
+                self.edits = [start..end, 0..0, 0..0];
                 return;
             }
             // A slot older than the discarded history must receive the full batch.
-            self.floor = self.version - 2;
+            self.floor = self.version - 3;
         }
-        self.edits[1] = std::mem::replace(&mut self.edits[0], next);
+        let prev1 = std::mem::replace(&mut self.edits[1], 0..0);
+        let prev0 = std::mem::replace(&mut self.edits[0], next);
+        self.edits[1] = prev0;
+        self.edits[2] = prev1;
     }
 }
 
@@ -644,16 +654,33 @@ impl Upload {
         {
             copy(0..vertices.len());
         } else if self.version != r.version {
-            let [a, b] = &r.edits;
-            let mut span = a.clone();
-            if !b.is_empty() && self.version + 1 < r.version {
-                if a.end < b.start || b.end < a.start {
-                    copy(b.start as usize..b.end as usize);
-                } else {
-                    span = a.start.min(b.start)..a.end.max(b.end);
+            let lag = r.version.saturating_sub(self.version);
+            let take = if lag == 0 { 1 } else { lag.min(3) as usize };
+            let mut spans: [std::ops::Range<u32>; 3] = [0..0, 0..0, 0..0];
+            let mut count = 0;
+            for range in r.edits[..take].iter().filter(|range| !range.is_empty()) {
+                spans[count] = range.clone();
+                count += 1;
+            }
+            // At most three spans, newest first. Insertion sort by
+            // start keeps this allocation-free on the upload path.
+            for i in 1..count {
+                let mut j = i;
+                while j > 0 && spans[j].start < spans[j - 1].start {
+                    spans.swap(j, j - 1);
+                    j -= 1;
                 }
             }
-            copy(span.start as usize..span.end as usize);
+            let mut merged = spans[0].clone();
+            for span in &spans[1..count] {
+                if span.start <= merged.end {
+                    merged.end = merged.end.max(span.end);
+                } else {
+                    copy(merged.start as usize..merged.end as usize);
+                    merged = span.clone();
+                }
+            }
+            copy(merged.start as usize..merged.end as usize);
         }
         self.id = id;
         self.offset = offset as u32;
@@ -1753,7 +1780,7 @@ mod tests {
         batch.retain();
         second.write(&mut b, 0, &batch);
         assert_eq!(crate::platform::checks::take_upload(), 32);
-        assert_eq!(batch.upload.edits, [4..5, 1..2]);
+        assert_eq!(batch.upload.edits, [4..5, 1..2, 0..0]);
         let read = |v: &[MaybeUninit<Vertex>]| {
             // Both arrays start initialized, and every subsequent write is a full vertex.
             v.iter()
@@ -1809,7 +1836,7 @@ mod tests {
             batch.edit(i..i + 1).unwrap()[0].color = [3; 4];
         }
         slot.write(&mut memory, 0, &batch);
-        assert_eq!(take_upload(), 100002 * 16);
+        assert_eq!(take_upload(), 3 * 16);
         batch.upload.version = u32::MAX - 1;
         batch.vertices_mut()[42].color = [4; 4];
         slot.write(&mut memory, 0, &batch);
@@ -1838,13 +1865,13 @@ mod tests {
         assert_eq!(take_upload(), 12 * 16);
         assert_matches(&dst, 0, &batch, 0, 0);
         paint(&mut batch, 1518..1524, 41002);
-        assert_eq!(batch.upload.edits(), [1500..1524, 0..0]);
+        assert_eq!(batch.upload.edits(), [1518..1524, 1509..1515, 1500..1506]);
         assert_eq!(batch.upload.floor(), floor);
         recent.write(&mut dst, 0, &batch);
-        assert_eq!(take_upload(), 24 * 16);
+        assert_eq!(take_upload(), 6 * 16);
         assert_matches(&dst, 0, &batch, 1, 0);
         lagging.write(&mut dst, 0, &batch);
-        assert_eq!(take_upload(), 24 * 16);
+        assert_eq!(take_upload(), 18 * 16);
         assert_matches(&dst, 0, &batch, 2, 0);
         for cycle in 0..10u32 {
             paint(&mut batch, 1500..1506, 42000 + cycle * 3);
@@ -1853,12 +1880,12 @@ mod tests {
         }
         assert_eq!(batch.upload.floor(), floor);
         lagging.write(&mut dst, 0, &batch);
-        assert_eq!(take_upload(), 24 * 16);
+        assert_eq!(take_upload(), 18 * 16);
         assert_matches(&dst, 0, &batch, 3, 0);
     }
 
     #[test]
-    fn distant_third_edit_still_raises_floor() {
+    fn distant_third_edit_stays_in_journal_until_fourth() {
         use crate::platform::checks::take_upload;
         let mut batch = retained_batch(4000, 50000);
         let mut dst = blank_dst(12000);
@@ -1869,9 +1896,67 @@ mod tests {
         paint(&mut batch, 0..6, 51000);
         paint(&mut batch, 6000..6006, 51001);
         paint(&mut batch, 11994..12000, 51002);
-        assert_eq!(batch.upload.edits(), [11994..12000, 6000..6006]);
-        assert_eq!(batch.upload.floor(), batch.upload.version_now() - 2);
+        assert_eq!(batch.upload.edits(), [11994..12000, 6000..6006, 0..6]);
+        assert_eq!(batch.upload.floor(), floor);
+        slot.write(&mut dst, 0, &batch);
+        assert_eq!(take_upload(), 18 * 16);
+        assert_matches(&dst, 0, &batch, 0, 0);
+        paint(&mut batch, 3000..3006, 51003);
+        assert_eq!(batch.upload.edits(), [3000..3006, 11994..12000, 6000..6006]);
+        assert_eq!(batch.upload.floor(), batch.upload.version_now() - 3);
         assert!(batch.upload.floor() > floor);
+        slot.write(&mut dst, 0, &batch);
+        assert_eq!(take_upload(), 6 * 16);
+        assert_matches(&dst, 0, &batch, 1, 0);
+    }
+
+    #[test]
+    fn alternating_two_ranges_never_evict() {
+        use crate::platform::checks::take_upload;
+        let mut batch = retained_batch(4000, 52000);
+        let mut dst = blank_dst(12000);
+        let mut slot = Upload::default();
+        slot.write(&mut dst, 0, &batch);
+        take_upload();
+        let floor = batch.upload.floor();
+        for cycle in 0..10u32 {
+            paint(&mut batch, 0..6, 53000 + cycle * 2);
+            paint(&mut batch, 6000..6006, 53001 + cycle * 2);
+            slot.write(&mut dst, 0, &batch);
+            assert_eq!(take_upload(), 12 * 16);
+            assert_matches(&dst, 0, &batch, cycle, 0);
+        }
+        assert_eq!(batch.upload.floor(), floor);
+    }
+
+    #[test]
+    fn overlapping_ranges_merge_in_one_write() {
+        use crate::platform::checks::take_upload;
+        let mut batch = retained_batch(100, 54000);
+        let mut dst = blank_dst(300);
+        let mut slot = Upload::default();
+        slot.write(&mut dst, 0, &batch);
+        take_upload();
+        paint(&mut batch, 0..10, 55000);
+        paint(&mut batch, 5..15, 55001);
+        paint(&mut batch, 12..20, 55002);
+        slot.write(&mut dst, 0, &batch);
+        assert_eq!(take_upload(), 20 * 16);
+        assert_matches(&dst, 0, &batch, 0, 0);
+    }
+
+    #[test]
+    fn lagging_slot_below_floor_copies_full_after_eviction() {
+        use crate::platform::checks::take_upload;
+        let mut batch = retained_batch(4000, 56000);
+        let mut dst = blank_dst(12000);
+        let mut slot = Upload::default();
+        slot.write(&mut dst, 0, &batch);
+        take_upload();
+        paint(&mut batch, 0..6, 57000);
+        paint(&mut batch, 6000..6006, 57001);
+        paint(&mut batch, 11994..12000, 57002);
+        paint(&mut batch, 3000..3006, 57003);
         slot.write(&mut dst, 0, &batch);
         assert_eq!(take_upload(), 12000 * 16);
         assert_matches(&dst, 0, &batch, 0, 0);

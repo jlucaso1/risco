@@ -177,7 +177,7 @@ const _: () = {
         any(target_os = "linux", target_os = "windows"),
         feature = "window"
     )) {
-        24
+        32
     } else {
         0
     };
