@@ -498,36 +498,21 @@ impl Target<'_> {
         };
         // Z clipping stays within the original bounds. Strict comparisons
         // keep centers on a top-left edge eligible for coverage.
-        let [x, y, z] = tri[0].position;
-        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        if !tri.iter().all(|v| v.position.iter().all(|c| c.is_finite())) {
             return;
         }
-        let (mut min_x, mut min_y, mut min_z) = (x, y, z);
-        let (mut max_x, mut max_y, mut max_z) = (x, y, z);
-        for vertex in &tri[1..] {
-            let [x, y, z] = vertex.position;
-            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-                return;
-            }
-            if x < min_x {
-                min_x = x;
-            }
-            if y < min_y {
-                min_y = y;
-            }
-            if z < min_z {
-                min_z = z;
-            }
-            if x > max_x {
-                max_x = x;
-            }
-            if y > max_y {
-                max_y = y;
-            }
-            if z > max_z {
-                max_z = z;
-            }
-        }
+        let [min_x, min_y, min_z] = tri[1..]
+            .iter()
+            .map(|v| v.position)
+            .fold(tri[0].position, |lo, p| {
+                [lo[0].min(p[0]), lo[1].min(p[1]), lo[2].min(p[2])]
+            });
+        let [max_x, max_y, max_z] = tri[1..]
+            .iter()
+            .map(|v| v.position)
+            .fold(tri[0].position, |hi, p| {
+                [hi[0].max(p[0]), hi[1].max(p[1]), hi[2].max(p[2])]
+            });
         if max_z < -1. || min_z > 1. {
             return;
         }
@@ -733,13 +718,7 @@ impl Target<'_> {
 
     #[inline]
     fn blend_gradient_at(&mut self, index: usize, weights: [f64; 3], area: f64, nodes: [&Node; 3]) {
-        let weights = [weights[0] / area, weights[1] / area, weights[2] / area];
-        let mut src = [0.; 4];
-        for (weight, node) in weights.iter().zip(nodes) {
-            for (channel, value) in src.iter_mut().zip(node.color) {
-                *channel += weight * f64::from(value);
-            }
-        }
+        let src = src_from_weights(weights, area, nodes);
         let alpha = src[3];
         let rest = 1. - alpha;
         // Stored destination bytes are premultiplied. Source color
@@ -846,13 +825,7 @@ impl Target<'_> {
         let nodes = [v0, v1, v2];
         let step_w = [v1.y - v2.y, v2.y - v0.y, v0.y - v1.y];
         let w_epsilon = span_prod * (1.0 / 1_099_511_627_776.0);
-        let mut step_src = [0.; 4];
-        for (i, node) in nodes.iter().enumerate() {
-            let coeff = step_w[i] / area;
-            for (channel, value) in step_src.iter_mut().zip(node.color) {
-                *channel += coeff * f64::from(value);
-            }
-        }
+        let step_src = src_from_weights(step_w, area, nodes);
         // Fixed-point source: RGB in Q16 byte units, alpha as a Q24
         // fraction. Rounding the direct source and each of the at
         // most 128 steps before a resync moves RGB by under 65 Q16
@@ -1041,6 +1014,7 @@ fn direct_at(v0: &Node, v1: &Node, v2: &Node, px: f64, py: f64, area: f64) -> ([
     (w, src_from_weights(w, area, [v0, v1, v2]))
 }
 
+#[inline]
 fn src_from_weights(w: [f64; 3], area: f64, nodes: [&Node; 3]) -> [f64; 4] {
     let weights = [w[0] / area, w[1] / area, w[2] / area];
     let mut src = [0.; 4];
