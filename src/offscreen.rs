@@ -543,11 +543,12 @@ impl Target<'_> {
                 for channel in 0..3 {
                     let value = base[channel] + t * slope[channel];
                     let shifted = value + 0.5;
-                    let frac = shifted - (shifted as u32) as f64;
+                    let byte = shifted as u8;
+                    let frac = shifted - f64::from(byte);
                     if frac < 1e-6 || frac > 1.0 - 1e-6 {
                         hit = true;
                     }
-                    color[channel] = shifted as u8;
+                    color[channel] = byte;
                 }
                 t += inv_span;
                 if hit {
@@ -614,11 +615,12 @@ impl Target<'_> {
             for channel in 0..3 {
                 let value = (from[channel] + t * (to[channel] - from[channel])) * 255.;
                 let shifted = value + 0.5;
-                let frac = shifted - (shifted as u32) as f64;
+                let byte = shifted as u8;
+                let frac = shifted - f64::from(byte);
                 if frac < 1e-6 || frac > 1.0 - 1e-6 {
                     row_ambiguous = true;
                 }
-                color[channel] = shifted as u8;
+                color[channel] = byte;
             }
             if row_ambiguous {
                 if ambiguous_count == ambiguous.len() {
