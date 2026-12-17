@@ -1786,6 +1786,44 @@ macro_rules! rect_pair_geometry {
                     ],
                 )
             } else {
+                // Cheap certain-reject before classification: a rect
+                // pair has at most two distinct x and two distinct y
+                // coordinates among its six vertices. Anything else
+                // cannot be a rect pair, whatever the colors say.
+                let x2 = if right != x {
+                    right
+                } else if right2 != x {
+                    right2
+                } else if x3 != x {
+                    x3
+                } else if x4 != x {
+                    x4
+                } else {
+                    x5
+                };
+                let y2 = if top != y {
+                    top
+                } else if bottom != y {
+                    bottom
+                } else if y3 != y {
+                    y3
+                } else if y4 != y {
+                    y4
+                } else {
+                    y5
+                };
+                if !((right2 == x || right2 == x2)
+                    && (x3 == x || x3 == x2)
+                    && (x4 == x || x4 == x2)
+                    && (x5 == x || x5 == x2)
+                    && (top == y || top == y2)
+                    && (bottom == y || bottom == y2)
+                    && (y3 == y || y3 == y2)
+                    && (y4 == y || y4 == y2)
+                    && (y5 == y || y5 == y2))
+                {
+                    break 'rect_pair_geometry None;
+                }
                 let Some(classified) = rect_corners(first, second) else {
                     break 'rect_pair_geometry None;
                 };
