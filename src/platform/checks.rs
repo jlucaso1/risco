@@ -444,7 +444,7 @@ fn manual_loop_and_custom_layers() -> DrawResult {
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn opaque_world_draws_skip_blending() -> DrawResult {
-    use crate::{Batch, Camera, Composition, Event, Layer, with_window};
+    use crate::{Batch, Event, Layer, with_window};
     with_window::<3, _>(c"Opaque world", [320, 240], |window, renderer| {
         assert!(matches!(window.wait()?, Event::Redraw { .. }));
         let [w, h] = window.size();
@@ -457,28 +457,13 @@ fn opaque_world_draws_skip_blending() -> DrawResult {
         let mut world = Batch::default();
         world.triangle(triangle([0, 200, 0, 255]))?;
         world.retain();
-        let render = |window: &mut crate::Window<'_>,
-                      renderer: &mut crate::Renderer<'_, 3>,
-                      layers: [Layer<'_>; 3]|
-         -> DrawResult<(Vec<u8>, usize)> {
-            let plan = Composition {
-                clear: [0, 0, 255, 255],
-                camera: Camera::default(),
-                layers,
-            };
-            take_opaque_draws();
-            window.request_frame()?;
-            let pixels = renderer.gpu.render_pixels(&plan)?;
-            assert!(matches!(window.wait()?, Event::Redraw { .. }));
-            Ok((pixels, take_opaque_draws()))
-        };
         // An opaque world triangle over a translucent background
         // writes its color and alpha exactly, on the blend-disabled
         // pipeline. Each swapchain image records once, so later
         // frames of the same composition may record nothing.
         let mut recorded = 0;
         for _ in 0..8 {
-            let (pixels, opaque) = render(
+            let (pixels, opaque) = render_layers(
                 window,
                 renderer,
                 [Layer::Flat(&background), Layer::World(&world), Layer::Empty],
@@ -501,7 +486,7 @@ fn opaque_world_draws_skip_blending() -> DrawResult {
             vertex.color = [0, 200, 0, 128];
         }
         for _ in 0..8 {
-            let (pixels, opaque) = render(
+            let (pixels, opaque) = render_layers(
                 window,
                 renderer,
                 [Layer::Flat(&background), Layer::World(&world), Layer::Empty],
@@ -518,14 +503,14 @@ fn opaque_world_draws_skip_blending() -> DrawResult {
         world.triangle(triangle([0, 200, 0, 255]))?;
         world.triangle(triangle([0, 0, 200, 254]))?;
         world.retain();
-        let (_, opaque) = render(
+        let (_, opaque) = render_layers(
             window,
             renderer,
             [Layer::Flat(&background), Layer::World(&world), Layer::Empty],
         )?;
         assert_eq!(opaque, 0);
         // Flat layers keep blending even when fully opaque.
-        let (_, opaque) = render(
+        let (_, opaque) = render_layers(
             window,
             renderer,
             [Layer::Flat(&background), Layer::Empty, Layer::Empty],
@@ -538,7 +523,7 @@ fn opaque_world_draws_skip_blending() -> DrawResult {
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn backdrop_fills_only_uncovered_pixels() -> DrawResult {
-    use crate::{Batch, Camera, Composition, Event, Layer, with_window};
+    use crate::{Batch, Event, Layer, with_window};
     with_window::<3, _>(c"Backdrop", [320, 240], |window, renderer| {
         assert!(matches!(window.wait()?, Event::Redraw { .. }));
         let [w, h] = window.size();
@@ -557,20 +542,6 @@ fn backdrop_fills_only_uncovered_pixels() -> DrawResult {
         let mut veil = Batch::default();
         veil.rect(0., 0., w as f32, h as f32, [0, 0, 255, 128])?;
         veil.retain();
-        let render = |window: &mut crate::Window<'_>,
-                      renderer: &mut crate::Renderer<'_, 3>,
-                      layers: [Layer<'_>; 3]|
-         -> DrawResult<Vec<u8>> {
-            let plan = Composition {
-                clear: [0, 0, 255, 255],
-                camera: Camera::default(),
-                layers,
-            };
-            window.request_frame()?;
-            let pixels = renderer.gpu.render_pixels(&plan)?;
-            assert!(matches!(window.wait()?, Event::Redraw { .. }));
-            Ok(pixels)
-        };
         // Backdrop after the world: the triangle keeps its exact
         // color where it covered the pixel, the backdrop fills the
         // uncovered corner. Alternating the same slot between Flat
@@ -582,14 +553,15 @@ fn backdrop_fills_only_uncovered_pixels() -> DrawResult {
             } else {
                 Layer::Flat(&backdrop)
             };
-            let pixels = render(window, renderer, [Layer::World(&world), sky, Layer::Empty])?;
+            let (pixels, _) =
+                render_layers(window, renderer, [Layer::World(&world), sky, Layer::Empty])?;
             assert_eq!(pixels[corner..corner + 3], [255, 0, 0], "frame {i}");
             let want_center = if i % 2 == 0 { [0, 200, 0] } else { [255, 0, 0] };
             assert_eq!(pixels[center..center + 3], want_center, "frame {i}");
         }
         // A translucent backdrop blends over the clear color where
         // uncovered and still loses to the world triangle.
-        let pixels = render(
+        let (pixels, _) = render_layers(
             window,
             renderer,
             [Layer::World(&world), Layer::Backdrop(&veil), Layer::Empty],
@@ -603,7 +575,7 @@ fn backdrop_fills_only_uncovered_pixels() -> DrawResult {
         // Backdrops write no depth: a second backdrop at the same
         // far depth still blends over the first instead of failing
         // the depth test against it.
-        let pixels = render(
+        let (pixels, _) = render_layers(
             window,
             renderer,
             [
@@ -620,7 +592,7 @@ fn backdrop_fills_only_uncovered_pixels() -> DrawResult {
         );
         // Backdrop before the world also works: it writes no depth
         // for the world triangle to fight, and fills the corner.
-        let pixels = render(
+        let (pixels, _) = render_layers(
             window,
             renderer,
             [
@@ -902,21 +874,11 @@ pub(super) mod profile;
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn vulkan_gpu_timing_and_memory_evidence() -> DrawResult {
-    use crate::{Batch, Camera, Composition, Layer, Rect};
+    use crate::{Camera, Composition, Layer};
     let _guard = MeasuringGuard::new();
     Connection::with_window(c"Risco GPU evidence", [320, 240], |window| {
         let mut gpu = Gpu::open(window)?;
-        let mut batch = Batch::default();
-        batch.reserve_triangles(128 * 128 * 2)?;
-        for row in 0..128 {
-            for col in 0..128 {
-                batch.canvas().rect(
-                    Rect::new(col as f32 * 2., row as f32 * 2., 2., 2.),
-                    [col as u8, row as u8, 128, 255],
-                )?;
-            }
-        }
-        batch.retain();
+        let batch = grid_batch()?;
         let composition = Composition {
             clear: [0, 0, 0, 255],
             camera: Camera::default(),
@@ -1005,6 +967,80 @@ pub(super) fn rgb_close(got: [u8; 3], want: [u8; 3], tolerance: u8) -> bool {
     got.iter()
         .zip(want)
         .all(|(&a, b)| a.abs_diff(b) <= tolerance)
+}
+
+#[cfg(feature = "textures")]
+pub(super) fn assert_rgb(
+    pixels: &[u8],
+    window: &Connection,
+    x: usize,
+    y: usize,
+    want: [u8; 3],
+    tolerance: u8,
+) {
+    let got = sample_rgb(pixels, window, x, y);
+    assert!(
+        rgb_close(got, want, tolerance),
+        "pixel ({x},{y}) got {got:?}, want {want:?}"
+    );
+}
+
+#[cfg(feature = "mesh3d")]
+fn octahedron() -> DrawResult<(crate::Mesh, [crate::Transform3D; 2])> {
+    use crate::{Mesh, Transform3D, Vertex};
+    let vertex = |p: [f32; 3], c: [u8; 4]| Vertex::new(p, c);
+    let mesh = Mesh::new(
+        &[
+            vertex([1., 0., 0.], [255, 0, 0, 255]),
+            vertex([-1., 0., 0.], [0, 255, 0, 255]),
+            vertex([0., 1., 0.], [0, 0, 255, 255]),
+            vertex([0., -1., 0.], [255, 255, 0, 255]),
+            vertex([0., 0., 1.], [0, 255, 255, 255]),
+            vertex([0., 0., -1.], [255, 0, 255, 255]),
+        ],
+        &[
+            4, 0, 2, 4, 2, 1, 4, 1, 3, 4, 3, 0, 5, 2, 0, 5, 1, 2, 5, 3, 1, 5, 0, 3,
+        ],
+    )?;
+    let instances = [
+        Transform3D::translation([-0.5, 0., 0.]) * Transform3D::scale([1.3; 3]),
+        Transform3D::translation([0.6, 0.2, 0.9])
+            * Transform3D::rotation_y(0.7)
+            * Transform3D::scale([0.9; 3]),
+    ];
+    Ok((mesh, instances))
+}
+
+fn render_layers(
+    window: &mut crate::Window<'_>,
+    renderer: &mut crate::Renderer<'_, 3>,
+    layers: [crate::Layer<'_>; 3],
+) -> DrawResult<(Vec<u8>, usize)> {
+    let plan = crate::Composition {
+        clear: [0, 0, 255, 255],
+        camera: crate::Camera::default(),
+        layers,
+    };
+    take_opaque_draws();
+    window.request_frame()?;
+    let pixels = renderer.gpu.render_pixels(&plan)?;
+    assert!(matches!(window.wait()?, super::Event::Redraw { .. }));
+    Ok((pixels, take_opaque_draws()))
+}
+
+pub(super) fn grid_batch() -> DrawResult<crate::Batch> {
+    let mut batch = crate::Batch::default();
+    batch.reserve_triangles(128 * 128 * 2)?;
+    for row in 0..128 {
+        for col in 0..128 {
+            batch.canvas().rect(
+                crate::Rect::new(col as f32 * 2., row as f32 * 2., 2., 2.),
+                [col as u8, row as u8, 128, 255],
+            )?;
+        }
+    }
+    batch.retain();
+    Ok(batch)
 }
 
 #[cfg(feature = "mesh3d")]
@@ -1289,28 +1325,10 @@ fn two_bit_alpha_matches_per_step_quantization() -> DrawResult {
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn indexed_world_matches_expanded_world() -> DrawResult {
-    use crate::{Batch, Camera, Composition, Error, Layer, Mesh, Transform3D};
+    use crate::{Batch, Camera, Composition, Error, Layer, Transform3D};
     Connection::with_window(c"Indexed mesh", [320, 240], |window| {
         let mut gpu = Gpu::open(window)?;
-        let vertex = |p: [f32; 3], c: [u8; 4]| Vertex::new(p, c);
-        let vertices = [
-            vertex([1., 0., 0.], [255, 0, 0, 255]),
-            vertex([-1., 0., 0.], [0, 255, 0, 255]),
-            vertex([0., 1., 0.], [0, 0, 255, 255]),
-            vertex([0., -1., 0.], [255, 255, 0, 255]),
-            vertex([0., 0., 1.], [0, 255, 255, 255]),
-            vertex([0., 0., -1.], [255, 0, 255, 255]),
-        ];
-        let indices = [
-            4, 0, 2, 4, 2, 1, 4, 1, 3, 4, 3, 0, 5, 2, 0, 5, 1, 2, 5, 3, 1, 5, 0, 3,
-        ];
-        let mesh = Mesh::new(&vertices, &indices)?;
-        let instances = [
-            Transform3D::translation([-0.5, 0., 0.]) * Transform3D::scale([1.3; 3]),
-            Transform3D::translation([0.6, 0.2, 0.9])
-                * Transform3D::rotation_y(0.7)
-                * Transform3D::scale([0.9; 3]),
-        ];
+        let (mesh, instances) = octahedron()?;
         let camera = Camera {
             distance: 6.,
             pitch_degrees: 18.,
@@ -1339,12 +1357,12 @@ fn indexed_world_matches_expanded_world() -> DrawResult {
             DRAWS.take(),
             (
                 instances::calls(instances.len()),
-                instances.len() * indices.len()
+                instances.len() * mesh.indices().len()
             )
         );
         window.request_frame()?;
         let expanded_pixels = gpu.render_pixels(&expanded)?;
-        assert_eq!(DRAWS.take(), (1, instances.len() * indices.len()));
+        assert_eq!(DRAWS.take(), (1, instances.len() * mesh.indices().len()));
         window.request_frame()?;
         let viewed_pixels = gpu.render_pixels(&viewed)?;
         assert!(
@@ -1492,28 +1510,10 @@ fn custom_view_transitions_do_not_reuse_recorded_commands() -> DrawResult {
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn indexed_world_with_explicit_view_matches_expanded() -> DrawResult {
-    use crate::{Batch, Camera, Composition, Layer, Mesh, Transform3D};
+    use crate::{Batch, Camera, Composition, Layer, Transform3D};
     Connection::with_window(c"Mixed views", [320, 240], |window| {
         let mut gpu = Gpu::open(window)?;
-        let vertex = |p: [f32; 3], c: [u8; 4]| Vertex::new(p, c);
-        let vertices = [
-            vertex([1., 0., 0.], [255, 0, 0, 255]),
-            vertex([-1., 0., 0.], [0, 255, 0, 255]),
-            vertex([0., 1., 0.], [0, 0, 255, 255]),
-            vertex([0., -1., 0.], [255, 255, 0, 255]),
-            vertex([0., 0., 1.], [0, 255, 255, 255]),
-            vertex([0., 0., -1.], [255, 0, 255, 255]),
-        ];
-        let indices = [
-            4, 0, 2, 4, 2, 1, 4, 1, 3, 4, 3, 0, 5, 2, 0, 5, 1, 2, 5, 3, 1, 5, 0, 3,
-        ];
-        let mesh = Mesh::new(&vertices, &indices)?;
-        let instances = [
-            Transform3D::translation([-0.5, 0., 0.]) * Transform3D::scale([1.3; 3]),
-            Transform3D::translation([0.6, 0.2, 0.9])
-                * Transform3D::rotation_y(0.7)
-                * Transform3D::scale([0.9; 3]),
-        ];
+        let (mesh, instances) = octahedron()?;
         let mut expanded_batch = Batch::default();
         expanded_batch.mesh_instances(&mesh, &instances)?;
         let camera = Camera {
@@ -1545,7 +1545,7 @@ fn indexed_world_with_explicit_view_matches_expanded() -> DrawResult {
             DRAWS.take(),
             (
                 1 + 2 * instances::calls(instances.len()),
-                3 * instances.len() * indices.len()
+                3 * instances.len() * mesh.indices().len()
             )
         );
         {

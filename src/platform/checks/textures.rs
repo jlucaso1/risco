@@ -1,5 +1,6 @@
 use super::{
-    Connection, DrawResult, Gpu, center_rgb, render_frame, rgb_close, sample_rgb, sample_rgba,
+    Connection, DrawResult, Gpu, assert_rgb, center_rgb, render_frame, rgb_close, sample_rgb,
+    sample_rgba,
 };
 #[cfg(feature = "textures")]
 use crate::Texture;
@@ -75,27 +76,11 @@ fn textured_layer_orientation_alpha_and_update() -> DrawResult {
         };
         let pixels = render_frame(&mut gpu, window, &plan)?;
         // Top left texel under the translucent yellow overlay.
-        assert!(
-            rgb_close(sample_rgb(&pixels, window, 64, 64), [255, 128, 0], 2),
-            "{:?}",
-            sample_rgb(&pixels, window, 64, 64)
-        );
-        assert!(
-            rgb_close(sample_rgb(&pixels, window, 128, 64), [0, 255, 0], 2),
-            "{:?}",
-            sample_rgb(&pixels, window, 128, 64)
-        );
-        assert!(
-            rgb_close(sample_rgb(&pixels, window, 64, 128), [0, 0, 255], 2),
-            "{:?}",
-            sample_rgb(&pixels, window, 64, 128)
-        );
+        assert_rgb(&pixels, window, 64, 64, [255, 128, 0], 2);
+        assert_rgb(&pixels, window, 128, 64, [0, 255, 0], 2);
+        assert_rgb(&pixels, window, 64, 128, [0, 0, 255], 2);
         // Half transparent white over the black clear color.
-        assert!(
-            rgb_close(sample_rgb(&pixels, window, 128, 128), [128, 128, 128], 2),
-            "{:?}",
-            sample_rgb(&pixels, window, 128, 128)
-        );
+        assert_rgb(&pixels, window, 128, 128, [128, 128, 128], 2);
         super::take_texture_uploads();
         for texel in image.pixels_mut().as_chunks_mut::<4>().0 {
             *texel = [0, 255, 255, 255];
@@ -105,11 +90,7 @@ fn textured_layer_orientation_alpha_and_update() -> DrawResult {
         gpu.update_texture(texture, &image)?;
         assert_eq!(super::take_texture_uploads(), 0);
         let pixels = render_frame(&mut gpu, window, &plan)?;
-        assert!(
-            rgb_close(sample_rgb(&pixels, window, 128, 128), [0, 255, 255], 2),
-            "{:?}",
-            sample_rgb(&pixels, window, 128, 128)
-        );
+        assert_rgb(&pixels, window, 128, 128, [0, 255, 255], 2);
         gpu.destroy_texture(texture)?;
         assert_eq!(
             gpu.update_texture(texture, &image),
@@ -138,11 +119,7 @@ fn textured_layer_orientation_alpha_and_update() -> DrawResult {
             ..plan
         };
         let pixels = render_frame(&mut gpu, window, &plan2)?;
-        assert!(
-            rgb_close(sample_rgb(&pixels, window, 128, 128), [0, 255, 255], 2),
-            "{:?}",
-            sample_rgb(&pixels, window, 128, 128)
-        );
+        assert_rgb(&pixels, window, 128, 128, [0, 255, 255], 2);
         Ok(())
     })
 }
