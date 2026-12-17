@@ -1412,17 +1412,6 @@ fn covered_weights(
 /// a byte from a rounding boundary, so that margin keeps the rounding the
 /// same. A pair too thin for the ratio keeps the general path.
 #[inline]
-#[cfg(test)]
-fn rect_span(
-    first: &[Vertex; 3],
-    second: &[Vertex; 3],
-    width: u32,
-    height: u32,
-) -> Option<(u32, u32, u32, u32, Color)> {
-    rect_span_z::<false>(first, second, width, height)
-}
-
-#[inline]
 fn rect_span_z<const IGNORE_Z: bool>(
     first: &[Vertex; 3],
     second: &[Vertex; 3],
@@ -3389,17 +3378,17 @@ mod tests {
         batch.rect(0.5, 1., 2., 3., [200, 100, 50, 128]).unwrap();
         let tris = batch.vertices().as_chunks::<3>().0;
         assert_eq!(
-            rect_span(&tris[0], &tris[1], 6, 5),
+            rect_span_z::<false>(&tris[0], &tris[1], 6, 5),
             Some((0, 2, 1, 4, [200, 100, 50, 128]))
         );
         let mut recolored = tris[1];
         recolored[0].color = [0, 0, 0, 128];
-        assert_eq!(rect_span(&tris[0], &recolored, 6, 5), None);
+        assert_eq!(rect_span_z::<false>(&tris[0], &recolored, 6, 5), None);
         let mut raised = tris[0];
         raised[1].position[2] = 0.5;
-        assert_eq!(rect_span(&raised, &tris[1], 6, 5), None);
+        assert_eq!(rect_span_z::<false>(&raised, &tris[1], 6, 5), None);
         let reversed = [tris[0][0], tris[0][2], tris[0][1]];
-        assert_eq!(rect_span(&reversed, &tris[1], 6, 5), None);
+        assert_eq!(rect_span_z::<false>(&reversed, &tris[1], 6, 5), None);
         for (x, y, w, h) in [
             (2., 1., -1., 2.),
             (1., 2., 2., -1.),
@@ -3410,7 +3399,7 @@ mod tests {
             other.rect(x, y, w, h, [200, 100, 50, 128]).unwrap();
             let pair = other.vertices().as_chunks::<3>().0;
             assert_eq!(
-                rect_span(&pair[0], &pair[1], 6, 5),
+                rect_span_z::<false>(&pair[0], &pair[1], 6, 5),
                 None,
                 "rect ({x}, {y}, {w}, {h})"
             );

@@ -47,24 +47,22 @@ impl ImageRect {
     }
 
     #[cfg(feature = "textures")]
-    const fn right(self) -> u32 {
-        self.x.saturating_add(self.width)
-    }
-
-    #[cfg(feature = "textures")]
-    const fn bottom(self) -> u32 {
-        self.y.saturating_add(self.height)
-    }
-
-    #[cfg(feature = "textures")]
     fn union(self, other: Self) -> Self {
         let x = self.x.min(other.x);
         let y = self.y.min(other.y);
+        let right = self
+            .x
+            .saturating_add(self.width)
+            .max(other.x.saturating_add(other.width));
+        let bottom = self
+            .y
+            .saturating_add(self.height)
+            .max(other.y.saturating_add(other.height));
         Self {
             x,
             y,
-            width: self.right().max(other.right()) - x,
-            height: self.bottom().max(other.bottom()) - y,
+            width: right - x,
+            height: bottom - y,
         }
     }
 }
