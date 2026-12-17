@@ -227,6 +227,81 @@ fn needs_depth<const N: usize>(space: &[Space; N], draws: &[bool; N]) -> bool {
     (0..N).any(|i| draws[i] && space[i] != Space::Flat)
 }
 
+/// One stored quad as an axis-aligned band. Only the two orders
+/// `Batch::quad` can emit for a rectangle qualify: exact corner
+/// positions, zero Z, and full alpha everywhere, so the band paints
+/// every pixel it spans with no blending ambiguity.
+fn rect_band(vertices: &[Vertex]) -> Option<(f32, f32, f32, f32)> {
+    if vertices.len() != 6
+        || vertices.iter().any(|v| {
+            !v.position.iter().all(|c| c.is_finite()) || v.position[2] != 0. || v.color[3] != 255
+        })
+    {
+        return None;
+    }
+    let corner = |i: usize| (vertices[i].position[0], vertices[i].position[1]);
+    let (x0, y0) = corner(0);
+    let (x1, _) = corner(1);
+    let (_, y1) = corner(2);
+    if !(x1 > x0 && y1 > y0) {
+        return None;
+    }
+    let first_diagonal = [(x0, y0), (x1, y0), (x1, y1), (x0, y0), (x1, y1), (x0, y1)];
+    let second_diagonal = [(x0, y0), (x1, y0), (x0, y1), (x1, y0), (x1, y1), (x0, y1)];
+    if (0..6).all(|i| corner(i) == first_diagonal[i])
+        || (0..6).all(|i| corner(i) == second_diagonal[i])
+    {
+        Some((x0, x1, y0, y1))
+    } else {
+        None
+    }
+}
+
+/// Whether the leading quads of a batch provably paint the whole
+/// framebuffer. Bands must span the full width and chain without a
+/// gap from the top edge to the bottom edge. The scan is capped so
+/// a batch that never proves coverage costs a bounded check.
+fn prefix_covers(vertices: &[Vertex], extent: vk::Extent2D) -> bool {
+    let (width, height) = (extent.width as f32, extent.height as f32);
+    let mut reach = 0.0f32;
+    let mut started = false;
+    for group in vertices.chunks(6).take(64) {
+        let Some((x0, x1, y0, y1)) = rect_band(group) else {
+            break;
+        };
+        if x0 > 0. || x1 < width || (started && y0 > reach) || (!started && y0 > 0.) {
+            break;
+        }
+        started = true;
+        reach = reach.max(y1);
+        if reach >= height {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the first drawing layer is a proven-opaque flat batch
+/// whose prefix paints the whole framebuffer, making the color
+/// clear invisible. Anything before it draws nothing by construction.
+fn first_flat_covers<const N: usize>(
+    scene: &Composition<'_, N>,
+    opaque: &[bool; N],
+    draws: &[bool; N],
+    extent: vk::Extent2D,
+) -> bool {
+    let Some(i) = (0..N).find(|&i| draws[i]) else {
+        return false;
+    };
+    if !opaque[i] {
+        return false;
+    }
+    match scene.layers[i] {
+        Layer::Flat(batch) => prefix_covers(batch.vertices(), extent),
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 struct Upload {
     id: Option<NonZeroUsize>,
@@ -986,8 +1061,9 @@ impl<const N: usize> Frame<N> {
                 draws[i] |= drawing_mesh(&scene.layers[i]).is_some();
             }
         }
+        let opaque = std::array::from_fn(|i| layer_opaque(&scene.layers[i], &mut self.opacity[i]));
         let clear_plan = ClearPlan {
-            color: true,
+            color: !first_flat_covers(scene, &opaque, &draws, extent),
             depth: needs_depth(&space, &draws),
         };
         let key = DrawKey {
@@ -995,7 +1071,7 @@ impl<const N: usize> Frame<N> {
             #[cfg(feature = "mesh3d")]
             instance_counts,
             space,
-            opaque: std::array::from_fn(|i| layer_opaque(&scene.layers[i], &mut self.opacity[i])),
+            opaque,
             clear_plan,
             clear: scene.clear,
             camera: if uses_camera {
@@ -1350,6 +1426,78 @@ mod tests {
         assert!(needs_depth(&[Space::World, Space::Flat], &[true, true]));
         assert!(needs_depth(&[Space::Flat, Space::Backdrop], &[true, true]));
         assert!(!needs_depth(&[Space::Backdrop], &[false]));
+    }
+
+    #[test]
+    fn full_opaque_flat_prefix_covers() {
+        let extent = vk::Extent2D {
+            width: 800,
+            height: 600,
+        };
+        let mut full = Batch::default();
+        full.rect(0., 0., 800., 600., [10, 20, 30, 255]).unwrap();
+        assert!(prefix_covers(full.vertices(), extent));
+
+        let mut bands = Batch::default();
+        bands.rect(0., 0., 800., 300., [10, 20, 30, 255]).unwrap();
+        bands.rect(0., 300., 800., 300., [10, 20, 30, 255]).unwrap();
+        assert!(prefix_covers(bands.vertices(), extent));
+
+        let mut gapped = Batch::default();
+        gapped.rect(0., 0., 800., 300., [10, 20, 30, 255]).unwrap();
+        gapped
+            .rect(0., 301., 800., 299., [10, 20, 30, 255])
+            .unwrap();
+        assert!(!prefix_covers(gapped.vertices(), extent));
+
+        let mut narrow = Batch::default();
+        narrow.rect(0., 0., 799., 600., [10, 20, 30, 255]).unwrap();
+        assert!(!prefix_covers(narrow.vertices(), extent));
+
+        let mut offset = Batch::default();
+        offset.rect(0., 1., 800., 600., [10, 20, 30, 255]).unwrap();
+        assert!(!prefix_covers(offset.vertices(), extent));
+
+        let vertex = |x, y, a| Vertex::new([x, y, 0.], [0, 0, 0, a]);
+        let mut translucent = Batch::default();
+        translucent
+            .quad([
+                vertex(0., 0., 255),
+                vertex(800., 0., 255),
+                vertex(800., 600., 254),
+                vertex(0., 600., 255),
+            ])
+            .unwrap();
+        assert!(!prefix_covers(translucent.vertices(), extent));
+
+        let scene = Composition {
+            clear: [0, 0, 255, 255],
+            camera: crate::Camera::default(),
+            layers: [Layer::Empty, Layer::Flat(&full)],
+        };
+        assert!(first_flat_covers(
+            &scene,
+            &[false, true],
+            &[false, true],
+            extent
+        ));
+        assert!(!first_flat_covers(
+            &scene,
+            &[false, false],
+            &[false, true],
+            extent
+        ));
+        let world_first = Composition {
+            clear: [0, 0, 255, 255],
+            camera: crate::Camera::default(),
+            layers: [Layer::World(&full), Layer::Flat(&full)],
+        };
+        assert!(!first_flat_covers(
+            &world_first,
+            &[true, true],
+            &[true, true],
+            extent
+        ));
     }
 
     #[test]
