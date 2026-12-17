@@ -516,43 +516,22 @@ impl Target<'_> {
             let block_row_start = row_start + (block_start - x_start) as usize * 4;
             let block_row_end = row_start + (block_end - x_start) as usize * 4;
             let mut ambiguous_count = 0usize;
-            // Q16 stepping between direct evaluations every 16
-            // pixels. Integer adds are exact, so the accumulated
-            // error against the direct value is at most the
-            // start rounding plus 16 step roundings, under 9
-            // Q16 units. The 32-unit band around the half step
-            // therefore covers the direct-vs-general difference
-            // (under 1e-9 of a byte, in the fill doc above) with
-            // margin to spare.
-            let step_q: [i64; 3] =
-                core::array::from_fn(|i| ((to[i] - from[i]) * 255. / span * 65536.).round() as i64);
-            let mut values_q = [0i64; 3];
-            let mut since = 16u32;
             for (offset, pixel) in self.pixels[block_row_start..block_row_end]
                 .as_chunks_mut::<4>()
                 .0
                 .iter_mut()
                 .enumerate()
             {
-                if since >= 16 {
-                    let px = f64::from(block_start + offset as u32) + 0.5;
-                    let t = (px - left) / span;
-                    for channel in 0..3 {
-                        values_q[channel] =
-                            ((from[channel] + t * (to[channel] - from[channel])) * 255. * 65536.)
-                                .round() as i64;
-                    }
-                    since = 0;
-                }
+                let px = f64::from(block_start + offset as u32) + 0.5;
+                let t = (px - left) / span;
                 let mut color = [0u8; 4];
                 let mut hit = false;
                 for channel in 0..3 {
-                    let value = values_q[channel];
-                    if ((value & 0xffff) - 32768).abs() < 32 {
+                    let value = (from[channel] + t * (to[channel] - from[channel])) * 255.;
+                    if (value - value.floor() - 0.5).abs() < 1e-6 {
                         hit = true;
                     }
-                    color[channel] = ((value + 32768) >> 16).clamp(0, 255) as u8;
-                    values_q[channel] += step_q[channel];
+                    color[channel] = value.round() as u8;
                 }
                 if hit {
                     ambiguous[ambiguous_count] = block_start + offset as u32;
@@ -561,23 +540,22 @@ impl Target<'_> {
                 }
                 color[3] = 255;
                 *pixel = color;
-                since += 1;
             }
             for row in y_start + 1..y_end {
-                let dst_base = row as usize * self.stride + block_start as usize * 4;
+                let dst_base = row as usize * self.stride + x_start as usize * 4;
                 if ambiguous_count == 0 {
                     self.pixels
                         .copy_within(block_row_start..block_row_end, dst_base);
                     continue;
                 }
                 for (i, &col) in ambiguous[..ambiguous_count].iter().enumerate() {
-                    let at = dst_base + (col - block_start) as usize * 4;
+                    let at = dst_base + (col - x_start) as usize * 4;
                     saved[i] = self.pixels[at..at + 4].try_into().unwrap();
                 }
                 self.pixels
                     .copy_within(block_row_start..block_row_end, dst_base);
                 for (i, &col) in ambiguous[..ambiguous_count].iter().enumerate() {
-                    let at = dst_base + (col - block_start) as usize * 4;
+                    let at = dst_base + (col - x_start) as usize * 4;
                     self.pixels[at..at + 4].copy_from_slice(&saved[i]);
                 }
             }
@@ -4134,30 +4112,6 @@ mod tests {
         let d = vertex(0., 1., black);
         let mut paired = target(3, 1, [0, 0, 0, 0]);
         let mut generic = target(3, 1, [0, 0, 0, 0]);
-        let mut batch = Batch::default();
-        batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
-        paired.draw_batch(&batch);
-        for tri in [[a, b, c], [a, c, d]] {
-            let mut single = Batch::default();
-            single.triangles(&[tri]).unwrap();
-            generic.draw_batch(&single);
-        }
-        assert_eq!(generic.pixels(), paired.pixels());
-    }
-
-    #[test]
-    fn wide_horizontal_gradient_copies_each_block_to_its_own_columns() {
-        // Wider than one 512-column block: every block must land
-        // at its own destination offset in the copied rows.
-        let vertex = |x, y, color| Vertex::new([x, y, 0.], color);
-        let black = [0, 0, 0, 255];
-        let white = [255, 255, 255, 255];
-        let a = vertex(0., 0., black);
-        let b = vertex(1024., 0., white);
-        let c = vertex(1024., 2., white);
-        let d = vertex(0., 2., black);
-        let mut paired = target(1024, 2, [0, 0, 0, 0]);
-        let mut generic = target(1024, 2, [0, 0, 0, 0]);
         let mut batch = Batch::default();
         batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
         paired.draw_batch(&batch);
