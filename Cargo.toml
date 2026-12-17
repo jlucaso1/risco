@@ -53,6 +53,11 @@ test = true
 required-features = ["input", "mesh3d", "text", "vector"]
 
 [[example]]
+name = "sunward-replay"
+test = true
+required-features = ["input", "mesh3d", "text", "vector"]
+
+[[example]]
 name = "mesh"
 required-features = ["window", "mesh3d"]
 

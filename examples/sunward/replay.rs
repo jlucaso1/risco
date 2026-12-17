@@ -1,5 +1,5 @@
-//! Deterministic replay, kept apart from the interactive loop in
-//! main.rs. Everything here runs only under `--replay`.
+//! Deterministic replay for the sunward-replay example. Everything
+//! here stays out of the interactive sunward binary.
 
 use super::sim::{Game, Phase};
 use super::{LAYERS, Painter, Session, profile};
