@@ -15,7 +15,7 @@ const PALETTE: [Color; 4] = [
     [255, 134, 120, 255],
 ];
 const CLEAR: Color = [9, 16, 33, 255];
-const MODES: [&str; 14] = [
+const MODES: [&str; 15] = [
     "many",
     "visible",
     "tiny",
@@ -30,6 +30,7 @@ const MODES: [&str; 14] = [
     "dots-direct",
     "gradient",
     "circles",
+    "gradient-y",
 ];
 const SIZES: [(u32, u32); 5] = [(64, 48), (48, 64), (1, 1), (64, 48), (8, 8)];
 
@@ -154,6 +155,7 @@ fn workload(base: &str, direct: bool) -> DrawResult<Draw> {
     } else {
         match base {
             "gradient" => gradient_batch().map(Draw::Batch),
+            "gradient-y" => gradient_y_batch().map(Draw::Batch),
             "circles" => circles_batch().map(Draw::Batch),
             _ => batch_from_rects(&deck(base)).map(Draw::Batch),
         }
@@ -185,6 +187,39 @@ fn gradient_batch() -> DrawResult<Batch> {
             let b = vertex(x1, y, c1);
             let c = vertex(x1, bottom, c1);
             let d = vertex(x0, bottom, c0);
+            batch.triangle([a, b, c])?;
+            batch.triangle([a, c, d])?;
+        }
+    }
+    Ok(batch)
+}
+
+/// Eight full-height stripes, each a three-stop vertical gradient
+/// drawn as two vertex-colored quads stacked along the stripe.
+/// Vertices follow the order `Batch::rect` emits so the rect-span
+/// path sees the same pairs.
+fn gradient_y_batch() -> DrawResult<Batch> {
+    const STOPS: [(Color, Color, Color); 8] = [
+        ([9, 16, 33, 255], [37, 168, 229, 255], [9, 16, 33, 255]),
+        ([38, 54, 78, 255], [255, 193, 109, 255], [38, 54, 78, 255]),
+        ([9, 16, 33, 255], [255, 134, 120, 255], [37, 168, 229, 255]),
+        ([255, 193, 109, 255], [38, 54, 78, 255], [9, 16, 33, 255]),
+        ([37, 168, 229, 255], [9, 16, 33, 255], [255, 134, 120, 255]),
+        ([9, 16, 33, 255], [38, 54, 78, 255], [255, 193, 109, 255]),
+        ([255, 134, 120, 255], [37, 168, 229, 255], [9, 16, 33, 255]),
+        ([38, 54, 78, 255], [9, 16, 33, 255], [255, 193, 109, 255]),
+    ];
+    let vertex = |x, y, color| Vertex::new([x, y, 0.], color);
+    let mut batch = Batch::default();
+    batch.reserve_triangles(32)?;
+    for (stripe, &(top, mid, bottom)) in STOPS.iter().enumerate() {
+        let x0 = (stripe * 100) as f32;
+        let x1 = x0 + 100.;
+        for (y0, y1, c0, c1) in [(0., 260., top, mid), (260., 520., mid, bottom)] {
+            let a = vertex(x0, y0, c0);
+            let b = vertex(x1, y0, c0);
+            let c = vertex(x1, y1, c1);
+            let d = vertex(x0, y1, c1);
             batch.triangle([a, b, c])?;
             batch.triangle([a, c, d])?;
         }
