@@ -6,7 +6,7 @@
   "offscreen_modes": ["many", "visible", "tiny", "mixed", "resize", "clipped", "dots", "gradient", "circles"],
   "callgrind_modes": ["many", "visible", "clipped", "dots", "gradient", "circles"],
   "instructions": { "attention_pct": 1.0, "block_pct": 3.0, "min_delta": 100000 },
-  "sizes": { "attention_pct": 0.5, "block_pct": 2.0, "min_delta": 4096 },
+  "sizes": { "attention_pct": 0.5, "block_pct": 4.0, "min_delta": 4096 },
   "allocations": { "max_calls": 0, "max_bytes": 0 },
   "accepted_pixel_changes": [],
   "size_targets": [

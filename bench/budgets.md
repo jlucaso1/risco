@@ -40,7 +40,7 @@ To check only the comparison logic against a measurements file, without building
 
 Instructions and sizes use paired budgets because absolute values depend on the machine architecture and the exact toolchain. The same job builds base and candidate, so the delta is the signal. Upload bytes and allocation counts are exact logic values, so their budgets are absolute. The allocation budget is zero today because every measured mode already runs at zero after warmup.
 
-Offscreen modes are `many`, `visible`, `tiny`, `mixed`, `resize`, `clipped` and `dots`. Instruction counts cover `many`, `visible`, `clipped` and `dots`, which are the modes whose cost matters. `mixed` is a correctness deck with hostile geometry, so it contributes hash and allocation rows only.
+Offscreen modes are `many`, `visible`, `tiny`, `mixed`, `resize`, `clipped`, `dots`, `gradient` and `circles`. Instruction counts cover `many`, `visible`, `clipped`, `dots`, `gradient` and `circles`, which are the modes whose cost matters. `mixed` is a correctness deck with hostile geometry, so it contributes hash and allocation rows only.
 
 Both sides build at one scratch path, sequentially, with a clean tree and `CARGO_INCREMENTAL=0` each time. Build path and leftover target state must not move a size or an instruction count. Upload rows come from the scale benchmark `budget` subset. A base older than that subset prints no rows, so the script falls back to the full sweep and filters the same rows from it.
 
