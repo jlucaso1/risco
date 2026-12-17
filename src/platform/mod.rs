@@ -871,7 +871,10 @@ impl Window<'_> {
     /// clear it with `None`. Sizes are logical units. A bound
     /// above the maximum in effect is rejected with
     /// [`crate::Error::InvalidWindow`] before anything is sent,
-    /// and the previous bounds stay in effect.
+    /// and the previous bounds stay in effect. The change applies
+    /// on the next presented frame, and this call schedules one
+    /// redraw so an idle window applies it without waiting for
+    /// unrelated drawing.
     pub fn set_min_size(&mut self, size: Option<[u16; 2]>) -> DrawResult {
         self.0.set_min_size(size)
     }

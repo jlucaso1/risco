@@ -109,6 +109,7 @@ const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_FRAMECHANGED: u32 = 0x0020;
 const SWP_SHOWWINDOW: u32 = 0x0040;
 const SW_SHOWNORMAL: i32 = 1;
+const SW_SHOWMINIMIZED: u32 = 2;
 const SW_SHOWMAXIMIZED: i32 = 3;
 const SW_MINIMIZE: i32 = 6;
 const SW_RESTORE: i32 = 9;
@@ -238,6 +239,17 @@ struct MonitorInfo {
 const _: () = assert!(size_of::<MonitorInfo>() == 40);
 
 #[repr(C)]
+struct WindowPlacement {
+    length: u32,
+    flags: u32,
+    show_cmd: u32,
+    min_position: Point,
+    max_position: Point,
+    normal_rect: Rect,
+}
+const _: () = assert!(size_of::<WindowPlacement>() == 44);
+
+#[repr(C)]
 struct PaintStruct {
     hdc: *mut std::ffi::c_void,
     erase: i32,
@@ -311,6 +323,8 @@ unsafe extern "system" {
     fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
     fn IsZoomed(hwnd: Hwnd) -> i32;
     fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> *mut std::ffi::c_void;
+    fn GetWindowPlacement(hwnd: Hwnd, placement: *mut WindowPlacement) -> i32;
+    fn SetWindowPlacement(hwnd: Hwnd, placement: *const WindowPlacement) -> i32;
     fn GetMonitorInfoW(monitor: *mut std::ffi::c_void, info: *mut MonitorInfo) -> i32;
     #[cfg(feature = "input")]
     fn SendMessageW(hwnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> isize;
@@ -654,6 +668,7 @@ struct State {
     fullscreen: Cell<bool>,
     saved_bounds: Cell<[i32; 4]>,
     saved_logical: Cell<[i32; 2]>,
+    saved_show_cmd: Cell<u32>,
     resizing: Cell<bool>,
     activated: Cell<bool>,
     #[cfg(feature = "input")]
@@ -1088,9 +1103,34 @@ impl Connection {
                     right: 0,
                     bottom: 0,
                 };
-                GetWindowRect(self.hwnd, &mut rect);
-                s.saved_bounds
-                    .set([rect.left, rect.top, rect.right, rect.bottom]);
+                // Save the restore rectangle and the show state.
+                // A maximized window reports the monitor rectangle
+                // from GetWindowRect, which cannot restore its
+                // maximized state on the way out, so it comes from
+                // placement.normal_rect. A snapped normal window
+                // reports its pre-snap rectangle there instead, so
+                // other states save the visible rectangle. Note
+                // the two coordinate systems. Placement rectangles
+                // are work-area relative. GetWindowRect and
+                // SetWindowPos use screen coordinates. The exit
+                // path keeps each pair in its own system.
+                let mut placement: WindowPlacement = std::mem::zeroed();
+                placement.length = size_of::<WindowPlacement>() as u32;
+                let placed = GetWindowPlacement(self.hwnd, &mut placement) != 0;
+                if placed
+                    && (placement.show_cmd == SW_SHOWMINIMIZED
+                        || placement.show_cmd == SW_SHOWMAXIMIZED as u32)
+                {
+                    let normal = placement.normal_rect;
+                    s.saved_bounds
+                        .set([normal.left, normal.top, normal.right, normal.bottom]);
+                    s.saved_show_cmd.set(placement.show_cmd);
+                } else {
+                    GetWindowRect(self.hwnd, &mut rect);
+                    s.saved_bounds
+                        .set([rect.left, rect.top, rect.right, rect.bottom]);
+                    s.saved_show_cmd.set(SW_SHOWNORMAL as u32);
+                }
                 s.saved_logical.set(s.logical.get());
                 let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY);
                 let mut info: MonitorInfo = std::mem::zeroed();
@@ -1115,19 +1155,76 @@ impl Connection {
                 s.style.set(style);
                 SetWindowLongPtrW(self.hwnd, GWL_STYLE, style as isize);
                 let bounds = s.saved_bounds.get();
-                SetWindowPos(
-                    self.hwnd,
-                    (-2isize) as Hwnd,
-                    bounds[0],
-                    bounds[1],
-                    bounds[2] - bounds[0],
-                    bounds[3] - bounds[1],
-                    SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-                );
+                let mut placement: WindowPlacement = std::mem::zeroed();
+                placement.length = size_of::<WindowPlacement>() as u32;
+                placement.show_cmd = s.saved_show_cmd.get();
+                placement.normal_rect = Rect {
+                    left: bounds[0],
+                    top: bounds[1],
+                    right: bounds[2],
+                    bottom: bounds[3],
+                };
+                // Placement rectangles are work-area relative and
+                // only round-trip through SetWindowPlacement.
+                // Normal windows saved screen coordinates, so they
+                // restore through SetWindowPos directly and never
+                // enter placement at all. Passing screen bounds
+                // as a placement would drift by the taskbar size
+                // on every round trip.
+                let from_placement = s.saved_show_cmd.get() == SW_SHOWMINIMIZED
+                    || s.saved_show_cmd.get() == SW_SHOWMAXIMIZED as u32;
+                // No SWP_NOZORDER on either call. That flag would
+                // make Windows ignore the HWND_NOTOPMOST
+                // insert-after and keep the fullscreen topmost
+                // state alive.
+                if from_placement && SetWindowPlacement(self.hwnd, &placement) != 0 {
+                    SetWindowPos(
+                        self.hwnd,
+                        (-2isize) as Hwnd,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    );
+                } else {
+                    // Screen-coordinate restore. Placement bounds
+                    // shift by the work area origin first. This
+                    // is also the fallback when placement was
+                    // rejected, so the window never stays at the
+                    // fullscreen rectangle with the normal style
+                    // already restored.
+                    let (ox, oy) = if from_placement {
+                        let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY);
+                        let mut info: MonitorInfo = std::mem::zeroed();
+                        info.cb_size = size_of::<MonitorInfo>() as u32;
+                        if !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0 {
+                            (info.rc_work.left, info.rc_work.top)
+                        } else {
+                            (0, 0)
+                        }
+                    } else {
+                        (0, 0)
+                    };
+                    SetWindowPos(
+                        self.hwnd,
+                        (-2isize) as Hwnd,
+                        bounds[0] + ox,
+                        bounds[1] + oy,
+                        bounds[2] - bounds[0],
+                        bounds[3] - bounds[1],
+                        SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    );
+                }
             }
         }
         s.fullscreen.set(enabled);
         if enabled {
+            self.sync_client();
+        } else if s.saved_show_cmd.get() == SW_SHOWMAXIMIZED as u32 {
+            // The placement restore already maximized the
+            // window under the current frame. Resizing it here
+            // would undo that state.
             self.sync_client();
         } else {
             // Restore the client size from before fullscreen
@@ -1174,8 +1271,14 @@ impl Connection {
 
     fn store_bounds(&self, minimum: [i32; 2], maximum: [i32; 2]) -> DrawResult {
         check_bound_pair(minimum, maximum)?;
-        self.state.min_size.set(minimum);
-        self.state.max_size.set(maximum);
+        if minimum != self.state.min_size.get() || maximum != self.state.max_size.get() {
+            self.state.min_size.set(minimum);
+            self.state.max_size.set(maximum);
+            // Match the Wayland contract. A changed pair
+            // schedules a redraw so it reaches a presented
+            // frame. An unchanged pair schedules nothing.
+            self.state.dirty.set(true);
+        }
         Ok(())
     }
 

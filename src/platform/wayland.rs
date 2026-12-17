@@ -1931,6 +1931,12 @@ impl Connection {
     /// beside the changed one applies the pair together.
     fn apply_bounds(&self, minimum: [i32; 2], maximum: [i32; 2]) -> DrawResult {
         check_bound_pair(minimum, maximum)?;
+        // Reapplying the pair already in effect sends nothing
+        // and schedules nothing. A handler that reapplies its
+        // bounds on every redraw must not spin the loop.
+        if minimum == self.state.min_size.get() && maximum == self.state.max_size.get() {
+            return Ok(());
+        }
         let s = &self.state;
         if s.top.get().is_null() {
             return Err(Error::InvalidWindow);
@@ -1945,6 +1951,13 @@ impl Connection {
             wl_proxy_marshal_flags(s.top.get(), 8, null(), version, 0, minimum[0], minimum[1]);
             wl_proxy_marshal_flags(s.top.get(), 7, null(), version, 0, maximum[0], maximum[1]);
         }
+        // Bounds apply on the next commit. Scheduling a redraw
+        // makes the next presented frame carry them, so even an
+        // idle window applies the new constraints right away. A
+        // bare commit here would be wrong after a size-changing
+        // configure that no frame has answered yet, because it
+        // would ack that configure with the old buffer.
+        s.dirty.set(true);
         Ok(())
     }
 
