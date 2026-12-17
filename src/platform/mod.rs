@@ -319,6 +319,7 @@ pub enum NativeHandle<'a> {
         display: *mut c_void,
         /// The window `wl_surface` proxy.
         surface: *mut c_void,
+        /// Ties the handle lifetime to the borrowed window.
         _borrow: PhantomData<&'a std::rc::Rc<()>>,
     },
     /// The Win32 window handle.
@@ -326,6 +327,7 @@ pub enum NativeHandle<'a> {
     Win32 {
         /// The `HWND` of the window.
         hwnd: *mut c_void,
+        /// Ties the handle lifetime to the borrowed window.
         _borrow: PhantomData<&'a std::rc::Rc<()>>,
     },
 }
