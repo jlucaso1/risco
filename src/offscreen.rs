@@ -488,10 +488,13 @@ impl Target<'_> {
     /// weights by under about `2^-32`, under `6e-7` of a byte
     /// after scaling. This affine evaluation differs from exact
     /// by under `1e-12` of a byte. A channel landing within
-    /// `1e-5` of a byte rounds the general path could split
-    /// returns false before any row is copied, and the caller
-    /// redraws both triangles, which repaint every span pixel
-    /// because the fill is opaque.
+    /// `1e-5` of a half-byte boundary marks its column ambiguous:
+    /// the column keeps its original destination pixels in every
+    /// row and is blended by the general arithmetic afterwards.
+    /// More than 64 ambiguous columns returns false before any
+    /// row is copied, and the caller redraws both triangles over
+    /// the guard-cleared first-row pixels, which repaint every
+    /// span pixel because the fill is opaque.
     fn fill_gradient_rect_span(
         &mut self,
         gradient: GradientRect,
@@ -507,6 +510,8 @@ impl Target<'_> {
         let span = right - left;
         let row_start = y_start as usize * self.stride + x_start as usize * 4;
         let row_end = row_start + (x_end - x_start) as usize * 4;
+        let mut ambiguous = [0u32; 64];
+        let mut ambiguous_count = 0usize;
         for (offset, pixel) in self.pixels[row_start..row_end]
             .as_chunks_mut::<4>()
             .0
@@ -515,18 +520,52 @@ impl Target<'_> {
         {
             let px = f64::from(x_start + offset as u32) + 0.5;
             let t = (px - left) / span;
+            let mut color = [0u8; 4];
+            let mut hit = false;
             for channel in 0..3 {
                 let value = (from[channel] + t * (to[channel] - from[channel])) * 255.;
                 if (value - value.floor() - 0.5).abs() < 1e-5 {
+                    hit = true;
+                }
+                color[channel] = value.round() as u8;
+            }
+            if hit {
+                if ambiguous_count == ambiguous.len() {
                     return false;
                 }
-                pixel[channel] = value.round() as u8;
+                ambiguous[ambiguous_count] = x_start + offset as u32;
+                ambiguous_count += 1;
+                continue;
             }
-            pixel[3] = 255;
+            color[3] = 255;
+            *pixel = color;
         }
         for row in y_start + 1..y_end {
-            let start = row as usize * self.stride + x_start as usize * 4;
-            self.pixels.copy_within(row_start..row_end, start);
+            let dst_base = row as usize * self.stride + x_start as usize * 4;
+            let mut seg = x_start;
+            for &col in &ambiguous[..ambiguous_count] {
+                if col > seg {
+                    let src = row_start + (seg - x_start) as usize * 4;
+                    self.pixels.copy_within(
+                        src..src + (col - seg) as usize * 4,
+                        dst_base + (seg - x_start) as usize * 4,
+                    );
+                }
+                seg = col + 1;
+            }
+            if seg < x_end {
+                let src = row_start + (seg - x_start) as usize * 4;
+                self.pixels
+                    .copy_within(src..row_end, dst_base + (seg - x_start) as usize * 4);
+            }
+        }
+        if ambiguous_count > 0 {
+            let tris = [ordered_nodes(first), ordered_nodes(second)];
+            for &col in &ambiguous[..ambiguous_count] {
+                for row in y_start..y_end {
+                    self.blend_generic_pixel(col, row, &tris);
+                }
+            }
         }
         true
     }
@@ -587,6 +626,22 @@ impl Target<'_> {
         true
     }
 
+    /// Blend one pixel through the general path arithmetic over
+    /// its current destination bytes, using whichever of the two
+    /// ordered triangles covers its center.
+    fn blend_generic_pixel(&mut self, x: u32, y: u32, tris: &[([Node; 3], [bool; 3], f64); 2]) {
+        let px = f64::from(x) + 0.5;
+        let py = f64::from(y) + 0.5;
+        for (nodes, top_left, area) in tris {
+            if let Some(w) = covered_weights(&nodes[0], &nodes[1], &nodes[2], top_left, px, py) {
+                let index = y as usize * self.stride + x as usize * 4;
+                let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
+                blend_gradient_pixel(pixel, w, *area, [&nodes[0], &nodes[1], &nodes[2]]);
+                break;
+            }
+        }
+    }
+
     /// Blend ambiguous gradient rows through the general path.
     /// The rows still hold their original destination pixels, so
     /// `blend_gradient_pixel` sees exactly what the general path
@@ -601,24 +656,8 @@ impl Target<'_> {
     ) {
         let tris = [ordered_nodes(first), ordered_nodes(second)];
         for &row in rows {
-            let py = f64::from(row) + 0.5;
             for x in x_start..x_end {
-                let px = f64::from(x) + 0.5;
-                let mut picked = None;
-                for (nodes, top_left, area) in &tris {
-                    if let Some(w) =
-                        covered_weights(&nodes[0], &nodes[1], &nodes[2], top_left, px, py)
-                    {
-                        picked = Some((nodes, w, *area));
-                        break;
-                    }
-                }
-                let Some((nodes, weights, area)) = picked else {
-                    continue;
-                };
-                let index = row as usize * self.stride + x as usize * 4;
-                let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
-                blend_gradient_pixel(pixel, weights, area, [&nodes[0], &nodes[1], &nodes[2]]);
+                self.blend_generic_pixel(x, row, &tris);
             }
         }
     }
@@ -850,7 +889,7 @@ impl Target<'_> {
             self.rasterize_stepped(&span, y_start, y_end);
             return;
         }
-        if thin_eligible(&span, y_end - y_start) {
+        if uniform.is_none() && thin_eligible(&span, y_end - y_start) {
             self.rasterize_thin(&span, y_start, y_end);
             return;
         }
@@ -862,29 +901,35 @@ impl Target<'_> {
         let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
         for y in y_start..y_end {
             let py = f64::from(y) + 0.5;
-            let row_start = y as usize * self.stride + span.x_start as usize * 4;
-            let row_end = row_start + (span.x_end - span.x_start) as usize * 4;
-            for (offset, pixel) in self.pixels[row_start..row_end]
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .enumerate()
-            {
-                let px = f64::from(span.x_start + offset as u32) + 0.5;
+            for x in span.x_start..span.x_end {
+                let px = f64::from(x) + 0.5;
                 let Some(weights) = covered_weights(v0, v1, v2, &span.top_left, px, py) else {
                     continue;
                 };
+                let index = y as usize * self.stride + x as usize * 4;
                 if let Some(color) = span.uniform {
-                    *pixel = color;
+                    self.pixels[index..index + 4].copy_from_slice(&color);
                     continue;
                 }
                 if let Some(fg) = span.uniform_color {
-                    blend_over_stored(pixel, fg);
+                    self.blend_uniform_color_at(index, fg);
                     continue;
                 }
-                blend_gradient_pixel(pixel, weights, span.area, [v0, v1, v2]);
+                self.blend_gradient_at(index, weights, span.area, [v0, v1, v2]);
             }
         }
+    }
+
+    #[inline]
+    fn blend_uniform_color_at(&mut self, index: usize, fg: Color) {
+        let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
+        blend_over_stored(pixel, fg);
+    }
+
+    #[inline]
+    fn blend_gradient_at(&mut self, index: usize, weights: [f64; 3], area: f64, nodes: [&Node; 3]) {
+        let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
+        blend_gradient_pixel(pixel, weights, area, nodes);
     }
 
     #[inline(never)]
@@ -921,23 +966,18 @@ impl Target<'_> {
                     .fill(color);
                 continue;
             }
-            let row_start = y as usize * self.stride + start as usize * 4;
-            let row_end = y as usize * self.stride + end as usize * 4;
             if let Some(fg) = span.uniform_color {
-                for pixel in self.pixels[row_start..row_end].as_chunks_mut::<4>().0 {
-                    blend_over_stored(pixel, fg);
+                for x in start..end {
+                    let index = y as usize * self.stride + x as usize * 4;
+                    self.blend_uniform_color_at(index, fg);
                 }
                 continue;
             }
-            for (offset, pixel) in self.pixels[row_start..row_end]
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .enumerate()
-            {
-                let px = f64::from(start + offset as u32) + 0.5;
+            for x in start..end {
+                let px = f64::from(x) + 0.5;
                 if let Some(weights) = covered_weights(v0, v1, v2, &span.top_left, px, py) {
-                    blend_gradient_pixel(pixel, weights, span.area, [v0, v1, v2]);
+                    let index = y as usize * self.stride + x as usize * 4;
+                    self.blend_gradient_at(index, weights, span.area, [v0, v1, v2]);
                 }
             }
         }
@@ -4060,13 +4100,39 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_gradient_ambiguous_columns_match_the_general_blend() {
+        // Transposed tie case: pixel (0, 0) sits on an exact
+        // half-byte affine value with interpolated alpha just
+        // under 1 in the general path.
+        let vertex = |x, y, color| Vertex::new([x, y, 0.], color);
+        let black = [0, 0, 0, 255];
+        let white = [255, 255, 255, 255];
+        let a = vertex(0., 0., black);
+        let b = vertex(3., 0., white);
+        let c = vertex(3., 1., white);
+        let d = vertex(0., 1., black);
+        let mut paired = target(3, 1, [0, 0, 0, 0]);
+        let mut generic = target(3, 1, [0, 0, 0, 0]);
+        let mut batch = Batch::default();
+        batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
+        paired.draw_batch(&batch);
+        for tri in [[a, b, c], [a, c, d]] {
+            let mut single = Batch::default();
+            single.triangles(&[tri]).unwrap();
+            generic.draw_batch(&single);
+        }
+        assert_eq!(generic.pixels(), paired.pixels());
+    }
+
+    #[test]
     fn gradient_rects_match_the_general_path_for_random_rectangles() {
+        type RectCase = (f32, f32, f32, f32, Color, Color, bool, usize);
         let mut rng = TestRng::new(0x6a17_5eed);
         for _ in 0..200 {
             let width = 1 + rng.below(17);
             let height = 1 + rng.below(13);
             let clear = core::array::from_fn(|_| rng.next() as u8);
-            let rects: Vec<(f32, f32, f32, f32, Color, Color, bool, usize)> = (0..3)
+            let rects: Vec<RectCase> = (0..3)
                 .map(|_| {
                     let x = (rng.below(width * 4 + 24) as f32 - 12.) * 0.25;
                     let y = (rng.below(height * 4 + 24) as f32 - 12.) * 0.25;
