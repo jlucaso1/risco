@@ -113,7 +113,7 @@ fn main() -> DrawResult {
 }
 ```
 
-The callback returns `DrawResult<Control>`. `Control::Animate` asks for another frame, `Control::Wait` redraws on input or configuration changes, and `Control::Exit` exits without presenting. Use `?` on drawing and reservation calls. A failed allocation preserves the batch, and a callback error ends the loop before submission. Match `risco::Error` variants such as `OutOfMemory`, `CapacityOverflow`, `InvalidGeometry`, `InvalidCamera` and `DeviceLost` to handle failures.
+The callback returns `DrawResult<Control>`. `Control::Animate` asks for another frame, `Control::Wait` redraws on input or configuration changes, `Control::Skip` keeps the last presented frame and presents nothing for wakeups that changed nothing, and `Control::Exit` exits without presenting. Use `?` on drawing and reservation calls. A failed allocation preserves the batch, and a callback error ends the loop before submission. Match `risco::Error` variants such as `OutOfMemory`, `CapacityOverflow`, `InvalidGeometry`, `InvalidCamera` and `DeviceLost` to handle failures.
 
 `scene.canvas()` borrows the overlay. Use `batch.canvas()` for other pixel-space layers. Coordinates are pixels with positive Y down. A translated or transformed canvas borrows its parent and applies a local transform. Dropping the borrow restores the parent coordinates. [Panel](examples/panel.rs) hit-tests through the cached inverse transform.
 

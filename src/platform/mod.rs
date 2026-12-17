@@ -650,6 +650,12 @@ pub enum Control {
     /// `wait` until input, a configuration change or an external
     /// redraw asks for one. This is the resting state.
     Wait,
+    /// Keep the last presented frame on screen and present nothing
+    /// this call. For callbacks that woke only to find nothing
+    /// changed, such as pointer motion over a static scene. No
+    /// frame is requested. Before the first present it behaves
+    /// like [`Control::Wait`], so the window never stays blank.
+    Skip,
     /// Stop the loop. The scene built in this call is not presented.
     Exit,
 }
@@ -1310,6 +1316,14 @@ pub fn with_window_options<const N: usize, T>(
 /// Escape as ordinary input. Title and size are checked before
 /// connecting. See [`Window::wait`] and the `Error` variants for the
 /// failures that opening can return.
+fn should_present(control: Control, presented_once: bool) -> bool {
+    match control {
+        Control::Skip => !presented_once,
+        Control::Exit => false,
+        Control::Animate | Control::Wait => true,
+    }
+}
+
 pub fn run(
     title: &CStr,
     size: [u16; 2],
@@ -1329,6 +1343,7 @@ pub fn run_with_options(
 ) -> DrawResult {
     with_window_options::<3, _>(options, |window, renderer| {
         let mut scene = Scene::default();
+        let mut presented_once = false;
         #[cfg(feature = "input")]
         let mut events = [InputEvent::PointerLeave; INPUT_QUEUE_CAPACITY];
         while let Event::Redraw {
@@ -1350,15 +1365,19 @@ pub fn run_with_options(
                 events: &events[..count],
             };
             scene.reset();
-            match paint(frame, &mut scene)? {
+            let control = paint(frame, &mut scene)?;
+            match control {
                 Control::Exit => break,
                 Control::Animate => window.request_frame()?,
-                Control::Wait => {}
+                Control::Wait | Control::Skip => {}
             }
-            // The frame above borrows the renderer name, so this loop
-            // submits through the GPU directly. An error still ends the
-            // session here, because it propagates out of with_window.
-            renderer.gpu.render(&scene.composition())?;
+            if should_present(control, presented_once) {
+                // The frame above borrows the renderer name, so this loop
+                // submits through the GPU directly. An error still ends the
+                // session here, because it propagates out of with_window.
+                renderer.gpu.render(&scene.composition())?;
+                presented_once = true;
+            }
         }
         Ok(())
     })
@@ -1367,12 +1386,24 @@ pub fn run_with_options(
 #[cfg(test)]
 mod tests {
     use super::{
-        Decorations, FramePacing, MAX_WAIT_MS, NOMINAL_FRAME_MS, WindowCapabilities, WindowOptions,
-        WindowState, capped_wait, check_bound_pair, frame_pacing, options_bounds, remaining,
-        texture_loss, wait_timeout_ms,
+        Control, Decorations, FramePacing, MAX_WAIT_MS, NOMINAL_FRAME_MS, WindowCapabilities,
+        WindowOptions, WindowState, capped_wait, check_bound_pair, frame_pacing, options_bounds,
+        remaining, should_present, texture_loss, wait_timeout_ms,
     };
     use crate::Error;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn skip_presents_only_until_the_first_frame() {
+        assert!(should_present(Control::Animate, false));
+        assert!(should_present(Control::Wait, false));
+        assert!(should_present(Control::Skip, false));
+        assert!(should_present(Control::Animate, true));
+        assert!(should_present(Control::Wait, true));
+        assert!(!should_present(Control::Skip, true));
+        assert!(!should_present(Control::Exit, false));
+        assert!(!should_present(Control::Exit, true));
+    }
 
     #[test]
     fn deadline_arithmetic_with_a_controllable_clock() {

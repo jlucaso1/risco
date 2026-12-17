@@ -36,6 +36,11 @@ struct Editor {
     pointer: [f32; 2],
     left_shift: bool,
     right_shift: bool,
+    // Selection and size as of the last present. A wakeup whose
+    // events leave all three snapshots unchanged drew nothing new,
+    // so the frame stays on screen without presenting again.
+    presented_selected: Option<usize>,
+    presented_size: [f32; 2],
 }
 
 fn main() -> DrawResult {
@@ -44,7 +49,12 @@ fn main() -> DrawResult {
         for &event in frame.events {
             editor.handle(event, frame.size);
         }
+        if !editor.dirty(frame.size) {
+            return Ok(risco::Control::Skip);
+        }
         editor.draw(scene, frame.size)?;
+        editor.presented_selected = editor.selected;
+        editor.presented_size = frame.size;
         Ok(risco::Control::Wait)
     })
 }
@@ -79,7 +89,15 @@ impl Editor {
             pointer: [0.; 2],
             left_shift: false,
             right_shift: false,
+            presented_selected: None,
+            presented_size: [0.; 2],
         }
+    }
+
+    fn dirty(&self, size: [f32; 2]) -> bool {
+        self.shapes != self.drawn
+            || self.selected != self.presented_selected
+            || size != self.presented_size
     }
 
     fn hit(&self, [x, y]: [f32; 2]) -> Option<usize> {
@@ -356,6 +374,8 @@ mod tests {
             pointer: editor.pointer,
             left_shift: editor.left_shift,
             right_shift: editor.right_shift,
+            presented_selected: editor.presented_selected,
+            presented_size: editor.presented_size,
         }
     }
 
@@ -573,6 +593,31 @@ mod tests {
         );
         press(&mut editor, Key::RIGHT);
         assert_eq!(editor.shapes[0].x, before.x + 4.);
+    }
+
+    #[test]
+    fn pure_motion_after_present_is_not_dirty() {
+        let mut editor = Editor::new();
+        // Simulate the state right after a present at SIZE.
+        editor.drawn = editor.shapes.clone();
+        editor.presented_selected = editor.selected;
+        editor.presented_size = SIZE;
+        editor.handle(enter([40., 40.]), SIZE);
+        editor.handle(motion([100., 100.]), SIZE);
+        assert!(!editor.dirty(SIZE));
+        // Selecting through a press changes the outline.
+        editor.handle(button(PointerButton::LEFT, true), SIZE);
+        assert!(editor.dirty(SIZE));
+        editor.drawn = editor.shapes.clone();
+        editor.presented_selected = editor.selected;
+        assert!(!editor.dirty(SIZE));
+        // A drag motion that moves the shape is dirty, a resize is too.
+        editor.handle(motion([120., 110.]), SIZE);
+        assert!(editor.dirty(SIZE));
+        editor.drawn = editor.shapes.clone();
+        editor.presented_size = SIZE;
+        assert!(!editor.dirty(SIZE));
+        assert!(editor.dirty([800., SIZE[1]]));
     }
 
     #[test]
