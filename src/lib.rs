@@ -17,7 +17,7 @@ pub use platform::RedrawHandle;
 pub use platform::{Control, Event, Frame, NativeHandle, Renderer, Window, run, with_window};
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "input"))]
 pub use platform::{
-    INPUT_QUEUE_CAPACITY, CursorShape, InputEvent, Key, PointerAxis, PointerButton,
+    CursorShape, INPUT_QUEUE_CAPACITY, InputEvent, Key, PointerAxis, PointerButton,
 };
 
 use std::{

@@ -1325,7 +1325,7 @@ unsafe extern "system" fn window_proc(
                 // Only the client area takes the requested shape.
                 // Borders, caption and system menu keep the system
                 // cursors the default procedure provides.
-                if w_param as Hwnd == hwnd && (l_param & 0xffff) == usize::from(HTCLIENT) {
+                if w_param as Hwnd == hwnd && (l_param & 0xffff) == isize::from(HTCLIENT) {
                     state.apply_cursor();
                     1
                 } else {

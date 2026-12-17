@@ -8,7 +8,7 @@
 //! integration points are the subject, not the rendering.
 
 use risco::{
-    INPUT_QUEUE_CAPACITY, Color, CursorShape, DrawResult, Event, InputEvent, Key, NativeHandle,
+    Color, CursorShape, DrawResult, Event, INPUT_QUEUE_CAPACITY, InputEvent, Key, NativeHandle,
     Scene, with_window,
 };
 use std::time::Duration;
