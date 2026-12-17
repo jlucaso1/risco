@@ -509,6 +509,7 @@ impl Target<'_> {
         let row_start = y_start as usize * self.stride + x_start as usize * 4;
         let tris = [ordered_nodes(first), ordered_nodes(second)];
         let mut ambiguous = [0u32; 512];
+        let mut saved = [[0u8; 4]; 512];
         let mut block_start = x_start;
         while block_start < x_end {
             let block_end = (block_start + 512).min(x_end);
@@ -542,21 +543,20 @@ impl Target<'_> {
             }
             for row in y_start + 1..y_end {
                 let dst_base = row as usize * self.stride + x_start as usize * 4;
-                let mut seg = block_start;
-                for &col in &ambiguous[..ambiguous_count] {
-                    if col > seg {
-                        let src = row_start + (seg - x_start) as usize * 4;
-                        self.pixels.copy_within(
-                            src..src + (col - seg) as usize * 4,
-                            dst_base + (seg - x_start) as usize * 4,
-                        );
-                    }
-                    seg = col + 1;
-                }
-                if seg < block_end {
-                    let src = row_start + (seg - x_start) as usize * 4;
+                if ambiguous_count == 0 {
                     self.pixels
-                        .copy_within(src..block_row_end, dst_base + (seg - x_start) as usize * 4);
+                        .copy_within(block_row_start..block_row_end, dst_base);
+                    continue;
+                }
+                for (i, &col) in ambiguous[..ambiguous_count].iter().enumerate() {
+                    let at = dst_base + (col - x_start) as usize * 4;
+                    saved[i] = self.pixels[at..at + 4].try_into().unwrap();
+                }
+                self.pixels
+                    .copy_within(block_row_start..block_row_end, dst_base);
+                for (i, &col) in ambiguous[..ambiguous_count].iter().enumerate() {
+                    let at = dst_base + (col - x_start) as usize * 4;
+                    self.pixels[at..at + 4].copy_from_slice(&saved[i]);
                 }
             }
             for &col in &ambiguous[..ambiguous_count] {
