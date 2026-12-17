@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "owner": "Risco maintainers",
+  "native_iterations": 25,
+  "callgrind_iterations": 20,
+  "offscreen_modes": ["many", "visible", "tiny", "mixed", "resize", "clipped", "dots"],
+  "callgrind_modes": ["many", "visible", "clipped", "dots"],
+  "instructions": { "attention_pct": 1.0, "block_pct": 3.0, "min_delta": 100000 },
+  "sizes": { "attention_pct": 0.5, "block_pct": 2.0, "min_delta": 4096 },
+  "allocations": { "max_calls": 0, "max_bytes": 0 },
+  "accepted_pixel_changes": [],
+  "size_targets": [
+    { "id": "panel", "args": [] },
+    { "id": "prism", "args": [] },
+    { "id": "sunward", "args": ["--features", "input,text,vector,mesh3d"] },
+    { "id": "offscreen-bench", "args": ["--no-default-features"] }
+  ],
+  "rlib_args": ["--no-default-features"],
+  "upload_rows": [
+    { "sweep": "equal", "pattern": "idle", "batches": 64, "bytes_per_frame": 0, "full_uploads_per_frame": 0, "copy_writes_per_frame": 0 },
+    { "sweep": "equal", "pattern": "idle", "batches": 1024, "bytes_per_frame": 0, "full_uploads_per_frame": 0, "copy_writes_per_frame": 0 },
+    { "sweep": "equal", "pattern": "moving", "batches": 64, "bytes_per_frame": 6144, "full_uploads_per_frame": 0, "copy_writes_per_frame": 64 },
+    { "sweep": "equal", "pattern": "moving", "batches": 1024, "bytes_per_frame": 98304, "full_uploads_per_frame": 0, "copy_writes_per_frame": 1024 },
+    { "sweep": "objects", "pattern": "moving", "batches": 8192, "bytes_per_frame": 786432, "full_uploads_per_frame": 0, "copy_writes_per_frame": 8192 },
+    { "sweep": "equal", "pattern": "distant3", "batches": 64, "bytes_per_frame": 786432, "full_uploads_per_frame": 64, "copy_writes_per_frame": 64 },
+    { "sweep": "equal", "pattern": "three_rects", "batches": 1, "bytes_per_frame": 786432, "full_uploads_per_frame": 1, "copy_writes_per_frame": 1 },
+    { "sweep": "equal", "pattern": "three_rects", "batches": 64, "bytes_per_frame": 288, "full_uploads_per_frame": 0, "copy_writes_per_frame": 3 },
+    { "sweep": "equal", "pattern": "three_rects", "batches": 1024, "bytes_per_frame": 288, "full_uploads_per_frame": 0, "copy_writes_per_frame": 3 }
+  ],
+  "drift": { "instructions_pct": 10.0, "sizes_pct": 5.0 }
+}
