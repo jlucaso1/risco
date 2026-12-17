@@ -1,4 +1,6 @@
 use super::{Gpu, device::Result, ffi as vk};
+#[cfg(test)]
+use crate::platform::checks::profile::Phase;
 use std::ptr::null;
 
 pub(super) unsafe fn record(
@@ -79,12 +81,10 @@ pub(super) unsafe fn record(
 
 impl<const N: usize> Gpu<'_, N> {
     pub(crate) fn pixels(&self) -> Result<Vec<u8>> {
-        crate::platform::checks::profile::profile_begin(
-            crate::platform::checks::profile::Phase::Readback,
-        );
+        crate::platform::checks::profile::profile_begin(Phase::Readback);
         let frame = &self.chain.frames[self.chain.last];
         frame.wait()?;
-        let data = &frame.readback;
+        let data = frame.readback();
         // The transfer barrier and fence make the coherent host allocation readable.
         let mapped = unsafe { std::slice::from_raw_parts(data.data, data.bytes) };
         let mut rgba = Vec::with_capacity(data.bytes);
@@ -111,9 +111,7 @@ impl<const N: usize> Gpu<'_, N> {
                 rgba.extend_from_slice(&color);
             }
         }
-        crate::platform::checks::profile::profile_end(
-            crate::platform::checks::profile::Phase::Readback,
-        );
+        crate::platform::checks::profile::profile_end(Phase::Readback);
         Ok(rgba)
     }
 }

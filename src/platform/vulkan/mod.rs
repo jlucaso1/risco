@@ -11,6 +11,8 @@ mod readback;
 mod texture;
 
 use super::Connection;
+#[cfg(test)]
+use crate::platform::checks::profile::Phase;
 use crate::{Composition, Error};
 use device::{Context, Result, check, create, enumerate};
 use ffi as vk;
@@ -137,9 +139,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
             }
             let mut index = 0;
             #[cfg(test)]
-            crate::platform::checks::profile::profile_begin(
-                crate::platform::checks::profile::Phase::Acquire,
-            );
+            crate::platform::checks::profile::profile_begin(Phase::Acquire);
             let acquired = unsafe {
                 vk::acquire_next_image(
                     self.ctx.device,
@@ -151,9 +151,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
                 )
             };
             #[cfg(test)]
-            crate::platform::checks::profile::profile_end(
-                crate::platform::checks::profile::Phase::Acquire,
-            );
+            crate::platform::checks::profile::profile_end(Phase::Acquire);
             match acquired {
                 vk::ERROR_OUT_OF_DATE => {
                     self.chain.stale = true;
@@ -172,14 +170,10 @@ impl<'a, const N: usize> Gpu<'a, N> {
                 &self.textures,
             )?;
             #[cfg(test)]
-            crate::platform::checks::profile::profile_begin(
-                crate::platform::checks::profile::Phase::Present,
-            );
+            crate::platform::checks::profile::profile_begin(Phase::Present);
             let result = self.chain.present(self.ctx.queue, index);
             #[cfg(test)]
-            crate::platform::checks::profile::profile_end(
-                crate::platform::checks::profile::Phase::Present,
-            );
+            crate::platform::checks::profile::profile_end(Phase::Present);
             match result {
                 vk::ERROR_OUT_OF_DATE => self.chain.stale = true,
                 vk::SUBOPTIMAL => {
@@ -453,17 +447,13 @@ impl<const N: usize> Chain<N> {
             self.last = index as usize;
         }
         #[cfg(test)]
-        crate::platform::checks::profile::profile_begin(
-            crate::platform::checks::profile::Phase::Submit,
-        );
+        crate::platform::checks::profile::profile_begin(Phase::Submit);
         let submitted = unsafe {
             check(vk::reset_fences(ctx.device, 1, &frame.fence))?;
             check(vk::queue_submit(ctx.queue, 1, &info, frame.fence))
         };
         #[cfg(test)]
-        crate::platform::checks::profile::profile_end(
-            crate::platform::checks::profile::Phase::Submit,
-        );
+        crate::platform::checks::profile::profile_end(Phase::Submit);
         submitted
     }
 
