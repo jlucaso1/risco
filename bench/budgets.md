@@ -67,7 +67,7 @@ Known limits. Scenes outside the measured decks, such as editor, timeline and Su
 
 ## How CI reports it
 
-The Budgets job runs in parallel with the Forge job and restores the same Forge store. It never saves to the store, because that store is only written by runs on `main`. The report appears in the job summary on the Checks tab and as a workflow artifact. No pull request comment is posted.
+The Budgets job runs in parallel with the Forge job. It does not restore the Forge store. The harness builds both sides with `forge --no-store`, because a restored store unit built on another runner entering only one side of the pair moved sizes and instruction counts on identical code and failed the gate on a tooling-only change. Fresh compiles on the same runner keep the pair comparable. The report appears in the job summary on the Checks tab and as a workflow artifact. No pull request comment is posted.
 
 On a push to `main`, the Budget history job appends the merge measurement to `bench/budget-history.jsonl`, regenerates `bench/budget-history.md` and `bench/budget-badge.json`, and commits all three with a `[skip ci]` message. The README badge reads the JSON file. When the drift from the first recorded entry for an architecture passes the `drift` limits in the budget file, the job updates a single `Budget drift detected` issue. Drift never blocks a pull request retroactively. It exists to catch many small accepted increases that add up.
 

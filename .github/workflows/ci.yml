@@ -109,8 +109,12 @@ jobs:
   # instruction counts and the native loaders the scale benchmark
   # needs are available. The token stays read-only: this job builds
   # pull request code. Base and candidate are built and measured in
-  # this job, so every verdict is paired on one runner. The report
-  # goes to the job summary and an artifact, not to PR comments.
+  # this job, so every verdict is paired on one runner. The harness
+  # builds with Forge --no-store on purpose: a restored store unit
+  # built on another runner entering only one side of the pair
+  # moved sizes and instruction counts on identical code. The
+  # report goes to the job summary and an artifact, not to PR
+  # comments.
   budgets:
     name: Budgets
     runs-on: ubuntu-26.04
@@ -143,14 +147,6 @@ jobs:
           exit "$status"
       - name: Add Forge to PATH
         run: echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
-      - name: Restore the Forge store
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/.forge/store
-          key: forge-store-${{ env.FORGE_VERSION }}-${{ env.FORGE_TOOLCHAIN }}-ubuntu-26.04-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'tools/ci.sh', '.github/workflows/ci.yml') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            forge-store-${{ env.FORGE_VERSION }}-${{ env.FORGE_TOOLCHAIN }}-ubuntu-26.04-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'tools/ci.sh', '.github/workflows/ci.yml') }}-
-            forge-store-${{ env.FORGE_VERSION }}-${{ env.FORGE_TOOLCHAIN }}-ubuntu-26.04-${{ runner.arch }}-
       - name: Run deterministic budget gate
         id: budget
         env:

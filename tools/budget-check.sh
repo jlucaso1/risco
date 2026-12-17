@@ -10,6 +10,15 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cargo=${CARGO:-forge}
+# Both sides compile without the shared Forge store. A restored
+# store unit built on another runner entering only one side of the
+# pair moved sizes and instruction counts on identical code, which
+# failed the gate on a tree whose only change was tooling. Fresh
+# compiles on this host keep the pair comparable.
+store_flag=()
+if [[ $(basename "$cargo") == forge* ]]; then
+    store_flag=(--no-store)
+fi
 budgets_file="$root/tools/budgets.json"
 compare_jq="$root/tools/budget-compare.jq"
 base_ref=main
@@ -149,14 +158,14 @@ build_side() {
         echo "building $label $id"
         # Intentional word splitting: args come from budgets.json without spaces in values.
         # shellcheck disable=SC2086
-        (cd "$dir" && $cargo build --locked --release $args --example "$id" \
+        (cd "$dir" && $cargo build "${store_flag[@]}" --locked --release $args --example "$id" \
             --message-format=json >"$out_dir/build-$label-$id.json" 2>"$out_dir/build-$label-$id.log") ||
             { tail -20 "$out_dir/build-$label-$id.log" >&2; die "build failed for $label $id"; }
     done < <(jq -r '.size_targets[] | [.id, (.args | join(" "))] | @tsv' "$budgets_file")
     local rlib_args
     rlib_args=$(jq -r '.rlib_args | join(" ")' "$budgets_file")
     # shellcheck disable=SC2086
-    (cd "$dir" && $cargo build --locked --release $rlib_args --lib \
+    (cd "$dir" && $cargo build "${store_flag[@]}" --locked --release $rlib_args --lib \
         --message-format=json >"$out_dir/build-$label-rlib.json" 2>"$out_dir/build-$label-rlib.log") ||
         { tail -20 "$out_dir/build-$label-rlib.log" >&2; die "build failed for $label rlib"; }
     jq -r 'select(.target.name == "risco") | .filenames[] | select(endswith(".rlib"))' \
@@ -219,7 +228,7 @@ measure_upload() {
     local bench_mode log
     for bench_mode in budget 1; do
         log="$out_dir/scale-$label-$bench_mode.log"
-        if ! (cd "$dir" && RISCO_SCALE_BENCH=$bench_mode $cargo test --locked --release --lib \
+        if ! (cd "$dir" && RISCO_SCALE_BENCH=$bench_mode $cargo test "${store_flag[@]}" --locked --release --lib \
             platform::vulkan::frame::scale::scale_benchmark -- \
             --ignored --nocapture --test-threads=1 >"$log" 2>&1); then
             tail -20 "$log" >&2
