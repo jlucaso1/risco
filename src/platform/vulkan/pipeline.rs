@@ -109,11 +109,35 @@ impl State {
     }
 }
 
+/// Which attachments the render pass clears when a frame begins.
+/// Variants differ only in load operations, so one set of pipelines
+/// stays compatible with every plan.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct ClearPlan {
+    pub color: bool,
+    pub depth: bool,
+}
+
+impl ClearPlan {
+    fn slot(self) -> Option<usize> {
+        match (self.color, self.depth) {
+            (true, true) => None,
+            (true, false) => Some(0),
+            (false, true) => Some(1),
+            (false, false) => Some(2),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Pipelines {
     device: vk::Device,
     pub format: u32,
     pub pass: vk::RenderPass,
+    // Lazily built compatible variants of `pass`, one per plan that
+    // skips a clear, so scenes that always clear both attachments
+    // never pay for them.
+    pass_variants: [vk::RenderPass; 3],
     pub layout: vk::PipelineLayout,
     pub flat: vk::Pipeline,
     // Built on first use, like the opaque variants, so scenes
@@ -148,7 +172,14 @@ impl Pipelines {
             format,
             ..Default::default()
         };
-        pipelines.pass = render_pass(device, format)?;
+        pipelines.pass = render_pass(
+            device,
+            format,
+            ClearPlan {
+                color: true,
+                depth: true,
+            },
+        )?;
         let range = vk::PushConstantRange {
             stage_flags: vk::SHADER_STAGE_VERTEX_BIT,
             size: size_of::<Matrix>() as u32,
@@ -244,6 +275,23 @@ impl Pipelines {
             self.backdrop_opaque = self.scene_pipeline(State::OpaqueBackdrop)?;
         }
         Ok(self.backdrop_opaque)
+    }
+
+    pub(super) fn ensure_pass(&mut self, plan: ClearPlan) -> Result<vk::RenderPass> {
+        let Some(slot) = plan.slot() else {
+            return Ok(self.pass);
+        };
+        if self.pass_variants[slot].0.is_null() {
+            self.pass_variants[slot] = render_pass(self.device, self.format, plan)?;
+        }
+        Ok(self.pass_variants[slot])
+    }
+
+    pub(super) fn pass_for(&self, plan: ClearPlan) -> vk::RenderPass {
+        match plan.slot() {
+            None => self.pass,
+            Some(slot) => self.pass_variants[slot],
+        }
     }
 
     pub(super) fn ensure_world_opaque(&mut self) -> Result<vk::Pipeline> {
@@ -456,6 +504,11 @@ impl Drop for Pipelines {
                 vk::destroy_pipeline_layout(self.device, self.tex_layout, null());
             }
             vk::destroy_pipeline_layout(self.device, self.layout, null());
+            for variant in self.pass_variants {
+                if !variant.0.is_null() {
+                    vk::destroy_render_pass(self.device, variant, null());
+                }
+            }
             vk::destroy_render_pass(self.device, self.pass, null());
         }
     }
@@ -495,11 +548,18 @@ impl Drop for Shader {
     }
 }
 
-fn render_pass(device: vk::Device, format: u32) -> Result<vk::RenderPass> {
+fn render_pass(device: vk::Device, format: u32, plan: ClearPlan) -> Result<vk::RenderPass> {
+    let load_op = |clear: bool| {
+        if clear {
+            vk::ATTACHMENT_LOAD_OP_CLEAR
+        } else {
+            vk::ATTACHMENT_LOAD_OP_DONT_CARE
+        }
+    };
     let color = vk::AttachmentDescription {
         format,
         samples: vk::SAMPLE_COUNT_1_BIT,
-        load_op: vk::ATTACHMENT_LOAD_OP_CLEAR,
+        load_op: load_op(plan.color),
         store_op: vk::ATTACHMENT_STORE_OP_STORE,
         stencil_load_op: vk::ATTACHMENT_LOAD_OP_DONT_CARE,
         stencil_store_op: vk::ATTACHMENT_STORE_OP_DONT_CARE,
@@ -509,7 +569,10 @@ fn render_pass(device: vk::Device, format: u32) -> Result<vk::RenderPass> {
     };
     let depth = vk::AttachmentDescription {
         format: vk::FORMAT_D16_UNORM,
+        load_op: load_op(plan.depth),
         store_op: vk::ATTACHMENT_STORE_OP_DONT_CARE,
+        stencil_load_op: vk::ATTACHMENT_LOAD_OP_DONT_CARE,
+        stencil_store_op: vk::ATTACHMENT_STORE_OP_DONT_CARE,
         final_layout: vk::IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
         ..color
     };

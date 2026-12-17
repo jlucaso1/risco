@@ -4,7 +4,7 @@ use super::{
     device::{Context, Result, check, create},
     ffi as vk,
     memory::{self, Buffer},
-    pipeline::{self, Matrix, Pipelines},
+    pipeline::{self, ClearPlan, Matrix, Pipelines},
 };
 #[cfg(feature = "textures")]
 use crate::TexturedVertex;
@@ -32,6 +32,10 @@ struct DrawKey<const N: usize> {
     // Part of the key because an in-place alpha edit changes the
     // pipeline without changing any count.
     opaque: [bool; N],
+    // Which attachments the recording's render pass clears. Part of
+    // the key because the same draws can stop needing a clear when
+    // geometry edits change what the layers prove about coverage.
+    clear_plan: ClearPlan,
     #[cfg(feature = "textures")]
     tex_counts: [u32; N],
     #[cfg(feature = "textures")]
@@ -214,6 +218,13 @@ fn layer_opaque(layer: &Layer<'_>, cache: &mut Option<(NonZeroUsize, u32, u32, b
         }
         _ => false,
     }
+}
+
+/// Flat and textured-flat pipelines never test or write depth, so a
+/// composition whose drawing layers are all in flat space leaves the
+/// depth attachment unread and its clear is pure waste.
+fn needs_depth<const N: usize>(space: &[Space; N], draws: &[bool; N]) -> bool {
+    (0..N).any(|i| draws[i] && space[i] != Space::Flat)
 }
 
 #[derive(Default)]
@@ -954,20 +965,38 @@ impl<const N: usize> Frame<N> {
                 }
             }
         }
+        let space = scene.layers.map(|l| match l {
+            Layer::Backdrop(_) => Space::Backdrop,
+            Layer::World(_) => Space::World,
+            #[cfg(feature = "mesh3d")]
+            Layer::WorldView(_, _) | Layer::IndexedWorld(..) => Space::World,
+            #[cfg(feature = "textures")]
+            Layer::TexturedWorld(_) => Space::World,
+            _ => Space::Flat,
+        });
+        let mut draws = [false; N];
+        for i in 0..N {
+            draws[i] = counts[i] > 0;
+            #[cfg(feature = "textures")]
+            {
+                draws[i] |= tex_counts[i] > 0;
+            }
+            #[cfg(feature = "mesh3d")]
+            {
+                draws[i] |= drawing_mesh(&scene.layers[i]).is_some();
+            }
+        }
+        let clear_plan = ClearPlan {
+            color: true,
+            depth: needs_depth(&space, &draws),
+        };
         let key = DrawKey {
             counts: counts.map(|n| n as u32),
             #[cfg(feature = "mesh3d")]
             instance_counts,
-            space: scene.layers.map(|l| match l {
-                Layer::Backdrop(_) => Space::Backdrop,
-                Layer::World(_) => Space::World,
-                #[cfg(feature = "mesh3d")]
-                Layer::WorldView(_, _) | Layer::IndexedWorld(..) => Space::World,
-                #[cfg(feature = "textures")]
-                Layer::TexturedWorld(_) => Space::World,
-                _ => Space::Flat,
-            }),
+            space,
             opaque: std::array::from_fn(|i| layer_opaque(&scene.layers[i], &mut self.opacity[i])),
+            clear_plan,
             clear: scene.clear,
             camera: if uses_camera {
                 [
@@ -1010,6 +1039,7 @@ impl<const N: usize> Frame<N> {
         {
             pipes.ensure_backdrop()?;
         }
+        pipes.ensure_pass(key.clear_plan)?;
         let record_needed = self.recorded != Some(key);
         // Only pushed matrices are baked into commands. Instanced draws
         // read fresh matrices from this image's mapping on every submission.
@@ -1072,7 +1102,7 @@ impl<const N: usize> Frame<N> {
     ) -> Result<()> {
         let clear = [crate::premultiplied(key.clear), [1., 0., 0., 0.]];
         let begin = vk::RenderPassBeginInfo {
-            render_pass: pipes.pass,
+            render_pass: pipes.pass_for(key.clear_plan),
             framebuffer: self.framebuffer,
             render_area: vk::Rect2D {
                 extent,
@@ -1312,6 +1342,15 @@ mod scale;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn depth_is_cleared_only_when_a_drawing_layer_tests_it() {
+        assert!(!needs_depth(&[Space::Flat, Space::Flat], &[true, true]));
+        assert!(!needs_depth(&[Space::World, Space::Flat], &[false, true]));
+        assert!(needs_depth(&[Space::World, Space::Flat], &[true, true]));
+        assert!(needs_depth(&[Space::Flat, Space::Backdrop], &[true, true]));
+        assert!(!needs_depth(&[Space::Backdrop], &[false]));
+    }
 
     #[test]
     fn only_layers_with_full_alpha_are_opaque() {
