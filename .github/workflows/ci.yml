@@ -104,3 +104,169 @@ jobs:
         with:
           path: ~/.forge/store
           key: ${{ steps.forge-store.outputs.cache-primary-key }}
+
+  # Deterministic budget gate. Runs on Linux only, where Callgrind
+  # instruction counts and the native loaders the scale benchmark
+  # needs are available. The token stays read-only: this job builds
+  # pull request code. Base and candidate are built and measured in
+  # this job, so every verdict is paired on one runner. The gate
+  # step builds with plain Cargo on the pinned toolchain instead of
+  # Forge: a restored store unit entering only one side of the pair
+  # moved sizes and instruction counts on identical code, and Forge
+  # backend compiles still diverged between sides on CI runners
+  # even with --no-store. The report goes to the job summary and an
+  # artifact, not to PR comments.
+  budgets:
+    name: Budgets
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install Forge and native libraries
+        run: |
+          sudo apt-get update &&
+            sudo apt-get install -y --no-install-recommends \
+              libwayland-dev libvulkan-dev libfreetype-dev fonts-dejavu-core \
+              valgrind jq &
+          apt_pid=$!
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://raw.githubusercontent.com/0xtlt/forge/$FORGE_VERSION/install.sh" |
+            sh -s -- --version "$FORGE_VERSION" &
+          forge_pid=$!
+          status=0
+          wait "$apt_pid" || status=1
+          wait "$forge_pid" || status=1
+          exit "$status"
+      - name: Add Forge to PATH
+        run: echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+      - name: Run deterministic budget gate
+        id: budget
+        run: |
+          # The first parent of the checked out commit is the base
+          # this tree was merged against. For pull requests that is
+          # the merge commit's first parent, which stays correct
+          # even when main advances after the event was created
+          # and the payload base sha goes stale.
+          base=$(git rev-parse HEAD^1)
+          if [[ -x $HOME/.cargo/bin/cargo ]]; then
+            export CARGO=$HOME/.cargo/bin/cargo
+          else
+            export CARGO=cargo
+          fi
+          ./tools/budget-check.sh --base "$base"
+      - name: Write report to job summary
+        if: always()
+        run: |
+          if [[ -f target/budgets/report.md ]]; then
+            cat target/budgets/report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload budget report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: budget-report
+          path: |
+            target/budgets/measurements.json
+            target/budgets/report.json
+            target/budgets/report.md
+            target/budgets/diag-candidate/**
+            target/budgets/diag-base/**
+          if-no-files-found: ignore
+
+  # History on main only. This job never builds candidate code, so it
+  # is the one job allowed a write token. It appends the measured
+  # merge to the history record, regenerates the trend table and the
+  # README badge data, and opens one issue if cumulative drift past
+  # the recorded first entry exceeds the drift limits.
+  budget-history:
+    name: Budget history
+    needs: budgets
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    concurrency:
+      group: budget-history-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      issues: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Download budget report
+        uses: actions/download-artifact@v4
+        with:
+          name: budget-report
+          path: budget-artifact
+      - name: Record history and check drift
+        id: drift
+        run: |
+          sudo apt-get update &&
+            sudo apt-get install -y --no-install-recommends jq
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Generate against the current main tip on every attempt.
+          # A rerun checks out the original event SHA again, and a
+          # concurrent merge can land between attempts. Rebasing the
+          # previous generated files conflicts in the JSONL history
+          # and the rendered table, so each attempt resets to the
+          # latest main and regenerates from there. When the latest
+          # main already records this merge, append dedupes by
+          # commit and the diff stays empty.
+          recorded=
+          for _ in 1 2 3; do
+            git fetch origin main
+            git reset --hard origin/main
+            ./tools/budget-history.sh append \
+              budget-artifact/measurements.json bench/budget-history.jsonl
+            ./tools/budget-history.sh render-md \
+              bench/budget-history.jsonl bench/budget-history.md
+            ./tools/budget-history.sh badge \
+              bench/budget-history.jsonl > bench/budget-badge.json
+            git add bench/budget-history.jsonl bench/budget-history.md bench/budget-badge.json
+            if git diff --cached --quiet; then
+              echo "history already records this merge"
+              recorded=1
+              break
+            fi
+            git commit -m "Record budget history for ${GITHUB_SHA::7} [skip ci]"
+            if git push origin HEAD:main; then
+              recorded=1
+              break
+            fi
+            echo "push rejected, regenerating history on the new main tip"
+          done
+          [[ -n $recorded ]] || { echo "could not record budget history" >&2; exit 1; }
+          set +e
+          ./tools/budget-history.sh drift \
+            bench/budget-history.jsonl > drift.md
+          code=$?
+          set -e
+          echo "exit=$code" >> "$GITHUB_OUTPUT"
+          cat drift.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Alert on drift
+        if: steps.drift.outputs.exit == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="Budget drift detected"
+          number=$(gh issue list --search "\"$title\" in:title" \
+            --state open --json number --jq '.[0].number // empty')
+          if [[ -n $number ]]; then
+            gh issue comment "$number" --body-file drift.md
+          else
+            gh issue create --title "$title" --body-file drift.md
+          fi

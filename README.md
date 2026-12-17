@@ -1,5 +1,7 @@
 # Risco
 
+![Budgets](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fjlucaso1%2Frisco%2Fmain%2Fbench%2Fbudget-badge.json)
+
 Risco is a small Rust drawing library for games and applications on Linux and Windows. A scene is an ordered list of layers. Each nonempty plain layer submits one triangle batch, and each run of matching texture handles submits one draw. The renderer reuses vertex storage across frames.
 
 Risco has no third-party Rust dependencies. It uses the native window system and the system Vulkan loader, `libvulkan` on Linux and `vulkan-1.dll` on Windows. The default `window` feature selects Vulkan with no separate backend choice. The older `wayland` and `vulkan` features are aliases for `window`.
@@ -654,6 +656,10 @@ forge test --locked --release --example prism --config profile.release.strip=fal
 The limits cover 32,000 rectangles, 64 rotations of 3,000 vertices, 256 animated frames and 64 pause changes. They were measured with Forge 0.2.1 and Valgrind 3.26. Compiler changes can affect these counts. Compare both revisions with the same tools before changing a limit.
 
 See the [Vulkan scale benchmark](bench/scale.md) for a deterministic comparison of sparse and dense edits across up to 8,192 batches.
+
+### Budget gate
+
+CI also runs a deterministic budget gate on every pull request. The Budgets job builds `main` and the candidate in the same job and compares frame hashes, steady-state allocations, Callgrind instruction counts, stripped binary and `.text` sizes, the no-default-features library archive, and exact upload bytes from the scale benchmark. A metric past its budget in [tools/budgets.json](tools/budgets.json) fails the check until the regression is fixed or the budget is updated in the same pull request with a justification. Wall time and resident memory never gate, because shared runners cannot reproduce them. Each merge on `main` appends its measurements to `bench/budget-history.jsonl` and updates the badge above. See the [budget gate guide](bench/budgets.md). Run it locally on Linux with `./tools/budget-check.sh --base main`.
 
 ### Miri checks
 
