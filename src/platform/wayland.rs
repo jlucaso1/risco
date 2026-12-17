@@ -152,6 +152,9 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+// SAFETY: wl_surface_interface is libwayland's immutable descriptor for wl_surface.
+static SURFACE_IFACE: &Interface = unsafe { &wl_surface_interface };
+
 // Most interfaces bind v1. Unused slots keep the wire opcodes of the requests we send.
 const fn msg(name: &'static CStr, signature: &'static CStr) -> Message {
     Message {
@@ -175,7 +178,7 @@ const fn interface(
     }
 }
 const DESTROY: Message = msg(c"destroy", c"");
-static SURFACE_TYPES: [&Interface; 2] = [&XDG, unsafe { &wl_surface_interface }];
+static SURFACE_TYPES: [&Interface; 2] = [&XDG, SURFACE_IFACE];
 static WM_METHODS: [Message; 4] = [
     DESTROY,
     msg(c"create_positioner", c"n"),
@@ -219,7 +222,7 @@ static FRACTIONAL: Interface = interface(
     &[DESTROY],
     &[msg(c"preferred_scale", c"u")],
 );
-static FRACTIONAL_TYPES: [&Interface; 2] = [&FRACTIONAL, unsafe { &wl_surface_interface }];
+static FRACTIONAL_TYPES: [&Interface; 2] = [&FRACTIONAL, SURFACE_IFACE];
 static FRACTIONAL_MANAGER: Interface = interface(
     c"wp_fractional_scale_manager_v1",
     &[
@@ -240,7 +243,7 @@ static VIEWPORT: Interface = interface(
     ],
     &[],
 );
-static VIEWPORT_TYPES: [&Interface; 2] = [&VIEWPORT, unsafe { &wl_surface_interface }];
+static VIEWPORT_TYPES: [&Interface; 2] = [&VIEWPORT, SURFACE_IFACE];
 static VIEWPORTER: Interface = interface(
     c"wp_viewporter",
     &[
@@ -772,9 +775,11 @@ unsafe fn bind_new(
     surface: Option<Ptr>,
 ) -> Ptr {
     // SAFETY: The caller contract above covers every argument. The
-    // trailing argument list matches the new-id request shape.
-    let proxy = unsafe {
-        match surface {
+    // trailing argument list matches the new-id request shape. The
+    // proxy belongs to this connection and the dispatcher is
+    // registered on it.
+    unsafe {
+        let proxy = match surface {
             Some(surface) => wl_proxy_marshal_flags(
                 src,
                 opcode,
@@ -785,12 +790,10 @@ unsafe fn bind_new(
                 surface,
             ),
             None => wl_proxy_marshal_flags(src, opcode, iface, version, 0, null_mut::<c_void>()),
-        }
-    };
-    // SAFETY: The proxy belongs to this connection and the dispatcher
-    // is registered on it.
-    unsafe { s.watch(slot, proxy) };
-    proxy
+        };
+        s.watch(slot, proxy);
+        proxy
+    }
 }
 
 /// Marshal a registry bind for one global and return the proxy.
@@ -1107,8 +1110,10 @@ unsafe fn bind_pending_output(s: &State, registry: Ptr, idx: usize) {
     let bind_version = version.clamp(1, 4);
     // SAFETY: The registry proxy belongs to this connection, and the
     // output interface descriptor is immutable static data.
-    let proxy = unsafe { bind_global(registry, &wl_output_interface, bind_version, name) };
-    unsafe { s.watch_output(idx, proxy) };
+    unsafe {
+        let proxy = bind_global(registry, &wl_output_interface, bind_version, name);
+        s.watch_output(idx, proxy);
+    }
 }
 
 // SAFETY: Every dispatcher belongs to this connection on the calling thread.
@@ -1600,27 +1605,10 @@ impl Connection {
         self.state.set_logical(size);
     }
 
-    fn pending(&self) -> Event {
-        let s = &self.state;
-        if s.close.get() {
-            #[cfg(feature = "wake")]
-            s.wake.close();
-            return Event::Close;
-        }
-        #[cfg(feature = "input")]
-        s.sync_input_dirty();
-        // An outstanding frame callback keeps the throttle in both feature builds.
-        // Queued input sets dirty like a configure, so it waits for that
-        // callback instead of forcing a redraw.
-        if !s.callback.get().is_null() || !(s.space.get() || s.dirty.get()) {
-            return Event::Idle;
-        }
-        s.dirty.set(false);
-        Event::Redraw {
-            size: self.size(),
-            space_pressed: s.space.replace(false),
-        }
-    }
+    // An outstanding frame callback keeps the throttle in both feature builds.
+    // Queued input sets dirty like a configure, so it waits for that
+    // callback instead of forcing a redraw.
+    pending_method!(|s: &State| !s.callback.get().is_null() || !(s.space.get() || s.dirty.get()));
 
     pub fn wait(&self) -> DrawResult<Event> {
         loop {
@@ -2509,14 +2497,10 @@ mod tests {
         // order, as the protocol XML defines for signature "no".
         assert_eq!(FRACTIONAL_TYPES.len(), 2);
         assert!(std::ptr::eq(FRACTIONAL_TYPES[0], &FRACTIONAL));
-        assert!(std::ptr::eq(FRACTIONAL_TYPES[1], unsafe {
-            &wl_surface_interface
-        }));
+        assert!(std::ptr::eq(FRACTIONAL_TYPES[1], SURFACE_IFACE));
         assert_eq!(VIEWPORT_TYPES.len(), 2);
         assert!(std::ptr::eq(VIEWPORT_TYPES[0], &VIEWPORT));
-        assert!(std::ptr::eq(VIEWPORT_TYPES[1], unsafe {
-            &wl_surface_interface
-        }));
+        assert!(std::ptr::eq(VIEWPORT_TYPES[1], SURFACE_IFACE));
         // SAFETY: The signatures are static protocol strings, and the
         // method tables hold at least the destroy and get entries.
         let fractional_method = unsafe { &*FRACTIONAL_MANAGER.methods.add(1) };

@@ -467,35 +467,30 @@ impl Pipelines {
 }
 
 impl Drop for Pipelines {
-    fn drop(&mut self) {
-        if self.device.0.is_null() {
-            return;
+    drop_on_device!(self, device, {
+        #[cfg(feature = "mesh3d")]
+        {
+            destroy_if_present(self.device, self.instanced, vk::destroy_pipeline);
+            destroy_if_present(self.device, self.instanced_opaque, vk::destroy_pipeline);
         }
-        unsafe {
-            #[cfg(feature = "mesh3d")]
-            {
-                destroy_if_present(self.device, self.instanced, vk::destroy_pipeline);
-                destroy_if_present(self.device, self.instanced_opaque, vk::destroy_pipeline);
-            }
-            destroy_if_present(self.device, self.world_opaque, vk::destroy_pipeline);
-            destroy_if_present(self.device, self.backdrop_opaque, vk::destroy_pipeline);
-            destroy_if_present(self.device, self.flat_opaque, vk::destroy_pipeline);
-            destroy_if_present(self.device, self.backdrop, vk::destroy_pipeline);
-            vk::destroy_pipeline(self.device, self.world, null());
-            vk::destroy_pipeline(self.device, self.flat, null());
-            #[cfg(feature = "textures")]
-            {
-                vk::destroy_pipeline(self.device, self.tex_world, null());
-                vk::destroy_pipeline(self.device, self.tex_flat, null());
-                vk::destroy_pipeline_layout(self.device, self.tex_layout, null());
-            }
-            vk::destroy_pipeline_layout(self.device, self.layout, null());
-            for variant in self.pass_variants {
-                destroy_if_present(self.device, variant, vk::destroy_render_pass);
-            }
-            vk::destroy_render_pass(self.device, self.pass, null());
+        destroy_if_present(self.device, self.world_opaque, vk::destroy_pipeline);
+        destroy_if_present(self.device, self.backdrop_opaque, vk::destroy_pipeline);
+        destroy_if_present(self.device, self.flat_opaque, vk::destroy_pipeline);
+        destroy_if_present(self.device, self.backdrop, vk::destroy_pipeline);
+        vk::destroy_pipeline(self.device, self.world, null());
+        vk::destroy_pipeline(self.device, self.flat, null());
+        #[cfg(feature = "textures")]
+        {
+            vk::destroy_pipeline(self.device, self.tex_world, null());
+            vk::destroy_pipeline(self.device, self.tex_flat, null());
+            vk::destroy_pipeline_layout(self.device, self.tex_layout, null());
         }
-    }
+        vk::destroy_pipeline_layout(self.device, self.layout, null());
+        for variant in self.pass_variants {
+            destroy_if_present(self.device, variant, vk::destroy_render_pass);
+        }
+        vk::destroy_render_pass(self.device, self.pass, null());
+    });
 }
 
 struct Shader(vk::Device, vk::ShaderModule);

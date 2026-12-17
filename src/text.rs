@@ -78,7 +78,7 @@ impl<'a> BitmapFont<'a> {
             if glyph.rows.len() != height as usize {
                 return Err(Error::InvalidText);
             }
-            let mask = mask(glyph.width);
+            let mask = ((1u64 << glyph.width) - 1) as u32;
             if glyph.rows.iter().any(|row| row & !mask != 0) {
                 return Err(Error::InvalidText);
             }
@@ -106,13 +106,6 @@ impl<'a> BitmapFont<'a> {
         self.height
     }
 
-    fn find(&self, ch: char) -> DrawResult<&'a Glyph<'a>> {
-        match self.glyphs.binary_search_by_key(&ch, |glyph| glyph.ch) {
-            Ok(index) => Ok(&self.glyphs[index]),
-            Err(_) => self.fallback.ok_or(Error::InvalidText),
-        }
-    }
-
     /// Size in pixels of `text` drawn at `scale`, without drawing anything.
     ///
     /// Lines split on `'\n'`. The width is the widest line. One empty cell
@@ -122,22 +115,18 @@ impl<'a> BitmapFont<'a> {
     /// finite.
     pub fn measure(&self, text: &str, scale: f32) -> DrawResult<Size> {
         check_scale(scale)?;
-        let (layout, _) = self.scan(text, false)?;
-        to_pixels(layout.width, layout.height, scale)
+        let (width, height, _) = self.scan(text, false)?;
+        to_pixels(width, height, scale)
     }
 
-    fn scan(&self, text: &str, count_runs: bool) -> DrawResult<(Layout, usize)> {
-        let mut layout = Layout {
-            width: 0,
-            height: self.height,
-        };
-        let mut runs = 0usize;
+    fn scan(&self, text: &str, count_runs: bool) -> DrawResult<(u32, u32, usize)> {
+        let (mut width, mut height, mut runs) = (0, self.height, 0usize);
         let mut steps = Steps::new(self, text);
         while let Some(step) = steps.next().transpose()? {
             let bottom = match step {
                 Step::Glyph(glyph, x, y) => {
                     let right = x.checked_add(glyph.width).ok_or(Error::CapacityOverflow)?;
-                    layout.width = layout.width.max(right);
+                    width = width.max(right);
                     let bottom = y.checked_add(self.height).ok_or(Error::CapacityOverflow)?;
                     if count_runs {
                         for &row in glyph.rows {
@@ -149,9 +138,9 @@ impl<'a> BitmapFont<'a> {
                 }
                 Step::Newline(y) => y.checked_add(self.height).ok_or(Error::CapacityOverflow)?,
             };
-            layout.height = layout.height.max(bottom);
+            height = height.max(bottom);
         }
-        Ok((layout, runs))
+        Ok((width, height, runs))
     }
 
     /// Draw `text` with its first cell at (`x`, `y`) and return its size.
@@ -176,8 +165,8 @@ impl<'a> BitmapFont<'a> {
             return Err(Error::InvalidText);
         }
         check_scale(scale)?;
-        let (layout, planned) = self.scan(text, true)?;
-        let size = to_pixels(layout.width, layout.height, scale)?;
+        let (width, height, planned) = self.scan(text, true)?;
+        let size = to_pixels(width, height, scale)?;
         // A finite size at a finite origin can still overflow at the far
         // edge. Every emitted coordinate lies between the origin and that
         // edge, so checking both edges now keeps every vertex finite.
@@ -217,14 +206,6 @@ impl<'a> BitmapFont<'a> {
     }
 }
 
-const fn mask(width: u32) -> u32 {
-    if width >= 32 {
-        u32::MAX
-    } else {
-        (1 << width) - 1
-    }
-}
-
 fn check_scale(scale: f32) -> DrawResult {
     if scale.is_finite() && scale > 0. {
         Ok(())
@@ -243,11 +224,6 @@ fn to_pixels(width: u32, height: u32, scale: f32) -> DrawResult<Size> {
     } else {
         Err(Error::CapacityOverflow)
     }
-}
-
-struct Layout {
-    width: u32,
-    height: u32,
 }
 
 enum Step<'g> {
@@ -336,9 +312,12 @@ impl<'a, 'g> Iterator for Steps<'a, 'g> {
             }
             return Some(self.newline());
         }
-        let glyph = match self.font.find(ch) {
-            Ok(glyph) => glyph,
-            Err(error) => return Some(Err(error)),
+        let glyph = match self.font.glyphs.binary_search_by_key(&ch, |glyph| glyph.ch) {
+            Ok(index) => &self.font.glyphs[index],
+            Err(_) => match self.font.fallback {
+                Some(glyph) => glyph,
+                None => return Some(Err(Error::InvalidText)),
+            },
         };
         let step = Step::Glyph(glyph, self.x, self.y);
         self.x = match advance(self.x, glyph.width) {

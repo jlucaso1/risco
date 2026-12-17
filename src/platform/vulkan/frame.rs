@@ -213,7 +213,7 @@ fn layer_opaque(layer: &Layer<'_>, cache: &mut Option<(NonZeroUsize, u32, u32, b
     match layer {
         #[cfg(feature = "mesh3d")]
         Layer::IndexedWorld(mesh, instances, _) => {
-            !instances.is_empty() && !mesh.indices().is_empty() && mesh.opaque()
+            !instances.is_empty() && !mesh.indices().is_empty() && mesh.opaque
         }
         _ => false,
     }
@@ -377,6 +377,8 @@ struct Binder {
     buffer: vk::Buffer,
     #[cfg(feature = "mesh3d")]
     instance_buffer: vk::Buffer,
+    #[cfg(feature = "mesh3d")]
+    bound_index: vk::Buffer,
     bound: Option<Cached>,
 }
 
@@ -390,6 +392,8 @@ impl Binder {
             buffer: Default::default(),
             #[cfg(feature = "mesh3d")]
             instance_buffer: Default::default(),
+            #[cfg(feature = "mesh3d")]
+            bound_index: Default::default(),
             bound: None,
         }
     }
@@ -492,6 +496,128 @@ impl Binder {
         if self.bound != Some(Cached::Instanced(pipeline)) {
             self.bind_pipeline(pipeline);
             self.bound = Some(Cached::Instanced(pipeline));
+        }
+    }
+
+    fn begin_render_pass(&self, begin: &vk::RenderPassBeginInfo) {
+        // SAFETY: Recording into `cmd` after begin_command_buffer.
+        unsafe {
+            vk::cmd_begin_render_pass(self.cmd, begin, vk::SUBPASS_CONTENTS_INLINE);
+        }
+    }
+
+    fn set_viewport_scissor(&self, extent: vk::Extent2D) {
+        let viewport = vk::Viewport {
+            width: extent.width as f32,
+            height: extent.height as f32,
+            max_depth: 1.,
+            ..Default::default()
+        };
+        let scissor = vk::Rect2D {
+            extent,
+            ..Default::default()
+        };
+        // SAFETY: Recording into `cmd` inside the render pass.
+        unsafe {
+            vk::cmd_set_viewport(self.cmd, 0, 1, &viewport);
+            vk::cmd_set_scissor(self.cmd, 0, 1, &scissor);
+        }
+    }
+
+    #[cfg(feature = "textures")]
+    fn bind_descriptor_set(&self, layout: vk::PipelineLayout, set: vk::DescriptorSet) {
+        // SAFETY: Recording into `cmd` inside the render pass. The set
+        // belongs to a live slot in the texture store.
+        unsafe {
+            vk::cmd_bind_descriptor_sets(
+                self.cmd,
+                vk::PIPELINE_BIND_POINT_GRAPHICS,
+                layout,
+                0,
+                1,
+                &set,
+                0,
+                null(),
+            );
+        }
+    }
+
+    fn draw(&self, count: u32, first_vertex: u32) {
+        // SAFETY: Recording into `cmd` inside the render pass.
+        unsafe {
+            vk::cmd_draw(self.cmd, count, 1, first_vertex, 0);
+        }
+    }
+
+    #[cfg(feature = "mesh3d")]
+    fn draw_indexed(
+        &self,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        vertex_offset: i32,
+        first_instance: u32,
+    ) {
+        // SAFETY: Recording into `cmd` inside the render pass.
+        unsafe {
+            vk::cmd_draw_indexed(
+                self.cmd,
+                index_count,
+                instance_count,
+                first_index,
+                vertex_offset,
+                first_instance,
+            );
+        }
+    }
+
+    #[cfg(feature = "mesh3d")]
+    fn bind_index_buffer(&mut self, buffer: vk::Buffer) {
+        if self.bound_index != buffer {
+            // SAFETY: Recording into `cmd` inside the render pass.
+            unsafe {
+                vk::cmd_bind_index_buffer(self.cmd, buffer, 0, vk::INDEX_TYPE_UINT32);
+            }
+            self.bound_index = buffer;
+        }
+    }
+
+    fn end_render_pass(&self) {
+        // SAFETY: Recording into `cmd` inside the render pass.
+        unsafe {
+            vk::cmd_end_render_pass(self.cmd);
+        }
+    }
+
+    #[cfg(test)]
+    fn reset_queries(&self, pool: vk::QueryPool) {
+        if !pool.0.is_null() {
+            // SAFETY: Recording into `cmd` before the render pass. The
+            // pool is the frame's own query pool when present.
+            unsafe {
+                vk::cmd_reset_query_pool(self.cmd, pool, 0, 2);
+                vk::cmd_write_timestamp(self.cmd, vk::PIPELINE_STAGE_TOP_OF_PIPE_BIT, pool, 0);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn end_queries(&self, pool: vk::QueryPool) {
+        if !pool.0.is_null() {
+            // SAFETY: Recording into `cmd` after the render pass, so
+            // the interval covers rendering only.
+            unsafe {
+                vk::cmd_write_timestamp(self.cmd, vk::PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, 1);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn readback(&self, image: vk::Image, extent: vk::Extent2D, buffer: vk::Buffer) {
+        // SAFETY: Recording the copy after the render pass into the
+        // frame's readback buffer, as the readback module requires.
+        unsafe {
+            super::readback::record(self.cmd, image, extent, buffer);
         }
     }
 }
@@ -755,11 +881,17 @@ impl<const N: usize> Frame<N> {
     }
 
     pub fn wait(&self) -> Result<()> {
-        match unsafe { vk::get_fence_status(self.device, self.fence) } {
-            vk::NOT_READY => {
-                check(unsafe { vk::wait_for_fences(self.device, 1, &self.fence, 1, u64::MAX) })
+        unsafe {
+            match vk::get_fence_status(self.device, self.fence) {
+                vk::NOT_READY => check(vk::wait_for_fences(
+                    self.device,
+                    1,
+                    &self.fence,
+                    1,
+                    u64::MAX,
+                )),
+                code => check(code),
             }
-            code => check(code),
         }
     }
 
@@ -821,14 +953,18 @@ impl<const N: usize> Frame<N> {
             // grow calls above made both capacities cover the totals.
             // Meshes are immutable and keyed by their construction id, so
             // a matching slot still holds the same bytes at the same offset.
-            let vertex_dst = unsafe { mapped(&mut self.buffers.mesh_upload, total_vertices) };
-            let index_dst = unsafe { mapped(&mut self.buffers.mesh_index, total_indices) };
+            let (vertex_dst, index_dst) = unsafe {
+                (
+                    mapped(&mut self.buffers.mesh_upload, total_vertices),
+                    mapped(&mut self.buffers.mesh_index, total_indices),
+                )
+            };
             let (mut voff, mut ioff) = (0usize, 0usize);
             for (slot, layer) in self.buffers.mesh_slots.iter_mut().zip(scene.layers.iter()) {
                 match drawing_mesh(layer) {
                     Some(mesh) => {
                         let want = MeshSlot {
-                            id: mesh.id(),
+                            id: mesh.id,
                             vertex_offset: voff as u32,
                             index_offset: ioff as u32,
                         };
@@ -864,7 +1000,7 @@ impl<const N: usize> Frame<N> {
         if total_instances != 0 {
             for layer in scene.layers.iter() {
                 if instance_run(layer).is_some() {
-                    let opaque = drawing_mesh(layer).is_some_and(|mesh| mesh.opaque());
+                    let opaque = drawing_mesh(layer).is_some_and(|mesh| mesh.opaque);
                     pipes.ensure_instanced(opaque)?;
                 }
             }
@@ -974,17 +1110,17 @@ impl<const N: usize> Frame<N> {
                         Some(batch) => {
                             let len = batch.vertices().len();
                             let same_shape = slot.uploaded
-                                && slot.batch_id == batch.id()
+                                && slot.batch_id == batch.id
                                 && slot.offset as usize == offset
                                 && slot.len as usize == len;
                             let fresh = same_shape
-                                && slot.revision == batch.revision()
-                                && batch.revision() != u64::MAX;
+                                && slot.revision == batch.revision
+                                && batch.revision != u64::MAX;
                             if !fresh {
                                 // A same-shape slot at an older revision
                                 // copies only the journaled dirty ranges;
                                 // anything else copies the whole batch.
-                                let plan = if same_shape && batch.revision() != u64::MAX {
+                                let plan = if same_shape && batch.revision != u64::MAX {
                                     batch.upload_plan(slot.revision)
                                 } else {
                                     None
@@ -1007,8 +1143,8 @@ impl<const N: usize> Frame<N> {
                                     }
                                 }
                                 *slot = TexSlot {
-                                    batch_id: batch.id(),
-                                    revision: batch.revision(),
+                                    batch_id: batch.id,
+                                    revision: batch.revision,
                                     offset: offset as u32,
                                     len: len as u32,
                                     uploaded: true,
@@ -1071,7 +1207,7 @@ impl<const N: usize> Frame<N> {
             tex_chunks: scene.layers.map(|layer| {
                 layer
                     .textured()
-                    .map_or((0, 0), |batch| (batch.id(), batch.chunk_epoch()))
+                    .map_or((0, 0), |batch| (batch.id, batch.chunk_epoch))
             }),
         };
         // An opaque instanced run binds its own variant, ensured in
@@ -1168,231 +1304,179 @@ impl<const N: usize> Frame<N> {
         let flat = pipeline::screen(size);
         let backdrop = pipeline::backdrop(size);
         let world = pipeline::perspective(size, scene.camera);
+        let mut binder = Binder::new(cmd, flat, backdrop, world);
+        // SAFETY: cmd belongs to this frame and is not recording yet.
         unsafe {
             check(vk::begin_command_buffer(cmd, &Default::default()))?;
-            #[cfg(test)]
-            if !self.queries.0.is_null() {
-                vk::cmd_reset_query_pool(cmd, self.queries, 0, 2);
-                vk::cmd_write_timestamp(cmd, vk::PIPELINE_STAGE_TOP_OF_PIPE_BIT, self.queries, 0);
-            }
-            vk::cmd_begin_render_pass(cmd, &begin, vk::SUBPASS_CONTENTS_INLINE);
-            let viewport = vk::Viewport {
-                width: extent.width as f32,
-                height: extent.height as f32,
-                max_depth: 1.,
-                ..Default::default()
-            };
-            let scissor = vk::Rect2D {
-                extent,
-                ..Default::default()
-            };
-            vk::cmd_set_viewport(cmd, 0, 1, &viewport);
-            vk::cmd_set_scissor(cmd, 0, 1, &scissor);
-            // Flat and world pipelines share their vertex buffer.
-            let mut binder = Binder::new(cmd, flat, backdrop, world);
-            #[cfg(feature = "mesh3d")]
-            let mut bound_index = vk::Buffer::default();
-            let mut first = 0;
-            #[cfg(feature = "mesh3d")]
-            let (mut mesh_voff, mut mesh_ioff) = (0u32, 0u32);
-            #[cfg(feature = "mesh3d")]
-            let mut instance_first = 0u32;
+        }
+        #[cfg(test)]
+        binder.reset_queries(self.queries);
+        binder.begin_render_pass(&begin);
+        binder.set_viewport_scissor(extent);
+        // Flat and world pipelines share their vertex buffer.
+        let mut first = 0;
+        #[cfg(feature = "mesh3d")]
+        let (mut mesh_voff, mut mesh_ioff) = (0u32, 0u32);
+        #[cfg(feature = "mesh3d")]
+        let mut instance_first = 0u32;
+        #[cfg(feature = "textures")]
+        let mut tex_first = 0u32;
+        for (i, count) in key.counts.into_iter().enumerate() {
             #[cfg(feature = "textures")]
-            let mut tex_first = 0u32;
-            for (i, count) in key.counts.into_iter().enumerate() {
-                #[cfg(feature = "textures")]
-                {
-                    let tex_count = key.tex_counts[i];
-                    if tex_count != 0 {
-                        let batch = scene.layers[i].textured().ok_or(Error::InvalidTexture)?;
-                        let pipeline = if key.space[i] == Space::World {
-                            pipes.tex_world
-                        } else {
-                            pipes.tex_flat
-                        };
-                        binder.plain(
-                            pipeline,
-                            pipes.tex_layout,
-                            key.space[i],
-                            self.buffers.tex_upload.handle,
-                        );
-                        for chunk in batch.chunks() {
-                            let slot = textures.slot(chunk.texture)?;
-                            vk::cmd_bind_descriptor_sets(
-                                cmd,
-                                vk::PIPELINE_BIND_POINT_GRAPHICS,
-                                pipes.tex_layout,
-                                0,
-                                1,
-                                &slot.set,
-                                0,
-                                null(),
-                            );
-                            #[cfg(test)]
-                            crate::platform::checks::draw(chunk.count as usize);
-                            vk::cmd_draw(cmd, chunk.count, 1, tex_first + chunk.first, 0);
-                        }
-                        tex_first += tex_count;
-                        continue;
-                    }
-                }
-                #[cfg(feature = "mesh3d")]
-                if let crate::Layer::IndexedWorld(mesh, instances, view) = scene.layers[i] {
-                    if !instances.is_empty() && !mesh.indices().is_empty() {
-                        if bound_index != self.buffers.mesh_index.handle {
-                            vk::cmd_bind_index_buffer(
-                                cmd,
-                                self.buffers.mesh_index.handle,
-                                0,
-                                vk::INDEX_TYPE_UINT32,
-                            );
-                            bound_index = self.buffers.mesh_index.handle;
-                        }
-                        let (voff, ioff) = (mesh_voff, mesh_ioff);
-                        mesh_voff += mesh.vertices().len() as u32;
-                        mesh_ioff += mesh.indices().len() as u32;
-                        let run = key.instance_counts[i];
-                        if run != 0 {
-                            #[cfg(test)]
-                            if key.opaque[i] {
-                                crate::platform::checks::opaque_draw(1);
-                            }
-                            binder.instanced(
-                                if key.opaque[i] {
-                                    pipes.instanced_opaque
-                                } else {
-                                    pipes.instanced
-                                },
-                                self.buffers.mesh_upload.handle,
-                                self.buffers.instance_upload.handle,
-                            );
-                            #[cfg(test)]
-                            crate::platform::checks::draw(
-                                mesh.indices().len().saturating_mul(run as usize),
-                            );
-                            // `prepare` bounded the sum of instance counts
-                            // to u32::MAX in layer order.
-                            vk::cmd_draw_indexed(
-                                cmd,
-                                mesh.indices().len() as u32,
-                                run,
-                                ioff,
-                                voff as i32,
-                                instance_first,
-                            );
-                            instance_first += run;
-                            continue;
-                        }
-                        let view_matrix = match view {
-                            Some(view) => pipeline::projected(size, view),
-                            None => world,
-                        };
-                        #[cfg(test)]
-                        if key.opaque[i] {
-                            crate::platform::checks::opaque_draw(instances.len());
-                        }
-                        for instance in instances {
-                            let matrix = pipeline::multiply(&view_matrix, &instance.columns());
-                            binder.custom(
-                                if key.opaque[i] {
-                                    pipes.world_opaque
-                                } else {
-                                    pipes.world
-                                },
-                                pipes.layout,
-                                &matrix,
-                                self.buffers.mesh_upload.handle,
-                            );
-                            #[cfg(test)]
-                            crate::platform::checks::draw(mesh.indices().len());
-                            vk::cmd_draw_indexed(
-                                cmd,
-                                mesh.indices().len() as u32,
-                                1,
-                                ioff,
-                                voff as i32,
-                                0,
-                            );
-                        }
-                    }
-                    continue;
-                }
-                if count == 0 {
-                    continue;
-                }
-                #[cfg(test)]
-                if key.opaque[i] {
-                    crate::platform::checks::opaque_draw(1);
-                }
-                let pipeline = match (key.space[i], key.opaque[i]) {
-                    (Space::Flat, true) => pipes.flat_opaque,
-                    (Space::Flat, false) => pipes.flat,
-                    (Space::Backdrop, true) => pipes.backdrop_opaque,
-                    (Space::Backdrop, false) => pipes.backdrop,
-                    (Space::World, true) => pipes.world_opaque,
-                    (Space::World, false) => pipes.world,
-                };
-                #[cfg(feature = "mesh3d")]
-                let custom = match scene.layers[i] {
-                    crate::Layer::WorldView(_, view) => Some(pipeline::projected(size, view)),
-                    _ => None,
-                };
-                #[cfg(feature = "mesh3d")]
-                if let Some(matrix) = &custom {
-                    binder.custom(pipeline, pipes.layout, matrix, self.buffers.upload.handle);
-                } else {
+            {
+                let tex_count = key.tex_counts[i];
+                if tex_count != 0 {
+                    let batch = scene.layers[i].textured().ok_or(Error::InvalidTexture)?;
+                    let pipeline = if key.space[i] == Space::World {
+                        pipes.tex_world
+                    } else {
+                        pipes.tex_flat
+                    };
                     binder.plain(
                         pipeline,
-                        pipes.layout,
+                        pipes.tex_layout,
                         key.space[i],
-                        self.buffers.upload.handle,
+                        self.buffers.tex_upload.handle,
                     );
+                    for chunk in &batch.chunks {
+                        let slot = textures.slot(chunk.texture)?;
+                        binder.bind_descriptor_set(pipes.tex_layout, slot.set);
+                        #[cfg(test)]
+                        crate::platform::checks::draw(chunk.count as usize);
+                        binder.draw(chunk.count, tex_first + chunk.first);
+                    }
+                    tex_first += tex_count;
+                    continue;
                 }
-                #[cfg(not(feature = "mesh3d"))]
+            }
+            #[cfg(feature = "mesh3d")]
+            if let crate::Layer::IndexedWorld(mesh, instances, view) = scene.layers[i] {
+                if !instances.is_empty() && !mesh.indices().is_empty() {
+                    binder.bind_index_buffer(self.buffers.mesh_index.handle);
+                    let (voff, ioff) = (mesh_voff, mesh_ioff);
+                    mesh_voff += mesh.vertices().len() as u32;
+                    mesh_ioff += mesh.indices().len() as u32;
+                    let run = key.instance_counts[i];
+                    if run != 0 {
+                        #[cfg(test)]
+                        if key.opaque[i] {
+                            crate::platform::checks::opaque_draw(1);
+                        }
+                        binder.instanced(
+                            if key.opaque[i] {
+                                pipes.instanced_opaque
+                            } else {
+                                pipes.instanced
+                            },
+                            self.buffers.mesh_upload.handle,
+                            self.buffers.instance_upload.handle,
+                        );
+                        #[cfg(test)]
+                        crate::platform::checks::draw(
+                            mesh.indices().len().saturating_mul(run as usize),
+                        );
+                        // `prepare` bounded the sum of instance counts
+                        // to u32::MAX in layer order.
+                        binder.draw_indexed(
+                            mesh.indices().len() as u32,
+                            run,
+                            ioff,
+                            voff as i32,
+                            instance_first,
+                        );
+                        instance_first += run;
+                        continue;
+                    }
+                    let view_matrix = match view {
+                        Some(view) => pipeline::projected(size, view),
+                        None => world,
+                    };
+                    #[cfg(test)]
+                    if key.opaque[i] {
+                        crate::platform::checks::opaque_draw(instances.len());
+                    }
+                    for instance in instances {
+                        let matrix = pipeline::multiply(&view_matrix, &instance.columns());
+                        binder.custom(
+                            if key.opaque[i] {
+                                pipes.world_opaque
+                            } else {
+                                pipes.world
+                            },
+                            pipes.layout,
+                            &matrix,
+                            self.buffers.mesh_upload.handle,
+                        );
+                        #[cfg(test)]
+                        crate::platform::checks::draw(mesh.indices().len());
+                        binder.draw_indexed(mesh.indices().len() as u32, 1, ioff, voff as i32, 0);
+                    }
+                }
+                continue;
+            }
+            if count == 0 {
+                continue;
+            }
+            #[cfg(test)]
+            if key.opaque[i] {
+                crate::platform::checks::opaque_draw(1);
+            }
+            let pipeline = match (key.space[i], key.opaque[i]) {
+                (Space::Flat, true) => pipes.flat_opaque,
+                (Space::Flat, false) => pipes.flat,
+                (Space::Backdrop, true) => pipes.backdrop_opaque,
+                (Space::Backdrop, false) => pipes.backdrop,
+                (Space::World, true) => pipes.world_opaque,
+                (Space::World, false) => pipes.world,
+            };
+            #[cfg(feature = "mesh3d")]
+            let custom = match scene.layers[i] {
+                crate::Layer::WorldView(_, view) => Some(pipeline::projected(size, view)),
+                _ => None,
+            };
+            #[cfg(feature = "mesh3d")]
+            if let Some(matrix) = &custom {
+                binder.custom(pipeline, pipes.layout, matrix, self.buffers.upload.handle);
+            } else {
                 binder.plain(
                     pipeline,
                     pipes.layout,
                     key.space[i],
                     self.buffers.upload.handle,
                 );
-                #[cfg(test)]
-                crate::platform::checks::draw(count as usize);
-                vk::cmd_draw(cmd, count, 1, first, 0);
-                first += count;
             }
-            vk::cmd_end_render_pass(cmd);
+            #[cfg(not(feature = "mesh3d"))]
+            binder.plain(
+                pipeline,
+                pipes.layout,
+                key.space[i],
+                self.buffers.upload.handle,
+            );
             #[cfg(test)]
-            if !self.queries.0.is_null() {
-                // Before the readback copy, so the interval covers rendering only.
-                vk::cmd_write_timestamp(
-                    cmd,
-                    vk::PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                    self.queries,
-                    1,
-                );
-            }
-            #[cfg(test)]
-            super::readback::record(cmd, self.image, extent, self.buffers.readback.handle);
-            check(vk::end_command_buffer(cmd))
+            crate::platform::checks::draw(count as usize);
+            binder.draw(count, first);
+            first += count;
         }
+        binder.end_render_pass();
+        #[cfg(test)]
+        binder.end_queries(self.queries);
+        #[cfg(test)]
+        binder.readback(self.image, extent, self.buffers.readback.handle);
+        // SAFETY: Recording is complete and cmd stays valid until it ends.
+        unsafe { check(vk::end_command_buffer(cmd)) }
     }
 }
 
 impl<const N: usize> Drop for Frame<N> {
-    fn drop(&mut self) {
-        if self.device.0.is_null() {
-            return;
-        }
-        unsafe {
-            #[cfg(test)]
-            destroy_if_present(self.device, self.queries, vk::destroy_query_pool);
-            vk::destroy_semaphore(self.device, self.acquired, null());
-            vk::destroy_semaphore(self.device, self.rendered, null());
-            vk::destroy_fence(self.device, self.fence, null());
-            vk::destroy_framebuffer(self.device, self.framebuffer, null());
-            vk::destroy_image_view(self.device, self.color, null());
-        }
-    }
+    drop_on_device!(self, device, {
+        #[cfg(test)]
+        destroy_if_present(self.device, self.queries, vk::destroy_query_pool);
+        vk::destroy_semaphore(self.device, self.acquired, null());
+        vk::destroy_semaphore(self.device, self.rendered, null());
+        vk::destroy_fence(self.device, self.fence, null());
+        vk::destroy_framebuffer(self.device, self.framebuffer, null());
+        vk::destroy_image_view(self.device, self.color, null());
+    });
 }
 
 #[cfg(test)]
@@ -1595,7 +1679,7 @@ mod tests {
                 &mut cache
             ));
             let mesh = crate::Mesh::new(&full.vertices()[..3], &[0, 1, 2]).unwrap();
-            assert!(mesh.opaque());
+            assert!(mesh.opaque);
             assert!(layer_opaque(
                 &Layer::IndexedWorld(&mesh, &[view], None),
                 &mut cache
@@ -1605,7 +1689,7 @@ mod tests {
                 &mut cache
             ));
             let translucent = crate::Mesh::new(&partial.vertices()[..3], &[0, 1, 2]).unwrap();
-            assert!(!translucent.opaque());
+            assert!(!translucent.opaque);
             assert!(!layer_opaque(
                 &Layer::IndexedWorld(&translucent, &[view], None),
                 &mut cache

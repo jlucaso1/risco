@@ -803,8 +803,8 @@ fn texture_churn_keeps_stale_handles_invalid() -> DrawResult {
             live.push(gpu.create_texture(&image)?);
         }
         for (index, texture) in live.iter().enumerate() {
-            assert_eq!(texture.slot(), index as u32);
-            assert_eq!(texture.generation(), 0);
+            assert_eq!(texture.slot, index as u32);
+            assert_eq!(texture.generation, 0);
         }
         // Destroy in reverse creation order. Recreation scans from
         // slot zero, so renewed handles take the same indices in
@@ -821,8 +821,8 @@ fn texture_churn_keeps_stale_handles_invalid() -> DrawResult {
             renewed.push(gpu.create_texture(&image)?);
         }
         for (index, texture) in renewed.iter().enumerate() {
-            assert_eq!(texture.slot(), index as u32);
-            assert_eq!(texture.generation(), 1);
+            assert_eq!(texture.slot, index as u32);
+            assert_eq!(texture.generation, 1);
         }
         for stale in &live {
             assert_eq!(
@@ -842,8 +842,8 @@ fn texture_churn_keeps_stale_handles_invalid() -> DrawResult {
         let tail_old = renewed[renewed.len() - 1];
         gpu.destroy_texture(tail_old)?;
         let tail_new = gpu.create_texture(&image)?;
-        assert_eq!(tail_new.slot(), tail_old.slot());
-        assert_eq!(tail_new.generation(), tail_old.generation() + 1);
+        assert_eq!(tail_new.slot, tail_old.slot);
+        assert_eq!(tail_new.generation, tail_old.generation + 1);
         for stale in [tail_old, live[live.len() - 1]] {
             assert_eq!(
                 gpu.update_texture(stale, &image),

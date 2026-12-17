@@ -126,8 +126,8 @@ last one. Pixels need separate readback outside this binary.
 
 ## Sunward replay
 
-`--replay` runs the fixed demo route (two ticks per frame) from
-`examples/sunward/replay.rs`. It prints the legacy summary line
+`examples/sunward-replay.rs` runs the fixed demo route (two ticks
+per presented frame) from `examples/sunward/replay.rs`. It prints the legacy summary line
 (`Sunward ... Won frames=744 hearts=2 build_us=... present_us=...`,
 means over all presented frames, as before) followed by one
 `sunward-replay-v1` line. Frame 1 is the cold frame, the next 30 are

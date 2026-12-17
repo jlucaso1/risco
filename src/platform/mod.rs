@@ -88,6 +88,29 @@ macro_rules! connection_methods {
     };
 }
 
+macro_rules! pending_method {
+    ($gate:expr) => {
+        fn pending(&self) -> Event {
+            let s = &self.state;
+            if s.close.get() {
+                #[cfg(feature = "wake")]
+                s.wake.close();
+                return Event::Close;
+            }
+            #[cfg(feature = "input")]
+            s.sync_input_dirty();
+            if ($gate)(s) {
+                return Event::Idle;
+            }
+            s.dirty.set(false);
+            Event::Redraw {
+                size: self.size(),
+                space_pressed: s.space.replace(false),
+            }
+        }
+    };
+}
+
 #[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]
@@ -200,7 +223,7 @@ const NOMINAL_FRAME_MS: u64 = 16;
 /// has passed and the redraw may be delivered. `Wait` bounds the
 /// native wait by both the caller's deadline and the frame deadline,
 /// whichever comes first, so the deadline is never overshot waiting
-/// for a frame and a frame is never delivered early just because the
+/// for a frame and a frame is never delivered early because the
 /// caller's deadline is sooner.
 #[cfg(any(target_os = "windows", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

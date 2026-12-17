@@ -142,17 +142,6 @@ macro_rules! handles {
     )*};
 }
 
-macro_rules! zero_default {
-    ($name:ident) => {
-        impl Default for $name {
-            fn default() -> Self {
-                // SAFETY: These C structs contain only numbers, raw pointers and zeroable aggregates.
-                unsafe { std::mem::zeroed() }
-            }
-        }
-    };
-}
-
 macro_rules! layout {
     ($name:ident,$size:literal,$align:literal) => {
         const _: () = assert!(size_of::<$name>() == $size && align_of::<$name>() == $align);
@@ -257,12 +246,26 @@ pub struct PhysicalDeviceProperties {
     pub vendor_id: u32,
     pub device_id: u32,
     pub device_type: u32,
-    pub device_name: [c_char; 256],
+    pub device_name: [u8; 256],
     pub pipeline_cache_uuid: [u8; 16],
     pub limits: PhysicalDeviceLimits,
     pub sparse_properties: [u32; 5],
 }
-zero_default!(PhysicalDeviceProperties);
+impl Default for PhysicalDeviceProperties {
+    fn default() -> Self {
+        Self {
+            api_version: 0,
+            driver_version: 0,
+            vendor_id: 0,
+            device_id: 0,
+            device_type: 0,
+            device_name: [0; 256],
+            pipeline_cache_uuid: [0; 16],
+            limits: PhysicalDeviceLimits::default(),
+            sparse_properties: [0; 5],
+        }
+    }
+}
 layout!(PhysicalDeviceProperties, 824, 8);
 
 #[repr(C)]
@@ -276,7 +279,17 @@ pub struct PhysicalDeviceLimits {
     pub timestamp_period: f32,
     _tail: [u8; 76],
 }
-zero_default!(PhysicalDeviceLimits);
+impl Default for PhysicalDeviceLimits {
+    fn default() -> Self {
+        Self {
+            max_image_dimension_1d: 0,
+            max_image_dimension_2d: 0,
+            _before_timestamp: [0; 52],
+            timestamp_period: 0.,
+            _tail: [0; 76],
+        }
+    }
+}
 layout!(PhysicalDeviceLimits, 504, 8);
 const _: () = {
     assert!(std::mem::offset_of!(PhysicalDeviceProperties, limits) == 296);
@@ -374,10 +387,17 @@ plain! { Extent2D, 8, 4;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ExtensionProperties {
-    pub extension_name: [c_char; 256],
+    pub extension_name: [u8; 256],
     pub spec_version: u32,
 }
-zero_default!(ExtensionProperties);
+impl Default for ExtensionProperties {
+    fn default() -> Self {
+        Self {
+            extension_name: [0; 256],
+            spec_version: 0,
+        }
+    }
+}
 layout!(ExtensionProperties, 260, 4);
 
 info! { SwapchainCreateInfo, size = 104, align = 8, s_type = 1000001000;

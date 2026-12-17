@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 cargo=${CARGO:-forge}
 metadata=$("$cargo" metadata --locked --no-deps --format-version 1)
 ./tools/features-test.sh
+./tools/unsafe-count.sh
 
 without() {
     jq -er -L tools 'include "features"; .packages[0] | without($ARGS.positional)' \

@@ -383,7 +383,17 @@ impl VectorFont {
     /// returns `None`, even when a fallback exists for drawing.
     pub fn glyph(&self, ch: char) -> Option<VectorGlyphInfo> {
         let record = self.find(ch)?.1;
-        Some(record.info())
+        Some(VectorGlyphInfo {
+            ch: record.ch,
+            advance: record.advance,
+            bearing_x: record.bearing_x as f32,
+            bearing_top: record.bearing_top as f32,
+            bitmap_size: Size {
+                width: record.bitmap_width as f32,
+                height: record.bitmap_height as f32,
+            },
+            uv: record.uv,
+        })
     }
 
     /// Size of `text` at the atlas pixel size, without drawing.
@@ -397,7 +407,7 @@ impl VectorFont {
     /// with no fallback fails with [`Error::InvalidFont`]. Allocates
     /// nothing.
     pub fn measure(&self, text: &str) -> DrawResult<Size> {
-        Ok(self.scan(text, 0., 0.)?.0)
+        Ok(self.scan_counted(text, 0., 0., |_| true)?.0)
     }
 
     /// Yield one placement per visible glyph. Pen starts at (`x`, `y`).
@@ -435,7 +445,7 @@ impl VectorFont {
     fn find(&self, ch: char) -> Option<(usize, &GlyphRecord)> {
         if (ch as u32) < 128 {
             // The table holds every ASCII glyph record, so a miss here
-            // is a miss overall and needs no search.
+            // is a miss and needs no search.
             let index = self.ascii_index[ch as usize];
             return (index >= 0).then(|| {
                 let index = index as usize;
@@ -484,11 +494,6 @@ impl VectorFont {
         Ok(value)
     }
 
-    fn scan(&self, text: &str, x: f32, y: f32) -> DrawResult<(Size, usize)> {
-        let (size, quads, _) = self.scan_counted(text, x, y, |_| true)?;
-        Ok((size, quads))
-    }
-
     fn scan_counted(
         &self,
         text: &str,
@@ -514,7 +519,7 @@ impl VectorFont {
                 counted = counted.saturating_add(1);
             }
         }
-        let width = scanner.max_width();
+        let width = scanner.widest.max(scanner.pen);
         let lines = scanner
             .lines
             .checked_add(1)
@@ -565,22 +570,6 @@ impl crate::TextureCanvas<'_> {
     }
 }
 
-impl GlyphRecord {
-    fn info(&self) -> VectorGlyphInfo {
-        VectorGlyphInfo {
-            ch: self.ch,
-            advance: self.advance,
-            bearing_x: self.bearing_x as f32,
-            bearing_top: self.bearing_top as f32,
-            bitmap_size: Size {
-                width: self.bitmap_width as f32,
-                height: self.bitmap_height as f32,
-            },
-            uv: self.uv,
-        }
-    }
-}
-
 /// Iterator over [`GlyphPlacement`] values. See
 /// [`VectorFont::placements`].
 pub struct GlyphPlacements<'a> {
@@ -628,10 +617,6 @@ impl<'a> Scanner<'a> {
             // ever sees items still hears about a bad origin.
             bad_origin: !(text.is_empty() || x.is_finite() && y.is_finite()),
         }
-    }
-
-    fn max_width(&self) -> f32 {
-        self.widest.max(self.pen)
     }
 
     fn next_step(&mut self) -> Option<DrawResult<GlyphPlacement>> {
@@ -1205,7 +1190,7 @@ mod tests {
             .draw_text(&font, tex, "AVÀ", crate::Point { x: 1., y: 2. }, [255; 4])?;
         assert_eq!(size, font.measure("AVÀ")?);
         assert!(batch.vertices().is_empty());
-        let revision = batch.revision();
+        let revision = batch.revision;
         let bad = crate::Transform2D {
             x_axis: crate::Point { x: 1e38, y: 0. },
             ..crate::Transform2D::IDENTITY
@@ -1219,7 +1204,7 @@ mod tests {
             Err(crate::Error::InvalidGeometry)
         );
         assert!(batch.vertices().is_empty());
-        assert_eq!(batch.revision(), revision);
+        assert_eq!(batch.revision, revision);
         Ok(())
     }
 

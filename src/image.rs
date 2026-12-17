@@ -47,24 +47,22 @@ impl ImageRect {
     }
 
     #[cfg(feature = "textures")]
-    const fn right(self) -> u32 {
-        self.x.saturating_add(self.width)
-    }
-
-    #[cfg(feature = "textures")]
-    const fn bottom(self) -> u32 {
-        self.y.saturating_add(self.height)
-    }
-
-    #[cfg(feature = "textures")]
     fn union(self, other: Self) -> Self {
         let x = self.x.min(other.x);
         let y = self.y.min(other.y);
+        let right = self
+            .x
+            .saturating_add(self.width)
+            .max(other.x.saturating_add(other.width));
+        let bottom = self
+            .y
+            .saturating_add(self.height)
+            .max(other.y.saturating_add(other.height));
         Self {
             x,
             y,
-            width: self.right().max(other.right()) - x,
-            height: self.bottom().max(other.bottom()) - y,
+            width: right - x,
+            height: bottom - y,
         }
     }
 }
@@ -119,9 +117,9 @@ pub(crate) enum UploadPlan {
 /// and several textures of one image catch up independently.
 pub struct Image {
     #[cfg(feature = "textures")]
-    id: u64,
+    pub(crate) id: u64,
     #[cfg(feature = "textures")]
-    revision: u64,
+    pub(crate) revision: u64,
     // Oldest texture revision the retained history can still prove current.
     // A texture below this revision takes a full upload.
     #[cfg(feature = "textures")]
@@ -330,16 +328,6 @@ impl Image {
             _ => UploadPlan::Full,
         }
     }
-
-    #[cfg(feature = "textures")]
-    pub(crate) fn id(&self) -> u64 {
-        self.id
-    }
-
-    #[cfg(feature = "textures")]
-    pub(crate) fn revision(&self) -> u64 {
-        self.revision
-    }
 }
 
 #[cfg(test)]
@@ -423,12 +411,12 @@ mod tests {
     fn image_ids_are_unique_and_revision_tracks_edits() {
         let mut a = Image::new(1, 1, &[0; 4]).unwrap();
         let b = Image::new(1, 1, &[0; 4]).unwrap();
-        assert_ne!(a.id(), b.id());
-        assert_eq!(a.revision(), 0);
+        assert_ne!(a.id, b.id);
+        assert_eq!(a.revision, 0);
         a.pixels_mut()[0] = 9;
-        assert_eq!(a.revision(), 1);
+        assert_eq!(a.revision, 1);
         let _ = a.pixels();
-        assert_eq!(a.revision(), 1);
+        assert_eq!(a.revision, 1);
     }
 
     #[test]
@@ -438,7 +426,7 @@ mod tests {
         let source: Vec<u8> = (1..=16).collect();
         image.write_rect(rect, &source).unwrap();
         #[cfg(feature = "textures")]
-        assert_eq!(image.revision(), 1);
+        assert_eq!(image.revision, 1);
         let row = |y: usize| &image.pixels()[y * 16..(y + 1) * 16];
         assert_eq!(row(0), &[0; 16]);
         assert_eq!(row(1), &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0]);
@@ -466,7 +454,7 @@ mod tests {
         assert_eq!(image.write_rect(rect, &[0; 17]), Err(Error::InvalidImage));
         assert_eq!(image.pixels(), before.as_slice());
         #[cfg(feature = "textures")]
-        assert_eq!(image.revision(), 1);
+        assert_eq!(image.revision, 1);
     }
 
     #[test]
@@ -481,7 +469,7 @@ mod tests {
             .unwrap();
         assert_eq!(seen, [8, 8]);
         #[cfg(feature = "textures")]
-        assert_eq!(image.revision(), 1);
+        assert_eq!(image.revision, 1);
         assert_eq!(image.pixels()[0..4], [0; 4]);
         assert_eq!(image.pixels()[4..12], [7; 8]);
         assert_eq!(image.pixels()[12..16], [0; 4]);
@@ -493,7 +481,7 @@ mod tests {
         );
         assert_eq!(image.pixels(), before.as_slice());
         #[cfg(feature = "textures")]
-        assert_eq!(image.revision(), 1);
+        assert_eq!(image.revision, 1);
     }
 
     #[cfg(feature = "textures")]
@@ -533,7 +521,7 @@ mod tests {
             image.write_rect(a, &[1; 16]).unwrap();
             image.write_rect(b, &[2; 16]).unwrap();
         }
-        assert_eq!(image.revision(), 4);
+        assert_eq!(image.revision, 4);
         // Every texture older than the last edit holds at most the first
         // edits to these same two rectangles, and the current pixels in
         // both rectangles include every later edit. The union suffices at
@@ -562,7 +550,7 @@ mod tests {
         image.revision = u64::MAX - 1;
         // Coalescing the same rectangle lands exactly on the ceiling.
         image.write_rect(rect, &[2; 4]).unwrap();
-        assert_eq!(image.revision(), u64::MAX);
+        assert_eq!(image.revision, u64::MAX);
         assert_eq!(image.dirty_rect_since(1), None);
         assert_eq!(image.dirty_rect_since(u64::MAX - 1), None);
         assert_eq!(image.upload_plan(1), UploadPlan::Full);
@@ -600,7 +588,7 @@ mod tests {
         image.write_rect(near, &[1; 4]).unwrap();
         assert_eq!(image.upload_plan(first), UploadPlan::Partial(near));
         assert_eq!(image.upload_plan(second), UploadPlan::Partial(near));
-        first = image.revision(); // first texture uploads, second waits
+        first = image.revision; // first texture uploads, second waits
         assert_eq!(image.upload_plan(first), UploadPlan::Unchanged);
         assert_eq!(image.upload_plan(second), UploadPlan::Partial(near));
         // A failed edit is not an edit for either texture.
@@ -615,7 +603,7 @@ mod tests {
         // The waiting texture missed both distant edits: one bounding
         // rectangle, here the whole image, so the plan is full.
         assert_eq!(image.upload_plan(second), UploadPlan::Full);
-        second = image.revision();
+        second = image.revision;
         assert_eq!(image.upload_plan(second), UploadPlan::Unchanged);
         assert_eq!(image.upload_plan(first), UploadPlan::Partial(far));
     }
@@ -629,7 +617,7 @@ mod tests {
         image.revision = u64::MAX - 1;
         image.pixels_mut()[0] = 8;
         image.pixels_mut()[0] = 7;
-        assert_eq!(image.revision(), u64::MAX);
+        assert_eq!(image.revision, u64::MAX);
         assert_eq!(image.dirty_rect_since(0), None);
         assert_eq!(image.dirty_rect_since(u64::MAX), None);
     }
