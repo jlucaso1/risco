@@ -25,164 +25,123 @@ pub(crate) trait Float: Copy {
 }
 
 impl Float for f32 {
+    #[cfg(feature = "std")]
     fn floor(self) -> Self {
-        floor32(self)
+        self.floor()
     }
+    #[cfg(not(feature = "std"))]
+    fn floor(self) -> Self {
+        floor32_soft(self)
+    }
+    #[cfg(feature = "std")]
     fn ceil(self) -> Self {
-        ceil32(self)
+        self.ceil()
     }
+    #[cfg(not(feature = "std"))]
+    fn ceil(self) -> Self {
+        ceil32_soft(self)
+    }
+    #[cfg(feature = "std")]
     fn round(self) -> Self {
-        round32(self)
+        self.round()
     }
+    #[cfg(not(feature = "std"))]
+    fn round(self) -> Self {
+        round32_soft(self)
+    }
+    #[cfg(feature = "std")]
     fn sqrt(self) -> Self {
-        sqrt32(self)
+        self.sqrt()
     }
+    #[cfg(not(feature = "std"))]
+    fn sqrt(self) -> Self {
+        sqrt32_soft(self)
+    }
+    #[cfg(feature = "std")]
     fn sin_cos(self) -> (Self, Self) {
-        let (sin, cos) = sin_cos64_dispatch(f64::from(self));
+        let (sin, cos) = f64::from(self).sin_cos();
         (sin as f32, cos as f32)
     }
-    fn acos(self) -> Self {
-        acos64_dispatch(f64::from(self)) as f32
+    #[cfg(not(feature = "std"))]
+    fn sin_cos(self) -> (Self, Self) {
+        let (sin, cos) = sin_cos64_soft(f64::from(self));
+        (sin as f32, cos as f32)
     }
+    #[cfg(feature = "std")]
+    fn acos(self) -> Self {
+        f64::from(self).acos() as f32
+    }
+    #[cfg(not(feature = "std"))]
+    fn acos(self) -> Self {
+        acos64_soft(f64::from(self)) as f32
+    }
+    #[cfg(feature = "std")]
     fn hypot(self, other: Self) -> Self {
-        hypot64_dispatch(f64::from(self), f64::from(other)) as f32
+        f64::from(self).hypot(f64::from(other)) as f32
+    }
+    #[cfg(not(feature = "std"))]
+    fn hypot(self, other: Self) -> Self {
+        hypot64_soft(f64::from(self), f64::from(other)) as f32
     }
 }
 
 impl Float for f64 {
+    #[cfg(feature = "std")]
     fn floor(self) -> Self {
-        floor64(self)
+        self.floor()
     }
+    #[cfg(not(feature = "std"))]
+    fn floor(self) -> Self {
+        floor64_soft(self)
+    }
+    #[cfg(feature = "std")]
     fn ceil(self) -> Self {
-        ceil64(self)
+        self.ceil()
     }
+    #[cfg(not(feature = "std"))]
+    fn ceil(self) -> Self {
+        ceil64_soft(self)
+    }
+    #[cfg(feature = "std")]
     fn round(self) -> Self {
-        round64(self)
+        self.round()
     }
+    #[cfg(not(feature = "std"))]
+    fn round(self) -> Self {
+        round64_soft(self)
+    }
+    #[cfg(feature = "std")]
     fn sqrt(self) -> Self {
-        sqrt64(self)
+        self.sqrt()
     }
+    #[cfg(not(feature = "std"))]
+    fn sqrt(self) -> Self {
+        sqrt64_soft(self)
+    }
+    #[cfg(feature = "std")]
     fn sin_cos(self) -> (Self, Self) {
-        sin_cos64_dispatch(self)
+        self.sin_cos()
     }
+    #[cfg(not(feature = "std"))]
+    fn sin_cos(self) -> (Self, Self) {
+        sin_cos64_soft(self)
+    }
+    #[cfg(feature = "std")]
     fn acos(self) -> Self {
-        acos64_dispatch(self)
+        self.acos()
     }
+    #[cfg(not(feature = "std"))]
+    fn acos(self) -> Self {
+        acos64_soft(self)
+    }
+    #[cfg(feature = "std")]
     fn hypot(self, other: Self) -> Self {
-        hypot64_dispatch(self, other)
+        self.hypot(other)
     }
-}
-
-#[cfg(feature = "std")]
-#[inline]
-fn floor32(x: f32) -> f32 {
-    x.floor()
-}
-#[cfg(not(feature = "std"))]
-#[inline]
-fn floor32(x: f32) -> f32 {
-    floor32_soft(x)
-}
-#[cfg(feature = "std")]
-#[inline]
-fn ceil32(x: f32) -> f32 {
-    x.ceil()
-}
-#[cfg(not(feature = "std"))]
-#[inline]
-fn ceil32(x: f32) -> f32 {
-    ceil32_soft(x)
-}
-#[cfg(feature = "std")]
-#[inline]
-fn round32(x: f32) -> f32 {
-    x.round()
-}
-#[cfg(not(feature = "std"))]
-#[inline]
-fn round32(x: f32) -> f32 {
-    round32_soft(x)
-}
-#[cfg(feature = "std")]
-#[inline]
-fn sqrt32(x: f32) -> f32 {
-    x.sqrt()
-}
-#[cfg(not(feature = "std"))]
-#[inline]
-fn sqrt32(x: f32) -> f32 {
-    sqrt32_soft(x)
-}
-#[cfg(feature = "std")]
-#[inline]
-fn floor64(x: f64) -> f64 {
-    x.floor()
-}
-#[cfg(not(feature = "std"))]
-#[inline]
-fn floor64(x: f64) -> f64 {
-    floor64_soft(x)
-}
-#[cfg(feature = "std")]
-#[inline]
-fn ceil64(x: f64) -> f64 {
-    x.ceil()
-}
-#[cfg(not(feature = "std"))]
-#[inline]
-fn ceil64(x: f64) -> f64 {
-    ceil64_soft(x)
-}
-#[cfg(feature = "std")]
-#[inline]
-fn round64(x: f64) -> f64 {
-    x.round()
-}
-#[cfg(not(feature = "std"))]
-#[inline]
-fn round64(x: f64) -> f64 {
-    round64_soft(x)
-}
-#[cfg(feature = "std")]
-#[inline]
-fn sqrt64(x: f64) -> f64 {
-    x.sqrt()
-}
-#[cfg(not(feature = "std"))]
-#[inline]
-fn sqrt64(x: f64) -> f64 {
-    sqrt64_soft(x)
-}
-
-#[cfg(feature = "std")]
-#[inline]
-fn sin_cos64_dispatch(x: f64) -> (f64, f64) {
-    x.sin_cos()
-}
-#[cfg(not(feature = "std"))]
-#[inline]
-fn sin_cos64_dispatch(x: f64) -> (f64, f64) {
-    sin_cos64_soft(x)
-}
-#[cfg(feature = "std")]
-#[inline]
-fn acos64_dispatch(x: f64) -> f64 {
-    x.acos()
-}
-#[cfg(not(feature = "std"))]
-#[inline]
-fn acos64_dispatch(x: f64) -> f64 {
-    acos64_soft(x)
-}
-#[cfg(feature = "std")]
-#[inline]
-fn hypot64_dispatch(x: f64, y: f64) -> f64 {
-    x.hypot(y)
-}
-#[cfg(not(feature = "std"))]
-#[inline]
-fn hypot64_dispatch(x: f64, y: f64) -> f64 {
-    hypot64_soft(x, y)
+    #[cfg(not(feature = "std"))]
+    fn hypot(self, other: Self) -> Self {
+        hypot64_soft(self, other)
+    }
 }
 
 #[cfg(any(not(feature = "std"), test))]
