@@ -475,9 +475,7 @@ unsafe fn unpack_gray_ptr(
         // SAFETY: `start` is below the checked span, and the buffer is
         // valid for that span by the caller contract. The first `width`
         // bytes at that offset are live pixels.
-        let src = unsafe { buffer.add(start) };
-        // SAFETY: same contract. Only live pixels are sliced here.
-        let bytes = unsafe { std::slice::from_raw_parts(src, width as usize) };
+        let bytes = unsafe { std::slice::from_raw_parts(buffer.add(start), width as usize) };
         push_row(&mut gray, bytes, num_grays)?;
     }
     Ok(gray)

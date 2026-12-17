@@ -280,15 +280,19 @@ fn config(
 ) -> Result<vk::SwapchainCreateInfo> {
     let physical = ctx.physical;
     let surface = ctx.surface;
-    let caps: vk::SurfaceCapabilities = create(|out| unsafe {
-        vk::get_physical_device_surface_capabilities(physical, surface, out)
-    })?;
-    let formats = enumerate(|n, p| unsafe {
-        vk::get_physical_device_surface_formats(physical, surface, n, p)
-    })?;
-    let modes = enumerate(|n, p| unsafe {
-        vk::get_physical_device_surface_present_modes(physical, surface, n, p)
-    })?;
+    let caps: vk::SurfaceCapabilities;
+    let formats;
+    let modes;
+    // SAFETY: physical and surface are the connected context's live
+    // handles, and every local outlives its call.
+    unsafe {
+        caps = create(|out| vk::get_physical_device_surface_capabilities(physical, surface, out))?;
+        formats =
+            enumerate(|n, p| vk::get_physical_device_surface_formats(physical, surface, n, p))?;
+        modes = enumerate(|n, p| {
+            vk::get_physical_device_surface_present_modes(physical, surface, n, p)
+        })?;
+    }
     let image_format = choose_format(
         &formats,
         ctx.properties.device_type == vk::PHYSICAL_DEVICE_TYPE_CPU,
@@ -375,10 +379,11 @@ impl<const N: usize> Chain<N> {
             #[cfg(test)]
             last: 0,
         };
-        chain.swapchain =
-            create(|out| unsafe { vk::create_swapchain(device, &info, null(), out) })?;
-        let images =
-            enumerate(|n, p| unsafe { vk::get_swapchain_images(device, chain.swapchain, n, p) })?;
+        let images;
+        unsafe {
+            chain.swapchain = create(|out| vk::create_swapchain(device, &info, null(), out))?;
+            images = enumerate(|n, p| vk::get_swapchain_images(device, chain.swapchain, n, p))?;
+        }
         if !reused.is_empty() || pipes.format != info.image_format {
             // Wait for any in-flight command buffers before replacing
             // pipelines or reusing frame-owned buffers.
@@ -400,10 +405,11 @@ impl<const N: usize> Chain<N> {
             flags: vk::COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
             ..Default::default()
         };
-        chain.pool = create(|out| unsafe { vk::create_command_pool(device, &pool, null(), out) })?;
-        chain.spare = create(|out| unsafe {
-            vk::create_semaphore(device, &Default::default(), null(), out)
-        })?;
+        unsafe {
+            chain.pool = create(|out| vk::create_command_pool(device, &pool, null(), out))?;
+            chain.spare =
+                create(|out| vk::create_semaphore(device, &Default::default(), null(), out))?;
+        }
         chain
             .frames
             .try_reserve_exact(images.len())

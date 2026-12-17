@@ -67,6 +67,13 @@ pub(super) fn create<T: Default>(call: impl FnOnce(*mut T) -> i32) -> Result<T> 
     Ok(out)
 }
 
+// Vulkan guarantees a null terminator inside each 256-byte name
+// array. The empty fallback covers a driver that breaks that rule
+// without reading past the array.
+fn vulkan_cstr(bytes: &[u8]) -> &CStr {
+    CStr::from_bytes_until_nul(bytes).unwrap_or(c"")
+}
+
 pub(super) fn enumerate<T: Default + Copy>(
     mut call: impl FnMut(*mut u32, *mut T) -> i32,
 ) -> Result<Vec<T>> {
@@ -131,9 +138,7 @@ impl Context {
         if let Ok(props) =
             enumerate(|n, p| unsafe { vk::enumerate_instance_extension_properties(null(), n, p) })
             && props.iter().any(|ext| {
-                // SAFETY: extension_name is a null-terminated Vulkan string.
-                (unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) })
-                    == c"VK_KHR_get_physical_device_properties2"
+                vulkan_cstr(&ext.extension_name) == c"VK_KHR_get_physical_device_properties2"
             })
         {
             properties2_enabled = true;
@@ -149,6 +154,7 @@ impl Context {
             pp_enabled_extension_names: extension_names,
             ..Default::default()
         };
+        let make_instance = || create(|out| unsafe { vk::create_instance(&info, null(), out) });
         #[cfg(target_os = "linux")]
         {
             #[cfg(test)]
@@ -179,8 +185,7 @@ impl Context {
                     }
                     Some(_) => {}
                     None => {
-                        let instance =
-                            create(|out| unsafe { vk::create_instance(&info, null(), out) })?;
+                        let instance = make_instance()?;
                         *shared = Some(SharedInstance {
                             instance,
                             properties2: key_properties2,
@@ -200,7 +205,7 @@ impl Context {
                 });
             }
         }
-        let instance = create(|out| unsafe { vk::create_instance(&info, null(), out) })?;
+        let instance = make_instance()?;
         Ok(Self {
             instance,
             #[cfg(test)]
@@ -227,15 +232,15 @@ impl Context {
                 })?;
                 if !extensions
                     .iter()
-                    .any(|ext| CStr::from_ptr(ext.extension_name.as_ptr()) == swapchain)
+                    .any(|ext| vulkan_cstr(&ext.extension_name) == swapchain)
                 {
                     return Ok(false);
                 }
                 #[cfg(test)]
                 if self.properties2_enabled
-                    && extensions.iter().any(|ext| {
-                        CStr::from_ptr(ext.extension_name.as_ptr()) == c"VK_EXT_memory_budget"
-                    })
+                    && extensions
+                        .iter()
+                        .any(|ext| vulkan_cstr(&ext.extension_name) == c"VK_EXT_memory_budget")
                 {
                     budget_enabled = true;
                 }
@@ -298,8 +303,7 @@ impl Context {
     }
 
     pub fn name(&self) -> &CStr {
-        // Vulkan guarantees a null-terminated deviceName.
-        unsafe { CStr::from_ptr(self.properties.device_name.as_ptr()) }
+        vulkan_cstr(&self.properties.device_name)
     }
 }
 

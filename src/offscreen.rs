@@ -917,15 +917,7 @@ impl Target<'_> {
                         && (w[2] > 0. || (w[2] == 0. && top_left[2])));
                 if inside {
                     let index = row_base + x as usize * 4;
-                    // SAFETY: x stays inside the clamped row interval
-                    // and y inside the clamped row range. Construction
-                    // checked stride >= width * 4 and an extent of
-                    // (height - 1) * stride + width * 4 bytes, so index
-                    // names a pixel inside the borrowed slice, and no
-                    // other reference aliases it here. A byte slice
-                    // needs no alignment for a [u8; 4] pixel.
-                    let pixel =
-                        unsafe { &mut *self.pixels.as_mut_ptr().add(index).cast::<[u8; 4]>() };
+                    let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
                     let alpha_q = src_q[3];
                     let rest_q = 16777216 - alpha_q;
                     let mut out = [0u8; 4];
