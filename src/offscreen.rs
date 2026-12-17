@@ -435,14 +435,11 @@ impl Target<'_> {
                         self.height,
                         IGNORE_Z,
                     ) {
-                        if !self.fill_gradient_rect_span(
+                        self.fill_gradient_rect_span(
                             gradient,
                             &triangles[index],
                             &triangles[index + 1],
-                        ) {
-                            self.draw_triangle_z::<IGNORE_Z>(&triangles[index]);
-                            self.draw_triangle_z::<IGNORE_Z>(&triangles[index + 1]);
-                        }
+                        );
                         consumed = true;
                     }
                 } else {
@@ -498,9 +495,10 @@ impl Target<'_> {
         gradient: GradientRect,
         first: &[Vertex; 3],
         second: &[Vertex; 3],
-    ) -> bool {
+    ) {
         if gradient.8 {
-            return self.fill_gradient_columns(gradient, first, second);
+            self.fill_gradient_rows(gradient, first, second);
+            return;
         }
         let (x_start, x_end, y_start, y_end, left, right, left_color, right_color, _) = gradient;
         let from: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(left_color[i]) / 255.));
@@ -583,7 +581,6 @@ impl Target<'_> {
             }
             block_start = block_end;
         }
-        true
     }
 
     /// Fill an opaque vertical gradient rect one row at a time.
@@ -594,12 +591,12 @@ impl Target<'_> {
     /// land on either side of the boundary, so the row keeps its
     /// original destination pixels here and is blended by the
     /// general arithmetic in `fix_gradient_rows` instead.
-    fn fill_gradient_columns(
+    fn fill_gradient_rows(
         &mut self,
         gradient: GradientRect,
         first: &[Vertex; 3],
         second: &[Vertex; 3],
-    ) -> bool {
+    ) {
         let (x_start, x_end, y_start, y_end, top, bottom, top_color, bottom_color, _) = gradient;
         let from: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(top_color[i]) / 255.));
         let to: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(bottom_color[i]) / 255.));
@@ -641,7 +638,6 @@ impl Target<'_> {
         if ambiguous_count > 0 {
             self.fix_gradient_rows(&ambiguous[..ambiguous_count], x_start, x_end, first, second);
         }
-        true
     }
 
     /// Blend one pixel through the general path arithmetic over
