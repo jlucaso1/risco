@@ -1,8 +1,13 @@
 #[cfg(feature = "input")]
 use super::CursorShape;
 #[cfg(feature = "input")]
+use super::ResizeEdge;
+#[cfg(feature = "input")]
 use super::input::{InputEvent, InputTracker, PointerAxis};
-use super::{Event, NativeHandle, capped_wait, check_window, pixel_dimension, remaining};
+use super::{
+    Decorations, Event, NativeHandle, WindowCapabilities, WindowOptions, WindowState, capped_wait,
+    check_bound, check_bound_pair, check_title, options_bounds, pixel_dimension, remaining,
+};
 use crate::{DrawResult, Error};
 #[cfg(feature = "wake")]
 mod wake;
@@ -203,16 +208,115 @@ static XDG: Interface = interface(
     ],
     &[msg(c"configure", c"u")],
 );
-static TOP: Interface = interface(
-    c"xdg_toplevel",
+// Every xdg_toplevel request in wire order, destroy first.
+static TOP_METHODS: [Message; 14] = [
+    DESTROY,
+    msg(c"set_parent", c"?o"),
+    msg(c"set_title", c"s"),
+    msg(c"set_app_id", c"s"),
+    msg(c"show_window_menu", c"ouii"),
+    msg(c"move", c"ou"),
+    msg(c"resize", c"ouu"),
+    msg(c"set_max_size", c"ii"),
+    msg(c"set_min_size", c"ii"),
+    msg(c"set_maximized", c""),
+    msg(c"unset_maximized", c""),
+    msg(c"set_fullscreen", c"?o"),
+    msg(c"unset_fullscreen", c""),
+    msg(c"set_minimized", c""),
+];
+static TOP: Interface = Interface {
+    version: 6,
+    ..interface(
+        c"xdg_toplevel",
+        &TOP_METHODS,
+        &[
+            msg(c"configure", c"iia"),
+            msg(c"close", c""),
+            msg(c"configure_bounds", c"ii"),
+            msg(c"wm_capabilities", c"a"),
+        ],
+    )
+};
+
+// Window decoration negotiation. Without it a compositor such
+// as KWin treats the client as self-decorating and draws no
+// title bar or controls at all. The manager creates one
+// decoration object per toplevel. Mode 1 is client side and
+// mode 2 is server side in the protocol enum.
+static DECORATION_TYPES: [&Interface; 2] = [&DECORATION, &TOP];
+static DECORATION_MANAGER: Interface = interface(
+    c"zxdg_decoration_manager_v1",
     &[
         DESTROY,
-        msg(c"set_parent", c"?o"),
-        msg(c"set_title", c"s"),
-        msg(c"set_app_id", c"s"),
+        Message {
+            types: DECORATION_TYPES.as_ptr().cast(),
+            ..msg(c"get_toplevel_decoration", c"no")
+        },
     ],
-    &[msg(c"configure", c"iia"), msg(c"close", c"")],
+    &[],
 );
+static DECORATION: Interface = Interface {
+    version: 2,
+    ..interface(
+        c"zxdg_toplevel_decoration_v1",
+        &[DESTROY, msg(c"set_mode", c"u"), msg(c"unset_mode", c"")],
+        &[msg(c"configure", c"u")],
+    )
+};
+
+fn decoration_wire(mode: Decorations) -> u32 {
+    match mode {
+        Decorations::ClientSide => 1,
+        Decorations::ServerSide => 2,
+    }
+}
+
+fn decoration_from_wire(value: u32) -> Option<Decorations> {
+    match value {
+        1 => Some(Decorations::ClientSide),
+        2 => Some(Decorations::ServerSide),
+        _ => None,
+    }
+}
+
+/// `xdg_toplevel.resize` edge values in wire order.
+#[cfg(feature = "input")]
+fn resize_edge_wire(edge: ResizeEdge) -> u32 {
+    match edge {
+        ResizeEdge::Top => 1,
+        ResizeEdge::Bottom => 2,
+        ResizeEdge::Left => 4,
+        ResizeEdge::TopLeft => 5,
+        ResizeEdge::BottomLeft => 6,
+        ResizeEdge::Right => 8,
+        ResizeEdge::TopRight => 9,
+        ResizeEdge::BottomRight => 10,
+    }
+}
+
+/// View the `u32` values of one protocol array argument. The
+/// array and its data belong to libwayland for the duration of
+/// the dispatcher call, exactly as the keyboard held-key array
+/// is read in `keyboard_event`.
+///
+/// # Safety
+/// `array` must be null or point to the `WlArray` libwayland
+/// built for the event being dispatched.
+unsafe fn array_u32s<'a>(array: *mut WlArray) -> &'a [u32] {
+    if array.is_null() {
+        return &[];
+    }
+    // SAFETY: The caller contract covers the array and its data.
+    unsafe {
+        let count = (*array).size / size_of::<u32>();
+        if count == 0 || (*array).data.is_null() {
+            &[]
+        } else {
+            std::slice::from_raw_parts((*array).data.cast::<u32>(), count)
+        }
+    }
+}
 
 // Fractional scale and viewporter layouts come from the protocol XML
 // shipped with Qt on this system. libwayland-client has no generated
@@ -434,6 +538,19 @@ struct State {
     viewport: Cell<Ptr>,
     #[cfg(feature = "input")]
     seat_name: Cell<u32>,
+    wm_version: Cell<u32>,
+    decoration_manager: Cell<Ptr>,
+    decoration: Cell<Ptr>,
+    decoration_version: Cell<u32>,
+    decoration_effective: Cell<Option<Decorations>>,
+    window_state: Cell<WindowState>,
+    pending_window_state: Cell<WindowState>,
+    capabilities: Cell<Option<WindowCapabilities>>,
+    configure_bounds: Cell<[i32; 2]>,
+    min_size: Cell<[i32; 2]>,
+    max_size: Cell<[i32; 2]>,
+    #[cfg(feature = "input")]
+    drag_serial: Cell<u32>,
     #[cfg(feature = "input")]
     text_input_manager: Cell<Ptr>,
     #[cfg(feature = "input")]
@@ -517,6 +634,14 @@ impl State {
     fn set_logical(&self, logical: [i32; 2]) {
         self.logical.set(logical);
         self.pixels.set(pixel_size(logical, self.scale120.get().0));
+    }
+
+    /// Take effect the state from the latest toplevel configure.
+    /// The caller is the matching surface configure handler, so
+    /// callers only observe the state on the redraw that the
+    /// configure pair raises.
+    fn apply_configure_state(&self) {
+        self.window_state.set(self.pending_window_state.get());
     }
 
     fn set_scale120(&self, scale120: u64) -> bool {
@@ -881,6 +1006,11 @@ unsafe fn pointer_event(s: &State, op: u32, args: *const Argument) {
                 });
             }
             3 if s.input.borrow().pointer_focused() => {
+                // The press serial is what a move, resize or
+                // window menu request must present to match it.
+                if (*args.add(3)).uint == 1 {
+                    s.drag_serial.set((*args).uint);
+                }
                 let button = (*args.add(2)).uint;
                 match (*args.add(3)).uint {
                     1 => {
@@ -928,6 +1058,7 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
             }
             #[cfg(feature = "input")]
             1 if (*args.add(1)).object == s.surface.get() => {
+                s.drag_serial.set((*args).uint);
                 // Seed held keys from the array of keys down at focus time.
                 // libwayland owns the array only for this call. The tracker
                 // queues a counted Reset when distinct keys overflow the
@@ -969,6 +1100,13 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
                 }
                 let code = (*args.add(2)).uint;
                 let action = (*args.add(3)).uint;
+                // A fresh press is a user action a move, resize
+                // or window menu request can answer. Its serial
+                // replaces the focus-entry and pointer serials.
+                #[cfg(feature = "input")]
+                if action == 1 {
+                    s.drag_serial.set((*args).uint);
+                }
                 if action == 1 {
                     match code {
                         1 => s.escape_pressed(),
@@ -1156,6 +1294,17 @@ unsafe extern "C" fn event(
             }
             return 0;
         }
+        if !s.decoration.get().is_null() && object == s.decoration.get() {
+            // The compositor reports the mode it enforces. The
+            // matching surface configure that follows raises the
+            // redraw that observes it.
+            if op == 0
+                && let Some(mode) = decoration_from_wire((*args).uint)
+            {
+                s.decoration_effective.set(Some(mode));
+            }
+            return 0;
+        }
         if !s.fractional_scale.get().is_null() && object == s.fractional_scale.get() {
             if op == 0 {
                 s.preferred_fractional_scale((*args).uint);
@@ -1240,6 +1389,8 @@ unsafe extern "C" fn event(
                 #[cfg(feature = "input")]
                 let is_cursor_manager = name.to_bytes() == b"wp_cursor_shape_manager_v1";
                 let is_compositor = name.to_bytes() == b"wl_compositor";
+                let is_wm = name.to_bytes() == b"xdg_wm_base";
+                let is_decoration_manager = name.to_bytes() == b"zxdg_decoration_manager_v1";
                 if name.to_bytes() == b"wl_output" {
                     // Outputs bind only when the legacy fallback is
                     // needed. Recording them here lets the decision
@@ -1257,8 +1408,13 @@ unsafe extern "C" fn event(
                         &wl_compositor_interface,
                         advertised.clamp(1, 6),
                     ),
-                    b"xdg_wm_base" => (&s.wm, &WM, 1),
+                    b"xdg_wm_base" => (&s.wm, &WM, advertised.clamp(1, 6)),
                     b"wl_seat" => (&s.seat, &wl_seat_interface, 1),
+                    b"zxdg_decoration_manager_v1" => (
+                        &s.decoration_manager,
+                        &DECORATION_MANAGER,
+                        advertised.clamp(1, 2),
+                    ),
                     b"wp_fractional_scale_manager_v1" => {
                         (&s.fractional_manager, &FRACTIONAL_MANAGER, 1)
                     }
@@ -1289,6 +1445,12 @@ unsafe extern "C" fn event(
                     if is_compositor {
                         s.compositor_version.set(bind_version);
                     }
+                    if is_wm {
+                        s.wm_version.set(bind_version);
+                    }
+                    if is_decoration_manager {
+                        s.decoration_version.set(bind_version);
+                    }
                     let proxy = bind_global(object, api, bind_version, (*args).uint);
                     s.watch(slot, proxy);
                     #[cfg(feature = "input")]
@@ -1306,19 +1468,52 @@ unsafe extern "C" fn event(
                 }
             }
         } else if object == s.wm.get() && op == 0 {
-            wl_proxy_marshal_flags(object, 3, null(), 1, 0, (*args).uint);
+            wl_proxy_marshal_flags(
+                object,
+                3,
+                null(),
+                s.wm_version.get().max(1),
+                0,
+                (*args).uint,
+            );
         } else if object == s.seat.get() && op == 0 {
             seat_capabilities(s, object, (*args).uint);
         } else if object == s.keyboard.get() {
             keyboard_event(s, op, args);
-        } else if object == s.top.get() {
-            if op == 0 {
-                s.pending_size.set([(*args).int, (*args.add(1)).int]);
-            } else if op == 1 {
-                s.close.set(true);
+        } else if !s.top.get().is_null() && object == s.top.get() {
+            match op {
+                0 => {
+                    s.pending_size.set([(*args).int, (*args.add(1)).int]);
+                    // SAFETY: The states array belongs to this
+                    // configure event for the duration of the call.
+                    let states = array_u32s((*args.add(2)).array);
+                    s.pending_window_state.set(WindowState::from_wire(states));
+                }
+                1 => {
+                    s.close.set(true);
+                }
+                2 if s.wm_version.get() >= 4 => {
+                    s.configure_bounds.set([(*args).int, (*args.add(1)).int]);
+                }
+                3 if s.wm_version.get() >= 5 => {
+                    // SAFETY: The capabilities array belongs to
+                    // this event for the duration of the call.
+                    let values = array_u32s((*args).array);
+                    s.capabilities
+                        .set(Some(WindowCapabilities::from_wire(values)));
+                }
+                _ => {}
             }
         } else if object == s.xdg.get() && op == 0 {
-            wl_proxy_marshal_flags(object, 4, null(), 1, 0, (*args).uint);
+            wl_proxy_marshal_flags(
+                object,
+                4,
+                null(),
+                s.wm_version.get().max(1),
+                0,
+                (*args).uint,
+            );
+            s.apply_configure_state();
             let before = s.logical.get();
             let mut logical = before;
             for (dim, value) in logical.iter_mut().zip(s.pending_size.get()) {
@@ -1352,12 +1547,21 @@ pub(super) struct Connection {
 }
 
 impl Connection {
+    #[cfg(test)]
     pub fn with_window<T>(
         title: &CStr,
-        [w, h]: [u16; 2],
+        size: [u16; 2],
         use_window: impl FnOnce(&Self) -> DrawResult<T>,
     ) -> DrawResult<T> {
-        check_window(title, [w, h])?;
+        Self::with_window_options(&WindowOptions::new(title, size), use_window)
+    }
+
+    pub fn with_window_options<T>(
+        options: &WindowOptions<'_>,
+        use_window: impl FnOnce(&Self) -> DrawResult<T>,
+    ) -> DrawResult<T> {
+        options.validate()?;
+        let (title, [w, h]) = (options.title, options.size);
         unsafe {
             let display = wl_display_connect(null());
             if display.is_null() {
@@ -1372,6 +1576,9 @@ impl Connection {
             // proxies have been destroyed and expose only a scoped borrow.
             let s = &this.state;
             s.set_logical([w.into(), h.into()]);
+            let (min_size, max_size) = options_bounds(options);
+            s.min_size.set(min_size);
+            s.max_size.set(max_size);
             bind_new(s, &s.registry, display, 1, &wl_registry_interface, 1, None);
             if wl_display_roundtrip(display) < 0
                 || s.failed.get()
@@ -1437,16 +1644,70 @@ impl Connection {
                 let logical = s.logical.get();
                 wl_proxy_marshal_flags(viewport, 2, null(), 1, 0, logical[0], logical[1]);
             }
-            let xdg = bind_new(s, &s.xdg, s.wm.get(), 2, &XDG, 1, Some(this.surface));
+            let wm_version = s.wm_version.get().max(1);
+            let xdg = bind_new(
+                s,
+                &s.xdg,
+                s.wm.get(),
+                2,
+                &XDG,
+                wm_version,
+                Some(this.surface),
+            );
             if s.failed.get() {
                 return Err(Error::SurfaceCreation);
             }
-            let top = bind_new(s, &s.top, xdg, 1, &TOP, 1, None);
+            let top = bind_new(s, &s.top, xdg, 1, &TOP, wm_version, None);
             if s.failed.get() {
                 return Err(Error::SurfaceCreation);
             }
-            wl_proxy_marshal_flags(top, 2, null(), 1, 0, title.as_ptr());
-            wl_proxy_marshal_flags(top, 3, null(), 1, 0, c"risco".as_ptr());
+            wl_proxy_marshal_flags(top, 2, null(), wm_version, 0, title.as_ptr());
+            wl_proxy_marshal_flags(
+                top,
+                3,
+                null(),
+                wm_version,
+                0,
+                options.app_id.unwrap_or(c"risco").as_ptr(),
+            );
+            if min_size != [0, 0] {
+                wl_proxy_marshal_flags(top, 8, null(), wm_version, 0, min_size[0], min_size[1]);
+            }
+            if max_size != [0, 0] {
+                wl_proxy_marshal_flags(top, 7, null(), wm_version, 0, max_size[0], max_size[1]);
+            }
+            // Negotiate decorations before the first commit. A
+            // version 1 decoration object created after a commit
+            // is a protocol error, and waiting would leave every
+            // such compositor with a self-decorated window.
+            if !s.decoration_manager.get().is_null() {
+                let decoration = bind_new(
+                    s,
+                    &s.decoration,
+                    s.decoration_manager.get(),
+                    1,
+                    &DECORATION,
+                    s.decoration_version.get().max(1),
+                    Some(top),
+                );
+                if s.failed.get() || decoration.is_null() {
+                    return Err(Error::SurfaceCreation);
+                }
+                wl_proxy_marshal_flags(
+                    decoration,
+                    1,
+                    null(),
+                    s.decoration_version.get().max(1),
+                    0,
+                    decoration_wire(options.decorations),
+                );
+            }
+            if options.maximized {
+                wl_proxy_marshal_flags(top, 9, null(), wm_version, 0);
+            }
+            if options.fullscreen {
+                wl_proxy_marshal_flags(top, 11, null(), wm_version, 0, null_mut::<c_void>());
+            }
             wl_proxy_marshal_flags(this.surface, 6, null(), 1, 0);
             while !s.ready.get() && !s.close.get() {
                 this.dispatch()?;
@@ -1593,6 +1854,268 @@ impl Connection {
         unsafe { self.state.apply_cursor() };
     }
 
+    pub fn decorations(&self) -> Option<Decorations> {
+        self.state.decoration_effective.get()
+    }
+
+    pub fn set_decorations(&self, decorations: Decorations) -> DrawResult {
+        let s = &self.state;
+        if s.decoration.get().is_null() {
+            // A missing manager leaves the window self-decorated,
+            // and a version 1 manager cannot create an object
+            // after the first commit without a protocol error.
+            if s.decoration_manager.get().is_null()
+                || s.top.get().is_null()
+                || s.decoration_version.get() < 2
+            {
+                return Ok(());
+            }
+            // SAFETY: The manager and toplevel belong to this
+            // connection on the dispatching thread.
+            // SAFETY: The caller contract covers both proxies.
+            unsafe {
+                bind_new(
+                    s,
+                    &s.decoration,
+                    s.decoration_manager.get(),
+                    1,
+                    &DECORATION,
+                    s.decoration_version.get(),
+                    Some(s.top.get()),
+                );
+            }
+            if s.failed.get() {
+                return Err(Error::Disconnected);
+            }
+        }
+        let decoration = s.decoration.get();
+        if decoration.is_null() {
+            return Ok(());
+        }
+        // SAFETY: The decoration proxy belongs to this connection.
+        unsafe {
+            wl_proxy_marshal_flags(
+                decoration,
+                1,
+                null(),
+                s.decoration_version.get().max(1),
+                0,
+                decoration_wire(decorations),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn set_title(&self, title: &CStr) -> DrawResult {
+        check_title(title)?;
+        let s = &self.state;
+        if s.top.get().is_null() {
+            return Err(Error::InvalidWindow);
+        }
+        // SAFETY: The toplevel belongs to this connection.
+        unsafe {
+            wl_proxy_marshal_flags(
+                s.top.get(),
+                2,
+                null(),
+                s.wm_version.get().max(1),
+                0,
+                title.as_ptr(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Store and send one validated bound pair. Both requests
+    /// are double-buffered, so sending the unchanged bound
+    /// beside the changed one applies the pair together.
+    fn apply_bounds(&self, minimum: [i32; 2], maximum: [i32; 2]) -> DrawResult {
+        check_bound_pair(minimum, maximum)?;
+        let s = &self.state;
+        if s.top.get().is_null() {
+            return Err(Error::InvalidWindow);
+        }
+        s.min_size.set(minimum);
+        s.max_size.set(maximum);
+        let version = s.wm_version.get().max(1);
+        // SAFETY: The toplevel belongs to this connection, and
+        // the pair was validated above against the protocol
+        // rule that the minimum never exceeds the maximum.
+        unsafe {
+            wl_proxy_marshal_flags(s.top.get(), 8, null(), version, 0, minimum[0], minimum[1]);
+            wl_proxy_marshal_flags(s.top.get(), 7, null(), version, 0, maximum[0], maximum[1]);
+        }
+        Ok(())
+    }
+
+    pub fn set_min_size(&self, size: Option<[u16; 2]>) -> DrawResult {
+        check_bound(size)?;
+        let minimum = size.map_or([0, 0], |size| [i32::from(size[0]), i32::from(size[1])]);
+        self.apply_bounds(minimum, self.state.max_size.get())
+    }
+
+    pub fn set_max_size(&self, size: Option<[u16; 2]>) -> DrawResult {
+        check_bound(size)?;
+        let maximum = size.map_or([0, 0], |size| [i32::from(size[0]), i32::from(size[1])]);
+        self.apply_bounds(self.state.min_size.get(), maximum)
+    }
+
+    pub fn set_resizable(&self, resizable: bool) -> DrawResult {
+        if resizable {
+            self.apply_bounds([0, 0], [0, 0])
+        } else {
+            let size = self.state.logical.get();
+            if size[0] <= 0 || size[1] <= 0 {
+                return Err(Error::InvalidWindow);
+            }
+            self.apply_bounds(size, size)
+        }
+    }
+
+    pub fn set_maximized(&self, maximized: bool) -> DrawResult {
+        let s = &self.state;
+        if s.top.get().is_null() {
+            return Err(Error::InvalidWindow);
+        }
+        // SAFETY: The toplevel belongs to this connection.
+        unsafe {
+            wl_proxy_marshal_flags(
+                s.top.get(),
+                if maximized { 9 } else { 10 },
+                null(),
+                s.wm_version.get().max(1),
+                0,
+            );
+        }
+        Ok(())
+    }
+
+    pub fn set_fullscreen(&self, fullscreen: bool) -> DrawResult {
+        let s = &self.state;
+        if s.top.get().is_null() {
+            return Err(Error::InvalidWindow);
+        }
+        // SAFETY: The toplevel belongs to this connection. The
+        // output argument is null, so the compositor chooses.
+        unsafe {
+            if fullscreen {
+                wl_proxy_marshal_flags(
+                    s.top.get(),
+                    11,
+                    null(),
+                    s.wm_version.get().max(1),
+                    0,
+                    null_mut::<c_void>(),
+                );
+            } else {
+                wl_proxy_marshal_flags(s.top.get(), 12, null(), s.wm_version.get().max(1), 0);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn minimize(&self) -> DrawResult {
+        let s = &self.state;
+        if s.top.get().is_null() {
+            return Err(Error::InvalidWindow);
+        }
+        // SAFETY: The toplevel belongs to this connection.
+        unsafe {
+            wl_proxy_marshal_flags(s.top.get(), 13, null(), s.wm_version.get().max(1), 0);
+        }
+        Ok(())
+    }
+
+    pub fn window_state(&self) -> WindowState {
+        self.state.window_state.get()
+    }
+
+    pub fn capabilities(&self) -> Option<WindowCapabilities> {
+        self.state.capabilities.get()
+    }
+
+    pub fn configure_bounds(&self) -> [i32; 2] {
+        self.state.configure_bounds.get()
+    }
+
+    /// Seat and press serial for an interactive operation.
+    #[cfg(feature = "input")]
+    fn drag_parts(&self) -> DrawResult<(Ptr, u32)> {
+        let s = &self.state;
+        let serial = s.drag_serial.get();
+        if serial == 0 || s.seat.get().is_null() || s.top.get().is_null() {
+            return Err(Error::InvalidWindow);
+        }
+        Ok((s.seat.get(), serial))
+    }
+
+    #[cfg(feature = "input")]
+    pub fn start_drag(&self) -> DrawResult {
+        let (seat, serial) = self.drag_parts()?;
+        let s = &self.state;
+        // SAFETY: Seat and toplevel belong to this connection.
+        unsafe {
+            wl_proxy_marshal_flags(
+                s.top.get(),
+                5,
+                null(),
+                s.wm_version.get().max(1),
+                0,
+                seat,
+                serial,
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "input")]
+    pub fn start_resize(&self, edge: ResizeEdge) -> DrawResult {
+        let (seat, serial) = self.drag_parts()?;
+        let s = &self.state;
+        // SAFETY: Seat and toplevel belong to this connection,
+        // and the edge value comes from the closed enum.
+        unsafe {
+            wl_proxy_marshal_flags(
+                s.top.get(),
+                6,
+                null(),
+                s.wm_version.get().max(1),
+                0,
+                seat,
+                serial,
+                resize_edge_wire(edge),
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "input")]
+    pub fn show_window_menu(&self, position: [f32; 2]) -> DrawResult {
+        if !position[0].is_finite() || !position[1].is_finite() {
+            return Err(Error::InvalidWindow);
+        }
+        let (seat, serial) = self.drag_parts()?;
+        let s = &self.state;
+        let (logical, pixels, scale120) = (s.logical.get(), s.pixels.get(), s.scale120.get().0);
+        let x = (position[0] / axis_factor(logical[0], pixels[0], scale120)) as i32;
+        let y = (position[1] / axis_factor(logical[1], pixels[1], scale120)) as i32;
+        // SAFETY: Seat and toplevel belong to this connection.
+        unsafe {
+            wl_proxy_marshal_flags(
+                s.top.get(),
+                4,
+                null(),
+                s.wm_version.get().max(1),
+                0,
+                seat,
+                serial,
+                x,
+                y,
+            );
+        }
+        Ok(())
+    }
+
     /// Buffer pixels per logical unit, from the compositor preferred
     /// scale. This is 1.0 without a scale event, on v1 compositors and
     /// until the first preferred scale arrives.
@@ -1702,6 +2225,8 @@ impl Drop for Connection {
             }
             for proxy in [
                 s.callback.get(),
+                // The decoration object must die before its toplevel.
+                s.decoration.get(),
                 s.top.get(),
                 s.xdg.get(),
                 #[cfg(feature = "input")]
@@ -1716,6 +2241,7 @@ impl Drop for Connection {
                 s.pointer.get(),
                 s.seat.get(),
                 s.wm.get(),
+                s.decoration_manager.get(),
                 s.fractional_manager.get(),
                 #[cfg(feature = "input")]
                 s.text_input_manager.get(),
@@ -1793,7 +2319,6 @@ mod tests {
         Argument { object: proxy }
     }
 
-    #[cfg(feature = "input")]
     fn wl_array(array: &mut WlArray) -> Argument {
         Argument {
             array: std::ptr::from_mut(array),
@@ -2840,6 +3365,152 @@ mod tests {
         assert_eq!(idx, s.output_index(pa).expect("bound output"));
         assert_eq!(s.pixels.get(), [600, 300]);
         assert!(s.dirty.get());
+    }
+
+    #[test]
+    fn toplevel_wire_order_matches_the_protocol() {
+        // Request opcodes the backend marshals by number.
+        let signature = |index: usize| {
+            // SAFETY: The signature pointers are static strings
+            // in the descriptor tables.
+            unsafe {
+                CStr::from_ptr(TOP_METHODS[index].signature)
+                    .to_bytes()
+                    .to_vec()
+            }
+        };
+        assert_eq!(signature(0), b"");
+        assert_eq!(signature(2), b"s");
+        assert_eq!(signature(3), b"s");
+        assert_eq!(signature(4), b"ouii");
+        assert_eq!(signature(5), b"ou");
+        assert_eq!(signature(6), b"ouu");
+        assert_eq!(signature(7), b"ii");
+        assert_eq!(signature(8), b"ii");
+        assert_eq!(signature(9), b"");
+        assert_eq!(signature(11), b"?o");
+        assert_eq!(signature(13), b"");
+        // The decoration manager creates objects from a toplevel.
+        let create = unsafe { &*DECORATION_MANAGER.methods.add(1) };
+        assert_eq!(
+            unsafe { CStr::from_ptr(create.signature) }.to_bytes(),
+            b"no"
+        );
+        assert_eq!(decoration_wire(Decorations::ClientSide), 1);
+        assert_eq!(decoration_wire(Decorations::ServerSide), 2);
+        assert_eq!(decoration_from_wire(1), Some(Decorations::ClientSide));
+        assert_eq!(decoration_from_wire(2), Some(Decorations::ServerSide));
+        assert_eq!(decoration_from_wire(0), None);
+        #[cfg(feature = "input")]
+        {
+            use super::super::ResizeEdge;
+            assert_eq!(resize_edge_wire(ResizeEdge::Top), 1);
+            assert_eq!(resize_edge_wire(ResizeEdge::Left), 4);
+            assert_eq!(resize_edge_wire(ResizeEdge::BottomRight), 10);
+        }
+    }
+
+    #[test]
+    fn toplevel_configure_parses_state_bounds_and_capabilities() {
+        let s = State::default();
+        s.wm_version.set(6);
+        let top = fake(&s, 8);
+        s.top.set(top);
+
+        let states = [1_u32, 4, 99];
+        let mut state_array = WlArray {
+            size: states.len() * 4,
+            alloc: states.len() * 4,
+            data: states.as_ptr().cast(),
+        };
+        let configure = [int(800), int(600), wl_array(&mut state_array)];
+        // SAFETY: This mirrors xdg_toplevel.configure. Only the
+        // pending size and state are stored, so no request goes
+        // to the fake proxy.
+        unsafe { send(&s, top, 0, &configure) };
+        assert_eq!(s.pending_size.get(), [800, 600]);
+        assert!(s.pending_window_state.get().is_maximized());
+        assert!(s.pending_window_state.get().is_activated());
+        assert!(s.window_state.get().is_empty(), "not applied yet");
+        s.apply_configure_state();
+        assert!(s.window_state.get().is_maximized());
+        assert!(s.window_state.get().is_activated());
+
+        let bounds = [int(1024), int(640)];
+        // SAFETY: This mirrors xdg_toplevel.configure_bounds.
+        unsafe { send(&s, top, 2, &bounds) };
+        assert_eq!(s.configure_bounds.get(), [1024, 640]);
+
+        let values = [2_u32, 4, 99];
+        let mut caps = WlArray {
+            size: values.len() * 4,
+            alloc: values.len() * 4,
+            data: values.as_ptr().cast(),
+        };
+        let capabilities = [wl_array(&mut caps)];
+        // SAFETY: This mirrors xdg_toplevel.wm_capabilities.
+        unsafe { send(&s, top, 3, &capabilities) };
+        let reported = s.capabilities.get().expect("capabilities parsed");
+        assert!(reported.can_maximize());
+        assert!(reported.can_minimize());
+        assert!(!reported.can_fullscreen());
+    }
+
+    #[test]
+    fn decoration_configure_records_the_enforced_mode() {
+        let s = State::default();
+        let decoration = fake(&s, 8);
+        s.decoration.set(decoration);
+        assert_eq!(s.decoration_effective.get(), None);
+        let server = [uint(2)];
+        // SAFETY: This mirrors zxdg_toplevel_decoration_v1.configure.
+        unsafe { send(&s, decoration, 0, &server) };
+        assert_eq!(s.decoration_effective.get(), Some(Decorations::ServerSide));
+        let unknown = [uint(9)];
+        // SAFETY: Same event with a value outside the enum.
+        unsafe { send(&s, decoration, 0, &unknown) };
+        assert_eq!(
+            s.decoration_effective.get(),
+            Some(Decorations::ServerSide),
+            "unknown modes are ignored"
+        );
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn keyboard_press_stores_the_drag_serial() {
+        let s = State::default();
+        let keyboard = focused_keyboard(&s);
+        assert_eq!(s.drag_serial.get(), 0);
+        let press = [uint(55), uint(0), uint(30), uint(1)];
+        // SAFETY: This mirrors wl_keyboard.key press. The event
+        // carries no surface argument, so focus is set up first.
+        unsafe { send(&s, keyboard, 3, &press) };
+        assert_eq!(s.drag_serial.get(), 55);
+        let release = [uint(66), uint(0), uint(30), uint(0)];
+        // SAFETY: This mirrors wl_keyboard.key release.
+        unsafe { send(&s, keyboard, 3, &release) };
+        assert_eq!(s.drag_serial.get(), 55, "releases do not replace it");
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn pointer_press_stores_the_drag_serial() {
+        let s = State::default();
+        let surface = fake(&s, 16);
+        let pointer = fake(&s, 8);
+        s.surface.set(surface);
+        s.pointer.set(pointer);
+        s.input.borrow_mut().set_pointer_focused(true);
+        assert_eq!(s.drag_serial.get(), 0);
+        let press = [uint(77), uint(0), uint(0x110), uint(1)];
+        // SAFETY: This mirrors wl_pointer.button press.
+        unsafe { send(&s, pointer, 3, &press) };
+        assert_eq!(s.drag_serial.get(), 77);
+        let release = [uint(88), uint(0), uint(0x110), uint(0)];
+        // SAFETY: This mirrors wl_pointer.button release.
+        unsafe { send(&s, pointer, 3, &release) };
+        assert_eq!(s.drag_serial.get(), 77, "releases do not replace it");
     }
 
     #[test]

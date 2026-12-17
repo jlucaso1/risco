@@ -34,6 +34,8 @@ forge run --release --features input,text --example timeline
 
 [Timeline](examples/timeline.rs) shows a scrollable grid of 8,192 cells in four retained batches for panels, visible cells, selection and text. Click or drag to select a cell and use the wheel to scroll. Arrow keys, Tab, Home and End bring the selection into view. Space and Enter cycle values, and keys 1 to 4 set a value directly.
 
+[Window](examples/window.rs) is a borderless window with a custom title bar. Drag the bar to move, drag an edge to resize, right-click the bar for the compositor menu, and use its buttons to minimize, maximize or close. F9 toggles server decorations, F11 toggles fullscreen and Escape exits.
+
 ## Play Sunward
 
 [Sunward](examples/sunward/main.rs) is a third-person game. Collect six turquoise shards, avoid the red sentries and return to the gold gate. You have three hearts. The radar rotates with the camera. The white marker points along the character's heading.
@@ -551,6 +553,50 @@ The initial size passed to `run` or `with_window` uses logical units. On Windows
 Moving to a display with a different preferred scale marks the window dirty. The next redraw reports the new pixel size with the logical size unchanged, and the next present uses it. Callbacks still pace animation, so a scale change does not spin the loop.
 
 Layouts that read `frame.size` on each redraw keep working at every scale, because drawing coordinates follow the buffer size. Callers that placed content at fixed logical positions multiply those positions by `frame.buffer_scale` to draw at the same place.
+
+## Choose the frame and state
+
+By default the window asks the compositor for server-side decorations. On Wayland that means negotiating the decoration protocol before the first commit. Without that step a compositor such as KWin treats the client as self-decorating and draws no title bar, no minimize or maximize button and no close button at all. With it the window looks like a normal KDE application, with the compositor theme, task bar grouping and keyboard shortcuts. Windows always had the standard caption frame.
+
+Use `WindowOptions` when the game wants something else. A fullscreen borderless game sets `fullscreen` and draws no frame of its own. A tool with a custom title bar sets `Decorations::ClientSide` and draws one. A fixed-size panel sets `resizable` to false. The plain `run` and `with_window` calls are the same options with defaults, so existing code keeps the decorated window and gains the buttons it was missing.
+
+```rust,no_run
+use risco::{Decorations, WindowOptions, run_with_options};
+
+fn main() -> risco::DrawResult {
+    let mut options = WindowOptions::new(c"My Game", [1280, 720]);
+    // Match the basename of the shipped desktop file. KWin uses
+    // this to group the window in the task bar and find its icon.
+    options.app_id = Some(c"org.example.MyGame");
+    options.decorations = Decorations::ClientSide;
+    options.min_size = Some([960, 540]);
+    run_with_options(options, |frame, scene| {
+        scene.clear = [9, 16, 33, 255];
+        // frame.window_state reports maximized, fullscreen and
+        // activated as the compositor last configured them.
+        let _ = frame.window_state;
+        Ok(risco::Control::Animate)
+    })
+}
+```
+
+Conflicting choices fail before any window opens. Maximized plus fullscreen is rejected, a minimum above the maximum is rejected, and explicit bounds beside `resizable` false are rejected. Setting `resizable` false fixes both bounds at the initial size.
+
+The manual loop adjusts a live window. Every setter is a request the compositor may refuse, so read the result back with `window_state()`, `decorations()` or `capabilities()` on the next redraw instead of assuming the request landed.
+
+```rust,no_run
+#[cfg(feature = "input")]
+fn toggle(window: &mut risco::Window<'_>, fullscreen: bool) -> risco::DrawResult {
+    window.set_fullscreen(fullscreen)?;
+    window.set_title(c"My Game")?;
+    window.set_min_size(Some([960, 540]))?;
+    Ok(())
+}
+```
+
+A client-side title bar needs three calls while handling a press on it. `window.start_drag()` moves the window, `window.start_resize(edge)` resizes from an edge, and `window.show_window_menu(position)` asks for the compositor menu. On Wayland each call must answer a real button or key press, because the compositor matches the request to that press serial. Without a press the call returns `InvalidWindow`. The [window example](examples/window.rs) draws a bar with its own close, maximize and minimize buttons and wires all three calls plus F9 for server decorations and F11 for fullscreen.
+
+Two limits belong to the compositor and no API can move them. Wayland gives the client no say in the initial position and no say in the fullscreen output or mode. The `app_id` option also has no Windows equivalent and is ignored there. Everything else in `WindowOptions` and the `Window` setters works on both systems.
 
 ## External OS integration
 
