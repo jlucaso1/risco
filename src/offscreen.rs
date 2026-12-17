@@ -469,7 +469,8 @@ impl Target<'_> {
         }
     }
 
-    /// Fill an opaque horizontal gradient rect from its first row.
+    /// Fill an opaque gradient rect. Horizontal pairs come from
+    /// their first row, copied to the rest of the rect below.
     /// Both triangles interpolate the same affine color field, so
     /// every row holds the same bytes and later rows copy the
     /// first. The ratio guard in `rect_pair_geometry` bounds each edge
@@ -483,7 +484,10 @@ impl Target<'_> {
     /// redraws both triangles, which repaint every span pixel
     /// because the fill is opaque.
     fn fill_gradient_rect_span(&mut self, gradient: GradientRect) -> bool {
-        let (x_start, x_end, y_start, y_end, left, right, left_color, right_color) = gradient;
+        if gradient.8 {
+            return self.fill_gradient_columns(gradient);
+        }
+        let (x_start, x_end, y_start, y_end, left, right, left_color, right_color, _) = gradient;
         let from: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(left_color[i]) / 255.));
         let to: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(right_color[i]) / 255.));
         let span = right - left;
@@ -509,6 +513,41 @@ impl Target<'_> {
         for row in y_start + 1..y_end {
             let start = row as usize * self.stride + x_start as usize * 4;
             self.pixels.copy_within(row_start..row_end, start);
+        }
+        true
+    }
+
+    /// Fill an opaque vertical gradient rect one row at a time.
+    /// Both triangles interpolate the same affine field along y,
+    /// so each row holds one source color. The guard mirrors
+    /// `fill_gradient_rect_span`: a row channel within `1e-5` of
+    /// a half-byte boundary returns false before that row is
+    /// written, and the caller redraws both triangles, which
+    /// repaint every span pixel because the fill is opaque.
+    fn fill_gradient_columns(&mut self, gradient: GradientRect) -> bool {
+        let (x_start, x_end, y_start, y_end, top, bottom, top_color, bottom_color, _) = gradient;
+        let from: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(top_color[i]) / 255.));
+        let to: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(bottom_color[i]) / 255.));
+        let span = bottom - top;
+        for row in y_start..y_end {
+            let py = f64::from(row) + 0.5;
+            let t = (py - top) / span;
+            let mut color = [0u8; 4];
+            for channel in 0..3 {
+                let value = (from[channel] + t * (to[channel] - from[channel])) * 255.;
+                if (value - value.floor() - 0.5).abs() < 1e-5 {
+                    return false;
+                }
+                color[channel] = value.round() as u8;
+            }
+            color[3] = 255;
+            self.fill_stored_span(
+                x_start as usize,
+                x_end as usize,
+                row as usize,
+                row as usize + 1,
+                color,
+            );
         }
         true
     }
@@ -1570,8 +1609,11 @@ fn rect_span_z<const IGNORE_Z: bool>(
     }
 }
 
-/// Covered span, horizontal edges and edge colors of a gradient rect pair.
-type GradientRect = (u32, u32, u32, u32, f64, f64, Color, Color);
+/// Covered span, gradient-axis edges and edge colors of a gradient
+/// rect pair. The edge pair runs along the gradient axis: left and
+/// right for a horizontal gradient, top and bottom for a vertical
+/// one, which the trailing flag selects.
+type GradientRect = (u32, u32, u32, u32, f64, f64, Color, Color, bool);
 
 /// The horizontal-gradient span of a rect pair: one opaque color
 /// at both left corners and a different one at both right corners.
@@ -1602,15 +1644,15 @@ fn rect_gradient_span_z(
     }
     let left_color = first[0].color;
     let right_color = first[1].color;
-    let gradient = right_color != left_color
+    let horizontal = right_color != left_color
         && left_color[3] == 255
         && right_color[3] == 255
         && first[2].color == right_color
         && second[0].color == left_color
         && second[1].color == right_color
         && second[2].color == left_color;
-    if gradient || x_start >= x_end || y_start >= y_end {
-        Some((
+    if horizontal || x_start >= x_end || y_start >= y_end {
+        return Some((
             x_start,
             x_end,
             y_start,
@@ -1619,6 +1661,28 @@ fn rect_gradient_span_z(
             right,
             left_color,
             right_color,
+            false,
+        ));
+    }
+    let bottom_color = first[2].color;
+    let vertical = bottom_color != left_color
+        && left_color[3] == 255
+        && bottom_color[3] == 255
+        && first[1].color == left_color
+        && second[0].color == left_color
+        && second[1].color == bottom_color
+        && second[2].color == bottom_color;
+    if vertical {
+        Some((
+            x_start,
+            x_end,
+            y_start,
+            y_end,
+            top,
+            bottom,
+            left_color,
+            bottom_color,
+            true,
         ))
     } else {
         None
@@ -3627,10 +3691,10 @@ mod tests {
         ];
         assert_eq!(
             rect_gradient_span_z(&pair[0], &pair[1], 6, 5, false),
-            Some((0, 4, 1, 4, 0.5, 4.5, left, right))
+            Some((0, 4, 1, 4, 0.5, 4.5, left, right, false))
         );
-        // A translucent gradient, a vertical gradient and a
-        // mismatched bottom-left corner keep the general path.
+        // A translucent horizontal gradient and a mismatched
+        // bottom-left corner keep the general path.
         let faded = [left, right].map(|c| [c[0], c[1], c[2], 128]);
         let translucent = [
             [
@@ -3657,7 +3721,10 @@ mod tests {
                 vertex(0.5, 4., right),
             ],
         ];
-        assert!(rect_gradient_span_z(&vertical[0], &vertical[1], 6, 5, false).is_none());
+        assert_eq!(
+            rect_gradient_span_z(&vertical[0], &vertical[1], 6, 5, false),
+            Some((0, 4, 1, 4, 1.0, 4.0, left, right, true))
+        );
         let mut mismatched = pair;
         mismatched[1][2].color = [1, 2, 3, 255];
         assert!(rect_gradient_span_z(&mismatched[0], &mismatched[1], 6, 5, false).is_none());
@@ -3687,6 +3754,22 @@ mod tests {
             generic.draw_batch(&single);
         }
         assert_eq!(generic.pixels(), paired.pixels());
+        // Transposed case: the gradient runs along y at the same scale.
+        let a = vertex(-1e20, -1e20, left);
+        let b = vertex(4., -1e20, left);
+        let c = vertex(4., 4.5, right);
+        let d = vertex(-1e20, 4.5, right);
+        let mut paired = target(4, 4, clear);
+        let mut generic = target(4, 4, clear);
+        let mut batch = Batch::default();
+        batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
+        paired.draw_batch(&batch);
+        for tri in [[a, b, c], [a, c, d]] {
+            let mut single = Batch::default();
+            single.triangles(&[tri]).unwrap();
+            generic.draw_batch(&single);
+        }
+        assert_eq!(generic.pixels(), paired.pixels());
     }
 
     #[test]
@@ -3696,7 +3779,7 @@ mod tests {
             let width = 1 + rng.below(17);
             let height = 1 + rng.below(13);
             let clear = core::array::from_fn(|_| rng.next() as u8);
-            let rects: Vec<(f32, f32, f32, f32, Color, Color)> = (0..3)
+            let rects: Vec<(f32, f32, f32, f32, Color, Color, bool)> = (0..3)
                 .map(|_| {
                     let x = (rng.below(width * 4 + 24) as f32 - 12.) * 0.25;
                     let y = (rng.below(height * 4 + 24) as f32 - 12.) * 0.25;
@@ -3704,17 +3787,18 @@ mod tests {
                     let h = (rng.below(32) + 1) as f32 * 0.25;
                     let left = [rng.next() as u8, rng.next() as u8, rng.next() as u8, 255];
                     let right = [rng.next() as u8, rng.next() as u8, rng.next() as u8, 255];
-                    (x, y, w, h, left, right)
+                    let vertical = rng.below(2) == 1;
+                    (x, y, w, h, left, right, vertical)
                 })
                 .collect();
             let vertex = |x, y, color| Vertex::new([x, y, 0.], color);
             let mut paired = target(width as u32, height as u32, clear);
             let mut generic = target(width as u32, height as u32, clear);
-            for &(x, y, w, h, left, right) in &rects {
+            for &(x, y, w, h, left, right, vertical) in &rects {
                 let a = vertex(x, y, left);
-                let b = vertex(x + w, y, right);
+                let b = vertex(x + w, y, if vertical { left } else { right });
                 let c = vertex(x + w, y + h, right);
-                let d = vertex(x, y + h, left);
+                let d = vertex(x, y + h, if vertical { right } else { left });
                 let mut batch = Batch::default();
                 batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
                 paired.draw_batch(&batch);
