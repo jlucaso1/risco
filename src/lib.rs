@@ -306,6 +306,14 @@ pub(crate) fn mint_id(counter: &std::sync::atomic::AtomicU64) -> DrawResult<u64>
         .ok_or(Error::CapacityOverflow)
 }
 
+#[inline]
+pub(crate) fn grow_if_needed<T>(values: &mut Vec<T>, additional: usize) -> DrawResult {
+    if additional > values.capacity() - values.len() {
+        grow_vertices(values, additional)?;
+    }
+    Ok(())
+}
+
 #[cold]
 fn grow_vertices<T>(vertices: &mut Vec<T>, additional: usize) -> DrawResult {
     let len = vertices.len();
@@ -342,11 +350,7 @@ impl Batch {
     /// Ensures that at least this many more triangles fit without reallocating.
     /// Each quad or rectangle takes two triangles. Clearing the batch keeps the storage.
     pub fn reserve_triangles(&mut self, additional: usize) -> DrawResult {
-        let free = self.vertices.capacity() - self.vertices.len();
-        if additional > free / 3 {
-            grow_vertices(&mut self.vertices, additional.saturating_mul(3))?;
-        }
-        Ok(())
+        grow_if_needed(&mut self.vertices, additional.saturating_mul(3))
     }
 
     /// Keep the current geometry through frame resets. Appending or
@@ -485,9 +489,7 @@ impl Batch {
             let additional = vertices.len() - self.scratch.len();
             reserve_exact(&mut self.scratch, additional)?;
         }
-        if additional > self.vertices.capacity() - self.vertices.len() {
-            grow_vertices(&mut self.vertices, additional)?;
-        }
+        grow_if_needed(&mut self.vertices, additional)?;
         if !hoist {
             for transform in instances {
                 self.vertices.extend(indices.iter().map(|&index| {

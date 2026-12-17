@@ -47,6 +47,19 @@ fn div255_round(n: u32) -> u32 {
     ((n + 128) * 257) >> 16
 }
 
+/// Source-over one straight color over stored premultiplied bytes.
+#[inline]
+fn blend_over_stored(pixel: &mut [u8; 4], fg: Color) {
+    let alpha = u32::from(fg[3]);
+    let rest = 255 - alpha;
+    for channel in 0..3 {
+        let dst = u32::from(pixel[channel]);
+        pixel[channel] = div255_round(u32::from(fg[channel]) * alpha + dst * rest) as u8;
+    }
+    let dst = u32::from(pixel[3]);
+    pixel[3] = div255_round(alpha * 255 + dst * rest) as u8;
+}
+
 impl Offscreen {
     /// Create a zero filled target. Zero sizes return
     /// [`Error::InvalidSize`]. Sizes whose byte count overflows return
@@ -437,24 +450,12 @@ impl Target<'_> {
                 );
             }
             0 => {}
-            alpha => {
-                let alpha = u32::from(alpha);
-                let rest = 255 - alpha;
-                let source = [
-                    u32::from(color[0]) * alpha,
-                    u32::from(color[1]) * alpha,
-                    u32::from(color[2]) * alpha,
-                ];
+            _alpha => {
                 for row in y_start..y_end {
                     let start = row as usize * self.stride + x_start as usize * 4;
                     let end = start + (x_end - x_start) as usize * 4;
                     for pixel in self.pixels[start..end].as_chunks_mut::<4>().0 {
-                        for channel in 0..3 {
-                            let dst = u32::from(pixel[channel]);
-                            pixel[channel] = ((source[channel] + dst * rest + 127) / 255) as u8;
-                        }
-                        let dst = u32::from(pixel[3]);
-                        pixel[3] = ((alpha * 255 + dst * rest + 127) / 255) as u8;
+                        blend_over_stored(pixel, color);
                     }
                 }
             }
@@ -759,14 +760,8 @@ impl Target<'_> {
 
     #[inline]
     fn blend_uniform_color_at(&mut self, index: usize, fg: Color) {
-        let alpha = u32::from(fg[3]);
-        let rest = 255 - alpha;
-        for (dst, &src) in self.pixels[index..index + 3].iter_mut().zip(&fg[..3]) {
-            let bg = u32::from(*dst);
-            *dst = div255_round(u32::from(src) * alpha + bg * rest) as u8;
-        }
-        let bg_alpha = u32::from(self.pixels[index + 3]);
-        self.pixels[index + 3] = div255_round(alpha * 255 + bg_alpha * rest) as u8;
+        let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
+        blend_over_stored(pixel, fg);
     }
 
     #[inline]
