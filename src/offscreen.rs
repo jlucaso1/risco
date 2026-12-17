@@ -506,6 +506,18 @@ impl Target<'_> {
         let from: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(left_color[i]) / 255.));
         let to: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(right_color[i]) / 255.));
         let span = right - left;
+        // Byte-scale affine coefficients per channel. Evaluating
+        // base + t * slope with t from the reciprocal differs from
+        // the direct formula by about 1e-12 byte, far inside the
+        // ambiguity band below, so trusted pixels round identically
+        // and band pixels still take the generic repair.
+        let inv_span = 1.0 / span;
+        let base = [from[0] * 255., from[1] * 255., from[2] * 255.];
+        let slope = [
+            (to[0] - from[0]) * 255.,
+            (to[1] - from[1]) * 255.,
+            (to[2] - from[2]) * 255.,
+        ];
         let row_start = y_start as usize * self.stride + x_start as usize * 4;
         let tris = [ordered_nodes(first), ordered_nodes(second)];
         let mut ambiguous = [0u32; 512];
@@ -523,11 +535,11 @@ impl Target<'_> {
                 .enumerate()
             {
                 let px = f64::from(block_start + offset as u32) + 0.5;
-                let t = (px - left) / span;
+                let t = (px - left) * inv_span;
                 let mut color = [0u8; 4];
                 let mut hit = false;
                 for channel in 0..3 {
-                    let value = (from[channel] + t * (to[channel] - from[channel])) * 255.;
+                    let value = base[channel] + t * slope[channel];
                     let shifted = value + 0.5;
                     let frac = shifted - (shifted as u32) as f64;
                     if frac < 1e-6 || frac > 1.0 - 1e-6 {
