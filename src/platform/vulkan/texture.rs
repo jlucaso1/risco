@@ -138,8 +138,6 @@ impl TextureStore {
             border_color: vk::BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
             ..Default::default()
         };
-        handles.sampler =
-            create(|out| unsafe { vk::create_sampler(device, &sampler_info, null(), out) })?;
         let binding = vk::DescriptorSetLayoutBinding {
             binding: 0,
             descriptor_type: vk::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -152,30 +150,34 @@ impl TextureStore {
             p_bindings: &binding,
             ..Default::default()
         };
-        handles.set_layout = create(|out| unsafe {
-            vk::create_descriptor_set_layout(device, &layout_info, null(), out)
-        })?;
         let pool_info = vk::CommandPoolCreateInfo {
             queue_family_index: ctx.family,
             flags: vk::COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
             ..Default::default()
         };
-        handles.upload_pool =
-            create(|out| unsafe { vk::create_command_pool(device, &pool_info, null(), out) })?;
-        let alloc = vk::CommandBufferAllocateInfo {
-            command_pool: handles.upload_pool,
+        let mut alloc = vk::CommandBufferAllocateInfo {
             level: vk::COMMAND_BUFFER_LEVEL_PRIMARY,
             command_buffer_count: 1,
             ..Default::default()
         };
-        handles.upload_command =
-            create(|out| unsafe { vk::allocate_command_buffers(device, &alloc, out) })?;
         let signaled = vk::FenceCreateInfo {
             flags: vk::FENCE_CREATE_SIGNALED_BIT,
             ..Default::default()
         };
-        handles.upload_fence =
-            create(|out| unsafe { vk::create_fence(device, &signaled, null(), out) })?;
+        // The device is live from the owning Context and every Info
+        // outlives its call. The Handles guard owns partial results,
+        // so a failure destroys only what was created.
+        unsafe {
+            handles.sampler = create(|out| vk::create_sampler(device, &sampler_info, null(), out))?;
+            handles.set_layout =
+                create(|out| vk::create_descriptor_set_layout(device, &layout_info, null(), out))?;
+            handles.upload_pool =
+                create(|out| vk::create_command_pool(device, &pool_info, null(), out))?;
+            alloc.command_pool = handles.upload_pool;
+            handles.upload_command =
+                create(|out| vk::allocate_command_buffers(device, &alloc, out))?;
+            handles.upload_fence = create(|out| vk::create_fence(device, &signaled, null(), out))?;
+        }
         Ok(Self {
             slots: Vec::new(),
             handles,
@@ -252,21 +254,6 @@ impl TextureStore {
             initial_layout: vk::IMAGE_LAYOUT_UNDEFINED,
             ..Default::default()
         };
-        unsafe {
-            slot.image = create(|out| vk::create_image(device, &info, null(), out))?;
-            let mut requirements = vk::MemoryRequirements::default();
-            vk::get_image_memory_requirements(device, slot.image, &mut requirements);
-            slot.memory =
-                memory::allocate(ctx, requirements, vk::MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?;
-            check(vk::bind_image_memory(device, slot.image, slot.memory, 0))?;
-        }
-        slot.view = memory::view_with_components(
-            device,
-            slot.image,
-            format,
-            vk::IMAGE_ASPECT_COLOR_BIT,
-            components,
-        )?;
         let size = vk::DescriptorPoolSize {
             descriptor_type: vk::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             descriptor_count: 1,
@@ -277,36 +264,49 @@ impl TextureStore {
             p_pool_sizes: &size,
             ..Default::default()
         };
-        slot.pool =
-            create(|out| unsafe { vk::create_descriptor_pool(device, &pool_info, null(), out) })?;
-        let alloc_info = vk::DescriptorSetAllocateInfo {
-            descriptor_pool: slot.pool,
+        let mut alloc_info = vk::DescriptorSetAllocateInfo {
             descriptor_set_count: 1,
             p_set_layouts: &self.handles.set_layout,
             ..Default::default()
         };
+        // The device is live from the owning Context and every Info
+        // outlives its call. The slot drop owns partial results, so a
+        // failure destroys only what was created.
         unsafe {
+            slot.image = create(|out| vk::create_image(device, &info, null(), out))?;
+            let mut requirements = vk::MemoryRequirements::default();
+            vk::get_image_memory_requirements(device, slot.image, &mut requirements);
+            slot.memory =
+                memory::allocate(ctx, requirements, vk::MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?;
+            check(vk::bind_image_memory(device, slot.image, slot.memory, 0))?;
+            slot.view = memory::view_with_components(
+                device,
+                slot.image,
+                format,
+                vk::IMAGE_ASPECT_COLOR_BIT,
+                components,
+            )?;
+            slot.pool = create(|out| vk::create_descriptor_pool(device, &pool_info, null(), out))?;
+            alloc_info.descriptor_pool = slot.pool;
             check(vk::allocate_descriptor_sets(
                 device,
                 &alloc_info,
                 &mut slot.set,
             ))?;
-        }
-        let image_info = vk::DescriptorImageInfo {
-            sampler: self.handles.sampler,
-            image_view: slot.view,
-            image_layout: vk::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        };
-        let write = vk::WriteDescriptorSet {
-            dst_set: slot.set,
-            dst_binding: 0,
-            dst_array_element: 0,
-            descriptor_count: 1,
-            descriptor_type: vk::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            p_image_info: &image_info,
-            ..Default::default()
-        };
-        unsafe {
+            let image_info = vk::DescriptorImageInfo {
+                sampler: self.handles.sampler,
+                image_view: slot.view,
+                image_layout: vk::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            };
+            let write = vk::WriteDescriptorSet {
+                dst_set: slot.set,
+                dst_binding: 0,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: vk::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                p_image_info: &image_info,
+                ..Default::default()
+            };
             vk::update_descriptor_sets(device, 1, &write, 0, null());
         }
         Ok(slot)

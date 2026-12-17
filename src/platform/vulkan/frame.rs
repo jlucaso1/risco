@@ -755,11 +755,17 @@ impl<const N: usize> Frame<N> {
     }
 
     pub fn wait(&self) -> Result<()> {
-        match unsafe { vk::get_fence_status(self.device, self.fence) } {
-            vk::NOT_READY => {
-                check(unsafe { vk::wait_for_fences(self.device, 1, &self.fence, 1, u64::MAX) })
+        unsafe {
+            match vk::get_fence_status(self.device, self.fence) {
+                vk::NOT_READY => check(vk::wait_for_fences(
+                    self.device,
+                    1,
+                    &self.fence,
+                    1,
+                    u64::MAX,
+                )),
+                code => check(code),
             }
-            code => check(code),
         }
     }
 
@@ -821,8 +827,12 @@ impl<const N: usize> Frame<N> {
             // grow calls above made both capacities cover the totals.
             // Meshes are immutable and keyed by their construction id, so
             // a matching slot still holds the same bytes at the same offset.
-            let vertex_dst = unsafe { mapped(&mut self.buffers.mesh_upload, total_vertices) };
-            let index_dst = unsafe { mapped(&mut self.buffers.mesh_index, total_indices) };
+            let (vertex_dst, index_dst) = unsafe {
+                (
+                    mapped(&mut self.buffers.mesh_upload, total_vertices),
+                    mapped(&mut self.buffers.mesh_index, total_indices),
+                )
+            };
             let (mut voff, mut ioff) = (0usize, 0usize);
             for (slot, layer) in self.buffers.mesh_slots.iter_mut().zip(scene.layers.iter()) {
                 match drawing_mesh(layer) {

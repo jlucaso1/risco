@@ -154,6 +154,7 @@ impl Context {
             pp_enabled_extension_names: extension_names,
             ..Default::default()
         };
+        let make_instance = || create(|out| unsafe { vk::create_instance(&info, null(), out) });
         #[cfg(target_os = "linux")]
         {
             #[cfg(test)]
@@ -184,8 +185,7 @@ impl Context {
                     }
                     Some(_) => {}
                     None => {
-                        let instance =
-                            create(|out| unsafe { vk::create_instance(&info, null(), out) })?;
+                        let instance = make_instance()?;
                         *shared = Some(SharedInstance {
                             instance,
                             properties2: key_properties2,
@@ -205,7 +205,7 @@ impl Context {
                 });
             }
         }
-        let instance = create(|out| unsafe { vk::create_instance(&info, null(), out) })?;
+        let instance = make_instance()?;
         Ok(Self {
             instance,
             #[cfg(test)]
