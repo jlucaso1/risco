@@ -1,0 +1,15 @@
+# file blocks decls
+src/lib.rs 2 1
+src/platform/vulkan/device.rs 6 2
+src/platform/vulkan/evidence.rs 4 0
+src/platform/vulkan/frame.rs 20 1
+src/platform/vulkan/frame/scale.rs 3 4
+src/platform/vulkan/memory.rs 5 1
+src/platform/vulkan/mod.rs 10 0
+src/platform/vulkan/pipeline.rs 6 0
+src/platform/vulkan/readback.rs 2 1
+src/platform/vulkan/texture.rs 8 0
+src/platform/wayland.rs 57 12
+src/platform/wayland/wake.rs 3 0
+src/platform/win32.rs 41 0
+src/vector_font/ft.rs 14 1
