@@ -424,7 +424,13 @@ impl Target<'_> {
                             }
                             0 => {}
                             _alpha => {
-                                self.fill_rect_span_alpha(x_start, x_end, y_start, y_end, color);
+                                for row in y_start..y_end {
+                                    let start = row as usize * self.stride + x_start as usize * 4;
+                                    let end = start + (x_end - x_start) as usize * 4;
+                                    for pixel in self.pixels[start..end].as_chunks_mut::<4>().0 {
+                                        blend_over_stored(pixel, color);
+                                    }
+                                }
                             }
                         }
                         consumed = true;
@@ -455,23 +461,6 @@ impl Target<'_> {
         }
         if index < triangles.len() {
             self.draw_triangle_z::<IGNORE_Z>(&triangles[index]);
-        }
-    }
-
-    fn fill_rect_span_alpha(
-        &mut self,
-        x_start: u32,
-        x_end: u32,
-        y_start: u32,
-        y_end: u32,
-        color: Color,
-    ) {
-        for row in y_start..y_end {
-            let start = row as usize * self.stride + x_start as usize * 4;
-            let end = start + (x_end - x_start) as usize * 4;
-            for pixel in self.pixels[start..end].as_chunks_mut::<4>().0 {
-                blend_over_stored(pixel, color);
-            }
         }
     }
 
