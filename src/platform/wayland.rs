@@ -3122,7 +3122,6 @@ mod tests {
         s.set_logical([200, 100]);
         assert_eq!(s.preferred_buffer_scale(2), Some(2));
         assert_eq!(connection.size(), [400, 200]);
-        assert_eq!(connection.pixel_size(), [400, 200]);
         assert_eq!(connection.logical_size(), [200, 100]);
         assert_eq!(connection.buffer_scale(), 2.);
         // The null display was never connected, so Drop must not run.

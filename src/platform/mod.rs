@@ -54,10 +54,6 @@ macro_rules! connection_methods {
             self.state.logical.get()
         }
 
-        pub fn pixel_size(&self) -> [i32; 2] {
-            self.size()
-        }
-
         /// Remove queued input events in arrival order. The queue is not
         /// drained by `wait` or `poll`, so a caller that ignores the return
         /// value of this method keeps the events for the next redraw.
@@ -543,6 +539,7 @@ impl core::ops::BitOrAssign for WindowCapabilities {
 
 /// Edge or corner a user drags to resize a window. Pass one to
 /// the resize call available with the `input` feature.
+#[cfg(feature = "input")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResizeEdge {
     /// Top edge.
@@ -827,11 +824,6 @@ impl Window<'_> {
     /// Surface size in logical coordinates, before buffer scaling.
     pub fn logical_size(&self) -> [i32; 2] {
         self.0.logical_size()
-    }
-
-    /// Buffer size in pixels. Same value as [`Window::size`].
-    pub fn pixel_size(&self) -> [i32; 2] {
-        self.0.pixel_size()
     }
 
     /// Buffer pixels per logical unit, as preferred by the compositor.

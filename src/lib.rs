@@ -18,13 +18,12 @@ mod platform;
 pub use platform::RedrawHandle;
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
 pub use platform::{
-    Control, Decorations, Event, Frame, NativeHandle, Renderer, ResizeEdge, Window,
-    WindowCapabilities, WindowOptions, WindowState, run, run_with_options, with_window,
-    with_window_options,
+    Control, Decorations, Event, Frame, NativeHandle, Renderer, Window, WindowCapabilities,
+    WindowOptions, WindowState, run, run_with_options, with_window, with_window_options,
 };
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "input"))]
 pub use platform::{
-    CursorShape, INPUT_QUEUE_CAPACITY, InputEvent, Key, PointerAxis, PointerButton,
+    CursorShape, INPUT_QUEUE_CAPACITY, InputEvent, Key, PointerAxis, PointerButton, ResizeEdge,
 };
 
 use alloc::vec::Vec;
