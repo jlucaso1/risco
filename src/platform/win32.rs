@@ -109,6 +109,7 @@ const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_FRAMECHANGED: u32 = 0x0020;
 const SWP_SHOWWINDOW: u32 = 0x0040;
 const SW_SHOWNORMAL: i32 = 1;
+const SW_SHOWMINIMIZED: u32 = 2;
 const SW_SHOWMAXIMIZED: i32 = 3;
 const SW_MINIMIZE: i32 = 6;
 const SW_RESTORE: i32 = 9;
@@ -1102,13 +1103,17 @@ impl Connection {
                     right: 0,
                     bottom: 0,
                 };
-                // Save the normal restore rectangle and the show
-                // state. A maximized window reports the monitor
-                // rectangle from GetWindowRect, which cannot
-                // restore its maximized state on the way out.
+                // Save the restore rectangle and the show state.
+                // A maximized window reports the monitor rectangle
+                // from GetWindowRect, which cannot restore its
+                // maximized state on the way out, so it comes from
+                // placement.normal_rect. A snapped normal window
+                // reports its pre-snap rectangle there instead, so
+                // other states save the visible rectangle.
                 let mut placement: WindowPlacement = std::mem::zeroed();
                 placement.length = size_of::<WindowPlacement>() as u32;
-                if GetWindowPlacement(self.hwnd, &mut placement) != 0 {
+                let placed = GetWindowPlacement(self.hwnd, &mut placement) != 0;
+                if placed && matches!(placement.show_cmd, SW_SHOWMINIMIZED | SW_SHOWMAXIMIZED) {
                     let normal = placement.normal_rect;
                     s.saved_bounds
                         .set([normal.left, normal.top, normal.right, normal.bottom]);
@@ -1152,19 +1157,34 @@ impl Connection {
                     right: bounds[2],
                     bottom: bounds[3],
                 };
-                SetWindowPlacement(self.hwnd, &placement);
                 // No SWP_NOZORDER here. That flag would make
                 // Windows ignore the HWND_NOTOPMOST insert-after
                 // and keep the fullscreen topmost state alive.
-                SetWindowPos(
-                    self.hwnd,
-                    (-2isize) as Hwnd,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-                );
+                if SetWindowPlacement(self.hwnd, &placement) != 0 {
+                    SetWindowPos(
+                        self.hwnd,
+                        (-2isize) as Hwnd,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    );
+                } else {
+                    // Placement was rejected. Put the saved
+                    // geometry back directly so the window does
+                    // not stay at the fullscreen rectangle with
+                    // the normal style already restored.
+                    SetWindowPos(
+                        self.hwnd,
+                        (-2isize) as Hwnd,
+                        bounds[0],
+                        bounds[1],
+                        bounds[2] - bounds[0],
+                        bounds[3] - bounds[1],
+                        SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    );
+                }
             }
         }
         s.fullscreen.set(enabled);
@@ -1220,8 +1240,14 @@ impl Connection {
 
     fn store_bounds(&self, minimum: [i32; 2], maximum: [i32; 2]) -> DrawResult {
         check_bound_pair(minimum, maximum)?;
-        self.state.min_size.set(minimum);
-        self.state.max_size.set(maximum);
+        if minimum != self.state.min_size.get() || maximum != self.state.max_size.get() {
+            self.state.min_size.set(minimum);
+            self.state.max_size.set(maximum);
+            // Match the Wayland contract. A changed pair
+            // schedules a redraw so it reaches a presented
+            // frame. An unchanged pair schedules nothing.
+            self.state.dirty.set(true);
+        }
         Ok(())
     }
 

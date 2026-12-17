@@ -1931,6 +1931,12 @@ impl Connection {
     /// beside the changed one applies the pair together.
     fn apply_bounds(&self, minimum: [i32; 2], maximum: [i32; 2]) -> DrawResult {
         check_bound_pair(minimum, maximum)?;
+        // Reapplying the pair already in effect sends nothing
+        // and schedules nothing. A handler that reapplies its
+        // bounds on every redraw must not spin the loop.
+        if minimum == self.state.min_size.get() && maximum == self.state.max_size.get() {
+            return Ok(());
+        }
         let s = &self.state;
         if s.top.get().is_null() {
             return Err(Error::InvalidWindow);
