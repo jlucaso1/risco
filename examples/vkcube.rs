@@ -191,33 +191,26 @@ fn lunarg_image() -> DrawResult<Image> {
     Image::from_vec(width, height, pixels)
 }
 
-type Mat4 = [[f32; 4]; 4]; // Column-major, as in linmath.h.
-
-fn multiply(a: &Mat4, b: &Mat4) -> Mat4 {
-    std::array::from_fn(|col| {
-        std::array::from_fn(|row| (0..4).map(|k| a[k][row] * b[col][k]).sum())
-    })
-}
-
-fn transform(m: &Mat4, v: [f32; 3]) -> [f32; 3] {
-    let p = [v[0], v[1], v[2], 1.];
-    std::array::from_fn(|row| (0..4).map(|k| m[k][row] * p[k]).sum())
-}
-
-// The vkcube projection. Aspect stays 1 in cube.c even after a resize,
-// and the square viewport is centered in the window. Risco derives its
-// aspect from the window, so a non-square window shows the same square
-// framing with clear color outside it instead of a centered viewport.
-fn vkcube_projection() -> Mat4 {
+// Clip positions under the vkcube projection. Aspect stays 1 in
+// cube.c even after a resize, and the square viewport is centered in
+// the window. Risco derives its aspect from the window, so a
+// non-square window shows the same square framing with clear color
+// outside it instead of a centered viewport. The projection is
+// diagonal except for the z row, so applying it after the affine
+// view-model product is the whole computation. The negative focal
+// on Y is the flip cube.c applies after building the matrix.
+fn clip_positions(angle_degrees: f32) -> [[f32; 3]; 36] {
+    let view =
+        Transform3D::look_at(EYE, [0., 0., 0.], [0., 1., 0.]).expect("the vkcube eye rig is valid");
+    let model_view = view * Transform3D::rotation_y(angle_degrees.to_radians());
     let focal = 1. / (22.5f32.to_radians()).tan();
     let (near, far) = (0.1f32, 100f32);
-    let mut m = [[0.; 4]; 4];
-    m[0][0] = focal;
-    m[1][1] = -focal; // The Y flip cube.c applies after building the matrix.
-    m[2][2] = -((far + near) / (far - near));
-    m[2][3] = -1.;
-    m[3][2] = -((2. * far * near) / (far - near));
-    m
+    let a = -((far + near) / (far - near));
+    let b = -((2. * far * near) / (far - near));
+    POSITIONS.map(|p| {
+        let v = model_view.transform_point(p);
+        [focal * v[0], -focal * v[1], a * v[2] + b]
+    })
 }
 
 fn face_light(clip: &[[f32; 3]; 36], face: usize) -> f32 {
@@ -267,14 +260,7 @@ fn cube_vertices() -> [TexturedVertex; 36] {
 }
 
 fn face_tints(angle_degrees: f32) -> [risco::Color; 6] {
-    let view =
-        Transform3D::look_at(EYE, [0., 0., 0.], [0., 1., 0.]).expect("the vkcube eye rig is valid");
-    let clip_model = Transform3D::rotation_y(angle_degrees.to_radians()).columns();
-    let mvp = multiply(
-        &multiply(&vkcube_projection(), &view.columns()),
-        &clip_model,
-    );
-    let clip: [[f32; 3]; 36] = POSITIONS.map(|p| transform(&mvp, p));
+    let clip = clip_positions(angle_degrees);
     std::array::from_fn(|face| tint(face_light(&clip, face)))
 }
 
@@ -500,9 +486,7 @@ mod tests {
     #[test]
     fn lights_at_zero_angle_match_the_vkcube_shader() {
         // Face order is -X, -Z, -Y, +Y, +X, +Z as in cube.c.
-        let view = Transform3D::look_at(EYE, [0., 0., 0.], [0., 1., 0.]).unwrap();
-        let mvp = multiply(&vkcube_projection(), &view.columns());
-        let clip: [[f32; 3]; 36] = POSITIONS.map(|p| transform(&mvp, p));
+        let clip = clip_positions(0.);
         let lights: Vec<f32> = (0..6).map(|face| face_light(&clip, face)).collect();
         let expected = [0.4240, 0., 0., 0.9034, 0., 0.5493];
         for (light, want) in lights.iter().zip(expected) {
