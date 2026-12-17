@@ -1109,11 +1109,18 @@ impl Connection {
                 // maximized state on the way out, so it comes from
                 // placement.normal_rect. A snapped normal window
                 // reports its pre-snap rectangle there instead, so
-                // other states save the visible rectangle.
+                // other states save the visible rectangle. Note
+                // the two coordinate systems. Placement rectangles
+                // are work-area relative. GetWindowRect and
+                // SetWindowPos use screen coordinates. The exit
+                // path keeps each pair in its own system.
                 let mut placement: WindowPlacement = std::mem::zeroed();
                 placement.length = size_of::<WindowPlacement>() as u32;
                 let placed = GetWindowPlacement(self.hwnd, &mut placement) != 0;
-                if placed && matches!(placement.show_cmd, SW_SHOWMINIMIZED | SW_SHOWMAXIMIZED) {
+                if placed
+                    && (placement.show_cmd == SW_SHOWMINIMIZED
+                        || placement.show_cmd == SW_SHOWMAXIMIZED as u32)
+                {
                     let normal = placement.normal_rect;
                     s.saved_bounds
                         .set([normal.left, normal.top, normal.right, normal.bottom]);
@@ -1157,10 +1164,20 @@ impl Connection {
                     right: bounds[2],
                     bottom: bounds[3],
                 };
-                // No SWP_NOZORDER here. That flag would make
-                // Windows ignore the HWND_NOTOPMOST insert-after
-                // and keep the fullscreen topmost state alive.
-                if SetWindowPlacement(self.hwnd, &placement) != 0 {
+                // Placement rectangles are work-area relative and
+                // only round-trip through SetWindowPlacement.
+                // Normal windows saved screen coordinates, so they
+                // restore through SetWindowPos directly and never
+                // enter placement at all. Passing screen bounds
+                // as a placement would drift by the taskbar size
+                // on every round trip.
+                let from_placement = s.saved_show_cmd.get() == SW_SHOWMINIMIZED
+                    || s.saved_show_cmd.get() == SW_SHOWMAXIMIZED as u32;
+                // No SWP_NOZORDER on either call. That flag would
+                // make Windows ignore the HWND_NOTOPMOST
+                // insert-after and keep the fullscreen topmost
+                // state alive.
+                if from_placement && SetWindowPlacement(self.hwnd, &placement) != 0 {
                     SetWindowPos(
                         self.hwnd,
                         (-2isize) as Hwnd,
@@ -1171,15 +1188,29 @@ impl Connection {
                         SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
                     );
                 } else {
-                    // Placement was rejected. Put the saved
-                    // geometry back directly so the window does
-                    // not stay at the fullscreen rectangle with
-                    // the normal style already restored.
+                    // Screen-coordinate restore. Placement bounds
+                    // shift by the work area origin first. This
+                    // is also the fallback when placement was
+                    // rejected, so the window never stays at the
+                    // fullscreen rectangle with the normal style
+                    // already restored.
+                    let (ox, oy) = if from_placement {
+                        let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY);
+                        let mut info: MonitorInfo = std::mem::zeroed();
+                        info.cb_size = size_of::<MonitorInfo>() as u32;
+                        if !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0 {
+                            (info.rc_work.left, info.rc_work.top)
+                        } else {
+                            (0, 0)
+                        }
+                    } else {
+                        (0, 0)
+                    };
                     SetWindowPos(
                         self.hwnd,
                         (-2isize) as Hwnd,
-                        bounds[0],
-                        bounds[1],
+                        bounds[0] + ox,
+                        bounds[1] + oy,
                         bounds[2] - bounds[0],
                         bounds[3] - bounds[1],
                         SWP_FRAMECHANGED | SWP_SHOWWINDOW,
