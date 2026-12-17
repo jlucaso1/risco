@@ -1499,7 +1499,16 @@ macro_rules! rect_pair_geometry {
                 || left > f64::from(width) - 0.5
                 || top_edge > f64::from(height) - 0.5
             {
-                break 'rect_pair_geometry Some((0, 0, 0, 0, left, right_edge));
+                break 'rect_pair_geometry Some((
+                    0,
+                    0,
+                    0,
+                    0,
+                    left,
+                    right_edge,
+                    top_edge,
+                    bottom_edge,
+                ));
             }
             if $ignore_z {
                 if ![z, z1, z2, z3, z4, z5].iter().all(|z| z.is_finite()) {
@@ -1523,6 +1532,8 @@ macro_rules! rect_pair_geometry {
                 clamp_f64((bottom_edge - 0.5).ceil(), 0., f64::from(height)) as u32,
                 left,
                 right_edge,
+                top_edge,
+                bottom_edge,
             ))
         }
     }};
@@ -1538,7 +1549,7 @@ fn rect_span_z<const IGNORE_Z: bool>(
     width: u32,
     height: u32,
 ) -> Option<(u32, u32, u32, u32, Color)> {
-    let (x_start, x_end, y_start, y_end, _, _) =
+    let (x_start, x_end, y_start, y_end, _, _, _, _) =
         rect_pair_geometry!(first, second, width, height, IGNORE_Z)?;
     let color = first[0].color;
     if x_start >= x_end
@@ -1558,6 +1569,12 @@ type GradientRect = (u32, u32, u32, u32, f64, f64, Color, Color);
 
 /// The horizontal-gradient span of a rect pair: one opaque color
 /// at both left corners and a different one at both right corners.
+/// Pairs spanning over a million times the larger target
+/// dimension keep the general path. Past that scale the general
+/// path's edge-weight cancellation near the diagonal grows past
+/// a pixel, so span coverage and triangle coverage can disagree
+/// on individual pixels.
+///
 /// Non-generic and cold next to the solid span so the batch loop
 /// keeps the original inline solid path and this body stays out
 /// of the metadata downstream crates carry. The depth choice
@@ -1571,8 +1588,12 @@ fn rect_gradient_span_z(
     height: u32,
     ignore_z: bool,
 ) -> Option<GradientRect> {
-    let (x_start, x_end, y_start, y_end, left, right) =
+    let (x_start, x_end, y_start, y_end, left, right, top, bottom) =
         rect_pair_geometry!(first, second, width, height, ignore_z)?;
+    let limit = 1_000_000.0 * f64::from(width.max(height));
+    if right - left > limit || bottom - top > limit {
+        return None;
+    }
     let left_color = first[0].color;
     let right_color = first[1].color;
     let gradient = right_color != left_color
@@ -3634,6 +3655,32 @@ mod tests {
         let mut mismatched = pair;
         mismatched[1][2].color = [1, 2, 3, 255];
         assert!(rect_gradient_span_z(&mismatched[0], &mismatched[1], 6, 5, false).is_none());
+    }
+
+    #[test]
+    fn gradient_rect_with_extreme_coordinates_matches_separate_triangles() {
+        // At this scale the general path's edge weights cancel
+        // below f64 resolution near the diagonal, so the span
+        // selector must refuse the pair and keep general coverage.
+        let vertex = |x, y, color| Vertex::new([x, y, 0.], color);
+        let left = [10, 20, 30, 255];
+        let right = [200, 100, 50, 255];
+        let a = vertex(-1e20, -1e20, left);
+        let b = vertex(4.5, -1e20, right);
+        let c = vertex(4.5, 4., right);
+        let d = vertex(-1e20, 4., left);
+        let clear = [9, 16, 33, 255];
+        let mut paired = target(4, 4, clear);
+        let mut generic = target(4, 4, clear);
+        let mut batch = Batch::default();
+        batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
+        paired.draw_batch(&batch);
+        for tri in [[a, b, c], [a, c, d]] {
+            let mut single = Batch::default();
+            single.triangles(&[tri]).unwrap();
+            generic.draw_batch(&single);
+        }
+        assert_eq!(generic.pixels(), paired.pixels());
     }
 
     #[test]
