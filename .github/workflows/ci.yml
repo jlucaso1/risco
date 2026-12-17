@@ -184,6 +184,8 @@ jobs:
             target/budgets/measurements.json
             target/budgets/report.json
             target/budgets/report.md
+            target/budgets/diag-candidate/**
+            target/budgets/diag-base/**
           if-no-files-found: ignore
 
   # History on main only. This job never builds candidate code, so it

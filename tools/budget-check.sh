@@ -271,6 +271,12 @@ measure_sizes() {
     [[ -f $rlib_path ]] || die "missing rlib $rlib_path"
     rlib_bytes=$(stat -c%s "$rlib_path")
     echo "$rlib_bytes" >"$work/rlib-$label.bytes"
+    # Keep the two binaries whose sizes gate hardest in the report
+    # artifact. Comparing them section by section is how a future
+    # size divergence gets diagnosed without another blind rerun.
+    mkdir -p "$out_dir/diag-$label"
+    cp "$dir/target/release/examples/offscreen-bench" "$out_dir/diag-$label/offscreen-bench"
+    cp "$rlib_path" "$out_dir/diag-$label/librisco.rlib"
 }
 
 build_and_measure() {
