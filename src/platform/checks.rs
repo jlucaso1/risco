@@ -963,6 +963,79 @@ fn vulkan_gpu_timing_and_memory_evidence() -> DrawResult {
     })
 }
 
+pub(super) fn render_frame<const N: usize>(
+    gpu: &mut Gpu<'_, N>,
+    window: &Connection,
+    scene: &crate::Composition<'_, N>,
+) -> DrawResult<Vec<u8>> {
+    window.request_frame()?;
+    let pixels = gpu.render_pixels(scene)?;
+    assert!(matches!(window.wait()?, super::Event::Redraw { .. }));
+    Ok(pixels)
+}
+
+/// One readback pixel by top-origin coordinates. GPU rows start at
+/// the bottom, so the row flips here.
+#[cfg(feature = "textures")]
+pub(super) fn sample_rgba(pixels: &[u8], window: &Connection, x: usize, y: usize) -> crate::Color {
+    let [w, h] = window.size();
+    let index = ((h as usize - 1 - y) * w as usize + x) * 4;
+    [
+        pixels[index],
+        pixels[index + 1],
+        pixels[index + 2],
+        pixels[index + 3],
+    ]
+}
+
+#[cfg(feature = "textures")]
+pub(super) fn sample_rgb(pixels: &[u8], window: &Connection, x: usize, y: usize) -> [u8; 3] {
+    sample_rgba(pixels, window, x, y)[..3].try_into().unwrap()
+}
+
+#[cfg(any(feature = "mesh3d", feature = "textures"))]
+pub(super) fn center_rgb(pixels: &[u8], window: &Connection) -> [u8; 3] {
+    let [w, h] = window.size();
+    let index = ((h as usize / 2) * w as usize + w as usize / 2) * 4;
+    pixels[index..index + 3].try_into().unwrap()
+}
+
+#[cfg(feature = "textures")]
+pub(super) fn rgb_close(got: [u8; 3], want: [u8; 3], tolerance: u8) -> bool {
+    got.iter()
+        .zip(want)
+        .all(|(&a, b)| a.abs_diff(b) <= tolerance)
+}
+
+#[cfg(feature = "mesh3d")]
+pub(super) fn pixels_close_rgb(a: &[u8], b: &[u8]) -> bool {
+    a.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0)
+        .all(|(p, q)| {
+            p[..3]
+                .iter()
+                .zip(&q[..3])
+                .all(|(&x, &y)| x.abs_diff(y) <= 1)
+        })
+}
+
+pub(super) fn assert_matches_cpu<const N: usize>(
+    window: &Connection,
+    gpu_pixels: &[u8],
+    scene: &crate::Composition<'_, N>,
+    rgb_tolerance: u8,
+    alpha_tolerance: u8,
+) -> DrawResult {
+    let [w, h] = window.size();
+    let mut cpu = crate::Offscreen::new(w as u32, h as u32)?;
+    cpu.draw_composition(scene)?;
+    assert_eq!(gpu_pixels.len(), cpu.pixels().len());
+    assert_readback_matches(gpu_pixels, cpu.pixels(), w, rgb_tolerance, alpha_tolerance);
+    Ok(())
+}
+
 /// Compare GPU readback bytes against expected premultiplied bytes.
 /// GPU rows start at the bottom. RGB and alpha carry separate
 /// tolerances because A2 swapchain formats quantize alpha to two
@@ -1002,7 +1075,7 @@ fn assert_readback_matches(
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn offscreen_matches_gpu_flat_rendering() -> DrawResult {
-    use crate::{Batch, Camera, Composition, Layer, Offscreen};
+    use crate::{Batch, Camera, Composition, Layer};
     Connection::with_window(c"Offscreen differential", [64, 48], |window| {
         let mut gpu = Gpu::open(window)?;
         let vertex = |x, y, z, color| Vertex::new([x, y, z], color);
@@ -1045,18 +1118,12 @@ fn offscreen_matches_gpu_flat_rendering() -> DrawResult {
             camera: Camera::default(),
             layers: [Layer::Flat(&flat)],
         };
-        window.request_frame()?;
-        let gpu_pixels = gpu.render_pixels(&composition)?;
-        assert!(matches!(window.wait()?, super::Event::Redraw { .. }));
-        let [w, h] = window.size();
-        let mut cpu = Offscreen::new(w as u32, h as u32)?;
-        cpu.draw_composition(&composition)?;
-        assert_eq!(gpu_pixels.len(), cpu.pixels().len());
+        let gpu_pixels = render_frame(&mut gpu, window, &composition)?;
         // GPU readback starts at the bottom and carries the same
         // premultiplied bytes as the CPU target. A2 swapchain formats
         // quantize alpha to two bits, so only that channel loosens.
         let alpha_tolerance = if gpu.two_bit_alpha() { 43 } else { 1 };
-        assert_readback_matches(&gpu_pixels, cpu.pixels(), w, 1, alpha_tolerance);
+        assert_matches_cpu(window, &gpu_pixels, &composition, 1, alpha_tolerance)?;
         Ok(())
     })
 }
@@ -1098,9 +1165,7 @@ fn clipped_external_triangles_match_offscreen() -> DrawResult {
             camera: Camera::default(),
             layers: [Layer::Flat(&flat)],
         };
-        window.request_frame()?;
-        let gpu_pixels = gpu.render_pixels(&composition)?;
-        assert!(matches!(window.wait()?, super::Event::Redraw { .. }));
+        let gpu_pixels = render_frame(&mut gpu, window, &composition)?;
         let [w, h] = window.size();
         let mut cpu = Offscreen::new(w as u32, h as u32)?;
         cpu.draw_composition(&composition)?;
@@ -1157,9 +1222,7 @@ fn transparent_destination_layers_match_offscreen() -> DrawResult {
                 Layer::Flat(&clear_color),
             ],
         };
-        window.request_frame()?;
-        let gpu_pixels = gpu.render_pixels(&composition)?;
-        assert!(matches!(window.wait()?, super::Event::Redraw { .. }));
+        let gpu_pixels = render_frame(&mut gpu, window, &composition)?;
         let [w, h] = window.size();
         let mut cpu = Offscreen::new(w as u32, h as u32)?;
         cpu.draw_composition(&composition)?;
@@ -1198,9 +1261,7 @@ fn two_bit_alpha_matches_per_step_quantization() -> DrawResult {
             camera: Camera::default(),
             layers: [Layer::Flat(&red), Layer::Flat(&green), Layer::Flat(&blue)],
         };
-        window.request_frame()?;
-        let gpu_pixels = gpu.render_pixels(&composition)?;
-        assert!(matches!(window.wait()?, super::Event::Redraw { .. }));
+        let gpu_pixels = render_frame(&mut gpu, window, &composition)?;
         let [w, h] = window.size();
         let mut cpu = Offscreen::new(w as u32, h as u32)?;
         cpu.draw_composition(&composition)?;
@@ -1286,20 +1347,14 @@ fn indexed_world_matches_expanded_world() -> DrawResult {
         assert_eq!(DRAWS.take(), (1, instances.len() * indices.len()));
         window.request_frame()?;
         let viewed_pixels = gpu.render_pixels(&viewed)?;
-        let same = |a: &[u8], b: &[u8]| {
-            a.as_chunks::<4>()
-                .0
-                .iter()
-                .zip(b.as_chunks::<4>().0)
-                .all(|(p, q)| {
-                    p[..3]
-                        .iter()
-                        .zip(&q[..3])
-                        .all(|(&x, &y)| x.abs_diff(y) <= 1)
-                })
-        };
-        assert!(same(&indexed_pixels, &expanded_pixels), "indexed differs");
-        assert!(same(&viewed_pixels, &expanded_pixels), "view differs");
+        assert!(
+            pixels_close_rgb(&indexed_pixels, &expanded_pixels),
+            "indexed differs"
+        );
+        assert!(
+            pixels_close_rgb(&viewed_pixels, &expanded_pixels),
+            "view differs"
+        );
         let bad = [Transform3D::translation([f32::NAN, 0., 0.])];
         let invalid = Composition {
             clear: [0; 4],
@@ -1323,22 +1378,9 @@ fn indexed_world_matches_expanded_world() -> DrawResult {
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn custom_view_transitions_do_not_reuse_recorded_commands() -> DrawResult {
-    use crate::platform::Event;
     use crate::{Batch, Camera, Composition, Layer, Mesh, Transform3D};
     Connection::with_window(c"Custom transitions", [320, 240], |window| {
         let mut gpu = Gpu::open(window)?;
-        let same = |a: &[u8], b: &[u8]| {
-            a.as_chunks::<4>()
-                .0
-                .iter()
-                .zip(b.as_chunks::<4>().0)
-                .all(|(p, q)| {
-                    p[..3]
-                        .iter()
-                        .zip(&q[..3])
-                        .all(|(&x, &y)| x.abs_diff(y) <= 1)
-                })
-        };
         let vertex = |p: [f32; 3]| Vertex::new(p, [255, 0, 0, 255]);
         let mut triangle = Batch::default();
         triangle.triangle([
@@ -1394,47 +1436,50 @@ fn custom_view_transitions_do_not_reuse_recorded_commands() -> DrawResult {
             layers: [Layer::IndexedWorld(&mesh, &[], None)],
         };
 
-        macro_rules! render {
-            ($gpu:expr, $scene:expr) => {{
-                window.request_frame()?;
-                let pixels = $gpu.render_pixels($scene)?;
-                assert!(matches!(window.wait()?, Event::Redraw { .. }));
-                pixels
-            }};
-        }
-
         // Warm every image with the plain layer, then the custom one.
         let mut expected_plain = Vec::new();
         for _ in 0..6 {
-            expected_plain = render!(gpu, &plain);
+            expected_plain = render_frame(&mut gpu, window, &plain)?;
         }
         let mut custom_pixels = Vec::new();
         for _ in 0..6 {
-            custom_pixels = render!(gpu, &custom);
+            custom_pixels = render_frame(&mut gpu, window, &custom)?;
         }
-        assert!(!same(&custom_pixels, &expected_plain), "views must differ");
+        assert!(
+            !pixels_close_rgb(&custom_pixels, &expected_plain),
+            "views must differ"
+        );
         // Back to plain with the same count and camera.
         for _ in 0..6 {
-            let pixels = render!(gpu, &plain);
-            assert!(same(&pixels, &expected_plain), "stale custom commands");
+            let pixels = render_frame(&mut gpu, window, &plain)?;
+            assert!(
+                pixels_close_rgb(&pixels, &expected_plain),
+                "stale custom commands"
+            );
         }
 
-        let expected_empty = render!(gpu, &flat_empty);
+        let expected_empty = render_frame(&mut gpu, window, &flat_empty)?;
         for _ in 0..6 {
-            render!(gpu, &indexed);
+            render_frame(&mut gpu, window, &indexed)?;
         }
         // Indexed drawing replaced by an empty flat layer.
         for _ in 0..6 {
-            let pixels = render!(gpu, &flat_empty);
-            assert!(same(&pixels, &expected_empty), "stale indexed commands");
+            let pixels = render_frame(&mut gpu, window, &flat_empty)?;
+            assert!(
+                pixels_close_rgb(&pixels, &expected_empty),
+                "stale indexed commands"
+            );
         }
         for _ in 0..6 {
-            render!(gpu, &indexed);
+            render_frame(&mut gpu, window, &indexed)?;
         }
         // Indexed drawing with no instances left.
         for _ in 0..6 {
-            let pixels = render!(gpu, &uninstanced);
-            assert!(same(&pixels, &expected_empty), "stale instance commands");
+            let pixels = render_frame(&mut gpu, window, &uninstanced)?;
+            assert!(
+                pixels_close_rgb(&pixels, &expected_empty),
+                "stale instance commands"
+            );
         }
         Ok(())
     })
@@ -1508,18 +1553,10 @@ fn indexed_world_with_explicit_view_matches_expanded() -> DrawResult {
         }
         window.request_frame()?;
         let expected_pixels = gpu.render_pixels(&expected_mixed)?;
-        let same = mixed_pixels
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(expected_pixels.as_chunks::<4>().0)
-            .all(|(p, q)| {
-                p[..3]
-                    .iter()
-                    .zip(&q[..3])
-                    .all(|(&x, &y)| x.abs_diff(y) <= 1)
-            });
-        assert!(same, "mixed views differ");
+        assert!(
+            pixels_close_rgb(&mixed_pixels, &expected_pixels),
+            "mixed views differ"
+        );
         Ok(())
     })
 }

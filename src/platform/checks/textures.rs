@@ -1,4 +1,6 @@
-use super::{Connection, DrawResult, Gpu};
+use super::{
+    Connection, DrawResult, Gpu, center_rgb, render_frame, rgb_close, sample_rgb, sample_rgba,
+};
 #[cfg(feature = "textures")]
 use crate::Texture;
 use crate::platform::Event;
@@ -13,19 +15,12 @@ fn render_texture(gpu: &mut Gpu, window: &Connection, texture: Texture) -> DrawR
         camera: crate::Camera::default(),
         layers: [Layer::TexturedFlat(&batch), Layer::Empty, Layer::Empty],
     };
-    window.request_frame()?;
-    let pixels = gpu.render_pixels(&plan)?;
-    assert!(matches!(window.wait()?, Event::Redraw { .. }));
-    Ok(pixels)
+    render_frame(gpu, window, &plan)
 }
 
 #[cfg(feature = "textures")]
 fn texel(pixels: &[u8], window: &Connection, x: usize, y: usize) -> [u8; 3] {
-    let [w, h] = window.size();
-    let sx = 32 + x * 16 + 8;
-    let sy = 16 + y * 16 + 8;
-    let index = ((h as usize - 1 - sy) * w as usize + sx) * 4;
-    [pixels[index], pixels[index + 1], pixels[index + 2]]
+    sample_rgb(pixels, window, 32 + x * 16 + 8, 16 + y * 16 + 8)
 }
 
 #[cfg(feature = "textures")]
@@ -33,7 +28,7 @@ fn close_texel(got: [u8; 3], want: [u8; 3]) -> bool {
     // Pixel centers sit half a pixel off each texel center, so linear
     // filtering blends a few percent of the neighboring texel. A2
     // swapchain formats quantize further. Stale texels differ by far more.
-    got.iter().zip(want).all(|(&a, b)| a.abs_diff(b) <= 20)
+    rgb_close(got, want, 20)
 }
 
 #[test]
@@ -78,37 +73,28 @@ fn textured_layer_orientation_alpha_and_update() -> DrawResult {
                 Layer::Flat(&overlay),
             ],
         };
-        let sample = |pixels: &[u8], x: usize, y: usize| {
-            let [w, h] = window.size();
-            let index = ((h as usize - 1 - y) * w as usize + x) * 4;
-            [pixels[index], pixels[index + 1], pixels[index + 2]]
-        };
-        let close =
-            |got: [u8; 3], want: [u8; 3]| got.iter().zip(want).all(|(&a, b)| a.abs_diff(b) <= 2);
-        window.request_frame()?;
-        let pixels = gpu.render_pixels(&plan)?;
-        assert!(matches!(window.wait()?, Event::Redraw { .. }));
+        let pixels = render_frame(&mut gpu, window, &plan)?;
         // Top left texel under the translucent yellow overlay.
         assert!(
-            close(sample(&pixels, 64, 64), [255, 128, 0]),
+            rgb_close(sample_rgb(&pixels, window, 64, 64), [255, 128, 0], 2),
             "{:?}",
-            sample(&pixels, 64, 64)
+            sample_rgb(&pixels, window, 64, 64)
         );
         assert!(
-            close(sample(&pixels, 128, 64), [0, 255, 0]),
+            rgb_close(sample_rgb(&pixels, window, 128, 64), [0, 255, 0], 2),
             "{:?}",
-            sample(&pixels, 128, 64)
+            sample_rgb(&pixels, window, 128, 64)
         );
         assert!(
-            close(sample(&pixels, 64, 128), [0, 0, 255]),
+            rgb_close(sample_rgb(&pixels, window, 64, 128), [0, 0, 255], 2),
             "{:?}",
-            sample(&pixels, 64, 128)
+            sample_rgb(&pixels, window, 64, 128)
         );
         // Half transparent white over the black clear color.
         assert!(
-            close(sample(&pixels, 128, 128), [128, 128, 128]),
+            rgb_close(sample_rgb(&pixels, window, 128, 128), [128, 128, 128], 2),
             "{:?}",
-            sample(&pixels, 128, 128)
+            sample_rgb(&pixels, window, 128, 128)
         );
         super::take_texture_uploads();
         for texel in image.pixels_mut().as_chunks_mut::<4>().0 {
@@ -118,13 +104,11 @@ fn textured_layer_orientation_alpha_and_update() -> DrawResult {
         assert_eq!(super::take_texture_uploads(), 1);
         gpu.update_texture(texture, &image)?;
         assert_eq!(super::take_texture_uploads(), 0);
-        window.request_frame()?;
-        let pixels = gpu.render_pixels(&plan)?;
-        assert!(matches!(window.wait()?, Event::Redraw { .. }));
+        let pixels = render_frame(&mut gpu, window, &plan)?;
         assert!(
-            close(sample(&pixels, 128, 128), [0, 255, 255]),
+            rgb_close(sample_rgb(&pixels, window, 128, 128), [0, 255, 255], 2),
             "{:?}",
-            sample(&pixels, 128, 128)
+            sample_rgb(&pixels, window, 128, 128)
         );
         gpu.destroy_texture(texture)?;
         assert_eq!(
@@ -153,13 +137,11 @@ fn textured_layer_orientation_alpha_and_update() -> DrawResult {
             ],
             ..plan
         };
-        window.request_frame()?;
-        let pixels = gpu.render_pixels(&plan2)?;
-        assert!(matches!(window.wait()?, Event::Redraw { .. }));
+        let pixels = render_frame(&mut gpu, window, &plan2)?;
         assert!(
-            close(sample(&pixels, 128, 128), [0, 255, 255]),
+            rgb_close(sample_rgb(&pixels, window, 128, 128), [0, 255, 255], 2),
             "{:?}",
-            sample(&pixels, 128, 128)
+            sample_rgb(&pixels, window, 128, 128)
         );
         Ok(())
     })
@@ -189,11 +171,6 @@ fn textured_layer_projection_switch_with_same_counts() -> DrawResult {
             camera: crate::Camera::default(),
             layers: [Layer::TexturedFlat(&batch)],
         };
-        let center = |pixels: &[u8]| {
-            let [w, h] = window.size();
-            let index = ((h as usize / 2) * w as usize + w as usize / 2) * 4;
-            [pixels[index], pixels[index + 1], pixels[index + 2]]
-        };
         // Alternate long runs so each swapchain image sees both projections.
         for i in 0..24 {
             let world = (8..16).contains(&i);
@@ -202,15 +179,10 @@ fn textured_layer_projection_switch_with_same_counts() -> DrawResult {
             } else {
                 Layer::TexturedFlat(&batch)
             };
-            window.request_frame()?;
-            let pixels = gpu.render_pixels(&plan)?;
-            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            let pixels = render_frame(&mut gpu, window, &plan)?;
             let expected = if world { [0, 255, 0] } else { [0; 3] };
-            let got = center(&pixels);
-            assert!(
-                got.iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= 2),
-                "frame {i} center {got:?}"
-            );
+            let got = center_rgb(&pixels, window);
+            assert!(rgb_close(got, expected, 2), "frame {i} center {got:?}");
         }
         plan.layers[0] = Layer::TexturedWorld(&batch);
         plan.camera.distance = 0.;
@@ -247,14 +219,7 @@ fn textured_chunks_read_their_own_uv_ranges() -> DrawResult {
         )?;
         let tex_a = gpu.create_texture(&a)?;
         let tex_b = gpu.create_texture(&b)?;
-        let sample = |pixels: &[u8], x: usize, y: usize| {
-            let [w, h] = window.size();
-            let index = ((h as usize - 1 - y) * w as usize + x) * 4;
-            [pixels[index], pixels[index + 1], pixels[index + 2]]
-        };
         // A2 swapchain formats quantize the readback by a few steps.
-        let close =
-            |got: [u8; 3], want: [u8; 3]| got.iter().zip(want).all(|(&v, w)| v.abs_diff(w) <= 8);
         // Each chunk shows two texels of one image. Reused textures appear
         // in chunk one and three with different UV ranges.
         type ChunkExpect = (Texture, [f32; 2], [[u8; 3]; 2]);
@@ -286,15 +251,13 @@ fn textured_chunks_read_their_own_uv_ranges() -> DrawResult {
                 camera: crate::Camera::default(),
                 layers: [Layer::TexturedFlat(&batch)],
             };
-            window.request_frame()?;
-            let pixels = gpu.render_pixels(&plan)?;
-            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            let pixels = render_frame(&mut gpu, window, &plan)?;
             for (i, (_, _, texels)) in sequence.iter().enumerate() {
                 for (half, want) in texels.iter().enumerate() {
                     let x = 32 + i * 64 + half * 32 + 16;
-                    let got = sample(&pixels, x, 48);
+                    let got = sample_rgb(&pixels, window, x, 48);
                     assert!(
-                        close(got, *want),
+                        rgb_close(got, *want, 8),
                         "chunk {i} half {half} at x={x}: got {got:?}, want {want:?}"
                     );
                 }
@@ -321,21 +284,9 @@ fn textured_layer_over_a_transparent_destination() -> DrawResult {
             camera: crate::Camera::default(),
             layers: [Layer::TexturedFlat(&batch)],
         };
-        window.request_frame()?;
-        let pixels = gpu.render_pixels(&plan)?;
-        assert!(matches!(window.wait()?, Event::Redraw { .. }));
-        let [w, h] = window.size();
-        let sample = |x: usize, y: usize| {
-            let index = ((h as usize - 1 - y) * w as usize + x) * 4;
-            [
-                pixels[index],
-                pixels[index + 1],
-                pixels[index + 2],
-                pixels[index + 3],
-            ]
-        };
+        let pixels = render_frame(&mut gpu, window, &plan)?;
         let alpha_tolerance = if gpu.two_bit_alpha() { 43 } else { 2 };
-        let left = sample(80, 120);
+        let left = sample_rgba(&pixels, window, 80, 120);
         assert!(
             left[0].abs_diff(64) <= 2
                 && left[1] <= 2
@@ -344,7 +295,7 @@ fn textured_layer_over_a_transparent_destination() -> DrawResult {
             "left premultiplied texel {left:?}"
         );
         // The zero alpha texel leaves the transparent clear alone.
-        let right = sample(240, 120);
+        let right = sample_rgba(&pixels, window, 240, 120);
         assert!(
             right[0] <= 2
                 && right[1] <= 2
@@ -373,15 +324,10 @@ fn nested_gpus_keep_textures_on_their_own_gpu() -> DrawResult {
             camera: crate::Camera::default(),
             layers: [Layer::TexturedFlat(batch), Layer::Empty, Layer::Empty],
         };
-        window.request_frame()?;
-        let pixels = gpu.render_pixels(&plan)?;
-        assert!(matches!(window.wait()?, Event::Redraw { .. }));
-        let [w, h] = window.size();
-        let index = ((h as usize / 2) * w as usize + w as usize / 2) * 4;
-        Ok([pixels[index], pixels[index + 1], pixels[index + 2]])
+        Ok(center_rgb(&render_frame(gpu, window, &plan)?, window))
     }
     fn close(got: [u8; 3], want: [u8; 3]) -> bool {
-        got.iter().zip(want).all(|(&v, w)| v.abs_diff(w) <= 8)
+        rgb_close(got, want, 8)
     }
     Connection::with_window(c"Outer", [320, 240], |outer_window| {
         let mut outer = Gpu::open(outer_window)?;
@@ -814,18 +760,19 @@ fn font_coverage_matches_the_rgba_reference() -> DrawResult {
         background.retain();
         let render = |gpu: &mut Gpu, texture: crate::Texture| -> DrawResult<Vec<u8>> {
             let batch = build(texture)?;
-            window.request_frame()?;
-            let pixels = gpu.render_pixels(&Composition {
-                clear: [9, 16, 33, 255],
-                camera: Camera::default(),
-                layers: [
-                    Layer::Flat(&background),
-                    Layer::TexturedFlat(&batch),
-                    Layer::Empty,
-                ],
-            })?;
-            assert!(matches!(window.wait()?, Event::Redraw { .. }));
-            Ok(pixels)
+            render_frame(
+                gpu,
+                window,
+                &Composition {
+                    clear: [9, 16, 33, 255],
+                    camera: Camera::default(),
+                    layers: [
+                        Layer::Flat(&background),
+                        Layer::TexturedFlat(&batch),
+                        Layer::Empty,
+                    ],
+                },
+            )
         };
         let from_rgba = render(&mut gpu, reference_texture)?;
         let from_coverage = render(&mut gpu, font_texture)?;
