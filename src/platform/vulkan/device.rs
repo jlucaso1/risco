@@ -161,10 +161,12 @@ impl Context {
             let mut has_surface = false;
             let mut has_wayland = false;
             let mut recognized = true;
-            for index in 0..extension_count as usize {
-                // SAFETY: extension_names holds extension_count valid
-                // null-terminated strings for this call.
-                let name = unsafe { CStr::from_ptr(*extension_names.add(index)) };
+            // SAFETY: extension_names points at extension_count valid
+            // null-terminated strings for this call.
+            let extension_names =
+                unsafe { std::slice::from_raw_parts(extension_names, extension_count as usize) };
+            for ptr in extension_names {
+                let name = unsafe { CStr::from_ptr(*ptr) };
                 if name == c"VK_KHR_surface" {
                     has_surface = true;
                 } else if name == c"VK_KHR_wayland_surface" {
@@ -229,6 +231,8 @@ impl Context {
         unsafe {
             #[cfg(test)]
             let mut budget_enabled = false;
+            #[cfg(not(test))]
+            let budget_enabled = false;
             if present {
                 let extensions = enumerate(|n, p| {
                     vk::enumerate_device_extension_properties(physical, null(), n, p)
@@ -271,16 +275,10 @@ impl Context {
                     p_queue_priorities: &1.,
                     ..Default::default()
                 };
-                #[cfg(test)]
-                let budget_name = c"VK_EXT_memory_budget";
-                #[cfg(test)]
-                let names = [swapchain.as_ptr(), budget_name.as_ptr()];
-                #[cfg(not(test))]
-                let names = [swapchain.as_ptr()];
-                #[cfg(test)]
+                // The count alone decides how many entries the driver
+                // reads, so the disabled budget entry stays unread.
+                let names = [swapchain.as_ptr(), c"VK_EXT_memory_budget".as_ptr()];
                 let extension_count = present as u32 + budget_enabled as u32;
-                #[cfg(not(test))]
-                let extension_count = present as u32;
                 let info = vk::DeviceCreateInfo {
                     queue_create_info_count: 1,
                     p_queue_create_infos: &queue,
