@@ -742,18 +742,13 @@ impl Target<'_> {
         if !tri.iter().all(|v| v.position.iter().all(|c| c.is_finite())) {
             return;
         }
-        let [min_x, min_y, min_z] = tri[1..]
-            .iter()
-            .map(|v| v.position)
-            .fold(tri[0].position, |lo, p| {
-                [lo[0].min(p[0]), lo[1].min(p[1]), lo[2].min(p[2])]
-            });
-        let [max_x, max_y, max_z] = tri[1..]
-            .iter()
-            .map(|v| v.position)
-            .fold(tri[0].position, |hi, p| {
-                [hi[0].max(p[0]), hi[1].max(p[1]), hi[2].max(p[2])]
-            });
+        let (p0, p1, p2) = (tri[0].position, tri[1].position, tri[2].position);
+        let min_x = p0[0].min(p1[0]).min(p2[0]);
+        let min_y = p0[1].min(p1[1]).min(p2[1]);
+        let min_z = p0[2].min(p1[2]).min(p2[2]);
+        let max_x = p0[0].max(p1[0]).max(p2[0]);
+        let max_y = p0[1].max(p1[1]).max(p2[1]);
+        let max_z = p0[2].max(p1[2]).max(p2[2]);
         if max_z < -1. || min_z > 1. {
             return;
         }
@@ -1791,6 +1786,44 @@ macro_rules! rect_pair_geometry {
                     ],
                 )
             } else {
+                // Cheap certain-reject before classification: a rect
+                // pair has at most two distinct x and two distinct y
+                // coordinates among its six vertices. Anything else
+                // cannot be a rect pair, whatever the colors say.
+                let x2 = if right != x {
+                    right
+                } else if right2 != x {
+                    right2
+                } else if x3 != x {
+                    x3
+                } else if x4 != x {
+                    x4
+                } else {
+                    x5
+                };
+                let y2 = if top != y {
+                    top
+                } else if bottom != y {
+                    bottom
+                } else if y3 != y {
+                    y3
+                } else if y4 != y {
+                    y4
+                } else {
+                    y5
+                };
+                if !((right2 == x || right2 == x2)
+                    && (x3 == x || x3 == x2)
+                    && (x4 == x || x4 == x2)
+                    && (x5 == x || x5 == x2)
+                    && (top == y || top == y2)
+                    && (bottom == y || bottom == y2)
+                    && (y3 == y || y3 == y2)
+                    && (y4 == y || y4 == y2)
+                    && (y5 == y || y5 == y2))
+                {
+                    break 'rect_pair_geometry None;
+                }
                 let Some(classified) = rect_corners(first, second) else {
                     break 'rect_pair_geometry None;
                 };
