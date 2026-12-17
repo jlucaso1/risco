@@ -528,10 +528,12 @@ impl Target<'_> {
                 let mut hit = false;
                 for channel in 0..3 {
                     let value = (from[channel] + t * (to[channel] - from[channel])) * 255.;
-                    if (value - value.floor() - 0.5).abs() < 1e-6 {
+                    let shifted = value + 0.5;
+                    let frac = shifted - (shifted as u32) as f64;
+                    if frac < 1e-6 || frac > 1.0 - 1e-6 {
                         hit = true;
                     }
-                    color[channel] = value.round() as u8;
+                    color[channel] = shifted as u8;
                 }
                 if hit {
                     ambiguous[ambiguous_count] = block_start + offset as u32;
@@ -596,10 +598,12 @@ impl Target<'_> {
             let mut row_ambiguous = false;
             for channel in 0..3 {
                 let value = (from[channel] + t * (to[channel] - from[channel])) * 255.;
-                if (value - value.floor() - 0.5).abs() < 1e-6 {
+                let shifted = value + 0.5;
+                let frac = shifted - (shifted as u32) as f64;
+                if frac < 1e-6 || frac > 1.0 - 1e-6 {
                     row_ambiguous = true;
                 }
-                color[channel] = value.round() as u8;
+                color[channel] = shifted as u8;
             }
             if row_ambiguous {
                 if ambiguous_count == ambiguous.len() {
@@ -800,16 +804,14 @@ impl Target<'_> {
         }
         let area = area.abs();
         let (v0, v1, v2) = (&tri[order[0]], &tri[order[1]], &tri[order[2]]);
-        let width = f64::from(self.width);
-        let height = f64::from(self.height);
         let min_x = v0.x.min(v1.x).min(v2.x);
         let max_x = v0.x.max(v1.x).max(v2.x);
         let min_y = v0.y.min(v1.y).min(v2.y);
         let max_y = v0.y.max(v1.y).max(v2.y);
-        let x_start = clamp_f64(min_x.floor(), 0., width) as u32;
-        let x_end = clamp_f64(max_x.ceil(), 0., width) as u32;
-        let y_start = clamp_f64(min_y.floor(), 0., height) as u32;
-        let y_end = clamp_f64(max_y.ceil(), 0., height) as u32;
+        let x_start = clamp_floor_u32(min_x, self.width);
+        let x_end = clamp_ceil_u32(max_x, self.width);
+        let y_start = clamp_floor_u32(min_y, self.height);
+        let y_end = clamp_ceil_u32(max_y, self.height);
         if x_start >= x_end || y_start >= y_end {
             return;
         }
@@ -1171,11 +1173,11 @@ impl Target<'_> {
                         for (channel, &source) in src[..3].iter().enumerate() {
                             let dst = byte_to_f64(pixel[channel]);
                             let blended = (source * alpha + dst * rest).clamp(0., 1.);
-                            out[channel] = (blended * 255.).round() as u8;
+                            out[channel] = (blended * 255. + 0.5) as u8;
                         }
                         let dst_alpha = byte_to_f64(pixel[3]);
                         let blended = (alpha + dst_alpha * rest).clamp(0., 1.);
-                        out[3] = (blended * 255.).round() as u8;
+                        out[3] = (blended * 255. + 0.5) as u8;
                     }
                     *pixel = out;
                 }
@@ -1241,11 +1243,11 @@ fn blend_gradient_pixel(pixel: &mut [u8; 4], weights: [f64; 3], area: f64, nodes
     for (channel, &source) in src[..3].iter().enumerate() {
         let dst = byte_to_f64(pixel[channel]);
         let blended = (source * alpha + dst * rest).clamp(0., 1.);
-        pixel[channel] = (blended * 255.).round() as u8;
+        pixel[channel] = (blended * 255. + 0.5) as u8;
     }
     let dst_alpha = byte_to_f64(pixel[3]);
     let blended = (alpha + dst_alpha * rest).clamp(0., 1.);
-    pixel[3] = (blended * 255.).round() as u8;
+    pixel[3] = (blended * 255. + 0.5) as u8;
 }
 
 #[inline]
@@ -1377,6 +1379,74 @@ fn clamp_f64(value: f64, min: f64, max: f64) -> f64 {
     }
 }
 
+/// Floor and ceiling through truncation. `trunc` lowers to a
+/// single hardware instruction on the targets this crate runs
+/// on, unlike the software `floor`/`ceil` the no-std build
+/// routes through `float.rs`. The adjustment is exact for every
+/// finite value, and both return the value itself at infinities.
+#[inline]
+fn trunc_f64(value: f64) -> f64 {
+    // Values at or past 2^52 are already integer-valued, and the
+    // cast is exact below that, so this matches `trunc` on every
+    // finite input the callers pass.
+    if value.is_nan() || value.abs() >= 4503599627370496. {
+        value
+    } else {
+        value as i64 as f64
+    }
+}
+
+#[inline]
+fn floor_f64(value: f64) -> f64 {
+    let truncated = trunc_f64(value);
+    if value < 0. && value != truncated {
+        truncated - 1.
+    } else {
+        truncated
+    }
+}
+
+#[inline]
+fn ceil_f64(value: f64) -> f64 {
+    let truncated = trunc_f64(value);
+    if value > 0. && value != truncated {
+        truncated + 1.
+    } else {
+        truncated
+    }
+}
+
+/// `floor(value)` clamped to `0..=max` as an index. Negative
+/// values clamp to zero either way, so truncation matches floor
+/// after the clamp.
+#[inline]
+fn clamp_floor_u32(value: f64, max: u32) -> u32 {
+    if value <= 0. {
+        0
+    } else if value >= f64::from(max) {
+        max
+    } else {
+        value as u32
+    }
+}
+
+/// `ceil(value)` clamped to `0..=max` as an index.
+#[inline]
+fn clamp_ceil_u32(value: f64, max: u32) -> u32 {
+    if value <= 0. {
+        0
+    } else if value >= f64::from(max) {
+        max
+    } else {
+        let truncated = value as u32;
+        if value > f64::from(truncated) {
+            truncated + 1
+        } else {
+            truncated
+        }
+    }
+}
+
 /// The slope intersection for a row is only a starting guess. Each
 /// boundary pixel is rechecked with `covered`, which is monotone along
 /// a row, and a guess more than a few pixels off falls back to the
@@ -1434,7 +1504,7 @@ fn corrected_row_span(
         }
     }
     if upper - lower < 1.
-        && (lower - lower_margin - 0.5).ceil() > (upper + upper_margin - 0.5).floor()
+        && ceil_f64(lower - lower_margin - 0.5) > floor_f64(upper + upper_margin - 0.5)
     {
         return RowSpan::Empty;
     }
@@ -1448,9 +1518,9 @@ fn corrected_row_span(
         let shifted = bounds[i] - 0.5;
         if dy < 0. {
             let edge_start = if top_left[i] {
-                shifted.ceil()
+                ceil_f64(shifted)
             } else {
-                shifted.floor() + 1.
+                floor_f64(shifted) + 1.
             };
             let edge_start = clamp_f64(edge_start, f64::from(x_start), f64::from(x_end)) as u32;
             if edge_start > start {
@@ -1458,9 +1528,9 @@ fn corrected_row_span(
             }
         } else {
             let edge_end = if top_left[i] {
-                shifted.floor() + 1.
+                floor_f64(shifted) + 1.
             } else {
-                shifted.ceil()
+                ceil_f64(shifted)
             };
             let edge_end = clamp_f64(edge_end, f64::from(x_start), f64::from(x_end)) as u32;
             if edge_end < end {
@@ -1482,12 +1552,12 @@ fn corrected_row_span(
             }
         } else {
             let lo = clamp_f64(
-                (lower - lower_margin - 0.5).ceil(),
+                ceil_f64(lower - lower_margin - 0.5),
                 f64::from(x_start),
                 f64::from(x_end),
             ) as u32;
             let hi = clamp_f64(
-                (upper + upper_margin - 0.5).floor() + 1.,
+                floor_f64(upper + upper_margin - 0.5) + 1.,
                 f64::from(x_start),
                 f64::from(x_end),
             ) as u32;
@@ -1748,10 +1818,10 @@ macro_rules! rect_pair_geometry {
                 break 'rect_pair_geometry None;
             }
             Some((
-                clamp_f64((left - 0.5).ceil(), 0., f64::from(width)) as u32,
-                clamp_f64((right_edge - 0.5).ceil(), 0., f64::from(width)) as u32,
-                clamp_f64((top_edge - 0.5).ceil(), 0., f64::from(height)) as u32,
-                clamp_f64((bottom_edge - 0.5).ceil(), 0., f64::from(height)) as u32,
+                clamp_ceil_u32(left - 0.5, width),
+                clamp_ceil_u32(right_edge - 0.5, width),
+                clamp_ceil_u32(top_edge - 0.5, height),
+                clamp_ceil_u32(bottom_edge - 0.5, height),
                 left,
                 right_edge,
                 top_edge,
@@ -1998,7 +2068,7 @@ fn uniform_opaque(v0: &Node, v1: &Node, v2: &Node, area: f64) -> Option<Color> {
     if area * 1_048_576. < (x_span + 1.) * (y_span + 1.) {
         return None;
     }
-    Some(core::array::from_fn(|i| (v0.color[i] * 255.).round() as u8))
+    Some(core::array::from_fn(|i| (v0.color[i] * 255. + 0.5) as u8))
 }
 
 #[inline]
@@ -2014,7 +2084,7 @@ fn uniform_color(
     if area * 4096. < span_prod {
         return None;
     }
-    let color = core::array::from_fn(|i| (tri[0].color[i] * 255.).round() as u8);
+    let color = core::array::from_fn(|i| (tri[0].color[i] * 255. + 0.5) as u8);
     (core::array::from_fn(|i| f32::from(color[i]) / 255.) == tri[0].color).then_some(color)
 }
 
@@ -2178,11 +2248,11 @@ mod tests {
         for channel in 0..3 {
             let dst = f64::from(expected[index + channel]) / 255.;
             let blended = (src[channel] * alpha + dst * rest).clamp(0., 1.);
-            expected[index + channel] = (blended * 255.).round() as u8;
+            expected[index + channel] = (blended * 255. + 0.5) as u8;
         }
         let dst_alpha = f64::from(expected[index + 3]) / 255.;
         let blended = (alpha + dst_alpha * rest).clamp(0., 1.);
-        expected[index + 3] = (blended * 255.).round() as u8;
+        expected[index + 3] = (blended * 255. + 0.5) as u8;
     }
 
     fn assert_draw_matches(
