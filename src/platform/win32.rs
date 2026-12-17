@@ -238,6 +238,17 @@ struct MonitorInfo {
 const _: () = assert!(size_of::<MonitorInfo>() == 40);
 
 #[repr(C)]
+struct WindowPlacement {
+    length: u32,
+    flags: u32,
+    show_cmd: u32,
+    min_position: Point,
+    max_position: Point,
+    normal_rect: Rect,
+}
+const _: () = assert!(size_of::<WindowPlacement>() == 44);
+
+#[repr(C)]
 struct PaintStruct {
     hdc: *mut std::ffi::c_void,
     erase: i32,
@@ -311,6 +322,8 @@ unsafe extern "system" {
     fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
     fn IsZoomed(hwnd: Hwnd) -> i32;
     fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> *mut std::ffi::c_void;
+    fn GetWindowPlacement(hwnd: Hwnd, placement: *mut WindowPlacement) -> i32;
+    fn SetWindowPlacement(hwnd: Hwnd, placement: *const WindowPlacement) -> i32;
     fn GetMonitorInfoW(monitor: *mut std::ffi::c_void, info: *mut MonitorInfo) -> i32;
     #[cfg(feature = "input")]
     fn SendMessageW(hwnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> isize;
@@ -654,6 +667,7 @@ struct State {
     fullscreen: Cell<bool>,
     saved_bounds: Cell<[i32; 4]>,
     saved_logical: Cell<[i32; 2]>,
+    saved_show_cmd: Cell<u32>,
     resizing: Cell<bool>,
     activated: Cell<bool>,
     #[cfg(feature = "input")]
@@ -1088,9 +1102,23 @@ impl Connection {
                     right: 0,
                     bottom: 0,
                 };
-                GetWindowRect(self.hwnd, &mut rect);
-                s.saved_bounds
-                    .set([rect.left, rect.top, rect.right, rect.bottom]);
+                // Save the normal restore rectangle and the show
+                // state. A maximized window reports the monitor
+                // rectangle from GetWindowRect, which cannot
+                // restore its maximized state on the way out.
+                let mut placement: WindowPlacement = std::mem::zeroed();
+                placement.length = size_of::<WindowPlacement>() as u32;
+                if GetWindowPlacement(self.hwnd, &mut placement) != 0 {
+                    let normal = placement.normal_rect;
+                    s.saved_bounds
+                        .set([normal.left, normal.top, normal.right, normal.bottom]);
+                    s.saved_show_cmd.set(placement.show_cmd);
+                } else {
+                    GetWindowRect(self.hwnd, &mut rect);
+                    s.saved_bounds
+                        .set([rect.left, rect.top, rect.right, rect.bottom]);
+                    s.saved_show_cmd.set(SW_SHOWNORMAL as u32);
+                }
                 s.saved_logical.set(s.logical.get());
                 let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY);
                 let mut info: MonitorInfo = std::mem::zeroed();
@@ -1115,19 +1143,34 @@ impl Connection {
                 s.style.set(style);
                 SetWindowLongPtrW(self.hwnd, GWL_STYLE, style as isize);
                 let bounds = s.saved_bounds.get();
+                let mut placement: WindowPlacement = std::mem::zeroed();
+                placement.length = size_of::<WindowPlacement>() as u32;
+                placement.show_cmd = s.saved_show_cmd.get();
+                placement.normal_rect = Rect {
+                    left: bounds[0],
+                    top: bounds[1],
+                    right: bounds[2],
+                    bottom: bounds[3],
+                };
+                SetWindowPlacement(self.hwnd, &placement);
                 SetWindowPos(
                     self.hwnd,
                     (-2isize) as Hwnd,
-                    bounds[0],
-                    bounds[1],
-                    bounds[2] - bounds[0],
-                    bounds[3] - bounds[1],
-                    SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
                 );
             }
         }
         s.fullscreen.set(enabled);
         if enabled {
+            self.sync_client();
+        } else if s.saved_show_cmd.get() == SW_SHOWMAXIMIZED as u32 {
+            // The placement restore already maximized the
+            // window under the current frame. Resizing it here
+            // would undo that state.
             self.sync_client();
         } else {
             // Restore the client size from before fullscreen
