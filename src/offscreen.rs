@@ -542,20 +542,20 @@ impl Target<'_> {
                 *pixel = color;
             }
             for row in y_start + 1..y_end {
-                let dst_base = row as usize * self.stride + x_start as usize * 4;
+                let dst_base = row as usize * self.stride + block_start as usize * 4;
                 if ambiguous_count == 0 {
                     self.pixels
                         .copy_within(block_row_start..block_row_end, dst_base);
                     continue;
                 }
                 for (i, &col) in ambiguous[..ambiguous_count].iter().enumerate() {
-                    let at = dst_base + (col - x_start) as usize * 4;
+                    let at = dst_base + (col - block_start) as usize * 4;
                     saved[i] = self.pixels[at..at + 4].try_into().unwrap();
                 }
                 self.pixels
                     .copy_within(block_row_start..block_row_end, dst_base);
                 for (i, &col) in ambiguous[..ambiguous_count].iter().enumerate() {
-                    let at = dst_base + (col - x_start) as usize * 4;
+                    let at = dst_base + (col - block_start) as usize * 4;
                     self.pixels[at..at + 4].copy_from_slice(&saved[i]);
                 }
             }
@@ -4112,6 +4112,30 @@ mod tests {
         let d = vertex(0., 1., black);
         let mut paired = target(3, 1, [0, 0, 0, 0]);
         let mut generic = target(3, 1, [0, 0, 0, 0]);
+        let mut batch = Batch::default();
+        batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
+        paired.draw_batch(&batch);
+        for tri in [[a, b, c], [a, c, d]] {
+            let mut single = Batch::default();
+            single.triangles(&[tri]).unwrap();
+            generic.draw_batch(&single);
+        }
+        assert_eq!(generic.pixels(), paired.pixels());
+    }
+
+    #[test]
+    fn wide_horizontal_gradient_copies_each_block_to_its_own_columns() {
+        // Wider than one 512-column block: every block must land
+        // at its own destination offset in the copied rows.
+        let vertex = |x, y, color| Vertex::new([x, y, 0.], color);
+        let black = [0, 0, 0, 255];
+        let white = [255, 255, 255, 255];
+        let a = vertex(0., 0., black);
+        let b = vertex(1024., 0., white);
+        let c = vertex(1024., 2., white);
+        let d = vertex(0., 2., black);
+        let mut paired = target(1024, 2, [0, 0, 0, 0]);
+        let mut generic = target(1024, 2, [0, 0, 0, 0]);
         let mut batch = Batch::default();
         batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
         paired.draw_batch(&batch);
