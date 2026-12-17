@@ -41,7 +41,7 @@ macro_rules! sync_input_dirty_method {
 }
 
 macro_rules! connection_methods {
-    () => {
+    ($apply:ident) => {
         /// Buffer size in pixels. The renderer draws and presents at this
         /// size. At scale 1 it equals the logical size. A dimension is 0
         /// when the logical size times the scale does not fit, and
@@ -84,6 +84,27 @@ macro_rules! connection_methods {
                 return Err(Error::Disconnected);
             }
             self.state.wake.handle()
+        }
+
+        pub fn set_min_size(&self, size: Option<[u16; 2]>) -> DrawResult {
+            check_bound(size)?;
+            let minimum = size.map_or([0, 0], |size| [i32::from(size[0]), i32::from(size[1])]);
+            self.$apply(minimum, self.state.max_size.get())
+        }
+
+        pub fn set_max_size(&self, size: Option<[u16; 2]>) -> DrawResult {
+            check_bound(size)?;
+            let maximum = size.map_or([0, 0], |size| [i32::from(size[0]), i32::from(size[1])]);
+            self.$apply(self.state.min_size.get(), maximum)
+        }
+
+        #[cfg(test)]
+        pub fn with_window<T>(
+            title: &CStr,
+            size: [u16; 2],
+            use_window: impl FnOnce(&Self) -> DrawResult<T>,
+        ) -> DrawResult<T> {
+            Self::with_window_options(&WindowOptions::new(title, size), use_window)
         }
     };
 }

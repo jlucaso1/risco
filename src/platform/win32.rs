@@ -899,15 +899,6 @@ pub(super) struct Connection {
 }
 
 impl Connection {
-    #[cfg(test)]
-    pub fn with_window<T>(
-        title: &CStr,
-        size: [u16; 2],
-        use_window: impl FnOnce(&Self) -> DrawResult<T>,
-    ) -> DrawResult<T> {
-        Self::with_window_options(&WindowOptions::new(title, size), use_window)
-    }
-
     pub fn with_window_options<T>(
         options: &WindowOptions<'_>,
         use_window: impl FnOnce(&Self) -> DrawResult<T>,
@@ -1041,7 +1032,7 @@ impl Connection {
         }
     }
 
-    connection_methods!();
+    connection_methods!(store_bounds);
 
     pub fn native_handle(&self) -> NativeHandle<'_> {
         NativeHandle::Win32 {
@@ -1280,18 +1271,6 @@ impl Connection {
             self.state.dirty.set(true);
         }
         Ok(())
-    }
-
-    pub fn set_min_size(&self, size: Option<[u16; 2]>) -> DrawResult {
-        check_bound(size)?;
-        let minimum = size.map_or([0, 0], |size| [i32::from(size[0]), i32::from(size[1])]);
-        self.store_bounds(minimum, self.state.max_size.get())
-    }
-
-    pub fn set_max_size(&self, size: Option<[u16; 2]>) -> DrawResult {
-        check_bound(size)?;
-        let maximum = size.map_or([0, 0], |size| [i32::from(size[0]), i32::from(size[1])]);
-        self.store_bounds(self.state.min_size.get(), maximum)
     }
 
     pub fn set_resizable(&self, resizable: bool) -> DrawResult {
