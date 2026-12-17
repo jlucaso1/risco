@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use super::try_vec_filled;
 use super::{DrawResult, Error, MAX_ATLAS_DIMENSION, SUBPIXEL_SCALE, reserve_exact};
 use std::{
     ffi::CString,
@@ -232,9 +234,7 @@ impl Face {
             let mut file = std::fs::File::open(path).map_err(|_| Error::InvalidFont)?;
             let len = file.metadata().map_err(|_| Error::InvalidFont)?.len();
             let len = c_long::try_from(len).map_err(|_| Error::InvalidFont)?;
-            let mut data = Vec::new();
-            reserve_exact(&mut data, len as usize)?;
-            data.resize(len as usize, 0);
+            let mut data = try_vec_filled(len as usize, 0)?;
             file.read_exact(&mut data).map_err(|_| Error::InvalidFont)?;
             // SAFETY: The live library and boxed face share a lifetime. Moving
             // the Vec into the guard leaves its allocation at a stable address.

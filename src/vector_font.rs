@@ -1,6 +1,9 @@
 #![deny(missing_docs)]
 
-use crate::{DrawResult, Error, Rect, Size, Texture, TexturedBatch, reserve_exact};
+use crate::{
+    DrawResult, Error, Rect, Size, Texture, TexturedBatch, reserve_exact, try_vec_filled,
+    try_vec_from_slice,
+};
 use std::{
     cell::{Cell, OnceCell},
     iter::Peekable,
@@ -205,9 +208,7 @@ impl VectorFont {
         {
             return Err(Error::InvalidFont);
         }
-        let mut chars: Vec<char> = Vec::new();
-        reserve_exact(&mut chars, charset.len())?;
-        chars.extend_from_slice(charset);
+        let mut chars = try_vec_from_slice(charset)?;
         chars.sort_unstable();
         chars.dedup();
         let fallback_index = match fallback {
@@ -260,12 +261,10 @@ impl VectorFont {
         let texels = (atlas_width as usize)
             .checked_mul(atlas_height as usize)
             .ok_or(Error::InvalidFont)?;
-        let mut pixels: Vec<u8> = Vec::new();
-        reserve_exact(&mut pixels, texels)?;
         // Zero from the start. The margin around each glyph stays
         // zero, so filtering at a glyph edge samples no coverage from
         // outside the glyph.
-        pixels.resize(texels, 0);
+        let mut pixels = try_vec_filled(texels, 0)?;
         let mut glyphs: Vec<GlyphRecord> = Vec::new();
         reserve_exact(&mut glyphs, staged.len())?;
         for (glyph, &(cell_x, cell_y)) in staged.iter().zip(positions.iter()) {

@@ -1,6 +1,6 @@
 use crate::{
     Batch, Color, Composition, DrawResult, Error, Layer, Vertex, checked_rgba_bytes,
-    premultiplied_bytes, reserve_exact, straight_bytes,
+    premultiplied_bytes, reserve_exact, straight_bytes, try_vec_filled,
 };
 
 /// A reusable RGBA8 image that draws flat batches on the CPU.
@@ -31,13 +31,6 @@ fn checked_bytes(width: u32, height: u32) -> DrawResult<usize> {
     Ok(bytes)
 }
 
-fn allocate(bytes: usize) -> DrawResult<Vec<u8>> {
-    let mut pixels = Vec::new();
-    reserve_exact(&mut pixels, bytes)?;
-    pixels.resize(bytes, 0);
-    Ok(pixels)
-}
-
 /// `(n + 127) / 255` for `n <= 255 * 255`, the largest blend
 /// numerator, without a division: `(n + 128) * 257 >> 16` matches
 /// the rounded quotient on the whole range, which the tests pin
@@ -65,7 +58,7 @@ impl Offscreen {
     /// [`Error::InvalidSize`]. Sizes whose byte count overflows return
     /// [`Error::CapacityOverflow`] before any allocation is attempted.
     pub fn new(width: u32, height: u32) -> DrawResult<Self> {
-        let pixels = allocate(checked_bytes(width, height)?)?;
+        let pixels = try_vec_filled(checked_bytes(width, height)?, 0)?;
         Ok(Self {
             width,
             height,
