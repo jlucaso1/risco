@@ -357,14 +357,9 @@ pub(crate) fn mint_id(counter: &core::sync::atomic::AtomicU64) -> DrawResult<u64
 #[inline]
 pub(crate) fn grow_if_needed<T>(values: &mut Vec<T>, additional: usize) -> DrawResult {
     if additional > values.capacity() - values.len() {
-        grow_vertices(values, additional)?;
+        grow_vertices_capped(values, additional, u32::MAX as usize)?;
     }
     Ok(())
-}
-
-#[cold]
-fn grow_vertices<T>(vertices: &mut Vec<T>, additional: usize) -> DrawResult {
-    grow_vertices_capped(vertices, additional, u32::MAX as usize)
 }
 
 #[cold]
@@ -469,18 +464,15 @@ impl Batch {
         Ok(())
     }
 
-    #[cold]
+    #[inline]
     fn grow_for(&mut self, additional: usize) -> DrawResult {
         if self.vertex_limit != u32::MAX {
             self.check_vertex_limit(additional)?;
-            if additional > self.vertices.capacity() - self.vertices.len() {
-                let max_capacity = self.vertex_limit as usize;
-                grow_vertices_capped(&mut self.vertices, additional, max_capacity)?;
-            }
-            Ok(())
-        } else {
-            grow_if_needed(&mut self.vertices, additional)
         }
+        if additional > self.vertices.capacity() - self.vertices.len() {
+            grow_vertices_capped(&mut self.vertices, additional, self.vertex_limit as usize)?;
+        }
+        Ok(())
     }
 
     /// Keep the current geometry through frame resets. Appending or
@@ -554,18 +546,6 @@ impl Batch {
 
     #[inline]
     fn append(&mut self, vertices: &[Vertex]) -> DrawResult {
-        if self.vertex_limit != u32::MAX {
-            self.check_vertex_limit(vertices.len())?;
-        }
-        if vertices.len() > self.vertices.capacity() - self.vertices.len() {
-            return self.grow_and_append(vertices);
-        }
-        self.vertices.extend_from_slice(vertices);
-        Ok(())
-    }
-
-    #[cold]
-    fn grow_and_append(&mut self, vertices: &[Vertex]) -> DrawResult {
         self.grow_for(vertices.len())?;
         self.vertices.extend_from_slice(vertices);
         Ok(())
