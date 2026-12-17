@@ -144,95 +144,71 @@ impl Float for f64 {
     }
 }
 
+// Limits are 2^23 for f32 and 2^52 for f64. At those magnitudes
+// every finite value is already an integer, and below them the
+// truncating cast and its back-conversion are both exact.
 #[cfg(any(not(feature = "std"), test))]
-fn floor32_soft(x: f32) -> f32 {
-    // At 2^23 every finite f32 is already an integer, and below it
-    // the truncating cast and its back-conversion are both exact.
-    if !x.is_finite() || x == 0. || x.abs() >= 8_388_608. {
-        return x;
-    }
-    let truncated = x as i32 as f32;
-    if x < 0. && truncated != x {
-        truncated - 1.
-    } else {
-        truncated
-    }
+macro_rules! soft_rounding {
+    ($float:ty, $int:ty, $limit:expr, $floor:ident, $ceil:ident, $round:ident) => {
+        fn $floor(x: $float) -> $float {
+            if !x.is_finite() || x == 0. || x.abs() >= $limit {
+                return x;
+            }
+            let truncated = x as $int as $float;
+            if x < 0. && truncated != x {
+                truncated - 1.
+            } else {
+                truncated
+            }
+        }
+        fn $ceil(x: $float) -> $float {
+            if !x.is_finite() || x == 0. || x.abs() >= $limit {
+                return x;
+            }
+            let truncated = x as $int as $float;
+            if x > 0. && truncated != x {
+                truncated + 1.
+            } else if truncated == 0. && x.is_sign_negative() {
+                -0.
+            } else {
+                truncated
+            }
+        }
+        fn $round(x: $float) -> $float {
+            if !x.is_finite() || x == 0. || x.abs() >= $limit {
+                return x;
+            }
+            let truncated = x as $int as $float;
+            let fraction = x - truncated;
+            if fraction.abs() >= 0.5 {
+                truncated + fraction.signum()
+            } else if truncated == 0. && x.is_sign_negative() {
+                -0.
+            } else {
+                truncated
+            }
+        }
+    };
 }
 
 #[cfg(any(not(feature = "std"), test))]
-fn ceil32_soft(x: f32) -> f32 {
-    if !x.is_finite() || x == 0. || x.abs() >= 8_388_608. {
-        return x;
-    }
-    let truncated = x as i32 as f32;
-    if x > 0. && truncated != x {
-        truncated + 1.
-    } else if truncated == 0. && x.is_sign_negative() {
-        -0.
-    } else {
-        truncated
-    }
-}
-
+soft_rounding!(
+    f32,
+    i32,
+    8_388_608.,
+    floor32_soft,
+    ceil32_soft,
+    round32_soft
+);
 #[cfg(any(not(feature = "std"), test))]
-fn round32_soft(x: f32) -> f32 {
-    if !x.is_finite() || x == 0. || x.abs() >= 8_388_608. {
-        return x;
-    }
-    let truncated = x as i32 as f32;
-    let fraction = x - truncated;
-    if fraction.abs() >= 0.5 {
-        truncated + fraction.signum()
-    } else if truncated == 0. && x.is_sign_negative() {
-        -0.
-    } else {
-        truncated
-    }
-}
-
-#[cfg(any(not(feature = "std"), test))]
-fn floor64_soft(x: f64) -> f64 {
-    if !x.is_finite() || x == 0. || x.abs() >= 4_503_599_627_370_496. {
-        return x;
-    }
-    let truncated = x as i64 as f64;
-    if x < 0. && truncated != x {
-        truncated - 1.
-    } else {
-        truncated
-    }
-}
-
-#[cfg(any(not(feature = "std"), test))]
-fn ceil64_soft(x: f64) -> f64 {
-    if !x.is_finite() || x == 0. || x.abs() >= 4_503_599_627_370_496. {
-        return x;
-    }
-    let truncated = x as i64 as f64;
-    if x > 0. && truncated != x {
-        truncated + 1.
-    } else if truncated == 0. && x.is_sign_negative() {
-        -0.
-    } else {
-        truncated
-    }
-}
-
-#[cfg(any(not(feature = "std"), test))]
-fn round64_soft(x: f64) -> f64 {
-    if !x.is_finite() || x == 0. || x.abs() >= 4_503_599_627_370_496. {
-        return x;
-    }
-    let truncated = x as i64 as f64;
-    let fraction = x - truncated;
-    if fraction.abs() >= 0.5 {
-        truncated + fraction.signum()
-    } else if truncated == 0. && x.is_sign_negative() {
-        -0.
-    } else {
-        truncated
-    }
-}
+soft_rounding!(
+    f64,
+    i64,
+    4_503_599_627_370_496.,
+    floor64_soft,
+    ceil64_soft,
+    round64_soft
+);
 
 /// Integer square root of a `u128`, floor of the exact root.
 #[cfg(any(not(feature = "std"), test))]
