@@ -1,6 +1,6 @@
 #[cfg(feature = "input")]
 use super::input::{InputEvent, InputTracker, PointerAxis};
-use super::{Event, capped_wait, check_window, remaining};
+use super::{Event, capped_wait, check_window, pixel_dimension, remaining};
 use crate::{DrawResult, Error};
 #[cfg(feature = "wake")]
 mod wake;
@@ -352,27 +352,10 @@ struct State {
     input: RefCell<InputTracker>,
 }
 
-/// Buffer pixels for one logical dimension, where scale 1.0 is 120.
-/// Positive values round half away from zero, matching the rounding
-/// the fractional scale protocol specifies for toplevel surfaces, and
-/// never round a positive dimension down to zero. Non-positive
-/// dimensions and a zero scale pass through unchanged. A product
-/// beyond `i32::MAX` returns zero instead. Zero is not a usable size,
-/// so the renderer rejects it with `InvalidWindow` before allocating,
-/// rather than presenting a buffer whose size is not the logical size
-/// times the integer scale.
-fn pixel_dimension(logical: i32, scale120: u64) -> i32 {
-    if logical <= 0 || scale120 == 0 {
-        return logical;
-    }
-    let rounded = (logical as u128 * scale120 as u128 + 60) / 120;
-    i32::try_from(rounded).map_or(0, |pixels| pixels.max(1))
-}
-
 fn pixel_size(logical: [i32; 2], scale120: u64) -> [i32; 2] {
     [
-        pixel_dimension(logical[0], scale120),
-        pixel_dimension(logical[1], scale120),
+        pixel_dimension(logical[0], scale120, 120),
+        pixel_dimension(logical[1], scale120, 120),
     ]
 }
 
