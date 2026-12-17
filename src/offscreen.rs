@@ -436,7 +436,11 @@ impl Target<'_> {
             ) {
                 if gradient.0 < gradient.1
                     && gradient.2 < gradient.3
-                    && !self.fill_gradient_rect_span(gradient)
+                    && !self.fill_gradient_rect_span(
+                        gradient,
+                        &triangles[index],
+                        &triangles[index + 1],
+                    )
                 {
                     self.draw_triangle_z::<IGNORE_Z>(&triangles[index]);
                     self.draw_triangle_z::<IGNORE_Z>(&triangles[index + 1]);
@@ -483,9 +487,14 @@ impl Target<'_> {
     /// returns false before any row is copied, and the caller
     /// redraws both triangles, which repaint every span pixel
     /// because the fill is opaque.
-    fn fill_gradient_rect_span(&mut self, gradient: GradientRect) -> bool {
+    fn fill_gradient_rect_span(
+        &mut self,
+        gradient: GradientRect,
+        first: &[Vertex; 3],
+        second: &[Vertex; 3],
+    ) -> bool {
         if gradient.8 {
-            return self.fill_gradient_columns(gradient);
+            return self.fill_gradient_columns(gradient, first, second);
         }
         let (x_start, x_end, y_start, y_end, left, right, left_color, right_color, _) = gradient;
         let from: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(left_color[i]) / 255.));
@@ -519,26 +528,43 @@ impl Target<'_> {
 
     /// Fill an opaque vertical gradient rect one row at a time.
     /// Both triangles interpolate the same affine field along y,
-    /// so each row holds one source color. The guard mirrors
-    /// `fill_gradient_rect_span`: a row channel within `1e-5` of
-    /// a half-byte boundary returns false before that row is
-    /// written, and the caller redraws both triangles, which
-    /// repaint every span pixel because the fill is opaque.
-    fn fill_gradient_columns(&mut self, gradient: GradientRect) -> bool {
+    /// so each row holds one source color. A row with a channel
+    /// within `1e-5` of a half-byte boundary is ambiguous: the
+    /// general path's interpolated alpha and weight rounding can
+    /// land on either side of the boundary, so the row keeps its
+    /// original destination pixels here and is blended by the
+    /// general arithmetic below instead.
+    fn fill_gradient_columns(
+        &mut self,
+        gradient: GradientRect,
+        first: &[Vertex; 3],
+        second: &[Vertex; 3],
+    ) -> bool {
         let (x_start, x_end, y_start, y_end, top, bottom, top_color, bottom_color, _) = gradient;
         let from: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(top_color[i]) / 255.));
         let to: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(bottom_color[i]) / 255.));
         let span = bottom - top;
+        let mut ambiguous = [0u32; 64];
+        let mut ambiguous_count = 0usize;
         for row in y_start..y_end {
             let py = f64::from(row) + 0.5;
             let t = (py - top) / span;
             let mut color = [0u8; 4];
+            let mut row_ambiguous = false;
             for channel in 0..3 {
                 let value = (from[channel] + t * (to[channel] - from[channel])) * 255.;
                 if (value - value.floor() - 0.5).abs() < 1e-5 {
-                    return false;
+                    row_ambiguous = true;
                 }
                 color[channel] = value.round() as u8;
+            }
+            if row_ambiguous {
+                if ambiguous_count == ambiguous.len() {
+                    return false;
+                }
+                ambiguous[ambiguous_count] = row;
+                ambiguous_count += 1;
+                continue;
             }
             color[3] = 255;
             self.fill_stored_span(
@@ -548,6 +574,30 @@ impl Target<'_> {
                 row as usize + 1,
                 color,
             );
+        }
+        if ambiguous_count > 0 {
+            let tris = [ordered_nodes(first), ordered_nodes(second)];
+            for &row in &ambiguous[..ambiguous_count] {
+                let py = f64::from(row) + 0.5;
+                for x in x_start..x_end {
+                    let px = f64::from(x) + 0.5;
+                    let mut picked = None;
+                    for (nodes, top_left, area) in &tris {
+                        if let Some(w) =
+                            covered_weights(&nodes[0], &nodes[1], &nodes[2], top_left, px, py)
+                        {
+                            picked = Some((nodes, w, *area));
+                            break;
+                        }
+                    }
+                    let Some((nodes, weights, area)) = picked else {
+                        continue;
+                    };
+                    let index = row as usize * self.stride + x as usize * 4;
+                    let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
+                    blend_gradient_pixel(pixel, weights, area, [&nodes[0], &nodes[1], &nodes[2]]);
+                }
+            }
         }
         true
     }
@@ -791,47 +841,29 @@ impl Target<'_> {
         let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
         for y in y_start..y_end {
             let py = f64::from(y) + 0.5;
-            for x in span.x_start..span.x_end {
-                let px = f64::from(x) + 0.5;
+            let row_start = y as usize * self.stride + span.x_start as usize * 4;
+            let row_end = row_start + (span.x_end - span.x_start) as usize * 4;
+            for (offset, pixel) in self.pixels[row_start..row_end]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let px = f64::from(span.x_start + offset as u32) + 0.5;
                 let Some(weights) = covered_weights(v0, v1, v2, &span.top_left, px, py) else {
                     continue;
                 };
-                let index = y as usize * self.stride + x as usize * 4;
                 if let Some(color) = span.uniform {
-                    self.pixels[index..index + 4].copy_from_slice(&color);
+                    *pixel = color;
                     continue;
                 }
                 if let Some(fg) = span.uniform_color {
-                    self.blend_uniform_color_at(index, fg);
+                    blend_over_stored(pixel, fg);
                     continue;
                 }
-                self.blend_gradient_at(index, weights, span.area, [v0, v1, v2]);
+                blend_gradient_pixel(pixel, weights, span.area, [v0, v1, v2]);
             }
         }
-    }
-
-    #[inline]
-    fn blend_uniform_color_at(&mut self, index: usize, fg: Color) {
-        let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
-        blend_over_stored(pixel, fg);
-    }
-
-    #[inline]
-    fn blend_gradient_at(&mut self, index: usize, weights: [f64; 3], area: f64, nodes: [&Node; 3]) {
-        let src = src_from_weights(weights, area, nodes);
-        let alpha = src[3];
-        let rest = 1. - alpha;
-        // Stored destination bytes are premultiplied. Source color
-        // scales by its own alpha before the over step, and result
-        // alpha accumulates instead of scaling.
-        for (channel, &source) in src[..3].iter().enumerate() {
-            let dst = byte_to_f64(self.pixels[index + channel]);
-            let blended = (source * alpha + dst * rest).clamp(0., 1.);
-            self.pixels[index + channel] = (blended * 255.).round() as u8;
-        }
-        let dst_alpha = byte_to_f64(self.pixels[index + 3]);
-        let blended = (alpha + dst_alpha * rest).clamp(0., 1.);
-        self.pixels[index + 3] = (blended * 255.).round() as u8;
     }
 
     #[inline(never)]
@@ -868,18 +900,23 @@ impl Target<'_> {
                     .fill(color);
                 continue;
             }
+            let row_start = y as usize * self.stride + start as usize * 4;
+            let row_end = y as usize * self.stride + end as usize * 4;
             if let Some(fg) = span.uniform_color {
-                for x in start..end {
-                    let index = y as usize * self.stride + x as usize * 4;
-                    self.blend_uniform_color_at(index, fg);
+                for pixel in self.pixels[row_start..row_end].as_chunks_mut::<4>().0 {
+                    blend_over_stored(pixel, fg);
                 }
                 continue;
             }
-            for x in start..end {
-                let px = f64::from(x) + 0.5;
+            for (offset, pixel) in self.pixels[row_start..row_end]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let px = f64::from(start + offset as u32) + 0.5;
                 if let Some(weights) = covered_weights(v0, v1, v2, &span.top_left, px, py) {
-                    let index = y as usize * self.stride + x as usize * 4;
-                    self.blend_gradient_at(index, weights, span.area, [v0, v1, v2]);
+                    blend_gradient_pixel(pixel, weights, span.area, [v0, v1, v2]);
                 }
             }
         }
@@ -1096,6 +1133,33 @@ impl Target<'_> {
     }
 }
 
+/// Nodes of one vertex triangle in rasterize winding order with
+/// their top-left flags and doubled area, for exact per-pixel
+/// recomputation outside the rasterizer dispatch.
+fn ordered_nodes(tri: &[Vertex; 3]) -> ([Node; 3], [bool; 3], f64) {
+    let mut nodes = [Node::default(); 3];
+    for (node, vertex) in nodes.iter_mut().zip(tri.iter()) {
+        let [x, y, z] = vertex.position;
+        *node = Node {
+            x: f64::from(x),
+            y: f64::from(y),
+            z: f64::from(z),
+            color: vertex.color.map(|c| f32::from(c) / 255.),
+        };
+    }
+    let area = edge(nodes[0], nodes[1], nodes[2].x, nodes[2].y);
+    if area < 0. {
+        nodes.swap(1, 2);
+    }
+    let area = area.abs();
+    let top_left = [
+        is_top_left(nodes[1], nodes[2]),
+        is_top_left(nodes[2], nodes[0]),
+        is_top_left(nodes[0], nodes[1]),
+    ];
+    (nodes, top_left, area)
+}
+
 #[inline(never)]
 fn direct_at(v0: &Node, v1: &Node, v2: &Node, px: f64, py: f64, area: f64) -> ([f64; 3], [f64; 4]) {
     let w = [
@@ -1104,6 +1168,24 @@ fn direct_at(v0: &Node, v1: &Node, v2: &Node, px: f64, py: f64, area: f64) -> ([
         edge(*v0, *v1, px, py),
     ];
     (w, src_from_weights(w, area, [v0, v1, v2]))
+}
+
+#[inline]
+fn blend_gradient_pixel(pixel: &mut [u8; 4], weights: [f64; 3], area: f64, nodes: [&Node; 3]) {
+    let src = src_from_weights(weights, area, nodes);
+    let alpha = src[3];
+    let rest = 1. - alpha;
+    // Stored destination bytes are premultiplied. Source color
+    // scales by its own alpha before the over step, and result
+    // alpha accumulates instead of scaling.
+    for (channel, &source) in src[..3].iter().enumerate() {
+        let dst = byte_to_f64(pixel[channel]);
+        let blended = (source * alpha + dst * rest).clamp(0., 1.);
+        pixel[channel] = (blended * 255.).round() as u8;
+    }
+    let dst_alpha = byte_to_f64(pixel[3]);
+    let blended = (alpha + dst_alpha * rest).clamp(0., 1.);
+    pixel[3] = (blended * 255.).round() as u8;
 }
 
 #[inline]
@@ -4381,5 +4463,32 @@ mod tests {
             );
             assert_sentinels(&buffer, 2, stride, width, height, 4);
         }
+    }
+
+    #[test]
+    fn vertical_gradient_ambiguous_row_keeps_general_blend_rounding() {
+        // The interpolated alpha at pixel (0, 0) is just under 1,
+        // so the general blend rounds RGB to 42 where the affine
+        // value lands exactly on 42.5. The row must be blended
+        // from its original destination, not prefilled.
+        let vertex = |x, y, color| Vertex::new([x, y, 0.], color);
+        let black = [0, 0, 0, 255];
+        let white = [255, 255, 255, 255];
+        let a = vertex(0., 0., black);
+        let b = vertex(1., 0., black);
+        let c = vertex(1., 3., white);
+        let d = vertex(0., 3., white);
+        let mut paired = target(1, 3, [0, 0, 0, 0]);
+        let mut generic = target(1, 3, [0, 0, 0, 0]);
+        let mut batch = Batch::default();
+        batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
+        paired.draw_batch(&batch);
+        for tri in [[a, b, c], [a, c, d]] {
+            let mut single = Batch::default();
+            single.triangles(&[tri]).unwrap();
+            generic.draw_batch(&single);
+        }
+        assert_eq!(paired.pixel(0, 0), Some([42, 42, 42, 255]));
+        assert_eq!(generic.pixels(), paired.pixels());
     }
 }
