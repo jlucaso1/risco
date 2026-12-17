@@ -1,7 +1,6 @@
-use super::{Gpu, device::Result, ffi as vk};
+use super::{Gpu, device::Result, ffi as vk, memory};
 #[cfg(test)]
 use crate::platform::checks::profile::Phase;
-use std::ptr::null;
 
 pub(super) unsafe fn record(
     cmd: vk::CommandBuffer,
@@ -17,12 +16,7 @@ pub(super) unsafe fn record(
         src_queue_family_index: u32::MAX,
         dst_queue_family_index: u32::MAX,
         image,
-        subresource_range: vk::ImageSubresourceRange {
-            aspect_mask: vk::IMAGE_ASPECT_COLOR_BIT,
-            level_count: 1,
-            layer_count: 1,
-            ..Default::default()
-        },
+        subresource_range: memory::subresource_range(vk::IMAGE_ASPECT_COLOR_BIT),
         ..Default::default()
     };
     let to_present = vk::ImageMemoryBarrier {
@@ -37,44 +31,22 @@ pub(super) unsafe fn record(
         dst_access_mask: vk::ACCESS_HOST_READ_BIT,
         ..Default::default()
     };
-    let region = vk::BufferImageCopy {
-        image_subresource: vk::ImageSubresourceLayers {
-            aspect_mask: vk::IMAGE_ASPECT_COLOR_BIT,
-            layer_count: 1,
-            ..Default::default()
-        },
-        image_extent: vk::Extent3D {
-            width: extent.width,
-            height: extent.height,
-            depth: 1,
-        },
-        ..Default::default()
-    };
+    let region = memory::image_copy(extent.width, extent.height, 0, 0);
     unsafe {
-        vk::cmd_pipeline_barrier(
+        memory::barrier(
             cmd,
             vk::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
             vk::PIPELINE_STAGE_TRANSFER_BIT,
-            0,
-            0,
-            null(),
-            0,
-            null(),
-            1,
-            &to_copy,
+            &[],
+            &[to_copy],
         );
         vk::cmd_copy_image_to_buffer(cmd, image, to_copy.new_layout, out, 1, &region);
-        vk::cmd_pipeline_barrier(
+        memory::barrier(
             cmd,
             vk::PIPELINE_STAGE_TRANSFER_BIT,
             vk::PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT | vk::PIPELINE_STAGE_HOST_BIT,
-            0,
-            1,
-            &host,
-            0,
-            null(),
-            1,
-            &to_present,
+            &[host],
+            &[to_present],
         );
     }
 }

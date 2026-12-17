@@ -59,15 +59,74 @@ pub(super) fn view_with_components(
         format,
         view_type: vk::IMAGE_VIEW_TYPE_2D,
         components,
-        subresource_range: vk::ImageSubresourceRange {
-            aspect_mask: aspect,
-            level_count: 1,
-            layer_count: 1,
-            ..Default::default()
-        },
+        subresource_range: subresource_range(aspect),
         ..Default::default()
     };
     create(|out| unsafe { vk::create_image_view(device, &info, null(), out) })
+}
+
+pub(super) fn subresource_range(aspect: u32) -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange {
+        aspect_mask: aspect,
+        level_count: 1,
+        layer_count: 1,
+        ..Default::default()
+    }
+}
+
+#[cfg(any(feature = "textures", test))]
+pub(super) fn image_copy(width: u32, height: u32, x: i32, y: i32) -> vk::BufferImageCopy {
+    vk::BufferImageCopy {
+        image_subresource: vk::ImageSubresourceLayers {
+            aspect_mask: vk::IMAGE_ASPECT_COLOR_BIT,
+            layer_count: 1,
+            ..Default::default()
+        },
+        image_offset: vk::Offset3D { x, y, z: 0 },
+        image_extent: vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        },
+        ..Default::default()
+    }
+}
+
+/// Record one pipeline barrier with no dependency flags.
+///
+/// # Safety
+/// The caller must be recording into `cmd`, and every barrier in
+/// `memory` and `images` must stay valid for the call.
+#[cfg(any(feature = "textures", test))]
+pub(super) unsafe fn barrier(
+    cmd: vk::CommandBuffer,
+    src_stage: u32,
+    dst_stage: u32,
+    memory: &[vk::MemoryBarrier],
+    images: &[vk::ImageMemoryBarrier],
+) {
+    unsafe {
+        vk::cmd_pipeline_barrier(
+            cmd,
+            src_stage,
+            dst_stage,
+            0,
+            memory.len() as u32,
+            if memory.is_empty() {
+                null()
+            } else {
+                memory.as_ptr()
+            },
+            0,
+            null(),
+            images.len() as u32,
+            if images.is_empty() {
+                null()
+            } else {
+                images.as_ptr()
+            },
+        )
+    }
 }
 
 #[derive(Default)]

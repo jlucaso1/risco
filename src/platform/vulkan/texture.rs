@@ -405,12 +405,7 @@ impl TextureStore {
         }
         let cmd = self.handles.upload_command;
         let fence = self.handles.upload_fence;
-        let subresource = vk::ImageSubresourceRange {
-            aspect_mask: vk::IMAGE_ASPECT_COLOR_BIT,
-            level_count: 1,
-            layer_count: 1,
-            ..Default::default()
-        };
+        let subresource = memory::subresource_range(vk::IMAGE_ASPECT_COLOR_BIT);
         let to_transfer = vk::ImageMemoryBarrier {
             old_layout: if fresh {
                 vk::IMAGE_LAYOUT_UNDEFINED
@@ -433,45 +428,22 @@ impl TextureStore {
             dst_access_mask: vk::ACCESS_SHADER_READ_BIT,
             ..to_transfer
         };
-        let region = vk::BufferImageCopy {
-            buffer_offset: 0,
-            buffer_row_length: 0,
-            buffer_image_height: 0,
-            image_subresource: vk::ImageSubresourceLayers {
-                aspect_mask: vk::IMAGE_ASPECT_COLOR_BIT,
-                layer_count: 1,
-                ..Default::default()
-            },
-            image_offset: vk::Offset3D {
-                x: offset_x,
-                y: offset_y,
-                z: 0,
-            },
-            image_extent: vk::Extent3D {
-                width: rect.width,
-                height: rect.height,
-                depth: 1,
-            },
+        let region = memory::image_copy(rect.width, rect.height, offset_x, offset_y);
+        let src_stage = if fresh {
+            vk::PIPELINE_STAGE_TRANSFER_BIT
+        } else {
+            vk::PIPELINE_STAGE_FRAGMENT_SHADER_BIT
         };
         let recorded = (|| -> Result<()> {
             unsafe {
                 check(vk::reset_command_buffer(cmd, 0))?;
                 check(vk::begin_command_buffer(cmd, &Default::default()))?;
-                vk::cmd_pipeline_barrier(
+                memory::barrier(
                     cmd,
-                    if fresh {
-                        vk::PIPELINE_STAGE_TRANSFER_BIT
-                    } else {
-                        vk::PIPELINE_STAGE_FRAGMENT_SHADER_BIT
-                    },
+                    src_stage,
                     vk::PIPELINE_STAGE_TRANSFER_BIT,
-                    0,
-                    0,
-                    null(),
-                    0,
-                    null(),
-                    1,
-                    &to_transfer,
+                    &[],
+                    &[to_transfer],
                 );
                 vk::cmd_copy_buffer_to_image(
                     cmd,
@@ -481,17 +453,12 @@ impl TextureStore {
                     1,
                     &region,
                 );
-                vk::cmd_pipeline_barrier(
+                memory::barrier(
                     cmd,
                     vk::PIPELINE_STAGE_TRANSFER_BIT,
                     vk::PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                    0,
-                    0,
-                    null(),
-                    0,
-                    null(),
-                    1,
-                    &to_sampled,
+                    &[],
+                    &[to_sampled],
                 );
                 check(vk::end_command_buffer(cmd))?;
                 let submit = vk::SubmitInfo {
