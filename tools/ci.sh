@@ -59,6 +59,7 @@ fi
 "$cargo" fmt --check
 ./tools/shaders.sh --check
 ./tools/shaders-test.sh
+./tools/budget-check-test.sh
 cpu=$(without window vulkan-probe)
 
 check() {
