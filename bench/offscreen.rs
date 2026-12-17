@@ -15,7 +15,7 @@ const PALETTE: [Color; 4] = [
     [255, 134, 120, 255],
 ];
 const CLEAR: Color = [9, 16, 33, 255];
-const MODES: [&str; 12] = [
+const MODES: [&str; 14] = [
     "many",
     "visible",
     "tiny",
@@ -28,6 +28,8 @@ const MODES: [&str; 12] = [
     "clipped-direct",
     "dots",
     "dots-direct",
+    "gradient",
+    "circles",
 ];
 const SIZES: [(u32, u32); 5] = [(64, 48), (48, 64), (1, 1), (64, 48), (8, 8)];
 
@@ -150,8 +152,69 @@ fn workload(base: &str, direct: bool) -> DrawResult<Draw> {
     if direct {
         Ok(Draw::Rects(deck(base)))
     } else {
-        batch_from_rects(&deck(base)).map(Draw::Batch)
+        match base {
+            "gradient" => gradient_batch().map(Draw::Batch),
+            "circles" => circles_batch().map(Draw::Batch),
+            _ => batch_from_rects(&deck(base)).map(Draw::Batch),
+        }
     }
+}
+
+/// Eight full-width bands, each a three-stop horizontal gradient
+/// drawn as two vertex-colored quads. Vertices follow the order
+/// `Batch::rect` emits so the rect-span path sees the same pairs.
+fn gradient_batch() -> DrawResult<Batch> {
+    const STOPS: [(Color, Color, Color); 8] = [
+        ([9, 16, 33, 255], [37, 168, 229, 255], [9, 16, 33, 255]),
+        ([38, 54, 78, 255], [255, 193, 109, 255], [38, 54, 78, 255]),
+        ([9, 16, 33, 255], [255, 134, 120, 255], [37, 168, 229, 255]),
+        ([255, 193, 109, 255], [38, 54, 78, 255], [9, 16, 33, 255]),
+        ([37, 168, 229, 255], [9, 16, 33, 255], [255, 134, 120, 255]),
+        ([9, 16, 33, 255], [38, 54, 78, 255], [255, 193, 109, 255]),
+        ([255, 134, 120, 255], [37, 168, 229, 255], [9, 16, 33, 255]),
+        ([38, 54, 78, 255], [9, 16, 33, 255], [255, 193, 109, 255]),
+    ];
+    let vertex = |x, y, color| Vertex::new([x, y, 0.], color);
+    let mut batch = Batch::default();
+    batch.reserve_triangles(32)?;
+    for (band, &(left, mid, right)) in STOPS.iter().enumerate() {
+        let y = (band * 65) as f32;
+        let bottom = y + 65.;
+        for (x0, x1, c0, c1) in [(0., 400., left, mid), (400., 800., mid, right)] {
+            let a = vertex(x0, y, c0);
+            let b = vertex(x1, y, c1);
+            let c = vertex(x1, bottom, c1);
+            let d = vertex(x0, bottom, c0);
+            batch.triangle([a, b, c])?;
+            batch.triangle([a, c, d])?;
+        }
+    }
+    Ok(batch)
+}
+
+/// A 32 by 32 grid of radius 6 circles, each a 24-segment fan in
+/// one opaque color. This is the small-triangle end of the
+/// rasterizer, where per-triangle setup dominates per-pixel work.
+fn circles_batch() -> DrawResult<Batch> {
+    let vertex = |x, y, color| Vertex::new([x, y, 0.], color);
+    let mut batch = Batch::default();
+    batch.reserve_triangles(32 * 32 * 24)?;
+    for row in 0..32 {
+        for col in 0..32 {
+            let cx = 12.5 + col as f32 * 25.;
+            let cy = 8.125 + row as f32 * 16.25;
+            let color = PALETTE[(col + row) % PALETTE.len()];
+            let center = vertex(cx, cy, color);
+            let rim = |i: usize| {
+                let angle = (i as f64 * core::f64::consts::TAU / 24.) as f32;
+                vertex(cx + 6. * angle.cos(), cy + 6. * angle.sin(), color)
+            };
+            for i in 0..24 {
+                batch.triangle([center, rim(i), rim(i + 1)])?;
+            }
+        }
+    }
+    Ok(batch)
 }
 
 fn target_size(base: &str) -> (u32, u32) {
