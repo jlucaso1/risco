@@ -102,6 +102,7 @@ const WS_POPUP: u32 = 0x8000_0000;
 const GWL_STYLE: i32 = -16;
 const GWLP_USERDATA: i32 = -21;
 const CW_USEDEFAULT: i32 = i32::MIN;
+const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
@@ -652,6 +653,7 @@ struct State {
     max_size: Cell<[i32; 2]>,
     fullscreen: Cell<bool>,
     saved_bounds: Cell<[i32; 4]>,
+    saved_logical: Cell<[i32; 2]>,
     resizing: Cell<bool>,
     activated: Cell<bool>,
     #[cfg(feature = "input")]
@@ -1048,6 +1050,11 @@ impl Connection {
         }
         let style = style_for(self.state.decorations.get(), self.state.resizable.get());
         self.state.style.set(style);
+        // Save the client size before the frame change. Without
+        // SWP_NOSIZE the zero size below would shrink the window
+        // to its minimum tracking size and the synchronous size
+        // message would overwrite the logical size being kept.
+        let logical = self.state.logical.get();
         // SAFETY: This connection owns the window on this thread.
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWL_STYLE, style as isize);
@@ -1058,10 +1065,10 @@ impl Connection {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
         }
-        self.fit_client(self.state.logical.get());
+        self.fit_client(logical);
     }
 
     /// Swap between the stored normal placement and a frameless
@@ -1084,6 +1091,7 @@ impl Connection {
                 GetWindowRect(self.hwnd, &mut rect);
                 s.saved_bounds
                     .set([rect.left, rect.top, rect.right, rect.bottom]);
+                s.saved_logical.set(s.logical.get());
                 let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY);
                 let mut info: MonitorInfo = std::mem::zeroed();
                 info.cb_size = size_of::<MonitorInfo>() as u32;
@@ -1101,7 +1109,11 @@ impl Connection {
                     );
                 }
             } else {
-                SetWindowLongPtrW(self.hwnd, GWL_STYLE, s.style.get() as isize);
+                // Choices made while fullscreen apply now. The
+                // cached normal style would be the stale one.
+                let style = style_for(s.decorations.get(), s.resizable.get());
+                s.style.set(style);
+                SetWindowLongPtrW(self.hwnd, GWL_STYLE, style as isize);
                 let bounds = s.saved_bounds.get();
                 SetWindowPos(
                     self.hwnd,
@@ -1115,7 +1127,18 @@ impl Connection {
             }
         }
         s.fullscreen.set(enabled);
-        self.sync_client();
+        if enabled {
+            self.sync_client();
+        } else {
+            // Restore the client size from before fullscreen
+            // under the frame that is in effect now.
+            let logical = s.saved_logical.get();
+            if logical[0] > 0 && logical[1] > 0 {
+                self.fit_client(logical);
+            } else {
+                self.sync_client();
+            }
+        }
         s.dirty.set(true);
     }
 
@@ -1693,7 +1716,10 @@ unsafe extern "system" fn window_proc(
             }
             WM_ACTIVATE => {
                 state.activated.set(w_param != 0);
-                0
+                // The default procedure assigns keyboard focus
+                // to an activated window. Returning without it
+                // would leave this window without focus input.
+                DefWindowProcW(hwnd, msg, w_param, l_param)
             }
             WM_ENTERSIZEMOVE => {
                 state.resizing.set(true);

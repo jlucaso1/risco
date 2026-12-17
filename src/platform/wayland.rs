@@ -1100,6 +1100,13 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
                 }
                 let code = (*args.add(2)).uint;
                 let action = (*args.add(3)).uint;
+                // A fresh press is a user action a move, resize
+                // or window menu request can answer. Its serial
+                // replaces the focus-entry and pointer serials.
+                #[cfg(feature = "input")]
+                if action == 1 {
+                    s.drag_serial.set((*args).uint);
+                }
                 if action == 1 {
                     match code {
                         1 => s.escape_pressed(),
@@ -3467,6 +3474,23 @@ mod tests {
             Some(Decorations::ServerSide),
             "unknown modes are ignored"
         );
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn keyboard_press_stores_the_drag_serial() {
+        let s = State::default();
+        let keyboard = focused_keyboard(&s);
+        assert_eq!(s.drag_serial.get(), 0);
+        let press = [uint(55), uint(0), uint(30), uint(1)];
+        // SAFETY: This mirrors wl_keyboard.key press. The event
+        // carries no surface argument, so focus is set up first.
+        unsafe { send(&s, keyboard, 3, &press) };
+        assert_eq!(s.drag_serial.get(), 55);
+        let release = [uint(66), uint(0), uint(30), uint(0)];
+        // SAFETY: This mirrors wl_keyboard.key release.
+        unsafe { send(&s, keyboard, 3, &release) };
+        assert_eq!(s.drag_serial.get(), 55, "releases do not replace it");
     }
 
     #[cfg(feature = "input")]

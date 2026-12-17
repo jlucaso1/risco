@@ -177,7 +177,7 @@ pub enum Decorations {
 /// logical units, like the size the plain `run` and `with_window`
 /// calls always took.
 pub struct WindowOptions<'a> {
-    /// Window title. The same checks as [`check_window`] apply.
+    /// Window title. The creation title checks apply.
     pub title: &'a CStr,
     /// Application identifier for grouping and icon lookup. On
     /// Wayland this should match the basename of the application's
