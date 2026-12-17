@@ -120,6 +120,18 @@ case $mode in
             echo "history already records $commit"
             exit 0
         fi
+        # A late rerun of an older merge that never recorded must not
+        # become the drift endpoint after a newer commit was
+        # recorded. Skip commits that are ancestors of the latest
+        # recorded commit. Unrelated or unknown ancestry, such as
+        # after a force push, falls through and appends as before.
+        if [[ -s $history ]]; then
+            last_commit=$(tail -1 "$history" | jq -r .commit)
+            if [[ -n $last_commit ]] && git -C "$root" merge-base --is-ancestor "$commit" "$last_commit" 2>/dev/null; then
+                echo "history records a newer commit ($last_commit); skipping older $commit"
+                exit 0
+            fi
+        fi
         mkdir -p "$(dirname "$history")"
         metrics_json=$(jq .candidate "$measurements" | flatten_side)
         jq -cn \

@@ -207,6 +207,19 @@ jq -e '.color == "red"' <<<"$badge" >/dev/null ||
     bad "replayed older commit changed the drift badge: $badge"
 ok "replaying an older commit keeps the latest drift verdict"
 
+# A late workflow for an older merge that never recorded must not
+# become the drift endpoint after a newer commit was recorded.
+older=$(git -C "$root" rev-parse HEAD~1)
+newer=$(git -C "$root" rev-parse HEAD)
+jq --arg c "$newer" '.candidate_commit = $c' "$scratch/drift11.json" >"$scratch/newer.json"
+jq --arg c "$older" '.candidate_commit = $c' "$scratch/equal.json" >"$scratch/older.json"
+late_history="$scratch/late-history.jsonl"
+"$root/tools/budget-history.sh" append "$scratch/newer.json" "$late_history" >/dev/null
+"$root/tools/budget-history.sh" append "$scratch/older.json" "$late_history" >/dev/null
+[[ $(wc -l <"$late_history" | tr -d ' ') == 1 ]] ||
+    bad "append accepted an older ancestor after a newer commit"
+ok "append skips an older ancestor of the latest recorded commit"
+
 "$root/tools/budget-history.sh" render-md "$history" "$scratch/history.md" >/dev/null
 grep -q 'Budget history' "$scratch/history.md" || bad "rendered history missing title"
 grep -q 'cand00000' "$scratch/history.md" || bad "rendered history missing commit"
