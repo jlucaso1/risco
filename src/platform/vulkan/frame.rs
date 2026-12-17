@@ -302,6 +302,54 @@ fn first_flat_covers<const N: usize>(
     }
 }
 
+/// Whether an opaque backdrop whose prefix paints the whole
+/// framebuffer makes the color clear invisible. Every drawing layer
+/// before it must also be proven opaque, so each of its fragments
+/// either writes the source color unchanged or fails a depth test
+/// against a fragment that did: a pixel no earlier draw touched
+/// still holds the cleared far depth, where the backdrop passes,
+/// and a pixel an earlier draw touched already holds its color.
+/// Textured draws never qualify because texel alpha is unknown, and
+/// the depth clear stays in every plan this returns true for.
+fn backdrop_covers<const N: usize>(
+    scene: &Composition<'_, N>,
+    opaque: &[bool; N],
+    draws: &[bool; N],
+    extent: vk::Extent2D,
+) -> bool {
+    for i in 0..N {
+        if !draws[i] {
+            continue;
+        }
+        if let Layer::Backdrop(batch) = scene.layers[i] {
+            if !opaque[i] {
+                return false;
+            }
+            if prefix_covers(batch.vertices(), extent) {
+                return true;
+            }
+            continue;
+        }
+        match scene.layers[i] {
+            Layer::Empty | Layer::Flat(_) | Layer::World(_) => {
+                if !opaque[i] {
+                    return false;
+                }
+            }
+            #[cfg(feature = "mesh3d")]
+            Layer::WorldView(_, _) | Layer::IndexedWorld(..) => {
+                if !opaque[i] {
+                    return false;
+                }
+            }
+            #[cfg(feature = "textures")]
+            Layer::TexturedFlat(_) | Layer::TexturedWorld(_) => return false,
+            Layer::Backdrop(_) => unreachable!(),
+        }
+    }
+    false
+}
+
 #[derive(Default)]
 struct Upload {
     id: Option<NonZeroUsize>,
@@ -1063,7 +1111,8 @@ impl<const N: usize> Frame<N> {
         }
         let opaque = std::array::from_fn(|i| layer_opaque(&scene.layers[i], &mut self.opacity[i]));
         let clear_plan = ClearPlan {
-            color: !first_flat_covers(scene, &opaque, &draws, extent),
+            color: !(first_flat_covers(scene, &opaque, &draws, extent)
+                || backdrop_covers(scene, &opaque, &draws, extent)),
             depth: needs_depth(&space, &draws),
         };
         let key = DrawKey {
@@ -1496,6 +1545,81 @@ mod tests {
             &world_first,
             &[true, true],
             &[true, true],
+            extent
+        ));
+    }
+
+    #[test]
+    fn opaque_backdrop_prefix_covers() {
+        let extent = vk::Extent2D {
+            width: 800,
+            height: 600,
+        };
+        let mut world = Batch::default();
+        world
+            .triangle([
+                Vertex::new([-1., -1., 0.], [0, 200, 0, 255]),
+                Vertex::new([1., -1., 0.], [0, 200, 0, 255]),
+                Vertex::new([0., 1., 0.], [0, 200, 0, 255]),
+            ])
+            .unwrap();
+        let mut sky = Batch::default();
+        sky.rect(0., 0., 800., 300., [52, 56, 129, 255]).unwrap();
+        sky.rect(0., 300., 800., 300., [255, 204, 137, 255])
+            .unwrap();
+        let mut gapped = Batch::default();
+        gapped.rect(0., 0., 800., 300., [52, 56, 129, 255]).unwrap();
+        gapped
+            .rect(0., 301., 800., 299., [255, 204, 137, 255])
+            .unwrap();
+        let scene = |gapped_sky: bool| Composition {
+            clear: [0, 0, 255, 255],
+            camera: crate::Camera::default(),
+            layers: [
+                Layer::World(&world),
+                Layer::Backdrop(if gapped_sky { &gapped } else { &sky }),
+                Layer::Empty,
+            ],
+        };
+        assert!(backdrop_covers(
+            &scene(false),
+            &[true, true, false],
+            &[true, true, false],
+            extent
+        ));
+        assert!(!backdrop_covers(
+            &scene(false),
+            &[false, true, false],
+            &[true, true, false],
+            extent
+        ));
+        assert!(!backdrop_covers(
+            &scene(false),
+            &[true, false, false],
+            &[true, true, false],
+            extent
+        ));
+        assert!(!backdrop_covers(
+            &scene(true),
+            &[true, true, false],
+            &[true, true, false],
+            extent
+        ));
+        let flat_first = Composition {
+            clear: [0, 0, 255, 255],
+            camera: crate::Camera::default(),
+            layers: [Layer::Flat(&world), Layer::Backdrop(&sky), Layer::Empty],
+        };
+        assert!(backdrop_covers(
+            &flat_first,
+            &[true, true, false],
+            &[true, true, false],
+            extent
+        ));
+        assert!(!backdrop_covers(
+            &flat_first,
+            &[false, true, false],
+            &[true, true, false],
             extent
         ));
     }

@@ -147,7 +147,7 @@ impl Rings {
     }
 }
 
-fn sky(batch: &mut Batch, [w, h]: [f32; 2], yaw: f32, pitch: f32) -> DrawResult {
+fn sky(batch: &mut Batch, [w, h]: [f32; 2], _yaw: f32, pitch: f32) -> DrawResult {
     batch.clear();
     let horizon = (0.5 - pitch.tan()) * h;
     let gradient = |y, color| {
@@ -162,6 +162,13 @@ fn sky(batch: &mut Batch, [w, h]: [f32; 2], yaw: f32, pitch: f32) -> DrawResult 
     batch.quad([a, b, d, c])?;
     batch.quad([c, d, f, e])?;
     batch.rect(0., horizon + 0.08 * h, w, h * 2.5, [255, 204, 137, 255])?;
+    batch.retain();
+    Ok(())
+}
+
+fn sky_fx(batch: &mut Batch, [w, h]: [f32; 2], yaw: f32, pitch: f32) -> DrawResult {
+    batch.clear();
+    let horizon = (0.5 - pitch.tan()) * h;
     let angle = yaw + SUN_AZIMUTH;
     if angle.cos() > 0. {
         let center = Point {
@@ -428,6 +435,7 @@ fn scout(b: &mut Batch) -> DrawResult {
 
 pub struct World {
     pub sky: Batch,
+    pub sky_fx: Batch,
     pub land: Mesh,
     pub actors: Batch,
     pub rock: Mesh,
@@ -456,6 +464,7 @@ impl World {
         let rings = Rings::new();
         Ok(Self {
             sky: Batch::default(),
+            sky_fx: Batch::default(),
             land: indexed(&landscape(&rings)?)?,
             actors,
             rock: model(pillar)?,
@@ -481,6 +490,7 @@ impl World {
         let key = [w, h, cam.yaw, cam.pitch];
         if self.sky_key != key {
             sky(&mut self.sky, [w, h], cam.yaw, cam.pitch)?;
+            sky_fx(&mut self.sky_fx, [w, h], cam.yaw, cam.pitch)?;
             self.sky_key = key;
         }
         let rings = &self.rings;
