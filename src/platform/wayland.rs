@@ -745,30 +745,21 @@ impl State {
         self.set_scale120(factor as u64 * 120).then_some(factor)
     }
 
-    fn output_enter(&self, proxy: Ptr) -> Option<i32> {
+    fn output_crossing(&self, proxy: Ptr, entering: bool) -> Option<i32> {
         if !self.output_fallback.get() {
             return None;
         }
         let effective = {
             let idx = self.output_index(proxy)?;
             let mut outputs = self.outputs.borrow_mut();
-            outputs.enter(idx);
+            if entering {
+                outputs.enter(idx);
+            } else {
+                outputs.leave(idx);
+            }
             outputs.effective_scale()?
         };
         self.apply_output_scale(effective)
-    }
-
-    fn output_leave(&self, proxy: Ptr) -> Option<i32> {
-        if !self.output_fallback.get() {
-            return None;
-        }
-        let effective = {
-            let idx = self.output_index(proxy)?;
-            let mut outputs = self.outputs.borrow_mut();
-            outputs.leave(idx);
-            outputs.effective_scale()
-        };
-        effective.and_then(|factor| self.apply_output_scale(factor))
     }
 
     fn output_scale_changed(&self, idx: usize, factor: i32) -> Option<i32> {
@@ -1327,11 +1318,11 @@ unsafe extern "C" fn event(
             // output fallback. Since version 6 the preferred scale
             // arrives at opcode 2 instead.
             if op == 0 {
-                if let Some(factor) = s.output_enter((*args).object) {
+                if let Some(factor) = s.output_crossing((*args).object, true) {
                     marshal_buffer_scale(s, factor);
                 }
             } else if op == 1 {
-                if let Some(factor) = s.output_leave((*args).object) {
+                if let Some(factor) = s.output_crossing((*args).object, false) {
                     marshal_buffer_scale(s, factor);
                 }
             } else if op == 2
@@ -2333,6 +2324,18 @@ mod tests {
     }
 
     #[cfg(feature = "input")]
+    fn keyboard_enter(s: &State, keyboard: Ptr, surface: Ptr, codes: &[u32]) {
+        let mut array = WlArray {
+            size: codes.len() * 4,
+            alloc: codes.len() * 4,
+            data: codes.as_ptr().cast(),
+        };
+        let enter = [uint(0), object(surface), wl_array(&mut array)];
+        // SAFETY: This mirrors wl_keyboard.enter with the given held-key array.
+        unsafe { send(s, keyboard, 1, &enter) };
+    }
+
+    #[cfg(feature = "input")]
     fn escape(pressed: bool) -> InputEvent {
         InputEvent::Key {
             key: Key::ESCAPE,
@@ -2464,14 +2467,7 @@ mod tests {
             s.surface.set(surface);
             s.input.borrow_mut().set_close_on_escape(enabled);
             let codes = [1_u32];
-            let mut array = WlArray {
-                size: codes.len() * 4,
-                alloc: codes.len() * 4,
-                data: codes.as_ptr().cast(),
-            };
-            let enter = [uint(0), object(surface), wl_array(&mut array)];
-            // SAFETY: This mirrors wl_keyboard.enter with Escape held.
-            unsafe { send(&s, keyboard, 1, &enter) };
+            keyboard_enter(&s, keyboard, surface, &codes);
             assert!(!s.close.get(), "enabled={enabled}");
             assert_eq!(
                 queued(&s),
@@ -2674,20 +2670,11 @@ mod tests {
         s.keyboard.set(keyboard);
         s.surface.set(surface);
         let codes = [57_u32, 30];
-        let mut array = WlArray {
-            size: codes.len() * 4,
-            alloc: codes.len() * 4,
-            data: codes.as_ptr().cast(),
-        };
-        let enter = [uint(0), object(surface), wl_array(&mut array)];
-        // SAFETY: This mirrors wl_keyboard.enter with a two-key array.
-        unsafe { send(&s, keyboard, 1, &enter) };
+        keyboard_enter(&s, keyboard, surface, &codes);
         assert!(s.input.borrow().keyboard_focused());
         assert!(s.input.borrow().held_keys().contains(57));
         assert!(s.input.borrow().held_keys().contains(30));
-        let other = [uint(0), object(fake(&s, 24)), wl_array(&mut array)];
-        // SAFETY: This mirrors an enter for a different surface.
-        unsafe { send(&s, keyboard, 1, &other) };
+        keyboard_enter(&s, keyboard, fake(&s, 24), &codes);
         assert_eq!(
             queued(&s),
             [
@@ -2726,15 +2713,7 @@ mod tests {
         s.surface.set(surface);
         s.input.borrow_mut().held_keys_mut().seed(&[42, 30]);
         let codes = [30_u32, 57];
-        let mut array = WlArray {
-            size: codes.len() * 4,
-            alloc: codes.len() * 4,
-            data: codes.as_ptr().cast(),
-        };
-        let enter = [uint(0), object(surface), wl_array(&mut array)];
-        // SAFETY: This mirrors a second wl_keyboard.enter whose array
-        // drops shift, keeps A and adds space.
-        unsafe { send(&s, keyboard, 1, &enter) };
+        keyboard_enter(&s, keyboard, surface, &codes);
         assert_eq!(
             queued(&s),
             [
@@ -2921,14 +2900,7 @@ mod tests {
         s.keyboard.set(keyboard);
         s.surface.set(surface);
         let codes: Vec<u32> = (0..(INPUT_QUEUE_CAPACITY / 2 + 1) as u32).collect();
-        let mut array = WlArray {
-            size: codes.len() * 4,
-            alloc: codes.len() * 4,
-            data: codes.as_ptr().cast(),
-        };
-        let enter = [uint(0), object(surface), wl_array(&mut array)];
-        // SAFETY: This mirrors wl_keyboard.enter with 33 held keys.
-        unsafe { send(&s, keyboard, 1, &enter) };
+        keyboard_enter(&s, keyboard, surface, &codes);
         assert_eq!(queued(&s), [InputEvent::Reset, InputEvent::KeyboardEnter]);
         assert_eq!(s.input.borrow().dropped(), 1);
         assert!(s.input.borrow().keyboard_focused());
@@ -3290,11 +3262,11 @@ mod tests {
         let s = scaled_state();
         let (ia, pa) = bound_output(&s, 11, 2, 8);
         let (ib, pb) = bound_output(&s, 12, 3, 16);
-        assert_eq!(s.output_enter(pa), Some(2));
+        assert_eq!(s.output_crossing(pa, true), Some(2));
         assert_eq!(s.pixels.get(), [400, 200]);
         assert!(s.dirty.get());
         s.dirty.set(false);
-        assert_eq!(s.output_enter(pb), Some(3));
+        assert_eq!(s.output_crossing(pb, true), Some(3));
         assert_eq!(s.pixels.get(), [600, 300]);
         // A scale change on the output under the surface applies. One
         // on another output is only stored.
@@ -3304,13 +3276,13 @@ mod tests {
         assert_eq!(s.pixels.get(), [400, 200]);
         // Leaving falls back to the previous entered output. Leaving
         // the last one keeps the current scale instead of resetting.
-        assert_eq!(s.output_leave(pb), Some(4));
+        assert_eq!(s.output_crossing(pb, false), Some(4));
         assert_eq!(s.pixels.get(), [800, 400]);
         s.dirty.set(false);
-        assert_eq!(s.output_leave(pa), None);
+        assert_eq!(s.output_crossing(pa, false), None);
         assert_eq!(s.pixels.get(), [800, 400]);
         assert!(!s.dirty.get());
-        assert_eq!(s.output_enter(pa), None);
+        assert_eq!(s.output_crossing(pa, true), None);
     }
 
     #[test]
@@ -3318,8 +3290,8 @@ mod tests {
         let s = scaled_state();
         let (_ia, pa) = bound_output(&s, 21, 2, 8);
         let (_ib, pb) = bound_output(&s, 22, 5, 16);
-        assert_eq!(s.output_enter(pa), Some(2));
-        assert_eq!(s.output_enter(pb), Some(5));
+        assert_eq!(s.output_crossing(pa, true), Some(2));
+        assert_eq!(s.output_crossing(pb, true), Some(5));
         assert_eq!(s.remove_output(22), (Some(pb), Some(2)));
         assert_eq!(s.pixels.get(), [400, 200]);
         assert_eq!(s.remove_output(99), (None, None));
@@ -3333,11 +3305,11 @@ mod tests {
         let s = scaled_state();
         let (_ia, pa) = bound_output(&s, 31, 2, 8);
         s.output_fallback.set(false);
-        assert_eq!(s.output_enter(pa), None);
+        assert_eq!(s.output_crossing(pa, true), None);
         assert_eq!(s.scale120.get().0, 120);
         s.output_fallback.set(true);
         s.fractional_active.set(true);
-        assert_eq!(s.output_enter(pa), None);
+        assert_eq!(s.output_crossing(pa, true), None);
         assert_eq!(s.scale120.get().0, 120);
     }
 
@@ -3346,7 +3318,7 @@ mod tests {
         let s = scaled_state();
         s.compositor_version.set(5);
         let (idx, pa) = bound_output(&s, 41, 2, 8);
-        assert_eq!(s.output_enter(pa), Some(2));
+        assert_eq!(s.output_crossing(pa, true), Some(2));
         s.dirty.set(false);
         let args = [int(3)];
         // SAFETY: This mirrors wl_output.scale with factor 3. The
