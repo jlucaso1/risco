@@ -41,67 +41,55 @@ impl Transform3D {
         Ok(transform)
     }
 
-    /// Translation by `offset`.
-    pub const fn translation(offset: [f32; 3]) -> Self {
+    // Assemble columns from the images of the basis vectors, which
+    // are the first three columns, plus the translation column.
+    const fn from_axes(
+        x_axis: [f32; 3],
+        y_axis: [f32; 3],
+        z_axis: [f32; 3],
+        offset: [f32; 3],
+    ) -> Self {
         Self {
             columns: [
-                [1., 0., 0., 0.],
-                [0., 1., 0., 0.],
-                [0., 0., 1., 0.],
+                [x_axis[0], x_axis[1], x_axis[2], 0.],
+                [y_axis[0], y_axis[1], y_axis[2], 0.],
+                [z_axis[0], z_axis[1], z_axis[2], 0.],
                 [offset[0], offset[1], offset[2], 1.],
             ],
         }
     }
 
+    /// Translation by `offset`.
+    pub const fn translation(offset: [f32; 3]) -> Self {
+        Self::from_axes([1., 0., 0.], [0., 1., 0.], [0., 0., 1.], offset)
+    }
+
     /// Axis-aligned scaling by `factors`.
     pub const fn scale(factors: [f32; 3]) -> Self {
-        Self {
-            columns: [
-                [factors[0], 0., 0., 0.],
-                [0., factors[1], 0., 0.],
-                [0., 0., factors[2], 0.],
-                [0., 0., 0., 1.],
-            ],
-        }
+        Self::from_axes(
+            [factors[0], 0., 0.],
+            [0., factors[1], 0.],
+            [0., 0., factors[2]],
+            [0., 0., 0.],
+        )
     }
 
     /// Rotation about the X axis by `radians`.
     pub fn rotation_x(radians: f32) -> Self {
         let (s, c) = radians.sin_cos();
-        Self {
-            columns: [
-                [1., 0., 0., 0.],
-                [0., c, s, 0.],
-                [0., -s, c, 0.],
-                [0., 0., 0., 1.],
-            ],
-        }
+        Self::from_axes([1., 0., 0.], [0., c, s], [0., -s, c], [0., 0., 0.])
     }
 
     /// Rotation about the Y axis by `radians`.
     pub fn rotation_y(radians: f32) -> Self {
         let (s, c) = radians.sin_cos();
-        Self {
-            columns: [
-                [c, 0., -s, 0.],
-                [0., 1., 0., 0.],
-                [s, 0., c, 0.],
-                [0., 0., 0., 1.],
-            ],
-        }
+        Self::from_axes([c, 0., -s], [0., 1., 0.], [s, 0., c], [0., 0., 0.])
     }
 
     /// Rotation about the Z axis by `radians`.
     pub fn rotation_z(radians: f32) -> Self {
         let (s, c) = radians.sin_cos();
-        Self {
-            columns: [
-                [c, s, 0., 0.],
-                [-s, c, 0., 0.],
-                [0., 0., 1., 0.],
-                [0., 0., 0., 1.],
-            ],
-        }
+        Self::from_axes([c, s, 0.], [-s, c, 0.], [0., 0., 1.], [0., 0., 0.])
     }
 
     /// Build the view transform that places `eye` at the origin and
