@@ -6,9 +6,11 @@
 //! below take over. Rounding and `sqrt` are exact: their results
 //! match the inherent methods on every input. `sin_cos`, `acos`,
 //! and `hypot` are polynomial approximations used only in `no_std`
-//! builds. They stay within a few ulp of the inherent methods for
-//! the moderate arguments drawing code passes, which can move a
-//! rotated vertex by less than one f32 ulp after the final cast.
+//! builds. They stay within a few ulp of the inherent methods.
+//! Angle reduction for `sin_cos` uses fixed-point pi/2 above
+//! 2^22, so accuracy holds for every finite f32 angle and for
+//! f64 angles below 2^128. Past that bound, reachable only from
+//! crate-internal f64 calls, `sin_cos` returns NaNs.
 
 /// Operations the core modules call on `f32` and `f64` values.
 #[allow(dead_code)]
@@ -384,7 +386,14 @@ fn sqrt64_soft(x: f64) -> f64 {
 }
 
 // pi/2 in three parts of 32 mantissa bits each, so the product
-// with a reduction count stays exact for counts below 2^21.
+// with a reduction count stays exact for counts below 2^21. The
+// Cody-Waite path below handles arguments under 2^22. Larger
+// arguments use fixed-point reduction with pi/2 and 2/pi scaled
+// by 2^255, which keeps the reduced angle accurate to f64
+// rounding for every |x| below 2^128. That range covers every
+// finite f32 angle, which is all the public builders accept.
+// Internal f64 callers pass only small angles. At or past 2^128
+// the soft path returns NaNs rather than a wrong phase.
 #[cfg(any(not(feature = "std"), test))]
 const PIO2_HI: f64 = f64::from_bits(0x3ff9_21fb_5440_0000);
 #[cfg(any(not(feature = "std"), test))]
@@ -393,14 +402,33 @@ const PIO2_MID: f64 = f64::from_bits(0x3dd0_b461_1a60_0000);
 const PIO2_LO: f64 = f64::from_bits(0x3ba3_198a_2e00_0000);
 #[cfg(any(not(feature = "std"), test))]
 const TWO_OVER_PI: f64 = f64::from_bits(0x3fe4_5f30_6dc9_c883);
+#[cfg(any(not(feature = "std"), test))]
+const PIO2_256: [u64; 4] = [
+    0x020b_bea6_3b13_9b22,
+    0x2902_4e08_8a67_cc74,
+    0xc4c6_628b_80dc_1cd1,
+    0xc90f_daa2_2168_c234,
+];
+#[cfg(any(not(feature = "std"), test))]
+const TWO_OVER_PI_256: [u64; 4] = [
+    0xff28_b1d5_ef5d_e2b0,
+    0x6db1_4acc_9e21_c820,
+    0xfe13_abe8_fa9a_6ee0,
+    0x517c_c1b7_2722_0a94,
+];
+#[cfg(any(not(feature = "std"), test))]
+const PI4_256: [u64; 7] = [
+    0x0105_df53_1d89_cd91,
+    0x9481_2704_4533_e63a,
+    0x6263_3145_c06e_0e68,
+    0x6487_ed51_10b4_611a,
+    0,
+    0,
+    0,
+];
 
 #[cfg(any(not(feature = "std"), test))]
-fn sin_cos64_soft(x: f64) -> (f64, f64) {
-    if !x.is_finite() {
-        return (f64::NAN, f64::NAN);
-    }
-    let count = round64_soft(x * TWO_OVER_PI);
-    let r = ((x - count * PIO2_HI) - count * PIO2_MID) - count * PIO2_LO;
+fn sin_cos_taylor(r: f64) -> (f64, f64) {
     let r2 = r * r;
     let mut sin_poly = -8.22063524662433e-18;
     sin_poly = 2.8114572543455206e-15 + r2 * sin_poly;
@@ -423,16 +451,214 @@ fn sin_cos64_soft(x: f64) -> (f64, f64) {
     cos_poly = 0.041666666666666664 + r2 * cos_poly;
     cos_poly = -0.5 + r2 * cos_poly;
     let cos_r = 1.0 + r2 * cos_poly;
-    let quadrant = count % 4.;
-    let quadrant = if quadrant < 0. {
-        quadrant + 4.
+    (sin_r, cos_r)
+}
+
+#[cfg(any(not(feature = "std"), test))]
+fn sin_cos64_soft(x: f64) -> (f64, f64) {
+    if !x.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    let magnitude = x.abs();
+    if magnitude < 4_194_304. {
+        let count = round64_soft(x * TWO_OVER_PI);
+        let r = ((x - count * PIO2_HI) - count * PIO2_MID) - count * PIO2_LO;
+        let (sin_r, cos_r) = sin_cos_taylor(r);
+        let quadrant = count % 4.;
+        let quadrant = if quadrant < 0. {
+            quadrant + 4.
+        } else {
+            quadrant
+        };
+        return match quadrant {
+            0. => (sin_r, cos_r),
+            1. => (cos_r, -sin_r),
+            2. => (-sin_r, -cos_r),
+            _ => (-cos_r, sin_r),
+        };
+    }
+    let exponent = ((magnitude.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+    if exponent > 127 {
+        return (f64::NAN, f64::NAN);
+    }
+    let (sin_pos, cos_pos) = sin_cos_large(magnitude, exponent);
+    if x < 0. {
+        (-sin_pos, cos_pos)
     } else {
-        quadrant
+        (sin_pos, cos_pos)
+    }
+}
+
+#[cfg(any(not(feature = "std"), test))]
+fn mul53_by_limbs(m: u64, limbs: &[u64; 4]) -> [u64; 5] {
+    let mut out = [0u64; 5];
+    let mut carry: u128 = 0;
+    for (i, limb) in limbs.iter().enumerate() {
+        let cur = u128::from(m) * u128::from(*limb) + carry;
+        out[i] = cur as u64;
+        carry = cur >> 64;
+    }
+    out[4] = carry as u64;
+    out
+}
+
+#[cfg(any(not(feature = "std"), test))]
+fn mul128_by_limbs(q: u128, limbs: &[u64; 4]) -> [u64; 7] {
+    let mut out = [0u64; 7];
+    let words = [q as u64, (q >> 64) as u64];
+    for (j, word) in words.iter().enumerate() {
+        let mut carry: u128 = 0;
+        for (i, limb) in limbs.iter().enumerate() {
+            let cur = u128::from(*word) * u128::from(*limb) + u128::from(out[i + j]) + carry;
+            out[i + j] = cur as u64;
+            carry = cur >> 64;
+        }
+        out[j + 4] = carry as u64;
+    }
+    out
+}
+
+#[cfg(any(not(feature = "std"), test))]
+fn add_half_then_shift(prod: &[u64; 5], shift: u32) -> u128 {
+    let mut p = [0u64; 7];
+    p[..5].copy_from_slice(prod);
+    let half = (shift - 1) as usize;
+    let mut index = half / 64;
+    let mut add = 1u64 << (half % 64);
+    loop {
+        let (value, overflow) = p[index].overflowing_add(add);
+        p[index] = value;
+        if !overflow || index == 6 {
+            break;
+        }
+        add = 1;
+        index += 1;
+    }
+    let word = (shift / 64) as usize;
+    let bits = (shift % 64) as usize;
+    let limb = |i: usize| p.get(i).copied().unwrap_or(0);
+    let low = if bits == 0 {
+        limb(word)
+    } else {
+        (limb(word) >> bits) | (limb(word + 1) << (64 - bits))
     };
-    match quadrant {
-        0. => (sin_r, cos_r),
-        1. => (cos_r, -sin_r),
-        2. => (-sin_r, -cos_r),
+    let high = if bits == 0 {
+        limb(word + 1)
+    } else {
+        (limb(word + 1) >> bits) | (limb(word + 2) << (64 - bits))
+    };
+    (u128::from(high) << 64) | u128::from(low)
+}
+
+#[cfg(any(not(feature = "std"), test))]
+fn cmp_limbs(a: &[u64; 7], b: &[u64; 7]) -> core::cmp::Ordering {
+    for i in (0..7).rev() {
+        match a[i].cmp(&b[i]) {
+            core::cmp::Ordering::Equal => {}
+            ordering => return ordering,
+        }
+    }
+    core::cmp::Ordering::Equal
+}
+
+#[cfg(any(not(feature = "std"), test))]
+fn sub_limbs(a: &[u64; 7], b: &[u64; 7]) -> [u64; 7] {
+    let mut out = [0u64; 7];
+    let mut borrow = 0u64;
+    for i in 0..7 {
+        let (first, borrow_next) = a[i].overflowing_sub(b[i]);
+        let (value, borrow_last) = first.overflowing_sub(borrow);
+        out[i] = value;
+        borrow = u64::from(borrow_next || borrow_last);
+    }
+    out
+}
+
+/// Convert a nonnegative 7-limb magnitude scaled by 2^-255 to f64,
+/// rounding the dropped bits to nearest even.
+#[cfg(any(not(feature = "std"), test))]
+fn limbs_to_f64(mag: &[u64; 7]) -> f64 {
+    let mut top = 6;
+    while top > 0 && mag[top] == 0 {
+        top -= 1;
+    }
+    if mag[top] == 0 {
+        return 0.;
+    }
+    let mut pos = top * 64 + (63 - mag[top].leading_zeros() as usize);
+    let limb = |i: usize| mag.get(i).copied().unwrap_or(0);
+    let mantissa = if pos < 52 {
+        mag[0] << (52 - pos)
+    } else {
+        let shift = pos - 52;
+        let word = shift / 64;
+        let bits = shift % 64;
+        let mut mant = if bits == 0 {
+            limb(word)
+        } else {
+            (limb(word) >> bits) | (limb(word + 1) << (64 - bits))
+        };
+        let half_word = (shift - 1) / 64;
+        let half_bit = (limb(half_word) >> ((shift - 1) % 64)) & 1 == 1;
+        let mut sticky = limb(half_word) & ((1u64 << ((shift - 1) % 64)) - 1) != 0;
+        for low in 0..half_word {
+            sticky |= limb(low) != 0;
+        }
+        if half_bit && (sticky || mant & 1 == 1) {
+            mant += 1;
+            if mant == 1 << 53 {
+                mant >>= 1;
+                pos += 1;
+            }
+        }
+        mant
+    };
+    let biased = (pos as i64 - 255 + 1023) as u64;
+    f64::from_bits((biased << 52) | (mantissa - (1u64 << 52)))
+}
+
+/// Fixed-point reduction for 2^22 <= x < 2^128. `exponent` is the
+/// unbiased binade of `x`, so x = m * 2^(exponent-52) with a
+/// 53-bit mantissa `m`.
+#[cfg(any(not(feature = "std"), test))]
+fn sin_cos_large(x: f64, exponent: i32) -> (f64, f64) {
+    let m = (x.to_bits() & ((1u64 << 52) - 1)) | (1u64 << 52);
+    let product = mul53_by_limbs(m, &TWO_OVER_PI_256);
+    let shift = (307 - exponent) as u32;
+    let mut count = add_half_then_shift(&product, shift);
+
+    let mut scaled = [0u64; 7];
+    let x_shift = (exponent + 203) as usize;
+    let word = x_shift / 64;
+    let bits = x_shift % 64;
+    scaled[word] = m << bits;
+    if bits != 0 {
+        scaled[word + 1] = m >> (64 - bits);
+    }
+
+    let count_times_pi = mul128_by_limbs(count, &PIO2_256);
+    let (mut mag, mut negative) = match cmp_limbs(&scaled, &count_times_pi) {
+        core::cmp::Ordering::Less => (sub_limbs(&count_times_pi, &scaled), true),
+        _ => (sub_limbs(&scaled, &count_times_pi), false),
+    };
+    if cmp_limbs(&mag, &PI4_256) == core::cmp::Ordering::Greater {
+        let pi_half: [u64; 7] = [PIO2_256[0], PIO2_256[1], PIO2_256[2], PIO2_256[3], 0, 0, 0];
+        mag = sub_limbs(&pi_half, &mag);
+        if negative {
+            count -= 1;
+            negative = false;
+        } else {
+            count += 1;
+            negative = true;
+        }
+    }
+    let r_mag = limbs_to_f64(&mag);
+    let r = if negative { -r_mag } else { r_mag };
+    let (sin_r, cos_r) = sin_cos_taylor(r);
+    match count & 3 {
+        0 => (sin_r, cos_r),
+        1 => (cos_r, -sin_r),
+        2 => (-sin_r, -cos_r),
         _ => (-cos_r, sin_r),
     }
 }
@@ -714,5 +940,83 @@ mod tests {
             bits64(f64::INFINITY)
         );
         assert!(hypot64_soft(f64::NAN, 1.).is_nan());
+    }
+
+    #[test]
+    fn trig_large_finite_angles_stay_accurate() {
+        // Every finite f32 angle reaches the soft path widened to
+        // f64 or through the f32 trait method. Reduction must keep
+        // the result at std quality across the whole range, not
+        // just near zero.
+        let mut rng = TestRng::new(0x1a2b_3c4d);
+        for _ in 0..20_000 {
+            let angle = f32::from_bits(rng.next() as u32);
+            if !angle.is_finite() {
+                continue;
+            }
+            let x = f64::from(angle);
+            let (want_s, want_c) = x.sin_cos();
+            let (got_s, got_c) = sin_cos64_soft(x);
+            assert!(
+                ulp64(got_s, want_s) <= 16,
+                "s {x} got {got_s} want {want_s}"
+            );
+            assert!(
+                ulp64(got_c, want_c) <= 16,
+                "c {x} got {got_c} want {want_c}"
+            );
+            let (want_s32, want_c32) = angle.sin_cos();
+            assert!(
+                ulp32(got_s as f32, want_s32) <= 4,
+                "s32 {angle} got {} want {want_s32}",
+                got_s as f32
+            );
+            assert!(
+                ulp32(got_c as f32, want_c32) <= 4,
+                "c32 {angle} got {} want {want_c32}",
+                got_c as f32
+            );
+        }
+        // Random f64 angles with binades in the fixed-point range.
+        for _ in 0..20_000 {
+            let biased = 1023 + 22 + (rng.next() % 106);
+            let bits =
+                (rng.next() & (1u64 << 63)) | (biased << 52) | (rng.next() & ((1u64 << 52) - 1));
+            let x = f64::from_bits(bits);
+            let (want_s, want_c) = x.sin_cos();
+            let (got_s, got_c) = sin_cos64_soft(x);
+            assert!(
+                ulp64(got_s, want_s) <= 16,
+                "s {x} got {got_s} want {want_s}"
+            );
+            assert!(
+                ulp64(got_c, want_c) <= 16,
+                "c {x} got {got_c} want {want_c}"
+            );
+        }
+        for x in [
+            1e20,
+            -1e20,
+            f64::from(f32::MAX),
+            f64::from(-f32::MAX),
+            4_194_304.0,
+            4_194_303.0,
+            -4_194_304.0,
+        ] {
+            let (want_s, want_c) = x.sin_cos();
+            let (got_s, got_c) = sin_cos64_soft(x);
+            assert!(
+                ulp64(got_s, want_s) <= 16 && ulp64(got_c, want_c) <= 16,
+                "x={x} got ({got_s}, {got_c}) want ({want_s}, {want_c})"
+            );
+            assert!(got_s.abs() <= 1. && got_c.abs() <= 1., "x={x}");
+        }
+        // Past the fixed-point range the soft path returns NaNs
+        // instead of a wrong finite answer. No internal caller
+        // passes such angles.
+        for x in [1e300, -1e300, f64::MAX] {
+            let (s, c) = sin_cos64_soft(x);
+            assert!(s.is_nan() && c.is_nan(), "x={x}");
+        }
     }
 }

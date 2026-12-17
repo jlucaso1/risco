@@ -209,7 +209,7 @@ fn main() -> DrawResult {
 
 `SurfaceMut` writes premultiplied RGBA8 bytes, as the section above describes. Convert with `Offscreen::write_straight` before passing pixels to a straight-alpha surface such as a web canvas. `Batch::set_vertex_limit` caps how many vertices a batch may hold, so a caller with a fixed memory budget gets `Error::CapacityOverflow` instead of unbounded growth. The cap is off by default.
 
-Rounding and square root in `no_std` builds match the `std` results exactly. Sine, cosine, arc cosine and hypotenuse are polynomial approximations there and can differ from the `std` results by a few ulp in the ranges drawing code passes. Desktop builds always use the `std` results.
+Rounding and square root in `no_std` builds match the `std` results exactly. Sine, cosine, arc cosine and hypotenuse are polynomial approximations there and can differ from the `std` results by a few ulp. Large angles reduce in fixed point, so accuracy holds for every finite `f32` angle the rotation builders accept. Desktop builds always use the `std` results.
 
 ## Clip drawing to a rectangle
 
