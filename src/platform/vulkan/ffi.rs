@@ -2,6 +2,7 @@
 // assertions come from libclang. Every field admits zero. Defaults also set sType.
 use std::ffi::{c_char, c_void};
 
+#[cfg(feature = "textures")]
 macro_rules! consts {
     ($($name:ident: $ty:ty = $value:expr),* $(,)?) => {$(
         pub const $name: $ty = $value;
