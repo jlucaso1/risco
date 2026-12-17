@@ -1,5 +1,5 @@
 #[cfg(feature = "input")]
-use super::input::{InputEvent, InputTracker, Key, PointerAxis, PointerButton};
+use super::input::{InputEvent, InputTracker, PointerAxis};
 use super::{Event, capped_wait, check_window, remaining};
 use crate::{DrawResult, Error};
 #[cfg(feature = "wake")]
@@ -592,18 +592,7 @@ impl State {
         (proxy, factor)
     }
 
-    /// A fresh Escape press closes unless the caller disabled that
-    /// with the `input` feature. Without the feature there is no
-    /// policy to consult and Escape always closes, as before. The
-    /// queued key event is the caller's either way, and a close
-    /// already received is never undone here.
-    fn escape_pressed(&self) {
-        #[cfg(feature = "input")]
-        if !self.input.borrow().close_on_escape() {
-            return;
-        }
-        self.close.set(true);
-    }
+    escape_pressed_method!();
 
     #[cfg(feature = "input")]
     fn surface_point(&self, point: [i32; 2]) -> [f32; 2] {
@@ -618,11 +607,7 @@ impl State {
 
 #[cfg(feature = "input")]
 impl State {
-    fn sync_input_dirty(&self) {
-        if self.input.borrow_mut().take_dirty() {
-            self.dirty.set(true);
-        }
-    }
+    sync_input_dirty_method!();
 }
 
 // SAFETY contract shared by the helpers below: they run only on the
@@ -630,6 +615,45 @@ impl State {
 // that outlives them. Argument pointers and layouts are the layouts
 // libwayland passes to the dispatcher, checked against the installed
 // wayland-client-protocol.h and the fractional scale protocol XML.
+
+/// Marshal one new-id request, watch the returned proxy in `slot`, and
+/// return it. With `surface`, the surface proxy is the trailing new-id
+/// argument the fractional, viewport, and xdg binds take.
+///
+/// # Safety
+/// `src` must be a live proxy or display on this connection, `iface` an
+/// immutable protocol descriptor, and `surface` this connection's surface
+/// when present. The state must outlive the proxies it watches.
+unsafe fn bind_new(
+    s: &State,
+    slot: &Cell<Ptr>,
+    src: Ptr,
+    opcode: u32,
+    iface: &Interface,
+    version: u32,
+    surface: Option<Ptr>,
+) -> Ptr {
+    // SAFETY: The caller contract above covers every argument. The
+    // trailing argument list matches the new-id request shape.
+    let proxy = unsafe {
+        match surface {
+            Some(surface) => wl_proxy_marshal_flags(
+                src,
+                opcode,
+                iface,
+                version,
+                0,
+                null_mut::<c_void>(),
+                surface,
+            ),
+            None => wl_proxy_marshal_flags(src, opcode, iface, version, 0, null_mut::<c_void>()),
+        }
+    };
+    // SAFETY: The proxy belongs to this connection and the dispatcher
+    // is registered on it.
+    unsafe { s.watch(slot, proxy) };
+    proxy
+}
 
 /// Binds pointer and keyboard objects for the reported seat capabilities.
 /// The keyboard binding and the Space and Escape key actions are common to
@@ -645,15 +669,7 @@ unsafe fn seat_capabilities(s: &State, object: Ptr, capabilities: u32) {
         {
             if capabilities & 1 != 0 {
                 if s.pointer.get().is_null() {
-                    let pointer = wl_proxy_marshal_flags(
-                        object,
-                        0,
-                        &wl_pointer_interface,
-                        1,
-                        0,
-                        null_mut::<c_void>(),
-                    );
-                    s.watch(&s.pointer, pointer);
+                    bind_new(s, &s.pointer, object, 0, &wl_pointer_interface, 1, None);
                 }
             } else if !s.pointer.get().is_null() {
                 s.input.borrow_mut().lose_pointer();
@@ -661,15 +677,7 @@ unsafe fn seat_capabilities(s: &State, object: Ptr, capabilities: u32) {
             }
         }
         if capabilities & 2 != 0 && s.keyboard.get().is_null() {
-            let keyboard = wl_proxy_marshal_flags(
-                object,
-                1,
-                &wl_keyboard_interface,
-                1,
-                0,
-                null_mut::<c_void>(),
-            );
-            s.watch(&s.keyboard, keyboard);
+            bind_new(s, &s.keyboard, object, 1, &wl_keyboard_interface, 1, None);
         }
         #[cfg(feature = "input")]
         if capabilities & 2 == 0 && !s.keyboard.get().is_null() {
@@ -705,14 +713,7 @@ unsafe fn pointer_event(s: &State, op: u32, args: *const Argument) {
                 let button = (*args.add(2)).uint;
                 match (*args.add(3)).uint {
                     1 => {
-                        if s.input.borrow_mut().press_button(button) {
-                            s.input.borrow_mut().queue(InputEvent::PointerButton {
-                                button: PointerButton(button),
-                                pressed: true,
-                            });
-                        } else {
-                            s.input.borrow_mut().queue_reset();
-                        }
+                        s.input.borrow_mut().press_button_event(button);
                     }
                     0 => {
                         s.input.borrow_mut().release_button(button);
@@ -803,14 +804,7 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
                 #[cfg(feature = "input")]
                 match action {
                     1 | 2 => {
-                        if s.input.borrow_mut().press_key(code) {
-                            s.input.borrow_mut().queue(InputEvent::Key {
-                                key: Key(code),
-                                pressed: true,
-                            });
-                        } else {
-                            s.input.borrow_mut().queue_reset();
-                        }
+                        s.input.borrow_mut().press_key_event(code);
                     }
                     0 => {
                         s.input.borrow_mut().release_key(code);
@@ -1085,15 +1079,7 @@ impl Connection {
             // proxies have been destroyed and expose only a scoped borrow.
             let s = &this.state;
             s.set_logical([w.into(), h.into()]);
-            let registry = wl_proxy_marshal_flags(
-                display,
-                1,
-                &wl_registry_interface,
-                1,
-                0,
-                null_mut::<c_void>(),
-            );
-            s.watch(&s.registry, registry);
+            bind_new(s, &s.registry, display, 1, &wl_registry_interface, 1, None);
             if wl_display_roundtrip(display) < 0
                 || s.failed.get()
                 || s.compositor.get().is_null()
@@ -1117,18 +1103,18 @@ impl Connection {
                     return Err(Error::MissingProtocol);
                 }
             }
-            this.surface = wl_proxy_marshal_flags(
+            this.surface = bind_new(
+                s,
+                &s.surface,
                 s.compositor.get(),
                 0,
                 &wl_surface_interface,
                 s.compositor_version.get(),
-                0,
-                null_mut::<c_void>(),
+                None,
             );
             if this.surface.is_null() {
                 return Err(Error::SurfaceCreation);
             }
-            s.watch(&s.surface, this.surface);
             if s.failed.get() {
                 return Err(Error::SurfaceCreation);
             }
@@ -1137,47 +1123,35 @@ impl Connection {
             // compositors older than v6.
             if !s.fractional_manager.get().is_null() && !s.viewporter.get().is_null() {
                 s.fractional_active.set(true);
-                let fractional = wl_proxy_marshal_flags(
+                bind_new(
+                    s,
+                    &s.fractional_scale,
                     s.fractional_manager.get(),
                     1,
                     &FRACTIONAL,
                     1,
-                    0,
-                    null_mut::<c_void>(),
-                    this.surface,
+                    Some(this.surface),
                 );
-                s.watch(&s.fractional_scale, fractional);
-                let viewport = wl_proxy_marshal_flags(
+                let viewport = bind_new(
+                    s,
+                    &s.viewport,
                     s.viewporter.get(),
                     1,
                     &VIEWPORT,
                     1,
-                    0,
-                    null_mut::<c_void>(),
-                    this.surface,
+                    Some(this.surface),
                 );
-                s.watch(&s.viewport, viewport);
                 if s.failed.get() {
                     return Err(Error::SurfaceCreation);
                 }
                 let logical = s.logical.get();
                 wl_proxy_marshal_flags(viewport, 2, null(), 1, 0, logical[0], logical[1]);
             }
-            let xdg = wl_proxy_marshal_flags(
-                s.wm.get(),
-                2,
-                &XDG,
-                1,
-                0,
-                null_mut::<c_void>(),
-                this.surface,
-            );
-            s.watch(&s.xdg, xdg);
+            let xdg = bind_new(s, &s.xdg, s.wm.get(), 2, &XDG, 1, Some(this.surface));
             if s.failed.get() {
                 return Err(Error::SurfaceCreation);
             }
-            let top = wl_proxy_marshal_flags(xdg, 1, &TOP, 1, 0, null_mut::<c_void>());
-            s.watch(&s.top, top);
+            let top = bind_new(s, &s.top, xdg, 1, &TOP, 1, None);
             if s.failed.get() {
                 return Err(Error::SurfaceCreation);
             }
@@ -1310,21 +1284,7 @@ impl Connection {
         None
     }
 
-    /// Buffer size in pixels. The renderer draws and presents at this
-    /// size. At scale 1 it equals the logical size. A dimension is 0
-    /// when the logical size times the scale does not fit, and
-    /// presentation then fails with `InvalidWindow`.
-    pub fn size(&self) -> [i32; 2] {
-        self.state.pixels.get()
-    }
-
-    pub fn logical_size(&self) -> [i32; 2] {
-        self.state.logical.get()
-    }
-
-    pub fn pixel_size(&self) -> [i32; 2] {
-        self.size()
-    }
+    connection_methods!();
 
     /// Buffer pixels per logical unit, from the compositor preferred
     /// scale. This is 1.0 without a scale event, on v1 compositors and
@@ -1358,26 +1318,6 @@ impl Connection {
             size: self.size(),
             space_pressed: s.space.replace(false),
         }
-    }
-
-    /// Remove queued input events in arrival order. The queue is not
-    /// drained by `wait` or `poll`, so a caller that ignores the return
-    /// value of this method keeps the events for the next redraw.
-    #[cfg(feature = "input")]
-    pub fn drain_input(&self, out: &mut [InputEvent]) -> usize {
-        self.state.input.borrow_mut().drain_into(out)
-    }
-
-    #[cfg(feature = "input")]
-    pub fn dropped_input(&self) -> u32 {
-        self.state.input.borrow().dropped()
-    }
-
-    /// Set whether a fresh Escape press dispatched after this call
-    /// closes the window. A close already received stands.
-    #[cfg(feature = "input")]
-    pub fn set_close_on_escape(&self, enabled: bool) {
-        self.state.input.borrow_mut().set_close_on_escape(enabled);
     }
 
     pub fn wait(&self) -> DrawResult<Event> {
@@ -1435,14 +1375,6 @@ impl Connection {
             self.state.dirty.set(true);
         }
         Ok(self.pending())
-    }
-
-    #[cfg(feature = "wake")]
-    pub fn redraw_handle(&self) -> DrawResult<super::RedrawHandle> {
-        if self.state.close.get() {
-            return Err(Error::Disconnected);
-        }
-        self.state.wake.handle()
     }
 
     pub fn request_frame(&self) -> DrawResult {
@@ -1505,7 +1437,7 @@ impl Drop for Connection {
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "input")]
-    use super::super::input::INPUT_QUEUE_CAPACITY;
+    use super::super::input::{INPUT_QUEUE_CAPACITY, Key, PointerButton};
     use super::*;
 
     fn fake(s: &State, offset: usize) -> Ptr {
@@ -1542,6 +1474,32 @@ mod tests {
         (whole * 256.) as i32
     }
 
+    fn uint(value: u32) -> Argument {
+        Argument { uint: value }
+    }
+
+    fn int(value: i32) -> Argument {
+        Argument { int: value }
+    }
+
+    #[cfg(feature = "input")]
+    fn fixed(value: f32) -> Argument {
+        Argument {
+            fixed: fixed_of(value),
+        }
+    }
+
+    fn object(proxy: Ptr) -> Argument {
+        Argument { object: proxy }
+    }
+
+    #[cfg(feature = "input")]
+    fn wl_array(array: &mut WlArray) -> Argument {
+        Argument {
+            array: std::ptr::from_mut(array),
+        }
+    }
+
     #[cfg(feature = "input")]
     fn focused_keyboard(s: &State) -> Ptr {
         let keyboard = fake(s, 8);
@@ -1552,12 +1510,7 @@ mod tests {
 
     #[cfg(feature = "input")]
     fn key(s: &State, keyboard: Ptr, code: u32, action: u32) {
-        let args = [
-            Argument { uint: 0 },
-            Argument { uint: 0 },
-            Argument { uint: code },
-            Argument { uint: action },
-        ];
+        let args = [uint(0), uint(0), uint(code), uint(action)];
         // SAFETY: This mirrors the four uint arguments of wl_keyboard.key.
         unsafe { send(s, keyboard, 3, &args) };
     }
@@ -1578,12 +1531,7 @@ mod tests {
         #[cfg(feature = "input")]
         s.input.borrow_mut().set_keyboard_focused(true);
         let key = |code, state| {
-            let args = [
-                Argument { uint: 0 },
-                Argument { uint: 0 },
-                Argument { uint: code },
-                Argument { uint: state },
-            ];
+            let args = [uint(0), uint(0), uint(code), uint(state)];
             // SAFETY: This mirrors the four uint arguments of wl_keyboard.key.
             unsafe { send(&s, keyboard, 3, &args) };
         };
@@ -1704,13 +1652,7 @@ mod tests {
                 alloc: codes.len() * 4,
                 data: codes.as_ptr().cast(),
             };
-            let enter = [
-                Argument { uint: 0 },
-                Argument { object: surface },
-                Argument {
-                    array: std::ptr::from_mut(&mut array),
-                },
-            ];
+            let enter = [uint(0), object(surface), wl_array(&mut array)];
             // SAFETY: This mirrors wl_keyboard.enter with Escape held.
             unsafe { send(&s, keyboard, 1, &enter) };
             assert!(!s.close.get(), "enabled={enabled}");
@@ -1726,7 +1668,7 @@ mod tests {
             key(&s, keyboard, 1, 2);
             assert!(!s.close.get(), "enabled={enabled}");
             // Focus loss synthesizes the release before the leave.
-            let leave = [Argument { uint: 0 }, Argument { object: surface }];
+            let leave = [uint(0), object(surface)];
             // SAFETY: This mirrors wl_keyboard.leave.
             unsafe { send(&s, keyboard, 2, &leave) };
             assert!(!s.close.get(), "enabled={enabled}");
@@ -1782,7 +1724,7 @@ mod tests {
         // disabled Escape, exactly like the close button does.
         let top = fake(&disabled, 24);
         disabled.top.set(top);
-        let args = [Argument { uint: 0 }];
+        let args = [uint(0)];
         // SAFETY: This mirrors xdg_toplevel.close with no arguments
         // the handler reads.
         unsafe { send(&disabled, top, 1, &args) };
@@ -1829,12 +1771,7 @@ mod tests {
         let s = State::default();
         let keyboard = fake(&s, 8);
         s.keyboard.set(keyboard);
-        let args = [
-            Argument { uint: 0 },
-            Argument { uint: 0 },
-            Argument { uint: 57 },
-            Argument { uint: 1 },
-        ];
+        let args = [uint(0), uint(0), uint(57), uint(1)];
         // SAFETY: This mirrors wl_keyboard.key.
         unsafe { send(&s, keyboard, 3, &args) };
         assert!(!s.space.get());
@@ -1855,27 +1792,13 @@ mod tests {
             alloc: codes.len() * 4,
             data: codes.as_ptr().cast(),
         };
-        let enter = [
-            Argument { uint: 0 },
-            Argument { object: surface },
-            Argument {
-                array: std::ptr::from_mut(&mut array),
-            },
-        ];
+        let enter = [uint(0), object(surface), wl_array(&mut array)];
         // SAFETY: This mirrors wl_keyboard.enter with a two-key array.
         unsafe { send(&s, keyboard, 1, &enter) };
         assert!(s.input.borrow().keyboard_focused());
         assert!(s.input.borrow().held_keys().contains(57));
         assert!(s.input.borrow().held_keys().contains(30));
-        let other = [
-            Argument { uint: 0 },
-            Argument {
-                object: fake(&s, 24),
-            },
-            Argument {
-                array: std::ptr::from_mut(&mut array),
-            },
-        ];
+        let other = [uint(0), object(fake(&s, 24)), wl_array(&mut array)];
         // SAFETY: This mirrors an enter for a different surface.
         unsafe { send(&s, keyboard, 1, &other) };
         assert_eq!(
@@ -1886,7 +1809,7 @@ mod tests {
                 InputEvent::KeyboardEnter,
             ]
         );
-        let leave = [Argument { uint: 0 }, Argument { object: surface }];
+        let leave = [uint(0), object(surface)];
         // SAFETY: This mirrors wl_keyboard.leave.
         unsafe { send(&s, keyboard, 2, &leave) };
         assert!(!s.input.borrow().keyboard_focused());
@@ -1921,13 +1844,7 @@ mod tests {
             alloc: codes.len() * 4,
             data: codes.as_ptr().cast(),
         };
-        let enter = [
-            Argument { uint: 0 },
-            Argument { object: surface },
-            Argument {
-                array: std::ptr::from_mut(&mut array),
-            },
-        ];
+        let enter = [uint(0), object(surface), wl_array(&mut array)];
         // SAFETY: This mirrors a second wl_keyboard.enter whose array
         // drops shift, keeps A and adds space.
         unsafe { send(&s, keyboard, 1, &enter) };
@@ -1955,47 +1872,21 @@ mod tests {
         let surface = fake(&s, 16);
         s.pointer.set(pointer);
         s.surface.set(surface);
-        let enter = [
-            Argument { uint: 0 },
-            Argument { object: surface },
-            Argument {
-                fixed: fixed_of(10.5),
-            },
-            Argument {
-                fixed: fixed_of(20.25),
-            },
-        ];
+        let enter = [uint(0), object(surface), fixed(10.5), fixed(20.25)];
         // SAFETY: This mirrors wl_pointer.enter.
         unsafe { send(&s, pointer, 0, &enter) };
         for x in [11., 12.] {
-            let motion = [
-                Argument { uint: 0 },
-                Argument { fixed: fixed_of(x) },
-                Argument {
-                    fixed: fixed_of(21.),
-                },
-            ];
+            let motion = [uint(0), fixed(x), fixed(21.)];
             // SAFETY: This mirrors wl_pointer.motion.
             unsafe { send(&s, pointer, 2, &motion) };
         }
-        let press = [
-            Argument { uint: 0 },
-            Argument { uint: 0 },
-            Argument { uint: 0x110 },
-            Argument { uint: 1 },
-        ];
+        let press = [uint(0), uint(0), uint(0x110), uint(1)];
         // SAFETY: This mirrors wl_pointer.button.
         unsafe { send(&s, pointer, 3, &press) };
-        let axis = [
-            Argument { uint: 0 },
-            Argument { uint: 0 },
-            Argument {
-                fixed: fixed_of(15.),
-            },
-        ];
+        let axis = [uint(0), uint(0), fixed(15.)];
         // SAFETY: This mirrors wl_pointer.axis.
         unsafe { send(&s, pointer, 4, &axis) };
-        let leave = [Argument { uint: 0 }, Argument { object: surface }];
+        let leave = [uint(0), object(surface)];
         // SAFETY: This mirrors wl_pointer.leave.
         unsafe { send(&s, pointer, 1, &leave) };
         assert_eq!(
@@ -2032,29 +1923,10 @@ mod tests {
         let surface = fake(&s, 16);
         s.pointer.set(pointer);
         s.surface.set(surface);
-        let motion = [
-            Argument { uint: 0 },
-            Argument {
-                fixed: fixed_of(1.),
-            },
-            Argument {
-                fixed: fixed_of(2.),
-            },
-        ];
+        let motion = [uint(0), fixed(1.), fixed(2.)];
         // SAFETY: This mirrors a wl_pointer.motion before any enter.
         unsafe { send(&s, pointer, 2, &motion) };
-        let foreign_enter = [
-            Argument { uint: 0 },
-            Argument {
-                object: fake(&s, 24),
-            },
-            Argument {
-                fixed: fixed_of(1.),
-            },
-            Argument {
-                fixed: fixed_of(2.),
-            },
-        ];
+        let foreign_enter = [uint(0), object(fake(&s, 24)), fixed(1.), fixed(2.)];
         // SAFETY: This mirrors a wl_pointer.enter for another surface.
         unsafe { send(&s, pointer, 0, &foreign_enter) };
         assert!(!s.input.borrow().pointer_focused());
@@ -2071,20 +1943,10 @@ mod tests {
         s.keyboard.set(keyboard);
         s.input.borrow_mut().set_pointer_focused(true);
         s.input.borrow_mut().set_keyboard_focused(true);
-        let button = [
-            Argument { uint: 0 },
-            Argument { uint: 0 },
-            Argument { uint: 0x110 },
-            Argument { uint: 7 },
-        ];
+        let button = [uint(0), uint(0), uint(0x110), uint(7)];
         // SAFETY: This mirrors wl_pointer.button with an unknown state.
         unsafe { send(&s, pointer, 3, &button) };
-        let key = [
-            Argument { uint: 0 },
-            Argument { uint: 0 },
-            Argument { uint: 30 },
-            Argument { uint: 9 },
-        ];
+        let key = [uint(0), uint(0), uint(30), uint(9)];
         // SAFETY: This mirrors wl_keyboard.key with an unknown state.
         unsafe { send(&s, keyboard, 3, &key) };
         assert!(queued(&s).is_empty());
@@ -2144,24 +2006,14 @@ mod tests {
             .borrow_mut()
             .held_keys_mut()
             .seed(&(0..(INPUT_QUEUE_CAPACITY / 2) as u32).collect::<Vec<_>>());
-        let args = [
-            Argument { uint: 0 },
-            Argument { uint: 0 },
-            Argument { uint: 999 },
-            Argument { uint: 1 },
-        ];
+        let args = [uint(0), uint(0), uint(999), uint(1)];
         // SAFETY: This mirrors wl_keyboard.key for a 33rd distinct key.
         unsafe { send(&s, keyboard, 3, &args) };
         assert_eq!(queued(&s), [InputEvent::Reset]);
         assert_eq!(s.input.borrow().dropped(), 1);
         assert!(!s.input.borrow().held_keys().contains(0));
         assert!(!s.input.borrow().held_keys().contains(999));
-        let release = [
-            Argument { uint: 0 },
-            Argument { uint: 0 },
-            Argument { uint: 999 },
-            Argument { uint: 0 },
-        ];
+        let release = [uint(0), uint(0), uint(999), uint(0)];
         // SAFETY: This mirrors the release arriving after the reset.
         unsafe { send(&s, keyboard, 3, &release) };
         assert_eq!(
@@ -2187,13 +2039,7 @@ mod tests {
             alloc: codes.len() * 4,
             data: codes.as_ptr().cast(),
         };
-        let enter = [
-            Argument { uint: 0 },
-            Argument { object: surface },
-            Argument {
-                array: std::ptr::from_mut(&mut array),
-            },
-        ];
+        let enter = [uint(0), object(surface), wl_array(&mut array)];
         // SAFETY: This mirrors wl_keyboard.enter with 33 held keys.
         unsafe { send(&s, keyboard, 1, &enter) };
         assert_eq!(queued(&s), [InputEvent::Reset, InputEvent::KeyboardEnter]);
@@ -2409,25 +2255,10 @@ mod tests {
         s.pointer.set(pointer);
         s.surface.set(surface);
         assert_eq!(s.preferred_buffer_scale(2), Some(2));
-        let enter = [
-            Argument { uint: 0 },
-            Argument { object: surface },
-            Argument {
-                fixed: fixed_of(10.5),
-            },
-            Argument {
-                fixed: fixed_of(20.25),
-            },
-        ];
+        let enter = [uint(0), object(surface), fixed(10.5), fixed(20.25)];
         // SAFETY: This mirrors wl_pointer.enter.
         unsafe { send(&s, pointer, 0, &enter) };
-        let axis = [
-            Argument { uint: 0 },
-            Argument { uint: 0 },
-            Argument {
-                fixed: fixed_of(15.),
-            },
-        ];
+        let axis = [uint(0), uint(0), fixed(15.)];
         // SAFETY: This mirrors wl_pointer.axis.
         unsafe { send(&s, pointer, 4, &axis) };
         assert_eq!(
@@ -2453,39 +2284,15 @@ mod tests {
         s.pointer.set(pointer);
         s.surface.set(surface);
         assert_eq!(s.preferred_buffer_scale(2), Some(2));
-        let enter = [
-            Argument { uint: 0 },
-            Argument { object: surface },
-            Argument {
-                fixed: fixed_of(10.),
-            },
-            Argument {
-                fixed: fixed_of(10.),
-            },
-        ];
+        let enter = [uint(0), object(surface), fixed(10.), fixed(10.)];
         // SAFETY: This mirrors wl_pointer.enter.
         unsafe { send(&s, pointer, 0, &enter) };
-        let button = |state| {
-            [
-                Argument { uint: 0 },
-                Argument { uint: 0 },
-                Argument { uint: 0x110 },
-                Argument { uint: state },
-            ]
-        };
+        let button = |state| [uint(0), uint(0), uint(0x110), uint(state)];
         // SAFETY: This mirrors wl_pointer.button press, release, release.
         unsafe { send(&s, pointer, 3, &button(1)) };
         unsafe { send(&s, pointer, 3, &button(0)) };
         unsafe { send(&s, pointer, 3, &button(0)) };
-        let axis = |value: f32| {
-            [
-                Argument { uint: 0 },
-                Argument { uint: 0 },
-                Argument {
-                    fixed: fixed_of(value),
-                },
-            ]
-        };
+        let axis = |value: f32| [uint(0), uint(0), fixed(value)];
         // SAFETY: This mirrors wl_pointer.axis from a precision touchpad.
         unsafe { send(&s, pointer, 4, &axis(0.5)) };
         unsafe { send(&s, pointer, 4, &axis(0.25)) };
@@ -2529,16 +2336,7 @@ mod tests {
         s.set_logical([201, 101]);
         s.fractional_active.set(true);
         assert!(s.preferred_fractional_scale(180));
-        let enter = [
-            Argument { uint: 0 },
-            Argument { object: surface },
-            Argument {
-                fixed: fixed_of(201.),
-            },
-            Argument {
-                fixed: fixed_of(101.),
-            },
-        ];
+        let enter = [uint(0), object(surface), fixed(201.), fixed(101.)];
         // SAFETY: This mirrors wl_pointer.enter at the right edge.
         unsafe { send(&s, pointer, 0, &enter) };
         assert_eq!(
@@ -2668,7 +2466,7 @@ mod tests {
         let (idx, pa) = bound_output(&s, 41, 2, 8);
         assert_eq!(s.output_enter(pa), Some(2));
         s.dirty.set(false);
-        let args = [Argument { int: 3 }];
+        let args = [int(3)];
         // SAFETY: This mirrors wl_output.scale with factor 3. The
         // surface slot is null, so no buffer scale request is sent to
         // a fake proxy. Enter already applied the change path.
@@ -2685,12 +2483,12 @@ mod tests {
         s.surface.set(surface);
         let (_idx, pa) = bound_output(&s, 51, 2, 40);
         // wl_surface.enter carries the output as its only argument.
-        let args = [Argument { object: pa }];
+        let args = [object(pa)];
         // SAFETY: This mirrors wl_surface.enter. The compositor
         // version is still 0, so no request goes to the fake surface.
         unsafe { send(&s, surface, 0, &args) };
         assert_eq!(s.pixels.get(), [400, 200]);
-        let args = [Argument { object: pa }];
+        let args = [object(pa)];
         // SAFETY: This mirrors wl_surface.leave for the same output.
         unsafe { send(&s, surface, 1, &args) };
         assert_eq!(s.pixels.get(), [400, 200]);

@@ -1,6 +1,6 @@
 use crate::{
-    Batch, Color, Composition, DrawResult, Error, Layer, Vertex, premultiplied_bytes,
-    straight_bytes,
+    Batch, Color, Composition, DrawResult, Error, Layer, Vertex, checked_rgba_bytes,
+    premultiplied_bytes, reserve_exact, straight_bytes,
 };
 
 /// A reusable RGBA8 image that draws flat batches on the CPU.
@@ -24,10 +24,7 @@ fn checked_bytes(width: u32, height: u32) -> DrawResult<usize> {
     if width == 0 || height == 0 {
         return Err(Error::InvalidSize);
     }
-    let bytes = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or(Error::CapacityOverflow)?;
+    let bytes = checked_rgba_bytes(width, height).ok_or(Error::CapacityOverflow)?;
     if bytes > isize::MAX as usize {
         return Err(Error::CapacityOverflow);
     }
@@ -36,9 +33,7 @@ fn checked_bytes(width: u32, height: u32) -> DrawResult<usize> {
 
 fn allocate(bytes: usize) -> DrawResult<Vec<u8>> {
     let mut pixels = Vec::new();
-    pixels
-        .try_reserve_exact(bytes)
-        .map_err(|_| Error::OutOfMemory)?;
+    reserve_exact(&mut pixels, bytes)?;
     pixels.resize(bytes, 0);
     Ok(pixels)
 }
@@ -50,6 +45,19 @@ fn allocate(bytes: usize) -> DrawResult<Vec<u8>> {
 #[inline]
 fn div255_round(n: u32) -> u32 {
     ((n + 128) * 257) >> 16
+}
+
+/// Source-over one straight color over stored premultiplied bytes.
+#[inline]
+fn blend_over_stored(pixel: &mut [u8; 4], fg: Color) {
+    let alpha = u32::from(fg[3]);
+    let rest = 255 - alpha;
+    for channel in 0..3 {
+        let dst = u32::from(pixel[channel]);
+        pixel[channel] = div255_round(u32::from(fg[channel]) * alpha + dst * rest) as u8;
+    }
+    let dst = u32::from(pixel[3]);
+    pixel[3] = div255_round(alpha * 255 + dst * rest) as u8;
 }
 
 impl Offscreen {
@@ -132,9 +140,8 @@ impl Offscreen {
     pub fn resize(&mut self, width: u32, height: u32) -> DrawResult {
         let bytes = checked_bytes(width, height)?;
         if bytes > self.pixels.capacity() {
-            self.pixels
-                .try_reserve_exact(bytes - self.pixels.len())
-                .map_err(|_| Error::OutOfMemory)?;
+            let additional = bytes - self.pixels.len();
+            reserve_exact(&mut self.pixels, additional)?;
         }
         self.pixels.clear();
         self.pixels.resize(bytes, 0);
@@ -199,7 +206,7 @@ impl Offscreen {
     /// a non-finite coordinate draw nothing. Fully offscreen geometry
     /// draws nothing and costs no per-pixel work.
     pub fn draw_batch(&mut self, batch: &Batch) {
-        self.target().draw_batch(batch);
+        self.target().draw_batch_z::<false>(batch);
     }
 
     /// Clear to the composition color, then draw each flat layer in
@@ -342,7 +349,7 @@ impl<'a> SurfaceMut<'a> {
     /// [`Offscreen::draw_batch`] describes, blending against the
     /// premultiplied bytes already in the borrowed memory.
     pub fn draw_batch(&mut self, batch: &Batch) {
-        self.target().draw_batch(batch);
+        self.target().draw_batch_z::<false>(batch);
     }
 
     /// Clear to the composition color, then draw each flat layer in
@@ -366,12 +373,7 @@ impl Target<'_> {
                 pixel.copy_from_slice(&stored);
             }
         } else {
-            for row in 0..self.height as usize {
-                let start = row * self.stride;
-                for pixel in self.pixels[start..start + row_bytes].as_chunks_mut::<4>().0 {
-                    pixel.copy_from_slice(&stored);
-                }
-            }
+            self.fill_stored_span(0, self.width as usize, 0, self.height as usize, stored);
         }
     }
 
@@ -406,10 +408,6 @@ impl Target<'_> {
             let end = start + (x_end - x_start) * 4;
             self.pixels[start..end].as_chunks_mut::<4>().0.fill(stored);
         }
-    }
-
-    fn draw_batch(&mut self, batch: &Batch) {
-        self.draw_batch_z::<false>(batch);
     }
 
     // A backdrop batch ignores vertex Z, matching the GPU matrix
@@ -452,24 +450,12 @@ impl Target<'_> {
                 );
             }
             0 => {}
-            alpha => {
-                let alpha = u32::from(alpha);
-                let rest = 255 - alpha;
-                let source = [
-                    u32::from(color[0]) * alpha,
-                    u32::from(color[1]) * alpha,
-                    u32::from(color[2]) * alpha,
-                ];
+            _alpha => {
                 for row in y_start..y_end {
                     let start = row as usize * self.stride + x_start as usize * 4;
                     let end = start + (x_end - x_start) as usize * 4;
                     for pixel in self.pixels[start..end].as_chunks_mut::<4>().0 {
-                        for channel in 0..3 {
-                            let dst = u32::from(pixel[channel]);
-                            pixel[channel] = ((source[channel] + dst * rest + 127) / 255) as u8;
-                        }
-                        let dst = u32::from(pixel[3]);
-                        pixel[3] = ((alpha * 255 + dst * rest + 127) / 255) as u8;
+                        blend_over_stored(pixel, color);
                     }
                 }
             }
@@ -502,7 +488,7 @@ impl Target<'_> {
         self.clear(scene.clear);
         for layer in &scene.layers {
             match layer {
-                Layer::Flat(batch) => self.draw_batch(batch),
+                Layer::Flat(batch) => self.draw_batch_z::<false>(batch),
                 Layer::Backdrop(batch) => self.draw_batch_z::<true>(batch),
                 _ => {}
             }
@@ -774,14 +760,8 @@ impl Target<'_> {
 
     #[inline]
     fn blend_uniform_color_at(&mut self, index: usize, fg: Color) {
-        let alpha = u32::from(fg[3]);
-        let rest = 255 - alpha;
-        for (dst, &src) in self.pixels[index..index + 3].iter_mut().zip(&fg[..3]) {
-            let bg = u32::from(*dst);
-            *dst = div255_round(u32::from(src) * alpha + bg * rest) as u8;
-        }
-        let bg_alpha = u32::from(self.pixels[index + 3]);
-        self.pixels[index + 3] = div255_round(alpha * 255 + bg_alpha * rest) as u8;
+        let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
+        blend_over_stored(pixel, fg);
     }
 
     #[inline]
@@ -3779,7 +3759,7 @@ mod tests {
             Vertex::new([20., 20., 0.], [255; 4]),
         ])
         .unwrap();
-        target.draw_batch(&b);
+        target.draw_batch_z::<false>(&b);
     }
 
     fn fnv(bytes: &[u8]) -> u64 {

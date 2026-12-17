@@ -1,7 +1,7 @@
 use super::{
     ALLOCATED, BINDS, Connection, DRAWS, Gpu, MeasuringGuard, requested_by_heap, take_upload_stats,
 };
-use crate::{Batch, Camera, Composition, DrawResult, Event, Layer, Rect};
+use crate::{Batch, Camera, Composition, DrawResult, Event, Layer};
 use std::cell::RefCell;
 
 #[allow(dead_code)]
@@ -9,7 +9,6 @@ use std::cell::RefCell;
 mod bench_profile;
 use bench_profile::Samples;
 
-const GRID: usize = 128;
 const RETAINED_FRAMES: usize = 24;
 const EDIT_FRAMES: usize = 12;
 const RERECORD_FRAMES: usize = 12;
@@ -304,17 +303,7 @@ fn vulkan_frame_profile() -> DrawResult {
     let _guard = MeasuringGuard::new();
     Connection::with_window(c"Risco frame profile", [320, 240], |window| {
         let mut gpu = Gpu::open(window)?;
-        let mut batch = Batch::default();
-        batch.reserve_triangles(GRID * GRID * 2)?;
-        for row in 0..GRID {
-            for col in 0..GRID {
-                batch.canvas().rect(
-                    Rect::new(col as f32 * 2., row as f32 * 2., 2., 2.),
-                    [col as u8, row as u8, 128, 255],
-                )?;
-            }
-        }
-        batch.retain();
+        let mut batch = super::grid_batch()?;
         let vertices = batch.vertices().len();
         let full_bytes = size_of_val(batch.vertices());
         let renderer = gpu.renderer().to_string_lossy().into_owned();

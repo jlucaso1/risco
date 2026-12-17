@@ -7,6 +7,87 @@ mod vulkan;
 mod wake;
 #[cfg(feature = "wake")]
 pub use wake::RedrawHandle;
+
+// The two window backends keep same-named state cells behind identical
+// pass-through methods. These macros expand to those methods in each
+// backend module, so the bodies exist once. Invocation sites stay
+// inside each backend's own impl blocks.
+macro_rules! escape_pressed_method {
+    () => {
+        /// A fresh Escape press closes unless the caller disabled that
+        /// with the `input` feature. Without the feature there is no
+        /// policy to consult and Escape always closes, as before. The
+        /// queued key event is the caller's either way, and a close
+        /// already received is never undone here.
+        fn escape_pressed(&self) {
+            #[cfg(feature = "input")]
+            if !self.input.borrow().close_on_escape() {
+                return;
+            }
+            self.close.set(true);
+        }
+    };
+}
+
+#[cfg(feature = "input")]
+macro_rules! sync_input_dirty_method {
+    () => {
+        fn sync_input_dirty(&self) {
+            if self.input.borrow_mut().take_dirty() {
+                self.dirty.set(true);
+            }
+        }
+    };
+}
+
+macro_rules! connection_methods {
+    () => {
+        /// Buffer size in pixels. The renderer draws and presents at this
+        /// size. At scale 1 it equals the logical size. A dimension is 0
+        /// when the logical size times the scale does not fit, and
+        /// presentation then fails with `InvalidWindow`.
+        pub fn size(&self) -> [i32; 2] {
+            self.state.pixels.get()
+        }
+
+        pub fn logical_size(&self) -> [i32; 2] {
+            self.state.logical.get()
+        }
+
+        pub fn pixel_size(&self) -> [i32; 2] {
+            self.size()
+        }
+
+        /// Remove queued input events in arrival order. The queue is not
+        /// drained by `wait` or `poll`, so a caller that ignores the return
+        /// value of this method keeps the events for the next redraw.
+        #[cfg(feature = "input")]
+        pub fn drain_input(&self, out: &mut [InputEvent]) -> usize {
+            self.state.input.borrow_mut().drain_into(out)
+        }
+
+        #[cfg(feature = "input")]
+        pub fn dropped_input(&self) -> u32 {
+            self.state.input.borrow().dropped()
+        }
+
+        /// Set whether a fresh Escape press dispatched after this call
+        /// closes the window. A close already received stands.
+        #[cfg(feature = "input")]
+        pub fn set_close_on_escape(&self, enabled: bool) {
+            self.state.input.borrow_mut().set_close_on_escape(enabled);
+        }
+
+        #[cfg(feature = "wake")]
+        pub fn redraw_handle(&self) -> DrawResult<super::RedrawHandle> {
+            if self.state.close.get() {
+                return Err(Error::Disconnected);
+            }
+            self.state.wake.handle()
+        }
+    };
+}
+
 #[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]

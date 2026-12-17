@@ -18,28 +18,51 @@ pub(super) fn cell_size(glyph: &StagedGlyph) -> (u32, u32) {
     }
 }
 
-/// Shelf height at `width`, or None when it passes `cap` or a checked
-/// sum overflows. Used height never shrinks, so passing the cap ends
-/// the trial early.
-fn shelf_height(staged: &[StagedGlyph], width: u32, cap: u32) -> Option<u32> {
+/// One shelf walk at `width`. `place` sees each cell origin and can
+/// abort by returning false. Returns the used height, or None when a
+/// checked sum overflows, a cell exceeds the width or cap, or `place`
+/// aborts. Used height never shrinks, so passing the cap ends early.
+fn walk(
+    staged: &[StagedGlyph],
+    width: u32,
+    cap: u32,
+    mut place: impl FnMut(usize, u32, u32) -> bool,
+) -> Option<u32> {
     let (mut x, mut y, mut row_height) = (0u32, 0u32, 0u32);
-    for glyph in staged {
+    for (index, glyph) in staged.iter().enumerate() {
         let (cell_w, cell_h) = cell_size(glyph);
         if cell_w == 0 {
+            if !place(index, 0, 0) {
+                return None;
+            }
             continue;
         }
-        if x > 0 && x.checked_add(cell_w)? > width {
-            y = y.checked_add(row_height)?;
-            x = 0;
-            row_height = 0;
+        if x > 0 {
+            let end = x.checked_add(cell_w)?;
+            if end > width {
+                x = 0;
+                y = y.checked_add(row_height)?;
+                row_height = 0;
+            }
         }
-        x = x.checked_add(cell_w)?;
+        let right = x.checked_add(cell_w)?;
+        if right > width || !place(index, x, y) {
+            return None;
+        }
+        x = right;
         row_height = row_height.max(cell_h);
         if y.checked_add(row_height)? > cap {
             return None;
         }
     }
     y.checked_add(row_height)
+}
+
+/// Shelf height at `width`, or None when it passes `cap` or a checked
+/// sum overflows. Used height never shrinks, so passing the cap ends
+/// the trial early.
+fn shelf_height(staged: &[StagedGlyph], width: u32, cap: u32) -> Option<u32> {
+    walk(staged, width, cap, |_, _, _| true)
 }
 
 /// Shelf pack over the power-of-two widths that fit the widest cell,
@@ -87,31 +110,12 @@ pub(super) fn pack(staged: &[StagedGlyph]) -> DrawResult<PackedAtlas> {
     let (_, _, width, height) = best.ok_or(Error::InvalidFont)?;
     // Place once at the winning width. Every coordinate is checked
     // against the atlas before it is recorded.
-    let (mut x, mut y, mut row_height) = (0u32, 0u32, 0u32);
-    for glyph in staged {
-        let (cell_w, cell_h) = cell_size(glyph);
-        if cell_w == 0 {
-            positions.push((0, 0));
-            continue;
-        }
-        if x > 0 {
-            let end = x.checked_add(cell_w).ok_or(Error::InvalidFont)?;
-            if end > width {
-                x = 0;
-                y = y.checked_add(row_height).ok_or(Error::InvalidFont)?;
-                row_height = 0;
-            }
-        }
-        let right = x.checked_add(cell_w).ok_or(Error::InvalidFont)?;
-        let bottom = y.checked_add(cell_h).ok_or(Error::InvalidFont)?;
-        if right > width || bottom > MAX_ATLAS_DIMENSION {
-            return Err(Error::InvalidFont);
-        }
-        positions.push((x, y));
-        x = right;
-        row_height = row_height.max(cell_h);
-    }
-    if y.checked_add(row_height).ok_or(Error::InvalidFont)? != height {
+    positions.resize(staged.len(), (0, 0));
+    let placed_height = walk(staged, width, MAX_ATLAS_DIMENSION, |index, x, y| {
+        positions[index] = (x, y);
+        true
+    });
+    if placed_height != Some(height) {
         return Err(Error::InvalidFont);
     }
     Ok(PackedAtlas {

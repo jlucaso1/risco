@@ -276,6 +276,47 @@ pub struct Batch {
     tracked: u32,
 }
 
+pub(crate) fn reserve_exact<T>(values: &mut Vec<T>, count: usize) -> DrawResult {
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| Error::OutOfMemory)
+}
+
+#[cfg(any(feature = "image", feature = "mesh3d"))]
+pub(crate) fn try_vec_from_slice<T: Copy>(source: &[T]) -> DrawResult<Vec<T>> {
+    let mut values = Vec::new();
+    reserve_exact(&mut values, source.len())?;
+    values.extend_from_slice(source);
+    Ok(values)
+}
+
+pub(crate) fn checked_rgba_bytes(width: u32, height: u32) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+}
+
+#[cfg(any(
+    feature = "textures",
+    all(feature = "mesh3d", any(feature = "window", test))
+))]
+pub(crate) fn mint_id(counter: &std::sync::atomic::AtomicU64) -> DrawResult<u64> {
+    use std::sync::atomic::Ordering;
+    counter
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .ok()
+        .filter(|&n| n != 0)
+        .ok_or(Error::CapacityOverflow)
+}
+
+#[inline]
+pub(crate) fn grow_if_needed<T>(values: &mut Vec<T>, additional: usize) -> DrawResult {
+    if additional > values.capacity() - values.len() {
+        grow_vertices(values, additional)?;
+    }
+    Ok(())
+}
+
 #[cold]
 fn grow_vertices<T>(vertices: &mut Vec<T>, additional: usize) -> DrawResult {
     let len = vertices.len();
@@ -294,9 +335,7 @@ fn grow_vertices<T>(vertices: &mut Vec<T>, additional: usize) -> DrawResult {
             .ok_or(Error::CapacityOverflow)?
             .min((capacity * 2).max(required))
     };
-    vertices
-        .try_reserve_exact(target.min(u32::MAX as usize) - len)
-        .map_err(|_| Error::OutOfMemory)
+    reserve_exact(vertices, target.min(u32::MAX as usize) - len)
 }
 
 impl Batch {
@@ -314,11 +353,7 @@ impl Batch {
     /// Ensures that at least this many more triangles fit without reallocating.
     /// Each quad or rectangle takes two triangles. Clearing the batch keeps the storage.
     pub fn reserve_triangles(&mut self, additional: usize) -> DrawResult {
-        let free = self.vertices.capacity() - self.vertices.len();
-        if additional > free / 3 {
-            grow_vertices(&mut self.vertices, additional.saturating_mul(3))?;
-        }
-        Ok(())
+        grow_if_needed(&mut self.vertices, additional.saturating_mul(3))
     }
 
     /// Keep the current geometry through frame resets. Appending or
@@ -454,13 +489,10 @@ impl Batch {
             return Ok(());
         }
         if hoist && self.scratch.len() < vertices.len() {
-            self.scratch
-                .try_reserve_exact(vertices.len() - self.scratch.len())
-                .map_err(|_| Error::OutOfMemory)?;
+            let additional = vertices.len() - self.scratch.len();
+            reserve_exact(&mut self.scratch, additional)?;
         }
-        if additional > self.vertices.capacity() - self.vertices.len() {
-            grow_vertices(&mut self.vertices, additional)?;
-        }
+        grow_if_needed(&mut self.vertices, additional)?;
         if !hoist {
             for transform in instances {
                 self.vertices.extend(indices.iter().map(|&index| {

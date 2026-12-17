@@ -625,6 +625,20 @@ impl<'a> Stroke<'a> {
     }
 }
 
+fn stroke_sampled(
+    batch: &mut Batch,
+    width: f64,
+    color: Color,
+    segments: usize,
+    dot_only: bool,
+    points: impl Iterator<Item = Pt>,
+) -> DrawResult {
+    let (triangles, caps, dot_segments) = stroke_plan(segments, width, dot_only)?;
+    append_shape(batch, triangles, |batch| {
+        stroke_points(batch, width, color, caps, dot_segments, points)
+    })
+}
+
 fn stroke_points(
     batch: &mut Batch,
     width: f64,
@@ -763,19 +777,15 @@ impl Canvas<'_> {
             check_representable(point, margin)?;
         }
         let segments = quadratic_segments(start, control, end);
-        let (triangles, caps, dot_segments) =
-            stroke_plan(segments, width, start == control && control == end)?;
-        append_shape(self.batch, triangles, |batch| {
-            stroke_points(
-                batch,
-                width,
-                color,
-                caps,
-                dot_segments,
-                (0..=segments)
-                    .map(|index| quadratic_at(start, control, end, index as f64 / segments as f64)),
-            )
-        })
+        stroke_sampled(
+            self.batch,
+            width,
+            color,
+            segments,
+            start == control && control == end,
+            (0..=segments)
+                .map(|index| quadratic_at(start, control, end, index as f64 / segments as f64)),
+        )
     }
 
     /// Stroke a cubic Bezier. Tessellation, caps and validation match
@@ -802,25 +812,22 @@ impl Canvas<'_> {
         }
         let segments = cubic_segments(start, control1, control2, end);
         let dot_only = start == control1 && control1 == control2 && control2 == end;
-        let (triangles, caps, dot_segments) = stroke_plan(segments, width, dot_only)?;
-        append_shape(self.batch, triangles, |batch| {
-            stroke_points(
-                batch,
-                width,
-                color,
-                caps,
-                dot_segments,
-                (0..=segments).map(|index| {
-                    cubic_at(
-                        start,
-                        control1,
-                        control2,
-                        end,
-                        index as f64 / segments as f64,
-                    )
-                }),
-            )
-        })
+        stroke_sampled(
+            self.batch,
+            width,
+            color,
+            segments,
+            dot_only,
+            (0..=segments).map(|index| {
+                cubic_at(
+                    start,
+                    control1,
+                    control2,
+                    end,
+                    index as f64 / segments as f64,
+                )
+            }),
+        )
     }
 }
 

@@ -1,5 +1,8 @@
 #[path = "alloc_meter.rs"]
 mod alloc_meter;
+#[allow(dead_code)]
+#[path = "profile.rs"]
+mod profile;
 
 use std::hint::black_box;
 
@@ -27,15 +30,6 @@ const MODES: [&str; 12] = [
     "dots-direct",
 ];
 const SIZES: [(u32, u32); 5] = [(64, 48), (48, 64), (1, 1), (64, 48), (8, 8)];
-
-fn hash_pixels(hash: u64, pixels: &[u8]) -> u64 {
-    let mut hash = hash;
-    for &byte in pixels {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
 
 type RgbRect = (i32, i32, u32, u32, [u8; 3]);
 
@@ -133,7 +127,7 @@ fn draw_frame(target: &mut Offscreen, draw: &Draw, hash: &mut u64) {
         }
     }
     black_box(target.pixels());
-    *hash = hash_pixels(*hash, target.pixels());
+    profile::fnv1a_update(hash, target.pixels());
 }
 
 /// The rectangle deck named by a base mode. Batch and direct runs

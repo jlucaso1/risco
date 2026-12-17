@@ -90,19 +90,10 @@ impl Editor {
     }
 
     fn clamp(shape: &mut Shape, [w, h]: [f32; 2]) {
-        fn bound(value: f32, min: f32, max: f32) -> f32 {
-            if value < min {
-                min
-            } else if value > max {
-                max
-            } else {
-                value
-            }
-        }
-        shape.w = bound(shape.w, MIN_SIZE, w.max(MIN_SIZE));
-        shape.h = bound(shape.h, MIN_SIZE, h.max(MIN_SIZE));
-        shape.x = bound(shape.x, 0., (w - shape.w).max(0.));
-        shape.y = bound(shape.y, 0., (h - shape.h).max(0.));
+        shape.w = shape.w.clamp(MIN_SIZE, w.max(MIN_SIZE));
+        shape.h = shape.h.clamp(MIN_SIZE, h.max(MIN_SIZE));
+        shape.x = shape.x.clamp(0., (w - shape.w).max(0.));
+        shape.y = shape.y.clamp(0., (h - shape.h).max(0.));
     }
 
     fn selected_shape(&mut self) -> Option<&mut Shape> {
@@ -348,25 +339,32 @@ mod tests {
 
     const SIZE: [f32; 2] = [640., 400.];
 
-    fn enter(editor: &mut Editor, position: [f32; 2]) {
-        editor.handle(InputEvent::PointerEnter { position }, SIZE);
+    fn enter(position: [f32; 2]) -> InputEvent {
+        InputEvent::PointerEnter { position }
     }
 
-    fn motion(editor: &mut Editor, position: [f32; 2]) {
-        editor.handle(InputEvent::PointerMotion { position }, SIZE);
+    fn motion(position: [f32; 2]) -> InputEvent {
+        InputEvent::PointerMotion { position }
     }
 
-    fn button(editor: &mut Editor, button: PointerButton, pressed: bool) {
-        editor.handle(InputEvent::PointerButton { button, pressed }, SIZE);
+    fn button(button: PointerButton, pressed: bool) -> InputEvent {
+        InputEvent::PointerButton { button, pressed }
     }
 
-    fn key(editor: &mut Editor, key: Key, pressed: bool) {
-        editor.handle(InputEvent::Key { key, pressed }, SIZE);
+    fn key(which: Key, pressed: bool) -> InputEvent {
+        InputEvent::Key {
+            key: which,
+            pressed,
+        }
+    }
+
+    fn axis(axis: PointerAxis, value: f32) -> InputEvent {
+        InputEvent::PointerAxis { axis, value }
     }
 
     fn press(editor: &mut Editor, which: Key) {
-        key(editor, which, true);
-        key(editor, which, false);
+        editor.handle(key(which, true), SIZE);
+        editor.handle(key(which, false), SIZE);
     }
 
     fn fresh_like(editor: &Editor) -> Editor {
@@ -385,26 +383,26 @@ mod tests {
     #[test]
     fn dragging_moves_the_shape_and_clamps_to_the_window() {
         let mut editor = Editor::new();
-        enter(&mut editor, [40., 40.]);
-        button(&mut editor, PointerButton::LEFT, true);
+        editor.handle(enter([40., 40.]), SIZE);
+        editor.handle(button(PointerButton::LEFT, true), SIZE);
         assert_eq!(editor.selected, Some(0));
-        motion(&mut editor, [1000., 1000.]);
+        editor.handle(motion([1000., 1000.]), SIZE);
         let shape = editor.shapes[0];
         assert_eq!([shape.x, shape.y], [SIZE[0] - shape.w, SIZE[1] - shape.h]);
-        button(&mut editor, PointerButton::LEFT, false);
-        motion(&mut editor, [40., 40.]);
+        editor.handle(button(PointerButton::LEFT, false), SIZE);
+        editor.handle(motion([40., 40.]), SIZE);
         assert_eq!(editor.shapes[0].x, SIZE[0] - shape.w);
     }
 
     #[test]
     fn pointer_leave_cancels_the_drag_but_keeps_the_selection() {
         let mut editor = Editor::new();
-        enter(&mut editor, [40., 40.]);
-        button(&mut editor, PointerButton::LEFT, true);
-        motion(&mut editor, [100., 90.]);
+        editor.handle(enter([40., 40.]), SIZE);
+        editor.handle(button(PointerButton::LEFT, true), SIZE);
+        editor.handle(motion([100., 90.]), SIZE);
         let moved = editor.shapes[0];
         editor.handle(InputEvent::PointerLeave, SIZE);
-        motion(&mut editor, [300., 300.]);
+        editor.handle(motion([300., 300.]), SIZE);
         assert_eq!(editor.selected, Some(0));
         assert_eq!([editor.shapes[0].x, editor.shapes[0].y], [moved.x, moved.y]);
     }
@@ -412,11 +410,11 @@ mod tests {
     #[test]
     fn clicking_empty_space_deselects() {
         let mut editor = Editor::new();
-        enter(&mut editor, [40., 40.]);
-        button(&mut editor, PointerButton::LEFT, true);
-        button(&mut editor, PointerButton::LEFT, false);
-        enter(&mut editor, [600., 380.]);
-        button(&mut editor, PointerButton::LEFT, true);
+        editor.handle(enter([40., 40.]), SIZE);
+        editor.handle(button(PointerButton::LEFT, true), SIZE);
+        editor.handle(button(PointerButton::LEFT, false), SIZE);
+        editor.handle(enter([600., 380.]), SIZE);
+        editor.handle(button(PointerButton::LEFT, true), SIZE);
         assert_eq!(editor.selected, None);
     }
 
@@ -430,11 +428,11 @@ mod tests {
             h: 72.,
             color: PALETTE[0],
         });
-        enter(&mut editor, [40., 40.]);
-        button(&mut editor, PointerButton::LEFT, true);
+        editor.handle(enter([40., 40.]), SIZE);
+        editor.handle(button(PointerButton::LEFT, true), SIZE);
         assert_eq!(editor.selected, Some(5));
-        button(&mut editor, PointerButton::LEFT, false);
-        button(&mut editor, PointerButton::RIGHT, true);
+        editor.handle(button(PointerButton::LEFT, false), SIZE);
+        editor.handle(button(PointerButton::RIGHT, true), SIZE);
         assert_eq!(editor.shapes[5].color, PALETTE[1]);
         assert_eq!(editor.shapes[0].color, PALETTE[0]);
     }
@@ -446,10 +444,10 @@ mod tests {
         assert_eq!(editor.selected, Some(0));
         press(&mut editor, Key::TAB);
         assert_eq!(editor.selected, Some(1));
-        key(&mut editor, Key::LEFT_SHIFT, true);
+        editor.handle(key(Key::LEFT_SHIFT, true), SIZE);
         press(&mut editor, Key::TAB);
         assert_eq!(editor.selected, Some(0));
-        key(&mut editor, Key::LEFT_SHIFT, false);
+        editor.handle(key(Key::LEFT_SHIFT, false), SIZE);
         press(&mut editor, Key::TAB);
         assert_eq!(editor.selected, Some(1));
         editor.handle(InputEvent::KeyboardLeave, SIZE);
@@ -461,13 +459,13 @@ mod tests {
         let mut editor = Editor::new();
         press(&mut editor, Key::TAB);
         assert_eq!(editor.selected, Some(0));
-        key(&mut editor, Key::LEFT_SHIFT, true);
-        key(&mut editor, Key::RIGHT_SHIFT, true);
-        key(&mut editor, Key::LEFT_SHIFT, false);
+        editor.handle(key(Key::LEFT_SHIFT, true), SIZE);
+        editor.handle(key(Key::RIGHT_SHIFT, true), SIZE);
+        editor.handle(key(Key::LEFT_SHIFT, false), SIZE);
         assert!(editor.shift_held());
         press(&mut editor, Key::TAB);
         assert_eq!(editor.selected, Some(editor.shapes.len() - 1));
-        key(&mut editor, Key::RIGHT_SHIFT, false);
+        editor.handle(key(Key::RIGHT_SHIFT, false), SIZE);
         assert!(!editor.shift_held());
         press(&mut editor, Key::TAB);
         assert_eq!(editor.selected, Some(0));
@@ -480,10 +478,10 @@ mod tests {
         let before = editor.shapes[0];
         press(&mut editor, Key::RIGHT);
         assert_eq!(editor.shapes[0].x, before.x + 4.);
-        key(&mut editor, Key::LEFT_SHIFT, true);
+        editor.handle(key(Key::LEFT_SHIFT, true), SIZE);
         press(&mut editor, Key::DOWN);
         assert_eq!(editor.shapes[0].y, before.y + 16.);
-        key(&mut editor, Key::LEFT_SHIFT, false);
+        editor.handle(key(Key::LEFT_SHIFT, false), SIZE);
         press(&mut editor, Key::RIGHT_BRACE);
         assert_eq!(editor.shapes[0].w, before.w + 8.);
         press(&mut editor, Key::MINUS);
@@ -492,13 +490,7 @@ mod tests {
             press(&mut editor, Key::MINUS);
         }
         assert_eq!(editor.shapes[0].h, MIN_SIZE);
-        editor.handle(
-            InputEvent::PointerAxis {
-                axis: PointerAxis::VERTICAL,
-                value: -100.,
-            },
-            SIZE,
-        );
+        editor.handle(axis(PointerAxis::VERTICAL, -100.), SIZE);
         assert_eq!(editor.shapes[0].h, MIN_SIZE);
         press(&mut editor, Key::R);
         assert_eq!(editor.shapes[0].color, PALETTE[1]);
@@ -540,43 +532,15 @@ mod tests {
         let mut scene = Scene::default();
         let batches: Vec<Vec<InputEvent>> = vec![
             vec![
-                InputEvent::PointerEnter {
-                    position: [40., 40.],
-                },
-                InputEvent::PointerButton {
-                    button: PointerButton::LEFT,
-                    pressed: true,
-                },
-                InputEvent::PointerMotion {
-                    position: [90., 80.],
-                },
-                InputEvent::PointerButton {
-                    button: PointerButton::LEFT,
-                    pressed: false,
-                },
+                enter([40., 40.]),
+                button(PointerButton::LEFT, true),
+                motion([90., 80.]),
+                button(PointerButton::LEFT, false),
             ],
-            vec![
-                InputEvent::Key {
-                    key: Key::RIGHT_BRACE,
-                    pressed: true,
-                },
-                InputEvent::Key {
-                    key: Key::R,
-                    pressed: true,
-                },
-            ],
-            vec![InputEvent::Key {
-                key: Key::ENTER,
-                pressed: true,
-            }],
-            vec![InputEvent::Key {
-                key: Key::DELETE,
-                pressed: true,
-            }],
-            vec![InputEvent::PointerAxis {
-                axis: PointerAxis::HORIZONTAL,
-                value: 8.,
-            }],
+            vec![key(Key::RIGHT_BRACE, true), key(Key::R, true)],
+            vec![key(Key::ENTER, true)],
+            vec![key(Key::DELETE, true)],
+            vec![axis(PointerAxis::HORIZONTAL, 8.)],
         ];
         for batch in &batches {
             for &event in batch {
@@ -599,11 +563,11 @@ mod tests {
         // accumulate rounding drift against a fresh absolute build.
         let mut editor = Editor::new();
         let mut scene = Scene::default();
-        enter(&mut editor, [40., 40.]);
-        button(&mut editor, PointerButton::LEFT, true);
+        editor.handle(enter([40., 40.]), SIZE);
+        editor.handle(button(PointerButton::LEFT, true), SIZE);
         for step in 1..=40 {
             let position = [40. + step as f32 * 0.1, 40. + step as f32 * 0.37];
-            motion(&mut editor, position);
+            editor.handle(motion(position), SIZE);
             scene.reset();
             editor.draw(&mut scene, SIZE).unwrap();
             let mut reference = Scene::default();
@@ -611,19 +575,19 @@ mod tests {
             fresh.draw(&mut reference, SIZE).unwrap();
             assert_eq!(scene.overlay.vertices(), reference.overlay.vertices());
         }
-        button(&mut editor, PointerButton::LEFT, false);
+        editor.handle(button(PointerButton::LEFT, false), SIZE);
     }
 
     #[test]
     fn reset_cancels_the_drag_and_the_held_shift() {
         let mut editor = Editor::new();
-        enter(&mut editor, [40., 40.]);
-        button(&mut editor, PointerButton::LEFT, true);
-        key(&mut editor, Key::LEFT_SHIFT, true);
+        editor.handle(enter([40., 40.]), SIZE);
+        editor.handle(button(PointerButton::LEFT, true), SIZE);
+        editor.handle(key(Key::LEFT_SHIFT, true), SIZE);
         let before = editor.shapes[0];
         editor.handle(InputEvent::Reset, SIZE);
         assert!(!editor.shift_held());
-        motion(&mut editor, [300., 300.]);
+        editor.handle(motion([300., 300.]), SIZE);
         assert_eq!(
             [editor.shapes[0].x, editor.shapes[0].y],
             [before.x, before.y]
@@ -652,7 +616,7 @@ mod tests {
         assert!(editor.shift_held());
         press(&mut editor, Key::TAB);
         assert_eq!(editor.selected, Some(editor.shapes.len() - 1));
-        key(&mut editor, Key::LEFT_SHIFT, false);
+        editor.handle(key(Key::LEFT_SHIFT, false), SIZE);
         assert!(!editor.shift_held());
     }
 }

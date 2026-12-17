@@ -1,3 +1,5 @@
+#[cfg(test)]
+use super::device::destroy_if_present;
 #[cfg(feature = "textures")]
 use super::texture::TextureStore;
 use super::{
@@ -595,6 +597,16 @@ fn grow(buffer: &mut Buffer, ctx: &Context, bytes: usize, kind: BufferKind) -> R
     Ok(true)
 }
 
+/// View `len` elements of a mapped host buffer as uninitialized storage.
+///
+/// # Safety
+/// The caller must guarantee the image fence completed, so no submission
+/// reads the buffer, `len` fits the buffer capacity, the mapping is
+/// aligned for `T`, and the returned slice does not outlive the buffer.
+unsafe fn mapped<T>(buffer: &mut Buffer, len: usize) -> &mut [MaybeUninit<T>] {
+    unsafe { std::slice::from_raw_parts_mut(buffer.data.cast::<MaybeUninit<T>>(), len) }
+}
+
 pub(super) struct FrameBuffers<const N: usize> {
     upload: Buffer,
     uploaded: [Upload; N],
@@ -810,23 +822,12 @@ impl<const N: usize> Frame<N> {
                 self.recorded = None;
                 self.buffers.mesh_slots = std::array::from_fn(|_| MeshSlot::default());
             }
-            // SAFETY: The fence completed in prepare's wait(). Buffer
-            // capacities cover both totals and the mappings are
-            // aligned for Vertex and u32. Meshes are immutable and
-            // keyed by their construction id, so a matching slot
-            // still holds the same bytes at the same offset.
-            let vertex_dst = unsafe {
-                std::slice::from_raw_parts_mut(
-                    self.buffers.mesh_upload.data.cast::<MaybeUninit<Vertex>>(),
-                    total_vertices,
-                )
-            };
-            let index_dst = unsafe {
-                std::slice::from_raw_parts_mut(
-                    self.buffers.mesh_index.data.cast::<MaybeUninit<u32>>(),
-                    total_indices,
-                )
-            };
+            // SAFETY: The fence completed in prepare's wait(), and the
+            // grow calls above made both capacities cover the totals.
+            // Meshes are immutable and keyed by their construction id, so
+            // a matching slot still holds the same bytes at the same offset.
+            let vertex_dst = unsafe { mapped(&mut self.buffers.mesh_upload, total_vertices) };
+            let index_dst = unsafe { mapped(&mut self.buffers.mesh_index, total_indices) };
             let (mut voff, mut ioff) = (0usize, 0usize);
             for (slot, layer) in self.buffers.mesh_slots.iter_mut().zip(scene.layers.iter()) {
                 match drawing_mesh(layer) {
@@ -883,24 +884,12 @@ impl<const N: usize> Frame<N> {
             )? {
                 self.recorded = None;
             }
-            // SAFETY: The fence completed in prepare's wait(), so no
-            // submission reads the buffer. Its capacity covers
-            // `total_instances` matrices, and the destination
-            // borrows the mapped memory only until the end of this
-            // block, after every element has been written with
-            // `MaybeUninit::write`. The buffer is owned by this
-            // frame, outliving the submissions that read it. Each
-            // matrix is the same view-projection times instance
-            // product the per-instance draws pushed before.
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(
-                    self.buffers
-                        .instance_upload
-                        .data
-                        .cast::<MaybeUninit<Matrix>>(),
-                    total_instances,
-                )
-            };
+            // SAFETY: The fence completed in prepare's wait(), the grow
+            // above made the capacity cover `total_instances`, and every
+            // element is written with `MaybeUninit::write` before this
+            // block ends. Each matrix is the same view-projection times
+            // instance product the per-instance draws pushed before.
+            let dst = unsafe { mapped(&mut self.buffers.instance_upload, total_instances) };
             let size = [extent.width as i32, extent.height as i32];
             let mut world: Option<Matrix> = None;
             let mut first = 0usize;
@@ -952,14 +941,10 @@ impl<const N: usize> Frame<N> {
             self.buffers.uploaded = std::array::from_fn(|_| Upload::default());
         }
         if total != 0 {
-            // SAFETY: The image fence has completed, the offset-zero mapping is
-            // aligned for Vertex, and its capacity covers the complete draw list.
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(
-                    self.buffers.upload.data.cast::<MaybeUninit<Vertex>>(),
-                    total,
-                )
-            };
+            // SAFETY: The image fence has completed, the offset-zero
+            // mapping is aligned for Vertex, and its capacity covers the
+            // complete draw list.
+            let dst = unsafe { mapped(&mut self.buffers.upload, total) };
             let mut offset = 0;
             for (slot, layer) in self.buffers.uploaded.iter_mut().zip(scene.layers) {
                 if let Some(batch) = layer.batch() {
@@ -987,15 +972,7 @@ impl<const N: usize> Frame<N> {
             if total_tex != 0 {
                 // SAFETY: The fence completed in prepare's wait(), and the
                 // mapping capacity covers every textured vertex.
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        self.buffers
-                            .tex_upload
-                            .data
-                            .cast::<MaybeUninit<TexturedVertex>>(),
-                        total_tex,
-                    )
-                };
+                let dst = unsafe { mapped(&mut self.buffers.tex_upload, total_tex) };
                 let mut offset = 0usize;
                 for (slot, layer) in self.buffers.tex_uploaded.iter_mut().zip(scene.layers) {
                     match layer.textured() {
@@ -1413,9 +1390,7 @@ impl<const N: usize> Drop for Frame<N> {
         }
         unsafe {
             #[cfg(test)]
-            if !self.queries.0.is_null() {
-                vk::destroy_query_pool(self.device, self.queries, null());
-            }
+            destroy_if_present(self.device, self.queries, vk::destroy_query_pool);
             vk::destroy_semaphore(self.device, self.acquired, null());
             vk::destroy_semaphore(self.device, self.rendered, null());
             vk::destroy_fence(self.device, self.fence, null());
