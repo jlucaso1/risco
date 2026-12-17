@@ -195,6 +195,18 @@ jq -e '.color == "red"' <<<"$badge" >/dev/null ||
     bad "exceeded drift badge is not red: $badge"
 ok "badge turns red past the drift limit"
 
+# Replaying the first recorded commit after newer commits must not
+# append it again or move the drift window back to the old values.
+before_lines=$(wc -l <"$history" | tr -d ' ')
+"$root/tools/budget-history.sh" append "$scratch/equal.json" "$history" >/dev/null
+[[ $(wc -l <"$history" | tr -d ' ') == "$before_lines" ]] ||
+    bad "append replayed an older commit that is already recorded"
+ok "append dedupes against every recorded commit, not only the last"
+badge=$("$root/tools/budget-history.sh" badge "$history")
+jq -e '.color == "red"' <<<"$badge" >/dev/null ||
+    bad "replayed older commit changed the drift badge: $badge"
+ok "replaying an older commit keeps the latest drift verdict"
+
 "$root/tools/budget-history.sh" render-md "$history" "$scratch/history.md" >/dev/null
 grep -q 'Budget history' "$scratch/history.md" || bad "rendered history missing title"
 grep -q 'cand00000' "$scratch/history.md" || bad "rendered history missing commit"

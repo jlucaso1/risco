@@ -111,7 +111,12 @@ case $mode in
         [[ -f $budgets_file ]] || die "budgets file not found: $budgets_file"
         commit=$(jq -r .candidate_commit "$measurements")
         commit=${commit%%+dirty}
-        if [[ -s $history ]] && [[ $(tail -1 "$history" | jq -r .commit) == "$commit" ]]; then
+        # Dedupe against every recorded commit, not only the last.
+        # A rerun of an older merge must not append its measurement
+        # again after newer commits, or drift would compare the
+        # first entry against the replayed old one instead of the
+        # latest main measurement.
+        if [[ -s $history ]] && [[ $(jq -s --arg c "$commit" 'any(.[]; .commit == $c)' "$history") == true ]]; then
             echo "history already records $commit"
             exit 0
         fi
