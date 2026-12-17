@@ -1892,6 +1892,21 @@ macro_rules! rect_pair_geometry {
     }};
 }
 
+fn two_distinct(values: [f32; 6]) -> Option<(f32, f32)> {
+    let mut seen = [values[0], values[0]];
+    let mut count = 1usize;
+    for &v in &values[1..] {
+        if v != seen[0] && (count < 2 || v != seen[1]) {
+            if count == 2 {
+                return None;
+            }
+            seen[count] = v;
+            count += 1;
+        }
+    }
+    (count == 2).then(|| (seen[0].min(seen[1]), seen[0].max(seen[1])))
+}
+
 /// Corner classification for a non-canonical rect pair: edges
 /// plus corner colors in top-left, top-right, bottom-left,
 /// bottom-right order, when the six vertices are the corners of
@@ -1919,32 +1934,8 @@ fn rect_corners(
         second[1].position[1],
         second[2].position[1],
     ];
-    let mut seen_x = [xs[0], xs[0]];
-    let mut nx = 1usize;
-    for &v in &xs[1..] {
-        if v != seen_x[0] && (nx < 2 || v != seen_x[1]) {
-            if nx == 2 {
-                return None;
-            }
-            seen_x[nx] = v;
-            nx += 1;
-        }
-    }
-    let mut seen_y = [ys[0], ys[0]];
-    let mut ny = 1usize;
-    for &v in &ys[1..] {
-        if v != seen_y[0] && (ny < 2 || v != seen_y[1]) {
-            if ny == 2 {
-                return None;
-            }
-            seen_y[ny] = v;
-            ny += 1;
-        }
-    }
-    let left = xs.iter().copied().fold(xs[0], f32::min);
-    let right = xs.iter().copied().fold(xs[0], f32::max);
-    let top = ys.iter().copied().fold(ys[0], f32::min);
-    let bottom = ys.iter().copied().fold(ys[0], f32::max);
+    let (left, right) = two_distinct(xs)?;
+    let (top, bottom) = two_distinct(ys)?;
     if !(left < right && top < bottom) {
         return None;
     }
