@@ -49,13 +49,14 @@ fn main() -> DrawResult {
         for &event in frame.events {
             editor.handle(event, frame.size);
         }
-        if !editor.dirty(frame.size) {
-            return Ok(risco::Control::Skip);
+        let control = editor.control(frame.size);
+        if control == risco::Control::Skip {
+            return Ok(control);
         }
         editor.draw(scene, frame.size)?;
         editor.presented_selected = editor.selected;
         editor.presented_size = frame.size;
-        Ok(risco::Control::Wait)
+        Ok(control)
     })
 }
 
@@ -91,6 +92,20 @@ impl Editor {
             right_shift: false,
             presented_selected: None,
             presented_size: [0.; 2],
+        }
+    }
+
+    fn control(&self, size: [f32; 2]) -> risco::Control {
+        if !self.dirty(size) {
+            risco::Control::Skip
+        } else if self.drag.is_some() {
+            // Requesting the next frame paces drag presents to the
+            // compositor instead of presenting per motion event.
+            // Input queued meanwhile drains at the callback, so the
+            // shape still lands on the latest pointer position.
+            risco::Control::Animate
+        } else {
+            risco::Control::Wait
         }
     }
 
@@ -618,6 +633,30 @@ mod tests {
         editor.presented_size = SIZE;
         assert!(!editor.dirty(SIZE));
         assert!(editor.dirty([800., SIZE[1]]));
+    }
+
+    #[test]
+    fn control_skips_clean_skips_animates_dragging_and_waits_otherwise() {
+        let mut editor = Editor::new();
+        editor.drawn = editor.shapes.clone();
+        editor.presented_selected = editor.selected;
+        editor.presented_size = SIZE;
+        editor.handle(enter([40., 40.]), SIZE);
+        editor.handle(motion([100., 100.]), SIZE);
+        assert!(matches!(editor.control(SIZE), risco::Control::Skip));
+        // Pressing selects and starts a drag, so presents animate.
+        editor.handle(button(PointerButton::LEFT, true), SIZE);
+        assert!(matches!(editor.control(SIZE), risco::Control::Animate));
+        editor.handle(motion([120., 110.]), SIZE);
+        assert!(matches!(editor.control(SIZE), risco::Control::Animate));
+        // Releasing ends the drag, so the final position waits.
+        editor.handle(button(PointerButton::LEFT, false), SIZE);
+        assert!(matches!(editor.control(SIZE), risco::Control::Wait));
+        // After presenting that state, a clean wakeup skips again.
+        editor.drawn = editor.shapes.clone();
+        editor.presented_selected = editor.selected;
+        editor.presented_size = SIZE;
+        assert!(matches!(editor.control(SIZE), risco::Control::Skip));
     }
 
     #[test]
