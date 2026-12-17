@@ -127,7 +127,7 @@ case $mode in
         # after a force push, falls through and appends as before.
         if [[ -s $history ]]; then
             last_commit=$(tail -1 "$history" | jq -r .commit)
-            if [[ -n $last_commit ]] && git -C "$root" merge-base --is-ancestor "$commit" "$last_commit" 2>/dev/null; then
+            if [[ -n $last_commit ]] && git merge-base --is-ancestor "$commit" "$last_commit" 2>/dev/null; then
                 echo "history records a newer commit ($last_commit); skipping older $commit"
                 exit 0
             fi

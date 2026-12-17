@@ -208,14 +208,23 @@ jq -e '.color == "red"' <<<"$badge" >/dev/null ||
 ok "replaying an older commit keeps the latest drift verdict"
 
 # A late workflow for an older merge that never recorded must not
-# become the drift endpoint after a newer commit was recorded.
-older=$(git -C "$root" rev-parse HEAD~1)
-newer=$(git -C "$root" rev-parse HEAD)
+# become the drift endpoint after a newer commit was recorded. The
+# ancestor pair lives in a scratch repository so the case also
+# works in the shallow checkout the Forge job runs in.
+late_repo="$scratch/late-repo"
+mkdir -p "$late_repo"
+git -C "$late_repo" init -q
+git -C "$late_repo" config user.name fixture
+git -C "$late_repo" config user.email fixture@example.invalid
+git -C "$late_repo" commit -q --allow-empty -m older
+older=$(git -C "$late_repo" rev-parse HEAD)
+git -C "$late_repo" commit -q --allow-empty -m newer
+newer=$(git -C "$late_repo" rev-parse HEAD)
 jq --arg c "$newer" '.candidate_commit = $c' "$scratch/drift11.json" >"$scratch/newer.json"
 jq --arg c "$older" '.candidate_commit = $c' "$scratch/equal.json" >"$scratch/older.json"
-late_history="$scratch/late-history.jsonl"
-"$root/tools/budget-history.sh" append "$scratch/newer.json" "$late_history" >/dev/null
-"$root/tools/budget-history.sh" append "$scratch/older.json" "$late_history" >/dev/null
+late_history="$late_repo/history.jsonl"
+(cd "$late_repo" && "$root/tools/budget-history.sh" append "$scratch/newer.json" "$late_history" >/dev/null)
+(cd "$late_repo" && "$root/tools/budget-history.sh" append "$scratch/older.json" "$late_history" >/dev/null)
 [[ $(wc -l <"$late_history" | tr -d ' ') == 1 ]] ||
     bad "append accepted an older ancestor after a newer commit"
 ok "append skips an older ancestor of the latest recorded commit"
