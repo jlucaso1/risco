@@ -331,43 +331,36 @@ impl Face {
             return Err(Error::InvalidFont);
         }
         let (width, height) = (bitmap.width, bitmap.rows);
-        if width == 0 && height == 0 {
-            return Ok(StagedGlyph {
-                ch,
-                index,
-                advance,
-                bearing_x,
-                bearing_top,
-                width: 0,
-                height: 0,
-                gray: Vec::new(),
-            });
-        }
-        if width == 0
-            || height == 0
-            || width > MAX_ATLAS_DIMENSION
-            || height > MAX_ATLAS_DIMENSION
-            || bitmap.pixel_mode != FT_PIXEL_MODE_GRAY
-            || bitmap.buffer.is_null()
-            || !(2..=256).contains(&bitmap.num_grays)
-        {
-            return Err(Error::InvalidFont);
-        }
-        // Bound the tight copy before allocating it. The caller budget is
-        // the atlas texel count, so the staged total stays bounded too.
-        let area = (width as usize)
-            .checked_mul(height as usize)
-            .ok_or(Error::InvalidFont)?;
-        if area > *area_left {
-            return Err(Error::InvalidFont);
-        }
-        // SAFETY: the rasterizer owns this buffer for the glyph slot and its
-        // allocation spans one stride per row. The slot stays untouched
-        // until the copy finishes. Only live width bytes per row get sliced.
-        let gray = unsafe {
-            unpack_gray_ptr(bitmap.buffer, width, height, bitmap.pitch, bitmap.num_grays)
-        }?;
-        *area_left -= area;
+        let (width, height, gray) = if width == 0 && height == 0 {
+            (0, 0, Vec::new())
+        } else {
+            if width == 0
+                || height == 0
+                || width > MAX_ATLAS_DIMENSION
+                || height > MAX_ATLAS_DIMENSION
+                || bitmap.pixel_mode != FT_PIXEL_MODE_GRAY
+                || bitmap.buffer.is_null()
+                || !(2..=256).contains(&bitmap.num_grays)
+            {
+                return Err(Error::InvalidFont);
+            }
+            // Bound the tight copy before allocating it. The caller budget is
+            // the atlas texel count, so the staged total stays bounded too.
+            let area = (width as usize)
+                .checked_mul(height as usize)
+                .ok_or(Error::InvalidFont)?;
+            if area > *area_left {
+                return Err(Error::InvalidFont);
+            }
+            // SAFETY: the rasterizer owns this buffer for the glyph slot and its
+            // allocation spans one stride per row. The slot stays untouched
+            // until the copy finishes. Only live width bytes per row get sliced.
+            let gray = unsafe {
+                unpack_gray_ptr(bitmap.buffer, width, height, bitmap.pitch, bitmap.num_grays)
+            }?;
+            *area_left -= area;
+            (width, height, gray)
+        };
         Ok(StagedGlyph {
             ch,
             index,

@@ -58,13 +58,6 @@ fn walk(
     y.checked_add(row_height)
 }
 
-/// Shelf height at `width`, or None when it passes `cap` or a checked
-/// sum overflows. Used height never shrinks, so passing the cap ends
-/// the trial early.
-fn shelf_height(staged: &[StagedGlyph], width: u32, cap: u32) -> Option<u32> {
-    walk(staged, width, cap, |_, _, _| true)
-}
-
 /// Shelf pack over the power-of-two widths that fit the widest cell,
 /// keeping the smallest area, then the squarest shape. Glyphs keep
 /// charset order, which keeps the atlas stable between runs of the
@@ -93,7 +86,7 @@ pub(super) fn pack(staged: &[StagedGlyph]) -> DrawResult<PackedAtlas> {
     let mut best: Option<(u64, u32, u32, u32)> = None;
     let mut width = widest.next_power_of_two();
     while width <= MAX_ATLAS_DIMENSION {
-        if let Some(height) = shelf_height(staged, width, MAX_ATLAS_DIMENSION)
+        if let Some(height) = walk(staged, width, MAX_ATLAS_DIMENSION, |_, _, _| true)
             && height > 0
         {
             let area = u64::from(width) * u64::from(height);

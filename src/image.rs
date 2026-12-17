@@ -204,18 +204,14 @@ impl Image {
     fn validate_rect(&self, rect: ImageRect) -> DrawResult<usize> {
         let right = u64::from(rect.x) + u64::from(rect.width);
         let bottom = u64::from(rect.y) + u64::from(rect.height);
-        let bytes = u64::from(rect.width)
-            .checked_mul(u64::from(rect.height))
-            .and_then(|texels| texels.checked_mul(4));
-        match bytes {
+        match checked_rgba_bytes(rect.width, rect.height) {
             Some(bytes)
                 if rect.width > 0
                     && rect.height > 0
                     && right <= u64::from(self.width)
-                    && bottom <= u64::from(self.height)
-                    && bytes <= usize::MAX as u64 =>
+                    && bottom <= u64::from(self.height) =>
             {
-                Ok(bytes as usize)
+                Ok(bytes)
             }
             _ => Err(Error::InvalidImage),
         }

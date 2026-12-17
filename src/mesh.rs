@@ -212,16 +212,10 @@ pub(crate) fn checked_expansion(instances: usize, indices: usize) -> DrawResult<
         .ok_or(Error::CapacityOverflow)
 }
 
+// Zero stays reserved for "no mesh". Minting never wraps, so mesh
+// ids cannot repeat or become zero.
 #[cfg(any(feature = "window", test))]
 static NEXT_MESH: AtomicU64 = AtomicU64::new(1);
-
-/// Mint the next mesh id. Zero stays reserved for "no mesh", and
-/// exhaustion returns `CapacityOverflow` without wrapping the
-/// counter, so ids can never repeat or become zero.
-#[cfg(any(feature = "window", test))]
-fn next_mesh_id(counter: &AtomicU64) -> DrawResult<u64> {
-    crate::mint_id(counter)
-}
 
 /// A reusable indexed mesh. Vertices are packed [`Vertex`] values and
 /// indexes are `u32` positions into them, three per triangle.
@@ -261,7 +255,7 @@ impl Mesh {
             return Err(Error::CapacityOverflow);
         }
         #[cfg(any(feature = "window", test))]
-        let id = next_mesh_id(&NEXT_MESH)?;
+        let id = crate::mint_id(&NEXT_MESH)?;
         let owned_vertices = try_vec_from_slice(vertices)?;
         let owned_indices = try_vec_from_slice(indices)?;
         Ok(Self {
@@ -395,12 +389,12 @@ mod tests {
     fn mesh_id_counter_rejects_exhaustion_without_wrapping() {
         let exhausted = AtomicU64::new(u64::MAX);
         assert_eq!(
-            next_mesh_id(&exhausted),
+            crate::mint_id(&exhausted),
             Err(crate::Error::CapacityOverflow)
         );
         assert_eq!(exhausted.load(Ordering::Relaxed), u64::MAX);
         let counter = AtomicU64::new(41);
-        assert_eq!(next_mesh_id(&counter), Ok(41));
+        assert_eq!(crate::mint_id(&counter), Ok(41));
         assert_eq!(counter.load(Ordering::Relaxed), 42);
     }
 

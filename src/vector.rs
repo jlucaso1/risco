@@ -131,6 +131,16 @@ fn append_shape(
     batch.try_append(emit)
 }
 
+fn clamp_count(raw: f64, minimum: usize, maximum: usize) -> usize {
+    if raw <= minimum as f64 {
+        minimum
+    } else if raw >= maximum as f64 {
+        maximum
+    } else {
+        raw as usize
+    }
+}
+
 fn arc_segments(radius: f64, sweep: f64, minimum: usize, maximum: usize) -> usize {
     if radius <= 0. {
         return minimum;
@@ -140,14 +150,7 @@ fn arc_segments(radius: f64, sweep: f64, minimum: usize, maximum: usize) -> usiz
     if step <= 0. {
         return maximum;
     }
-    let raw = (sweep / step).ceil();
-    if raw <= minimum as f64 {
-        minimum
-    } else if raw >= maximum as f64 {
-        maximum
-    } else {
-        raw as usize
-    }
+    clamp_count((sweep / step).ceil(), minimum, maximum)
 }
 
 fn circle_segments(radius: f64) -> usize {
@@ -197,13 +200,7 @@ fn bezier_segments_from_bound(bound: f64) -> usize {
         return 1;
     }
     let raw = (bound / (8. * EDGE_TOLERANCE)).sqrt().ceil();
-    if raw <= 1. {
-        1
-    } else if raw >= MAX_BEZIER_SEGMENTS as f64 {
-        MAX_BEZIER_SEGMENTS
-    } else {
-        raw as usize
-    }
+    clamp_count(raw, 1, MAX_BEZIER_SEGMENTS)
 }
 
 fn quadratic_at(start: Pt, control: Pt, end: Pt, t: f64) -> Pt {
