@@ -126,6 +126,11 @@ toolchain=$($cargo --version 2>/dev/null | head -1 || echo unknown)
 # Incremental builds lay out code differently per build directory,
 # which would move binary sizes on identical code. CI sets this too.
 export CARGO_INCREMENTAL=0
+# Pin codegen partitioning to one unit on both sides. Without it
+# the unit count varied between sides on CI runners (4 units in
+# the base rlib archive against 5 in the candidate one), which
+# moved sizes and instruction counts on identical code.
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C codegen-units=1"
 
 work="$out_dir/work"
 mkdir -p "$work"
