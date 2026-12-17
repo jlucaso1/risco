@@ -175,6 +175,17 @@ pub(super) struct Pipelines {
     pub tex_world: vk::Pipeline,
 }
 
+macro_rules! ensure_pipeline {
+    ($name:ident, $field:ident, $state:expr) => {
+        pub(super) fn $name(&mut self) -> Result<vk::Pipeline> {
+            if self.$field.0.is_null() {
+                self.$field = self.scene_pipeline($state)?;
+            }
+            Ok(self.$field)
+        }
+    };
+}
+
 impl Pipelines {
     pub fn new(
         device: vk::Device,
@@ -267,26 +278,13 @@ impl Pipelines {
         Ok(pipelines)
     }
 
-    pub(super) fn ensure_backdrop(&mut self) -> Result<vk::Pipeline> {
-        if self.backdrop.0.is_null() {
-            self.backdrop = self.scene_pipeline(State::Backdrop)?;
-        }
-        Ok(self.backdrop)
-    }
-
-    pub(super) fn ensure_flat_opaque(&mut self) -> Result<vk::Pipeline> {
-        if self.flat_opaque.0.is_null() {
-            self.flat_opaque = self.scene_pipeline(State::OpaqueFlat)?;
-        }
-        Ok(self.flat_opaque)
-    }
-
-    pub(super) fn ensure_backdrop_opaque(&mut self) -> Result<vk::Pipeline> {
-        if self.backdrop_opaque.0.is_null() {
-            self.backdrop_opaque = self.scene_pipeline(State::OpaqueBackdrop)?;
-        }
-        Ok(self.backdrop_opaque)
-    }
+    ensure_pipeline!(ensure_backdrop, backdrop, State::Backdrop);
+    ensure_pipeline!(ensure_flat_opaque, flat_opaque, State::OpaqueFlat);
+    ensure_pipeline!(
+        ensure_backdrop_opaque,
+        backdrop_opaque,
+        State::OpaqueBackdrop
+    );
 
     pub(super) fn ensure_pass(&mut self, plan: ClearPlan) -> Result<vk::RenderPass> {
         let Some(slot) = plan.slot() else {
@@ -305,12 +303,7 @@ impl Pipelines {
         }
     }
 
-    pub(super) fn ensure_world_opaque(&mut self) -> Result<vk::Pipeline> {
-        if self.world_opaque.0.is_null() {
-            self.world_opaque = self.scene_pipeline(State::OpaqueWorld)?;
-        }
-        Ok(self.world_opaque)
-    }
+    ensure_pipeline!(ensure_world_opaque, world_opaque, State::OpaqueWorld);
 
     fn scene_pipeline(&self, state: State) -> Result<vk::Pipeline> {
         let vertex = Shader::new(self.device, include_bytes!("scene.vert.spv"))?;
