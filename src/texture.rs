@@ -101,11 +101,19 @@ pub struct TexturedBatch {
     covered_from: u64,
 }
 
+#[inline]
+fn grow_if_needed<T>(values: &mut Vec<T>, additional: usize) -> DrawResult {
+    if additional > values.capacity() - values.len() {
+        crate::grow_vertices_capped(values, additional, u32::MAX as usize)?;
+    }
+    Ok(())
+}
+
 impl TexturedBatch {
     /// Ensures room for more triangles and for one new chunk per triangle.
     pub fn reserve_triangles(&mut self, additional: usize) -> DrawResult {
-        crate::grow_if_needed(&mut self.vertices, additional.saturating_mul(3))?;
-        crate::grow_if_needed(&mut self.chunks, additional)
+        grow_if_needed(&mut self.vertices, additional.saturating_mul(3))?;
+        grow_if_needed(&mut self.chunks, additional)
     }
 
     #[cfg(all(
@@ -117,9 +125,9 @@ impl TexturedBatch {
             return Ok(());
         }
         let vertices = count.checked_mul(6).ok_or(Error::CapacityOverflow)?;
-        crate::grow_if_needed(&mut self.vertices, vertices)?;
+        grow_if_needed(&mut self.vertices, vertices)?;
         // All glyphs in one draw share a texture.
-        crate::grow_if_needed(&mut self.chunks, 1)
+        grow_if_needed(&mut self.chunks, 1)
     }
 
     fn touch(&mut self, range: core::ops::Range<u32>) {
@@ -172,9 +180,9 @@ impl TexturedBatch {
         let merged = self.chunks.last().is_some_and(|chunk| {
             chunk.texture == texture && chunk.first + chunk.count == start as u32
         });
-        crate::grow_if_needed(&mut self.vertices, vertices.len())?;
+        grow_if_needed(&mut self.vertices, vertices.len())?;
         if !merged {
-            crate::grow_if_needed(&mut self.chunks, 1)?;
+            grow_if_needed(&mut self.chunks, 1)?;
         }
         self.vertices.extend_from_slice(vertices);
         if merged {

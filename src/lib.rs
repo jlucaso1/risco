@@ -354,14 +354,6 @@ pub(crate) fn mint_id(counter: &core::sync::atomic::AtomicU64) -> DrawResult<u64
         .ok_or(Error::CapacityOverflow)
 }
 
-#[inline]
-pub(crate) fn grow_if_needed<T>(values: &mut Vec<T>, additional: usize) -> DrawResult {
-    if additional > values.capacity() - values.len() {
-        grow_vertices_capped(values, additional, u32::MAX as usize)?;
-    }
-    Ok(())
-}
-
 #[cold]
 fn grow_vertices_capped<T>(
     vertices: &mut Vec<T>,
