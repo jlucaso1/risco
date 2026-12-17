@@ -166,6 +166,51 @@ Callers that already own compatible memory can draw into it with `SurfaceMut` in
 
 Vulkan A2 swapchain formats store four alpha levels. Each layer rounds to one of those levels, so differences from the CPU result can accumulate. Window transparency also depends on the compositor and the surface format.
 
+## Draw without a window
+
+The drawing core needs no window, GPU or `std`. Store batches and draw into memory you own with `--no-default-features --features text,image,vector,mesh3d`. The `std` feature is on by default and the `window` feature enables it. It adds `std` pieces such as the `std::error::Error` implementation for `Error`. Without it the crate builds as `no_std` with `alloc`, for targets such as `wasm32-unknown-unknown` and `thumbv7em-none-eabihf`. [portable-check.sh](tools/portable-check.sh) compiles the library and a minimal external consumer for both targets in CI, so a change that needs `std` in the core fails the build there.
+
+There are two ways to get pixels out. Export packed vertices to a renderer you own, or draw into borrowed memory with `SurfaceMut`.
+
+```rust
+use risco::{Batch, DrawResult, Rect};
+
+fn main() -> DrawResult {
+    let mut chart = Batch::default();
+    chart.canvas().rect(Rect::new(0., 0., 32., 32.), [87, 248, 206, 255])?;
+    // Each vertex is 16 bytes, position first, then straight RGBA.
+    // Hand the slice to your own renderer, or copy it into storage
+    // you own and reuse the batch next frame.
+    let vertices = chart.vertices();
+    assert_eq!(vertices.len(), 6);
+    assert_eq!(vertices[2].position, [32., 32., 0.]);
+    Ok(())
+}
+```
+
+```rust
+use risco::{DrawResult, SurfaceMut};
+
+fn main() -> DrawResult {
+    // Caller memory with padding after each row, as a display
+    // driver or a canvas backing store hands over. Stride is the
+    // byte distance between row starts.
+    let stride = 8 * 4 + 4;
+    let mut framebuffer = vec![0u8; stride * 4];
+    let mut surface = SurfaceMut::new(&mut framebuffer, 8, 4, stride)?;
+    surface.clear([9, 16, 33, 255]);
+    for row in 0..4 {
+        let padding = &framebuffer[row * stride + 32..row * stride + stride];
+        assert!(padding.iter().all(|byte| *byte == 0));
+    }
+    Ok(())
+}
+```
+
+`SurfaceMut` writes premultiplied RGBA8 bytes, as the section above describes. Convert with `Offscreen::write_straight` before passing pixels to a straight-alpha surface such as a web canvas. `Batch::set_vertex_limit` caps how many vertices a batch may hold, so a caller with a fixed memory budget gets `Error::CapacityOverflow` instead of unbounded growth. The cap is off by default.
+
+Rounding and square root in `no_std` builds match the `std` results exactly. Sine, cosine, arc cosine and hypotenuse are polynomial approximations there and can differ from the `std` results by a few ulp in the ranges drawing code passes. Desktop builds always use the `std` results.
+
 ## Clip drawing to a rectangle
 
 `canvas.clipped(rect)` returns a borrowed canvas that cuts triangles, quads and rectangles at `rect`. The rectangle is in pixel space. Dropping the borrow restores the parent canvas. Nesting `clipped` calls intersects the rectangles, and disjoint rectangles clip everything away.
