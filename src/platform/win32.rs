@@ -7,7 +7,9 @@
 
 #[cfg(feature = "input")]
 use super::input::{InputEvent, InputTracker, Key, PointerAxis, PointerButton, wheel_value};
-use super::{Event, FramePacing, NOMINAL_FRAME_MS, frame_pacing, remaining, wait_timeout_ms};
+use super::{
+    Event, FramePacing, NOMINAL_FRAME_MS, check_window, frame_pacing, remaining, wait_timeout_ms,
+};
 use crate::{DrawResult, Error};
 #[cfg(feature = "input")]
 use std::cell::RefCell;
@@ -704,9 +706,7 @@ impl Connection {
         [w, h]: [u16; 2],
         use_window: impl FnOnce(&Self) -> DrawResult<T>,
     ) -> DrawResult<T> {
-        if w == 0 || h == 0 || title.to_bytes().len() > 1024 || title.to_str().is_err() {
-            return Err(Error::InvalidWindow);
-        }
+        check_window(title, [w, h])?;
         // Declared first so it drops last, after the connection below
         // has destroyed its window.
         let _dpi_guard = DpiGuard::new();

@@ -29,6 +29,16 @@ const NEAR: f64 = 1.;
 const FAR: f64 = 64.;
 const HALF_HEIGHT: f64 = 0.5;
 
+/// Title and initial size checks shared by both window backends.
+/// An empty dimension, an overlong title, or a title that is not
+/// valid UTF-8 fails before any native connection is attempted.
+pub(super) fn check_window(title: &CStr, [w, h]: [u16; 2]) -> DrawResult {
+    if w == 0 || h == 0 || title.to_bytes().len() > 1024 || title.to_str().is_err() {
+        return Err(crate::Error::InvalidWindow);
+    }
+    Ok(())
+}
+
 fn half_width(w: i32, h: i32) -> f64 {
     HALF_HEIGHT * w as f64 / h as f64
 }
