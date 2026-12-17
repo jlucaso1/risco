@@ -547,6 +547,10 @@ mod tests {
     #[test]
     fn zero_extent_is_rejected_before_swapchain_creation() {
         let mut caps = caps(1, 4096);
+        caps.current_extent = vk::Extent2D {
+            width: u32::MAX,
+            height: u32::MAX,
+        };
         assert_eq!(size_of(swapchain_extent(&caps, [0, 240], 4096)), None);
         caps.current_extent = vk::Extent2D {
             width: 0,

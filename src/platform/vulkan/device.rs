@@ -30,6 +30,13 @@ static SHARED_INSTANCE: Mutex<Option<SharedInstance>> = Mutex::new(None);
 
 pub(super) type Result<T> = std::result::Result<T, Error>;
 
+/// Destroy `handle` on `device` when it is not the null handle.
+///
+/// # Safety
+/// For a non-null handle, it must be live, belong to `device`, and be
+/// valid for `destroy` with a null allocator. The caller must also meet
+/// that function's completion and host-synchronization requirements, as
+/// it would for calling `destroy` directly.
 #[allow(dead_code)]
 pub(super) unsafe fn destroy_if_present<T: vk::VkHandle>(
     device: vk::Device,
