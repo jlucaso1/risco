@@ -243,12 +243,7 @@ impl Editor {
                 }
             }
             InputEvent::KeyboardEnter => {}
-            InputEvent::KeyboardLeave => {
-                self.drag = None;
-                self.left_shift = false;
-                self.right_shift = false;
-            }
-            InputEvent::Reset => {
+            InputEvent::KeyboardLeave | InputEvent::Reset => {
                 self.drag = None;
                 self.left_shift = false;
                 self.right_shift = false;
@@ -293,17 +288,18 @@ impl Editor {
                     Self::clamp(shape, size);
                 }
             }
-            Key::LEFT_BRACE | Key::RIGHT_BRACE => {
-                let delta = if key == Key::RIGHT_BRACE { 8. } else { -8. };
+            Key::LEFT_BRACE | Key::RIGHT_BRACE | Key::MINUS | Key::EQUAL => {
+                let delta = if matches!(key, Key::RIGHT_BRACE | Key::EQUAL) {
+                    8.
+                } else {
+                    -8.
+                };
                 if let Some(shape) = self.selected_shape() {
-                    shape.w += delta;
-                    Self::clamp(shape, size);
-                }
-            }
-            Key::MINUS | Key::EQUAL => {
-                let delta = if key == Key::EQUAL { 8. } else { -8. };
-                if let Some(shape) = self.selected_shape() {
-                    shape.h += delta;
+                    if matches!(key, Key::LEFT_BRACE | Key::RIGHT_BRACE) {
+                        shape.w += delta;
+                    } else {
+                        shape.h += delta;
+                    }
                     Self::clamp(shape, size);
                 }
             }
@@ -382,15 +378,13 @@ mod tests {
     fn fresh_like(editor: &Editor) -> Editor {
         Editor {
             shapes: editor.shapes.clone(),
-            drawn: Vec::new(),
-            rects: None,
             selected: editor.selected,
-            drag: None,
             pointer: editor.pointer,
             left_shift: editor.left_shift,
             right_shift: editor.right_shift,
             presented_selected: editor.presented_selected,
             presented_size: editor.presented_size,
+            ..Editor::new()
         }
     }
 

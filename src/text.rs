@@ -162,7 +162,7 @@ impl<'a> BitmapFont<'a> {
         color: Color,
     ) -> DrawResult<Size> {
         if !x.is_finite() || !y.is_finite() {
-            return Err(Error::InvalidText);
+            return Err(Error::InvalidGeometry);
         }
         check_scale(scale)?;
         let (width, height, planned) = self.scan(text, true)?;
@@ -510,11 +510,11 @@ mod tests {
         }
         assert_eq!(
             font().draw(overlay, "ab", f32::NAN, 0., 1., [1; 4]),
-            Err(Error::InvalidText)
+            Err(Error::InvalidGeometry)
         );
         assert_eq!(
             font().draw(overlay, "ab", 0., f32::INFINITY, 1., [1; 4]),
-            Err(Error::InvalidText)
+            Err(Error::InvalidGeometry)
         );
         assert_eq!(
             font().draw(overlay, "ab", 0., 0., f32::MAX, [1; 4]),

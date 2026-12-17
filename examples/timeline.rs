@@ -166,11 +166,11 @@ fn main() -> DrawResult {
         let mut events = [InputEvent::PointerLeave; risco::INPUT_QUEUE_CAPACITY];
         while let Event::Redraw { size, .. } = window.wait()? {
             loop {
-                let count = window.drain_input(&mut events);
-                for &event in &events[..count] {
+                let drained = window.drain_input(&mut events);
+                for &event in drained {
                     app.handle(event, size.map(|n| n as f32));
                 }
-                if count < events.len() {
+                if drained.len() < events.len() {
                     break;
                 }
             }
@@ -627,28 +627,22 @@ impl Timeline {
     fn render(&mut self, size: [f32; 2]) -> DrawResult<Composition<'_, 4>> {
         let lay = layout(size);
         let size_changed = !self.built || self.built_layout != lay;
-        if size_changed {
-            // Scrolling owns the origin here. Navigation recenters in
-            // select() when the event arrives, never in render.
-            self.clamp_origin(lay);
-            self.rebuild_cells(lay)?;
-            self.rebuild_chrome(lay)?;
-            self.rebuild_selection(lay)?;
-            self.rebuild_text(lay)?;
-            self.pending_len = 0;
-            self.pending_overflow = false;
-        } else if self.built_origin != self.origin {
-            // A scroll moves the cells, the chrome scrollbars and the
-            // selection box, but the header, footer and status text
-            // depend only on the layout, so they keep their retained
-            // glyphs instead of paying a text rebuild per scroll step.
+        // Scrolling owns the origin here. Navigation recenters in
+        // select() when the event arrives, never in render. Header,
+        // footer and status text depend only on the layout, so a
+        // scroll keeps their retained glyphs.
+        if size_changed || self.built_origin != self.origin {
             self.clamp_origin(lay);
             self.rebuild_cells(lay)?;
             self.rebuild_chrome(lay)?;
             self.rebuild_selection(lay)?;
             self.pending_len = 0;
             self.pending_overflow = false;
-            if self.selected != self.built_selected || self.selected_value() != self.built_value {
+            if size_changed {
+                self.rebuild_text(lay)?;
+            } else if self.selected != self.built_selected
+                || self.selected_value() != self.built_value
+            {
                 self.rebuild_status(lay)?;
             }
         } else {

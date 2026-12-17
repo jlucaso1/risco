@@ -203,11 +203,22 @@ impl Transform2D {
     /// the result while the transform is unchanged and map pointer
     /// positions through it into local coordinates for hit testing.
     pub fn inverse(self) -> Option<Self> {
-        let (a, b, t) = (self.x_axis, self.y_axis, self.translation);
-        let entries = [a.x, a.y, b.x, b.y, t.x, t.y];
-        if !entries.iter().all(|value| value.is_finite()) {
+        let finite = |t: &Self| {
+            [
+                t.x_axis.x,
+                t.x_axis.y,
+                t.y_axis.x,
+                t.y_axis.y,
+                t.translation.x,
+                t.translation.y,
+            ]
+            .iter()
+            .all(|value| value.is_finite())
+        };
+        if !finite(&self) {
             return None;
         }
+        let (a, b, t) = (self.x_axis, self.y_axis, self.translation);
         let (ax, ay) = (f64::from(a.x), f64::from(a.y));
         let (bx, by) = (f64::from(b.x), f64::from(b.y));
         let determinant = ax * by - ay * bx;
@@ -237,18 +248,7 @@ impl Transform2D {
                 y: translation.1 as f32,
             },
         };
-        let entries = [
-            inverse.x_axis.x,
-            inverse.x_axis.y,
-            inverse.y_axis.x,
-            inverse.y_axis.y,
-            inverse.translation.x,
-            inverse.translation.y,
-        ];
-        entries
-            .iter()
-            .all(|value| value.is_finite())
-            .then_some(inverse)
+        finite(&inverse).then_some(inverse)
     }
 }
 

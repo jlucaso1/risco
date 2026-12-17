@@ -105,25 +105,6 @@ fn vertex(p: Pt, color: Color, scale: f64) -> DrawResult<Vertex> {
     ))
 }
 
-fn tri(batch: &mut Batch, points: [Pt; 3], scales: [f64; 3], color: Color) -> DrawResult {
-    let vertices = [
-        vertex(points[0], color, scales[0])?,
-        vertex(points[1], color, scales[1])?,
-        vertex(points[2], color, scales[2])?,
-    ];
-    batch.triangle(vertices)
-}
-
-fn quad(batch: &mut Batch, points: [Pt; 4], scales: [f64; 4], color: Color) -> DrawResult {
-    let vertices = [
-        vertex(points[0], color, scales[0])?,
-        vertex(points[1], color, scales[1])?,
-        vertex(points[2], color, scales[2])?,
-        vertex(points[3], color, scales[3])?,
-    ];
-    batch.quad(vertices)
-}
-
 fn append_shape(
     batch: &mut Batch,
     triangles: usize,
@@ -554,18 +535,17 @@ impl<'a> Stroke<'a> {
                 centre.add(dir0.scale(self.outer_dist)),
                 centre.add(dir1.scale(self.outer_dist)),
             );
-            tri(
-                self.batch,
-                [centre, core0, core1],
-                [self.core_scale, self.core_scale, self.core_scale],
-                self.color,
-            )?;
-            quad(
-                self.batch,
-                [core0, core1, outer1, outer0],
-                [self.core_scale, self.core_scale, 0., 0.],
-                self.color,
-            )?;
+            self.batch.triangle([
+                vertex(centre, self.color, self.core_scale)?,
+                vertex(core0, self.color, self.core_scale)?,
+                vertex(core1, self.color, self.core_scale)?,
+            ])?;
+            self.batch.quad([
+                vertex(core0, self.color, self.core_scale)?,
+                vertex(core1, self.color, self.core_scale)?,
+                vertex(outer1, self.color, 0.)?,
+                vertex(outer0, self.color, 0.)?,
+            ])?;
             dir0 = dir1;
         }
         Ok(())

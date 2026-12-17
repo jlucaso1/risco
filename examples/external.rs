@@ -8,8 +8,8 @@
 //! integration points are the subject, not the rendering.
 
 use risco::{
-    Color, CursorShape, DrawResult, Event, INPUT_QUEUE_CAPACITY, InputEvent, Key, NativeHandle,
-    Scene, with_window,
+    Color, CursorShape, DrawResult, Event, INPUT_QUEUE_CAPACITY, InputEvent, Key, Scene,
+    with_window,
 };
 use std::time::Duration;
 
@@ -42,11 +42,16 @@ fn inside([x, y, w, h]: [f32; 4], [px, py]: [f32; 2]) -> bool {
 #[derive(Default)]
 struct App {
     text: String,
-    control: bool,
+    left_control: bool,
+    right_control: bool,
     cursor: CursorShape,
 }
 
 impl App {
+    fn control(&self) -> bool {
+        self.left_control || self.right_control
+    }
+
     fn insert(&mut self, text: char) {
         self.text.push(text);
     }
@@ -100,7 +105,7 @@ fn main() -> DrawResult {
         c"Risco external clipboard",
         [640, 360],
         |window, renderer| {
-            let mut clipboard = Clipboard::new(window.native_handle());
+            let clipboard = Inner::new(window.native_handle());
             let wake = window.redraw_handle()?;
             let (publish, consumed) = std::sync::mpsc::channel::<String>();
             std::thread::spawn(move || {
@@ -124,8 +129,7 @@ fn main() -> DrawResult {
                         let size = window.size().map(|n| n as f32);
                         let scale = window.buffer_scale();
                         let view = layout(size, scale);
-                        let count = window.drain_input(&mut events);
-                        for &event in &events[..count] {
+                        for &event in window.drain_input(&mut events) {
                             match event {
                                 InputEvent::PointerEnter { position }
                                 | InputEvent::PointerMotion { position } => {
@@ -142,11 +146,20 @@ fn main() -> DrawResult {
                                 } if inside(view.button, pointer) => {
                                     clipboard.copy(&app.text);
                                 }
+                                InputEvent::HeldKey { key } => match key {
+                                    Key::LEFT_CONTROL => app.left_control = true,
+                                    Key::RIGHT_CONTROL => app.right_control = true,
+                                    _ => {}
+                                },
+                                InputEvent::KeyboardLeave => {
+                                    app.left_control = false;
+                                    app.right_control = false;
+                                }
                                 InputEvent::Key { key, pressed } => match key {
-                                    Key::LEFT_CONTROL => app.control = pressed,
-                                    Key::RIGHT_CONTROL => app.control = pressed,
-                                    Key::C if app.control && pressed => clipboard.copy(&app.text),
-                                    Key::V if app.control && pressed => {
+                                    Key::LEFT_CONTROL => app.left_control = pressed,
+                                    Key::RIGHT_CONTROL => app.right_control = pressed,
+                                    Key::C if app.control() && pressed => clipboard.copy(&app.text),
+                                    Key::V if app.control() && pressed => {
                                         if let Some(pasted) = clipboard.paste() {
                                             app.text = pasted;
                                         }
@@ -155,7 +168,10 @@ fn main() -> DrawResult {
                                     _ => {}
                                 },
                                 InputEvent::Text(scalar) => app.insert(scalar),
-                                InputEvent::Reset => app.control = false,
+                                InputEvent::Reset => {
+                                    app.left_control = false;
+                                    app.right_control = false;
+                                }
                                 _ => {}
                             }
                         }
@@ -173,59 +189,14 @@ fn main() -> DrawResult {
 
 /// Clipboard owner living outside the core, built from the
 /// borrowed native handle. Every call runs on the window thread.
-struct Clipboard {
-    #[cfg(target_os = "linux")]
-    inner: wayland::WlClipboard,
-    #[cfg(target_os = "windows")]
-    inner: win32::WinClipboard,
-}
-
-impl Clipboard {
-    fn new(handle: NativeHandle<'_>) -> Self {
-        #[cfg(target_os = "linux")]
-        {
-            let NativeHandle::Wayland { display, .. } = handle;
-            Self {
-                inner: wayland::WlClipboard::new(display),
-            }
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let NativeHandle::Win32 { hwnd, .. } = handle;
-            Self {
-                inner: win32::WinClipboard { hwnd },
-            }
-        }
-    }
-
-    fn copy(&mut self, text: &str) {
-        #[cfg(target_os = "linux")]
-        self.inner.copy(text);
-        #[cfg(target_os = "windows")]
-        self.inner.copy(text);
-    }
-
-    fn paste(&mut self) -> Option<String> {
-        #[cfg(target_os = "linux")]
-        {
-            self.inner.paste()
-        }
-        #[cfg(target_os = "windows")]
-        {
-            self.inner.paste()
-        }
-    }
-
-    fn destroy_all(&mut self) {
-        #[cfg(target_os = "linux")]
-        self.inner.destroy_all();
-        #[cfg(target_os = "windows")]
-        self.inner.destroy_all();
-    }
-}
+#[cfg(target_os = "linux")]
+type Inner = wayland::WlClipboard;
+#[cfg(target_os = "windows")]
+type Inner = win32::WinClipboard;
 
 #[cfg(target_os = "linux")]
 mod wayland {
+    use risco::NativeHandle;
     use std::{
         cell::RefCell,
         ffi::{CStr, CString, c_char, c_void},
@@ -448,7 +419,8 @@ mod wayland {
     }
 
     impl WlClipboard {
-        pub fn new(display: Ptr) -> Self {
+        pub fn new(handle: NativeHandle<'_>) -> Self {
+            let NativeHandle::Wayland { display, .. } = handle;
             let inner = Rc::new(RefCell::new(WlInner {
                 display,
                 registry: null_mut(),
@@ -886,6 +858,7 @@ mod wayland {
 
 #[cfg(target_os = "windows")]
 mod win32 {
+    use risco::NativeHandle;
     use std::ffi::c_void;
 
     type Handle = *mut c_void;
@@ -916,7 +889,12 @@ mod win32 {
     }
 
     impl WinClipboard {
-        pub fn copy(&mut self, text: &str) {
+        pub fn new(handle: NativeHandle<'_>) -> Self {
+            let NativeHandle::Win32 { hwnd, .. } = handle;
+            Self { hwnd }
+        }
+
+        pub fn copy(&self, text: &str) {
             let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
             // SAFETY: Every call below takes documented values. The
             // allocation is filled before the clipboard opens, so a
@@ -951,7 +929,7 @@ mod win32 {
             }
         }
 
-        pub fn paste(&mut self) -> Option<String> {
+        pub fn paste(&self) -> Option<String> {
             // SAFETY: Every call below takes documented values, and
             // the lock is released before the clipboard closes.
             unsafe {
@@ -983,7 +961,7 @@ mod win32 {
             }
         }
 
-        pub fn destroy_all(&mut self) {}
+        pub fn destroy_all(&self) {}
     }
 }
 

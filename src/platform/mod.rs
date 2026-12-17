@@ -41,7 +41,7 @@ macro_rules! sync_input_dirty_method {
 }
 
 macro_rules! connection_methods {
-    () => {
+    ($apply:ident) => {
         /// Buffer size in pixels. The renderer draws and presents at this
         /// size. At scale 1 it equals the logical size. A dimension is 0
         /// when the logical size times the scale does not fit, and
@@ -54,16 +54,13 @@ macro_rules! connection_methods {
             self.state.logical.get()
         }
 
-        pub fn pixel_size(&self) -> [i32; 2] {
-            self.size()
-        }
-
         /// Remove queued input events in arrival order. The queue is not
         /// drained by `wait` or `poll`, so a caller that ignores the return
         /// value of this method keeps the events for the next redraw.
         #[cfg(feature = "input")]
-        pub fn drain_input(&self, out: &mut [InputEvent]) -> usize {
-            self.state.input.borrow_mut().drain_into(out)
+        pub fn drain_input<'a>(&self, out: &'a mut [InputEvent]) -> &'a [InputEvent] {
+            let count = self.state.input.borrow_mut().drain_into(out);
+            &out[..count]
         }
 
         #[cfg(feature = "input")]
@@ -84,6 +81,27 @@ macro_rules! connection_methods {
                 return Err(Error::Disconnected);
             }
             self.state.wake.handle()
+        }
+
+        pub fn set_min_size(&self, size: Option<[u16; 2]>) -> DrawResult {
+            check_bound(size)?;
+            let minimum = size.map_or([0, 0], |size| [i32::from(size[0]), i32::from(size[1])]);
+            self.$apply(minimum, self.state.max_size.get())
+        }
+
+        pub fn set_max_size(&self, size: Option<[u16; 2]>) -> DrawResult {
+            check_bound(size)?;
+            let maximum = size.map_or([0, 0], |size| [i32::from(size[0]), i32::from(size[1])]);
+            self.$apply(self.state.min_size.get(), maximum)
+        }
+
+        #[cfg(test)]
+        pub fn with_window<T>(
+            title: &CStr,
+            size: [u16; 2],
+            use_window: impl FnOnce(&Self) -> DrawResult<T>,
+        ) -> DrawResult<T> {
+            Self::with_window_options(&WindowOptions::new(title, size), use_window)
         }
     };
 }
@@ -522,6 +540,7 @@ impl core::ops::BitOrAssign for WindowCapabilities {
 
 /// Edge or corner a user drags to resize a window. Pass one to
 /// the resize call available with the `input` feature.
+#[cfg(feature = "input")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResizeEdge {
     /// Top edge.
@@ -808,11 +827,6 @@ impl Window<'_> {
         self.0.logical_size()
     }
 
-    /// Buffer size in pixels. Same value as [`Window::size`].
-    pub fn pixel_size(&self) -> [i32; 2] {
-        self.0.pixel_size()
-    }
-
     /// Buffer pixels per logical unit, as preferred by the compositor.
     /// This is 1.0 on 1x displays, with v1 compositors and until the
     /// first preferred scale arrives. On compositors from version 3
@@ -1067,13 +1081,14 @@ impl Window<'_> {
         self.0.redraw_handle()
     }
 
-    /// Remove queued input events in arrival order and return how many
-    /// were copied. Events beyond `out` stay queued. Call this after
-    /// `wait` or `poll` reports a redraw, and also after `Close` to read
-    /// events queued before the close, including Escape. Dropped events
-    /// and resets under queue pressure are counted by `dropped_input`.
+    /// Remove queued input events in arrival order and return the
+    /// drained slice of `out`. Events beyond `out` stay queued. Call
+    /// this after `wait` or `poll` reports a redraw, and also after
+    /// `Close` to read events queued before the close, including
+    /// Escape. Dropped events and resets under queue pressure are
+    /// counted by `dropped_input`.
     #[cfg(feature = "input")]
-    pub fn drain_input(&mut self, out: &mut [InputEvent]) -> usize {
+    pub fn drain_input<'a>(&mut self, out: &'a mut [InputEvent]) -> &'a [InputEvent] {
         self.0.drain_input(out)
     }
 
@@ -1355,7 +1370,7 @@ pub fn run_with_options(
         } = window.wait()?
         {
             #[cfg(feature = "input")]
-            let count = window.drain_input(&mut events);
+            let drained = window.drain_input(&mut events);
             let name = renderer.name();
             let frame = Frame {
                 size: size.map(|n| n as f32),
@@ -1365,7 +1380,7 @@ pub fn run_with_options(
                 window_state: window.window_state(),
                 renderer: name,
                 #[cfg(feature = "input")]
-                events: &events[..count],
+                events: drained,
             };
             scene.reset();
             let control = paint(frame, &mut scene)?;

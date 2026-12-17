@@ -211,7 +211,7 @@ fn main() -> DrawResult {
 }
 ```
 
-`SurfaceMut` writes premultiplied RGBA8 bytes, as the section above describes. Convert with `Offscreen::write_straight` before passing pixels to a straight-alpha surface such as a web canvas. `Batch::set_vertex_limit` caps how many vertices a batch may hold, so a caller with a fixed memory budget gets `Error::CapacityOverflow` instead of unbounded growth. The cap is off by default.
+Convert with `Offscreen::write_straight` before passing pixels to a straight-alpha surface such as a web canvas. `Batch::set_vertex_limit` caps how many vertices a batch may hold, so a caller with a fixed memory budget gets `Error::CapacityOverflow` instead of unbounded growth. The cap is off by default.
 
 Rounding and square root in `no_std` builds match the `std` results exactly. Sine, cosine, arc cosine and hypotenuse are polynomial approximations there and can differ from the `std` results by a few ulp. Large angles reduce in fixed point, so accuracy holds for every finite `f32` angle the rotation builders accept. Desktop builds always use the `std` results.
 
@@ -419,7 +419,7 @@ fn main() -> DrawResult {
 }
 ```
 
-Presenting never requires a frame request. Call `window.request_frame()?` just before presenting only when another frame should follow at the next refresh, as in continuous animation. The request itself delivers that next `Event::Redraw`. Without a request the window rests after the present. `window.poll()?` returns `Event::Idle` when there is no work, and `Idle` licenses no present. On Linux, `poll` needs a Wayland client library with `wl_display_dispatch_timeout`. Escape closes the window and Space sets `space_pressed`, unless an `input` caller disabled the Escape close. A failed presentation ends the session, and later calls return `Presentation` until you reopen the window. `Display` names the cause in one short line per variant.
+Presenting never requires a frame request. Call `window.request_frame()?` just before presenting only when another frame should follow at the next refresh, as in continuous animation. The request itself delivers that next `Event::Redraw`. Without a request the window rests after the present. `window.poll()?` returns `Event::Idle` when there is no work, and `Idle` licenses no present. On Linux, `poll` needs a Wayland client library with `wl_display_dispatch_timeout`. Space sets `space_pressed`. A failed presentation ends the session, and later calls return `Presentation` until you reopen the window. `Display` names the cause in one short line per variant.
 
 A manual loop can take Escape as ordinary input, for example to cancel a drag or open a pause menu. Call `window.set_close_on_escape(false)` before the first wait. Escape press, repeat and release then arrive as `InputEvent::Key` like any other key. The policy is per window and applies only to presses dispatched after the call. It never cancels a close already received. Toggling while Escape is held is safe, because repeats and releases never close. Only the next fresh press under an enabled policy does. `run` never exposes the window, so its Escape always closes.
 
@@ -433,8 +433,7 @@ fn main() -> risco::DrawResult {
         let mut events = [InputEvent::Reset; INPUT_QUEUE_CAPACITY];
         let mut paused = false;
         while let Event::Redraw { .. } = window.wait()? {
-            let count = window.drain_input(&mut events);
-            for &event in &events[..count] {
+            for &event in window.drain_input(&mut events) {
                 if event
                     == (InputEvent::Key {
                         key: Key::ESCAPE,
@@ -502,7 +501,7 @@ fn main() -> DrawResult {
 }
 ```
 
-An event that arrives before the deadline returns at once, and close takes precedence over a pending redraw. A passed deadline performs at most one non-blocking dispatch, like `poll()`. Interruptions recompute the remainder from the same `Instant` and never extend the wait. Expiry licenses presenting one frame for due work with no frame request outstanding and a nonzero size. A redraw presents one frame. A `wait_until` expiry presents due work. A `poll` idle presents nothing. `request_frame()` asks for one more redraw after the frame being presented.
+An event that arrives before the deadline returns at once, and close takes precedence over a pending redraw. A passed deadline performs at most one non-blocking dispatch, like `poll()`. Interruptions recompute the remainder from the same `Instant` and never extend the wait. Expiry licenses presenting one frame for due work with no frame request outstanding and a nonzero size.
 
 The return can land slightly after the deadline. Native waits round up to whole milliseconds, and the operating system can add timer granularity, about 15 ms on Windows by default. Risco does not change the process-wide timer resolution. Frame pacing still applies while a request is outstanding. On Windows the timed wait waits for the earlier of the deadline and the nominal frame deadline, and never blocks in the compositor flush. Keep using `wait()` with `request_frame()` before each present for continuous animation, and stop requesting when the animation stops.
 
@@ -542,7 +541,7 @@ fn main() -> risco::DrawResult {
 fn main() {}
 ```
 
-Both `wait()` and `poll()` deliver the redraw. If a frame request is already outstanding, the redraw waits for it too. Request a frame before presenting only for continuous animation. After `Event::Close`, outstanding handles return `Error::Disconnected`. A failed signal operation returns `Error::Wake`.
+Both `wait()` and `poll()` deliver the redraw. If a frame request is already outstanding, the redraw waits for it too. After `Event::Close`, outstanding handles return `Error::Disconnected`. A failed signal operation returns `Error::Wake`.
 
 ## Window size and scale
 
@@ -552,7 +551,7 @@ The initial size passed to `run` or `with_window` uses logical units. On Windows
 
 Moving to a display with a different preferred scale marks the window dirty. The next redraw reports the new pixel size with the logical size unchanged, and the next present uses it. Callbacks still pace animation, so a scale change does not spin the loop.
 
-Layouts that read `frame.size` on each redraw keep working at every scale, because drawing coordinates follow the buffer size. Callers that placed content at fixed logical positions multiply those positions by `frame.buffer_scale` to draw at the same place.
+Callers that placed content at fixed logical positions multiply those positions by `frame.buffer_scale` to draw at the same place at every scale.
 
 ## Choose the frame and state
 

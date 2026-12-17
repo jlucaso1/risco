@@ -20,8 +20,7 @@ fn run() -> DrawResult<()> {
             let dt = now.duration_since(last).as_secs_f64();
             last = now;
             let was_playing = session.game.phase == Phase::Playing;
-            let count = window.drain_input(&mut events);
-            for &event in &events[..count] {
+            for &event in window.drain_input(&mut events) {
                 session.input(event, size);
             }
             if was_playing {

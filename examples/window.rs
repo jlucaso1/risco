@@ -51,8 +51,7 @@ fn main() -> DrawResult {
             // A custom title bar only makes sense while the
             // compositor is not drawing its own frame.
             let client_frame = window.decorations() != Some(Decorations::ServerSide);
-            let count = window.drain_input(&mut events);
-            for &event in &events[..count] {
+            for &event in window.drain_input(&mut events) {
                 match event {
                     InputEvent::PointerEnter { position }
                     | InputEvent::PointerMotion { position } => pointer = Some(position),
