@@ -152,17 +152,6 @@ impl PointerAxis {
     pub const HORIZONTAL: Self = Self(1);
 }
 
-/// Logical pixels in one Windows wheel detent before buffer scaling.
-#[cfg(target_os = "windows")]
-pub(crate) const WHEEL_DETENT_PIXELS: f32 = 15.;
-
-/// Convert a Windows wheel delta, already divided by 120 and sign
-/// normalized, into buffer pixels at the given buffer scale.
-#[cfg(target_os = "windows")]
-pub(crate) fn wheel_value(detents: f32, buffer_scale: f32) -> f32 {
-    detents * WHEEL_DETENT_PIXELS * buffer_scale
-}
-
 /// One pointer or keyboard event. Coordinates are buffer pixels with
 /// positive Y down, matching flat layers and `Frame::size`. On Wayland
 /// the dispatcher scales surface-local logical coordinates by the buffer

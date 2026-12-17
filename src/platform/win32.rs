@@ -6,7 +6,7 @@
 //! touch their own state, so nesting is safe.
 
 #[cfg(feature = "input")]
-use super::input::{InputEvent, InputTracker, PointerAxis, PointerButton, wheel_value};
+use super::input::{InputEvent, InputTracker, PointerAxis, PointerButton};
 use super::{
     Event, FramePacing, NOMINAL_FRAME_MS, check_window, frame_pacing, remaining, wait_timeout_ms,
 };
@@ -646,7 +646,8 @@ fn wheel_from_raw(delta: i16, dpi: u32, vertical: bool) -> f32 {
     } else {
         delta as i32
     };
-    wheel_value(signed as f32 / 120., dpi as f32 / 96.)
+    // 15 logical pixels per detent, scaled by the window DPI.
+    (signed as f32 / 120.) * 15. * (dpi as f32 / 96.)
 }
 
 pub(super) struct Connection {
