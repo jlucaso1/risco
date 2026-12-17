@@ -535,7 +535,7 @@ impl Target<'_> {
         }
         // The common case keeps every Z in range and rasterizes in
         // place. Only a triangle that crosses a plane pays for clipping,
-        // and only against the planes it actually crosses. A clipped
+        // and only against the planes it crosses. A clipped
         // triangle has at most five vertices, so fixed stack arrays keep
         // the draw free of allocations.
         let below = min_z < -1.;
@@ -1044,7 +1044,7 @@ struct Span {
 /// subnormal-scale absolute errors. Pixel centers and top-left ties
 /// need no extra pixel: the use sites shift bounds by the half pixel
 /// to center coordinates, and a center exactly on a bound sits inside
-/// the margin. A huge or non-finite margin simply never proves a row
+/// the margin. A huge or non-finite margin never proves a row
 /// empty.
 #[derive(Clone, Copy)]
 struct EdgeData {
@@ -3499,7 +3499,7 @@ mod tests {
         let red = [255, 0, 0, 255];
         let blue = [0, 0, 255, 255];
         let clear = [0, 255, 0, 255];
-        // One triangle, then a rectangle pair at the very end.
+        // One triangle, then a rectangle pair at the end.
         let mut batch = Batch::default();
         batch
             .triangle([

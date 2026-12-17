@@ -445,7 +445,7 @@ impl VectorFont {
     fn find(&self, ch: char) -> Option<(usize, &GlyphRecord)> {
         if (ch as u32) < 128 {
             // The table holds every ASCII glyph record, so a miss here
-            // is a miss overall and needs no search.
+            // is a miss and needs no search.
             let index = self.ascii_index[ch as usize];
             return (index >= 0).then(|| {
                 let index = index as usize;

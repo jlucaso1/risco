@@ -222,7 +222,7 @@ const NOMINAL_FRAME_MS: u64 = 16;
 /// has passed and the redraw may be delivered. `Wait` bounds the
 /// native wait by both the caller's deadline and the frame deadline,
 /// whichever comes first, so the deadline is never overshot waiting
-/// for a frame and a frame is never delivered early just because the
+/// for a frame and a frame is never delivered early because the
 /// caller's deadline is sooner.
 #[cfg(any(target_os = "windows", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
