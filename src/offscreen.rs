@@ -249,10 +249,7 @@ impl Offscreen {
 /// data, are not converted; compositing over them gives the result
 /// of reading them as premultiplied RGBA8.
 pub struct SurfaceMut<'a> {
-    pixels: &'a mut [u8],
-    width: u32,
-    height: u32,
-    stride: usize,
+    target: Target<'a>,
 }
 
 /// The borrowed destination both surfaces draw into. Construction
@@ -301,55 +298,48 @@ impl<'a> SurfaceMut<'a> {
     pub fn new(pixels: &'a mut [u8], width: u32, height: u32, stride: usize) -> DrawResult<Self> {
         checked_surface(pixels.len(), width, height, stride)?;
         Ok(Self {
-            pixels,
-            width,
-            height,
-            stride,
+            target: Target {
+                pixels,
+                width,
+                height,
+                stride,
+            },
         })
     }
 
     /// Image width in pixels.
     pub fn width(&self) -> u32 {
-        self.width
+        self.target.width
     }
 
     /// Image height in pixels.
     pub fn height(&self) -> u32 {
-        self.height
+        self.target.height
     }
 
     /// Byte distance between the starts of consecutive rows.
     pub fn stride(&self) -> usize {
-        self.stride
-    }
-
-    fn target(&mut self) -> Target<'_> {
-        Target {
-            pixels: &mut *self.pixels,
-            width: self.width,
-            height: self.height,
-            stride: self.stride,
-        }
+        self.target.stride
     }
 
     /// Fill every visible pixel with one straight color, stored
     /// premultiplied. Padding and trailing bytes stay untouched.
     pub fn clear(&mut self, color: Color) {
-        self.target().clear(color);
+        self.target.clear(color);
     }
 
     /// Fill an axis-aligned integer rectangle with one opaque RGB
     /// color, with the clipping [`Offscreen::fill_rgb_rect`]
     /// describes. This call allocates nothing.
     pub fn fill_rgb_rect(&mut self, x: i32, y: i32, width: u32, height: u32, rgb: [u8; 3]) {
-        self.target().fill_rgb_rect(x, y, width, height, rgb);
+        self.target.fill_rgb_rect(x, y, width, height, rgb);
     }
 
     /// Draw one batch with the flat semantics
     /// [`Offscreen::draw_batch`] describes, blending against the
     /// premultiplied bytes already in the borrowed memory.
     pub fn draw_batch(&mut self, batch: &Batch) {
-        self.target().draw_batch_z::<false>(batch);
+        self.target.draw_batch_z::<false>(batch);
     }
 
     /// Clear to the composition color, then draw each flat layer in
@@ -357,7 +347,7 @@ impl<'a> SurfaceMut<'a> {
     /// A nonempty world or textured layer returns
     /// [`Error::UnsupportedLayer`] without touching the surface.
     pub fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
-        self.target().draw_composition(scene)
+        self.target.draw_composition(scene)
     }
 }
 
@@ -3892,7 +3882,7 @@ mod tests {
             {
                 let mut surface =
                     SurfaceMut::new(&mut buffer[prefix..], width, height, stride).unwrap();
-                draw_frozen_scene(&mut surface.target());
+                draw_frozen_scene(&mut surface.target);
             }
             assert_eq!(
                 visible_rows(&buffer, prefix, stride, width, height),
