@@ -409,7 +409,23 @@ impl Target<'_> {
                 self.width,
                 self.height,
             ) {
-                self.fill_rect_span(x_start, x_end, y_start, y_end, color);
+                if x_start < x_end && y_start < y_end {
+                    match color[3] {
+                        255 => {
+                            self.fill_stored_span(
+                                x_start as usize,
+                                x_end as usize,
+                                y_start as usize,
+                                y_end as usize,
+                                color,
+                            );
+                        }
+                        0 => {}
+                        _alpha => {
+                            self.fill_rect_span_alpha(x_start, x_end, y_start, y_end, color);
+                        }
+                    }
+                }
                 index += 2;
             } else {
                 self.draw_triangle_z::<IGNORE_Z>(&triangles[index]);
@@ -421,30 +437,19 @@ impl Target<'_> {
         }
     }
 
-    #[inline]
-    fn fill_rect_span(&mut self, x_start: u32, x_end: u32, y_start: u32, y_end: u32, color: Color) {
-        if x_start >= x_end || y_start >= y_end {
-            return;
-        }
-        match color[3] {
-            255 => {
-                self.fill_stored_span(
-                    x_start as usize,
-                    x_end as usize,
-                    y_start as usize,
-                    y_end as usize,
-                    color,
-                );
-            }
-            0 => {}
-            _alpha => {
-                for row in y_start..y_end {
-                    let start = row as usize * self.stride + x_start as usize * 4;
-                    let end = start + (x_end - x_start) as usize * 4;
-                    for pixel in self.pixels[start..end].as_chunks_mut::<4>().0 {
-                        blend_over_stored(pixel, color);
-                    }
-                }
+    fn fill_rect_span_alpha(
+        &mut self,
+        x_start: u32,
+        x_end: u32,
+        y_start: u32,
+        y_end: u32,
+        color: Color,
+    ) {
+        for row in y_start..y_end {
+            let start = row as usize * self.stride + x_start as usize * 4;
+            let end = start + (x_end - x_start) as usize * 4;
+            for pixel in self.pixels[start..end].as_chunks_mut::<4>().0 {
+                blend_over_stored(pixel, color);
             }
         }
     }
@@ -1391,7 +1396,7 @@ fn covered_weights(
 /// Eligibility mirrors `uniform_opaque` below. With the same ratio bound,
 /// the f64 weights of each triangle sum to one closely enough that the
 /// blended byte stays within about `2e-5` of the uniform f64 result. The
-/// integer result in `fill_rect_span` can sit as little as `0.5 / 255` of
+/// integer result in the rect fill can sit as little as `0.5 / 255` of
 /// a byte from a rounding boundary, so that margin keeps the rounding the
 /// same. A pair too thin for the ratio keeps the general path.
 #[inline]
