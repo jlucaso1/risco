@@ -157,13 +157,6 @@ fn update_instances(instances: &mut [Transform3D], bases: &[Base], frame: usize)
     }
 }
 
-fn mix(hash: &mut u64, bytes: &[u8]) {
-    for &byte in bytes {
-        *hash ^= u64::from(byte);
-        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-}
-
 /// Absolute frames sampled for the signature: first, middle and last
 /// measured frames. Frame 0 is the uncounted preamble present, so
 /// measured frames run from `warmup + 1` to `warmup + frames`.
@@ -177,21 +170,21 @@ fn signature_frames(config: &Config) -> [usize; 3] {
 /// frames worth of transforms, never the whole run. See the guide.
 fn scene_signature(mesh: &Mesh, bases: &[Base], config: &Config) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    mix(&mut hash, b"risco-instances-v1");
+    profile::fnv1a_update(&mut hash, b"risco-instances-v1");
     for value in [config.count, config.warmup, config.frames] {
-        mix(&mut hash, &(value as u64).to_le_bytes());
+        profile::fnv1a_update(&mut hash, &(value as u64).to_le_bytes());
     }
     for value in [CAMERA.distance, CAMERA.pitch_degrees] {
-        mix(&mut hash, &value.to_bits().to_le_bytes());
+        profile::fnv1a_update(&mut hash, &value.to_bits().to_le_bytes());
     }
     for vertex in mesh.vertices() {
         for value in vertex.position {
-            mix(&mut hash, &value.to_bits().to_le_bytes());
+            profile::fnv1a_update(&mut hash, &value.to_bits().to_le_bytes());
         }
-        mix(&mut hash, &vertex.color);
+        profile::fnv1a_update(&mut hash, &vertex.color);
     }
     for &index in mesh.indices() {
-        mix(&mut hash, &(u64::from(index)).to_le_bytes());
+        profile::fnv1a_update(&mut hash, &(u64::from(index)).to_le_bytes());
     }
     let mut scratch = vec![Transform3D::IDENTITY; bases.len()];
     let mut previous = usize::MAX;
@@ -200,11 +193,11 @@ fn scene_signature(mesh: &Mesh, bases: &[Base], config: &Config) -> u64 {
             continue;
         }
         previous = frame;
-        mix(&mut hash, &(frame as u64).to_le_bytes());
+        profile::fnv1a_update(&mut hash, &(frame as u64).to_le_bytes());
         update_instances(&mut scratch, bases, frame);
         for transform in &scratch {
             for value in transform.to_array() {
-                mix(&mut hash, &value.to_bits().to_le_bytes());
+                profile::fnv1a_update(&mut hash, &value.to_bits().to_le_bytes());
             }
         }
     }

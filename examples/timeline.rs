@@ -105,31 +105,22 @@ fn layout(size: [f32; 2]) -> Layout {
 // Snap thumb start and end to pixel boundaries inside the snapped track.
 // Length rounds to a positive size and the offset reaches the track ends.
 fn thumb(start: f32, len: f32, visible: usize, total: usize, origin: usize) -> (f32, f32) {
-    fn clamp_f32(value: f32, min: f32, max: f32) -> f32 {
-        if value < min {
-            min
-        } else if value > max {
-            max
-        } else {
-            value
-        }
-    }
     let track_start = start.round();
     let track_len = ((start + len).round() - track_start).max(0.);
     if track_len == 0. || total == 0 || visible == 0 {
         return (track_start, 0.);
     }
-    let thumb_len = clamp_f32(
-        (track_len * visible as f32 / total as f32).round(),
-        1.,
-        track_len,
-    );
+    let thumb_len = (track_len * visible as f32 / total as f32)
+        .round()
+        .clamp(1., track_len);
     let span = total.saturating_sub(visible);
     let travel = track_len - thumb_len;
     let offset = if span == 0 {
         0.
     } else {
-        clamp_f32((travel * origin as f32 / span as f32).round(), 0., travel)
+        (travel * origin as f32 / span as f32)
+            .round()
+            .clamp(0., travel)
     };
     (track_start + offset, thumb_len)
 }
@@ -800,32 +791,40 @@ mod tests {
 
     const SIZE: [f32; 2] = [800., 520.];
 
+    fn enter(position: [f32; 2]) -> InputEvent {
+        InputEvent::PointerEnter { position }
+    }
+
+    fn motion(position: [f32; 2]) -> InputEvent {
+        InputEvent::PointerMotion { position }
+    }
+
+    fn button(button: PointerButton, pressed: bool) -> InputEvent {
+        InputEvent::PointerButton { button, pressed }
+    }
+
+    fn key_ev(which: Key, pressed: bool) -> InputEvent {
+        InputEvent::Key {
+            key: which,
+            pressed,
+        }
+    }
+
+    fn axis_ev(value: f32) -> InputEvent {
+        InputEvent::PointerAxis {
+            axis: PointerAxis::VERTICAL,
+            value,
+        }
+    }
+
     fn right_click(app: &mut Timeline, position: [f32; 2], size: [f32; 2]) {
-        app.handle(InputEvent::PointerMotion { position }, size);
-        app.handle(
-            InputEvent::PointerButton {
-                button: PointerButton::RIGHT,
-                pressed: true,
-            },
-            size,
-        );
+        app.handle(motion(position), size);
+        app.handle(button(PointerButton::RIGHT, true), size);
     }
 
     fn key(app: &mut Timeline, which: Key, size: [f32; 2]) {
-        app.handle(
-            InputEvent::Key {
-                key: which,
-                pressed: true,
-            },
-            size,
-        );
-        app.handle(
-            InputEvent::Key {
-                key: which,
-                pressed: false,
-            },
-            size,
-        );
+        app.handle(key_ev(which, true), size);
+        app.handle(key_ev(which, false), size);
     }
 
     #[test]
@@ -852,13 +851,17 @@ mod tests {
         assert_eq!(a.text.vertices(), b.text.vertices(), "text");
     }
 
+    fn assert_fresh(app: &mut Timeline, size: [f32; 2]) {
+        let mut fresh = app.fresh_like();
+        fresh.render(size).unwrap();
+        assert_same_batches(app, &fresh);
+    }
+
     fn render_pair(app: &mut Timeline, twin: &mut Timeline) {
         app.render(SIZE).unwrap();
         twin.render(SIZE).unwrap();
         assert_same_batches(app, twin);
-        let mut fresh = app.fresh_like();
-        fresh.render(SIZE).unwrap();
-        assert_same_batches(app, &fresh);
+        assert_fresh(app, SIZE);
     }
 
     #[test]
@@ -871,44 +874,16 @@ mod tests {
             ]
         };
         let script = [
-            InputEvent::PointerEnter {
-                position: cell(2, 1),
-            },
-            InputEvent::PointerButton {
-                button: PointerButton::LEFT,
-                pressed: true,
-            },
-            InputEvent::PointerMotion {
-                position: cell(4, 3),
-            },
-            InputEvent::PointerButton {
-                button: PointerButton::LEFT,
-                pressed: false,
-            },
-            InputEvent::Key {
-                key: Key::SPACE,
-                pressed: true,
-            },
-            InputEvent::Key {
-                key: Key::DIGIT_3,
-                pressed: true,
-            },
-            InputEvent::PointerAxis {
-                axis: PointerAxis::VERTICAL,
-                value: 12.,
-            },
-            InputEvent::Key {
-                key: Key::TAB,
-                pressed: true,
-            },
-            InputEvent::PointerButton {
-                button: PointerButton::RIGHT,
-                pressed: true,
-            },
-            InputEvent::Key {
-                key: Key::HOME,
-                pressed: true,
-            },
+            enter(cell(2, 1)),
+            button(PointerButton::LEFT, true),
+            motion(cell(4, 3)),
+            button(PointerButton::LEFT, false),
+            key_ev(Key::SPACE, true),
+            key_ev(Key::DIGIT_3, true),
+            axis_ev(12.),
+            key_ev(Key::TAB, true),
+            button(PointerButton::RIGHT, true),
+            key_ev(Key::HOME, true),
         ];
         let mut app = Timeline::new(font());
         let mut twin = Timeline::new(font());
@@ -1039,13 +1014,7 @@ mod tests {
         assert!(!app.selection.vertices().is_empty());
 
         let lay = layout(SIZE);
-        app.handle(
-            InputEvent::PointerAxis {
-                axis: PointerAxis::VERTICAL,
-                value: 5.,
-            },
-            SIZE,
-        );
+        app.handle(axis_ev(5.), SIZE);
         app.render(SIZE).unwrap();
         assert_eq!(app.origin.1, 3);
         assert_eq!(
@@ -1053,9 +1022,7 @@ mod tests {
             lay.cols * lay.rows * 6,
             "visible cells rebuild at the new viewport"
         );
-        let mut fresh = app.fresh_like();
-        fresh.render(SIZE).unwrap();
-        assert_same_batches(&app, &fresh);
+        assert_fresh(&mut app, SIZE);
     }
 
     #[test]
@@ -1064,13 +1031,7 @@ mod tests {
         app.render(SIZE).unwrap();
         let text_ptr = app.text.vertices().as_ptr();
         let text_before = app.text.vertices().to_vec();
-        app.handle(
-            InputEvent::PointerAxis {
-                axis: PointerAxis::VERTICAL,
-                value: 5.,
-            },
-            SIZE,
-        );
+        app.handle(axis_ev(5.), SIZE);
         app.render(SIZE).unwrap();
         assert_eq!(app.origin.1, 3);
         // The retained glyphs survive the scroll untouched: text
@@ -1082,9 +1043,7 @@ mod tests {
         key(&mut app, Key::RIGHT, SIZE);
         app.render(SIZE).unwrap();
         assert_ne!(app.text.vertices(), text_before.as_slice());
-        let mut fresh = app.fresh_like();
-        fresh.render(SIZE).unwrap();
-        assert_same_batches(&app, &fresh);
+        assert_fresh(&mut app, SIZE);
     }
 
     #[test]
@@ -1099,9 +1058,7 @@ mod tests {
         ] {
             let mut app = Timeline::new(font());
             app.render(size).unwrap();
-            let mut fresh = app.fresh_like();
-            fresh.render(size).unwrap();
-            assert_same_batches(&app, &fresh);
+            assert_fresh(&mut app, size);
             for batch in [&app.cells, &app.chrome, &app.selection, &app.text] {
                 assert!(
                     batch
@@ -1236,13 +1193,7 @@ mod tests {
             let mut app = Timeline::new(font());
             app.render(size).unwrap();
             if size == [800., 520.] {
-                app.handle(
-                    InputEvent::PointerAxis {
-                        axis: PointerAxis::VERTICAL,
-                        value: 10.,
-                    },
-                    size,
-                );
+                app.handle(axis_ev(10.), size);
                 app.render(size).unwrap();
                 check(&app, app.origin.0, app.origin.1);
             }
@@ -1266,13 +1217,7 @@ mod tests {
         let lay = layout(SIZE);
         let selected = app.selected;
         for _ in 0..20 {
-            app.handle(
-                InputEvent::PointerAxis {
-                    axis: PointerAxis::VERTICAL,
-                    value: 10.,
-                },
-                SIZE,
-            );
+            app.handle(axis_ev(10.), SIZE);
             app.render(SIZE).unwrap();
         }
         assert_eq!(app.selected, selected);
@@ -1286,9 +1231,7 @@ mod tests {
         let origin = app.origin;
         app.render(SIZE).unwrap();
         assert_eq!(app.origin, origin, "idle render snapped the viewport back");
-        let mut fresh = app.fresh_like();
-        fresh.render(SIZE).unwrap();
-        assert_same_batches(&app, &fresh);
+        assert_fresh(&mut app, SIZE);
 
         let before = app.selected_value();
         right_click(&mut app, [1., 1.], SIZE);
@@ -1318,9 +1261,7 @@ mod tests {
             Some(PALETTE[edited as usize]),
             "offscreen edit missing after recentering"
         );
-        let mut fresh = app.fresh_like();
-        fresh.render(SIZE).unwrap();
-        assert_same_batches(&app, &fresh);
+        assert_fresh(&mut app, SIZE);
     }
 
     #[test]
@@ -1333,13 +1274,7 @@ mod tests {
         let text_ptr = app.text.vertices().as_ptr();
         alloc_meter::reset_cost();
         for value in [5., -5., 5., -5.] {
-            app.handle(
-                InputEvent::PointerAxis {
-                    axis: PointerAxis::VERTICAL,
-                    value,
-                },
-                big,
-            );
+            app.handle(axis_ev(value), big);
             app.render(big).unwrap();
             assert_eq!(app.cells.vertices().as_ptr(), cells_ptr);
             assert_eq!(app.text.vertices().as_ptr(), text_ptr);
@@ -1353,13 +1288,7 @@ mod tests {
         app.render(SIZE).unwrap();
         // Warm the scroll rebuild path and every batch at this size first.
         for value in [5., -5.] {
-            app.handle(
-                InputEvent::PointerAxis {
-                    axis: PointerAxis::VERTICAL,
-                    value,
-                },
-                SIZE,
-            );
+            app.handle(axis_ev(value), SIZE);
             app.render(SIZE).unwrap();
         }
         let cells_ptr = app.cells.vertices().as_ptr();
@@ -1372,13 +1301,7 @@ mod tests {
             key(&mut app, Key::SPACE, SIZE);
             key(&mut app, Key::LEFT, SIZE);
             for value in [5., -5.] {
-                app.handle(
-                    InputEvent::PointerAxis {
-                        axis: PointerAxis::VERTICAL,
-                        value,
-                    },
-                    SIZE,
-                );
+                app.handle(axis_ev(value), SIZE);
                 let composition = app.render(SIZE).unwrap();
                 black_box(&composition);
             }
@@ -1402,9 +1325,7 @@ mod tests {
             key(&mut app, Key::SPACE, [24., 18.]);
             app.render([24., 18.]).unwrap();
         }
-        let mut fresh = app.fresh_like();
-        fresh.render([24., 18.]).unwrap();
-        assert_same_batches(&app, &fresh);
+        assert_fresh(&mut app, [24., 18.]);
     }
 
     #[test]
@@ -1427,8 +1348,6 @@ mod tests {
             "only {common} of {} text vertices survived a status edit",
             before.len()
         );
-        let mut fresh = app.fresh_like();
-        fresh.render(SIZE).unwrap();
-        assert_same_batches(&app, &fresh);
+        assert_fresh(&mut app, SIZE);
     }
 }

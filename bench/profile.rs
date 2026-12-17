@@ -2,6 +2,15 @@
 //! binaries. Pure functions over already-collected samples, computed
 //! once after a run. Nothing here runs on interactive paths.
 
+/// Fold one byte slice into an FNV-1a hash with the standard offset
+/// basis and prime. Callers seed with `0xcbf2_9ce4_8422_2325`.
+pub fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub n: usize,

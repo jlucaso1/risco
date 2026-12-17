@@ -42,13 +42,7 @@ fn route_complete(
 /// revision must end in an identical state.
 fn state_checksum(game: &Game) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    let mut mix = |bytes: &[u8]| {
-        for &byte in bytes {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    };
-    mix(&[phase_parts(game.phase).0]);
+    profile::fnv1a_update(&mut hash, &[phase_parts(game.phase).0]);
     for value in game
         .pos
         .into_iter()
@@ -61,12 +55,12 @@ fn state_checksum(game: &Game) -> u64 {
             game.invulnerable,
         ])
     {
-        mix(&value.to_bits().to_le_bytes());
+        profile::fnv1a_update(&mut hash, &value.to_bits().to_le_bytes());
     }
     for &taken in &game.collected {
-        mix(&[u8::from(taken)]);
+        profile::fnv1a_update(&mut hash, &[u8::from(taken)]);
     }
-    mix(&[game.hearts]);
+    profile::fnv1a_update(&mut hash, &[game.hearts]);
     hash
 }
 
