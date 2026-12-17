@@ -593,10 +593,7 @@ impl Canvas<'_> {
     /// transform is not checked here. Each draw checks its transformed
     /// points and appends nothing on bad input.
     pub fn transformed(&mut self, transform: Transform2D) -> Transformed<'_> {
-        Transformed {
-            batch: self.batch,
-            transform,
-        }
+        Transformed::new(self.batch, transform)
     }
 
     /// Draw through a translation until the returned borrow drops. The
@@ -610,6 +607,13 @@ impl Canvas<'_> {
 pub struct Transformed<'a> {
     batch: &'a mut Batch,
     transform: Transform2D,
+}
+
+impl<'a> Transformed<'a> {
+    #[inline]
+    fn new(batch: &'a mut Batch, transform: Transform2D) -> Self {
+        Self { batch, transform }
+    }
 }
 
 impl Transformed<'_> {
@@ -631,10 +635,7 @@ impl Transformed<'_> {
 
     /// Nest a local transform inside this one until the borrow drops.
     pub fn transformed(&mut self, local: Transform2D) -> Transformed<'_> {
-        Transformed {
-            batch: self.batch,
-            transform: self.transform.compose(local),
-        }
+        Transformed::new(self.batch, self.transform.compose(local))
     }
 
     /// Draw a rectangle in local coordinates. The size rules match

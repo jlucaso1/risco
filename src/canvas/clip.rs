@@ -136,25 +136,28 @@ pub struct Clipped<'a> {
     transform: Transform2D,
 }
 
+impl<'a> Clipped<'a> {
+    #[inline]
+    fn new(batch: &'a mut crate::Batch, clip: Option<Bounds>, transform: Transform2D) -> Self {
+        Self {
+            canvas: Canvas { batch },
+            clip,
+            transform,
+        }
+    }
+}
+
 impl Canvas<'_> {
     /// Clip drawing to `rect` in pixel space for the lifetime of the borrow.
     pub fn clipped(&mut self, rect: Rect) -> Clipped<'_> {
-        Clipped {
-            canvas: Canvas { batch: self.batch },
-            clip: Bounds::from_rect(rect),
-            transform: Transform2D::IDENTITY,
-        }
+        Clipped::new(self.batch, Bounds::from_rect(rect), Transform2D::IDENTITY)
     }
 }
 
 impl super::Transformed<'_> {
     /// Intersect local drawing with a clip expressed in destination pixels.
     pub fn clipped(&mut self, rect: Rect) -> Clipped<'_> {
-        Clipped {
-            canvas: self.batch.canvas(),
-            clip: Bounds::from_rect(rect),
-            transform: self.transform,
-        }
+        Clipped::new(self.batch, Bounds::from_rect(rect), self.transform)
     }
 
     #[cfg(feature = "text")]
@@ -167,12 +170,8 @@ impl super::Transformed<'_> {
         scale: f32,
         color: Color,
     ) -> DrawResult<crate::Size> {
-        Clipped {
-            canvas: self.batch.canvas(),
-            clip: Some(Bounds::ALL),
-            transform: self.transform,
-        }
-        .text(font, text, origin, scale, color)
+        Clipped::new(self.batch, Some(Bounds::ALL), self.transform)
+            .text(font, text, origin, scale, color)
     }
 }
 
@@ -390,13 +389,7 @@ impl Clipped<'_> {
     }
 
     fn rebased(&mut self, clip: Option<Bounds>, transform: Transform2D) -> Clipped<'_> {
-        Clipped {
-            canvas: Canvas {
-                batch: self.canvas.batch,
-            },
-            clip,
-            transform,
-        }
+        Clipped::new(self.canvas.batch, clip, transform)
     }
 
     /// Intersect the current clip rectangle with `rect` in pixel space.
@@ -414,10 +407,7 @@ impl Clipped<'_> {
     /// Nest a translation inside this view. Clipping still happens in pixel
     /// space after transformation.
     pub fn translated(&mut self, x: f32, y: f32) -> Clipped<'_> {
-        self.transformed(Transform2D {
-            translation: pt(x, y),
-            ..Transform2D::IDENTITY
-        })
+        self.transformed(Transform2D::translation(pt(x, y)))
     }
 }
 

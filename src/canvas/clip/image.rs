@@ -11,10 +11,17 @@ pub struct TextureCanvas<'a> {
 impl TexturedBatch {
     /// Borrow this batch for drawing images with local transforms and nested clips.
     pub fn canvas(&mut self) -> TextureCanvas<'_> {
-        TextureCanvas {
-            batch: self,
-            transform: Transform2D::IDENTITY,
-            bounds: Some(Bounds::ALL),
+        TextureCanvas::new(self, Transform2D::IDENTITY, Some(Bounds::ALL))
+    }
+}
+
+impl<'a> TextureCanvas<'a> {
+    #[inline]
+    fn new(batch: &'a mut TexturedBatch, transform: Transform2D, bounds: Option<Bounds>) -> Self {
+        Self {
+            batch,
+            transform,
+            bounds,
         }
     }
 }
@@ -22,22 +29,15 @@ impl TexturedBatch {
 impl TextureCanvas<'_> {
     /// Intersect the current clip with a rectangle in destination pixels.
     pub fn clipped(&mut self, clip: Rect) -> TextureCanvas<'_> {
-        TextureCanvas {
-            bounds: self
-                .bounds
-                .and_then(|b| b.intersect(Bounds::from_rect(clip))),
-            transform: self.transform,
-            batch: self.batch,
-        }
+        let bounds = self
+            .bounds
+            .and_then(|b| b.intersect(Bounds::from_rect(clip)));
+        TextureCanvas::new(self.batch, self.transform, bounds)
     }
 
     /// Apply a local transform before the parent transform.
     pub fn transformed(&mut self, local: Transform2D) -> TextureCanvas<'_> {
-        TextureCanvas {
-            transform: self.transform.compose(local),
-            bounds: self.bounds,
-            batch: self.batch,
-        }
+        TextureCanvas::new(self.batch, self.transform.compose(local), self.bounds)
     }
 
     /// True when no clip rectangle limits drawing.
@@ -68,10 +68,7 @@ impl TextureCanvas<'_> {
 
     /// Offset subsequent images in local coordinates.
     pub fn translated(&mut self, x: f32, y: f32) -> TextureCanvas<'_> {
-        self.transformed(Transform2D {
-            translation: Point { x, y },
-            ..Transform2D::IDENTITY
-        })
+        self.transformed(Transform2D::translation(Point { x, y }))
     }
 
     /// Draw a whole texture into a local rectangle.
