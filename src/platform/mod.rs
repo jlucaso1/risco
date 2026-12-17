@@ -88,6 +88,29 @@ macro_rules! connection_methods {
     };
 }
 
+macro_rules! pending_method {
+    ($gate:expr) => {
+        fn pending(&self) -> Event {
+            let s = &self.state;
+            if s.close.get() {
+                #[cfg(feature = "wake")]
+                s.wake.close();
+                return Event::Close;
+            }
+            #[cfg(feature = "input")]
+            s.sync_input_dirty();
+            if ($gate)(s) {
+                return Event::Idle;
+            }
+            s.dirty.set(false);
+            Event::Redraw {
+                size: self.size(),
+                space_pressed: s.space.replace(false),
+            }
+        }
+    };
+}
+
 #[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]
