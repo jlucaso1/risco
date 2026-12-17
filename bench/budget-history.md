@@ -8,9 +8,11 @@ Deterministic metrics only, grouped by arch. See bench/budgets.md.
 | Commit | Date | Arch | many instr | visible instr | clipped instr | dots instr | panel bytes | prism bytes | sunward bytes | rlib bytes |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 20c878eb8 | 2026-12-17T06:32:49Z | x86_64 | 159291380 | 144638633 | 152960460 | 132630010 | 400584 | 419480 | 529112 | 592176 |
+| 188a1bdf2 | 2026-12-17T13:04:54Z | x86_64 | 153186995 | 144617108 | 152128230 | 132608485 | 400584 | 419480 | 529112 | 592224 |
 
 ## Upload bytes per frame
 
 | Commit | idle 64 | idle 1024 | moving 64 | moving 1024 | moving objects 8192 | distant3 64 | three_rects 1 | three_rects 64 | three_rects 1024 |
 |---|---|---|---|---|---|---|---|---|---|
 | 20c878eb8 | 0 | 0 | 6144 | 98304 | 786432 | 786432 | 786432 | 288 | 288 |
+| 188a1bdf2 | 0 | 0 | 6144 | 98304 | 786432 | 786432 | 786432 | 288 | 288 |
