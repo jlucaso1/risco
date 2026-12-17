@@ -142,8 +142,8 @@ compare_case hashx 1 exceeded hash "$scratch/budgets-noreason.json"
 fixture alloc1 10000000 10000000 0123456789abcdef 1 300000 0 cand0000005
 compare_case alloc1 1 exceeded alloc
 
-fixture size3 10000000 10000000 0123456789abcdef 0 309000 0 cand0000006
-compare_case size3 1 exceeded size
+fixture size5 10000000 10000000 0123456789abcdef 0 315000 0 cand0000006
+compare_case size5 1 exceeded size
 
 fixture up288 10000000 10000000 0123456789abcdef 0 300000 288 cand0000007
 compare_case up288 1 exceeded upload

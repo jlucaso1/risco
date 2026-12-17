@@ -427,6 +427,21 @@ impl Target<'_> {
                     }
                 }
                 index += 2;
+            } else if let Some(gradient) = rect_gradient_span_z(
+                &triangles[index],
+                &triangles[index + 1],
+                self.width,
+                self.height,
+                IGNORE_Z,
+            ) {
+                if gradient.0 < gradient.1
+                    && gradient.2 < gradient.3
+                    && !self.fill_gradient_rect_span(gradient)
+                {
+                    self.draw_triangle_z::<IGNORE_Z>(&triangles[index]);
+                    self.draw_triangle_z::<IGNORE_Z>(&triangles[index + 1]);
+                }
+                index += 2;
             } else {
                 self.draw_triangle_z::<IGNORE_Z>(&triangles[index]);
                 index += 1;
@@ -452,6 +467,50 @@ impl Target<'_> {
                 blend_over_stored(pixel, color);
             }
         }
+    }
+
+    /// Fill an opaque horizontal gradient rect from its first row.
+    /// Both triangles interpolate the same affine color field, so
+    /// every row holds the same bytes and later rows copy the
+    /// first. The ratio guard in `rect_pair_geometry` bounds each edge
+    /// product at `2^21` times the triangle area, so the general
+    /// path's barycentric weights differ from the exact affine
+    /// weights by under about `2^-32`, under `6e-7` of a byte
+    /// after scaling. This affine evaluation differs from exact
+    /// by under `1e-12` of a byte. A channel landing within
+    /// `1e-5` of a byte rounds the general path could split
+    /// returns false before any row is copied, and the caller
+    /// redraws both triangles, which repaint every span pixel
+    /// because the fill is opaque.
+    fn fill_gradient_rect_span(&mut self, gradient: GradientRect) -> bool {
+        let (x_start, x_end, y_start, y_end, left, right, left_color, right_color) = gradient;
+        let from: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(left_color[i]) / 255.));
+        let to: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(right_color[i]) / 255.));
+        let span = right - left;
+        let row_start = y_start as usize * self.stride + x_start as usize * 4;
+        let row_end = row_start + (x_end - x_start) as usize * 4;
+        for (offset, pixel) in self.pixels[row_start..row_end]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let px = f64::from(x_start + offset as u32) + 0.5;
+            let t = (px - left) / span;
+            for channel in 0..3 {
+                let value = (from[channel] + t * (to[channel] - from[channel])) * 255.;
+                if (value - value.floor() - 0.5).abs() < 1e-5 {
+                    return false;
+                }
+                pixel[channel] = value.round() as u8;
+            }
+            pixel[3] = 255;
+        }
+        for row in y_start + 1..y_end {
+            let start = row as usize * self.stride + x_start as usize * 4;
+            self.pixels.copy_within(row_start..row_end, start);
+        }
+        true
     }
 
     fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
@@ -1382,23 +1441,107 @@ fn covered_weights(
     inside.then_some([w0, w1, w2])
 }
 
-/// The pixel span of the exact pair `Batch::rect` emits, `a, b, c, a, c, d`
-/// with `b` and `d` the other corners on the top and left of `a`. Any other
-/// color, depth, vertex order or corner layout stays on the general path.
-/// The top-left rule in `rasterize` covers a center on the left and top
-/// edges and not on the right or bottom, so the covered columns are the
+/// Geometry of the exact pair `Batch::rect` emits, `a, b, c, a, c, d`
+/// with `b` and `d` the other corners on the top and left of `a`, as
+/// a covered span plus horizontal edges. Any other depth, vertex
+/// order or corner layout stays on the general path. The top-left
+/// rule in `rasterize` covers a center on the left and top edges and
+/// not on the right or bottom, so the covered columns are the
 /// centers in `[left, right)` and the rows are the centers in
-/// `[top, bottom)`. Zero and negative sizes stay on the general path.
-/// Validation checks positions and the offscreen cull before the color
-/// scan, so a culled pair, the common case in spread decks, exits before
-/// the wider color comparison.
+/// `[top, bottom)`. Zero and negative sizes stay on the general
+/// path. Validation checks positions and the offscreen cull before
+/// the depth checks, so a culled pair, the common case in spread
+/// decks, exits before the wider checks with an empty span.
 ///
-/// Eligibility mirrors `uniform_opaque` below. With the same ratio bound,
-/// the f64 weights of each triangle sum to one closely enough that the
-/// blended byte stays within about `2e-5` of the uniform f64 result. The
-/// integer result in the rect fill can sit as little as `0.5 / 255` of
-/// a byte from a rounding boundary, so that margin keeps the rounding the
-/// same. A pair too thin for the ratio keeps the general path.
+/// Eligibility mirrors `uniform_opaque` below. With the same ratio
+/// bound, the f64 weights of each triangle sum to one closely
+/// enough that the blended byte stays within about `2e-5` of the
+/// uniform f64 result. The integer result in the rect fill can sit
+/// as little as `0.5 / 255` of a byte from a rounding boundary, so
+/// that margin keeps the rounding the same. A pair too thin for
+/// the ratio keeps the general path.
+///
+/// A macro so the solid span keeps the original inline tuple path
+/// in the batch loop while the cold gradient span reuses the same
+/// checks without a second copy in source.
+macro_rules! rect_pair_geometry {
+    ($first:expr, $second:expr, $width:expr, $height:expr, $ignore_z:expr) => {{
+        'rect_pair_geometry: {
+            let first = $first;
+            let second = $second;
+            let width = $width;
+            let height = $height;
+            let [x, y, z] = first[0].position;
+            let [right, top, z1] = first[1].position;
+            let [right2, bottom, z2] = first[2].position;
+            let [x3, y3, z3] = second[0].position;
+            let [x4, y4, z4] = second[1].position;
+            let [x5, y5, z5] = second[2].position;
+            if top != y
+                || right2 != right
+                || x3 != x
+                || y3 != y
+                || x4 != right
+                || y4 != bottom
+                || x5 != x
+                || y5 != bottom
+                || right <= x
+                || bottom <= y
+            {
+                break 'rect_pair_geometry None;
+            }
+            let left = f64::from(x);
+            let right_edge = f64::from(right);
+            let top_edge = f64::from(y);
+            let bottom_edge = f64::from(bottom);
+            if right_edge <= 0.5
+                || bottom_edge <= 0.5
+                || left > f64::from(width) - 0.5
+                || top_edge > f64::from(height) - 0.5
+            {
+                break 'rect_pair_geometry Some((
+                    0,
+                    0,
+                    0,
+                    0,
+                    left,
+                    right_edge,
+                    top_edge,
+                    bottom_edge,
+                ));
+            }
+            if $ignore_z {
+                if ![z, z1, z2, z3, z4, z5].iter().all(|z| z.is_finite()) {
+                    break 'rect_pair_geometry None;
+                }
+            } else if z != 0. || z1 != 0. || z2 != 0. || z3 != 0. || z4 != 0. || z5 != 0. {
+                break 'rect_pair_geometry None;
+            }
+            if !x.is_finite() || !y.is_finite() || !right.is_finite() || !bottom.is_finite() {
+                break 'rect_pair_geometry None;
+            }
+            let x_span = right_edge - left;
+            let y_span = bottom_edge - top_edge;
+            if x_span * y_span * 1_048_576. < (x_span + 1.) * (y_span + 1.) {
+                break 'rect_pair_geometry None;
+            }
+            Some((
+                clamp_f64((left - 0.5).ceil(), 0., f64::from(width)) as u32,
+                clamp_f64((right_edge - 0.5).ceil(), 0., f64::from(width)) as u32,
+                clamp_f64((top_edge - 0.5).ceil(), 0., f64::from(height)) as u32,
+                clamp_f64((bottom_edge - 0.5).ceil(), 0., f64::from(height)) as u32,
+                left,
+                right_edge,
+                top_edge,
+                bottom_edge,
+            ))
+        }
+    }};
+}
+
+/// The solid span of a rect pair. An empty span keeps the first
+/// corner color, matching the culled-pair return the geometry
+/// checks produced before the color scan.
 #[inline]
 fn rect_span_z<const IGNORE_Z: bool>(
     first: &[Vertex; 3],
@@ -1406,61 +1549,74 @@ fn rect_span_z<const IGNORE_Z: bool>(
     width: u32,
     height: u32,
 ) -> Option<(u32, u32, u32, u32, Color)> {
-    let [x, y, z] = first[0].position;
-    let [right, top, z1] = first[1].position;
-    let [right2, bottom, z2] = first[2].position;
-    let [x3, y3, z3] = second[0].position;
-    let [x4, y4, z4] = second[1].position;
-    let [x5, y5, z5] = second[2].position;
-    if top != y
-        || right2 != right
-        || x3 != x
-        || y3 != y
-        || x4 != right
-        || y4 != bottom
-        || x5 != x
-        || y5 != bottom
-        || right <= x
-        || bottom <= y
-    {
-        return None;
-    }
-    let left = f64::from(x);
-    let right_edge = f64::from(right);
-    let top_edge = f64::from(y);
-    let bottom_edge = f64::from(bottom);
-    if right_edge <= 0.5
-        || bottom_edge <= 0.5
-        || left > f64::from(width) - 0.5
-        || top_edge > f64::from(height) - 0.5
-    {
-        return Some((0, 0, 0, 0, first[0].color));
-    }
-    if IGNORE_Z {
-        if ![z, z1, z2, z3, z4, z5].iter().all(|z| z.is_finite()) {
-            return None;
-        }
-    } else if z != 0. || z1 != 0. || z2 != 0. || z3 != 0. || z4 != 0. || z5 != 0. {
-        return None;
-    }
-    if !x.is_finite() || !y.is_finite() || !right.is_finite() || !bottom.is_finite() {
-        return None;
-    }
-    let x_span = right_edge - left;
-    let y_span = bottom_edge - top_edge;
-    if x_span * y_span * 1_048_576. < (x_span + 1.) * (y_span + 1.) {
-        return None;
-    }
+    let (x_start, x_end, y_start, y_end, _, _, _, _) =
+        rect_pair_geometry!(first, second, width, height, IGNORE_Z)?;
     let color = first[0].color;
-    if first[1].color != color || first[2].color != color || second.iter().any(|v| v.color != color)
+    if x_start >= x_end
+        || y_start >= y_end
+        || (first[1].color == color
+            && first[2].color == color
+            && second.iter().all(|v| v.color == color))
     {
+        Some((x_start, x_end, y_start, y_end, color))
+    } else {
+        None
+    }
+}
+
+/// Covered span, horizontal edges and edge colors of a gradient rect pair.
+type GradientRect = (u32, u32, u32, u32, f64, f64, Color, Color);
+
+/// The horizontal-gradient span of a rect pair: one opaque color
+/// at both left corners and a different one at both right corners.
+/// Pairs spanning over a million times the larger target
+/// dimension keep the general path. Past that scale the general
+/// path's edge-weight cancellation near the diagonal grows past
+/// a pixel, so span coverage and triangle coverage can disagree
+/// on individual pixels.
+///
+/// Non-generic and cold next to the solid span so the batch loop
+/// keeps the original inline solid path and this body stays out
+/// of the metadata downstream crates carry. The depth choice
+/// arrives as a plain bool from the caller's const generic.
+/// `fill_gradient_rect_span` carries the rounding guard.
+#[inline(never)]
+fn rect_gradient_span_z(
+    first: &[Vertex; 3],
+    second: &[Vertex; 3],
+    width: u32,
+    height: u32,
+    ignore_z: bool,
+) -> Option<GradientRect> {
+    let (x_start, x_end, y_start, y_end, left, right, top, bottom) =
+        rect_pair_geometry!(first, second, width, height, ignore_z)?;
+    let limit = 1_000_000.0 * f64::from(width.max(height));
+    if right - left > limit || bottom - top > limit {
         return None;
     }
-    let x_start = clamp_f64((left - 0.5).ceil(), 0., f64::from(width)) as u32;
-    let x_end = clamp_f64((right_edge - 0.5).ceil(), 0., f64::from(width)) as u32;
-    let y_start = clamp_f64((top_edge - 0.5).ceil(), 0., f64::from(height)) as u32;
-    let y_end = clamp_f64((bottom_edge - 0.5).ceil(), 0., f64::from(height)) as u32;
-    Some((x_start, x_end, y_start, y_end, color))
+    let left_color = first[0].color;
+    let right_color = first[1].color;
+    let gradient = right_color != left_color
+        && left_color[3] == 255
+        && right_color[3] == 255
+        && first[2].color == right_color
+        && second[0].color == left_color
+        && second[1].color == right_color
+        && second[2].color == left_color;
+    if gradient || x_start >= x_end || y_start >= y_end {
+        Some((
+            x_start,
+            x_end,
+            y_start,
+            y_end,
+            left,
+            right,
+            left_color,
+            right_color,
+        ))
+    } else {
+        None
+    }
 }
 
 /// The shared color when every vertex has the same fully opaque color
@@ -3376,12 +3532,12 @@ mod tests {
         );
         let mut recolored = tris[1];
         recolored[0].color = [0, 0, 0, 128];
-        assert_eq!(rect_span_z::<false>(&tris[0], &recolored, 6, 5), None);
+        assert!(rect_span_z::<false>(&tris[0], &recolored, 6, 5).is_none());
         let mut raised = tris[0];
         raised[1].position[2] = 0.5;
-        assert_eq!(rect_span_z::<false>(&raised, &tris[1], 6, 5), None);
+        assert!(rect_span_z::<false>(&raised, &tris[1], 6, 5).is_none());
         let reversed = [tris[0][0], tris[0][2], tris[0][1]];
-        assert_eq!(rect_span_z::<false>(&reversed, &tris[1], 6, 5), None);
+        assert!(rect_span_z::<false>(&reversed, &tris[1], 6, 5).is_none());
         for (x, y, w, h) in [
             (2., 1., -1., 2.),
             (1., 2., 2., -1.),
@@ -3391,9 +3547,8 @@ mod tests {
             let mut other = Batch::default();
             other.rect(x, y, w, h, [200, 100, 50, 128]).unwrap();
             let pair = other.vertices().as_chunks::<3>().0;
-            assert_eq!(
-                rect_span_z::<false>(&pair[0], &pair[1], 6, 5),
-                None,
+            assert!(
+                rect_span_z::<false>(&pair[0], &pair[1], 6, 5).is_none(),
                 "rect ({x}, {y}, {w}, {h})"
             );
         }
@@ -3445,6 +3600,126 @@ mod tests {
             rect_span_z::<false>(&first, &second, 6, 5),
             Some((0, 0, 0, 0, color))
         );
+    }
+
+    #[test]
+    fn rect_gradient_span_accepts_an_opaque_horizontal_gradient_pair() {
+        let vertex = |x, y, color| Vertex::new([x, y, 0.], color);
+        let left = [10, 20, 30, 255];
+        let right = [200, 100, 50, 255];
+        let pair = [
+            [
+                vertex(0.5, 1., left),
+                vertex(4.5, 1., right),
+                vertex(4.5, 4., right),
+            ],
+            [
+                vertex(0.5, 1., left),
+                vertex(4.5, 4., right),
+                vertex(0.5, 4., left),
+            ],
+        ];
+        assert_eq!(
+            rect_gradient_span_z(&pair[0], &pair[1], 6, 5, false),
+            Some((0, 4, 1, 4, 0.5, 4.5, left, right))
+        );
+        // A translucent gradient, a vertical gradient and a
+        // mismatched bottom-left corner keep the general path.
+        let faded = [left, right].map(|c| [c[0], c[1], c[2], 128]);
+        let translucent = [
+            [
+                vertex(0.5, 1., faded[0]),
+                vertex(4.5, 1., faded[1]),
+                vertex(4.5, 4., faded[1]),
+            ],
+            [
+                vertex(0.5, 1., faded[0]),
+                vertex(4.5, 4., faded[1]),
+                vertex(0.5, 4., faded[0]),
+            ],
+        ];
+        assert!(rect_gradient_span_z(&translucent[0], &translucent[1], 6, 5, false).is_none());
+        let vertical = [
+            [
+                vertex(0.5, 1., left),
+                vertex(4.5, 1., left),
+                vertex(4.5, 4., right),
+            ],
+            [
+                vertex(0.5, 1., left),
+                vertex(4.5, 4., right),
+                vertex(0.5, 4., right),
+            ],
+        ];
+        assert!(rect_gradient_span_z(&vertical[0], &vertical[1], 6, 5, false).is_none());
+        let mut mismatched = pair;
+        mismatched[1][2].color = [1, 2, 3, 255];
+        assert!(rect_gradient_span_z(&mismatched[0], &mismatched[1], 6, 5, false).is_none());
+    }
+
+    #[test]
+    fn gradient_rect_with_extreme_coordinates_matches_separate_triangles() {
+        // At this scale the general path's edge weights cancel
+        // below f64 resolution near the diagonal, so the span
+        // selector must refuse the pair and keep general coverage.
+        let vertex = |x, y, color| Vertex::new([x, y, 0.], color);
+        let left = [10, 20, 30, 255];
+        let right = [200, 100, 50, 255];
+        let a = vertex(-1e20, -1e20, left);
+        let b = vertex(4.5, -1e20, right);
+        let c = vertex(4.5, 4., right);
+        let d = vertex(-1e20, 4., left);
+        let clear = [9, 16, 33, 255];
+        let mut paired = target(4, 4, clear);
+        let mut generic = target(4, 4, clear);
+        let mut batch = Batch::default();
+        batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
+        paired.draw_batch(&batch);
+        for tri in [[a, b, c], [a, c, d]] {
+            let mut single = Batch::default();
+            single.triangles(&[tri]).unwrap();
+            generic.draw_batch(&single);
+        }
+        assert_eq!(generic.pixels(), paired.pixels());
+    }
+
+    #[test]
+    fn gradient_rects_match_the_general_path_for_random_rectangles() {
+        let mut rng = TestRng::new(0x6a17_5eed);
+        for _ in 0..200 {
+            let width = 1 + rng.below(17);
+            let height = 1 + rng.below(13);
+            let clear = core::array::from_fn(|_| rng.next() as u8);
+            let rects: Vec<(f32, f32, f32, f32, Color, Color)> = (0..3)
+                .map(|_| {
+                    let x = (rng.below(width * 4 + 24) as f32 - 12.) * 0.25;
+                    let y = (rng.below(height * 4 + 24) as f32 - 12.) * 0.25;
+                    let w = (rng.below(32) + 1) as f32 * 0.25;
+                    let h = (rng.below(32) + 1) as f32 * 0.25;
+                    let left = [rng.next() as u8, rng.next() as u8, rng.next() as u8, 255];
+                    let right = [rng.next() as u8, rng.next() as u8, rng.next() as u8, 255];
+                    (x, y, w, h, left, right)
+                })
+                .collect();
+            let vertex = |x, y, color| Vertex::new([x, y, 0.], color);
+            let mut paired = target(width as u32, height as u32, clear);
+            let mut generic = target(width as u32, height as u32, clear);
+            for &(x, y, w, h, left, right) in &rects {
+                let a = vertex(x, y, left);
+                let b = vertex(x + w, y, right);
+                let c = vertex(x + w, y + h, right);
+                let d = vertex(x, y + h, left);
+                let mut batch = Batch::default();
+                batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
+                paired.draw_batch(&batch);
+                for tri in [[a, b, c], [a, c, d]] {
+                    let mut single = Batch::default();
+                    single.triangles(&[tri]).unwrap();
+                    generic.draw_batch(&single);
+                }
+            }
+            assert_eq!(generic.pixels(), paired.pixels(), "{rects:?}");
+        }
     }
 
     #[test]
