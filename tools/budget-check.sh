@@ -13,7 +13,9 @@ cargo=${CARGO:-forge}
 # Both sides compile without the shared Forge store. A restored
 # store unit built on another runner entering only one side of the
 # pair moved sizes and instruction counts on identical code, which
-# failed the gate on a tree whose only change was tooling. Fresh
+# failed the gate on a tree whose only change was tooling. CI goes
+# further and uses plain Cargo, because Forge backend compiles on
+# CI runners still diverged between sides with --no-store. Fresh
 # compiles on this host keep the pair comparable.
 store_flag=()
 if [[ $(basename "$cargo") == forge* ]]; then
