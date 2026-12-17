@@ -88,3 +88,4 @@ for mode in --no-default-features --all-features; do
     "$cargo" rustdoc --locked --lib "$mode" -- -D warnings -D missing-docs
 done
 ./tools/package-smoke.sh
+CARGO="$cargo" ./tools/portable-check.sh
