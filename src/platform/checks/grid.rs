@@ -1,5 +1,5 @@
-use super::DRAWS;
-use crate::{Batch, Camera, Composition, DrawResult, Event, Layer, with_window};
+use super::{DRAWS, comp};
+use crate::{Batch, Camera, DrawResult, Event, Layer, with_window};
 
 const SIDE: usize = 128;
 const CELLS: usize = SIDE * SIDE;
@@ -40,16 +40,14 @@ fn sparse_grid() -> DrawResult {
                     }
                 }
                 window.request_frame()?;
-                let pixels = renderer.gpu.render_pixels(&Composition::<64> {
-                    camera: Camera {
+                let pixels = renderer.gpu.render_pixels(&comp::<64>(
+                    [0, 0, 0, 255],
+                    Camera {
                         pitch_degrees: f32::from(frame),
                         ..Camera::default()
                     },
-                    clear: [0, 0, 0, 255],
-                    layers: std::array::from_fn(|i| {
-                        batches.get(i).map_or(Layer::Empty, Layer::Flat)
-                    }),
-                })?;
+                    std::array::from_fn(|i| batches.get(i).map_or(Layer::Empty, Layer::Flat)),
+                ))?;
                 let draws = DRAWS.take();
                 {
                     let allocated = super::ALLOCATED.take();

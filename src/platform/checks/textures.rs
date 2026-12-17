@@ -1,5 +1,5 @@
 use super::{
-    Connection, DrawResult, Gpu, assert_rgb, center_rgb, render_frame, rgb_close, sample_rgb,
+    Connection, DrawResult, Gpu, assert_rgb, center_rgb, comp, render_frame, rgb_close, sample_rgb,
     sample_rgba,
 };
 #[cfg(feature = "textures")]
@@ -8,14 +8,14 @@ use crate::platform::Event;
 
 #[cfg(feature = "textures")]
 fn render_texture(gpu: &mut Gpu, window: &Connection, texture: Texture) -> DrawResult<Vec<u8>> {
-    use crate::{Composition, Layer, Rect, TexturedBatch};
+    use crate::{Layer, Rect, TexturedBatch};
     let mut batch = TexturedBatch::default();
     batch.draw_image(texture, Rect::new(32., 16., 128., 128.), [255; 4])?;
-    let plan = Composition {
-        clear: [0, 0, 0, 255],
-        camera: crate::Camera::default(),
-        layers: [Layer::TexturedFlat(&batch), Layer::Empty, Layer::Empty],
-    };
+    let plan = comp(
+        [0, 0, 0, 255],
+        crate::Camera::default(),
+        [Layer::TexturedFlat(&batch), Layer::Empty, Layer::Empty],
+    );
     render_frame(gpu, window, &plan)
 }
 
@@ -65,15 +65,15 @@ fn textured_layer_orientation_alpha_and_update() -> DrawResult {
         let mut overlay = Batch::default();
         overlay.rect(32., 32., 64., 64., [255, 255, 0, 128])?;
         overlay.retain();
-        let plan = Composition {
-            clear: [0, 0, 0, 255],
-            camera: crate::Camera::default(),
-            layers: [
+        let plan = comp(
+            [0, 0, 0, 255],
+            crate::Camera::default(),
+            [
                 Layer::Flat(&empty),
                 Layer::TexturedFlat(&textured),
                 Layer::Flat(&overlay),
             ],
-        };
+        );
         let pixels = render_frame(&mut gpu, window, &plan)?;
         // Top left texel under the translucent yellow overlay.
         assert_rgb(&pixels, window, 64, 64, [255, 128, 0], 2);
@@ -127,7 +127,7 @@ fn textured_layer_orientation_alpha_and_update() -> DrawResult {
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn textured_layer_projection_switch_with_same_counts() -> DrawResult {
-    use crate::{Composition, Image, Layer, TexturedBatch, TexturedVertex};
+    use crate::{Image, Layer, TexturedBatch, TexturedVertex};
     Connection::with_window(c"Risco texture projection test", [320, 240], |window| {
         let mut gpu = Gpu::open(window)?;
         let image = Image::new(1, 1, &[0, 255, 0, 255])?;
@@ -143,11 +143,11 @@ fn textured_layer_projection_switch_with_same_counts() -> DrawResult {
                 corner(-2., 2., [0., 1.]),
             ],
         )?;
-        let mut plan = Composition {
-            clear: [0, 0, 0, 255],
-            camera: crate::Camera::default(),
-            layers: [Layer::TexturedFlat(&batch)],
-        };
+        let mut plan = comp(
+            [0, 0, 0, 255],
+            crate::Camera::default(),
+            [Layer::TexturedFlat(&batch)],
+        );
         // Alternate long runs so each swapchain image sees both projections.
         for i in 0..24 {
             let world = (8..16).contains(&i);
@@ -171,7 +171,7 @@ fn textured_layer_projection_switch_with_same_counts() -> DrawResult {
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn textured_chunks_read_their_own_uv_ranges() -> DrawResult {
-    use crate::{Composition, Image, Layer, Rect, Texture, TexturedBatch};
+    use crate::{Image, Layer, Rect, Texture, TexturedBatch};
     Connection::with_window(c"Risco texture chunks test", [320, 240], |window| {
         let mut gpu = Gpu::open(window)?;
         let a = Image::new(
@@ -223,11 +223,11 @@ fn textured_chunks_read_their_own_uv_ranges() -> DrawResult {
                     [255; 4],
                 )?;
             }
-            let plan = Composition {
-                clear: [0, 0, 0, 255],
-                camera: crate::Camera::default(),
-                layers: [Layer::TexturedFlat(&batch)],
-            };
+            let plan = comp(
+                [0, 0, 0, 255],
+                crate::Camera::default(),
+                [Layer::TexturedFlat(&batch)],
+            );
             let pixels = render_frame(&mut gpu, window, &plan)?;
             for (i, (_, _, texels)) in sequence.iter().enumerate() {
                 for (half, want) in texels.iter().enumerate() {
@@ -247,7 +247,7 @@ fn textured_chunks_read_their_own_uv_ranges() -> DrawResult {
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn textured_layer_over_a_transparent_destination() -> DrawResult {
-    use crate::{Composition, Image, Layer, Rect, TexturedBatch};
+    use crate::{Image, Layer, Rect, TexturedBatch};
     Connection::with_window(c"Transparent texture test", [320, 240], |window| {
         let mut gpu = Gpu::open(window)?;
         // Straight texels. The tint halves the straight alpha again,
@@ -256,11 +256,11 @@ fn textured_layer_over_a_transparent_destination() -> DrawResult {
         let texture = gpu.create_texture(&image)?;
         let mut batch = TexturedBatch::default();
         batch.draw_image(texture, Rect::new(0., 0., 320., 240.), [255, 255, 255, 128])?;
-        let plan = Composition {
-            clear: [9, 16, 33, 0],
-            camera: crate::Camera::default(),
-            layers: [Layer::TexturedFlat(&batch)],
-        };
+        let plan = comp(
+            [9, 16, 33, 0],
+            crate::Camera::default(),
+            [Layer::TexturedFlat(&batch)],
+        );
         let pixels = render_frame(&mut gpu, window, &plan)?;
         let alpha_tolerance = if gpu.two_bit_alpha() { 43 } else { 2 };
         let left = sample_rgba(&pixels, window, 80, 120);
@@ -287,7 +287,7 @@ fn textured_layer_over_a_transparent_destination() -> DrawResult {
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn nested_gpus_keep_textures_on_their_own_gpu() -> DrawResult {
-    use crate::{Composition, Image, Layer, Rect, TexturedBatch};
+    use crate::{Image, Layer, Rect, TexturedBatch};
     // Two live GPUs, interleaved operations. Each GPU owns its device,
     // swapchain and textures, and dropping the inner GPU must not
     // disturb the outer one.
@@ -296,11 +296,11 @@ fn nested_gpus_keep_textures_on_their_own_gpu() -> DrawResult {
         window: &Connection,
         batch: &TexturedBatch,
     ) -> DrawResult<[u8; 3]> {
-        let plan = Composition {
-            clear: [0, 0, 0, 255],
-            camera: crate::Camera::default(),
-            layers: [Layer::TexturedFlat(batch), Layer::Empty, Layer::Empty],
-        };
+        let plan = comp(
+            [0, 0, 0, 255],
+            crate::Camera::default(),
+            [Layer::TexturedFlat(batch), Layer::Empty, Layer::Empty],
+        );
         Ok(center_rgb(&render_frame(gpu, window, &plan)?, window))
     }
     fn close(got: [u8; 3], want: [u8; 3]) -> bool {
@@ -397,7 +397,7 @@ fn nested_gpus_keep_textures_on_their_own_gpu() -> DrawResult {
 #[test]
 #[ignore = "requires Wayland and GPU readback"]
 fn clipped_image_samples_the_same_texels_after_rotation() -> DrawResult {
-    use crate::{Camera, Composition, Image, Layer, Point, Rect, TexturedBatch, Transform2D};
+    use crate::{Camera, Image, Layer, Point, Rect, TexturedBatch, Transform2D};
     Connection::with_window(c"Image clip", [320, 240], |window| {
         let mut gpu = Gpu::open(window)?;
         let image = Image::new(
@@ -422,11 +422,11 @@ fn clipped_image_samples_the_same_texels_after_rotation() -> DrawResult {
                 [255; 4],
             )?;
             window.request_frame()?;
-            gpu.render_pixels(&Composition {
-                clear: [0, 0, 0, 255],
-                camera: Camera::default(),
-                layers: [Layer::TexturedFlat(&batch)],
-            })
+            gpu.render_pixels(&comp(
+                [0, 0, 0, 255],
+                Camera::default(),
+                [Layer::TexturedFlat(&batch)],
+            ))
         };
         let full = render(Rect::new(0., 0., 320., 240.))?;
         let cropped = render(Rect::new(64., 64., 64., 64.))?;
@@ -571,7 +571,7 @@ fn partial_texture_updates_upload_only_the_dirty_rect() -> DrawResult {
 #[test]
 #[ignore = "requires a Wayland compositor, a system font and GPU readback"]
 fn font_coverage_matches_the_rgba_reference() -> DrawResult {
-    use crate::{Batch, Camera, Composition, Image, Layer, Point, Rect, TexturedBatch, VectorFont};
+    use crate::{Batch, Camera, Image, Layer, Point, Rect, TexturedBatch, VectorFont};
     let path = crate::vector_font::system_font().expect("install DejaVu Sans for the glyph check");
     let mut charset: Vec<char> = (32u8..127).map(char::from).collect();
     charset.extend("ÁÉÍÓÚÂÊÔÃÕÇáéíóúâêôãõç€".chars());
@@ -740,15 +740,15 @@ fn font_coverage_matches_the_rgba_reference() -> DrawResult {
             render_frame(
                 gpu,
                 window,
-                &Composition {
-                    clear: [9, 16, 33, 255],
-                    camera: Camera::default(),
-                    layers: [
+                &comp(
+                    [9, 16, 33, 255],
+                    Camera::default(),
+                    [
                         Layer::Flat(&background),
                         Layer::TexturedFlat(&batch),
                         Layer::Empty,
                     ],
-                },
+                ),
             )
         };
         let from_rgba = render(&mut gpu, reference_texture)?;
@@ -776,11 +776,11 @@ fn font_coverage_matches_the_rgba_reference() -> DrawResult {
         let stale = build(font_texture)?;
         window.request_frame()?;
         assert_eq!(
-            gpu.render_pixels(&Composition {
-                clear: [0; 4],
-                camera: Camera::default(),
-                layers: [Layer::TexturedFlat(&stale), Layer::Empty, Layer::Empty],
-            })
+            gpu.render_pixels(&comp(
+                [0; 4],
+                Camera::default(),
+                [Layer::TexturedFlat(&stale), Layer::Empty, Layer::Empty]
+            ))
             .map(|_| ()),
             Err(crate::Error::InvalidTexture),
             "stale font handle still draws"
