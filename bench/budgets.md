@@ -63,6 +63,8 @@ Resident memory is excluded for the same reason. Page counts depend on the loade
 
 Sunward replay timing is excluded. It needs a window and a Vulkan device, and its buckets are wall times. Its state checksum stays a correctness property of the replay test itself. GPU upload counters in the platform checks also stay outside this gate because they need a display and a device. The scale benchmark covers the same journal logic through heap destinations with exact byte counts.
 
+Known limits. Scenes outside the measured decks, such as editor, timeline and Sunward interaction paths, are not covered. Their binary sizes are measured, but their instruction counts are not. The gate scripts and budgets are part of the pull request diff, so weakening them takes a visible change that review must reject. History recording starts with the first push to `main` after this gate merges. Until that push runs, the badge reads `collecting`.
+
 ## How CI reports it
 
 The Budgets job runs in parallel with the Forge job and restores the same Forge store. It never saves to the store, because that store is only written by runs on `main`. The report appears in the job summary on the Checks tab and as a workflow artifact. No pull request comment is posted.
