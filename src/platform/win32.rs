@@ -292,12 +292,14 @@ impl Signal {
     pub fn new() -> DrawResult<Self> {
         // SAFETY: The unnamed event starts clear. Reset it at delivery so
         // poll and simultaneous native redraws consume the same request.
-        let raw = unsafe { CreateEventW(null(), 1, 0, null()) };
-        if raw.is_null() {
-            return Err(Error::Wake);
+        // A non-null result is a new handle owned by this signal.
+        unsafe {
+            let raw = CreateEventW(null(), 1, 0, null());
+            if raw.is_null() {
+                return Err(Error::Wake);
+            }
+            Ok(Self(OwnedHandle::from_raw_handle(raw)))
         }
-        // SAFETY: CreateEventW returned a new handle owned by this signal.
-        Ok(Self(unsafe { OwnedHandle::from_raw_handle(raw) }))
     }
 
     pub fn set(&self) -> DrawResult {
@@ -322,6 +324,22 @@ unsafe extern "system" {
     fn DwmFlush() -> i32;
 }
 
+fn process_instance() -> Hinstance {
+    // SAFETY: A null module name returns this process image handle.
+    unsafe { GetModuleHandleW(null()) }
+}
+
+fn tick_ms() -> u64 {
+    // SAFETY: GetTickCount64 takes no arguments and only reads the tick count.
+    unsafe { GetTickCount64() }
+}
+
+fn wait_for_message(timeout_ms: u32) -> u32 {
+    // SAFETY: A zero handle count with a null array waits only for
+    // queued messages. The timeout is a documented wait argument.
+    unsafe { MsgWaitForMultipleObjectsEx(0, null(), timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) }
+}
+
 static CLASS_NAME: [u16; 12] = [
     b'R' as u16,
     b'i' as u16,
@@ -340,8 +358,9 @@ static CLASS_NAME: [u16; 12] = [
 static CLASS_OK: OnceLock<bool> = OnceLock::new();
 
 fn ensure_class(instance: Hinstance) -> bool {
-    *CLASS_OK.get_or_init(|| {
+    *CLASS_OK.get_or_init(|| unsafe {
         // SAFETY: The class struct outlives the call. RegisterClassExW copies it.
+        // The cursor argument is the IDC_ARROW resource identifier, not a pointer.
         let class = WndClassEx {
             cb_size: size_of::<WndClassEx>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -350,15 +369,13 @@ fn ensure_class(instance: Hinstance) -> bool {
             cb_wnd_extra: 0,
             h_instance: instance,
             h_icon: null_mut(),
-            // IDC_ARROW as a resource identifier pointer.
-            h_cursor: unsafe { LoadCursorW(null_mut(), 32512usize as *const u16) },
+            h_cursor: LoadCursorW(null_mut(), 32512usize as *const u16),
             hbr_background: null_mut(),
             menu_name: null(),
             class_name: CLASS_NAME.as_ptr(),
             h_icon_sm: null_mut(),
         };
-        let atom = unsafe { RegisterClassExW(&class) };
-        atom != 0 || unsafe { GetLastError() } == ERROR_CLASS_ALREADY_EXISTS
+        RegisterClassExW(&class) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS
     })
 }
 
@@ -660,8 +677,7 @@ impl Connection {
         // Declared first so it drops last, after the connection below
         // has destroyed its window.
         let _dpi_guard = DpiGuard::new();
-        // SAFETY: A null module name returns this process image handle.
-        let instance = unsafe { GetModuleHandleW(null()) };
+        let instance = process_instance();
         if instance.is_null() || !ensure_class(instance) {
             return Err(Error::SurfaceCreation);
         }
@@ -702,10 +718,10 @@ impl Connection {
             state,
         };
         // SAFETY: The window exists and its proc read the same pointer.
-        this.state.dpi.set(unsafe { GetDpiForWindow(hwnd) }.max(1));
-        this.fit_client([i32::from(w), i32::from(h)]);
-        // SAFETY: Plain visibility calls on our own live window.
+        // These are plain visibility calls on our own live window.
         unsafe {
+            this.state.dpi.set(GetDpiForWindow(hwnd).max(1));
+            this.fit_client([i32::from(w), i32::from(h)]);
             ShowWindow(hwnd, SW_SHOWNORMAL);
             UpdateWindow(hwnd);
         }
@@ -724,15 +740,15 @@ impl Connection {
             right: client[0],
             bottom: client[1],
         };
-        // SAFETY: rect is a valid client-size rect we fully own.
-        let ok = unsafe {
-            AdjustWindowRectExForDpi(&mut rect, WS_OVERLAPPEDWINDOW | 0x1000_0000, 0, 0, dpi)
-        } != 0
-            || unsafe { AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW | 0x1000_0000, 0, 0) }
-                != 0;
-        if ok {
-            // SAFETY: Our live window, no parent or z-order change wanted.
-            unsafe {
+        // SAFETY: rect is a valid client-size rect we fully own, and
+        // self.hwnd is this connection's live window with no parent
+        // or z-order change wanted.
+        unsafe {
+            let ok =
+                AdjustWindowRectExForDpi(&mut rect, WS_OVERLAPPEDWINDOW | 0x1000_0000, 0, 0, dpi)
+                    != 0
+                    || AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW | 0x1000_0000, 0, 0) != 0;
+            if ok {
                 SetWindowPos(
                     self.hwnd,
                     null_mut(),
@@ -800,8 +816,7 @@ impl Connection {
         // window time to take the new size before the caller draws.
         let serial = self.state.size_serial.get();
         self.fit_client(size);
-        // SAFETY: GetTickCount64 only reads the tick count.
-        let started = unsafe { GetTickCount64() };
+        let started = tick_ms();
         let mut quiet = 0u32;
         loop {
             self.sync_client();
@@ -811,13 +826,10 @@ impl Connection {
             {
                 break;
             }
-            if unsafe { GetTickCount64() }.saturating_sub(started) >= 250 {
+            if tick_ms().saturating_sub(started) >= 250 {
                 break;
             }
-            // SAFETY: A finite message wait on this thread.
-            let waited = unsafe {
-                MsgWaitForMultipleObjectsEx(0, null(), 5, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-            };
+            let waited = wait_for_message(5);
             if waited == WAIT_FAILED {
                 break;
             }
@@ -931,9 +943,7 @@ impl Connection {
     // Nominal frame completion, then wake delivery. Both callers
     // run this after draining messages, in this order.
     fn complete_frame_and_wake(&self) -> DrawResult {
-        if self.state.frame_pending.get()
-            && unsafe { GetTickCount64() } >= self.state.frame_deadline.get()
-        {
+        if self.state.frame_pending.get() && tick_ms() >= self.state.frame_deadline.get() {
             self.state.frame_pending.set(false);
             self.state.dirty.set(true);
         }
@@ -968,22 +978,13 @@ impl Connection {
         // Fallback where DWM is unavailable. Wait one nominal frame in
         // the kernel instead of spinning. Messages arriving during the
         // wait stay queued and pump on the next wait loop turn.
-        // SAFETY: MsgWait with a finite timeout is a documented block.
-        let start = unsafe { GetTickCount64() };
+        let start = tick_ms();
         loop {
-            let elapsed = unsafe { GetTickCount64() }.saturating_sub(start);
+            let elapsed = tick_ms().saturating_sub(start);
             if elapsed >= NOMINAL_FRAME_MS {
                 break;
             }
-            let waited = unsafe {
-                MsgWaitForMultipleObjectsEx(
-                    0,
-                    null(),
-                    (NOMINAL_FRAME_MS - elapsed) as u32,
-                    QS_ALLINPUT,
-                    MWMO_INPUTAVAILABLE,
-                )
-            };
+            let waited = wait_for_message((NOMINAL_FRAME_MS - elapsed) as u32);
             if waited == WAIT_FAILED {
                 return Err(Error::Disconnected);
             }
@@ -1057,8 +1058,7 @@ impl Connection {
                 // like poll, delivering the redraw before a later
                 // caller deadline. Exact compositor pacing stays
                 // with wait().
-                // SAFETY: GetTickCount64 only reads the tick count.
-                let now_ms = unsafe { GetTickCount64() };
+                let now_ms = tick_ms();
                 match frame_pacing(now_ms, self.state.frame_deadline.get(), left) {
                     // The consultation above already completed a due
                     // frame, so this only fires if the tick crossed
@@ -1085,8 +1085,7 @@ impl Connection {
     pub fn request_frame(&self) -> DrawResult {
         if !self.state.frame_pending.get() {
             self.state.frame_pending.set(true);
-            // SAFETY: GetTickCount64 only reads the tick count.
-            let now = unsafe { GetTickCount64() };
+            let now = tick_ms();
             self.state
                 .frame_deadline
                 .set(now.saturating_add(NOMINAL_FRAME_MS));
@@ -1638,8 +1637,7 @@ mod tests {
     }
 
     fn private_window() -> Hwnd {
-        // SAFETY: A null module name returns this process image handle.
-        let instance = unsafe { GetModuleHandleW(null()) };
+        let instance = process_instance();
         let mut name: Vec<u16> = "RiscoPrivateTest".encode_utf16().collect();
         name.push(0);
         let registered = *PRIVATE_CLASS.get_or_init(|| {
@@ -1658,8 +1656,7 @@ mod tests {
                 h_icon_sm: null_mut(),
             };
             // SAFETY: The class struct and name outlive the call.
-            let atom = unsafe { RegisterClassExW(&class) };
-            atom != 0 || unsafe { GetLastError() } == ERROR_CLASS_ALREADY_EXISTS
+            unsafe { RegisterClassExW(&class) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS }
         });
         assert!(registered, "private test class registration");
         // SAFETY: All pointers are valid for the call.
@@ -1685,13 +1682,11 @@ mod tests {
     #[ignore = "requires a window station (desktop or Wine on Xvfb)"]
     fn paced_frames_pump_messages_and_poll_completes_frames() -> DrawResult {
         use std::time::Duration;
-        // SAFETY: These calls only read or post to our own windows on
-        // this thread. No host input is synthesized.
-        let before = unsafe { GetThreadDpiAwarenessContext() };
+        let before = thread_dpi_context();
         let private = private_window();
         assert!(!private.is_null(), "private test window");
         let result = Connection::with_window(c"pacing", [320, 240], |window| {
-            let inside = unsafe { GetThreadDpiAwarenessContext() };
+            let inside = thread_dpi_context();
             // The scoped context differs from the thread context at
             // entry. Real Windows reports the -4 handle here, Wine
             // reports its translated context object instead.
@@ -1782,8 +1777,7 @@ mod tests {
         unsafe {
             DestroyWindow(private);
         }
-        // SAFETY: Only reads the current thread context.
-        let after = unsafe { GetThreadDpiAwarenessContext() };
+        let after = thread_dpi_context();
         assert_eq!(after, before, "thread DPI context restored");
         result
     }
@@ -1876,6 +1870,23 @@ mod tests {
         result
     }
 
+    fn thread_dpi_context() -> isize {
+        // SAFETY: Only reads the current thread's DPI awareness context.
+        unsafe { GetThreadDpiAwarenessContext() }
+    }
+
+    #[cfg(feature = "input")]
+    fn capture_window() -> Hwnd {
+        // SAFETY: GetCapture only reads this thread's capture window.
+        unsafe { GetCapture() }
+    }
+
+    #[cfg(feature = "input")]
+    fn release_capture() -> i32 {
+        // SAFETY: ReleaseCapture only affects this thread's capture.
+        unsafe { ReleaseCapture() }
+    }
+
     // SAFETY: Only posts to windows this test owns on this thread.
     #[cfg(feature = "input")]
     fn post(hwnd: Hwnd, msg: u32, w_param: usize, l_param: isize) {
@@ -1935,8 +1946,7 @@ mod tests {
             post(window.hwnd, WM_RBUTTONDOWN, 2, point as isize);
             window.poll()?;
             window.drain_input(&mut events);
-            // SAFETY: ReleaseCapture only affects this thread's capture.
-            assert_ne!(unsafe { ReleaseCapture() }, 0, "capture was held");
+            assert_ne!(release_capture(), 0, "capture was held");
             window.poll()?;
             let count = window.drain_input(&mut events);
             assert_eq!(
@@ -1969,8 +1979,7 @@ mod tests {
             post(window.hwnd, WM_RBUTTONDOWN, 2, point as isize);
             window.poll()?;
             window.drain_input(&mut events);
-            // SAFETY: GetCapture only reads this thread's capture.
-            assert_eq!(unsafe { GetCapture() }, window.hwnd);
+            assert_eq!(capture_window(), window.hwnd);
             post(window.hwnd, WM_CANCELMODE, 0, 0);
             window.poll()?;
             let count = window.drain_input(&mut events);
@@ -1983,7 +1992,7 @@ mod tests {
                 "cancel releases each held button once, in press order"
             );
             // The forwarded default procedure released capture.
-            assert!(unsafe { GetCapture() }.is_null(), "capture released");
+            assert!(capture_window().is_null(), "capture released");
             post(window.hwnd, WM_LBUTTONUP, 0, point as isize);
             window.poll()?;
             let count = window.drain_input(&mut events);
@@ -2017,7 +2026,7 @@ mod tests {
                 [released(PointerButton::LEFT)],
                 "transfer releases the held button once"
             );
-            assert_eq!(unsafe { GetCapture() }, private);
+            assert_eq!(capture_window(), private);
             // A late physical up delivered here is untracked. It must
             // neither dispatch a duplicate nor release the private
             // window's capture.
@@ -2025,8 +2034,8 @@ mod tests {
             window.poll()?;
             let count = window.drain_input(&mut events);
             assert!(without_motion(&events[..count]).is_empty());
-            assert_eq!(unsafe { GetCapture() }, private);
-            unsafe { ReleaseCapture() };
+            assert_eq!(capture_window(), private);
+            release_capture();
             Ok(())
         });
         // SAFETY: The private window is ours and still alive.
