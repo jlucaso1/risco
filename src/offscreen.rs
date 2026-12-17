@@ -597,6 +597,7 @@ impl Target<'_> {
             is_top_left(*v0, *v1),
         ];
         let uniform = uniform_opaque(v0, v1, v2, area);
+        let span_prod = (max_x - min_x + 1.) * (max_y - min_y + 1.);
         // Integer blend for one shared color. The guard keeps the f64
         // weights within about 2^-38 of the exact barycentric weights,
         // so with the f32 color within 2^-24 of byte / 255 the f64
@@ -605,20 +606,7 @@ impl Target<'_> {
         // byte from every half step. The recovered byte must also
         // reproduce the stored f32 color exactly, which excludes
         // colors interpolated during clipping.
-        let uniform_color: Option<Color> = if uniform.is_none()
-            && v0.color == v1.color
-            && v1.color == v2.color
-            && area * 4096. >= (max_x - min_x + 1.) * (max_y - min_y + 1.)
-        {
-            let color = std::array::from_fn(|i| (v0.color[i] * 255.).round() as u8);
-            if std::array::from_fn(|i| f32::from(color[i]) / 255.) == v0.color {
-                Some(color)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let uniform_color = uniform_color(&[*v0, *v1, *v2], uniform, area, span_prod);
         // Stepping keeps byte-identical output only under this guard.
         // Rows at least two pixels wide repay the per-row direct
         // initialization at each row start: narrow gradient strips
@@ -637,7 +625,6 @@ impl Target<'_> {
         // the band recompute from the direct edge functions. Only
         // triangles thinner than one part in 2^24 of their box, or
         // one pixel wide, keep the per-pixel scan below.
-        let span_prod = (max_x - min_x + 1.) * (max_y - min_y + 1.);
         let mut span = Span {
             tri: [*v0, *v1, *v2],
             top_left,
@@ -1502,6 +1489,23 @@ fn uniform_opaque(v0: &Node, v1: &Node, v2: &Node, area: f64) -> Option<Color> {
 }
 
 #[inline]
+fn uniform_color(
+    tri: &[Node; 3],
+    uniform: Option<Color>,
+    area: f64,
+    span_prod: f64,
+) -> Option<Color> {
+    if uniform.is_some() || tri[0].color != tri[1].color || tri[1].color != tri[2].color {
+        return None;
+    }
+    if area * 4096. < span_prod {
+        return None;
+    }
+    let color = std::array::from_fn(|i| (tri[0].color[i] * 255.).round() as u8);
+    (std::array::from_fn(|i| f32::from(color[i]) / 255.) == tri[0].color).then_some(color)
+}
+
+#[inline]
 fn edge(a: Node, b: Node, px: f64, py: f64) -> f64 {
     (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x)
 }
@@ -1640,22 +1644,6 @@ mod tests {
             chunk.copy_from_slice(&stored);
         }
         expected
-    }
-
-    fn uniform_color(
-        tri: &[Node; 3],
-        uniform: Option<Color>,
-        area: f64,
-        span_prod: f64,
-    ) -> Option<Color> {
-        if uniform.is_some() || tri[0].color != tri[1].color || tri[1].color != tri[2].color {
-            return None;
-        }
-        if area * 4096. < span_prod {
-            return None;
-        }
-        let color = std::array::from_fn(|i| (tri[0].color[i] * 255.).round() as u8);
-        (std::array::from_fn(|i| f32::from(color[i]) / 255.) == tri[0].color).then_some(color)
     }
 
     fn blend_gradient_pixel(
