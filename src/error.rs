@@ -145,8 +145,8 @@ pub enum Error {
     InvalidTexture,
 }
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let text = match self {
             Self::CapacityOverflow => "capacity overflow. The request exceeds the supported limits",
             Self::OutOfMemory => "out of memory. An allocation failed",
@@ -205,6 +205,7 @@ impl std::fmt::Display for Error {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for Error {}
 
 #[cfg(test)]

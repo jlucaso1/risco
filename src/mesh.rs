@@ -1,8 +1,11 @@
 //! Opt-in 3D object transforms and checked indexed meshes.
 
+#[cfg(all(not(feature = "std"), not(test)))]
+use crate::float::Float as _;
 use crate::{DrawResult, Error, Vertex, try_vec_from_slice};
+use alloc::vec::Vec;
 #[cfg(any(feature = "window", test))]
-use std::sync::atomic::AtomicU64;
+use core::sync::atomic::AtomicU64;
 
 /// A 4 by 4 affine transform stored in column-major order.
 /// Points transform as `M * p`. The `*` operator applies the right
@@ -138,7 +141,7 @@ impl Transform3D {
     /// Column-major flat form, matching the layout of the projected
     /// matrices Vulkan uploads.
     pub fn to_array(&self) -> [f32; 16] {
-        std::array::from_fn(|i| self.columns[i / 4][i % 4])
+        core::array::from_fn(|i| self.columns[i / 4][i % 4])
     }
 
     /// Reject any non-finite entry and any non-affine matrix with
@@ -197,7 +200,7 @@ impl Transform3D {
     }
 }
 
-impl std::ops::Mul for Transform3D {
+impl core::ops::Mul for Transform3D {
     type Output = Self;
 
     fn mul(self, rhs: Self) -> Self {

@@ -12,7 +12,8 @@ include = ["/src/**", "/examples/**", "/bench/**", "/tools/**", "/README.md", "/
 
 [features]
 default = ["window"]
-window = []
+std = []
+window = ["std"]
 wake = ["window"]
 wayland = ["window"]
 text = []

@@ -1,5 +1,5 @@
 use crate::{Batch, Color, DrawResult, Error, Point, Rect, Size};
-use std::{iter::Peekable, str::Chars};
+use core::{iter::Peekable, str::Chars};
 
 /// One user supplied bitmap glyph.
 ///

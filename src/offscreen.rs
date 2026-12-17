@@ -1,7 +1,10 @@
+#[cfg(all(not(feature = "std"), not(test)))]
+use crate::float::Float as _;
 use crate::{
     Batch, Color, Composition, DrawResult, Error, Layer, Vertex, checked_rgba_bytes,
     premultiplied_bytes, reserve_exact, straight_bytes, try_vec_filled,
 };
+use alloc::vec::Vec;
 
 /// A reusable RGBA8 image that draws flat batches on the CPU.
 ///
@@ -610,8 +613,8 @@ impl Target<'_> {
             && v1.color == v2.color
             && area * 4096. >= (max_x - min_x + 1.) * (max_y - min_y + 1.)
         {
-            let color = std::array::from_fn(|i| (v0.color[i] * 255.).round() as u8);
-            if std::array::from_fn(|i| f32::from(color[i]) / 255.) == v0.color {
+            let color = core::array::from_fn(|i| (v0.color[i] * 255.).round() as u8);
+            if core::array::from_fn(|i| f32::from(color[i]) / 255.) == v0.color {
                 Some(color)
             } else {
                 None
@@ -1509,7 +1512,7 @@ fn uniform_opaque(v0: &Node, v1: &Node, v2: &Node, area: f64) -> Option<Color> {
     if area * 1_048_576. < (x_span + 1.) * (y_span + 1.) {
         return None;
     }
-    Some(std::array::from_fn(|i| (v0.color[i] * 255.).round() as u8))
+    Some(core::array::from_fn(|i| (v0.color[i] * 255.).round() as u8))
 }
 
 #[inline]
@@ -1561,7 +1564,7 @@ fn crossing(previous: Node, current: Node, dp: f64, dc: f64) -> Node {
         x: mix(previous.x, current.x),
         y: mix(previous.y, current.y),
         z: mix(previous.z, current.z),
-        color: std::array::from_fn(|i| {
+        color: core::array::from_fn(|i| {
             previous.color[i] + (t as f32) * (current.color[i] - previous.color[i])
         }),
     }
@@ -1579,7 +1582,7 @@ mod tests {
     }
 
     fn test_nodes(tri: &[(f32, f32); 3], colors: &[Color; 3]) -> [Node; 3] {
-        std::array::from_fn(|i| {
+        core::array::from_fn(|i| {
             let (x, y) = tri[i];
             Node {
                 x: f64::from(x),
@@ -1665,8 +1668,8 @@ mod tests {
         if area * 4096. < span_prod {
             return None;
         }
-        let color = std::array::from_fn(|i| (tri[0].color[i] * 255.).round() as u8);
-        (std::array::from_fn(|i| f32::from(color[i]) / 255.) == tri[0].color).then_some(color)
+        let color = core::array::from_fn(|i| (tri[0].color[i] * 255.).round() as u8);
+        (core::array::from_fn(|i| f32::from(color[i]) / 255.) == tri[0].color).then_some(color)
     }
 
     fn blend_gradient_pixel(
@@ -1705,7 +1708,7 @@ mod tests {
     ) {
         let mut batch = Batch::default();
         batch
-            .triangle(std::array::from_fn(|i| {
+            .triangle(core::array::from_fn(|i| {
                 let (x, y) = tri[i];
                 Vertex::new([x, y, 0.], colors[i])
             }))
@@ -1718,7 +1721,7 @@ mod tests {
     fn reference_blend(dst: Color, src: Color) -> Color {
         let alpha = f64::from(src[3] as f32 / 255.);
         let rest = 1. - alpha;
-        std::array::from_fn(|channel| {
+        core::array::from_fn(|channel| {
             if channel == 3 {
                 ((alpha + f64::from(dst[3]) / 255. * rest).clamp(0., 1.) * 255.).round() as u8
             } else {
@@ -2288,7 +2291,7 @@ mod tests {
         uniform_color: Option<Color>,
     ) {
         const CLEAR: Color = [58, 109, 85, 55];
-        let nodes: [Node; 3] = std::array::from_fn(|i| {
+        let nodes: [Node; 3] = core::array::from_fn(|i| {
             let (x, y) = tri[i];
             Node {
                 x,
@@ -2338,9 +2341,9 @@ mod tests {
                 2 => (rng.next() % 100_000) as f32 / 1000. - 10.,
                 _ => *rng.pick(&HOSTILE) + rng.below(1024) as f32 * 0.25,
             };
-            let tri: [(f32, f32); 3] = std::array::from_fn(|_| (coord(&mut rng), coord(&mut rng)));
+            let tri: [(f32, f32); 3] = core::array::from_fn(|_| (coord(&mut rng), coord(&mut rng)));
             let mut colors: [Color; 3] =
-                std::array::from_fn(|_| std::array::from_fn(|_| rng.next() as u8));
+                core::array::from_fn(|_| core::array::from_fn(|_| rng.next() as u8));
             if colors[0] == colors[1] && colors[1] == colors[2] {
                 colors[1][0] = colors[1][0].wrapping_add(1);
             }
@@ -2605,15 +2608,17 @@ mod tests {
     fn thin_matches_scan_on_random_and_hostile_triangles() {
         let mut rng = TestRng::new(0x592a_0005);
         for _ in 0..300 {
-            let tri =
-                std::array::from_fn(|_| (random_span_coord(&mut rng), random_span_coord(&mut rng)));
+            let tri = core::array::from_fn(|_| {
+                (random_span_coord(&mut rng), random_span_coord(&mut rng))
+            });
             let colors: [Color; 3] =
-                std::array::from_fn(|_| std::array::from_fn(|_| rng.next() as u8));
+                core::array::from_fn(|_| core::array::from_fn(|_| rng.next() as u8));
             assert_thin_matches_scan(32, 24, tri, colors, None, None);
         }
         for _ in 0..200 {
-            let tri =
-                std::array::from_fn(|_| (random_span_coord(&mut rng), random_span_coord(&mut rng)));
+            let tri = core::array::from_fn(|_| {
+                (random_span_coord(&mut rng), random_span_coord(&mut rng))
+            });
             assert_thin_matches_scan(
                 32,
                 24,
@@ -2624,8 +2629,9 @@ mod tests {
             );
         }
         for _ in 0..100 {
-            let tri =
-                std::array::from_fn(|_| (random_span_coord(&mut rng), random_span_coord(&mut rng)));
+            let tri = core::array::from_fn(|_| {
+                (random_span_coord(&mut rng), random_span_coord(&mut rng))
+            });
             assert_thin_matches_scan(
                 32,
                 24,
@@ -2682,7 +2688,7 @@ mod tests {
             let c = ((raw.0 * 4.).round() * 0.25, (raw.1 * 4.).round() * 0.25);
             let tri = [a, b, c];
             let mut colors: [Color; 3] =
-                std::array::from_fn(|_| std::array::from_fn(|_| rng.next() as u8));
+                core::array::from_fn(|_| core::array::from_fn(|_| rng.next() as u8));
             if colors[0] == colors[1] && colors[1] == colors[2] {
                 colors[1][0] = colors[1][0].wrapping_add(1);
             }
@@ -2708,7 +2714,7 @@ mod tests {
         ] {
             let mut offscreen = Offscreen::new(48, 32).unwrap();
             for pixel in offscreen.pixels.as_chunks_mut::<4>().0 {
-                *pixel = std::array::from_fn(|_| rng.next() as u8);
+                *pixel = core::array::from_fn(|_| rng.next() as u8);
             }
             let before = offscreen.pixels().to_vec();
             let mut batch = Batch::default();
@@ -2750,8 +2756,9 @@ mod tests {
     fn uniform_span_matches_the_per_pixel_scan_on_random_triangles() {
         let mut rng = TestRng::new(0x592a_0001);
         for _ in 0..400 {
-            let tri =
-                std::array::from_fn(|_| (random_span_coord(&mut rng), random_span_coord(&mut rng)));
+            let tri = core::array::from_fn(|_| {
+                (random_span_coord(&mut rng), random_span_coord(&mut rng))
+            });
             assert_thin_matches_scan(
                 20,
                 16,
@@ -2769,7 +2776,7 @@ mod tests {
         for _ in 0..300 {
             // Quarter steps put pixel centers exactly on edges often,
             // which exercises the top-left tie in both directions.
-            let tri = std::array::from_fn(|_| {
+            let tri = core::array::from_fn(|_| {
                 (
                     rng.below(193) as f32 * 0.25 - 10.,
                     rng.below(145) as f32 * 0.25 - 8.,
@@ -3111,13 +3118,13 @@ mod tests {
                         rng.below(height + 18) as i32 - 9,
                         rng.below(width + 8) as u32,
                         rng.below(height + 8) as u32,
-                        std::array::from_fn(|_| rng.next() as u8),
+                        core::array::from_fn(|_| rng.next() as u8),
                     )
                 })
                 .collect();
             // Random clears include translucent destinations. Opaque
             // fills overwrite them exactly, as the batch path does.
-            let clear = std::array::from_fn(|_| rng.next() as u8);
+            let clear = core::array::from_fn(|_| rng.next() as u8);
             let mut via_batch = target(width as u32, height as u32, clear);
             let mut direct = target(width as u32, height as u32, clear);
             fill_via_batch(&mut via_batch, &rects);
@@ -3313,8 +3320,8 @@ mod tests {
                 |rng: &mut TestRng, range: usize| ((rng.below(range) as i32) - 12) as f32 * 0.25;
             let (x, y) = (quarter(&mut rng, 60), quarter(&mut rng, 52));
             let (rw, rh) = (quarter(&mut rng, 56), quarter(&mut rng, 48));
-            let src = std::array::from_fn(|_| rng.next() as u8);
-            let clear = std::array::from_fn(|_| rng.next() as u8);
+            let src = core::array::from_fn(|_| rng.next() as u8);
+            let clear = core::array::from_fn(|_| rng.next() as u8);
             let mut batch = Batch::default();
             batch.rect(x, y, rw, rh, src).unwrap();
             let mut offscreen = target(w, h, clear);

@@ -1,4 +1,5 @@
 use crate::{Color, DrawResult, Error, Rect};
+use alloc::vec::Vec;
 
 // Keep the platform paths crate::texture::{next_id, UploadPlan} valid:
 // identity and upload planning live with the pixels in `image`, while
@@ -57,8 +58,8 @@ pub struct TexturedVertex {
 
 const _: () = {
     assert!(size_of::<TexturedVertex>() == 24);
-    assert!(std::mem::offset_of!(TexturedVertex, color) == 12);
-    assert!(std::mem::offset_of!(TexturedVertex, uv) == 16);
+    assert!(core::mem::offset_of!(TexturedVertex, color) == 12);
+    assert!(core::mem::offset_of!(TexturedVertex, uv) == 16);
 };
 
 impl TexturedVertex {
@@ -71,7 +72,7 @@ impl TexturedVertex {
             return Err(Error::InvalidGeometry);
         }
         let uv = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
-        Ok(std::array::from_fn(|i| {
+        Ok(core::array::from_fn(|i| {
             Self::new([points[i].x, points[i].y, 0.], tint, uv[i])
         }))
     }
@@ -108,7 +109,7 @@ pub struct TexturedBatch {
     // later changes are still fully covered by those ranges. A
     // consumer older than `covered_from` cannot be planned and
     // receives a full copy instead.
-    dirty: [(u64, std::ops::Range<u32>); 2],
+    dirty: [(u64, core::ops::Range<u32>); 2],
     covered_from: u64,
 }
 
@@ -133,7 +134,7 @@ impl TexturedBatch {
         crate::grow_if_needed(&mut self.chunks, 1)
     }
 
-    fn touch(&mut self, range: std::ops::Range<u32>) {
+    fn touch(&mut self, range: core::ops::Range<u32>) {
         self.revision = self.revision.saturating_add(1);
         let revision = self.revision;
         if self.dirty[0].0 == revision {
@@ -144,8 +145,8 @@ impl TexturedBatch {
             current.end = current.end.max(range.end);
             return;
         }
-        let previous = std::mem::replace(&mut self.dirty[0], (revision, range));
-        let dropped = std::mem::replace(&mut self.dirty[1], previous).0;
+        let previous = core::mem::replace(&mut self.dirty[0], (revision, range));
+        let dropped = core::mem::replace(&mut self.dirty[1], previous).0;
         // The dropped range's changes are no longer covered, so only
         // consumers at or past its revision can still be planned.
         self.covered_from = self.covered_from.max(dropped);
@@ -260,7 +261,7 @@ impl TexturedBatch {
 
     /// Mutably borrow a vertex range. Any successful borrow counts as one
     /// edit for upload purposes.
-    pub fn edit(&mut self, range: std::ops::Range<usize>) -> Option<&mut [TexturedVertex]> {
+    pub fn edit(&mut self, range: core::ops::Range<usize>) -> Option<&mut [TexturedVertex]> {
         let empty = range.is_empty();
         self.vertices.get(range.clone())?;
         if !empty {

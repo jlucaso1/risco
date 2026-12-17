@@ -8,6 +8,9 @@
     doc = "Retained 2D and 3D drawing batches, with optional native windows \
            and a Vulkan renderer."
 )]
+#![cfg_attr(all(not(feature = "std"), not(test)), no_std)]
+
+extern crate alloc;
 
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
 mod platform;
@@ -18,10 +21,13 @@ pub use platform::{Control, Event, Frame, Renderer, Window, run, with_window};
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "input"))]
 pub use platform::{INPUT_QUEUE_CAPACITY, InputEvent, Key, PointerAxis, PointerButton};
 
-use std::{
+use alloc::vec::Vec;
+use core::{
     num::{NonZeroU32, NonZeroUsize},
     ops::Range,
 };
+#[cfg(all(not(feature = "std"), not(test)))]
+use float::Float as _;
 
 mod canvas;
 pub use canvas::{
@@ -37,6 +43,7 @@ mod text;
 pub use text::{BitmapFont, Glyph};
 mod error;
 pub use error::Error;
+mod float;
 mod offscreen;
 pub use offscreen::{Offscreen, SurfaceMut};
 #[cfg(feature = "image")]
@@ -129,7 +136,7 @@ pub(crate) fn straight_bytes(color: Color) -> Color {
     if alpha == 0 {
         return [0, 0, 0, 0];
     }
-    std::array::from_fn(|channel| {
+    core::array::from_fn(|channel| {
         if channel == 3 {
             color[3]
         } else {
@@ -141,7 +148,7 @@ pub(crate) fn straight_bytes(color: Color) -> Color {
 /// Premultiply one straight color into stored RGBA8 bytes.
 pub(crate) fn premultiplied_bytes(color: Color) -> Color {
     let alpha = u16::from(color[3]);
-    std::array::from_fn(|channel| {
+    core::array::from_fn(|channel| {
         if channel == 3 {
             color[3]
         } else {
@@ -163,7 +170,7 @@ pub struct Vertex {
 
 const _: () = {
     assert!(size_of::<Vertex>() == 16);
-    assert!(std::mem::offset_of!(Vertex, color) == 12);
+    assert!(core::mem::offset_of!(Vertex, color) == 12);
     let journal = if cfg!(all(
         any(target_os = "linux", target_os = "windows"),
         feature = "window"
@@ -221,7 +228,7 @@ impl RotationY {
     /// Rotate the X and Z fields of each vertex in place. Y and color stay unchanged.
     pub fn apply(self, vertices: &mut [Vertex]) {
         #[cfg(target_arch = "x86_64")]
-        let vertices = if vertices.len() >= 4 && is_x86_feature_detected!("avx") {
+        let vertices = if vertices.len() >= 4 && core::arch::is_x86_feature_detected!("avx") {
             let (groups, tail) = vertices.as_chunks_mut::<4>();
             // SAFETY: AVX support includes OS register state and was checked above.
             unsafe {
@@ -242,7 +249,7 @@ impl RotationY {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx")]
 unsafe fn rotate_groups(groups: &mut [[Vertex; 4]], sin: f32, cos: f32) {
-    use std::arch::x86_64::*;
+    use core::arch::x86_64::*;
     let s = _mm256_set_ps(-sin, sin, -sin, sin, -sin, sin, -sin, sin);
     let c = _mm256_set1_ps(cos);
     // SAFETY: Each group is 64 contiguous bytes. Only the interleaved x,z
@@ -307,8 +314,8 @@ pub(crate) fn checked_rgba_bytes(width: u32, height: u32) -> Option<usize> {
     feature = "textures",
     all(feature = "mesh3d", any(feature = "window", test))
 ))]
-pub(crate) fn mint_id(counter: &std::sync::atomic::AtomicU64) -> DrawResult<u64> {
-    use std::sync::atomic::Ordering;
+pub(crate) fn mint_id(counter: &core::sync::atomic::AtomicU64) -> DrawResult<u64> {
+    use core::sync::atomic::Ordering;
     counter
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .ok()
@@ -475,7 +482,7 @@ impl Batch {
     /// [`Error::InvalidGeometry`] and appends nothing.
     #[cfg(feature = "mesh3d")]
     pub fn mesh_instance(&mut self, mesh: &Mesh, transform: Transform3D) -> DrawResult {
-        self.mesh_instances(mesh, std::slice::from_ref(&transform))
+        self.mesh_instances(mesh, core::slice::from_ref(&transform))
     }
 
     /// Append indexed mesh instances in slice order, expanding each
@@ -1024,7 +1031,7 @@ mod tests {
                         model.extend_from_slice(&tri);
                     }
                     1 => {
-                        let p: [Vertex; 4] = std::array::from_fn(|_| {
+                        let p: [Vertex; 4] = core::array::from_fn(|_| {
                             Vertex::new([rng.finite(), rng.finite(), 1.], [9; 4])
                         });
                         batch.quad(p).unwrap();

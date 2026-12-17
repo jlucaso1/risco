@@ -1,5 +1,7 @@
+#[cfg(all(not(feature = "std"), not(test)))]
+use crate::float::Float as _;
 use crate::{Batch, Canvas, Color, DrawResult, Error, Point, Rect, Vertex};
-use std::f64::consts::{PI, TAU};
+use core::f64::consts::{PI, TAU};
 
 const EDGE_TOLERANCE: f64 = 0.125;
 const HALF_FEATHER: f64 = 0.5;
