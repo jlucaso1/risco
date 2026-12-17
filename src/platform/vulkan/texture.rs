@@ -3,7 +3,7 @@ use super::{
     ffi as vk,
     memory::{self, Buffer},
 };
-use crate::{Composition, DrawResult, Error, Image, ImageRect, Layer, Texture};
+use crate::{Composition, DrawResult, Error, Image, ImageRect, Texture};
 
 // Retained staging never grows past this. Bigger uploads use a one-off
 // buffer, so a single large image cannot pin a large staging allocation
@@ -673,7 +673,7 @@ impl<const N: usize> super::Gpu<'_, N> {
 
     pub(crate) fn validate_textures(&self, scene: &Composition<'_, N>) -> Result<()> {
         for layer in &scene.layers {
-            if let Layer::TexturedFlat(batch) | Layer::TexturedWorld(batch) = layer {
+            if let Some(batch) = layer.textured() {
                 for chunk in &batch.chunks {
                     self.textures.slot(chunk.texture)?;
                 }

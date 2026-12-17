@@ -36,6 +36,13 @@ forge run --release --features input,text --example timeline
 
 [Window](examples/window.rs) is a borderless window with a custom title bar. Drag the bar to move, drag an edge to resize, right-click the bar for the compositor menu, and use its buttons to minimize, maximize or close. F9 toggles server decorations, F11 toggles fullscreen and Escape exits.
 
+[Vkcube](examples/vkcube.rs) redraws the Khronos vkcube demo (the `vkcube` shipped by Linux distributions next to Mesa and the Vulkan loader) through Risco. It uses the same cube geometry, UVs and LunarG texture, the same eye at (0, 3, 5) looking at the origin, the same 0.2 grey clear color and the same spin. The cube turns by its spin angle on every presented frame (4 degrees at startup). Releasing Left or Right adjusts that angle by 0.2 degrees, releasing Space pauses, releasing Escape quits, and a left button press starts a window drag, all as in vkcube. `--width`, `--height` and `--c` mirror the vkcube options. The cube geometry is built once and the eye orbits it through `Layer::TexturedWorldView`, so each frame rewrites only the per-face tints. Two parts differ because the public API stops there. Risco projects with focal 2 where vkcube uses 45 degrees (focal 2.414), so the cube is scaled by 1.2071 to keep its angular size at the same eye distance, which changes perspective relief slightly. Risco samples UNORM textures with no sRGB decode or encode stage, so the per-face tint carries vkcube's linear-to-sRGB encode of the light, which factors over the texel product and lands within a few bytes of the vkcube shader. Filtering also happens in gamma space here and in linear space there.
+
+```sh
+forge run --locked --release --features input,textures,mesh3d --example vkcube
+forge run --locked --release --features input,textures,mesh3d --example vkcube -- --width 800 --height 600 --c 600
+```
+
 ## Play Sunward
 
 [Sunward](examples/sunward/main.rs) is a third-person game. Collect six turquoise shards, avoid the red sentries and return to the gold gate. You have three hearts. The radar rotates with the camera. The white marker points along the character's heading.
@@ -74,7 +81,7 @@ A world draw with alpha 255 at every vertex uses a blend-disabled pipeline with 
 
 `Layer::Backdrop(&batch)` draws a pixel-space batch like `Layer::Flat` but depth-tests at the far plane and writes no depth. Vertex Z is ignored. Placed after opaque world layers, it fills only the pixels they left uncovered. Place it before translucent world layers that should blend over it, because those layers write depth and would occlude a backdrop drawn after them. World geometry exactly at the far plane does not occlude a backdrop. On `Offscreen`, which has no depth, a backdrop draws in array order like `Flat`. Sunward draws its sky this way.
 
-Recording is per swapchain image and is reused only while the draw key stays compatible in layers, bindings, clear color and camera. A nonempty `WorldView` layer and indexed layers below the instancing threshold record again each frame because their matrices are pushed as constants. Resizing rebuilds the swapchain. Readback buffers exist only in test builds.
+Recording is per swapchain image and is reused only while the draw key stays compatible in layers, bindings, clear color and camera. A nonempty `WorldView` or `TexturedWorldView` layer and indexed layers below the instancing threshold record again each frame because their matrices are pushed as constants. Resizing rebuilds the swapchain. Readback buffers exist only in test builds.
 
 The checked-in SPIR-V files let ordinary builds run without a shader compiler. After editing the GLSL sources in `src/platform/vulkan`, run `./tools/shaders.sh` with `glslc` and `spirv-val` installed. This updates `shaders.manifest` too.
 
@@ -633,7 +640,7 @@ forge run --locked --release --features textures --example textures
 
 `Image::new(width, height, pixels)` copies packed straight RGBA bytes, top row first. `Image::from_vec` adopts a `Vec<u8>` without copying when capacity equals length. Excess capacity is released on adoption and that shrink can copy once, so reserve exactly for the no-copy path. Straight bytes are not premultiplied like `Offscreen` storage. Convert with `Offscreen::write_straight` first. Dimensions must be nonzero and the byte count must be exactly four per pixel. This ownership needs only the `image` feature and runs on the CPU. For a GPU texture, enable `textures` and create it once with `renderer.create_texture(&image)`. The renderer checks the device size limit.
 
-Add the handle to a `TexturedBatch` with `draw_image` or `draw_image_region`. Each vertex stores position, tint and UV in 24 bytes. Consecutive draws with the same texture share one draw call. Sampling is linear with clamped edges, and UV runs from (0, 0) at the top left to (1, 1) at the bottom right. Use `Layer::TexturedFlat` for blended images or `Layer::TexturedWorld` for depth testing.
+Add the handle to a `TexturedBatch` with `draw_image` or `draw_image_region`. Each vertex stores position, tint and UV in 24 bytes. Consecutive draws with the same texture share one draw call. Sampling is linear with clamped edges, and UV runs from (0, 0) at the top left to (1, 1) at the bottom right. Use `Layer::TexturedFlat` for blended images or `Layer::TexturedWorld` for depth testing. With the `mesh3d` feature, `Layer::TexturedWorldView(&batch, &view)` draws textured world geometry under an explicit view instead of the composition camera, like `WorldView` for plain batches. Build the geometry once and let the view move, so a spinning object costs no vertex rebuild per frame.
 
 After editing `image.pixels_mut()`, call `renderer.update_texture(texture, &image)`. Unchanged images skip the upload. A different image returns `Error::InvalidImage`. `renderer.destroy_texture(texture)` waits for device idle and invalidates the handle. A stale or foreign handle returns `Error::InvalidTexture`.
 

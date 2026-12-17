@@ -456,14 +456,18 @@ impl Target<'_> {
 
     fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
         for layer in &scene.layers {
+            #[cfg(feature = "mesh3d")]
+            if let Some((_, nonempty)) = (*layer).explicit_view()
+                && nonempty
+            {
+                return Err(Error::UnsupportedLayer);
+            }
             match layer {
                 Layer::Flat(_) | Layer::Backdrop(_) | Layer::Empty => {}
                 Layer::World(batch) if batch.vertices().is_empty() => {}
                 Layer::World(_) => return Err(Error::UnsupportedLayer),
                 #[cfg(feature = "mesh3d")]
-                Layer::WorldView(batch, _) if batch.vertices().is_empty() => {}
-                #[cfg(feature = "mesh3d")]
-                Layer::WorldView(_, _) => return Err(Error::UnsupportedLayer),
+                Layer::WorldView(..) => {}
                 #[cfg(feature = "mesh3d")]
                 Layer::IndexedWorld(mesh, instances, _)
                     if instances.is_empty() || mesh.indices().is_empty() => {}
@@ -475,6 +479,8 @@ impl Target<'_> {
                         return Err(Error::UnsupportedLayer);
                     }
                 }
+                #[cfg(all(feature = "textures", feature = "mesh3d"))]
+                Layer::TexturedWorldView(..) => {}
             }
         }
         self.clear(scene.clear);

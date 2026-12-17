@@ -168,6 +168,47 @@ fn textured_layer_projection_switch_with_same_counts() -> DrawResult {
     })
 }
 
+#[cfg(all(feature = "textures", feature = "mesh3d"))]
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn textured_world_view_uses_its_own_view() -> DrawResult {
+    use crate::{Image, Layer, TexturedBatch, TexturedVertex, Transform3D};
+    Connection::with_window(c"Risco textured view test", [320, 240], |window| {
+        let mut gpu = Gpu::open(window)?;
+        let image = Image::new(1, 1, &[0, 255, 0, 255])?;
+        let texture = gpu.create_texture(&image)?;
+        let mut batch = TexturedBatch::default();
+        let corner = |x: f32, y: f32, uv: [f32; 2]| TexturedVertex::new([x, y, 0.], [255; 4], uv);
+        batch.quad(
+            texture,
+            [
+                corner(-2., -2., [0., 0.]),
+                corner(2., -2., [1., 0.]),
+                corner(2., 2., [1., 1.]),
+                corner(-2., 2., [0., 1.]),
+            ],
+        )?;
+        let view = Transform3D::look_at([0., 0., 6.], [0., 0., 0.], [0., 1., 0.])?;
+        let mut plan = comp(
+            [0, 0, 0, 255],
+            crate::Camera::default(),
+            [Layer::TexturedWorldView(&batch, &view)],
+        );
+        // The composition camera stays unconsulted for this layer, so
+        // an unusable camera cannot fail the present.
+        plan.camera.distance = 0.;
+        for i in 0..12 {
+            let pixels = render_frame(&mut gpu, window, &plan)?;
+            let got = center_rgb(&pixels, window);
+            assert!(rgb_close(got, [0, 255, 0], 2), "frame {i} center {got:?}");
+        }
+        let bad = Transform3D::translation([f32::NAN, 0., 0.]);
+        plan.layers[0] = Layer::TexturedWorldView(&batch, &bad);
+        assert_eq!(gpu.render(&plan), Err(crate::Error::InvalidCamera));
+        Ok(())
+    })
+}
+
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn textured_chunks_read_their_own_uv_ranges() -> DrawResult {
