@@ -117,14 +117,14 @@ pub(super) struct Context {
 
 impl Context {
     pub fn new<const N: usize>(extensions: [&CStr; N]) -> Result<Self> {
-        let extensions = extensions.map(CStr::as_ptr);
+        let ptrs = extensions.map(CStr::as_ptr);
         let app = vk::ApplicationInfo {
             p_engine_name: c"Risco".as_ptr(),
             api_version: 1 << 22,
             ..Default::default()
         };
         #[cfg(test)]
-        let mut names: Vec<*const std::ffi::c_char> = extensions.to_vec();
+        let mut names: Vec<*const std::ffi::c_char> = ptrs.to_vec();
         #[cfg(test)]
         let mut properties2_enabled = false;
         #[cfg(test)]
@@ -142,7 +142,7 @@ impl Context {
         #[cfg(test)]
         let (extension_count, extension_names) = (names.len() as u32, names.as_ptr());
         #[cfg(not(test))]
-        let (extension_count, extension_names) = (extensions.len() as u32, extensions.as_ptr());
+        let (extension_count, extension_names) = (ptrs.len() as u32, ptrs.as_ptr());
         let info = vk::InstanceCreateInfo {
             p_application_info: &app,
             enabled_extension_count: extension_count,
@@ -158,26 +158,14 @@ impl Context {
             // Eligible only for the exact surface configuration the
             // window path requests. Anything else keeps its own
             // instance, including the standalone probe on Linux.
-            let mut has_surface = false;
-            let mut has_wayland = false;
-            let mut recognized = true;
-            // SAFETY: extension_names points at extension_count valid
-            // null-terminated strings for this call.
-            let extension_names =
-                unsafe { std::slice::from_raw_parts(extension_names, extension_count as usize) };
-            for ptr in extension_names {
-                let name = unsafe { CStr::from_ptr(*ptr) };
-                if name == c"VK_KHR_surface" {
-                    has_surface = true;
-                } else if name == c"VK_KHR_wayland_surface" {
-                    has_wayland = true;
-                } else if name != c"VK_KHR_get_physical_device_properties2" {
-                    recognized = false;
-                }
-            }
-            let eligible = recognized
-                && has_surface
-                && has_wayland
+            let has = |name: &CStr| extensions.contains(&name);
+            let eligible = has(c"VK_KHR_surface")
+                && has(c"VK_KHR_wayland_surface")
+                && extensions.iter().all(|ext| {
+                    *ext == c"VK_KHR_surface"
+                        || *ext == c"VK_KHR_wayland_surface"
+                        || *ext == c"VK_KHR_get_physical_device_properties2"
+                })
                 && extension_count == 2 + key_properties2 as u32;
             let mut shared_instance = None;
             if eligible {
