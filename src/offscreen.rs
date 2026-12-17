@@ -482,19 +482,17 @@ impl Target<'_> {
     /// their first row, copied to the rest of the rect below.
     /// Both triangles interpolate the same affine color field, so
     /// every row holds the same bytes and later rows copy the
-    /// first. The ratio guard in `rect_pair_geometry` bounds each edge
-    /// product at `2^21` times the triangle area, so the general
-    /// path's barycentric weights differ from the exact affine
-    /// weights by under about `2^-32`, under `6e-7` of a byte
-    /// after scaling. This affine evaluation differs from exact
-    /// by under `1e-12` of a byte. A channel landing within
-    /// `1e-5` of a half-byte boundary marks its column ambiguous:
-    /// the column keeps its original destination pixels in every
-    /// row and is blended by the general arithmetic afterwards.
-    /// More than 64 ambiguous columns returns false before any
-    /// row is copied, and the caller redraws both triangles over
-    /// the guard-cleared first-row pixels, which repaint every
-    /// span pixel because the fill is opaque.
+    /// first. Edge products at covered centers are bounded by
+    /// the triangle area itself, since each factor stays within
+    /// the span, so general-path weights differ from the exact
+    /// affine weights by a few times `2^-53`, under `1e-9` of a
+    /// byte after scaling, and this affine evaluation differs
+    /// from exact by under `1e-12` of a byte. A channel landing
+    /// within `1e-6` of a half-byte boundary marks its column
+    /// ambiguous: the column keeps its original destination
+    /// pixels in every row and is blended by the general
+    /// arithmetic afterwards. Columns are processed in blocks of
+    /// 512 so the ambiguous list always fits its stack buffer.
     fn fill_gradient_rect_span(
         &mut self,
         gradient: GradientRect,
@@ -509,63 +507,64 @@ impl Target<'_> {
         let to: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(right_color[i]) / 255.));
         let span = right - left;
         let row_start = y_start as usize * self.stride + x_start as usize * 4;
-        let row_end = row_start + (x_end - x_start) as usize * 4;
-        let mut ambiguous = [0u32; 64];
-        let mut ambiguous_count = 0usize;
-        for (offset, pixel) in self.pixels[row_start..row_end]
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            let px = f64::from(x_start + offset as u32) + 0.5;
-            let t = (px - left) / span;
-            let mut color = [0u8; 4];
-            let mut hit = false;
-            for channel in 0..3 {
-                let value = (from[channel] + t * (to[channel] - from[channel])) * 255.;
-                if (value - value.floor() - 0.5).abs() < 1e-5 {
-                    hit = true;
+        let tris = [ordered_nodes(first), ordered_nodes(second)];
+        let mut ambiguous = [0u32; 512];
+        let mut block_start = x_start;
+        while block_start < x_end {
+            let block_end = (block_start + 512).min(x_end);
+            let block_row_start = row_start + (block_start - x_start) as usize * 4;
+            let block_row_end = row_start + (block_end - x_start) as usize * 4;
+            let mut ambiguous_count = 0usize;
+            for (offset, pixel) in self.pixels[block_row_start..block_row_end]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let px = f64::from(block_start + offset as u32) + 0.5;
+                let t = (px - left) / span;
+                let mut color = [0u8; 4];
+                let mut hit = false;
+                for channel in 0..3 {
+                    let value = (from[channel] + t * (to[channel] - from[channel])) * 255.;
+                    if (value - value.floor() - 0.5).abs() < 1e-6 {
+                        hit = true;
+                    }
+                    color[channel] = value.round() as u8;
                 }
-                color[channel] = value.round() as u8;
-            }
-            if hit {
-                if ambiguous_count == ambiguous.len() {
-                    return false;
+                if hit {
+                    ambiguous[ambiguous_count] = block_start + offset as u32;
+                    ambiguous_count += 1;
+                    continue;
                 }
-                ambiguous[ambiguous_count] = x_start + offset as u32;
-                ambiguous_count += 1;
-                continue;
+                color[3] = 255;
+                *pixel = color;
             }
-            color[3] = 255;
-            *pixel = color;
-        }
-        for row in y_start + 1..y_end {
-            let dst_base = row as usize * self.stride + x_start as usize * 4;
-            let mut seg = x_start;
-            for &col in &ambiguous[..ambiguous_count] {
-                if col > seg {
+            for row in y_start + 1..y_end {
+                let dst_base = row as usize * self.stride + x_start as usize * 4;
+                let mut seg = block_start;
+                for &col in &ambiguous[..ambiguous_count] {
+                    if col > seg {
+                        let src = row_start + (seg - x_start) as usize * 4;
+                        self.pixels.copy_within(
+                            src..src + (col - seg) as usize * 4,
+                            dst_base + (seg - x_start) as usize * 4,
+                        );
+                    }
+                    seg = col + 1;
+                }
+                if seg < block_end {
                     let src = row_start + (seg - x_start) as usize * 4;
-                    self.pixels.copy_within(
-                        src..src + (col - seg) as usize * 4,
-                        dst_base + (seg - x_start) as usize * 4,
-                    );
+                    self.pixels
+                        .copy_within(src..block_row_end, dst_base + (seg - x_start) as usize * 4);
                 }
-                seg = col + 1;
             }
-            if seg < x_end {
-                let src = row_start + (seg - x_start) as usize * 4;
-                self.pixels
-                    .copy_within(src..row_end, dst_base + (seg - x_start) as usize * 4);
-            }
-        }
-        if ambiguous_count > 0 {
-            let tris = [ordered_nodes(first), ordered_nodes(second)];
             for &col in &ambiguous[..ambiguous_count] {
                 for row in y_start..y_end {
                     self.blend_generic_pixel(col, row, &tris);
                 }
             }
+            block_start = block_end;
         }
         true
     }
@@ -573,7 +572,7 @@ impl Target<'_> {
     /// Fill an opaque vertical gradient rect one row at a time.
     /// Both triangles interpolate the same affine field along y,
     /// so each row holds one source color. A row with a channel
-    /// within `1e-5` of a half-byte boundary is ambiguous: the
+    /// within `1e-6` of a half-byte boundary is ambiguous: the
     /// general path's interpolated alpha and weight rounding can
     /// land on either side of the boundary, so the row keeps its
     /// original destination pixels here and is blended by the
@@ -597,7 +596,7 @@ impl Target<'_> {
             let mut row_ambiguous = false;
             for channel in 0..3 {
                 let value = (from[channel] + t * (to[channel] - from[channel])) * 255.;
-                if (value - value.floor() - 0.5).abs() < 1e-5 {
+                if (value - value.floor() - 0.5).abs() < 1e-6 {
                     row_ambiguous = true;
                 }
                 color[channel] = value.round() as u8;
