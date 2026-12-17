@@ -208,7 +208,17 @@ struct FanRing<'a> {
     prev_v: Option<(Vertex, Vertex)>,
 }
 
-impl FanRing<'_> {
+impl<'a> FanRing<'a> {
+    fn new(batch: &'a mut Batch, centre: Vertex) -> Self {
+        Self {
+            batch,
+            centre,
+            first: None,
+            prev: None,
+            prev_v: None,
+        }
+    }
+
     fn convert(&self, point: RingPoint) -> DrawResult<(Vertex, Vertex)> {
         let color = self.centre.color;
         Ok((
@@ -284,13 +294,7 @@ fn emit_filled_circle(
     } else {
         (PI * radius * radius).clamp(0., 1.)
     };
-    let mut ring = FanRing {
-        batch,
-        centre: vertex(centre, color, core_scale)?,
-        first: None,
-        prev: None,
-        prev_v: None,
-    };
+    let mut ring = FanRing::new(batch, vertex(centre, color, core_scale)?);
     // Rotate the direction by one step per segment instead of calling
     // sin_cos per segment. Over at most 512 steps the accumulated
     // rounding stays far below the 0.125 px edge tolerance.
@@ -335,13 +339,7 @@ fn emit_filled_rounded_rect(
     };
     let centre = Pt::new(x + w / 2., y + h / 2.);
 
-    let mut ring = FanRing {
-        batch,
-        centre: vertex(centre, color, core_scale)?,
-        first: None,
-        prev: None,
-        prev_v: None,
-    };
+    let mut ring = FanRing::new(batch, vertex(centre, color, core_scale)?);
 
     let feed = |ring: &mut FanRing<'_>, core: Pt, normal: Pt| -> DrawResult {
         ring.feed(core, core.add(normal.scale(FEATHER)))
