@@ -742,18 +742,13 @@ impl Target<'_> {
         if !tri.iter().all(|v| v.position.iter().all(|c| c.is_finite())) {
             return;
         }
-        let [min_x, min_y, min_z] = tri[1..]
-            .iter()
-            .map(|v| v.position)
-            .fold(tri[0].position, |lo, p| {
-                [lo[0].min(p[0]), lo[1].min(p[1]), lo[2].min(p[2])]
-            });
-        let [max_x, max_y, max_z] = tri[1..]
-            .iter()
-            .map(|v| v.position)
-            .fold(tri[0].position, |hi, p| {
-                [hi[0].max(p[0]), hi[1].max(p[1]), hi[2].max(p[2])]
-            });
+        let (p0, p1, p2) = (tri[0].position, tri[1].position, tri[2].position);
+        let min_x = p0[0].min(p1[0]).min(p2[0]);
+        let min_y = p0[1].min(p1[1]).min(p2[1]);
+        let min_z = p0[2].min(p1[2]).min(p2[2]);
+        let max_x = p0[0].max(p1[0]).max(p2[0]);
+        let max_y = p0[1].max(p1[1]).max(p2[1]);
+        let max_z = p0[2].max(p1[2]).max(p2[2]);
         if max_z < -1. || min_z > 1. {
             return;
         }
