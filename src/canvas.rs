@@ -1,5 +1,7 @@
+#[cfg(all(not(feature = "std"), not(test)))]
+use crate::float::Float as _;
 use crate::{Batch, Color, DrawResult, Error, Vertex};
-use std::{
+use core::{
     num::NonZeroUsize,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -250,7 +252,7 @@ impl Transform2D {
     }
 }
 
-impl std::ops::Mul for Transform2D {
+impl core::ops::Mul for Transform2D {
     type Output = Self;
 
     /// Compose two transforms. The right operand applies first, as
@@ -372,7 +374,7 @@ impl Batch {
     // key check rejects stale handles. Callers recheck the range with
     // get or get_mut before touching vertices.
     #[inline]
-    fn rect_range(&self, rect: RectId) -> DrawResult<std::ops::Range<usize>> {
+    fn rect_range(&self, rect: RectId) -> DrawResult<core::ops::Range<usize>> {
         let Mark { key, end } = rect.0;
         if self.key != Some(key) {
             return Err(Error::InvalidHandle);
@@ -383,16 +385,16 @@ impl Batch {
     }
 
     #[inline]
-    fn rect_slice(&self, range: &std::ops::Range<usize>) -> DrawResult<&[Vertex]> {
+    fn rect_slice(&self, range: &core::ops::Range<usize>) -> DrawResult<&[Vertex]> {
         self.vertices.get(range.clone()).ok_or(Error::InvalidHandle)
     }
 
     #[inline]
-    fn rect_slice_mut(&mut self, range: std::ops::Range<usize>) -> DrawResult<&mut [Vertex]> {
+    fn rect_slice_mut(&mut self, range: core::ops::Range<usize>) -> DrawResult<&mut [Vertex]> {
         self.vertices.get_mut(range).ok_or(Error::InvalidHandle)
     }
 
-    fn mark_upload(&mut self, range: std::ops::Range<usize>) {
+    fn mark_upload(&mut self, range: core::ops::Range<usize>) {
         #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
         if self.retained.is_some() {
             self.upload.mark(range);
@@ -667,7 +669,7 @@ mod tests {
         b.canvas().track_rect(rect, [2; 4])?;
         assert_eq!(b.set_width(first, 5.), Err(Error::InvalidHandle));
         assert_eq!(b.rewind(keep), Err(Error::InvalidHandle));
-        std::mem::swap(&mut a, &mut b);
+        core::mem::swap(&mut a, &mut b);
         b.reserve_triangles(100)?;
         b.canvas().rect(rect, [2; 4])?;
         b.rewind(keep)?;
@@ -802,7 +804,7 @@ mod tests {
         assert_eq!(b.set_color(first, [9; 4]), Err(Error::InvalidHandle));
         assert_eq!(b.translate(first, 1., 1.), Err(Error::InvalidHandle));
         assert_eq!(a.vertices(), before_a.as_slice());
-        std::mem::swap(&mut a, &mut b);
+        core::mem::swap(&mut a, &mut b);
         // The run followed its batch across the swap.
         b.set_color(first, [9; 4])?;
         assert_eq!(b.vertices()[0].color, [9; 4]);

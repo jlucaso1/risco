@@ -1,6 +1,7 @@
 use crate::{DrawResult, Error, checked_rgba_bytes, try_vec_from_slice};
+use alloc::{boxed::Box, vec::Vec};
 #[cfg(feature = "textures")]
-use std::sync::atomic::AtomicU64;
+use core::sync::atomic::AtomicU64;
 
 // Identity and edit tracking exist only for GPU uploads. With the
 // `image` feature alone an `Image` is plain pixel ownership: no id, no

@@ -8,6 +8,9 @@
     doc = "Retained 2D and 3D drawing batches, with optional native windows \
            and a Vulkan renderer."
 )]
+#![cfg_attr(all(not(feature = "std"), not(test)), no_std)]
+
+extern crate alloc;
 
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
 mod platform;
@@ -20,10 +23,13 @@ pub use platform::{
     CursorShape, INPUT_QUEUE_CAPACITY, InputEvent, Key, PointerAxis, PointerButton,
 };
 
-use std::{
+use alloc::vec::Vec;
+use core::{
     num::{NonZeroU32, NonZeroUsize},
     ops::Range,
 };
+#[cfg(all(not(feature = "std"), not(test)))]
+use float::Float as _;
 
 mod canvas;
 pub use canvas::{
@@ -39,6 +45,7 @@ mod text;
 pub use text::{BitmapFont, Glyph};
 mod error;
 pub use error::Error;
+mod float;
 mod offscreen;
 pub use offscreen::{Offscreen, SurfaceMut};
 #[cfg(feature = "image")]
@@ -131,7 +138,7 @@ pub(crate) fn straight_bytes(color: Color) -> Color {
     if alpha == 0 {
         return [0, 0, 0, 0];
     }
-    std::array::from_fn(|channel| {
+    core::array::from_fn(|channel| {
         if channel == 3 {
             color[3]
         } else {
@@ -143,7 +150,7 @@ pub(crate) fn straight_bytes(color: Color) -> Color {
 /// Premultiply one straight color into stored RGBA8 bytes.
 pub(crate) fn premultiplied_bytes(color: Color) -> Color {
     let alpha = u16::from(color[3]);
-    std::array::from_fn(|channel| {
+    core::array::from_fn(|channel| {
         if channel == 3 {
             color[3]
         } else {
@@ -165,7 +172,7 @@ pub struct Vertex {
 
 const _: () = {
     assert!(size_of::<Vertex>() == 16);
-    assert!(std::mem::offset_of!(Vertex, color) == 12);
+    assert!(core::mem::offset_of!(Vertex, color) == 12);
     let journal = if cfg!(all(
         any(target_os = "linux", target_os = "windows"),
         feature = "window"
@@ -179,7 +186,13 @@ const _: () = {
     } else {
         0
     };
-    let batch = size_of::<Vec<Vertex>>() + size_of::<usize>() + 8 + journal + scratch;
+    let batch = size_of::<Vec<Vertex>>()
+        + size_of::<usize>()
+        + size_of::<Option<NonZeroU32>>()
+        + size_of::<u32>() * 2
+        + journal
+        + scratch
+        + size_of::<usize>();
     assert!(size_of::<Batch>() <= batch);
     assert!(size_of::<Scene>() <= batch * 3 + 16);
 };
@@ -222,7 +235,10 @@ impl RotationY {
     #[inline]
     /// Rotate the X and Z fields of each vertex in place. Y and color stay unchanged.
     pub fn apply(self, vertices: &mut [Vertex]) {
-        #[cfg(target_arch = "x86_64")]
+        // The detection macro exists only in std, so the AVX path
+        // needs the std feature. Without it x86_64 uses the scalar
+        // loop below, with identical results.
+        #[cfg(all(target_arch = "x86_64", feature = "std"))]
         let vertices = if vertices.len() >= 4 && is_x86_feature_detected!("avx") {
             let (groups, tail) = vertices.as_chunks_mut::<4>();
             // SAFETY: AVX support includes OS register state and was checked above.
@@ -241,7 +257,7 @@ impl RotationY {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
 #[target_feature(enable = "avx")]
 unsafe fn rotate_groups(groups: &mut [[Vertex; 4]], sin: f32, cos: f32) {
     use std::arch::x86_64::*;
@@ -264,7 +280,6 @@ unsafe fn rotate_groups(groups: &mut [[Vertex; 4]], sin: f32, cos: f32) {
     }
 }
 
-#[derive(Default)]
 /// Owned vertex storage for one layer. Append calls copy geometry into the
 /// batch. Clearing keeps the allocation for reuse.
 pub struct Batch {
@@ -276,6 +291,24 @@ pub struct Batch {
     upload: platform::RetainedUpload,
     key: Option<NonZeroUsize>,
     tracked: u32,
+    // u32::MAX means no cap beyond the ceiling growth already enforced.
+    vertex_limit: u32,
+}
+
+impl Default for Batch {
+    fn default() -> Self {
+        Self {
+            vertices: Vec::new(),
+            #[cfg(feature = "mesh3d")]
+            scratch: Vec::new(),
+            retained: None,
+            #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+            upload: Default::default(),
+            key: None,
+            tracked: 0,
+            vertex_limit: u32::MAX,
+        }
+    }
 }
 
 pub(crate) fn reserve_exact<T>(values: &mut Vec<T>, count: usize) -> DrawResult {
@@ -309,8 +342,8 @@ pub(crate) fn checked_rgba_bytes(width: u32, height: u32) -> Option<usize> {
     feature = "textures",
     all(feature = "mesh3d", any(feature = "window", test))
 ))]
-pub(crate) fn mint_id(counter: &std::sync::atomic::AtomicU64) -> DrawResult<u64> {
-    use std::sync::atomic::Ordering;
+pub(crate) fn mint_id(counter: &core::sync::atomic::AtomicU64) -> DrawResult<u64> {
+    use core::sync::atomic::Ordering;
     counter
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .ok()
@@ -328,12 +361,21 @@ pub(crate) fn grow_if_needed<T>(values: &mut Vec<T>, additional: usize) -> DrawR
 
 #[cold]
 fn grow_vertices<T>(vertices: &mut Vec<T>, additional: usize) -> DrawResult {
+    grow_vertices_capped(vertices, additional, u32::MAX as usize)
+}
+
+#[cold]
+fn grow_vertices_capped<T>(
+    vertices: &mut Vec<T>,
+    additional: usize,
+    max_capacity: usize,
+) -> DrawResult {
     let len = vertices.len();
     let required = len.checked_add(additional).ok_or(Error::CapacityOverflow)?;
     // Round the required count on resize so a small change cannot double
     // an arbitrary initial allocation.
     let capacity = vertices.capacity();
-    if required > u32::MAX as usize {
+    if required > max_capacity {
         return Err(Error::CapacityOverflow);
     }
     let target = if capacity == 0 {
@@ -344,7 +386,7 @@ fn grow_vertices<T>(vertices: &mut Vec<T>, additional: usize) -> DrawResult {
             .ok_or(Error::CapacityOverflow)?
             .min((capacity * 2).max(required))
     };
-    reserve_exact(vertices, target.min(u32::MAX as usize) - len)
+    reserve_exact(vertices, target.min(max_capacity) - len)
 }
 
 impl Batch {
@@ -361,8 +403,81 @@ impl Batch {
 
     /// Ensures that at least this many more triangles fit without reallocating.
     /// Each quad or rectangle takes two triangles. Clearing the batch keeps the storage.
+    /// A vertex limit set with [`Batch::set_vertex_limit`] bounds the
+    /// reservation too, so reserving past the limit fails the same way
+    /// appending past it does.
     pub fn reserve_triangles(&mut self, additional: usize) -> DrawResult {
-        grow_if_needed(&mut self.vertices, additional.saturating_mul(3))
+        let additional = additional.saturating_mul(3);
+        if additional == 0 {
+            return Ok(());
+        }
+        self.grow_for(additional)
+    }
+
+    /// The vertex cap set with [`Batch::set_vertex_limit`], or `None`
+    /// when the batch has no cap past the usual `u32` ceiling.
+    pub fn vertex_limit(&self) -> Option<usize> {
+        if self.vertex_limit == u32::MAX {
+            None
+        } else {
+            Some(self.vertex_limit as usize)
+        }
+    }
+
+    /// Cap how many vertices this batch may hold.
+    ///
+    /// The default is no cap past the `u32` ceiling growth already
+    /// enforces. Targets with a fixed memory budget can set a cap so
+    /// that drawing past it fails with [`Error::CapacityOverflow`]
+    /// and leaves the batch unchanged instead of growing without
+    /// bound. Plain appends, mesh instances and
+    /// [`Batch::reserve_triangles`] all honor the cap, and growth
+    /// allocation never passes it. Setting a cap below the current
+    /// vertex count frees nothing. The storage stays allocated for
+    /// reuse, and appends fail while the count is at or past the cap
+    /// until the batch is truncated or cleared below it. `None`
+    /// removes the cap. A cap above `u32::MAX` returns
+    /// [`Error::CapacityOverflow`] and changes nothing. The reusable
+    /// mesh scratch buffer is sized by the mesh being drawn and is
+    /// not counted against the cap.
+    pub fn set_vertex_limit(&mut self, limit: Option<usize>) -> DrawResult {
+        match limit {
+            None => {
+                self.vertex_limit = u32::MAX;
+                Ok(())
+            }
+            Some(limit) => {
+                self.vertex_limit = u32::try_from(limit).map_err(|_| Error::CapacityOverflow)?;
+                Ok(())
+            }
+        }
+    }
+
+    #[cold]
+    fn check_vertex_limit(&self, additional: usize) -> DrawResult {
+        let required = self
+            .vertices
+            .len()
+            .checked_add(additional)
+            .ok_or(Error::CapacityOverflow)?;
+        if required > self.vertex_limit as usize {
+            return Err(Error::CapacityOverflow);
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn grow_for(&mut self, additional: usize) -> DrawResult {
+        if self.vertex_limit != u32::MAX {
+            self.check_vertex_limit(additional)?;
+            if additional > self.vertices.capacity() - self.vertices.len() {
+                let max_capacity = self.vertex_limit as usize;
+                grow_vertices_capped(&mut self.vertices, additional, max_capacity)?;
+            }
+            Ok(())
+        } else {
+            grow_if_needed(&mut self.vertices, additional)
+        }
     }
 
     /// Keep the current geometry through frame resets. Appending or
@@ -436,6 +551,9 @@ impl Batch {
 
     #[inline]
     fn append(&mut self, vertices: &[Vertex]) -> DrawResult {
+        if self.vertex_limit != u32::MAX {
+            self.check_vertex_limit(vertices.len())?;
+        }
         if vertices.len() > self.vertices.capacity() - self.vertices.len() {
             return self.grow_and_append(vertices);
         }
@@ -445,7 +563,7 @@ impl Batch {
 
     #[cold]
     fn grow_and_append(&mut self, vertices: &[Vertex]) -> DrawResult {
-        grow_vertices(&mut self.vertices, vertices.len())?;
+        self.grow_for(vertices.len())?;
         self.vertices.extend_from_slice(vertices);
         Ok(())
     }
@@ -477,7 +595,7 @@ impl Batch {
     /// [`Error::InvalidGeometry`] and appends nothing.
     #[cfg(feature = "mesh3d")]
     pub fn mesh_instance(&mut self, mesh: &Mesh, transform: Transform3D) -> DrawResult {
-        self.mesh_instances(mesh, std::slice::from_ref(&transform))
+        self.mesh_instances(mesh, core::slice::from_ref(&transform))
     }
 
     /// Append indexed mesh instances in slice order, expanding each
@@ -497,11 +615,14 @@ impl Batch {
         if additional == 0 {
             return Ok(());
         }
+        if self.vertex_limit != u32::MAX {
+            self.check_vertex_limit(additional)?;
+        }
         if hoist && self.scratch.len() < vertices.len() {
             let additional = vertices.len() - self.scratch.len();
             reserve_exact(&mut self.scratch, additional)?;
         }
-        grow_if_needed(&mut self.vertices, additional)?;
+        self.grow_for(additional)?;
         if !hoist {
             for transform in instances {
                 self.vertices.extend(indices.iter().map(|&index| {
@@ -874,6 +995,60 @@ mod tests {
     }
 
     #[test]
+    fn vertex_limit_blocks_growth_without_touching_the_batch() {
+        let mut batch = Batch::default();
+        assert_eq!(batch.vertex_limit(), None);
+        batch.rect(0., 0., 1., 1., [255; 4]).unwrap();
+        batch.set_vertex_limit(Some(12)).unwrap();
+        assert_eq!(batch.vertex_limit(), Some(12));
+        batch.rect(0., 0., 1., 1., [255; 4]).unwrap();
+        assert_eq!(batch.vertices().len(), 12);
+        assert!(batch.vertices.capacity() <= 12);
+        let before = batch.vertices().to_vec();
+        let over = Error::CapacityOverflow;
+        assert_eq!(batch.rect(0., 0., 1., 1., [255; 4]), Err(over));
+        assert_eq!(batch.triangle([Vertex::default(); 3]), Err(over));
+        assert_eq!(batch.triangles(&[[Vertex::default(); 3]]), Err(over));
+        assert_eq!(batch.reserve_triangles(1), Err(over));
+        assert_eq!(
+            batch.canvas().rect(Rect::new(0., 0., 1., 1.), [255; 4]),
+            Err(over)
+        );
+        assert_eq!(batch.vertices(), before.as_slice());
+        batch.reserve_triangles(0).unwrap();
+        // Clearing keeps the cap and frees the headroom under it.
+        batch.clear();
+        assert_eq!(batch.vertex_limit(), Some(12));
+        batch.rect(0., 0., 1., 1., [255; 4]).unwrap();
+        // A cap below the current count blocks appends until the
+        // batch drops back under it.
+        batch.set_vertex_limit(Some(3)).unwrap();
+        assert_eq!(batch.triangle([Vertex::default(); 3]), Err(over));
+        batch.truncate_triangles(1);
+        assert_eq!(batch.triangle([Vertex::default(); 3]), Err(over));
+        batch.truncate_triangles(0);
+        batch.triangle([Vertex::default(); 3]).unwrap();
+        // Removing the cap restores unbounded growth.
+        batch.set_vertex_limit(None).unwrap();
+        assert_eq!(batch.vertex_limit(), None);
+        batch.rect(0., 0., 1., 1., [255; 4]).unwrap();
+        // A zero cap holds nothing.
+        batch.clear();
+        batch.set_vertex_limit(Some(0)).unwrap();
+        assert_eq!(batch.vertex_limit(), Some(0));
+        assert_eq!(batch.rect(0., 0., 1., 1., [255; 4]), Err(over));
+        assert!(batch.vertices().is_empty());
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(
+                batch.set_vertex_limit(Some(usize::MAX)),
+                Err(Error::CapacityOverflow)
+            );
+            assert_eq!(batch.vertex_limit(), Some(0));
+        }
+    }
+
+    #[test]
     fn bulk_submission_preserves_order_and_does_not_modify_the_template() {
         let vertex = |x| Vertex::new([x, 0., 1.], [255; 4]);
         let faces = [
@@ -1026,7 +1201,7 @@ mod tests {
                         model.extend_from_slice(&tri);
                     }
                     1 => {
-                        let p: [Vertex; 4] = std::array::from_fn(|_| {
+                        let p: [Vertex; 4] = core::array::from_fn(|_| {
                             Vertex::new([rng.finite(), rng.finite(), 1.], [9; 4])
                         });
                         batch.quad(p).unwrap();

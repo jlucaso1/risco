@@ -1,4 +1,6 @@
 use super::{Canvas, Point, Rect, Transform2D};
+#[cfg(all(not(feature = "std"), not(test)))]
+use crate::float::Float as _;
 use crate::{Color, DrawResult, Error, Vertex};
 
 #[cfg(feature = "textures")]
@@ -492,7 +494,7 @@ impl ClipPoint for WideVertex {
         Self {
             point,
             z: self.z + (other.z - self.z) * t,
-            color: std::array::from_fn(|i| self.color[i] + (other.color[i] - self.color[i]) * t),
+            color: core::array::from_fn(|i| self.color[i] + (other.color[i] - self.color[i]) * t),
         }
     }
 }
@@ -545,7 +547,7 @@ fn clip_triangle_partial<P: ClipPoint>(tri: [P; 3], bounds: Bounds, out: &mut [[
         if dst_len > 1 && dst[0].point() == dst[dst_len - 1].point() {
             dst_len -= 1;
         }
-        std::mem::swap(&mut src, &mut dst);
+        core::mem::swap(&mut src, &mut dst);
         src_len = dst_len;
     }
     let mut n = 0;
@@ -1413,13 +1415,13 @@ mod tests {
         let mut rng = TestRng::new(0xbeef);
         for _ in 0..200 {
             let base = rng.below(360) as f64;
-            let tri: [Vertex; 3] = std::array::from_fn(|i| {
+            let tri: [Vertex; 3] = core::array::from_fn(|i| {
                 let angle = (base + 120. * i as f64).to_radians();
                 vtx(
                     (20. + 40. * angle.cos()) as f32,
                     (20. + 40. * angle.sin()) as f32,
                     0.,
-                    std::array::from_fn(|_| rng.below(256) as u8),
+                    core::array::from_fn(|_| rng.below(256) as u8),
                 )
             });
             let mut batch = Batch::default();
@@ -1782,12 +1784,12 @@ mod tests {
         let depths = [-2., -0.5, 0., 0.7, 2.];
         let mut rng = TestRng::new(0xe11e);
         for _ in 0..300 {
-            let tri = std::array::from_fn(|_| {
+            let tri = core::array::from_fn(|_| {
                 vtx(
                     *rng.pick(&coords),
                     *rng.pick(&coords),
                     *rng.pick(&depths),
-                    std::array::from_fn(|_| rng.below(256) as u8),
+                    core::array::from_fn(|_| rng.below(256) as u8),
                 )
             });
             let mut batch = Batch::default();

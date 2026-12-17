@@ -116,7 +116,7 @@ impl ClipPoint for TexturedVertex {
     }
 
     fn crossing(self, other: Self, t: f64, point: Point) -> Self {
-        let uv = std::array::from_fn(|i| {
+        let uv = core::array::from_fn(|i| {
             let (a, b) = (f64::from(self.uv[i]), f64::from(other.uv[i]));
             (a + (b - a) * t) as f32
         });

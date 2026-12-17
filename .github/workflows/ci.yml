@@ -68,6 +68,9 @@ jobs:
       - name: Add Forge to PATH (Linux)
         if: runner.os == 'Linux'
         run: echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+      - name: Add portable check targets (Linux)
+        if: runner.os == 'Linux'
+        run: rustup target add wasm32-unknown-unknown thumbv7em-none-eabihf
       - name: Install Forge (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
