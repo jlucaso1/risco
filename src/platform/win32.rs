@@ -6,9 +6,10 @@
 //! touch their own state, so nesting is safe.
 
 #[cfg(feature = "input")]
-use super::input::{InputEvent, InputTracker, PointerAxis, PointerButton, wheel_value};
+use super::input::{InputEvent, InputTracker, PointerAxis, PointerButton};
 use super::{
-    Event, FramePacing, NOMINAL_FRAME_MS, check_window, frame_pacing, remaining, wait_timeout_ms,
+    Event, FramePacing, NOMINAL_FRAME_MS, check_window, frame_pacing, pixel_dimension, remaining,
+    wait_timeout_ms,
 };
 use crate::{DrawResult, Error};
 #[cfg(feature = "input")]
@@ -536,6 +537,7 @@ const fn key_code(vk: u32, scan: u32, extended: bool) -> Option<u32> {
     })
 }
 
+#[derive(Default)]
 struct State {
     #[cfg(feature = "wake")]
     wake: super::wake::Wake,
@@ -553,29 +555,6 @@ struct State {
     pointer_tracked: Cell<bool>,
     #[cfg(feature = "input")]
     input: RefCell<InputTracker>,
-}
-
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            #[cfg(feature = "wake")]
-            wake: super::wake::Wake::default(),
-            logical: Cell::new([0, 0]),
-            pixels: Cell::new([0, 0]),
-            #[cfg(test)]
-            size_serial: Cell::new(0),
-            dpi: Cell::new(96),
-            dirty: Cell::new(true),
-            close: Cell::new(false),
-            space: Cell::new(false),
-            frame_pending: Cell::new(false),
-            frame_deadline: Cell::new(0),
-            #[cfg(feature = "input")]
-            pointer_tracked: Cell::new(false),
-            #[cfg(feature = "input")]
-            input: RefCell::new(InputTracker::default()),
-        }
-    }
 }
 
 impl State {
@@ -637,14 +616,6 @@ impl State {
     }
 }
 
-fn pixel_dimension(logical: i32, dpi: u32) -> i32 {
-    if logical <= 0 || dpi == 0 {
-        return logical;
-    }
-    let rounded = (logical as i64 * dpi as i64 + 48) / 96;
-    i32::try_from(rounded).map_or(0, |p| p.max(1))
-}
-
 fn logical_dimension(pixels: i32, dpi: u32) -> i32 {
     if pixels <= 0 || dpi == 0 {
         return pixels;
@@ -668,7 +639,8 @@ fn wheel_from_raw(delta: i16, dpi: u32, vertical: bool) -> f32 {
     } else {
         delta as i32
     };
-    wheel_value(signed as f32 / 120., dpi as f32 / 96.)
+    // 15 logical pixels per detent, scaled by the window DPI.
+    (signed as f32 / 120.) * 15. * (dpi as f32 / 96.)
 }
 
 pub(super) struct Connection {
@@ -698,6 +670,10 @@ impl Connection {
         let state = Box::new(State::default());
         state.logical.set([i32::from(w), i32::from(h)]);
         state.pixels.set([i32::from(w), i32::from(h)]);
+        // The derived Default leaves these at zero. The real DPI
+        // from the window replaces 96 further below.
+        state.dpi.set(96);
+        state.dirty.set(true);
         // SAFETY: All pointers are valid for the call. The state pointer
         // passed as create params is heap stable in its Box, and the
         // window proc only dereferences it after WM_NCCREATE stores it.
@@ -739,8 +715,8 @@ impl Connection {
     fn fit_client(&self, logical: [i32; 2]) {
         let dpi = self.state.dpi.get();
         let client = [
-            pixel_dimension(logical[0], dpi),
-            pixel_dimension(logical[1], dpi),
+            pixel_dimension(logical[0], u64::from(dpi), 96),
+            pixel_dimension(logical[1], u64::from(dpi), 96),
         ];
         let mut rect = Rect {
             left: 0,
@@ -808,8 +784,8 @@ impl Connection {
             return;
         }
         let wanted = [
-            pixel_dimension(size[0], self.state.dpi.get()),
-            pixel_dimension(size[1], self.state.dpi.get()),
+            pixel_dimension(size[0], u64::from(self.state.dpi.get()), 96),
+            pixel_dimension(size[1], u64::from(self.state.dpi.get()), 96),
         ];
         if self.state.pixels.get() == wanted {
             self.fit_client(size);
@@ -970,12 +946,9 @@ impl Connection {
         }
     }
 
-    /// The non-blocking consultation of the timed wait: one bounded
-    /// message drain, nominal frame completion and wake delivery,
-    /// in the same order `poll` uses, so close dispatched here
-    /// precedes any redraw the same consultation makes eligible.
-    fn consult(&self) -> DrawResult {
-        self.drain_messages(256)?;
+    // Nominal frame completion, then wake delivery. Both callers
+    // run this after draining messages, in this order.
+    fn complete_frame_and_wake(&self) -> DrawResult {
         if self.state.frame_pending.get()
             && unsafe { GetTickCount64() } >= self.state.frame_deadline.get()
         {
@@ -990,6 +963,15 @@ impl Connection {
             self.state.dirty.set(true);
         }
         Ok(())
+    }
+
+    /// The non-blocking consultation of the timed wait: one bounded
+    /// message drain, nominal frame completion and wake delivery,
+    /// in the same order `poll` uses, so close dispatched here
+    /// precedes any redraw the same consultation makes eligible.
+    fn consult(&self) -> DrawResult {
+        self.drain_messages(256)?;
+        self.complete_frame_and_wake()
     }
 
     fn pace(&self) -> DrawResult {
@@ -1114,19 +1096,7 @@ impl Connection {
         // Poll never blocks on the compositor. A frame request whose
         // nominal period has passed completes here, so a poll-only
         // loop still receives redraws at frame cadence.
-        if self.state.frame_pending.get()
-            && unsafe { GetTickCount64() } >= self.state.frame_deadline.get()
-        {
-            self.state.frame_pending.set(false);
-            self.state.dirty.set(true);
-        }
-        #[cfg(feature = "wake")]
-        if !self.state.frame_pending.get()
-            && self.size().iter().all(|&d| d > 0)
-            && self.state.wake.poll()?
-        {
-            self.state.dirty.set(true);
-        }
+        self.complete_frame_and_wake()?;
         Ok(self.pending())
     }
 
@@ -1659,10 +1629,10 @@ mod tests {
 
     #[test]
     fn dpi_pixel_rounding_matches_half_up() {
-        assert_eq!(pixel_dimension(320, 96), 320);
-        assert_eq!(pixel_dimension(320, 144), 480);
-        assert_eq!(pixel_dimension(321, 144), 482);
-        assert_eq!(pixel_dimension(0, 144), 0);
+        assert_eq!(pixel_dimension(320, 96, 96), 320);
+        assert_eq!(pixel_dimension(320, 144, 96), 480);
+        assert_eq!(pixel_dimension(321, 144, 96), 482);
+        assert_eq!(pixel_dimension(0, 144, 96), 0);
         assert_eq!(logical_dimension(480, 144), 320);
         assert_eq!(logical_dimension(0, 144), 0);
     }

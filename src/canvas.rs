@@ -1102,7 +1102,7 @@ mod tests {
             .canvas()
             .track_rect(Rect::new(8., 0., 2., 2.), [3; 4])?;
         batch.retain();
-        let version = |b: &Batch| b.upload.version();
+        let version = |b: &Batch| b.upload.version_now();
         let floor = |b: &Batch| b.upload.floor();
         let v0 = version(&batch);
         batch.set_color(first, [1; 4])?;

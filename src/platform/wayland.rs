@@ -1,6 +1,6 @@
 #[cfg(feature = "input")]
 use super::input::{InputEvent, InputTracker, PointerAxis};
-use super::{Event, capped_wait, check_window, remaining};
+use super::{Event, capped_wait, check_window, pixel_dimension, remaining};
 use crate::{DrawResult, Error};
 #[cfg(feature = "wake")]
 mod wake;
@@ -352,27 +352,10 @@ struct State {
     input: RefCell<InputTracker>,
 }
 
-/// Buffer pixels for one logical dimension, where scale 1.0 is 120.
-/// Positive values round half away from zero, matching the rounding
-/// the fractional scale protocol specifies for toplevel surfaces, and
-/// never round a positive dimension down to zero. Non-positive
-/// dimensions and a zero scale pass through unchanged. A product
-/// beyond `i32::MAX` returns zero instead. Zero is not a usable size,
-/// so the renderer rejects it with `InvalidWindow` before allocating,
-/// rather than presenting a buffer whose size is not the logical size
-/// times the integer scale.
-fn pixel_dimension(logical: i32, scale120: u64) -> i32 {
-    if logical <= 0 || scale120 == 0 {
-        return logical;
-    }
-    let rounded = (logical as u128 * scale120 as u128 + 60) / 120;
-    i32::try_from(rounded).map_or(0, |pixels| pixels.max(1))
-}
-
 fn pixel_size(logical: [i32; 2], scale120: u64) -> [i32; 2] {
     [
-        pixel_dimension(logical[0], scale120),
-        pixel_dimension(logical[1], scale120),
+        pixel_dimension(logical[0], scale120, 120),
+        pixel_dimension(logical[1], scale120, 120),
     ]
 }
 
@@ -655,6 +638,27 @@ unsafe fn bind_new(
     proxy
 }
 
+/// Marshal a registry bind for one global and return the proxy.
+///
+/// # Safety
+/// `registry` must be this connection's `wl_registry` proxy and
+/// `iface` an immutable protocol descriptor.
+unsafe fn bind_global(registry: Ptr, iface: &Interface, version: u32, name: u32) -> Ptr {
+    unsafe {
+        wl_proxy_marshal_flags(
+            registry,
+            0,
+            iface,
+            version,
+            0,
+            name,
+            iface.name,
+            version,
+            null_mut::<c_void>(),
+        )
+    }
+}
+
 /// Binds pointer and keyboard objects for the reported seat capabilities.
 /// The keyboard binding and the Space and Escape key actions are common to
 /// both feature builds. Pointer binding and the focus loss handling for a removed
@@ -850,19 +854,7 @@ unsafe fn bind_pending_output(s: &State, registry: Ptr, idx: usize) {
     let bind_version = version.clamp(1, 4);
     // SAFETY: The registry proxy belongs to this connection, and the
     // output interface descriptor is immutable static data.
-    let proxy = unsafe {
-        wl_proxy_marshal_flags(
-            registry,
-            0,
-            &wl_output_interface,
-            bind_version,
-            0,
-            name,
-            wl_output_interface.name,
-            bind_version,
-            null_mut::<c_void>(),
-        )
-    };
+    let proxy = unsafe { bind_global(registry, &wl_output_interface, bind_version, name) };
     unsafe { s.watch_output(idx, proxy) };
 }
 
@@ -998,17 +990,7 @@ unsafe extern "C" fn event(
                     if is_compositor {
                         s.compositor_version.set(bind_version);
                     }
-                    let proxy = wl_proxy_marshal_flags(
-                        object,
-                        0,
-                        api,
-                        bind_version,
-                        0,
-                        (*args).uint,
-                        api.name,
-                        bind_version,
-                        null_mut::<c_void>(),
-                    );
+                    let proxy = bind_global(object, api, bind_version, (*args).uint);
                     s.watch(slot, proxy);
                 }
             }
@@ -1112,10 +1094,7 @@ impl Connection {
                 s.compositor_version.get(),
                 None,
             );
-            if this.surface.is_null() {
-                return Err(Error::SurfaceCreation);
-            }
-            if s.failed.get() {
+            if this.surface.is_null() || s.failed.get() {
                 return Err(Error::SurfaceCreation);
             }
             // Fractional scaling needs both globals. Without them the
@@ -1381,16 +1360,18 @@ impl Connection {
         if !self.state.callback.get().is_null() {
             return Ok(());
         }
+        // SAFETY: The surface is this connection's live proxy, and
+        // the callback interface descriptor is immutable static data.
         unsafe {
-            let callback = wl_proxy_marshal_flags(
+            bind_new(
+                &self.state,
+                &self.state.callback,
                 self.surface,
                 3,
                 &wl_callback_interface,
                 1,
-                0,
-                null_mut::<c_void>(),
+                None,
             );
-            self.state.watch(&self.state.callback, callback);
         }
         if self.state.failed.get() {
             return Err(Error::FrameCallback);

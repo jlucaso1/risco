@@ -1,5 +1,6 @@
 use super::{
-    ALLOCATED, BINDS, Connection, DRAWS, Gpu, MeasuringGuard, requested_by_heap, take_upload_stats,
+    ALLOCATED, BINDS, Connection, DRAWS, Gpu, MeasuringGuard, comp, requested_by_heap,
+    take_upload_stats,
 };
 use crate::{Batch, Camera, Composition, DrawResult, Event, Layer};
 use std::cell::RefCell;
@@ -237,11 +238,11 @@ fn record_frame(
 }
 
 fn flat_scene<'a>(batch: &'a Batch, camera: Camera) -> Composition<'a, 3> {
-    Composition {
-        clear: [0, 0, 0, 255],
+    comp(
+        [0, 0, 0, 255],
         camera,
-        layers: [Layer::Flat(batch), Layer::Empty, Layer::Empty],
-    }
+        [Layer::Flat(batch), Layer::Empty, Layer::Empty],
+    )
 }
 
 fn push_bucket(row: &mut String, name: &str, bucket: &mut Bucket) {
@@ -423,11 +424,11 @@ fn vulkan_frame_profile() -> DrawResult {
                 distance: 6. + step as f32 * 0.01,
                 pitch_degrees: 0.,
             };
-            let scene = Composition {
-                clear: [0, 0, 0, 255],
+            let scene = comp(
+                [0, 0, 0, 255],
                 camera,
-                layers: [Layer::World(&batch), Layer::Empty, Layer::Empty],
-            };
+                [Layer::World(&batch), Layer::Empty, Layer::Empty],
+            );
             let (_, snapshot) = frame!(&scene);
             record_frame(&mut rerecord, &snapshot, &mut heap_prev);
         }

@@ -120,6 +120,24 @@ pub(super) fn check_window(title: &CStr, [w, h]: [u16; 2]) -> DrawResult {
     Ok(())
 }
 
+/// Buffer pixels for one logical dimension at scale
+/// `numerator / denominator`. Positive values round half away from
+/// zero, which matches the fractional scale protocol, and never
+/// round a positive dimension down to zero.
+/// Non-positive dimensions and a zero numerator pass through
+/// unchanged. A product beyond `i32::MAX` returns zero instead.
+/// Zero is not a usable size, so the renderer rejects it with
+/// `InvalidWindow` before allocating, rather than presenting a
+/// buffer whose size is not the logical size times the scale.
+fn pixel_dimension(logical: i32, numerator: u64, denominator: u64) -> i32 {
+    if logical <= 0 || numerator == 0 || denominator == 0 {
+        return logical;
+    }
+    let rounded =
+        (logical as i128 * numerator as i128 + (denominator / 2) as i128) / denominator as i128;
+    i32::try_from(rounded).map_or(0, |pixels| pixels.max(1))
+}
+
 fn half_width(w: i32, h: i32) -> f64 {
     HALF_HEIGHT * w as f64 / h as f64
 }

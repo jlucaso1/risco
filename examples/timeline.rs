@@ -57,23 +57,14 @@ struct Layout {
 fn layout(size: [f32; 2]) -> Layout {
     let clean = |v: f32| if v.is_finite() { v.max(0.) } else { 0. };
     let (width, height) = (clean(size[0]), clean(size[1]));
-    let header_h = if height >= 180. {
-        40.
+    let (header_h, footer_h) = if height >= 180. {
+        (40., 32.)
     } else if height >= 110. {
-        30.
+        (30., 26.)
     } else if height >= 64. {
-        20.
+        (20., 16.)
     } else {
-        0.
-    };
-    let footer_h = if height >= 180. {
-        32.
-    } else if height >= 110. {
-        26.
-    } else if height >= 64. {
-        16.
-    } else {
-        0.
+        (0., 0.)
     };
     let scale = if header_h >= 30. { TEXT_SCALE } else { 1. };
     let grid_x = MARGIN;
@@ -233,25 +224,10 @@ impl Timeline {
             selected: self.selected,
             origin: self.origin,
             pointer: self.pointer,
-            drag: false,
             left_shift: self.left_shift,
             right_shift: self.right_shift,
-            cells: Batch::default(),
-            cells_run: None,
-            chrome: Batch::default(),
-            selection: Batch::default(),
-            text: Batch::default(),
-            text_status: None,
-            built: false,
-            built_layout: Layout::default(),
-            built_origin: (0, 0),
             built_selected: self.selected,
-            built_value: 0,
-            pending: [0; risco::INPUT_QUEUE_CAPACITY],
-            pending_len: 0,
-            pending_overflow: false,
-            status: String::with_capacity(96),
-            font: self.font,
+            ..Self::new(self.font)
         }
     }
 
@@ -725,6 +701,7 @@ impl Timeline {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Fit {
     x: f32,
     y: f32,
@@ -791,40 +768,16 @@ mod tests {
 
     const SIZE: [f32; 2] = [800., 520.];
 
-    fn enter(position: [f32; 2]) -> InputEvent {
-        InputEvent::PointerEnter { position }
-    }
-
-    fn motion(position: [f32; 2]) -> InputEvent {
-        InputEvent::PointerMotion { position }
-    }
-
-    fn button(button: PointerButton, pressed: bool) -> InputEvent {
-        InputEvent::PointerButton { button, pressed }
-    }
-
-    fn key_ev(which: Key, pressed: bool) -> InputEvent {
-        InputEvent::Key {
-            key: which,
-            pressed,
-        }
-    }
-
-    fn axis_ev(value: f32) -> InputEvent {
-        InputEvent::PointerAxis {
-            axis: PointerAxis::VERTICAL,
-            value,
-        }
-    }
+    include!("shared/events.rs");
 
     fn right_click(app: &mut Timeline, position: [f32; 2], size: [f32; 2]) {
         app.handle(motion(position), size);
         app.handle(button(PointerButton::RIGHT, true), size);
     }
 
-    fn key(app: &mut Timeline, which: Key, size: [f32; 2]) {
-        app.handle(key_ev(which, true), size);
-        app.handle(key_ev(which, false), size);
+    fn press_key(app: &mut Timeline, which: Key, size: [f32; 2]) {
+        app.handle(key(which, true), size);
+        app.handle(key(which, false), size);
     }
 
     #[test]
@@ -833,14 +786,9 @@ mod tests {
         let initial = app.selected_value();
         app.handle(InputEvent::HeldKey { key: Key::SPACE }, SIZE);
         assert_eq!(app.selected_value(), initial);
-        app.handle(
-            InputEvent::HeldKey {
-                key: Key::LEFT_SHIFT,
-            },
-            SIZE,
-        );
+        app.handle(held(Key::LEFT_SHIFT), SIZE);
         let start = app.selected_index();
-        key(&mut app, Key::TAB, SIZE);
+        press_key(&mut app, Key::TAB, SIZE);
         assert_eq!(app.selected_index(), start - 1);
     }
 
@@ -878,12 +826,12 @@ mod tests {
             button(PointerButton::LEFT, true),
             motion(cell(4, 3)),
             button(PointerButton::LEFT, false),
-            key_ev(Key::SPACE, true),
-            key_ev(Key::DIGIT_3, true),
-            axis_ev(12.),
-            key_ev(Key::TAB, true),
+            key(Key::SPACE, true),
+            key(Key::DIGIT_3, true),
+            axis(PointerAxis::VERTICAL, 12.),
+            key(Key::TAB, true),
             button(PointerButton::RIGHT, true),
-            key_ev(Key::HOME, true),
+            key(Key::HOME, true),
         ];
         let mut app = Timeline::new(font());
         let mut twin = Timeline::new(font());
@@ -893,23 +841,12 @@ mod tests {
             render_pair(&mut app, &mut twin);
         }
         for side in [&mut app, &mut twin] {
-            side.handle(
-                InputEvent::PointerButton {
-                    button: PointerButton::LEFT,
-                    pressed: true,
-                },
-                SIZE,
-            );
+            side.handle(button(PointerButton::LEFT, true), SIZE);
         }
         let before = app.selected;
         for side in [&mut app, &mut twin] {
             side.handle(InputEvent::Reset, SIZE);
-            side.handle(
-                InputEvent::PointerMotion {
-                    position: cell(5, 5),
-                },
-                SIZE,
-            );
+            side.handle(motion(cell(5, 5)), SIZE);
         }
         assert_eq!(app.selected, before);
         render_pair(&mut app, &mut twin);
@@ -922,7 +859,7 @@ mod tests {
         let before = app.cells.vertices().to_vec();
         let chrome_before = app.chrome.vertices().to_vec();
         let selection_before = app.selection.vertices().to_vec();
-        key(&mut app, Key::SPACE, SIZE);
+        press_key(&mut app, Key::SPACE, SIZE);
         app.render(SIZE).unwrap();
         assert_eq!(app.cells.vertices().len(), before.len());
         let lay = layout(SIZE);
@@ -1007,14 +944,14 @@ mod tests {
         app.render(SIZE).unwrap();
         let cells_ptr = app.cells.vertices().as_ptr();
         let cells_before = app.cells.vertices().to_vec();
-        key(&mut app, Key::RIGHT, SIZE);
+        press_key(&mut app, Key::RIGHT, SIZE);
         app.render(SIZE).unwrap();
         assert_eq!(app.cells.vertices().as_ptr(), cells_ptr);
         assert_eq!(app.cells.vertices(), cells_before.as_slice());
         assert!(!app.selection.vertices().is_empty());
 
         let lay = layout(SIZE);
-        app.handle(axis_ev(5.), SIZE);
+        app.handle(axis(PointerAxis::VERTICAL, 5.), SIZE);
         app.render(SIZE).unwrap();
         assert_eq!(app.origin.1, 3);
         assert_eq!(
@@ -1031,7 +968,7 @@ mod tests {
         app.render(SIZE).unwrap();
         let text_ptr = app.text.vertices().as_ptr();
         let text_before = app.text.vertices().to_vec();
-        app.handle(axis_ev(5.), SIZE);
+        app.handle(axis(PointerAxis::VERTICAL, 5.), SIZE);
         app.render(SIZE).unwrap();
         assert_eq!(app.origin.1, 3);
         // The retained glyphs survive the scroll untouched: text
@@ -1040,7 +977,7 @@ mod tests {
         assert_eq!(app.text.vertices(), text_before.as_slice());
         // A later selection change still redraws only the status line
         // on top of the kept prefix.
-        key(&mut app, Key::RIGHT, SIZE);
+        press_key(&mut app, Key::RIGHT, SIZE);
         app.render(SIZE).unwrap();
         assert_ne!(app.text.vertices(), text_before.as_slice());
         assert_fresh(&mut app, SIZE);
@@ -1082,52 +1019,23 @@ mod tests {
     fn text_truncation_keeps_unicode_scalars_whole() {
         let font = BitmapFont::new(&GLYPHS, Some('?')).unwrap();
         // Two 5 cell glyphs plus the gap measure 11 pixels at scale 1.
+        let fit = Fit {
+            x: 0.,
+            y: 0.,
+            scale: 1.,
+            color: ICE,
+            max_width: 11.,
+        };
         let mut batch = Batch::default();
-        draw_fit(
-            &mut batch,
-            font,
-            "Árvore coração",
-            Fit {
-                x: 0.,
-                y: 0.,
-                scale: 1.,
-                color: ICE,
-                max_width: 11.,
-            },
-        )
-        .unwrap();
+        draw_fit(&mut batch, font, "Árvore coração", fit).unwrap();
         let mut expected = Batch::default();
         font.draw(&mut expected, "Ár", 0., 0., 1., ICE).unwrap();
         assert_eq!(batch.vertices(), expected.vertices());
         // A scalar with no glyph uses the fallback once.
         let mut euro = Batch::default();
-        draw_fit(
-            &mut euro,
-            font,
-            "€uro",
-            Fit {
-                x: 0.,
-                y: 0.,
-                scale: 1.,
-                color: ICE,
-                max_width: 11.,
-            },
-        )
-        .unwrap();
+        draw_fit(&mut euro, font, "€uro", fit).unwrap();
         let mut question = Batch::default();
-        draw_fit(
-            &mut question,
-            font,
-            "?uro",
-            Fit {
-                x: 0.,
-                y: 0.,
-                scale: 1.,
-                color: ICE,
-                max_width: 11.,
-            },
-        )
-        .unwrap();
+        draw_fit(&mut question, font, "?uro", fit).unwrap();
         assert_eq!(euro.vertices(), question.vertices());
     }
 
@@ -1193,7 +1101,7 @@ mod tests {
             let mut app = Timeline::new(font());
             app.render(size).unwrap();
             if size == [800., 520.] {
-                app.handle(axis_ev(10.), size);
+                app.handle(axis(PointerAxis::VERTICAL, 10.), size);
                 app.render(size).unwrap();
                 check(&app, app.origin.0, app.origin.1);
             }
@@ -1217,7 +1125,7 @@ mod tests {
         let lay = layout(SIZE);
         let selected = app.selected;
         for _ in 0..20 {
-            app.handle(axis_ev(10.), SIZE);
+            app.handle(axis(PointerAxis::VERTICAL, 10.), SIZE);
             app.render(SIZE).unwrap();
         }
         assert_eq!(app.selected, selected);
@@ -1238,14 +1146,14 @@ mod tests {
         assert_eq!(app.selected, selected);
         assert_eq!(app.selected_value(), before);
         assert_eq!(app.pending_len, 0);
-        key(&mut app, Key::SPACE, SIZE);
+        press_key(&mut app, Key::SPACE, SIZE);
         app.render(SIZE).unwrap();
         let edited = app.selected_value();
         assert_ne!(edited, before);
         assert_eq!(app.origin, origin, "offscreen edit moved the viewport");
         assert!(app.selection.vertices().is_empty());
 
-        key(&mut app, Key::RIGHT, SIZE);
+        press_key(&mut app, Key::RIGHT, SIZE);
         app.render(SIZE).unwrap();
         assert_eq!(app.selected, (selected.0 + 1, selected.1));
         assert!(app.origin.1 <= selected.1 && selected.1 < app.origin.1 + lay.rows);
@@ -1274,7 +1182,7 @@ mod tests {
         let text_ptr = app.text.vertices().as_ptr();
         alloc_meter::reset_cost();
         for value in [5., -5., 5., -5.] {
-            app.handle(axis_ev(value), big);
+            app.handle(axis(PointerAxis::VERTICAL, value), big);
             app.render(big).unwrap();
             assert_eq!(app.cells.vertices().as_ptr(), cells_ptr);
             assert_eq!(app.text.vertices().as_ptr(), text_ptr);
@@ -1288,7 +1196,7 @@ mod tests {
         app.render(SIZE).unwrap();
         // Warm the scroll rebuild path and every batch at this size first.
         for value in [5., -5.] {
-            app.handle(axis_ev(value), SIZE);
+            app.handle(axis(PointerAxis::VERTICAL, value), SIZE);
             app.render(SIZE).unwrap();
         }
         let cells_ptr = app.cells.vertices().as_ptr();
@@ -1297,11 +1205,11 @@ mod tests {
         assert!(lay.cols * lay.rows > 500);
         alloc_meter::reset_cost();
         for _ in 0..32 {
-            key(&mut app, Key::RIGHT, SIZE);
-            key(&mut app, Key::SPACE, SIZE);
-            key(&mut app, Key::LEFT, SIZE);
+            press_key(&mut app, Key::RIGHT, SIZE);
+            press_key(&mut app, Key::SPACE, SIZE);
+            press_key(&mut app, Key::LEFT, SIZE);
             for value in [5., -5.] {
-                app.handle(axis_ev(value), SIZE);
+                app.handle(axis(PointerAxis::VERTICAL, value), SIZE);
                 let composition = app.render(SIZE).unwrap();
                 black_box(&composition);
             }
@@ -1322,7 +1230,7 @@ mod tests {
         let mut app = Timeline::new(font());
         app.render([24., 18.]).unwrap();
         for _ in 0..3 {
-            key(&mut app, Key::SPACE, [24., 18.]);
+            press_key(&mut app, Key::SPACE, [24., 18.]);
             app.render([24., 18.]).unwrap();
         }
         assert_fresh(&mut app, [24., 18.]);
@@ -1334,8 +1242,8 @@ mod tests {
         app.render(SIZE).unwrap();
         let before = app.text.vertices().to_vec();
         let ptr = app.text.vertices().as_ptr();
-        key(&mut app, Key::RIGHT, SIZE);
-        key(&mut app, Key::SPACE, SIZE);
+        press_key(&mut app, Key::RIGHT, SIZE);
+        press_key(&mut app, Key::SPACE, SIZE);
         app.render(SIZE).unwrap();
         assert_eq!(app.text.vertices().as_ptr(), ptr);
         let common = before

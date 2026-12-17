@@ -2,7 +2,7 @@
 // assertions come from libclang. Every field admits zero. Defaults also set sType.
 use std::ffi::{c_char, c_void};
 
-#[cfg(feature = "textures")]
+#[cfg(any(feature = "textures", feature = "mesh3d", test))]
 macro_rules! consts {
     ($($name:ident: $ty:ty = $value:expr),* $(,)?) => {$(
         pub const $name: $ty = $value;
@@ -15,8 +15,6 @@ pub const INCOMPLETE: i32 = 5;
 pub const SUBOPTIMAL: i32 = 1000001003;
 pub const ERROR_OUT_OF_HOST_MEMORY: i32 = -1;
 pub const ERROR_OUT_OF_DEVICE_MEMORY: i32 = -2;
-#[cfg(feature = "mesh3d")]
-pub const ERROR_MEMORY_MAP_FAILED: i32 = -5;
 pub const ERROR_DEVICE_LOST: i32 = -4;
 pub const ERROR_SURFACE_LOST: i32 = -1_000_000_000;
 pub const ERROR_OUT_OF_DATE: i32 = -1000001004;
@@ -39,8 +37,6 @@ pub const PRESENT_MODE_MAILBOX: u32 = 1;
 pub const COMPOSITE_ALPHA_OPAQUE_BIT: u32 = 1;
 pub const COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT: u32 = 2;
 pub const IMAGE_USAGE_COLOR_ATTACHMENT_BIT: u32 = 16;
-#[cfg(test)]
-pub const IMAGE_USAGE_TRANSFER_SRC_BIT: u32 = 1;
 #[cfg(feature = "textures")]
 consts! {
     IMAGE_USAGE_TRANSFER_DST_BIT: u32 = 2,
@@ -61,20 +57,36 @@ consts! {
     FORMAT_FEATURE_SAMPLED_IMAGE_BIT: u32 = 0x1,
     FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT: u32 = 0x1000,
     FORMAT_FEATURE_TRANSFER_DST_BIT: u32 = 0x8000,
+    FORMAT_R32G32_SFLOAT: u32 = 103,
+}
+#[cfg(feature = "mesh3d")]
+consts! {
+    ERROR_MEMORY_MAP_FAILED: i32 = -5,
+    FORMAT_R32G32B32A32_SFLOAT: u32 = 109,
+    BUFFER_USAGE_INDEX_BUFFER_BIT: u32 = 64,
+    INDEX_TYPE_UINT32: u32 = 1,
+    VERTEX_INPUT_RATE_INSTANCE: u32 = 1,
+}
+#[cfg(test)]
+consts! {
+    IMAGE_USAGE_TRANSFER_SRC_BIT: u32 = 1,
+    IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: u32 = 6,
+    PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: u32 = 8192,
+    ACCESS_TRANSFER_READ_BIT: u32 = 2048,
+    ACCESS_HOST_READ_BIT: u32 = 8192,
+    PIPELINE_STAGE_HOST_BIT: u32 = 16384,
+    PIPELINE_STAGE_TOP_OF_PIPE_BIT: u32 = 1,
+    QUERY_TYPE_TIMESTAMP: u32 = 2,
+    QUERY_RESULT_64_BIT: u32 = 1,
+    BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 2,
 }
 pub const IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT: u32 = 32;
 pub const FORMAT_D16_UNORM: u32 = 124;
 pub const FORMAT_R32G32B32_SFLOAT: u32 = 106;
-#[cfg(feature = "mesh3d")]
-pub const FORMAT_R32G32B32A32_SFLOAT: u32 = 109;
-#[cfg(feature = "textures")]
-pub const FORMAT_R32G32_SFLOAT: u32 = 103;
 pub const IMAGE_LAYOUT_UNDEFINED: u32 = 0;
 pub const IMAGE_LAYOUT_PRESENT_SRC: u32 = 1000001002;
 pub const IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: u32 = 2;
 pub const IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL: u32 = 3;
-#[cfg(test)]
-pub const IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: u32 = 6;
 pub const ATTACHMENT_LOAD_OP_CLEAR: u32 = 1;
 pub const ATTACHMENT_STORE_OP_STORE: u32 = 0;
 pub const ATTACHMENT_STORE_OP_DONT_CARE: u32 = 1;
@@ -85,25 +97,11 @@ pub const PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT: u32 = 256;
 pub const PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT: u32 = 512;
 #[cfg(any(test, feature = "textures"))]
 pub const PIPELINE_STAGE_TRANSFER_BIT: u32 = 4096;
-#[cfg(test)]
-pub const PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: u32 = 8192;
 pub const ACCESS_COLOR_ATTACHMENT_WRITE_BIT: u32 = 256;
 pub const ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT: u32 = 1024;
 pub const ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT: u32 = 512;
-#[cfg(test)]
-pub const ACCESS_TRANSFER_READ_BIT: u32 = 2048;
 #[cfg(any(test, feature = "textures"))]
 pub const ACCESS_TRANSFER_WRITE_BIT: u32 = 4096;
-#[cfg(test)]
-pub const ACCESS_HOST_READ_BIT: u32 = 8192;
-#[cfg(test)]
-pub const PIPELINE_STAGE_HOST_BIT: u32 = 16384;
-#[cfg(test)]
-pub const PIPELINE_STAGE_TOP_OF_PIPE_BIT: u32 = 1;
-#[cfg(test)]
-pub const QUERY_TYPE_TIMESTAMP: u32 = 2;
-#[cfg(test)]
-pub const QUERY_RESULT_64_BIT: u32 = 1;
 pub const SHADER_STAGE_VERTEX_BIT: u32 = 1;
 pub const SHADER_STAGE_FRAGMENT_BIT: u32 = 16;
 pub const PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: u32 = 3;
@@ -122,14 +120,6 @@ pub const MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 1;
 pub const MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 2;
 pub const MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 4;
 pub const BUFFER_USAGE_VERTEX_BUFFER_BIT: u32 = 128;
-#[cfg(feature = "mesh3d")]
-pub const BUFFER_USAGE_INDEX_BUFFER_BIT: u32 = 64;
-#[cfg(feature = "mesh3d")]
-pub const INDEX_TYPE_UINT32: u32 = 1;
-#[cfg(feature = "mesh3d")]
-pub const VERTEX_INPUT_RATE_INSTANCE: u32 = 1;
-#[cfg(test)]
-pub const BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 2;
 pub const FENCE_CREATE_SIGNALED_BIT: u32 = 1;
 pub const COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: u32 = 2;
 pub const COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;

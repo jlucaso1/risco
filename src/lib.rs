@@ -290,6 +290,13 @@ pub(crate) fn try_vec_from_slice<T: Copy>(source: &[T]) -> DrawResult<Vec<T>> {
     Ok(values)
 }
 
+pub(crate) fn try_vec_filled<T: Clone>(count: usize, value: T) -> DrawResult<Vec<T>> {
+    let mut values = Vec::new();
+    reserve_exact(&mut values, count)?;
+    values.resize(count, value);
+    Ok(values)
+}
+
 pub(crate) fn checked_rgba_bytes(width: u32, height: u32) -> Option<usize> {
     (width as usize)
         .checked_mul(height as usize)

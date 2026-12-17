@@ -1,5 +1,5 @@
-use super::{BINDS, DRAWS};
-use crate::{Batch, Camera, Composition, DrawResult, Event, Layer, Vertex, with_window};
+use super::{BINDS, DRAWS, comp};
+use crate::{Batch, Camera, DrawResult, Event, Layer, Vertex, with_window};
 
 #[test]
 #[ignore = "requires Wayland and GPU readback"]
@@ -32,11 +32,10 @@ fn repeated_binds_skip_equal_state() -> DrawResult {
                 assert!(matches!(window.wait()?, Event::Redraw { .. }));
                 window.0.resize_for_test([320, 240]);
                 window.request_frame()?;
-                let pixels = renderer.gpu.render_pixels(&Composition {
-                    clear: [0, 0, 0, 255],
-                    camera: Camera::default(),
-                    layers,
-                })?;
+                let pixels =
+                    renderer
+                        .gpu
+                        .render_pixels(&comp([0, 0, 0, 255], Camera::default(), layers))?;
                 assert_eq!(BINDS.take(), binds);
                 assert_eq!(DRAWS.take().0, draws);
                 let row = (240 - 1 - 120) * 320;

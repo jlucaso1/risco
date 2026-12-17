@@ -97,11 +97,6 @@ impl RetainedUpload {
     }
 
     #[cfg(test)]
-    pub(crate) fn version(&self) -> u32 {
-        self.version
-    }
-
-    #[cfg(test)]
     pub(crate) fn floor(&self) -> u32 {
         self.floor
     }
@@ -1791,7 +1786,7 @@ mod tests {
         paint(&mut batch, 6000..6006, 51001);
         paint(&mut batch, 11994..12000, 51002);
         assert_eq!(batch.upload.edits(), [11994..12000, 6000..6006]);
-        assert_eq!(batch.upload.floor(), batch.upload.version() - 2);
+        assert_eq!(batch.upload.floor(), batch.upload.version_now() - 2);
         assert!(batch.upload.floor() > floor);
         slot.write(&mut dst, 0, &batch);
         assert_eq!(take_upload(), 12000 * 16);

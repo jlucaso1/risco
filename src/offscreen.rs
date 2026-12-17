@@ -1,6 +1,6 @@
 use crate::{
     Batch, Color, Composition, DrawResult, Error, Layer, Vertex, checked_rgba_bytes,
-    premultiplied_bytes, reserve_exact, straight_bytes,
+    premultiplied_bytes, reserve_exact, straight_bytes, try_vec_filled,
 };
 
 /// A reusable RGBA8 image that draws flat batches on the CPU.
@@ -31,13 +31,6 @@ fn checked_bytes(width: u32, height: u32) -> DrawResult<usize> {
     Ok(bytes)
 }
 
-fn allocate(bytes: usize) -> DrawResult<Vec<u8>> {
-    let mut pixels = Vec::new();
-    reserve_exact(&mut pixels, bytes)?;
-    pixels.resize(bytes, 0);
-    Ok(pixels)
-}
-
 /// `(n + 127) / 255` for `n <= 255 * 255`, the largest blend
 /// numerator, without a division: `(n + 128) * 257 >> 16` matches
 /// the rounded quotient on the whole range, which the tests pin
@@ -65,7 +58,7 @@ impl Offscreen {
     /// [`Error::InvalidSize`]. Sizes whose byte count overflows return
     /// [`Error::CapacityOverflow`] before any allocation is attempted.
     pub fn new(width: u32, height: u32) -> DrawResult<Self> {
-        let pixels = allocate(checked_bytes(width, height)?)?;
+        let pixels = try_vec_filled(checked_bytes(width, height)?, 0)?;
         Ok(Self {
             width,
             height,
@@ -249,10 +242,7 @@ impl Offscreen {
 /// data, are not converted; compositing over them gives the result
 /// of reading them as premultiplied RGBA8.
 pub struct SurfaceMut<'a> {
-    pixels: &'a mut [u8],
-    width: u32,
-    height: u32,
-    stride: usize,
+    target: Target<'a>,
 }
 
 /// The borrowed destination both surfaces draw into. Construction
@@ -301,55 +291,48 @@ impl<'a> SurfaceMut<'a> {
     pub fn new(pixels: &'a mut [u8], width: u32, height: u32, stride: usize) -> DrawResult<Self> {
         checked_surface(pixels.len(), width, height, stride)?;
         Ok(Self {
-            pixels,
-            width,
-            height,
-            stride,
+            target: Target {
+                pixels,
+                width,
+                height,
+                stride,
+            },
         })
     }
 
     /// Image width in pixels.
     pub fn width(&self) -> u32 {
-        self.width
+        self.target.width
     }
 
     /// Image height in pixels.
     pub fn height(&self) -> u32 {
-        self.height
+        self.target.height
     }
 
     /// Byte distance between the starts of consecutive rows.
     pub fn stride(&self) -> usize {
-        self.stride
-    }
-
-    fn target(&mut self) -> Target<'_> {
-        Target {
-            pixels: &mut *self.pixels,
-            width: self.width,
-            height: self.height,
-            stride: self.stride,
-        }
+        self.target.stride
     }
 
     /// Fill every visible pixel with one straight color, stored
     /// premultiplied. Padding and trailing bytes stay untouched.
     pub fn clear(&mut self, color: Color) {
-        self.target().clear(color);
+        self.target.clear(color);
     }
 
     /// Fill an axis-aligned integer rectangle with one opaque RGB
     /// color, with the clipping [`Offscreen::fill_rgb_rect`]
     /// describes. This call allocates nothing.
     pub fn fill_rgb_rect(&mut self, x: i32, y: i32, width: u32, height: u32, rgb: [u8; 3]) {
-        self.target().fill_rgb_rect(x, y, width, height, rgb);
+        self.target.fill_rgb_rect(x, y, width, height, rgb);
     }
 
     /// Draw one batch with the flat semantics
     /// [`Offscreen::draw_batch`] describes, blending against the
     /// premultiplied bytes already in the borrowed memory.
     pub fn draw_batch(&mut self, batch: &Batch) {
-        self.target().draw_batch_z::<false>(batch);
+        self.target.draw_batch_z::<false>(batch);
     }
 
     /// Clear to the composition color, then draw each flat layer in
@@ -357,7 +340,7 @@ impl<'a> SurfaceMut<'a> {
     /// A nonempty world or textured layer returns
     /// [`Error::UnsupportedLayer`] without touching the surface.
     pub fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
-        self.target().draw_composition(scene)
+        self.target.draw_composition(scene)
     }
 }
 
@@ -515,36 +498,21 @@ impl Target<'_> {
         };
         // Z clipping stays within the original bounds. Strict comparisons
         // keep centers on a top-left edge eligible for coverage.
-        let [x, y, z] = tri[0].position;
-        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        if !tri.iter().all(|v| v.position.iter().all(|c| c.is_finite())) {
             return;
         }
-        let (mut min_x, mut min_y, mut min_z) = (x, y, z);
-        let (mut max_x, mut max_y, mut max_z) = (x, y, z);
-        for vertex in &tri[1..] {
-            let [x, y, z] = vertex.position;
-            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-                return;
-            }
-            if x < min_x {
-                min_x = x;
-            }
-            if y < min_y {
-                min_y = y;
-            }
-            if z < min_z {
-                min_z = z;
-            }
-            if x > max_x {
-                max_x = x;
-            }
-            if y > max_y {
-                max_y = y;
-            }
-            if z > max_z {
-                max_z = z;
-            }
-        }
+        let [min_x, min_y, min_z] = tri[1..]
+            .iter()
+            .map(|v| v.position)
+            .fold(tri[0].position, |lo, p| {
+                [lo[0].min(p[0]), lo[1].min(p[1]), lo[2].min(p[2])]
+            });
+        let [max_x, max_y, max_z] = tri[1..]
+            .iter()
+            .map(|v| v.position)
+            .fold(tri[0].position, |hi, p| {
+                [hi[0].max(p[0]), hi[1].max(p[1]), hi[2].max(p[2])]
+            });
         if max_z < -1. || min_z > 1. {
             return;
         }
@@ -629,22 +597,6 @@ impl Target<'_> {
             is_top_left(*v0, *v1),
         ];
         let uniform = uniform_opaque(v0, v1, v2, area);
-        if let Some(color) = uniform {
-            // Span setup is roughly constant per row while the per-pixel
-            // scan grows with row width, so narrow triangles keep the
-            // scan below. The threshold is a cost gate, not a coverage one.
-            if x_end - x_start >= 8 {
-                let info = UniformSpan {
-                    tri: [*v0, *v1, *v2],
-                    top_left,
-                    color,
-                    x_start,
-                    x_end,
-                };
-                self.rasterize_uniform_span(&info, y_start, y_end);
-                return;
-            }
-        }
         // Integer blend for one shared color. The guard keeps the f64
         // weights within about 2^-38 of the exact barycentric weights,
         // so with the f32 color within 2^-24 of byte / 255 the f64
@@ -686,15 +638,24 @@ impl Target<'_> {
         // triangles thinner than one part in 2^24 of their box, or
         // one pixel wide, keep the per-pixel scan below.
         let span_prod = (max_x - min_x + 1.) * (max_y - min_y + 1.);
-        let span = ThinSpan {
+        let mut span = Span {
             tri: [*v0, *v1, *v2],
             top_left,
             area,
+            span_prod,
             x_start,
             x_end,
             uniform,
             uniform_color,
+            row_spans: false,
         };
+        // Span setup is roughly constant per row while the per-pixel
+        // scan grows with row width, so narrow triangles keep the
+        // scan below. The threshold is a cost gate, not a coverage one.
+        if uniform.is_some() && x_end - x_start >= 8 {
+            self.rasterize_thin(&span, y_start, y_end);
+            return;
+        }
         // Edge-slope row intervals skip bounding-box pixels outside the
         // triangle. corrected_row_span rechecks each boundary with the
         // exact covered() path and rows off by more than its correction
@@ -707,27 +668,18 @@ impl Target<'_> {
             && area * 16_777_216. >= span_prod
             && x_end - x_start >= 2
         {
-            let info = SteppedSpan {
-                tri: [*v0, *v1, *v2],
-                top_left,
-                area,
-                span_prod,
-                x_start,
-                x_end,
-                // Corrected row spans repay their boundary probes
-                // when most of the box is waste, or when the row is
-                // wide enough that skipping the per-pixel edge
-                // stepping inside the span covers the probes. The
-                // waste estimate also rejects huge coordinates,
-                // whose slope bounds would fall back row after row.
-                row_spans: thin_stepped_eligible(&span, span_prod, y_end - y_start)
-                    || (x_end - x_start >= 64
-                        && clipped_waste(&span, span_prod, y_end - y_start).is_some()),
-            };
-            self.rasterize_stepped(&info, y_start, y_end);
+            // Corrected row spans repay their boundary probes
+            // when most of the box is waste, or when the row is
+            // wide enough that skipping the per-pixel edge
+            // stepping inside the span covers the probes. The
+            // waste estimate also rejects huge coordinates,
+            // whose slope bounds would fall back row after row.
+            span.row_spans = thin_stepped_eligible(&span, y_end - y_start)
+                || (x_end - x_start >= 64 && clipped_waste(&span, y_end - y_start).is_some());
+            self.rasterize_stepped(&span, y_start, y_end);
             return;
         }
-        if thin_eligible(&span, span_prod, y_end - y_start) {
+        if thin_eligible(&span, y_end - y_start) {
             self.rasterize_thin(&span, y_start, y_end);
             return;
         }
@@ -735,7 +687,7 @@ impl Target<'_> {
     }
 
     #[inline]
-    fn scan_rows(&mut self, span: &ThinSpan, y_start: u32, y_end: u32) {
+    fn scan_rows(&mut self, span: &Span, y_start: u32, y_end: u32) {
         let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
         for y in y_start..y_end {
             let py = f64::from(y) + 0.5;
@@ -766,13 +718,7 @@ impl Target<'_> {
 
     #[inline]
     fn blend_gradient_at(&mut self, index: usize, weights: [f64; 3], area: f64, nodes: [&Node; 3]) {
-        let weights = [weights[0] / area, weights[1] / area, weights[2] / area];
-        let mut src = [0.; 4];
-        for (weight, node) in weights.iter().zip(nodes) {
-            for (channel, value) in src.iter_mut().zip(node.color) {
-                *channel += weight * f64::from(value);
-            }
-        }
+        let src = src_from_weights(weights, area, nodes);
         let alpha = src[3];
         let rest = 1. - alpha;
         // Stored destination bytes are premultiplied. Source color
@@ -789,34 +735,7 @@ impl Target<'_> {
     }
 
     #[inline(never)]
-    fn rasterize_uniform_span(&mut self, span: &UniformSpan, y_start: u32, y_end: u32) {
-        let edges = EdgeData::new(&span.tri);
-        for y in y_start..y_end {
-            let py = f64::from(y) + 0.5;
-            match corrected_row_span(
-                &span.tri,
-                &span.top_left,
-                &edges,
-                span.x_start,
-                span.x_end,
-                py,
-            ) {
-                RowSpan::Empty => continue,
-                RowSpan::Fallback => self.fill_uniform_row(span, y),
-                RowSpan::Span(start, end) => {
-                    let row_start = y as usize * self.stride + start as usize * 4;
-                    let row_end = y as usize * self.stride + end as usize * 4;
-                    self.pixels[row_start..row_end]
-                        .as_chunks_mut::<4>()
-                        .0
-                        .fill(span.color);
-                }
-            }
-        }
-    }
-
-    #[inline(never)]
-    fn rasterize_thin(&mut self, span: &ThinSpan, y_start: u32, y_end: u32) {
+    fn rasterize_thin(&mut self, span: &Span, y_start: u32, y_end: u32) {
         let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
         let edges = EdgeData::new(&span.tri);
         if edges.slopes.iter().any(|slope| !slope.is_finite()) {
@@ -867,19 +786,7 @@ impl Target<'_> {
     }
 
     #[inline(never)]
-    fn fill_uniform_row(&mut self, span: &UniformSpan, y: u32) {
-        let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
-        let py = f64::from(y) + 0.5;
-        for x in span.x_start..span.x_end {
-            if !covered(v0, v1, v2, &span.top_left, f64::from(x) + 0.5, py) {
-                continue;
-            }
-            let index = y as usize * self.stride + x as usize * 4;
-            self.pixels[index..index + 4].copy_from_slice(&span.color);
-        }
-    }
-    #[inline(never)]
-    fn rasterize_stepped(&mut self, span: &SteppedSpan, y_start: u32, y_end: u32) {
+    fn rasterize_stepped(&mut self, span: &Span, y_start: u32, y_end: u32) {
         // One shared vertex alpha makes the direct source alpha that
         // same value at every pixel, up to the weight-sum rounding
         // the area guard already bounds, so the stepped source can
@@ -905,7 +812,7 @@ impl Target<'_> {
     #[inline(never)]
     fn rasterize_stepped_inner<const CONSTANT_ALPHA: bool, const OPAQUE: bool>(
         &mut self,
-        span: &SteppedSpan,
+        span: &Span,
         y_start: u32,
         y_end: u32,
     ) {
@@ -918,13 +825,7 @@ impl Target<'_> {
         let nodes = [v0, v1, v2];
         let step_w = [v1.y - v2.y, v2.y - v0.y, v0.y - v1.y];
         let w_epsilon = span_prod * (1.0 / 1_099_511_627_776.0);
-        let mut step_src = [0.; 4];
-        for (i, node) in nodes.iter().enumerate() {
-            let coeff = step_w[i] / area;
-            for (channel, value) in step_src.iter_mut().zip(node.color) {
-                *channel += coeff * f64::from(value);
-            }
-        }
+        let step_src = src_from_weights(step_w, area, nodes);
         // Fixed-point source: RGB in Q16 byte units, alpha as a Q24
         // fraction. Rounding the direct source and each of the at
         // most 128 steps before a resync moves RGB by under 65 Q16
@@ -1113,6 +1014,7 @@ fn direct_at(v0: &Node, v1: &Node, v2: &Node, px: f64, py: f64, area: f64) -> ([
     (w, src_from_weights(w, area, [v0, v1, v2]))
 }
 
+#[inline]
 fn src_from_weights(w: [f64; 3], area: f64, nodes: [&Node; 3]) -> [f64; 4] {
     let weights = [w[0] / area, w[1] / area, w[2] / area];
     let mut src = [0.; 4];
@@ -1124,41 +1026,21 @@ fn src_from_weights(w: [f64; 3], area: f64, nodes: [&Node; 3]) -> [f64; 4] {
     src
 }
 
-/// Ordered triangle, top-left flags and clamped row bounds for one
-/// uniform opaque span fill.
+/// Ordered triangle, top-left flags, area and clamped row bounds
+/// for one fill. `uniform` and `uniform_color` select the per-pixel
+/// shortcut, `row_spans` turns on corrected row intervals inside
+/// the stepped fill, and `span_prod` feeds the waste estimates.
 #[derive(Clone, Copy)]
-struct UniformSpan {
-    tri: [Node; 3],
-    top_left: [bool; 3],
-    color: Color,
-    x_start: u32,
-    x_end: u32,
-}
-
-/// Ordered triangle, top-left flags, area and clamped row bounds for
-/// one stepped general-path fill.
-#[derive(Clone, Copy)]
-struct SteppedSpan {
+struct Span {
     tri: [Node; 3],
     top_left: [bool; 3],
     area: f64,
     span_prod: f64,
     x_start: u32,
     x_end: u32,
-    row_spans: bool,
-}
-
-/// Ordered triangle and clamped row bounds for the general scan and
-/// the thin row-interval fill over the same bounds.
-#[derive(Clone, Copy)]
-struct ThinSpan {
-    tri: [Node; 3],
-    top_left: [bool; 3],
-    area: f64,
-    x_start: u32,
-    x_end: u32,
     uniform: Option<Color>,
     uniform_color: Option<Color>,
+    row_spans: bool,
 }
 
 /// The three edges of an ordered triangle with each edge slope `dx/dy`
@@ -1443,7 +1325,8 @@ fn corrected_row_span(
 /// quantize slope bounds far beyond a pixel, so they return `None`
 /// and keep the full row instead of falling back row after row.
 #[inline]
-fn clipped_waste(span: &ThinSpan, span_prod: f64, clipped_height: u32) -> Option<(f64, f64)> {
+fn clipped_waste(span: &Span, clipped_height: u32) -> Option<(f64, f64)> {
+    let span_prod = span.span_prod;
     if !(span_prod > 0. && span_prod.is_finite() && span.area.is_finite()) {
         return None;
     }
@@ -1469,8 +1352,8 @@ fn clipped_waste(span: &ThinSpan, span_prod: f64, clipped_height: u32) -> Option
 /// divisions per triangle and each row pays a few boundary probes, so
 /// the estimate must clear eight scan pixels per row plus a margin.
 #[inline]
-fn thin_eligible(span: &ThinSpan, span_prod: f64, clipped_height: u32) -> bool {
-    clipped_waste(span, span_prod, clipped_height)
+fn thin_eligible(span: &Span, clipped_height: u32) -> bool {
+    clipped_waste(span, clipped_height)
         .is_some_and(|(wasted, _)| wasted > f64::from(clipped_height) * 8. + 64.)
 }
 
@@ -1479,8 +1362,8 @@ fn thin_eligible(span: &ThinSpan, span_prod: f64, clipped_height: u32) -> bool {
 /// probes cost per row and most of the box must be waste. Fat
 /// triangles keep the full stepped rows.
 #[inline]
-fn thin_stepped_eligible(span: &ThinSpan, span_prod: f64, clipped_height: u32) -> bool {
-    clipped_waste(span, span_prod, clipped_height).is_some_and(|(wasted, covered)| {
+fn thin_stepped_eligible(span: &Span, clipped_height: u32) -> bool {
+    clipped_waste(span, clipped_height).is_some_and(|(wasted, covered)| {
         wasted > f64::from(clipped_height) * 32. + 64. && wasted > covered * 4.
     })
 }
@@ -2261,40 +2144,6 @@ mod tests {
         assert_eq!(offscreen.pixels(), expected.as_slice(), "{draws:?}");
     }
 
-    fn assert_span_matches_per_pixel(width: u32, height: u32, tri: [(f64, f64); 3], color: Color) {
-        const SENTINEL: Color = [9, 16, 33, 255];
-        let nodes: [Node; 3] = std::array::from_fn(|i| {
-            let (x, y) = tri[i];
-            Node {
-                x,
-                y,
-                z: 0.,
-                color: color.map(|c| f32::from(c) / 255.),
-            }
-        });
-        let Some(o) = oriented(nodes) else { return };
-        let (v0, v1, v2) = (&o.tri[0], &o.tri[1], &o.tri[2]);
-        let b = pixel_bounds(&o.tri, width, height);
-        let (x_start, x_end, y_start, y_end) = (b.x_start, b.x_end, b.y_start, b.y_end);
-        let top_left = o.top_left;
-        let mut span = target(width, height, SENTINEL);
-        let mut reference = target(width, height, SENTINEL);
-        if x_start < x_end && y_start < y_end {
-            let info = UniformSpan {
-                tri: [*v0, *v1, *v2],
-                top_left,
-                color,
-                x_start,
-                x_end,
-            };
-            span.target().rasterize_uniform_span(&info, y_start, y_end);
-            for y in y_start..y_end {
-                reference.target().fill_uniform_row(&info, y);
-            }
-        }
-        assert_eq!(span.pixels(), reference.pixels(), "{tri:?}");
-    }
-
     fn stepping_eligible(
         width: u32,
         height: u32,
@@ -2359,14 +2208,16 @@ mod tests {
         }
         let span_prod = (b.max_x - b.min_x + 1.) * (b.max_y - b.min_y + 1.);
         let uniform_color = uniform_color(&o.tri, uniform, o.area, span_prod);
-        let span = ThinSpan {
+        let span = Span {
             tri: o.tri,
             top_left: o.top_left,
             area: o.area,
+            span_prod,
             x_start: b.x_start,
             x_end: b.x_end,
             uniform,
             uniform_color,
+            row_spans: false,
         };
         let clipped_height = b.y_end - b.y_start;
         if uniform.is_none()
@@ -2374,9 +2225,9 @@ mod tests {
             && o.area * 16_777_216. >= span_prod
             && b.x_end - b.x_start >= 2
         {
-            thin_stepped_eligible(&span, span_prod, clipped_height)
+            thin_stepped_eligible(&span, clipped_height)
         } else {
-            thin_eligible(&span, span_prod, clipped_height)
+            thin_eligible(&span, clipped_height)
         }
     }
 
@@ -2449,14 +2300,16 @@ mod tests {
         let Some(o) = oriented(nodes) else { return };
         let b = pixel_bounds(&o.tri, width, height);
         let (x_start, x_end, y_start, y_end) = (b.x_start, b.x_end, b.y_start, b.y_end);
-        let span = ThinSpan {
+        let span = Span {
             tri: o.tri,
             top_left: o.top_left,
             area: o.area,
+            span_prod: (b.max_x - b.min_x + 1.) * (b.max_y - b.min_y + 1.),
             x_start,
             x_end,
             uniform,
             uniform_color,
+            row_spans: false,
         };
         let mut thin = target(width, height, CLEAR);
         let mut scan = target(width, height, CLEAR);
@@ -2899,7 +2752,14 @@ mod tests {
         for _ in 0..400 {
             let tri =
                 std::array::from_fn(|_| (random_span_coord(&mut rng), random_span_coord(&mut rng)));
-            assert_span_matches_per_pixel(20, 16, tri, [200, 100, 50, 255]);
+            assert_thin_matches_scan(
+                20,
+                16,
+                tri,
+                [[200, 100, 50, 255]; 3],
+                Some([200, 100, 50, 255]),
+                None,
+            );
         }
     }
 
@@ -2958,7 +2818,14 @@ mod tests {
             [(-20., -20.), (40., -20.), (-20., 40.)],
             [(0.5, 0.5), (19.5, 0.5), (0.5, 15.5)],
         ] {
-            assert_span_matches_per_pixel(20, 16, tri, [200, 100, 50, 255]);
+            assert_thin_matches_scan(
+                20,
+                16,
+                tri,
+                [[200, 100, 50, 255]; 3],
+                Some([200, 100, 50, 255]),
+                None,
+            );
         }
     }
 
@@ -3892,7 +3759,7 @@ mod tests {
             {
                 let mut surface =
                     SurfaceMut::new(&mut buffer[prefix..], width, height, stride).unwrap();
-                draw_frozen_scene(&mut surface.target());
+                draw_frozen_scene(&mut surface.target);
             }
             assert_eq!(
                 visible_rows(&buffer, prefix, stride, width, height),

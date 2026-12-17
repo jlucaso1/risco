@@ -1,5 +1,5 @@
-use super::{Connection, DRAWS, Gpu, center_rgb, render_frame, take_opaque_draws};
-use crate::{Batch, Camera, Composition, DrawResult, Layer, Mesh, Transform3D as Matrix, Vertex};
+use super::{Connection, DRAWS, Gpu, center_rgb, comp, render_frame, take_opaque_draws};
+use crate::{Batch, Camera, DrawResult, Layer, Mesh, Transform3D as Matrix, Vertex};
 
 fn tile(color: [u8; 4]) -> DrawResult<Mesh> {
     let corners = [[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]];
@@ -57,15 +57,15 @@ fn instance_ranges_survive_growth_reordering_and_reuse() -> DrawResult {
             } else {
                 (&red, &green)
             };
-            let indexed = Composition {
-                camera,
+            let indexed = comp(
                 clear,
-                layers: [
+                camera,
+                [
                     Layer::IndexedWorld(a, &grid, None),
                     Layer::Flat(&overlay),
                     Layer::IndexedWorld(b, &fixed, Some(&shifted)),
                 ],
-            };
+            );
             if phase == 8 {
                 gpu.invalidate();
                 recorded.clear();
@@ -90,15 +90,15 @@ fn instance_ranges_survive_growth_reordering_and_reuse() -> DrawResult {
             markers.clear();
             expanded.mesh_instances(a, &grid)?;
             markers.mesh_instances(b, &fixed)?;
-            let reference = Composition {
-                camera,
+            let reference = comp(
                 clear,
-                layers: [
+                camera,
+                [
                     Layer::World(&expanded),
                     Layer::Flat(&overlay),
                     Layer::WorldView(&markers, &shifted),
                 ],
-            };
+            );
             let wanted = render_frame(&mut gpu, window, &reference)?;
             recorded.remove(&gpu.image_index());
             assert_eq!(got.len(), wanted.len());
@@ -151,29 +151,29 @@ fn mixed_instances_preserve_depth_blending_and_texture_bindings() -> DrawResult 
         transforms[..3].copy_from_slice(&[model(-0.25, 0.), model(0.25, 0.), model(0., 1.)]);
         let mut previous = None;
         for _ in 0..3 {
-            let plan = Composition {
+            let plan = comp(
                 clear,
                 camera,
-                layers: [
+                [
                     Layer::IndexedWorld(&gradient, &transforms, None),
                     Layer::TexturedFlat(&overlay),
                     Layer::IndexedWorld(&front, &near, None),
                     Layer::TexturedFlat(&overlay),
                 ],
-            };
+            );
             let pixels = render_frame(&mut gpu, window, &plan)?;
             expanded.clear();
             expanded.mesh_instances(&gradient, &transforms)?;
-            let reference = Composition {
+            let reference = comp(
                 clear,
                 camera,
-                layers: [
+                [
                     Layer::World(&expanded),
                     Layer::TexturedFlat(&overlay),
                     Layer::World(&foreground),
                     Layer::TexturedFlat(&overlay),
                 ],
-            };
+            );
             let expected = render_frame(&mut gpu, window, &reference)?;
             assert_eq!(pixels.len(), expected.len());
             assert!(
@@ -219,11 +219,7 @@ fn dense_transforms_refresh_without_recording_the_same_draw() -> DrawResult {
                 _ => Layer::IndexedWorld(&mesh, &models[..256], Some(&view)),
             };
             DRAWS.take();
-            let pixels = gpu.render_pixels(&Composition {
-                camera: Camera::new(4., 0.)?,
-                clear: [0, 0, 0, 255],
-                layers: [layer],
-            })?;
+            let pixels = gpu.render_pixels(&comp([0, 0, 0, 255], Camera::new(4., 0.)?, [layer]))?;
             assert_eq!(
                 center_rgb(&pixels, window)[0] > 128,
                 i >= 20 || (i < 18 && i % 2 == 0)
@@ -260,11 +256,7 @@ fn opaque_meshes_skip_blending_in_both_draw_paths() -> DrawResult {
             (&translucent, &few[..], 0),
             (&translucent, &many[..], 0),
         ] {
-            let plan = Composition {
-                camera,
-                clear,
-                layers: [Layer::IndexedWorld(mesh, instances, None)],
-            };
+            let plan = comp(clear, camera, [Layer::IndexedWorld(mesh, instances, None)]);
             take_opaque_draws();
             let pixels = render_frame(&mut gpu, window, &plan)?;
             assert_eq!(take_opaque_draws(), want);

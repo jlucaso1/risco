@@ -385,7 +385,7 @@ fn layer_order_and_frame_cost() -> DrawResult {
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn manual_loop_and_custom_layers() -> DrawResult {
-    use crate::{Batch, Camera, Composition, Event, Layer, Rect, with_window};
+    use crate::{Batch, Camera, Event, Layer, Rect, with_window};
     with_window::<5, _>(c"Layers", [320, 240], |window, renderer| {
         assert!(matches!(window.wait()?, Event::Redraw { .. }));
         assert!(!renderer.name().to_bytes().is_empty());
@@ -397,20 +397,20 @@ fn manual_loop_and_custom_layers() -> DrawResult {
         green.canvas().rect(bounds, [0, 255, 0, 255])?;
         red.retain();
         green.retain();
-        let mut plan = Composition {
-            clear: [0, 0, 255, 255],
-            camera: Camera {
+        let mut plan = comp(
+            [0, 0, 255, 255],
+            Camera {
                 distance: 100.,
                 ..Camera::default()
             },
-            layers: [
+            [
                 Layer::Flat(&red),
                 Layer::Empty,
                 Layer::Flat(&green),
                 Layer::Flat(&red),
                 Layer::Flat(&green),
             ],
-        };
+        );
         window.request_frame()?;
         window.request_frame()?;
         #[cfg(feature = "wake")]
@@ -610,18 +610,14 @@ fn backdrop_fills_only_uncovered_pixels() -> DrawResult {
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn full_opaque_flat_rect_paints_over_the_clear() -> DrawResult {
-    use crate::{Batch, Camera, Composition, Event, Layer, with_window};
+    use crate::{Batch, Camera, Event, Layer, with_window};
     with_window::<1, _>(c"Full flat rect", [64, 48], |window, renderer| {
         assert!(matches!(window.wait()?, Event::Redraw { .. }));
         let [w, h] = window.size();
         let mut flat = Batch::default();
         flat.rect(0., 0., w as f32, h as f32, [255, 0, 0, 255])?;
         flat.retain();
-        let scene = Composition {
-            clear: [0, 255, 0, 255],
-            camera: Camera::default(),
-            layers: [Layer::Flat(&flat)],
-        };
+        let scene = comp([0, 255, 0, 255], Camera::default(), [Layer::Flat(&flat)]);
         window.request_frame()?;
         let pixels = renderer.gpu.render_pixels(&scene)?;
         assert!(matches!(window.wait()?, Event::Redraw { .. }));
@@ -799,7 +795,7 @@ fn loss_ends_session_and_restart_recovers() -> DrawResult {
 #[test]
 #[ignore = "requires a Wayland compositor"]
 fn invalid_camera_fails_only_with_a_nonempty_world_layer() -> DrawResult {
-    use crate::{Batch, Camera, Composition, Error, Event, Layer, Rect, with_window};
+    use crate::{Batch, Camera, Error, Event, Layer, Rect, with_window};
     with_window::<2, _>(c"Camera", [320, 240], |window, renderer| {
         assert!(matches!(window.wait()?, Event::Redraw { .. }));
         let mut batch = Batch::default();
@@ -810,25 +806,21 @@ fn invalid_camera_fails_only_with_a_nonempty_world_layer() -> DrawResult {
             distance: 0.,
             pitch_degrees: 0.,
         };
-        let flat_only = Composition {
-            clear: [0, 0, 255, 255],
-            camera: bad,
-            layers: [Layer::Flat(&batch), Layer::Empty],
-        };
+        let flat_only = comp([0, 0, 255, 255], bad, [Layer::Flat(&batch), Layer::Empty]);
         renderer.present(&flat_only)?;
-        let empty_world = Composition {
-            clear: [0, 0, 255, 255],
-            camera: bad,
-            layers: [Layer::Flat(&batch), Layer::World(&empty)],
-        };
+        let empty_world = comp(
+            [0, 0, 255, 255],
+            bad,
+            [Layer::Flat(&batch), Layer::World(&empty)],
+        );
         window.request_frame()?;
         renderer.present(&empty_world)?;
         assert!(matches!(window.wait()?, Event::Redraw { .. }));
-        let world = Composition {
-            clear: [0, 0, 255, 255],
-            camera: bad,
-            layers: [Layer::Flat(&batch), Layer::World(&batch)],
-        };
+        let world = comp(
+            [0, 0, 255, 255],
+            bad,
+            [Layer::Flat(&batch), Layer::World(&batch)],
+        );
         assert_eq!(renderer.present(&world), Err(Error::InvalidCamera));
         // Any failed present ends the session, even a validation error.
         // It can be raised after earlier layers were submitted.
@@ -874,16 +866,16 @@ pub(super) mod profile;
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn vulkan_gpu_timing_and_memory_evidence() -> DrawResult {
-    use crate::{Camera, Composition, Layer};
+    use crate::{Camera, Layer};
     let _guard = MeasuringGuard::new();
     Connection::with_window(c"Risco GPU evidence", [320, 240], |window| {
         let mut gpu = Gpu::open(window)?;
         let batch = grid_batch()?;
-        let composition = Composition {
-            clear: [0, 0, 0, 255],
-            camera: Camera::default(),
-            layers: [Layer::Flat(&batch), Layer::Empty, Layer::Empty],
-        };
+        let composition = comp(
+            [0, 0, 0, 255],
+            Camera::default(),
+            [Layer::Flat(&batch), Layer::Empty, Layer::Empty],
+        );
         let (valid_bits, period_ns) = gpu.timestamp_support();
         let mut samples = [0.; 11];
         for frame in 0..samples.len() + 5 {
@@ -1011,16 +1003,24 @@ fn octahedron() -> DrawResult<(crate::Mesh, [crate::Transform3D; 2])> {
     Ok((mesh, instances))
 }
 
+pub(super) fn comp<const N: usize>(
+    clear: crate::Color,
+    camera: crate::Camera,
+    layers: [crate::Layer<'_>; N],
+) -> crate::Composition<'_, N> {
+    crate::Composition {
+        clear,
+        camera,
+        layers,
+    }
+}
+
 fn render_layers(
     window: &mut crate::Window<'_>,
     renderer: &mut crate::Renderer<'_, 3>,
     layers: [crate::Layer<'_>; 3],
 ) -> DrawResult<(Vec<u8>, usize)> {
-    let plan = crate::Composition {
-        clear: [0, 0, 255, 255],
-        camera: crate::Camera::default(),
-        layers,
-    };
+    let plan = comp([0, 0, 255, 255], crate::Camera::default(), layers);
     take_opaque_draws();
     window.request_frame()?;
     let pixels = renderer.gpu.render_pixels(&plan)?;
@@ -1111,7 +1111,7 @@ fn assert_readback_matches(
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn offscreen_matches_gpu_flat_rendering() -> DrawResult {
-    use crate::{Batch, Camera, Composition, Layer};
+    use crate::{Batch, Camera, Layer};
     Connection::with_window(c"Offscreen differential", [64, 48], |window| {
         let mut gpu = Gpu::open(window)?;
         let vertex = |x, y, z, color| Vertex::new([x, y, z], color);
@@ -1149,11 +1149,7 @@ fn offscreen_matches_gpu_flat_rendering() -> DrawResult {
             )?;
             canvas.fill_circle(crate::Point { x: 32., y: 36. }, 3., [80, 170, 90, 200])?;
         }
-        let composition = Composition {
-            clear: [10, 20, 30, 255],
-            camera: Camera::default(),
-            layers: [Layer::Flat(&flat)],
-        };
+        let composition = comp([10, 20, 30, 255], Camera::default(), [Layer::Flat(&flat)]);
         let gpu_pixels = render_frame(&mut gpu, window, &composition)?;
         // GPU readback starts at the bottom and carries the same
         // premultiplied bytes as the CPU target. A2 swapchain formats
@@ -1167,7 +1163,7 @@ fn offscreen_matches_gpu_flat_rendering() -> DrawResult {
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn clipped_external_triangles_match_offscreen() -> DrawResult {
-    use crate::{Batch, Camera, Composition, Layer, Offscreen, Rect};
+    use crate::{Batch, Camera, Layer, Offscreen, Rect};
     Connection::with_window(c"Clipped external triangles", [64, 48], |window| {
         let mut gpu = Gpu::open(window)?;
         let vertex = |x, y, z, color| Vertex::new([x, y, z], color);
@@ -1196,11 +1192,7 @@ fn clipped_external_triangles_match_offscreen() -> DrawResult {
         assert!(flat.vertices().iter().all(
             |v| (15. ..=49.).contains(&v.position[0]) && (11. ..=37.).contains(&v.position[1])
         ));
-        let composition = Composition {
-            clear: [10, 20, 30, 255],
-            camera: Camera::default(),
-            layers: [Layer::Flat(&flat)],
-        };
+        let composition = comp([10, 20, 30, 255], Camera::default(), [Layer::Flat(&flat)]);
         let gpu_pixels = render_frame(&mut gpu, window, &composition)?;
         let [w, h] = window.size();
         let mut cpu = Offscreen::new(w as u32, h as u32)?;
@@ -1237,7 +1229,7 @@ fn clipped_external_triangles_match_offscreen() -> DrawResult {
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn transparent_destination_layers_match_offscreen() -> DrawResult {
-    use crate::{Batch, Camera, Composition, Layer, Offscreen};
+    use crate::{Batch, Camera, Layer, Offscreen};
     Connection::with_window(c"Transparent destination", [64, 48], |window| {
         let mut gpu = Gpu::open(window)?;
         // A transparent clear, translucent layers over it, and a
@@ -1249,15 +1241,15 @@ fn transparent_destination_layers_match_offscreen() -> DrawResult {
         green.rect(16., 0., 32., 48., [0, 255, 0, 128])?;
         let mut clear_color = Batch::default();
         clear_color.rect(32., 0., 32., 48., [255, 255, 0, 0])?;
-        let composition = Composition {
-            clear: [10, 20, 30, 0],
-            camera: Camera::default(),
-            layers: [
+        let composition = comp(
+            [10, 20, 30, 0],
+            Camera::default(),
+            [
                 Layer::Flat(&red),
                 Layer::Flat(&green),
                 Layer::Flat(&clear_color),
             ],
-        };
+        );
         let gpu_pixels = render_frame(&mut gpu, window, &composition)?;
         let [w, h] = window.size();
         let mut cpu = Offscreen::new(w as u32, h as u32)?;
@@ -1278,7 +1270,7 @@ fn transparent_destination_layers_match_offscreen() -> DrawResult {
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn two_bit_alpha_matches_per_step_quantization() -> DrawResult {
-    use crate::{Batch, Camera, Composition, Layer, Offscreen};
+    use crate::{Batch, Camera, Layer, Offscreen};
     Connection::with_window(c"Two bit alpha", [64, 48], |window| {
         let mut gpu = Gpu::open(window)?;
         // Alphas 85 and 170 are exact in two bits. Their blend lands
@@ -1292,11 +1284,11 @@ fn two_bit_alpha_matches_per_step_quantization() -> DrawResult {
         green.rect(16., 0., 32., 48., [0, 255, 0, 170])?;
         let mut blue = Batch::default();
         blue.rect(32., 0., 16., 48., [0, 0, 255, 255])?;
-        let composition = Composition {
-            clear: [0, 0, 0, 0],
-            camera: Camera::default(),
-            layers: [Layer::Flat(&red), Layer::Flat(&green), Layer::Flat(&blue)],
-        };
+        let composition = comp(
+            [0, 0, 0, 0],
+            Camera::default(),
+            [Layer::Flat(&red), Layer::Flat(&green), Layer::Flat(&blue)],
+        );
         let gpu_pixels = render_frame(&mut gpu, window, &composition)?;
         let [w, h] = window.size();
         let mut cpu = Offscreen::new(w as u32, h as u32)?;
@@ -1325,7 +1317,7 @@ fn two_bit_alpha_matches_per_step_quantization() -> DrawResult {
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn indexed_world_matches_expanded_world() -> DrawResult {
-    use crate::{Batch, Camera, Composition, Error, Layer, Transform3D};
+    use crate::{Batch, Camera, Error, Layer, Transform3D};
     Connection::with_window(c"Indexed mesh", [320, 240], |window| {
         let mut gpu = Gpu::open(window)?;
         let (mesh, instances) = octahedron()?;
@@ -1333,24 +1325,20 @@ fn indexed_world_matches_expanded_world() -> DrawResult {
             distance: 6.,
             pitch_degrees: 18.,
         };
-        let indexed = Composition {
-            clear: [9, 16, 33, 255],
+        let indexed = comp(
+            [9, 16, 33, 255],
             camera,
-            layers: [Layer::IndexedWorld(&mesh, &instances, None)],
-        };
+            [Layer::IndexedWorld(&mesh, &instances, None)],
+        );
         let mut expanded_batch = Batch::default();
         expanded_batch.mesh_instances(&mesh, &instances)?;
-        let expanded = Composition {
-            clear: [9, 16, 33, 255],
-            camera,
-            layers: [Layer::World(&expanded_batch)],
-        };
+        let expanded = comp([9, 16, 33, 255], camera, [Layer::World(&expanded_batch)]);
         let camera_view = camera.view();
-        let viewed = Composition {
-            clear: [9, 16, 33, 255],
+        let viewed = comp(
+            [9, 16, 33, 255],
             camera,
-            layers: [Layer::WorldView(&expanded_batch, &camera_view)],
-        };
+            [Layer::WorldView(&expanded_batch, &camera_view)],
+        );
         window.request_frame()?;
         let indexed_pixels = gpu.render_pixels(&indexed)?;
         assert_eq!(
@@ -1374,11 +1362,7 @@ fn indexed_world_matches_expanded_world() -> DrawResult {
             "view differs"
         );
         let bad = [Transform3D::translation([f32::NAN, 0., 0.])];
-        let invalid = Composition {
-            clear: [0; 4],
-            camera,
-            layers: [Layer::IndexedWorld(&mesh, &bad, None)],
-        };
+        let invalid = comp([0; 4], camera, [Layer::IndexedWorld(&mesh, &bad, None)]);
         assert_eq!(
             gpu.render_pixels(&invalid).err(),
             Some(Error::InvalidGeometry)
@@ -1396,7 +1380,7 @@ fn indexed_world_matches_expanded_world() -> DrawResult {
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn custom_view_transitions_do_not_reuse_recorded_commands() -> DrawResult {
-    use crate::{Batch, Camera, Composition, Layer, Mesh, Transform3D};
+    use crate::{Batch, Camera, Layer, Mesh, Transform3D};
     Connection::with_window(c"Custom transitions", [320, 240], |window| {
         let mut gpu = Gpu::open(window)?;
         let vertex = |p: [f32; 3]| Vertex::new(p, [255, 0, 0, 255]);
@@ -1413,22 +1397,10 @@ fn custom_view_transitions_do_not_reuse_recorded_commands() -> DrawResult {
             pitch_degrees: 18.,
         };
         let clear = [9, 16, 33, 255];
-        let plain = Composition {
-            clear,
-            camera,
-            layers: [Layer::World(&triangle)],
-        };
+        let plain = comp(clear, camera, [Layer::World(&triangle)]);
         let shifted = camera.view() * Transform3D::translation([-1.5, 0., 0.]);
-        let custom = Composition {
-            clear,
-            camera,
-            layers: [Layer::WorldView(&triangle, &shifted)],
-        };
-        let flat_empty = Composition {
-            clear,
-            camera,
-            layers: [Layer::Flat(&empty)],
-        };
+        let custom = comp(clear, camera, [Layer::WorldView(&triangle, &shifted)]);
+        let flat_empty = comp(clear, camera, [Layer::Flat(&empty)]);
 
         let mesh_vertices = [
             vertex([0.8, 0., 0.]),
@@ -1443,16 +1415,12 @@ fn custom_view_transitions_do_not_reuse_recorded_commands() -> DrawResult {
         ];
         let mesh = Mesh::new(&mesh_vertices, &mesh_indices)?;
         let instances = [Transform3D::IDENTITY];
-        let indexed = Composition {
+        let indexed = comp(
             clear,
             camera,
-            layers: [Layer::IndexedWorld(&mesh, &instances, None)],
-        };
-        let uninstanced = Composition {
-            clear,
-            camera,
-            layers: [Layer::IndexedWorld(&mesh, &[], None)],
-        };
+            [Layer::IndexedWorld(&mesh, &instances, None)],
+        );
+        let uninstanced = comp(clear, camera, [Layer::IndexedWorld(&mesh, &[], None)]);
 
         // Warm every image with the plain layer, then the custom one.
         let mut expected_plain = Vec::new();
@@ -1510,7 +1478,7 @@ fn custom_view_transitions_do_not_reuse_recorded_commands() -> DrawResult {
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn indexed_world_with_explicit_view_matches_expanded() -> DrawResult {
-    use crate::{Batch, Camera, Composition, Layer, Transform3D};
+    use crate::{Batch, Camera, Layer, Transform3D};
     Connection::with_window(c"Mixed views", [320, 240], |window| {
         let mut gpu = Gpu::open(window)?;
         let (mesh, instances) = octahedron()?;
@@ -1521,24 +1489,24 @@ fn indexed_world_with_explicit_view_matches_expanded() -> DrawResult {
             pitch_degrees: 18.,
         };
         let rig = Transform3D::look_at([2.5, 1.5, 6.], [0., 0., 0.], [0., 1., 0.])?;
-        let mixed = Composition {
-            clear: [9, 16, 33, 255],
+        let mixed = comp(
+            [9, 16, 33, 255],
             camera,
-            layers: [
+            [
                 Layer::WorldView(&expanded_batch, &rig),
                 Layer::IndexedWorld(&mesh, &instances, Some(&rig)),
                 Layer::IndexedWorld(&mesh, &instances, None),
             ],
-        };
-        let expected_mixed = Composition {
-            clear: [9, 16, 33, 255],
+        );
+        let expected_mixed = comp(
+            [9, 16, 33, 255],
             camera,
-            layers: [
+            [
                 Layer::WorldView(&expanded_batch, &rig),
                 Layer::WorldView(&expanded_batch, &rig),
                 Layer::World(&expanded_batch),
             ],
-        };
+        );
         window.request_frame()?;
         let mixed_pixels = gpu.render_pixels(&mixed)?;
         assert_eq!(

@@ -152,17 +152,6 @@ impl PointerAxis {
     pub const HORIZONTAL: Self = Self(1);
 }
 
-/// Logical pixels in one Windows wheel detent before buffer scaling.
-#[cfg(target_os = "windows")]
-pub(crate) const WHEEL_DETENT_PIXELS: f32 = 15.;
-
-/// Convert a Windows wheel delta, already divided by 120 and sign
-/// normalized, into buffer pixels at the given buffer scale.
-#[cfg(target_os = "windows")]
-pub(crate) fn wheel_value(detents: f32, buffer_scale: f32) -> f32 {
-    detents * WHEEL_DETENT_PIXELS * buffer_scale
-}
-
 /// One pointer or keyboard event. Coordinates are buffer pixels with
 /// positive Y down, matching flat layers and `Frame::size`. On Wayland
 /// the dispatcher scales surface-local logical coordinates by the buffer
@@ -448,7 +437,7 @@ impl HeldCodes {
 /// decoding and focus snapshots. Accepted events mark the tracker
 /// dirty. Callers fold that into their window state once per pump
 /// through [`InputTracker::take_dirty`].
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct InputTracker {
     queue: InputQueue,
     held_keys: HeldCodes,
@@ -456,25 +445,10 @@ pub(crate) struct InputTracker {
     pointer_focused: bool,
     keyboard_focused: bool,
     dirty: bool,
-    // In the tracker beside the other input booleans, where layout
-    // padding absorbs it: the window state grows by zero bytes on
-    // both platforms. The manual Default below is what keeps a
-    // default-constructed window closing on Escape, as before.
-    close_on_escape: bool,
-}
-
-impl Default for InputTracker {
-    fn default() -> Self {
-        Self {
-            queue: InputQueue::default(),
-            held_keys: HeldCodes::default(),
-            held_buttons: HeldCodes::default(),
-            pointer_focused: false,
-            keyboard_focused: false,
-            dirty: false,
-            close_on_escape: true,
-        }
-    }
+    // Inverted so the derived Default keeps escape-close on. It sits
+    // beside the other input booleans, where layout padding absorbs
+    // it on both platforms.
+    close_on_escape_disabled: bool,
 }
 
 impl InputTracker {
@@ -503,11 +477,11 @@ impl InputTracker {
     /// or successive windows cannot leak the policy into each
     /// other.
     pub(crate) fn close_on_escape(&self) -> bool {
-        self.close_on_escape
+        !self.close_on_escape_disabled
     }
 
     pub(crate) fn set_close_on_escape(&mut self, enabled: bool) {
-        self.close_on_escape = enabled;
+        self.close_on_escape_disabled = !enabled;
     }
 
     pub(crate) fn drain_into(&mut self, out: &mut [InputEvent]) -> usize {
@@ -559,18 +533,11 @@ impl InputTracker {
         self.queue(InputEvent::Reset)
     }
 
-    /// Track a press. True when newly or already held, as on repeat.
-    /// False only when a new code cannot join a full held set.
-    pub(crate) fn press_key(&mut self, code: u32) -> bool {
-        self.held_keys.contains(code) || self.held_keys.press(code)
-    }
-
-    pub(crate) fn press_button(&mut self, code: u32) -> bool {
-        self.held_buttons.contains(code) || self.held_buttons.press(code)
-    }
-
+    /// Track a press and queue its event. A code already held counts
+    /// as pressed, as on repeat. The reset queues only when a new
+    /// code cannot join a full held set.
     pub(crate) fn press_key_event(&mut self, code: u32) -> bool {
-        if self.press_key(code) {
+        if self.held_keys.contains(code) || self.held_keys.press(code) {
             self.queue(key_ctor(code, true))
         } else {
             self.queue_reset()
@@ -578,7 +545,7 @@ impl InputTracker {
     }
 
     pub(crate) fn press_button_event(&mut self, code: u32) -> bool {
-        if self.press_button(code) {
+        if self.held_buttons.contains(code) || self.held_buttons.press(code) {
             self.queue(button_ctor(code, true))
         } else {
             self.queue_reset()
@@ -1011,7 +978,7 @@ mod tests {
         assert_eq!(drained(&mut tracker), [btn(PointerButton::MIDDLE, false)]);
         assert!(tracker.enter_pointer([1., 2.]));
         for button in [PointerButton::LEFT, PointerButton::RIGHT] {
-            assert!(tracker.press_button(button.0));
+            assert!(tracker.held_buttons_mut().press(button.0));
             assert!(tracker.queue(btn(button, true)));
         }
         assert!(tracker.lose_pointer());

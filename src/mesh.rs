@@ -41,67 +41,55 @@ impl Transform3D {
         Ok(transform)
     }
 
-    /// Translation by `offset`.
-    pub const fn translation(offset: [f32; 3]) -> Self {
+    // Assemble columns from the images of the basis vectors, which
+    // are the first three columns, plus the translation column.
+    const fn from_axes(
+        x_axis: [f32; 3],
+        y_axis: [f32; 3],
+        z_axis: [f32; 3],
+        offset: [f32; 3],
+    ) -> Self {
         Self {
             columns: [
-                [1., 0., 0., 0.],
-                [0., 1., 0., 0.],
-                [0., 0., 1., 0.],
+                [x_axis[0], x_axis[1], x_axis[2], 0.],
+                [y_axis[0], y_axis[1], y_axis[2], 0.],
+                [z_axis[0], z_axis[1], z_axis[2], 0.],
                 [offset[0], offset[1], offset[2], 1.],
             ],
         }
     }
 
+    /// Translation by `offset`.
+    pub const fn translation(offset: [f32; 3]) -> Self {
+        Self::from_axes([1., 0., 0.], [0., 1., 0.], [0., 0., 1.], offset)
+    }
+
     /// Axis-aligned scaling by `factors`.
     pub const fn scale(factors: [f32; 3]) -> Self {
-        Self {
-            columns: [
-                [factors[0], 0., 0., 0.],
-                [0., factors[1], 0., 0.],
-                [0., 0., factors[2], 0.],
-                [0., 0., 0., 1.],
-            ],
-        }
+        Self::from_axes(
+            [factors[0], 0., 0.],
+            [0., factors[1], 0.],
+            [0., 0., factors[2]],
+            [0., 0., 0.],
+        )
     }
 
     /// Rotation about the X axis by `radians`.
     pub fn rotation_x(radians: f32) -> Self {
         let (s, c) = radians.sin_cos();
-        Self {
-            columns: [
-                [1., 0., 0., 0.],
-                [0., c, s, 0.],
-                [0., -s, c, 0.],
-                [0., 0., 0., 1.],
-            ],
-        }
+        Self::from_axes([1., 0., 0.], [0., c, s], [0., -s, c], [0., 0., 0.])
     }
 
     /// Rotation about the Y axis by `radians`.
     pub fn rotation_y(radians: f32) -> Self {
         let (s, c) = radians.sin_cos();
-        Self {
-            columns: [
-                [c, 0., -s, 0.],
-                [0., 1., 0., 0.],
-                [s, 0., c, 0.],
-                [0., 0., 0., 1.],
-            ],
-        }
+        Self::from_axes([c, 0., -s], [0., 1., 0.], [s, 0., c], [0., 0., 0.])
     }
 
     /// Rotation about the Z axis by `radians`.
     pub fn rotation_z(radians: f32) -> Self {
         let (s, c) = radians.sin_cos();
-        Self {
-            columns: [
-                [c, s, 0., 0.],
-                [-s, c, 0., 0.],
-                [0., 0., 1., 0.],
-                [0., 0., 0., 1.],
-            ],
-        }
+        Self::from_axes([c, s, 0.], [-s, c, 0.], [0., 0., 1.], [0., 0., 0.])
     }
 
     /// Build the view transform that places `eye` at the origin and
@@ -224,16 +212,10 @@ pub(crate) fn checked_expansion(instances: usize, indices: usize) -> DrawResult<
         .ok_or(Error::CapacityOverflow)
 }
 
+// Zero stays reserved for "no mesh". Minting never wraps, so mesh
+// ids cannot repeat or become zero.
 #[cfg(any(feature = "window", test))]
 static NEXT_MESH: AtomicU64 = AtomicU64::new(1);
-
-/// Mint the next mesh id. Zero stays reserved for "no mesh", and
-/// exhaustion returns `CapacityOverflow` without wrapping the
-/// counter, so ids can never repeat or become zero.
-#[cfg(any(feature = "window", test))]
-fn next_mesh_id(counter: &AtomicU64) -> DrawResult<u64> {
-    crate::mint_id(counter)
-}
 
 /// A reusable indexed mesh. Vertices are packed [`Vertex`] values and
 /// indexes are `u32` positions into them, three per triangle.
@@ -273,7 +255,7 @@ impl Mesh {
             return Err(Error::CapacityOverflow);
         }
         #[cfg(any(feature = "window", test))]
-        let id = next_mesh_id(&NEXT_MESH)?;
+        let id = crate::mint_id(&NEXT_MESH)?;
         let owned_vertices = try_vec_from_slice(vertices)?;
         let owned_indices = try_vec_from_slice(indices)?;
         Ok(Self {
@@ -407,12 +389,12 @@ mod tests {
     fn mesh_id_counter_rejects_exhaustion_without_wrapping() {
         let exhausted = AtomicU64::new(u64::MAX);
         assert_eq!(
-            next_mesh_id(&exhausted),
+            crate::mint_id(&exhausted),
             Err(crate::Error::CapacityOverflow)
         );
         assert_eq!(exhausted.load(Ordering::Relaxed), u64::MAX);
         let counter = AtomicU64::new(41);
-        assert_eq!(next_mesh_id(&counter), Ok(41));
+        assert_eq!(crate::mint_id(&counter), Ok(41));
         assert_eq!(counter.load(Ordering::Relaxed), 42);
     }
 

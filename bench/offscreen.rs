@@ -37,38 +37,42 @@ fn rgb(color: Color) -> [u8; 3] {
     [color[0], color[1], color[2]]
 }
 
-/// A retained 8,192 rectangle grid spread far past the target, in the
-/// shape a scrolling many-cell view hands to one flat batch.
-fn spread_rects() -> Vec<RgbRect> {
-    let mut rects = Vec::with_capacity(128 * 64);
-    for row in 0..64 {
-        for col in 0..128 {
+fn grid(
+    rows: usize,
+    cols: usize,
+    step_x: i32,
+    step_y: i32,
+    width: u32,
+    height: u32,
+    color: impl Fn(usize, usize) -> [u8; 3],
+) -> Vec<RgbRect> {
+    let mut rects = Vec::with_capacity(rows * cols);
+    for row in 0..rows {
+        for col in 0..cols {
             rects.push((
-                col as i32 * 36,
-                row as i32 * 36,
-                28,
-                28,
-                rgb(PALETTE[(col + row) % 4]),
+                col as i32 * step_x,
+                row as i32 * step_y,
+                width,
+                height,
+                color(col, row),
             ));
         }
     }
     rects
 }
 
+/// A retained 8,192 rectangle grid spread far past the target, in the
+/// shape a scrolling many-cell view hands to one flat batch.
+fn spread_rects() -> Vec<RgbRect> {
+    grid(64, 128, 36, 36, 28, 28, |col, row| {
+        rgb(PALETTE[(col + row) % 4])
+    })
+}
+
 fn visible_rects() -> Vec<RgbRect> {
-    let mut rects = Vec::with_capacity(32 * 32);
-    for row in 0..32 {
-        for col in 0..32 {
-            rects.push((
-                col as i32 * 25,
-                row as i32 * 16,
-                20,
-                12,
-                rgb(PALETTE[(col * 3 + row) % 4]),
-            ));
-        }
-    }
-    rects
+    grid(32, 32, 25, 16, 20, 12, |col, row| {
+        rgb(PALETTE[(col * 3 + row) % 4])
+    })
 }
 
 fn clipped_rects() -> Vec<RgbRect> {

@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use super::try_vec_filled;
 use super::{DrawResult, Error, MAX_ATLAS_DIMENSION, SUBPIXEL_SCALE, reserve_exact};
 use std::{
     ffi::CString,
@@ -232,9 +234,7 @@ impl Face {
             let mut file = std::fs::File::open(path).map_err(|_| Error::InvalidFont)?;
             let len = file.metadata().map_err(|_| Error::InvalidFont)?.len();
             let len = c_long::try_from(len).map_err(|_| Error::InvalidFont)?;
-            let mut data = Vec::new();
-            reserve_exact(&mut data, len as usize)?;
-            data.resize(len as usize, 0);
+            let mut data = try_vec_filled(len as usize, 0)?;
             file.read_exact(&mut data).map_err(|_| Error::InvalidFont)?;
             // SAFETY: The live library and boxed face share a lifetime. Moving
             // the Vec into the guard leaves its allocation at a stable address.
@@ -331,43 +331,36 @@ impl Face {
             return Err(Error::InvalidFont);
         }
         let (width, height) = (bitmap.width, bitmap.rows);
-        if width == 0 && height == 0 {
-            return Ok(StagedGlyph {
-                ch,
-                index,
-                advance,
-                bearing_x,
-                bearing_top,
-                width: 0,
-                height: 0,
-                gray: Vec::new(),
-            });
-        }
-        if width == 0
-            || height == 0
-            || width > MAX_ATLAS_DIMENSION
-            || height > MAX_ATLAS_DIMENSION
-            || bitmap.pixel_mode != FT_PIXEL_MODE_GRAY
-            || bitmap.buffer.is_null()
-            || !(2..=256).contains(&bitmap.num_grays)
-        {
-            return Err(Error::InvalidFont);
-        }
-        // Bound the tight copy before allocating it. The caller budget is
-        // the atlas texel count, so the staged total stays bounded too.
-        let area = (width as usize)
-            .checked_mul(height as usize)
-            .ok_or(Error::InvalidFont)?;
-        if area > *area_left {
-            return Err(Error::InvalidFont);
-        }
-        // SAFETY: the rasterizer owns this buffer for the glyph slot and its
-        // allocation spans one stride per row. The slot stays untouched
-        // until the copy finishes. Only live width bytes per row get sliced.
-        let gray = unsafe {
-            unpack_gray_ptr(bitmap.buffer, width, height, bitmap.pitch, bitmap.num_grays)
-        }?;
-        *area_left -= area;
+        let (width, height, gray) = if width == 0 && height == 0 {
+            (0, 0, Vec::new())
+        } else {
+            if width == 0
+                || height == 0
+                || width > MAX_ATLAS_DIMENSION
+                || height > MAX_ATLAS_DIMENSION
+                || bitmap.pixel_mode != FT_PIXEL_MODE_GRAY
+                || bitmap.buffer.is_null()
+                || !(2..=256).contains(&bitmap.num_grays)
+            {
+                return Err(Error::InvalidFont);
+            }
+            // Bound the tight copy before allocating it. The caller budget is
+            // the atlas texel count, so the staged total stays bounded too.
+            let area = (width as usize)
+                .checked_mul(height as usize)
+                .ok_or(Error::InvalidFont)?;
+            if area > *area_left {
+                return Err(Error::InvalidFont);
+            }
+            // SAFETY: the rasterizer owns this buffer for the glyph slot and its
+            // allocation spans one stride per row. The slot stays untouched
+            // until the copy finishes. Only live width bytes per row get sliced.
+            let gray = unsafe {
+                unpack_gray_ptr(bitmap.buffer, width, height, bitmap.pitch, bitmap.num_grays)
+            }?;
+            *area_left -= area;
+            (width, height, gray)
+        };
         Ok(StagedGlyph {
             ch,
             index,

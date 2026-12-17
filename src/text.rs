@@ -134,24 +134,22 @@ impl<'a> BitmapFont<'a> {
         let mut runs = 0usize;
         let mut steps = Steps::new(self, text);
         while let Some(step) = steps.next().transpose()? {
-            match step {
+            let bottom = match step {
                 Step::Glyph(glyph, x, y) => {
                     let right = x.checked_add(glyph.width).ok_or(Error::CapacityOverflow)?;
-                    let bottom = y.checked_add(self.height).ok_or(Error::CapacityOverflow)?;
                     layout.width = layout.width.max(right);
-                    layout.height = layout.height.max(bottom);
+                    let bottom = y.checked_add(self.height).ok_or(Error::CapacityOverflow)?;
                     if count_runs {
                         for &row in glyph.rows {
                             let count = Runs::new(row, glyph.width).count();
                             runs = runs.checked_add(count).ok_or(Error::CapacityOverflow)?;
                         }
                     }
+                    bottom
                 }
-                Step::Newline(y) => {
-                    let bottom = y.checked_add(self.height).ok_or(Error::CapacityOverflow)?;
-                    layout.height = layout.height.max(bottom);
-                }
-            }
+                Step::Newline(y) => y.checked_add(self.height).ok_or(Error::CapacityOverflow)?,
+            };
+            layout.height = layout.height.max(bottom);
         }
         Ok((layout, runs))
     }
@@ -297,6 +295,12 @@ impl Iterator for Runs {
     }
 }
 
+fn advance(pos: u32, by: u32) -> DrawResult<u32> {
+    pos.checked_add(by)
+        .and_then(|pos| pos.checked_add(1))
+        .ok_or(Error::CapacityOverflow)
+}
+
 struct Steps<'a, 'g> {
     font: &'a BitmapFont<'g>,
     chars: Peekable<Chars<'a>>,
@@ -315,11 +319,7 @@ impl<'a, 'g> Steps<'a, 'g> {
     }
 
     fn newline(&mut self) -> DrawResult<Step<'g>> {
-        self.y = self
-            .y
-            .checked_add(self.font.height)
-            .and_then(|y| y.checked_add(1))
-            .ok_or(Error::CapacityOverflow)?;
+        self.y = advance(self.y, self.font.height)?;
         self.x = 0;
         Ok(Step::Newline(self.y))
     }
@@ -341,13 +341,9 @@ impl<'a, 'g> Iterator for Steps<'a, 'g> {
             Err(error) => return Some(Err(error)),
         };
         let step = Step::Glyph(glyph, self.x, self.y);
-        self.x = match self
-            .x
-            .checked_add(glyph.width)
-            .and_then(|x| x.checked_add(1))
-        {
-            Some(x) => x,
-            None => return Some(Err(Error::CapacityOverflow)),
+        self.x = match advance(self.x, glyph.width) {
+            Ok(x) => x,
+            Err(error) => return Some(Err(error)),
         };
         Some(Ok(step))
     }
