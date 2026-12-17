@@ -14,9 +14,11 @@ mod platform;
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "wake"))]
 pub use platform::RedrawHandle;
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
-pub use platform::{Control, Event, Frame, Renderer, Window, run, with_window};
+pub use platform::{Control, Event, Frame, NativeHandle, Renderer, Window, run, with_window};
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "input"))]
-pub use platform::{INPUT_QUEUE_CAPACITY, InputEvent, Key, PointerAxis, PointerButton};
+pub use platform::{
+    CursorShape, INPUT_QUEUE_CAPACITY, InputEvent, Key, PointerAxis, PointerButton,
+};
 
 use std::{
     num::{NonZeroU32, NonZeroUsize},

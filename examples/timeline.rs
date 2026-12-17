@@ -392,6 +392,7 @@ impl Timeline {
                 Key::RIGHT_SHIFT => self.right_shift = true,
                 _ => {}
             },
+            InputEvent::Text(_) => {}
         }
     }
 

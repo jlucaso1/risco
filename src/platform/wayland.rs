@@ -1,6 +1,8 @@
 #[cfg(feature = "input")]
+use super::CursorShape;
+#[cfg(feature = "input")]
 use super::input::{InputEvent, InputTracker, PointerAxis};
-use super::{Event, capped_wait, check_window, pixel_dimension, remaining};
+use super::{Event, NativeHandle, capped_wait, check_window, pixel_dimension, remaining};
 use crate::{DrawResult, Error};
 #[cfg(feature = "wake")]
 mod wake;
@@ -8,6 +10,7 @@ use std::{
     cell::{Cell, RefCell},
     ffi::{CStr, c_char, c_long, c_void},
     io::{self, ErrorKind},
+    marker::PhantomData,
     os::fd::{FromRawFd, OwnedFd},
     ptr::{null, null_mut},
     time::{Duration, Instant},
@@ -253,6 +256,99 @@ static VIEWPORTER: Interface = interface(
     &[],
 );
 
+// Text input v3 and cursor-shape descriptors follow the same local
+// pattern as xdg-shell above. Only the requests and events the
+// backend sends or reads appear, in wire order. Enter and leave
+// carry the surface, so their messages name its interface.
+#[cfg(feature = "input")]
+static TEXT_INPUT_SURFACE_TYPES: [&Interface; 1] = [unsafe { &wl_surface_interface }];
+#[cfg(feature = "input")]
+static TEXT_INPUT: Interface = interface(
+    c"zwp_text_input_v3",
+    &[
+        DESTROY,
+        msg(c"enable", c""),
+        msg(c"disable", c""),
+        msg(c"set_surrounding_text", c"sii"),
+        msg(c"set_text_change_cause", c"u"),
+        msg(c"set_content_type", c"uu"),
+        msg(c"set_cursor_rectangle", c"iiii"),
+        msg(c"commit", c""),
+        msg(c"set_available_actions", c"a"),
+        msg(c"show_input_panel", c""),
+        msg(c"hide_input_panel", c""),
+    ],
+    &[
+        Message {
+            types: TEXT_INPUT_SURFACE_TYPES.as_ptr().cast(),
+            ..msg(c"enter", c"o")
+        },
+        Message {
+            types: TEXT_INPUT_SURFACE_TYPES.as_ptr().cast(),
+            ..msg(c"leave", c"o")
+        },
+        msg(c"preedit_string", c"?sii"),
+        msg(c"commit_string", c"?s"),
+        msg(c"delete_surrounding_text", c"uu"),
+        msg(c"done", c"u"),
+        msg(c"action", c"uu"),
+        msg(c"language", c"s"),
+        msg(c"preedit_hint", c"uuu"),
+    ],
+);
+#[cfg(feature = "input")]
+static TEXT_INPUT_TYPES: [&Interface; 2] = [&TEXT_INPUT, unsafe { &wl_seat_interface }];
+#[cfg(feature = "input")]
+static TEXT_INPUT_MANAGER: Interface = interface(
+    c"zwp_text_input_manager_v3",
+    &[
+        DESTROY,
+        Message {
+            types: TEXT_INPUT_TYPES.as_ptr().cast(),
+            ..msg(c"get_text_input", c"no")
+        },
+    ],
+    &[],
+);
+#[cfg(feature = "input")]
+static CURSOR_DEVICE: Interface = interface(
+    c"wp_cursor_shape_device_v1",
+    &[DESTROY, msg(c"set_shape", c"uu")],
+    &[],
+);
+#[cfg(feature = "input")]
+static CURSOR_POINTER_TYPES: [&Interface; 2] = [&CURSOR_DEVICE, unsafe { &wl_pointer_interface }];
+#[cfg(feature = "input")]
+static CURSOR_MANAGER: Interface = interface(
+    c"wp_cursor_shape_manager_v1",
+    &[
+        DESTROY,
+        Message {
+            types: CURSOR_POINTER_TYPES.as_ptr().cast(),
+            ..msg(c"get_pointer", c"no")
+        },
+    ],
+    &[],
+);
+
+/// Wire value of one shape in `wp_cursor_shape_device_v1.set_shape`.
+/// `Hidden` has no shape value and hides through the classic
+/// `wl_pointer.set_cursor` path instead.
+#[cfg(feature = "input")]
+fn wayland_cursor_shape(shape: CursorShape) -> Option<u32> {
+    Some(match shape {
+        CursorShape::Default => 1,
+        CursorShape::Pointer => 4,
+        CursorShape::Text => 9,
+        CursorShape::Move => 13,
+        CursorShape::ResizeEw => 26,
+        CursorShape::ResizeNs => 27,
+        CursorShape::ResizeNesw => 28,
+        CursorShape::ResizeNwse => 29,
+        CursorShape::Hidden => return None,
+    })
+}
+
 /// Preferred buffer scale in 120ths. 120 means scale 1.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Scale120(u64);
@@ -338,6 +434,20 @@ struct State {
     viewport: Cell<Ptr>,
     #[cfg(feature = "input")]
     seat_name: Cell<u32>,
+    #[cfg(feature = "input")]
+    text_input_manager: Cell<Ptr>,
+    #[cfg(feature = "input")]
+    text_input: Cell<Ptr>,
+    #[cfg(feature = "input")]
+    text_input_version: Cell<u32>,
+    #[cfg(feature = "input")]
+    cursor_manager: Cell<Ptr>,
+    #[cfg(feature = "input")]
+    cursor_device: Cell<Ptr>,
+    #[cfg(feature = "input")]
+    pointer_serial: Cell<u32>,
+    #[cfg(feature = "input")]
+    cursor_shape: Cell<CursorShape>,
     pending_size: Cell<[i32; 2]>,
     logical: Cell<[i32; 2]>,
     pixels: Cell<[i32; 2]>,
@@ -580,6 +690,51 @@ impl State {
 
     escape_pressed_method!();
 
+    /// Send the stored cursor shape with the latest pointer serial.
+    /// A zero serial means no enter or button event has supplied
+    /// one yet, and the request waits for the next such event.
+    ///
+    /// # Safety
+    /// Any proxy marshaled here is owned by this connection and the
+    /// caller runs on the dispatching thread.
+    #[cfg(feature = "input")]
+    unsafe fn apply_cursor(&self) {
+        let serial = self.pointer_serial.get();
+        if serial == 0 {
+            return;
+        }
+        let shape = self.cursor_shape.get();
+        let device = self.cursor_device.get();
+        // SAFETY: The caller contract covers every proxy used below.
+        unsafe {
+            match (wayland_cursor_shape(shape), device.is_null()) {
+                (Some(value), false) => {
+                    // Null interface for the same reason as in
+                    // set_text_input_enabled. This request
+                    // constructs nothing.
+                    wl_proxy_marshal_flags(device, 1, null(), 1, 0, serial, value);
+                }
+                (None, _) => {
+                    let pointer = self.pointer.get();
+                    if !pointer.is_null() {
+                        wl_proxy_marshal_flags(
+                            pointer,
+                            0,
+                            null(),
+                            1,
+                            0,
+                            serial,
+                            null_mut::<c_void>(),
+                            0,
+                            0,
+                        );
+                    }
+                }
+                (Some(_), true) => {}
+            }
+        }
+    }
+
     #[cfg(feature = "input")]
     fn surface_point(&self, point: [i32; 2]) -> [f32; 2] {
         map_position(
@@ -677,9 +832,14 @@ unsafe fn seat_capabilities(s: &State, object: Ptr, capabilities: u32) {
             if capabilities & 1 != 0 {
                 if s.pointer.get().is_null() {
                     bind_new(s, &s.pointer, object, 0, &wl_pointer_interface, 1, None);
+                    maybe_create_cursor_device(s);
                 }
             } else if !s.pointer.get().is_null() {
                 s.input.borrow_mut().lose_pointer();
+                let device = s.cursor_device.replace(null_mut());
+                if !device.is_null() {
+                    wl_proxy_destroy(device);
+                }
                 wl_proxy_destroy(s.pointer.replace(null_mut()));
             }
         }
@@ -704,9 +864,13 @@ unsafe fn pointer_event(s: &State, op: u32, args: *const Argument) {
     unsafe {
         match op {
             0 if (*args.add(1)).object == s.surface.get() => {
+                s.pointer_serial.set((*args).uint);
                 s.input
                     .borrow_mut()
                     .enter_pointer(s.surface_point([(*args.add(2)).fixed, (*args.add(3)).fixed]));
+                // The cursor device and pointer belong to this
+                // connection on the dispatching thread.
+                s.apply_cursor();
             }
             1 if (*args.add(1)).object == s.surface.get() => {
                 s.input.borrow_mut().lose_pointer();
@@ -789,6 +953,10 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
                     std::slice::from_raw_parts(data, total)
                 };
                 s.input.borrow_mut().seed_keyboard(held.iter().copied());
+                // The manager and seat proxies, when present, belong
+                // to this connection on this thread. Enabling waits
+                // for the text input enter event below.
+                maybe_create_text_input(s);
             }
             #[cfg(feature = "input")]
             2 if (*args.add(1)).object == s.surface.get() => {
@@ -845,6 +1013,91 @@ unsafe fn marshal_buffer_scale(s: &State, factor: i32) {
     }
 }
 
+/// Create the text input object once both its manager and the
+/// seat exist, in whichever order the compositor advertised them.
+/// Enabling waits for the text input enter event, which sets the
+/// current surface the enable request refers to.
+///
+/// # Safety
+/// The manager and seat proxies, when present, belong to this
+/// connection and the caller dispatches on its owning thread.
+#[cfg(feature = "input")]
+unsafe fn maybe_create_text_input(s: &State) {
+    if !s.text_input.get().is_null()
+        || s.text_input_manager.get().is_null()
+        || s.seat.get().is_null()
+    {
+        return;
+    }
+    let version = s.text_input_version.get().clamp(1, 2);
+    // SAFETY: The caller contract covers the manager and seat.
+    unsafe {
+        bind_new(
+            s,
+            &s.text_input,
+            s.text_input_manager.get(),
+            1,
+            &TEXT_INPUT,
+            version,
+            Some(s.seat.get()),
+        );
+    }
+}
+
+/// Create the cursor-shape device for the live pointer once both
+/// its manager and the pointer exist.
+///
+/// # Safety
+/// The manager and pointer proxies, when present, belong to this
+/// connection and the caller dispatches on its owning thread.
+#[cfg(feature = "input")]
+unsafe fn maybe_create_cursor_device(s: &State) {
+    if !s.cursor_device.get().is_null()
+        || s.cursor_manager.get().is_null()
+        || s.pointer.get().is_null()
+    {
+        return;
+    }
+    // SAFETY: The caller contract covers the manager and pointer.
+    unsafe {
+        bind_new(
+            s,
+            &s.cursor_device,
+            s.cursor_manager.get(),
+            1,
+            &CURSOR_DEVICE,
+            1,
+            Some(s.pointer.get()),
+        );
+        // A shape requested before the device existed applies now
+        // that it can be sent.
+        s.apply_cursor();
+    }
+}
+
+/// Send `zwp_text_input_v3.enable` or `disable` followed by
+/// `commit`. Both requests are double-buffered and apply only on
+/// the commit. Neither request constructs a new object, so the
+/// interface argument stays null. Passing one would make
+/// libwayland look for a new-id argument, find none, and drop
+/// the request without sending it.
+///
+/// # Safety
+/// The text input proxy, when present, belongs to this connection.
+#[cfg(feature = "input")]
+unsafe fn set_text_input_enabled(s: &State, enabled: bool) {
+    let text_input = s.text_input.get();
+    if text_input.is_null() {
+        return;
+    }
+    let version = s.text_input_version.get().clamp(1, 2);
+    // SAFETY: The caller contract covers the text input proxy.
+    unsafe {
+        wl_proxy_marshal_flags(text_input, if enabled { 1 } else { 2 }, null(), version, 0);
+        wl_proxy_marshal_flags(text_input, 7, null(), version, 0);
+    }
+}
+
 /// Bind one recorded output global that has no proxy yet.
 ///
 /// # Safety
@@ -878,6 +1131,29 @@ unsafe extern "C" fn event(
         #[cfg(feature = "input")]
         if object == s.pointer.get() {
             pointer_event(s, op, args);
+            return 0;
+        }
+        #[cfg(feature = "input")]
+        if !s.text_input.get().is_null() && object == s.text_input.get() {
+            // Enter and leave drive enable and disable, each
+            // followed by commit. Only commit_string reaches the
+            // queue. Preedit previews and surrounding-text edits
+            // stay with the compositor and the input method, by
+            // design.
+            match op {
+                0 => set_text_input_enabled(s, true),
+                1 => set_text_input_enabled(s, false),
+                3 if s.input.borrow().keyboard_focused() => {
+                    let text = (*args).string;
+                    if !text.is_null() {
+                        let committed = CStr::from_ptr(text).to_str().unwrap_or_default();
+                        for scalar in committed.chars() {
+                            s.input.borrow_mut().queue_text(scalar);
+                        }
+                    }
+                }
+                _ => {}
+            }
             return 0;
         }
         if !s.fractional_scale.get().is_null() && object == s.fractional_scale.get() {
@@ -929,6 +1205,12 @@ unsafe extern "C" fn event(
                     s.seat_name.set(0);
                     s.input.borrow_mut().lose_pointer();
                     s.input.borrow_mut().lose_keyboard();
+                    for slot in [&s.text_input, &s.cursor_device] {
+                        let proxy = slot.replace(null_mut());
+                        if !proxy.is_null() {
+                            wl_proxy_destroy(proxy);
+                        }
+                    }
                     for slot in [&s.keyboard, &s.pointer, &s.seat] {
                         let proxy = slot.replace(null_mut());
                         if !proxy.is_null() {
@@ -953,6 +1235,10 @@ unsafe extern "C" fn event(
                 let name = CStr::from_ptr((*args.add(1)).string);
                 #[cfg(feature = "input")]
                 let is_seat = name.to_bytes() == b"wl_seat";
+                #[cfg(feature = "input")]
+                let is_text_input_manager = name.to_bytes() == b"zwp_text_input_manager_v3";
+                #[cfg(feature = "input")]
+                let is_cursor_manager = name.to_bytes() == b"wp_cursor_shape_manager_v1";
                 let is_compositor = name.to_bytes() == b"wl_compositor";
                 if name.to_bytes() == b"wl_output" {
                     // Outputs bind only when the legacy fallback is
@@ -977,6 +1263,14 @@ unsafe extern "C" fn event(
                         (&s.fractional_manager, &FRACTIONAL_MANAGER, 1)
                     }
                     b"wp_viewporter" => (&s.viewporter, &VIEWPORTER, 1),
+                    #[cfg(feature = "input")]
+                    b"zwp_text_input_manager_v3" => (
+                        &s.text_input_manager,
+                        &TEXT_INPUT_MANAGER,
+                        (*args.add(2)).uint.clamp(1, 2),
+                    ),
+                    #[cfg(feature = "input")]
+                    b"wp_cursor_shape_manager_v1" => (&s.cursor_manager, &CURSOR_MANAGER, 1),
                     _ => return 0,
                 };
                 // A slot that already holds a proxy keeps its first
@@ -997,6 +1291,18 @@ unsafe extern "C" fn event(
                     }
                     let proxy = bind_global(object, api, bind_version, (*args).uint);
                     s.watch(slot, proxy);
+                    #[cfg(feature = "input")]
+                    if is_seat || is_text_input_manager || is_cursor_manager {
+                        // The seat, text input manager and cursor
+                        // manager can arrive in any order. Creating
+                        // after each relevant bind covers the last
+                        // arrival without binding anything twice.
+                        if is_text_input_manager {
+                            s.text_input_version.set(bind_version);
+                        }
+                        maybe_create_text_input(s);
+                        maybe_create_cursor_device(s);
+                    }
                 }
             }
         } else if object == s.wm.get() && op == 0 {
@@ -1270,6 +1576,23 @@ impl Connection {
 
     connection_methods!();
 
+    pub fn native_handle(&self) -> NativeHandle<'_> {
+        NativeHandle::Wayland {
+            display: self.display,
+            surface: self.surface,
+            _borrow: PhantomData,
+        }
+    }
+
+    #[cfg(feature = "input")]
+    pub fn set_cursor(&self, shape: CursorShape) {
+        self.state.cursor_shape.set(shape);
+        // SAFETY: This connection owns the cursor and pointer
+        // proxies, and `set_cursor` runs on the window thread that
+        // dispatches them, between `wait` calls.
+        unsafe { self.state.apply_cursor() };
+    }
+
     /// Buffer pixels per logical unit, from the compositor preferred
     /// scale. This is 1.0 without a scale event, on v1 compositors and
     /// until the first preferred scale arrives.
@@ -1381,6 +1704,10 @@ impl Drop for Connection {
                 s.callback.get(),
                 s.top.get(),
                 s.xdg.get(),
+                #[cfg(feature = "input")]
+                s.text_input.get(),
+                #[cfg(feature = "input")]
+                s.cursor_device.get(),
                 s.fractional_scale.get(),
                 s.viewport.get(),
                 self.surface,
@@ -1390,6 +1717,10 @@ impl Drop for Connection {
                 s.seat.get(),
                 s.wm.get(),
                 s.fractional_manager.get(),
+                #[cfg(feature = "input")]
+                s.text_input_manager.get(),
+                #[cfg(feature = "input")]
+                s.cursor_manager.get(),
                 s.viewporter.get(),
                 s.compositor.get(),
                 s.registry.get(),
@@ -1653,6 +1984,76 @@ mod tests {
             assert!(!s.close.get(), "enabled={enabled}");
             assert!(queued(&s).is_empty(), "enabled={enabled}");
         }
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn commit_string_queues_one_event_per_scalar() {
+        let s = State::default();
+        let text_input = fake(&s, 24);
+        s.text_input.set(text_input);
+        let committed = [Argument {
+            string: c"héllo".as_ptr(),
+        }];
+        // SAFETY: This mirrors commit_string with one string argument.
+        unsafe { send(&s, text_input, 3, &committed) };
+        assert!(queued(&s).is_empty(), "unfocused commits stay dropped");
+        s.input.borrow_mut().set_keyboard_focused(true);
+        // SAFETY: This mirrors commit_string with one string argument.
+        unsafe { send(&s, text_input, 3, &committed) };
+        assert_eq!(
+            queued(&s),
+            [
+                InputEvent::Text('h'),
+                InputEvent::Text('é'),
+                InputEvent::Text('l'),
+                InputEvent::Text('l'),
+                InputEvent::Text('o'),
+            ]
+        );
+        // Preedit previews never reach the queue.
+        let preedit = [
+            Argument {
+                string: c"draft".as_ptr(),
+            },
+            int(0),
+            int(5),
+        ];
+        // SAFETY: This mirrors preedit_string with string and two ints.
+        unsafe { send(&s, text_input, 2, &preedit) };
+        assert!(queued(&s).is_empty());
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn pointer_enter_stores_the_cursor_serial() {
+        let s = State::default();
+        let pointer = fake(&s, 8);
+        let surface = fake(&s, 16);
+        s.pointer.set(pointer);
+        s.surface.set(surface);
+        assert_eq!(s.pointer_serial.get(), 0);
+        let enter = [uint(77), object(surface), fixed(1.), fixed(2.)];
+        // SAFETY: This mirrors wl_pointer.enter at version 1.
+        unsafe { send(&s, pointer, 0, &enter) };
+        assert_eq!(s.pointer_serial.get(), 77);
+        s.cursor_shape.set(super::CursorShape::Text);
+        assert_eq!(s.cursor_shape.get(), super::CursorShape::Text);
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn cursor_shape_wire_values_match_the_protocol() {
+        use super::CursorShape;
+        assert_eq!(wayland_cursor_shape(CursorShape::Default), Some(1));
+        assert_eq!(wayland_cursor_shape(CursorShape::Pointer), Some(4));
+        assert_eq!(wayland_cursor_shape(CursorShape::Text), Some(9));
+        assert_eq!(wayland_cursor_shape(CursorShape::Move), Some(13));
+        assert_eq!(wayland_cursor_shape(CursorShape::ResizeEw), Some(26));
+        assert_eq!(wayland_cursor_shape(CursorShape::ResizeNs), Some(27));
+        assert_eq!(wayland_cursor_shape(CursorShape::ResizeNesw), Some(28));
+        assert_eq!(wayland_cursor_shape(CursorShape::ResizeNwse), Some(29));
+        assert_eq!(wayland_cursor_shape(CursorShape::Hidden), None);
     }
 
     #[cfg(feature = "input")]
