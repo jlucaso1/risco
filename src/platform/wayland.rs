@@ -160,6 +160,14 @@ unsafe extern "C" {
 // SAFETY: wl_surface_interface is libwayland's immutable descriptor for wl_surface.
 static SURFACE_IFACE: &Interface = unsafe { &wl_surface_interface };
 
+/// Marshal one flags-0 request with a null interface. Sites that
+/// construct an object or pass nonzero flags stay on the direct call.
+macro_rules! marshal {
+    ($proxy:expr, $op:expr, $version:expr $(, $arg:expr)*) => {
+        wl_proxy_marshal_flags($proxy, $op, null(), $version, 0 $(, $arg)*)
+    };
+}
+
 // Most interfaces bind v1. Unused slots keep the wire opcodes of the requests we send.
 const fn msg(name: &'static CStr, signature: &'static CStr) -> Message {
     Message {
@@ -833,17 +841,7 @@ impl State {
                 (None, _) => {
                     let pointer = self.pointer.get();
                     if !pointer.is_null() {
-                        wl_proxy_marshal_flags(
-                            pointer,
-                            0,
-                            null(),
-                            1,
-                            0,
-                            serial,
-                            null_mut::<c_void>(),
-                            0,
-                            0,
-                        );
+                        marshal!(pointer, 0, 1, serial, null_mut::<c_void>(), 0, 0);
                     }
                 }
                 (Some(_), true) => {}
@@ -1129,16 +1127,7 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
 unsafe fn marshal_buffer_scale(s: &State, factor: i32) {
     if s.compositor_version.get() >= 3 && !s.surface.get().is_null() {
         // SAFETY: The surface proxy belongs to this connection.
-        unsafe {
-            wl_proxy_marshal_flags(
-                s.surface.get(),
-                8,
-                null(),
-                s.compositor_version.get(),
-                0,
-                factor,
-            )
-        };
+        unsafe { marshal!(s.surface.get(), 8, s.compositor_version.get(), factor) };
     }
 }
 
@@ -1459,14 +1448,7 @@ unsafe extern "C" fn event(
                 }
             }
         } else if object == s.wm.get() && op == 0 {
-            wl_proxy_marshal_flags(
-                object,
-                3,
-                null(),
-                s.wm_version.get().max(1),
-                0,
-                (*args).uint,
-            );
+            marshal!(object, 3, s.wm_version.get().max(1), (*args).uint);
         } else if object == s.seat.get() && op == 0 {
             seat_capabilities(s, object, (*args).uint);
         } else if object == s.keyboard.get() {
@@ -1496,14 +1478,7 @@ unsafe extern "C" fn event(
                 _ => {}
             }
         } else if object == s.xdg.get() && op == 0 {
-            wl_proxy_marshal_flags(
-                object,
-                4,
-                null(),
-                s.wm_version.get().max(1),
-                0,
-                (*args).uint,
-            );
+            marshal!(object, 4, s.wm_version.get().max(1), (*args).uint);
             s.apply_configure_state();
             let before = s.logical.get();
             let mut logical = before;
@@ -1644,13 +1619,11 @@ impl Connection {
                 return Err(Error::SurfaceCreation);
             }
             wl_proxy_marshal_flags(top, 2, null(), wm_version, 0, title.as_ptr());
-            wl_proxy_marshal_flags(
+            marshal!(
                 top,
                 3,
-                null(),
                 wm_version,
-                0,
-                options.app_id.unwrap_or(c"risco").as_ptr(),
+                options.app_id.unwrap_or(c"risco").as_ptr()
             );
             if min_size != [0, 0] {
                 wl_proxy_marshal_flags(top, 8, null(), wm_version, 0, min_size[0], min_size[1]);
@@ -1675,13 +1648,11 @@ impl Connection {
                 if s.failed.get() || decoration.is_null() {
                     return Err(Error::SurfaceCreation);
                 }
-                wl_proxy_marshal_flags(
+                marshal!(
                     decoration,
                     1,
-                    null(),
                     s.decoration_version.get().max(1),
-                    0,
-                    decoration_wire(options.decorations),
+                    decoration_wire(options.decorations)
                 );
             }
             if options.maximized {
@@ -1876,13 +1847,11 @@ impl Connection {
         }
         // SAFETY: The decoration proxy belongs to this connection.
         unsafe {
-            wl_proxy_marshal_flags(
+            marshal!(
                 decoration,
                 1,
-                null(),
                 s.decoration_version.get().max(1),
-                0,
-                decoration_wire(decorations),
+                decoration_wire(decorations)
             );
         }
         Ok(())
@@ -1896,14 +1865,7 @@ impl Connection {
         }
         // SAFETY: The toplevel belongs to this connection.
         unsafe {
-            wl_proxy_marshal_flags(
-                s.top.get(),
-                2,
-                null(),
-                s.wm_version.get().max(1),
-                0,
-                title.as_ptr(),
-            );
+            marshal!(s.top.get(), 2, s.wm_version.get().max(1), title.as_ptr());
         }
         Ok(())
     }
@@ -1962,12 +1924,10 @@ impl Connection {
         }
         // SAFETY: The toplevel belongs to this connection.
         unsafe {
-            wl_proxy_marshal_flags(
+            marshal!(
                 s.top.get(),
                 if maximized { 9 } else { 10 },
-                null(),
-                s.wm_version.get().max(1),
-                0,
+                s.wm_version.get().max(1)
             );
         }
         Ok(())
@@ -1982,13 +1942,11 @@ impl Connection {
         // output argument is null, so the compositor chooses.
         unsafe {
             if fullscreen {
-                wl_proxy_marshal_flags(
+                marshal!(
                     s.top.get(),
                     11,
-                    null(),
                     s.wm_version.get().max(1),
-                    0,
-                    null_mut::<c_void>(),
+                    null_mut::<c_void>()
                 );
             } else {
                 wl_proxy_marshal_flags(s.top.get(), 12, null(), s.wm_version.get().max(1), 0);
@@ -2038,15 +1996,7 @@ impl Connection {
         let s = &self.state;
         // SAFETY: Seat and toplevel belong to this connection.
         unsafe {
-            wl_proxy_marshal_flags(
-                s.top.get(),
-                5,
-                null(),
-                s.wm_version.get().max(1),
-                0,
-                seat,
-                serial,
-            );
+            marshal!(s.top.get(), 5, s.wm_version.get().max(1), seat, serial);
         }
         Ok(())
     }
@@ -2058,15 +2008,13 @@ impl Connection {
         // SAFETY: Seat and toplevel belong to this connection,
         // and the edge value comes from the closed enum.
         unsafe {
-            wl_proxy_marshal_flags(
+            marshal!(
                 s.top.get(),
                 6,
-                null(),
                 s.wm_version.get().max(1),
-                0,
                 seat,
                 serial,
-                resize_edge_wire(edge),
+                resize_edge_wire(edge)
             );
         }
         Ok(())
@@ -2084,16 +2032,14 @@ impl Connection {
         let y = (position[1] / axis_factor(logical[1], pixels[1], scale120)) as i32;
         // SAFETY: Seat and toplevel belong to this connection.
         unsafe {
-            wl_proxy_marshal_flags(
+            marshal!(
                 s.top.get(),
                 4,
-                null(),
                 s.wm_version.get().max(1),
-                0,
                 seat,
                 serial,
                 x,
-                y,
+                y
             );
         }
         Ok(())
