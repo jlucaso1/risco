@@ -245,14 +245,6 @@ impl Image {
         self.history[1] = DirtyEntry { revision, rect };
     }
 
-    /// Copy packed RGBA bytes into a rectangle of the image. `pixels` holds
-    /// tight rows of `rect.width` texels each, so its length must be exactly
-    /// `rect.width * rect.height * 4`. The rows land at the matching image
-    /// rows. A bad rectangle or length returns `Error::InvalidImage` and
-    /// leaves the pixels unchanged. With `textures`, a successful call
-    /// also records the edited rectangle once, so the next texture
-    /// update uploads only that rectangle when the texture's history
-    /// still proves it current.
     fn with_rows(&mut self, rect: ImageRect, mut f: impl FnMut(usize, &mut [u8])) {
         let row_bytes = rect.width as usize * 4;
         let stride = self.width as usize * 4;
@@ -262,6 +254,14 @@ impl Image {
         }
     }
 
+    /// Copy packed RGBA bytes into a rectangle of the image. `pixels` holds
+    /// tight rows of `rect.width` texels each, so its length must be exactly
+    /// `rect.width * rect.height * 4`. The rows land at the matching image
+    /// rows. A bad rectangle or length returns `Error::InvalidImage` and
+    /// leaves the pixels unchanged. With `textures`, a successful call
+    /// also records the edited rectangle once, so the next texture
+    /// update uploads only that rectangle when the texture's history
+    /// still proves it current.
     pub fn write_rect(&mut self, rect: ImageRect, pixels: &[u8]) -> DrawResult {
         let bytes = self.validate_rect(rect)?;
         if bytes != pixels.len() {

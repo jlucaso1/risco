@@ -296,7 +296,10 @@ pub(crate) fn checked_rgba_bytes(width: u32, height: u32) -> Option<usize> {
         .and_then(|n| n.checked_mul(4))
 }
 
-#[cfg(any(feature = "mesh3d", feature = "textures"))]
+#[cfg(any(
+    feature = "textures",
+    all(feature = "mesh3d", any(feature = "window", test))
+))]
 pub(crate) fn mint_id(counter: &std::sync::atomic::AtomicU64) -> DrawResult<u64> {
     use std::sync::atomic::Ordering;
     counter
