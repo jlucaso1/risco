@@ -1,5 +1,5 @@
 use super::{
-    device::{Result, create},
+    device::{Result, create, destroy_if_present},
     ffi as vk,
 };
 #[cfg(feature = "textures")]
@@ -129,6 +129,20 @@ impl ClearPlan {
     }
 }
 
+fn attribute(
+    location: u32,
+    binding: u32,
+    format: u32,
+    offset: u32,
+) -> vk::VertexInputAttributeDescription {
+    vk::VertexInputAttributeDescription {
+        location,
+        binding,
+        format,
+        offset,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Pipelines {
     device: vk::Device,
@@ -215,22 +229,19 @@ impl Pipelines {
                 fragment.stage(vk::SHADER_STAGE_FRAGMENT_BIT),
             ];
             let attributes = [
-                vk::VertexInputAttributeDescription {
-                    format: vk::FORMAT_R32G32B32_SFLOAT,
-                    ..Default::default()
-                },
-                vk::VertexInputAttributeDescription {
-                    location: 1,
-                    offset: std::mem::offset_of!(TexturedVertex, color) as u32,
-                    format: vk::FORMAT_R8G8B8A8_UNORM,
-                    ..Default::default()
-                },
-                vk::VertexInputAttributeDescription {
-                    location: 2,
-                    offset: std::mem::offset_of!(TexturedVertex, uv) as u32,
-                    format: vk::FORMAT_R32G32_SFLOAT,
-                    ..Default::default()
-                },
+                attribute(0, 0, vk::FORMAT_R32G32B32_SFLOAT, 0),
+                attribute(
+                    1,
+                    0,
+                    vk::FORMAT_R8G8B8A8_UNORM,
+                    std::mem::offset_of!(TexturedVertex, color) as u32,
+                ),
+                attribute(
+                    2,
+                    0,
+                    vk::FORMAT_R32G32_SFLOAT,
+                    std::mem::offset_of!(TexturedVertex, uv) as u32,
+                ),
             ];
             let binding = [vk::VertexInputBindingDescription {
                 stride: size_of::<TexturedVertex>() as u32,
@@ -309,16 +320,13 @@ impl Pipelines {
             fragment.stage(vk::SHADER_STAGE_FRAGMENT_BIT),
         ];
         let attributes = [
-            vk::VertexInputAttributeDescription {
-                format: vk::FORMAT_R32G32B32_SFLOAT,
-                ..Default::default()
-            },
-            vk::VertexInputAttributeDescription {
-                location: 1,
-                offset: std::mem::offset_of!(Vertex, color) as u32,
-                format: vk::FORMAT_R8G8B8A8_UNORM,
-                ..Default::default()
-            },
+            attribute(0, 0, vk::FORMAT_R32G32B32_SFLOAT, 0),
+            attribute(
+                1,
+                0,
+                vk::FORMAT_R8G8B8A8_UNORM,
+                std::mem::offset_of!(Vertex, color) as u32,
+            ),
         ];
         let binding = [vk::VertexInputBindingDescription {
             stride: size_of::<Vertex>() as u32,
@@ -354,23 +362,20 @@ impl Pipelines {
                 input_rate: vk::VERTEX_INPUT_RATE_INSTANCE,
             },
         ];
-        let mut attributes = [vk::VertexInputAttributeDescription {
-            format: vk::FORMAT_R32G32B32_SFLOAT,
-            ..Default::default()
-        }; 6];
-        attributes[1] = vk::VertexInputAttributeDescription {
-            location: 1,
-            offset: std::mem::offset_of!(Vertex, color) as u32,
-            format: vk::FORMAT_R8G8B8A8_UNORM,
-            ..Default::default()
-        };
-        for (i, attribute) in attributes[2..].iter_mut().enumerate() {
-            *attribute = vk::VertexInputAttributeDescription {
-                location: 2 + i as u32,
-                binding: 1,
-                format: vk::FORMAT_R32G32B32A32_SFLOAT,
-                offset: (i * 16) as u32,
-            };
+        let mut attributes = [attribute(0, 0, vk::FORMAT_R32G32B32_SFLOAT, 0); 6];
+        attributes[1] = attribute(
+            1,
+            0,
+            vk::FORMAT_R8G8B8A8_UNORM,
+            std::mem::offset_of!(Vertex, color) as u32,
+        );
+        for (i, entry) in attributes[2..].iter_mut().enumerate() {
+            *entry = attribute(
+                2 + i as u32,
+                1,
+                vk::FORMAT_R32G32B32A32_SFLOAT,
+                (i * 16) as u32,
+            );
         }
         let state = if opaque {
             State::OpaqueWorld
@@ -468,12 +473,6 @@ impl Pipelines {
     }
 }
 
-unsafe fn destroy_pipeline_if_present(device: vk::Device, pipeline: vk::Pipeline) {
-    if !pipeline.0.is_null() {
-        unsafe { vk::destroy_pipeline(device, pipeline, null()) };
-    }
-}
-
 impl Drop for Pipelines {
     fn drop(&mut self) {
         if self.device.0.is_null() {
@@ -482,13 +481,13 @@ impl Drop for Pipelines {
         unsafe {
             #[cfg(feature = "mesh3d")]
             {
-                destroy_pipeline_if_present(self.device, self.instanced);
-                destroy_pipeline_if_present(self.device, self.instanced_opaque);
+                destroy_if_present(self.device, self.instanced, vk::destroy_pipeline);
+                destroy_if_present(self.device, self.instanced_opaque, vk::destroy_pipeline);
             }
-            destroy_pipeline_if_present(self.device, self.world_opaque);
-            destroy_pipeline_if_present(self.device, self.backdrop_opaque);
-            destroy_pipeline_if_present(self.device, self.flat_opaque);
-            destroy_pipeline_if_present(self.device, self.backdrop);
+            destroy_if_present(self.device, self.world_opaque, vk::destroy_pipeline);
+            destroy_if_present(self.device, self.backdrop_opaque, vk::destroy_pipeline);
+            destroy_if_present(self.device, self.flat_opaque, vk::destroy_pipeline);
+            destroy_if_present(self.device, self.backdrop, vk::destroy_pipeline);
             vk::destroy_pipeline(self.device, self.world, null());
             vk::destroy_pipeline(self.device, self.flat, null());
             #[cfg(feature = "textures")]
@@ -499,9 +498,7 @@ impl Drop for Pipelines {
             }
             vk::destroy_pipeline_layout(self.device, self.layout, null());
             for variant in self.pass_variants {
-                if !variant.0.is_null() {
-                    vk::destroy_render_pass(self.device, variant, null());
-                }
+                destroy_if_present(self.device, variant, vk::destroy_render_pass);
             }
             vk::destroy_render_pass(self.device, self.pass, null());
         }

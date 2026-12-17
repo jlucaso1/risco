@@ -30,6 +30,17 @@ static SHARED_INSTANCE: Mutex<Option<SharedInstance>> = Mutex::new(None);
 
 pub(super) type Result<T> = std::result::Result<T, Error>;
 
+#[allow(dead_code)]
+pub(super) unsafe fn destroy_if_present<T: vk::VkHandle>(
+    device: vk::Device,
+    handle: T,
+    destroy: unsafe extern "C" fn(vk::Device, T, *const std::ffi::c_void),
+) {
+    if handle.is_present() {
+        unsafe { destroy(device, handle, null()) };
+    }
+}
+
 pub(super) fn check(code: i32) -> Result<()> {
     if code == vk::SUCCESS {
         Ok(())
@@ -159,6 +170,7 @@ impl Context {
                 && has_surface
                 && has_wayland
                 && extension_count == 2 + key_properties2 as u32;
+            let mut shared_instance = None;
             if eligible {
                 let mut shared = SHARED_INSTANCE
                     .lock()
@@ -166,13 +178,7 @@ impl Context {
                 match &mut *shared {
                     Some(owner) if owner.properties2 == key_properties2 => {
                         owner.owners += 1;
-                        return Ok(Self {
-                            instance: owner.instance,
-                            shared_instance: true,
-                            #[cfg(test)]
-                            properties2_enabled,
-                            ..Self::default()
-                        });
+                        shared_instance = Some(owner.instance);
                     }
                     Some(_) => {}
                     None => {
@@ -183,15 +189,18 @@ impl Context {
                             properties2: key_properties2,
                             owners: 1,
                         });
-                        return Ok(Self {
-                            instance,
-                            shared_instance: true,
-                            #[cfg(test)]
-                            properties2_enabled,
-                            ..Self::default()
-                        });
+                        shared_instance = Some(instance);
                     }
                 }
+            }
+            if let Some(instance) = shared_instance {
+                return Ok(Self {
+                    instance,
+                    shared_instance: true,
+                    #[cfg(test)]
+                    properties2_enabled,
+                    ..Self::default()
+                });
             }
         }
         let instance = create(|out| unsafe { vk::create_instance(&info, null(), out) })?;

@@ -526,20 +526,27 @@ impl<const N: usize> Gpu<'_, N> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn zero_extent_is_rejected_before_swapchain_creation() {
-        let mut caps = vk::SurfaceCapabilities {
+    fn caps(min: u32, max: u32) -> vk::SurfaceCapabilities {
+        vk::SurfaceCapabilities {
             min_image_extent: vk::Extent2D {
-                width: 1,
-                height: 1,
+                width: min,
+                height: min,
             },
             max_image_extent: vk::Extent2D {
-                width: 4096,
-                height: 4096,
+                width: max,
+                height: max,
             },
             ..Default::default()
-        };
-        let size_of = |e: Option<vk::Extent2D>| e.map(|e| (e.width, e.height));
+        }
+    }
+
+    fn size_of(e: Option<vk::Extent2D>) -> Option<(u32, u32)> {
+        e.map(|e| (e.width, e.height))
+    }
+
+    #[test]
+    fn zero_extent_is_rejected_before_swapchain_creation() {
+        let mut caps = caps(1, 4096);
         assert_eq!(size_of(swapchain_extent(&caps, [0, 240], 4096)), None);
         caps.current_extent = vk::Extent2D {
             width: 0,
@@ -562,22 +569,11 @@ mod tests {
 
     #[test]
     fn extent_is_checked_against_the_device_limit() {
-        let mut caps = vk::SurfaceCapabilities {
-            min_image_extent: vk::Extent2D {
-                width: 1,
-                height: 1,
-            },
-            max_image_extent: vk::Extent2D {
-                width: 8192,
-                height: 8192,
-            },
-            current_extent: vk::Extent2D {
-                width: u32::MAX,
-                height: u32::MAX,
-            },
-            ..Default::default()
+        let mut caps = caps(1, 8192);
+        caps.current_extent = vk::Extent2D {
+            width: u32::MAX,
+            height: u32::MAX,
         };
-        let size_of = |e: Option<vk::Extent2D>| e.map(|e| (e.width, e.height));
         assert_eq!(
             size_of(swapchain_extent(&caps, [8192, 240], 4096)),
             Some((4096, 240))

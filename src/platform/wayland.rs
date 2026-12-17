@@ -1,5 +1,5 @@
 #[cfg(feature = "input")]
-use super::input::{InputEvent, InputTracker, Key, PointerAxis, PointerButton};
+use super::input::{InputEvent, InputTracker, PointerAxis};
 use super::{Event, capped_wait, check_window, remaining};
 use crate::{DrawResult, Error};
 #[cfg(feature = "wake")]
@@ -705,14 +705,7 @@ unsafe fn pointer_event(s: &State, op: u32, args: *const Argument) {
                 let button = (*args.add(2)).uint;
                 match (*args.add(3)).uint {
                     1 => {
-                        if s.input.borrow_mut().press_button(button) {
-                            s.input.borrow_mut().queue(InputEvent::PointerButton {
-                                button: PointerButton(button),
-                                pressed: true,
-                            });
-                        } else {
-                            s.input.borrow_mut().queue_reset();
-                        }
+                        s.input.borrow_mut().press_button_event(button);
                     }
                     0 => {
                         s.input.borrow_mut().release_button(button);
@@ -803,14 +796,7 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
                 #[cfg(feature = "input")]
                 match action {
                     1 | 2 => {
-                        if s.input.borrow_mut().press_key(code) {
-                            s.input.borrow_mut().queue(InputEvent::Key {
-                                key: Key(code),
-                                pressed: true,
-                            });
-                        } else {
-                            s.input.borrow_mut().queue_reset();
-                        }
+                        s.input.borrow_mut().press_key_event(code);
                     }
                     0 => {
                         s.input.borrow_mut().release_key(code);
@@ -1505,7 +1491,7 @@ impl Drop for Connection {
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "input")]
-    use super::super::input::INPUT_QUEUE_CAPACITY;
+    use super::super::input::{INPUT_QUEUE_CAPACITY, Key, PointerButton};
     use super::*;
 
     fn fake(s: &State, offset: usize) -> Ptr {

@@ -6,7 +6,7 @@
 //! touch their own state, so nesting is safe.
 
 #[cfg(feature = "input")]
-use super::input::{InputEvent, InputTracker, Key, PointerAxis, PointerButton, wheel_value};
+use super::input::{InputEvent, InputTracker, PointerAxis, PointerButton, wheel_value};
 use super::{
     Event, FramePacing, NOMINAL_FRAME_MS, check_window, frame_pacing, remaining, wait_timeout_ms,
 };
@@ -623,14 +623,7 @@ impl State {
     // native accelerators keep working.
     fn key_down(&self, code: u32, repeat: bool) {
         if self.input.borrow().keyboard_focused() && !repeat {
-            if self.input.borrow_mut().press_key(code) {
-                self.input.borrow_mut().queue(InputEvent::Key {
-                    key: Key(code),
-                    pressed: true,
-                });
-            } else {
-                self.input.borrow_mut().queue_reset();
-            }
+            self.input.borrow_mut().press_key_event(code);
         }
     }
 
@@ -1425,14 +1418,7 @@ unsafe extern "system" fn window_proc(
                         .enter_pointer(point_from_lparam(l_param));
                 }
                 let _ = SetCapture(hwnd);
-                if state.input.borrow_mut().press_button(button.0) {
-                    state.input.borrow_mut().queue(InputEvent::PointerButton {
-                        button,
-                        pressed: true,
-                    });
-                } else {
-                    state.input.borrow_mut().queue_reset();
-                }
+                state.input.borrow_mut().press_button_event(button.0);
                 0
             }
             #[cfg(feature = "input")]
@@ -1457,23 +1443,17 @@ unsafe extern "system" fn window_proc(
                 0
             }
             #[cfg(feature = "input")]
-            WM_MOUSEWHEEL => {
+            m @ (WM_MOUSEWHEEL | WM_MOUSEHWHEEL) => {
                 if state.input.borrow().pointer_focused() {
+                    let vertical = m == WM_MOUSEWHEEL;
                     let delta = ((w_param >> 16) & 0xffff) as u16 as i16;
                     state.input.borrow_mut().queue(InputEvent::PointerAxis {
-                        axis: PointerAxis::VERTICAL,
-                        value: wheel_from_raw(delta, state.dpi.get(), true),
-                    });
-                }
-                0
-            }
-            #[cfg(feature = "input")]
-            WM_MOUSEHWHEEL => {
-                if state.input.borrow().pointer_focused() {
-                    let delta = ((w_param >> 16) & 0xffff) as u16 as i16;
-                    state.input.borrow_mut().queue(InputEvent::PointerAxis {
-                        axis: PointerAxis::HORIZONTAL,
-                        value: wheel_from_raw(delta, state.dpi.get(), false),
+                        axis: if vertical {
+                            PointerAxis::VERTICAL
+                        } else {
+                            PointerAxis::HORIZONTAL
+                        },
+                        value: wheel_from_raw(delta, state.dpi.get(), vertical),
                     });
                 }
                 0
@@ -1486,6 +1466,8 @@ unsafe extern "system" fn window_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "input")]
+    use super::super::input::Key;
 
     #[cfg(feature = "input")]
     #[test]

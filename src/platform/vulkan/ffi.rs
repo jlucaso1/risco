@@ -143,11 +143,20 @@ pub const COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: u32 = 2;
 pub const COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
 pub const SUBPASS_CONTENTS_INLINE: u32 = 0;
 
+pub trait VkHandle: Copy {
+    fn is_present(self) -> bool;
+}
+
 macro_rules! handles {
     ($($name:ident),* $(,)?) => {$(
         #[derive(Clone,Copy,Default,PartialEq,Eq)]
         #[repr(transparent)]
         pub struct $name(pub *mut c_void);
+        impl VkHandle for $name {
+            fn is_present(self) -> bool {
+                !self.0.is_null()
+            }
+        }
     )*};
 }
 

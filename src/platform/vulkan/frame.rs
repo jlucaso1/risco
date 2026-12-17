@@ -1,3 +1,5 @@
+#[cfg(test)]
+use super::device::destroy_if_present;
 #[cfg(feature = "textures")]
 use super::texture::TextureStore;
 use super::{
@@ -1413,9 +1415,7 @@ impl<const N: usize> Drop for Frame<N> {
         }
         unsafe {
             #[cfg(test)]
-            if !self.queries.0.is_null() {
-                vk::destroy_query_pool(self.device, self.queries, null());
-            }
+            destroy_if_present(self.device, self.queries, vk::destroy_query_pool);
             vk::destroy_semaphore(self.device, self.acquired, null());
             vk::destroy_semaphore(self.device, self.rendered, null());
             vk::destroy_fence(self.device, self.fence, null());

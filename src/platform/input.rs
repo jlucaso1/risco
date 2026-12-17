@@ -269,6 +269,39 @@ impl Default for InputQueue {
     }
 }
 
+fn key_ctor(code: u32, pressed: bool) -> InputEvent {
+    InputEvent::Key {
+        key: Key(code),
+        pressed,
+    }
+}
+
+fn button_ctor(code: u32, pressed: bool) -> InputEvent {
+    InputEvent::PointerButton {
+        button: PointerButton(code),
+        pressed,
+    }
+}
+
+fn release_all(
+    queue: &mut InputQueue,
+    dirty: &mut bool,
+    held: &mut HeldCodes,
+    ctor: fn(u32, bool) -> InputEvent,
+) -> bool {
+    let mut codes = [0; INPUT_QUEUE_CAPACITY / 2];
+    let count = held.take_all(&mut codes);
+    let mut queued = false;
+    for &code in &codes[..count] {
+        let accepted = queue.push(ctor(code, false));
+        if accepted {
+            *dirty = true;
+        }
+        queued |= accepted;
+    }
+    queued
+}
+
 impl InputQueue {
     pub fn dropped(&self) -> u32 {
         self.dropped
@@ -536,16 +569,28 @@ impl InputTracker {
         self.held_buttons.contains(code) || self.held_buttons.press(code)
     }
 
+    pub(crate) fn press_key_event(&mut self, code: u32) -> bool {
+        if self.press_key(code) {
+            self.queue(key_ctor(code, true))
+        } else {
+            self.queue_reset()
+        }
+    }
+
+    pub(crate) fn press_button_event(&mut self, code: u32) -> bool {
+        if self.press_button(code) {
+            self.queue(button_ctor(code, true))
+        } else {
+            self.queue_reset()
+        }
+    }
+
     /// Stop tracking a key and queue its release while keyboard focus
     /// is held, even when the press left the set through a reset.
     /// Returns whether a release was queued.
     pub(crate) fn release_key(&mut self, code: u32) -> bool {
         self.held_keys.release(code);
-        self.keyboard_focused
-            && self.queue(InputEvent::Key {
-                key: Key(code),
-                pressed: false,
-            })
+        self.keyboard_focused && self.queue(key_ctor(code, false))
     }
 
     /// Stop tracking a button and queue its release. Returns whether
@@ -556,36 +601,25 @@ impl InputTracker {
         if !self.held_buttons.release(code) {
             return false;
         }
-        self.queue(InputEvent::PointerButton {
-            button: PointerButton(code),
-            pressed: false,
-        })
+        self.queue(button_ctor(code, false))
     }
 
     pub(crate) fn release_buttons(&mut self) -> bool {
-        let mut codes = [0; INPUT_QUEUE_CAPACITY / 2];
-        let count = self.held_buttons.take_all(&mut codes);
-        let mut queued = false;
-        for &code in &codes[..count] {
-            queued |= self.queue(InputEvent::PointerButton {
-                button: PointerButton(code),
-                pressed: false,
-            });
-        }
-        queued
+        release_all(
+            &mut self.queue,
+            &mut self.dirty,
+            &mut self.held_buttons,
+            button_ctor,
+        )
     }
 
     pub(crate) fn release_keys(&mut self) -> bool {
-        let mut codes = [0; INPUT_QUEUE_CAPACITY / 2];
-        let count = self.held_keys.take_all(&mut codes);
-        let mut queued = false;
-        for &code in &codes[..count] {
-            queued |= self.queue(InputEvent::Key {
-                key: Key(code),
-                pressed: false,
-            });
-        }
-        queued
+        release_all(
+            &mut self.queue,
+            &mut self.dirty,
+            &mut self.held_keys,
+            key_ctor,
+        )
     }
 
     /// Synthesized releases precede the leave that caused them, so a
@@ -628,10 +662,7 @@ impl InputTracker {
         let mut queued = false;
         for &code in previous.codes() {
             if !current.contains(code) {
-                queued |= self.queue(InputEvent::Key {
-                    key: Key(code),
-                    pressed: false,
-                });
+                queued |= self.queue(key_ctor(code, false));
             }
         }
         for &code in current.codes() {

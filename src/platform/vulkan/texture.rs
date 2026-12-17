@@ -1,5 +1,5 @@
 use super::{
-    device::{Context, Result, check, create},
+    device::{Context, Result, check, create, destroy_if_present},
     ffi as vk,
     memory::{self, Buffer},
 };
@@ -62,18 +62,10 @@ impl Drop for VkSlot {
             return;
         }
         unsafe {
-            if !self.pool.0.is_null() {
-                vk::destroy_descriptor_pool(self.device, self.pool, null());
-            }
-            if !self.view.0.is_null() {
-                vk::destroy_image_view(self.device, self.view, null());
-            }
-            if !self.image.0.is_null() {
-                vk::destroy_image(self.device, self.image, null());
-            }
-            if !self.memory.0.is_null() {
-                vk::free_memory(self.device, self.memory, null());
-            }
+            destroy_if_present(self.device, self.pool, vk::destroy_descriptor_pool);
+            destroy_if_present(self.device, self.view, vk::destroy_image_view);
+            destroy_if_present(self.device, self.image, vk::destroy_image);
+            destroy_if_present(self.device, self.memory, vk::free_memory);
         }
     }
 }
@@ -111,18 +103,14 @@ impl Drop for Handles {
             return;
         }
         unsafe {
-            if !self.upload_fence.0.is_null() {
-                vk::destroy_fence(self.device, self.upload_fence, null());
-            }
-            if !self.upload_pool.0.is_null() {
-                vk::destroy_command_pool(self.device, self.upload_pool, null());
-            }
-            if !self.set_layout.0.is_null() {
-                vk::destroy_descriptor_set_layout(self.device, self.set_layout, null());
-            }
-            if !self.sampler.0.is_null() {
-                vk::destroy_sampler(self.device, self.sampler, null());
-            }
+            destroy_if_present(self.device, self.upload_fence, vk::destroy_fence);
+            destroy_if_present(self.device, self.upload_pool, vk::destroy_command_pool);
+            destroy_if_present(
+                self.device,
+                self.set_layout,
+                vk::destroy_descriptor_set_layout,
+            );
+            destroy_if_present(self.device, self.sampler, vk::destroy_sampler);
         }
     }
 }
@@ -575,6 +563,30 @@ impl<const N: usize> super::Gpu<'_, N> {
         Ok(texture)
     }
 
+    fn upload_and_install(
+        &mut self,
+        slot: VkSlot,
+        reuse: Option<usize>,
+        source: &[u8],
+        source_width: u32,
+        bytes_per_texel: usize,
+    ) -> DrawResult<Texture> {
+        let full = ImageRect::new(0, 0, slot.width, slot.height);
+        let slot_image = slot.image;
+        self.textures.upload(
+            &self.ctx,
+            slot_image,
+            UploadSpec {
+                source,
+                source_width,
+                bytes_per_texel,
+                rect: full,
+                fresh: true,
+            },
+        )?;
+        self.install_slot(slot, reuse)
+    }
+
     pub(crate) fn create_texture(&mut self, image: &Image) -> DrawResult<Texture> {
         #[cfg(test)]
         if let Some(error) = self.fail_next.take() {
@@ -592,20 +604,7 @@ impl<const N: usize> super::Gpu<'_, N> {
                 components: vk::ComponentMapping::default(),
             },
         )?;
-        let full = ImageRect::new(0, 0, slot.width, slot.height);
-        let slot_image = slot.image;
-        self.textures.upload(
-            &self.ctx,
-            slot_image,
-            UploadSpec {
-                source: image.pixels(),
-                source_width: image.width(),
-                bytes_per_texel: 4,
-                rect: full,
-                fresh: true,
-            },
-        )?;
-        self.install_slot(slot, reuse)
+        self.upload_and_install(slot, reuse, image.pixels(), image.width(), 4)
     }
 
     #[cfg(feature = "vector-font")]
@@ -619,7 +618,6 @@ impl<const N: usize> super::Gpu<'_, N> {
         }
         let reuse = self.reuse_slot()?;
         let (width, height) = (coverage.width(), coverage.height());
-        let full = ImageRect::new(0, 0, width, height);
         // R8_UNORM with a view that reads white RGB and coverage in
         // alpha uploads one byte per texel. Device padding varies.
         // A device without linear sampled R8 transfer destinations
@@ -645,19 +643,7 @@ impl<const N: usize> super::Gpu<'_, N> {
                     components,
                 },
             )?;
-            let slot_image = slot.image;
-            self.textures.upload(
-                &self.ctx,
-                slot_image,
-                UploadSpec {
-                    source: coverage.pixels(),
-                    source_width: width,
-                    bytes_per_texel: 1,
-                    rect: full,
-                    fresh: true,
-                },
-            )?;
-            self.install_slot(slot, reuse)
+            self.upload_and_install(slot, reuse, coverage.pixels(), width, 1)
         } else {
             let slot = self.textures.create_slot(
                 &self.ctx,
@@ -670,20 +656,8 @@ impl<const N: usize> super::Gpu<'_, N> {
                     components: vk::ComponentMapping::default(),
                 },
             )?;
-            let slot_image = slot.image;
             let rgba = crate::vector_font::coverage_to_rgba(coverage.pixels())?;
-            self.textures.upload(
-                &self.ctx,
-                slot_image,
-                UploadSpec {
-                    source: &rgba,
-                    source_width: width,
-                    bytes_per_texel: 4,
-                    rect: full,
-                    fresh: true,
-                },
-            )?;
-            self.install_slot(slot, reuse)
+            self.upload_and_install(slot, reuse, &rgba, width, 4)
         }
     }
 
