@@ -842,7 +842,7 @@ impl Target<'_> {
         // byte from every half step. The recovered byte must also
         // reproduce the stored f32 color exactly, which excludes
         // colors interpolated during clipping.
-        let uniform_color = uniform_color(&[*v0, *v1, *v2], uniform, area, span_prod);
+        let uniform_color = uniform_color(tri, uniform, area, span_prod);
         // Stepping keeps byte-identical output only under this guard.
         // Rows at least two pixels wide repay the per-row direct
         // initialization at each row start: narrow gradient strips
