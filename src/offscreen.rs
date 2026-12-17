@@ -528,14 +528,16 @@ impl Target<'_> {
             let block_row_start = row_start + (block_start - x_start) as usize * 4;
             let block_row_end = row_start + (block_end - x_start) as usize * 4;
             let mut ambiguous_count = 0usize;
+            // Stepped t: at most 512 additions from the direct block
+            // start, drifting under about 1e-11 byte in value, far
+            // inside the ambiguity band below.
+            let mut t = (f64::from(block_start) + 0.5 - left) * inv_span;
             for (offset, pixel) in self.pixels[block_row_start..block_row_end]
                 .as_chunks_mut::<4>()
                 .0
                 .iter_mut()
                 .enumerate()
             {
-                let px = f64::from(block_start + offset as u32) + 0.5;
-                let t = (px - left) * inv_span;
                 let mut color = [0u8; 4];
                 let mut hit = false;
                 for channel in 0..3 {
@@ -547,6 +549,7 @@ impl Target<'_> {
                     }
                     color[channel] = shifted as u8;
                 }
+                t += inv_span;
                 if hit {
                     ambiguous[ambiguous_count] = block_start + offset as u32;
                     ambiguous_count += 1;
