@@ -832,8 +832,8 @@ impl Target<'_> {
             is_top_left(*v2, *v0),
             is_top_left(*v0, *v1),
         ];
-        let uniform = uniform_opaque(v0, v1, v2, area);
         let span_prod = (max_x - min_x + 1.) * (max_y - min_y + 1.);
+        let uniform = uniform_opaque(v0, v1, v2, area, span_prod);
         // Integer blend for one shared color. The guard keeps the f64
         // weights within about 2^-38 of the exact barycentric weights,
         // so with the f32 color within 2^-24 of byte / 255 the f64
@@ -2080,13 +2080,11 @@ fn rect_gradient_span_z(
 /// near-degenerate triangle, such as a sliver from clipping, fails
 /// the ratio and keeps the general path.
 #[inline]
-fn uniform_opaque(v0: &Node, v1: &Node, v2: &Node, area: f64) -> Option<Color> {
+fn uniform_opaque(v0: &Node, v1: &Node, v2: &Node, area: f64, span_prod: f64) -> Option<Color> {
     if v0.color != v1.color || v1.color != v2.color || v0.color[3] != 1. {
         return None;
     }
-    let x_span = v0.x.max(v1.x).max(v2.x) - v0.x.min(v1.x).min(v2.x);
-    let y_span = v0.y.max(v1.y).max(v2.y) - v0.y.min(v1.y).min(v2.y);
-    if area * 1_048_576. < (x_span + 1.) * (y_span + 1.) {
+    if area * 1_048_576. < span_prod {
         return None;
     }
     Some(core::array::from_fn(|i| (v0.color[i] * 255. + 0.5) as u8))
@@ -2733,7 +2731,15 @@ mod tests {
     ) -> bool {
         let nodes = test_nodes(tri, colors);
         let area = edge(nodes[0], nodes[1], nodes[2].x, nodes[2].y);
-        if area == 0. || uniform_opaque(&nodes[0], &nodes[1], &nodes[2], area.abs()).is_some() {
+        let span_prod = (nodes[0].x.max(nodes[1].x).max(nodes[2].x)
+            - nodes[0].x.min(nodes[1].x).min(nodes[2].x)
+            + 1.)
+            * (nodes[0].y.max(nodes[1].y).max(nodes[2].y)
+                - nodes[0].y.min(nodes[1].y).min(nodes[2].y)
+                + 1.);
+        if area == 0.
+            || uniform_opaque(&nodes[0], &nodes[1], &nodes[2], area.abs(), span_prod).is_some()
+        {
             return false;
         }
         let b = pixel_bounds(&nodes, width, height);
@@ -2783,11 +2789,11 @@ mod tests {
         if b.x_start >= b.x_end || b.y_start >= b.y_end {
             return false;
         }
-        let uniform = uniform_opaque(v0, v1, v2, o.area);
+        let span_prod = (b.max_x - b.min_x + 1.) * (b.max_y - b.min_y + 1.);
+        let uniform = uniform_opaque(v0, v1, v2, o.area, span_prod);
         if uniform.is_some() && b.x_end - b.x_start >= 8 {
             return false;
         }
-        let span_prod = (b.max_x - b.min_x + 1.) * (b.max_y - b.min_y + 1.);
         let uniform_color = uniform_color(&o.tri, uniform, o.area, span_prod);
         let span = Span {
             tri: o.tri,
@@ -2827,8 +2833,8 @@ mod tests {
             let (x_start, x_end, y_start, y_end) = (b.x_start, b.x_end, b.y_start, b.y_end);
             let area = o.area;
             let top_left = o.top_left;
-            let uniform = uniform_opaque(v0, v1, v2, area);
             let span_prod = (b.max_x - b.min_x + 1.) * (b.max_y - b.min_y + 1.);
+            let uniform = uniform_opaque(v0, v1, v2, area, span_prod);
             let uniform_color = uniform_color(&o.tri, uniform, area, span_prod);
             for y in y_start..y_end {
                 for x in x_start..x_end {
