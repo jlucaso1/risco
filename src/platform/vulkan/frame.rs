@@ -213,7 +213,7 @@ fn layer_opaque(layer: &Layer<'_>, cache: &mut Option<(NonZeroUsize, u32, u32, b
     match layer {
         #[cfg(feature = "mesh3d")]
         Layer::IndexedWorld(mesh, instances, _) => {
-            !instances.is_empty() && !mesh.indices().is_empty() && mesh.opaque()
+            !instances.is_empty() && !mesh.indices().is_empty() && mesh.opaque
         }
         _ => false,
     }
@@ -755,11 +755,17 @@ impl<const N: usize> Frame<N> {
     }
 
     pub fn wait(&self) -> Result<()> {
-        match unsafe { vk::get_fence_status(self.device, self.fence) } {
-            vk::NOT_READY => {
-                check(unsafe { vk::wait_for_fences(self.device, 1, &self.fence, 1, u64::MAX) })
+        unsafe {
+            match vk::get_fence_status(self.device, self.fence) {
+                vk::NOT_READY => check(vk::wait_for_fences(
+                    self.device,
+                    1,
+                    &self.fence,
+                    1,
+                    u64::MAX,
+                )),
+                code => check(code),
             }
-            code => check(code),
         }
     }
 
@@ -821,14 +827,18 @@ impl<const N: usize> Frame<N> {
             // grow calls above made both capacities cover the totals.
             // Meshes are immutable and keyed by their construction id, so
             // a matching slot still holds the same bytes at the same offset.
-            let vertex_dst = unsafe { mapped(&mut self.buffers.mesh_upload, total_vertices) };
-            let index_dst = unsafe { mapped(&mut self.buffers.mesh_index, total_indices) };
+            let (vertex_dst, index_dst) = unsafe {
+                (
+                    mapped(&mut self.buffers.mesh_upload, total_vertices),
+                    mapped(&mut self.buffers.mesh_index, total_indices),
+                )
+            };
             let (mut voff, mut ioff) = (0usize, 0usize);
             for (slot, layer) in self.buffers.mesh_slots.iter_mut().zip(scene.layers.iter()) {
                 match drawing_mesh(layer) {
                     Some(mesh) => {
                         let want = MeshSlot {
-                            id: mesh.id(),
+                            id: mesh.id,
                             vertex_offset: voff as u32,
                             index_offset: ioff as u32,
                         };
@@ -864,7 +874,7 @@ impl<const N: usize> Frame<N> {
         if total_instances != 0 {
             for layer in scene.layers.iter() {
                 if instance_run(layer).is_some() {
-                    let opaque = drawing_mesh(layer).is_some_and(|mesh| mesh.opaque());
+                    let opaque = drawing_mesh(layer).is_some_and(|mesh| mesh.opaque);
                     pipes.ensure_instanced(opaque)?;
                 }
             }
@@ -974,17 +984,17 @@ impl<const N: usize> Frame<N> {
                         Some(batch) => {
                             let len = batch.vertices().len();
                             let same_shape = slot.uploaded
-                                && slot.batch_id == batch.id()
+                                && slot.batch_id == batch.id
                                 && slot.offset as usize == offset
                                 && slot.len as usize == len;
                             let fresh = same_shape
-                                && slot.revision == batch.revision()
-                                && batch.revision() != u64::MAX;
+                                && slot.revision == batch.revision
+                                && batch.revision != u64::MAX;
                             if !fresh {
                                 // A same-shape slot at an older revision
                                 // copies only the journaled dirty ranges;
                                 // anything else copies the whole batch.
-                                let plan = if same_shape && batch.revision() != u64::MAX {
+                                let plan = if same_shape && batch.revision != u64::MAX {
                                     batch.upload_plan(slot.revision)
                                 } else {
                                     None
@@ -1007,8 +1017,8 @@ impl<const N: usize> Frame<N> {
                                     }
                                 }
                                 *slot = TexSlot {
-                                    batch_id: batch.id(),
-                                    revision: batch.revision(),
+                                    batch_id: batch.id,
+                                    revision: batch.revision,
                                     offset: offset as u32,
                                     len: len as u32,
                                     uploaded: true,
@@ -1071,7 +1081,7 @@ impl<const N: usize> Frame<N> {
             tex_chunks: scene.layers.map(|layer| {
                 layer
                     .textured()
-                    .map_or((0, 0), |batch| (batch.id(), batch.chunk_epoch()))
+                    .map_or((0, 0), |batch| (batch.id, batch.chunk_epoch))
             }),
         };
         // An opaque instanced run binds its own variant, ensured in
@@ -1216,7 +1226,7 @@ impl<const N: usize> Frame<N> {
                             key.space[i],
                             self.buffers.tex_upload.handle,
                         );
-                        for chunk in batch.chunks() {
+                        for chunk in &batch.chunks {
                             let slot = textures.slot(chunk.texture)?;
                             vk::cmd_bind_descriptor_sets(
                                 cmd,
@@ -1379,20 +1389,15 @@ impl<const N: usize> Frame<N> {
 }
 
 impl<const N: usize> Drop for Frame<N> {
-    fn drop(&mut self) {
-        if self.device.0.is_null() {
-            return;
-        }
-        unsafe {
-            #[cfg(test)]
-            destroy_if_present(self.device, self.queries, vk::destroy_query_pool);
-            vk::destroy_semaphore(self.device, self.acquired, null());
-            vk::destroy_semaphore(self.device, self.rendered, null());
-            vk::destroy_fence(self.device, self.fence, null());
-            vk::destroy_framebuffer(self.device, self.framebuffer, null());
-            vk::destroy_image_view(self.device, self.color, null());
-        }
-    }
+    drop_on_device!(self, device, {
+        #[cfg(test)]
+        destroy_if_present(self.device, self.queries, vk::destroy_query_pool);
+        vk::destroy_semaphore(self.device, self.acquired, null());
+        vk::destroy_semaphore(self.device, self.rendered, null());
+        vk::destroy_fence(self.device, self.fence, null());
+        vk::destroy_framebuffer(self.device, self.framebuffer, null());
+        vk::destroy_image_view(self.device, self.color, null());
+    });
 }
 
 #[cfg(test)]
@@ -1595,7 +1600,7 @@ mod tests {
                 &mut cache
             ));
             let mesh = crate::Mesh::new(&full.vertices()[..3], &[0, 1, 2]).unwrap();
-            assert!(mesh.opaque());
+            assert!(mesh.opaque);
             assert!(layer_opaque(
                 &Layer::IndexedWorld(&mesh, &[view], None),
                 &mut cache
@@ -1605,7 +1610,7 @@ mod tests {
                 &mut cache
             ));
             let translucent = crate::Mesh::new(&partial.vertices()[..3], &[0, 1, 2]).unwrap();
-            assert!(!translucent.opaque());
+            assert!(!translucent.opaque);
             assert!(!layer_opaque(
                 &Layer::IndexedWorld(&translucent, &[view], None),
                 &mut cache

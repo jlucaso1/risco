@@ -171,16 +171,11 @@ impl Depth {
 }
 
 impl Drop for Depth {
-    fn drop(&mut self) {
-        if self.device.0.is_null() {
-            return;
-        }
-        unsafe {
-            vk::destroy_image_view(self.device, self.view, null());
-            vk::destroy_image(self.device, self.image, null());
-            vk::free_memory(self.device, self.memory, null());
-        }
-    }
+    drop_on_device!(self, device, {
+        vk::destroy_image_view(self.device, self.view, null());
+        vk::destroy_image(self.device, self.image, null());
+        vk::free_memory(self.device, self.memory, null());
+    });
 }
 
 #[derive(Default)]
@@ -252,16 +247,11 @@ impl Buffer {
 }
 
 impl Drop for Buffer {
-    fn drop(&mut self) {
-        if self.device.0.is_null() {
-            return;
+    drop_on_device!(self, device, {
+        if !self.data.is_null() {
+            vk::unmap_memory(self.device, self.memory);
         }
-        unsafe {
-            if !self.data.is_null() {
-                vk::unmap_memory(self.device, self.memory);
-            }
-            vk::destroy_buffer(self.device, self.handle, null());
-            vk::free_memory(self.device, self.memory, null());
-        }
-    }
+        vk::destroy_buffer(self.device, self.handle, null());
+        vk::free_memory(self.device, self.memory, null());
+    });
 }

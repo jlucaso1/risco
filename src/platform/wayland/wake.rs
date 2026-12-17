@@ -19,11 +19,14 @@ pub(in crate::platform) struct Signal(OwnedFd);
 impl Signal {
     pub(in crate::platform) fn new() -> DrawResult<Self> {
         // SAFETY: A successful eventfd call transfers a fresh fd to us.
-        let fd = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
-        if fd < 0 {
-            return Err(Error::Wake);
+        // On failure no descriptor exists, so nothing leaks.
+        unsafe {
+            let fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+            if fd < 0 {
+                return Err(Error::Wake);
+            }
+            Ok(Self(OwnedFd::from_raw_fd(fd)))
         }
-        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
     pub(in crate::platform) fn set(&self) -> DrawResult {

@@ -538,7 +538,7 @@ impl Target<'_> {
         }
         // The common case keeps every Z in range and rasterizes in
         // place. Only a triangle that crosses a plane pays for clipping,
-        // and only against the planes it actually crosses. A clipped
+        // and only against the planes it crosses. A clipped
         // triangle has at most five vertices, so fixed stack arrays keep
         // the draw free of allocations.
         let below = min_z < -1.;
@@ -600,6 +600,7 @@ impl Target<'_> {
             is_top_left(*v0, *v1),
         ];
         let uniform = uniform_opaque(v0, v1, v2, area);
+        let span_prod = (max_x - min_x + 1.) * (max_y - min_y + 1.);
         // Integer blend for one shared color. The guard keeps the f64
         // weights within about 2^-38 of the exact barycentric weights,
         // so with the f32 color within 2^-24 of byte / 255 the f64
@@ -608,20 +609,7 @@ impl Target<'_> {
         // byte from every half step. The recovered byte must also
         // reproduce the stored f32 color exactly, which excludes
         // colors interpolated during clipping.
-        let uniform_color: Option<Color> = if uniform.is_none()
-            && v0.color == v1.color
-            && v1.color == v2.color
-            && area * 4096. >= (max_x - min_x + 1.) * (max_y - min_y + 1.)
-        {
-            let color = core::array::from_fn(|i| (v0.color[i] * 255.).round() as u8);
-            if core::array::from_fn(|i| f32::from(color[i]) / 255.) == v0.color {
-                Some(color)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let uniform_color = uniform_color(&[*v0, *v1, *v2], uniform, area, span_prod);
         // Stepping keeps byte-identical output only under this guard.
         // Rows at least two pixels wide repay the per-row direct
         // initialization at each row start: narrow gradient strips
@@ -640,7 +628,6 @@ impl Target<'_> {
         // the band recompute from the direct edge functions. Only
         // triangles thinner than one part in 2^24 of their box, or
         // one pixel wide, keep the per-pixel scan below.
-        let span_prod = (max_x - min_x + 1.) * (max_y - min_y + 1.);
         let mut span = Span {
             tri: [*v0, *v1, *v2],
             top_left,
@@ -933,15 +920,7 @@ impl Target<'_> {
                         && (w[2] > 0. || (w[2] == 0. && top_left[2])));
                 if inside {
                     let index = row_base + x as usize * 4;
-                    // SAFETY: x stays inside the clamped row interval
-                    // and y inside the clamped row range. Construction
-                    // checked stride >= width * 4 and an extent of
-                    // (height - 1) * stride + width * 4 bytes, so index
-                    // names a pixel inside the borrowed slice, and no
-                    // other reference aliases it here. A byte slice
-                    // needs no alignment for a [u8; 4] pixel.
-                    let pixel =
-                        unsafe { &mut *self.pixels.as_mut_ptr().add(index).cast::<[u8; 4]>() };
+                    let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
                     let alpha_q = src_q[3];
                     let rest_q = 16777216 - alpha_q;
                     let mut out = [0u8; 4];
@@ -1060,7 +1039,7 @@ struct Span {
 /// subnormal-scale absolute errors. Pixel centers and top-left ties
 /// need no extra pixel: the use sites shift bounds by the half pixel
 /// to center coordinates, and a center exactly on a bound sits inside
-/// the margin. A huge or non-finite margin simply never proves a row
+/// the margin. A huge or non-finite margin never proves a row
 /// empty.
 #[derive(Clone, Copy)]
 struct EdgeData {
@@ -1415,17 +1394,6 @@ fn covered_weights(
 /// a byte from a rounding boundary, so that margin keeps the rounding the
 /// same. A pair too thin for the ratio keeps the general path.
 #[inline]
-#[cfg(test)]
-fn rect_span(
-    first: &[Vertex; 3],
-    second: &[Vertex; 3],
-    width: u32,
-    height: u32,
-) -> Option<(u32, u32, u32, u32, Color)> {
-    rect_span_z::<false>(first, second, width, height)
-}
-
-#[inline]
 fn rect_span_z<const IGNORE_Z: bool>(
     first: &[Vertex; 3],
     second: &[Vertex; 3],
@@ -1513,6 +1481,23 @@ fn uniform_opaque(v0: &Node, v1: &Node, v2: &Node, area: f64) -> Option<Color> {
         return None;
     }
     Some(core::array::from_fn(|i| (v0.color[i] * 255.).round() as u8))
+}
+
+#[inline]
+fn uniform_color(
+    tri: &[Node; 3],
+    uniform: Option<Color>,
+    area: f64,
+    span_prod: f64,
+) -> Option<Color> {
+    if uniform.is_some() || tri[0].color != tri[1].color || tri[1].color != tri[2].color {
+        return None;
+    }
+    if area * 4096. < span_prod {
+        return None;
+    }
+    let color = core::array::from_fn(|i| (tri[0].color[i] * 255.).round() as u8);
+    (core::array::from_fn(|i| f32::from(color[i]) / 255.) == tri[0].color).then_some(color)
 }
 
 #[inline]
@@ -1654,22 +1639,6 @@ mod tests {
             chunk.copy_from_slice(&stored);
         }
         expected
-    }
-
-    fn uniform_color(
-        tri: &[Node; 3],
-        uniform: Option<Color>,
-        area: f64,
-        span_prod: f64,
-    ) -> Option<Color> {
-        if uniform.is_some() || tri[0].color != tri[1].color || tri[1].color != tri[2].color {
-            return None;
-        }
-        if area * 4096. < span_prod {
-            return None;
-        }
-        let color = core::array::from_fn(|i| (tri[0].color[i] * 255.).round() as u8);
-        (core::array::from_fn(|i| f32::from(color[i]) / 255.) == tri[0].color).then_some(color)
     }
 
     fn blend_gradient_pixel(
@@ -3396,17 +3365,17 @@ mod tests {
         batch.rect(0.5, 1., 2., 3., [200, 100, 50, 128]).unwrap();
         let tris = batch.vertices().as_chunks::<3>().0;
         assert_eq!(
-            rect_span(&tris[0], &tris[1], 6, 5),
+            rect_span_z::<false>(&tris[0], &tris[1], 6, 5),
             Some((0, 2, 1, 4, [200, 100, 50, 128]))
         );
         let mut recolored = tris[1];
         recolored[0].color = [0, 0, 0, 128];
-        assert_eq!(rect_span(&tris[0], &recolored, 6, 5), None);
+        assert_eq!(rect_span_z::<false>(&tris[0], &recolored, 6, 5), None);
         let mut raised = tris[0];
         raised[1].position[2] = 0.5;
-        assert_eq!(rect_span(&raised, &tris[1], 6, 5), None);
+        assert_eq!(rect_span_z::<false>(&raised, &tris[1], 6, 5), None);
         let reversed = [tris[0][0], tris[0][2], tris[0][1]];
-        assert_eq!(rect_span(&reversed, &tris[1], 6, 5), None);
+        assert_eq!(rect_span_z::<false>(&reversed, &tris[1], 6, 5), None);
         for (x, y, w, h) in [
             (2., 1., -1., 2.),
             (1., 2., 2., -1.),
@@ -3417,7 +3386,7 @@ mod tests {
             other.rect(x, y, w, h, [200, 100, 50, 128]).unwrap();
             let pair = other.vertices().as_chunks::<3>().0;
             assert_eq!(
-                rect_span(&pair[0], &pair[1], 6, 5),
+                rect_span_z::<false>(&pair[0], &pair[1], 6, 5),
                 None,
                 "rect ({x}, {y}, {w}, {h})"
             );
@@ -3529,7 +3498,7 @@ mod tests {
         let red = [255, 0, 0, 255];
         let blue = [0, 0, 255, 255];
         let clear = [0, 255, 0, 255];
-        // One triangle, then a rectangle pair at the very end.
+        // One triangle, then a rectangle pair at the end.
         let mut batch = Batch::default();
         batch
             .triangle([
