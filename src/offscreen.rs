@@ -1701,13 +1701,22 @@ fn covered_weights(
     px: f64,
     py: f64,
 ) -> Option<[f64; 3]> {
+    // Sequential checks skip the remaining edge products for the
+    // outside pixels that dominate bounding-box scans. The positive
+    // form keeps NaN weights outside, as the combined test did.
     let w0 = edge(*v1, *v2, px, py);
+    if !(w0 > 0. || (w0 == 0. && top_left[0])) {
+        return None;
+    }
     let w1 = edge(*v2, *v0, px, py);
+    if !(w1 > 0. || (w1 == 0. && top_left[1])) {
+        return None;
+    }
     let w2 = edge(*v0, *v1, px, py);
-    let inside = (w0 > 0. || (w0 == 0. && top_left[0]))
-        && (w1 > 0. || (w1 == 0. && top_left[1]))
-        && (w2 > 0. || (w2 == 0. && top_left[2]));
-    inside.then_some([w0, w1, w2])
+    if !(w2 > 0. || (w2 == 0. && top_left[2])) {
+        return None;
+    }
+    Some([w0, w1, w2])
 }
 
 /// Geometry of a rect pair: six vertices on the four corners of
