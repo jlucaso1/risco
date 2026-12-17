@@ -589,43 +589,41 @@ impl<const N: usize> super::Gpu<'_, N> {
         // alpha uploads one byte per texel. Device padding varies.
         // A device without linear sampled R8 transfer destinations
         // takes the expanded RGBA fallback for this upload only.
-        if self
+        let (format, components, source, bytes_per_texel) = if self
             .textures
             .format_supported(&self.ctx, vk::FORMAT_R8_UNORM)
         {
-            let components = vk::ComponentMapping {
-                r: vk::COMPONENT_SWIZZLE_ONE,
-                g: vk::COMPONENT_SWIZZLE_ONE,
-                b: vk::COMPONENT_SWIZZLE_ONE,
-                a: vk::COMPONENT_SWIZZLE_R,
-            };
-            let slot = self.textures.create_slot(
-                &self.ctx,
-                SlotSpec {
-                    width,
-                    height,
-                    image_id: 0,
-                    revision: 0,
-                    format: vk::FORMAT_R8_UNORM,
-                    components,
+            (
+                vk::FORMAT_R8_UNORM,
+                vk::ComponentMapping {
+                    r: vk::COMPONENT_SWIZZLE_ONE,
+                    g: vk::COMPONENT_SWIZZLE_ONE,
+                    b: vk::COMPONENT_SWIZZLE_ONE,
+                    a: vk::COMPONENT_SWIZZLE_R,
                 },
-            )?;
-            self.upload_and_install(slot, reuse, coverage.pixels(), width, 1)
+                std::borrow::Cow::Borrowed(coverage.pixels()),
+                1,
+            )
         } else {
-            let slot = self.textures.create_slot(
-                &self.ctx,
-                SlotSpec {
-                    width,
-                    height,
-                    image_id: 0,
-                    revision: 0,
-                    format: vk::FORMAT_R8G8B8A8_UNORM,
-                    components: vk::ComponentMapping::default(),
-                },
-            )?;
-            let rgba = crate::vector_font::coverage_to_rgba(coverage.pixels())?;
-            self.upload_and_install(slot, reuse, &rgba, width, 4)
-        }
+            (
+                vk::FORMAT_R8G8B8A8_UNORM,
+                vk::ComponentMapping::default(),
+                std::borrow::Cow::Owned(crate::vector_font::coverage_to_rgba(coverage.pixels())?),
+                4,
+            )
+        };
+        let slot = self.textures.create_slot(
+            &self.ctx,
+            SlotSpec {
+                width,
+                height,
+                image_id: 0,
+                revision: 0,
+                format,
+                components,
+            },
+        )?;
+        self.upload_and_install(slot, reuse, &source, width, bytes_per_texel)
     }
 
     pub(crate) fn update_texture(&mut self, texture: Texture, image: &Image) -> DrawResult {
