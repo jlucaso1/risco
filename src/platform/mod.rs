@@ -1298,13 +1298,21 @@ pub fn with_window_options<const N: usize, T>(
     })
 }
 
+fn should_present(control: Control, presented_once: bool) -> bool {
+    match control {
+        Control::Skip => !presented_once,
+        Control::Exit => false,
+        Control::Animate | Control::Wait => true,
+    }
+}
+
 /// Open a window and drive it from a paint callback until the callback
 /// returns [`Control::Exit`], the window closes, or a call fails.
 ///
 /// Each redraw resets the scene, keeping retained geometry, and calls
-/// `paint` with the frame state. Unless `paint` returns `Exit`, the scene
-/// is presented after the callback returns. `Exit` stops the loop without
-/// presenting that call's scene. [`Control::Animate`] also requests
+/// `paint` with the frame state. Unless `paint` returns `Exit` or `Skip`,
+/// the scene is presented after the callback returns. `Exit` stops the
+/// loop without presenting that call's scene. [`Control::Animate`] also requests
 /// one more redraw before presentation, for continuous animation.
 /// [`Control::Wait`] requests nothing, so the window rests until
 /// input, a configuration change or an external redraw.
@@ -1316,14 +1324,6 @@ pub fn with_window_options<const N: usize, T>(
 /// Escape as ordinary input. Title and size are checked before
 /// connecting. See [`Window::wait`] and the `Error` variants for the
 /// failures that opening can return.
-fn should_present(control: Control, presented_once: bool) -> bool {
-    match control {
-        Control::Skip => !presented_once,
-        Control::Exit => false,
-        Control::Animate | Control::Wait => true,
-    }
-}
-
 pub fn run(
     title: &CStr,
     size: [u16; 2],
