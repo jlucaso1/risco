@@ -278,13 +278,15 @@ fn scale_benchmark() {
     );
     // The budget rows are the upload rows gated by tools/budgets.json.
     // Keep the row set and the budget file in sync.
-    const BUDGET_ROWS: [(&str, Pattern, usize); 9] = [
+    const BUDGET_ROWS: [(&str, Pattern, usize); 11] = [
         ("equal", Pattern::Idle, 64),
         ("equal", Pattern::Idle, 1024),
         ("equal", Pattern::Moving, 64),
         ("equal", Pattern::Moving, 1024),
         ("objects", Pattern::Moving, 8192),
+        ("equal", Pattern::Distant2, 64),
         ("equal", Pattern::Distant3, 64),
+        ("equal", Pattern::Clustered3, 1024),
         ("equal", Pattern::ThreeRects, 1),
         ("equal", Pattern::ThreeRects, 64),
         ("equal", Pattern::ThreeRects, 1024),

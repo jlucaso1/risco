@@ -1,6 +1,6 @@
 # Vulkan scale benchmark
 
-This benchmark asks where the two-range retained upload history in `src/platform/vulkan/frame.rs` stops paying off as object counts grow. It is an ignored test in the private `frame::scale` submodule, and it also checks an environment switch before doing any work. Normal test runs and the ignored GPU checks skip it. It needs no display and no GPU.
+This benchmark asks where the three-range retained upload history in `src/platform/vulkan/frame.rs` stops paying off as object counts grow. It is an ignored test in the private `frame::scale` submodule, and it also checks an environment switch before doing any work. Normal test runs and the ignored GPU checks skip it. It needs no display and no GPU.
 
 ## Run
 
@@ -49,9 +49,9 @@ The harness drives one `Upload` slot per batch per image directly. It does not b
 
 ## Reading the results
 
-The three fixed edits cover 288 bytes. With a single batch, the third edit evicts history and the next image needs all 786,432 bytes. With two or more batches in this sweep, no batch receives more than two distinct ranges. Each image needs only 288 bytes. Compare those rows with `idle` at the same batch count to see how much time goes into walking slots.
+The three fixed edits cover 288 bytes. The journal retains three ranges, so even with a single batch the next image needs only those 288 bytes. A fourth distinct range evicts the oldest, and images older than the floor fall back to a full upload. With two or more batches in this sweep, no batch receives more than two distinct ranges. Each image needs only 288 bytes. Compare those rows with `idle` at the same batch count to see how much time goes into walking slots.
 
-In `distant3`, every batch gets three edits, so splitting the scene cannot save any copies. More layers can also increase draw count. Run the `sparse_grid` GPU test for a separate check of the pixels, recorded draws and bytes written to mapped buffers.
+In `distant3`, every batch gets three edits in three distant ranges. The journal retains all three, so each image copies 144 bytes per batch instead of the whole batch, and splitting the scene cannot save any copies. More layers can also increase draw count. Run the `sparse_grid` GPU test for a separate check of the pixels, recorded draws and bytes written to mapped buffers.
 
 The `sparse_grid` GPU test shows the same split on real Vulkan uploads. With 16,384 rectangles and three edits per frame, a reused image uploads 1,572,864 bytes with one layer and 288 bytes with two layers or 64 layers. Those GPU counts are mapped-buffer writes counted by the test checks, separate from the simulated heap copies above. Zero new recordings on a reused image does not mean no GPU draws. The recorded commands still draw. Only the recording step is skipped.
 

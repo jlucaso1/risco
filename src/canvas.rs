@@ -1125,9 +1125,9 @@ mod tests {
         assert_eq!(batch.upload.edits()[0], 0..6);
         batch.set_color(second, [9; 4])?;
         batch.set_color(third, [9; 4])?;
-        // Three contiguous ranges collapse into one span, so the floor
-        // stays and an image holding only the first edit copies the span.
-        assert_eq!(batch.upload.edits(), [0..18, 0..0]);
+        // Three ranges stay individual in the journal, so the floor
+        // stays and an image holding only the first edit copies each span.
+        assert_eq!(batch.upload.edits(), [12..18, 6..12, 0..6]);
         assert_eq!(floor(&batch), v0);
         Ok(())
     }

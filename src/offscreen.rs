@@ -3400,6 +3400,54 @@ mod tests {
     }
 
     #[test]
+    fn rect_span_culls_pairs_outside_every_edge() {
+        // Fully outside pairs return an empty span on every edge, so
+        // draw_batch skips both triangles. A right edge at exactly
+        // 0.5 still covers no center, while 0.6 covers the first
+        // column. The cull runs before the depth checks, so a culled
+        // pair keeps the empty span even with nonzero depth.
+        let color = [200, 100, 50, 128];
+        for (x, y, w, h) in [
+            (-5., 1., 2., 2.),
+            (10., 1., 2., 2.),
+            (1., -5., 2., 2.),
+            (1., 10., 2., 2.),
+        ] {
+            let mut batch = Batch::default();
+            batch.rect(x, y, w, h, color).unwrap();
+            let pair = batch.vertices().as_chunks::<3>().0;
+            assert_eq!(
+                rect_span_z::<false>(&pair[0], &pair[1], 6, 5),
+                Some((0, 0, 0, 0, color)),
+                "rect ({x}, {y}, {w}, {h})"
+            );
+        }
+        let mut edge = Batch::default();
+        edge.rect(-1., 0., 1.5, 2., color).unwrap();
+        let pair = edge.vertices().as_chunks::<3>().0;
+        assert_eq!(
+            rect_span_z::<false>(&pair[0], &pair[1], 6, 5),
+            Some((0, 0, 0, 0, color))
+        );
+        let mut inside = Batch::default();
+        inside.rect(-1., 0., 1.6, 2., color).unwrap();
+        let pair = inside.vertices().as_chunks::<3>().0;
+        assert_eq!(
+            rect_span_z::<false>(&pair[0], &pair[1], 6, 5),
+            Some((0, 1, 0, 2, color))
+        );
+        let mut raised = Batch::default();
+        raised.rect(10., 1., 2., 2., color).unwrap();
+        let pair = raised.vertices().as_chunks::<3>().0;
+        let (mut first, second) = (pair[0], pair[1]);
+        first[0].position[2] = 0.5;
+        assert_eq!(
+            rect_span_z::<false>(&first, &second, 6, 5),
+            Some((0, 0, 0, 0, color))
+        );
+    }
+
+    #[test]
     fn off_pattern_pairs_keep_the_general_path() {
         let vertex = |x, y, z, color| Vertex::new([x, y, z], color);
         let red = [255, 0, 0, 255];
