@@ -1277,27 +1277,10 @@ impl Connection {
         self.state.set_logical(size);
     }
 
-    fn pending(&self) -> Event {
-        let s = &self.state;
-        if s.close.get() {
-            #[cfg(feature = "wake")]
-            s.wake.close();
-            return Event::Close;
-        }
-        #[cfg(feature = "input")]
-        s.sync_input_dirty();
-        // An outstanding frame callback keeps the throttle in both feature builds.
-        // Queued input sets dirty like a configure, so it waits for that
-        // callback instead of forcing a redraw.
-        if !s.callback.get().is_null() || !(s.space.get() || s.dirty.get()) {
-            return Event::Idle;
-        }
-        s.dirty.set(false);
-        Event::Redraw {
-            size: self.size(),
-            space_pressed: s.space.replace(false),
-        }
-    }
+    // An outstanding frame callback keeps the throttle in both feature builds.
+    // Queued input sets dirty like a configure, so it waits for that
+    // callback instead of forcing a redraw.
+    pending_method!(|s: &State| !s.callback.get().is_null() || !(s.space.get() || s.dirty.get()));
 
     pub fn wait(&self) -> DrawResult<Event> {
         loop {

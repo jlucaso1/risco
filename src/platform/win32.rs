@@ -841,30 +841,12 @@ impl Connection {
         self.state.logical.set(size);
     }
 
-    fn pending(&self) -> Event {
-        let s = &self.state;
-        if s.close.get() {
-            #[cfg(feature = "wake")]
-            s.wake.close();
-            return Event::Close;
-        }
-        #[cfg(feature = "input")]
-        s.sync_input_dirty();
-        // A minimized or zero-sized window never reports a redraw.
-        // The dirty flag survives, so restoring the size redraws at once.
-        let size = self.state.pixels.get();
-        if size[0] <= 0 || size[1] <= 0 {
-            return Event::Idle;
-        }
-        if s.frame_pending.get() || !(s.space.get() || s.dirty.get()) {
-            return Event::Idle;
-        }
-        s.dirty.set(false);
-        Event::Redraw {
-            size: self.size(),
-            space_pressed: s.space.replace(false),
-        }
-    }
+    // A minimized or zero-sized window never reports a redraw.
+    // The dirty flag survives, so restoring the size redraws at once.
+    pending_method!(|s: &State| {
+        let size = s.pixels.get();
+        size[0] <= 0 || size[1] <= 0 || s.frame_pending.get() || !(s.space.get() || s.dirty.get())
+    });
 
     /// Dispatch at most `limit` queued messages without blocking.
     /// The timed wait bounds each consultation this way, so a flood

@@ -463,11 +463,8 @@ fn opaque_world_draws_skip_blending() -> DrawResult {
         // frames of the same composition may record nothing.
         let mut recorded = 0;
         for _ in 0..8 {
-            let (pixels, opaque) = render_layers(
-                window,
-                renderer,
-                [Layer::Flat(&background), Layer::World(&world), Layer::Empty],
-            )?;
+            let layers = [Layer::Flat(&background), Layer::World(&world), Layer::Empty];
+            let (pixels, opaque) = render_layers(window, renderer, layers)?;
             recorded += opaque;
             assert!(
                 pixels[center].abs_diff(0) <= 1,
@@ -486,11 +483,8 @@ fn opaque_world_draws_skip_blending() -> DrawResult {
             vertex.color = [0, 200, 0, 128];
         }
         for _ in 0..8 {
-            let (pixels, opaque) = render_layers(
-                window,
-                renderer,
-                [Layer::Flat(&background), Layer::World(&world), Layer::Empty],
-            )?;
+            let layers = [Layer::Flat(&background), Layer::World(&world), Layer::Empty];
+            let (pixels, opaque) = render_layers(window, renderer, layers)?;
             assert_eq!(opaque, 0);
             assert!(pixels[center + 1] < 150, "translucent world did not blend");
             assert!(
@@ -503,11 +497,8 @@ fn opaque_world_draws_skip_blending() -> DrawResult {
         world.triangle(triangle([0, 200, 0, 255]))?;
         world.triangle(triangle([0, 0, 200, 254]))?;
         world.retain();
-        let (_, opaque) = render_layers(
-            window,
-            renderer,
-            [Layer::Flat(&background), Layer::World(&world), Layer::Empty],
-        )?;
+        let layers = [Layer::Flat(&background), Layer::World(&world), Layer::Empty];
+        let (_, opaque) = render_layers(window, renderer, layers)?;
         assert_eq!(opaque, 0);
         // Flat layers keep blending even when fully opaque.
         let (_, opaque) = render_layers(
@@ -1057,21 +1048,6 @@ pub(super) fn pixels_close_rgb(a: &[u8], b: &[u8]) -> bool {
         })
 }
 
-pub(super) fn assert_matches_cpu<const N: usize>(
-    window: &Connection,
-    gpu_pixels: &[u8],
-    scene: &crate::Composition<'_, N>,
-    rgb_tolerance: u8,
-    alpha_tolerance: u8,
-) -> DrawResult {
-    let [w, h] = window.size();
-    let mut cpu = crate::Offscreen::new(w as u32, h as u32)?;
-    cpu.draw_composition(scene)?;
-    assert_eq!(gpu_pixels.len(), cpu.pixels().len());
-    assert_readback_matches(gpu_pixels, cpu.pixels(), w, rgb_tolerance, alpha_tolerance);
-    Ok(())
-}
-
 /// Compare GPU readback bytes against expected premultiplied bytes.
 /// GPU rows start at the bottom. RGB and alpha carry separate
 /// tolerances because A2 swapchain formats quantize alpha to two
@@ -1155,7 +1131,11 @@ fn offscreen_matches_gpu_flat_rendering() -> DrawResult {
         // premultiplied bytes as the CPU target. A2 swapchain formats
         // quantize alpha to two bits, so only that channel loosens.
         let alpha_tolerance = if gpu.two_bit_alpha() { 43 } else { 1 };
-        assert_matches_cpu(window, &gpu_pixels, &composition, 1, alpha_tolerance)?;
+        let [w, h] = window.size();
+        let mut cpu = crate::Offscreen::new(w as u32, h as u32)?;
+        cpu.draw_composition(&composition)?;
+        assert_eq!(gpu_pixels.len(), cpu.pixels().len());
+        assert_readback_matches(&gpu_pixels, cpu.pixels(), w, 1, alpha_tolerance);
         Ok(())
     })
 }

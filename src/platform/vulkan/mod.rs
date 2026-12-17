@@ -1,3 +1,21 @@
+// Seven device-owned types repeat one guard: a null device means
+// construction never finished, so nothing exists to destroy. The
+// macro generates the drop method with that guard around the body
+// written at each site. The receiver token travels with the body so
+// both keep one hygiene context.
+macro_rules! drop_on_device {
+    ($self_:tt, $device:ident, { $($body:tt)* }) => {
+        fn drop(&mut $self_) {
+            if $self_.$device.0.is_null() {
+                return;
+            }
+            unsafe {
+                $($body)*
+            }
+        }
+    };
+}
+
 mod device;
 #[cfg(test)]
 mod evidence;
@@ -471,18 +489,13 @@ impl<const N: usize> Chain<N> {
 }
 
 impl<const N: usize> Drop for Chain<N> {
-    fn drop(&mut self) {
-        if self.device.0.is_null() {
-            return;
-        }
-        unsafe {
-            vk::device_wait_idle(self.device);
-            vk::destroy_command_pool(self.device, self.pool, null());
-            self.frames.clear();
-            vk::destroy_semaphore(self.device, self.spare, null());
-            vk::destroy_swapchain(self.device, self.swapchain, null());
-        }
-    }
+    drop_on_device!(self, device, {
+        vk::device_wait_idle(self.device);
+        vk::destroy_command_pool(self.device, self.pool, null());
+        self.frames.clear();
+        vk::destroy_semaphore(self.device, self.spare, null());
+        vk::destroy_swapchain(self.device, self.swapchain, null());
+    });
 }
 
 #[cfg(test)]
