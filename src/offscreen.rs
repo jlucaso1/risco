@@ -421,6 +421,7 @@ impl Target<'_> {
         }
     }
 
+    #[inline]
     fn fill_rect_span(&mut self, x_start: u32, x_end: u32, y_start: u32, y_end: u32, color: Color) {
         if x_start >= x_end || y_start >= y_end {
             return;
