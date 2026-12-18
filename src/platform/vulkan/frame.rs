@@ -339,23 +339,8 @@ fn backdrop_covers<const N: usize>(
             }
             continue;
         }
-        match scene.layers[i] {
-            Layer::Empty | Layer::Flat(_) | Layer::World(_) => {
-                if !opaque[i] {
-                    return false;
-                }
-            }
-            #[cfg(feature = "mesh3d")]
-            Layer::WorldView(_, _) | Layer::IndexedWorld(..) => {
-                if !opaque[i] {
-                    return false;
-                }
-            }
-            #[cfg(feature = "textures")]
-            Layer::TexturedFlat(_) | Layer::TexturedWorld(_) => return false,
-            #[cfg(all(feature = "textures", feature = "mesh3d"))]
-            Layer::TexturedWorldView(_, _) => return false,
-            Layer::Backdrop(_) => unreachable!(),
+        if !opaque[i] {
+            return false;
         }
     }
     false
