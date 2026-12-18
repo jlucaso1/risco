@@ -927,9 +927,11 @@ impl Target<'_> {
         let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
         for y in y_start..y_end {
             let py = f64::from(y) + 0.5;
+            let mut px = f64::from(span.x_start) + 0.5;
             for x in span.x_start..span.x_end {
-                let px = f64::from(x) + 0.5;
-                let Some(weights) = covered_weights(v0, v1, v2, &span.top_left, px, py) else {
+                let covered = covered_weights(v0, v1, v2, &span.top_left, px, py);
+                px += 1.0;
+                let Some(weights) = covered else {
                     continue;
                 };
                 let index = y as usize * self.stride + x as usize * 4;
