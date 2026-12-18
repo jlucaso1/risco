@@ -745,12 +745,12 @@ impl Target<'_> {
             return;
         }
         let (p0, p1, p2) = (tri[0].position, tri[1].position, tri[2].position);
-        let min_x = p0[0].min(p1[0]).min(p2[0]);
-        let min_y = p0[1].min(p1[1]).min(p2[1]);
-        let min_z = p0[2].min(p1[2]).min(p2[2]);
-        let max_x = p0[0].max(p1[0]).max(p2[0]);
-        let max_y = p0[1].max(p1[1]).max(p2[1]);
-        let max_z = p0[2].max(p1[2]).max(p2[2]);
+        let min_x = min_f32(p0[0], min_f32(p1[0], p2[0]));
+        let min_y = min_f32(p0[1], min_f32(p1[1], p2[1]));
+        let min_z = min_f32(p0[2], min_f32(p1[2], p2[2]));
+        let max_x = max_f32(p0[0], max_f32(p1[0], p2[0]));
+        let max_y = max_f32(p0[1], max_f32(p1[1], p2[1]));
+        let max_z = max_f32(p0[2], max_f32(p1[2], p2[2]));
         if max_z < -1. || min_z > 1. {
             return;
         }
@@ -1378,6 +1378,20 @@ const BYTE_TO_F64: [f64; 256] = {
 #[inline]
 fn byte_to_f64(byte: u8) -> f64 {
     BYTE_TO_F64[byte as usize]
+}
+
+/// Min and max for operands already known finite, where the
+/// `f32::min`/`max` NaN handling cannot trigger. The sign of a zero
+/// result can differ from `f32::min`/`max`; every call site here
+/// only compares or casts the result, where zero sign is invisible.
+#[inline]
+fn min_f32(a: f32, b: f32) -> f32 {
+    if b < a { b } else { a }
+}
+
+#[inline]
+fn max_f32(a: f32, b: f32) -> f32 {
+    if b > a { b } else { a }
 }
 
 #[inline]
