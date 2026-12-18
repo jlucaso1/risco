@@ -71,7 +71,7 @@ pub struct Hud {
 impl Hud {
     pub fn new() -> DrawResult<Self> {
         let mut dynamic = Batch::default();
-        dynamic.reserve_triangles(360)?;
+        dynamic.reserve_triangles(420)?;
         Ok(Self {
             panel: Batch::default(),
             dynamic,
