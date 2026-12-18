@@ -543,11 +543,16 @@ impl Target<'_> {
                 for channel in 0..3 {
                     let value = base[channel] + t * slope[channel];
                     let shifted = value + 0.5;
-                    let frac = shifted - (shifted as u32) as f64;
-                    if frac < 1e-6 || frac > 1.0 - 1e-6 {
+                    let byte = shifted as u8;
+                    // Distance to the nearest integer through the
+                    // 2^52 rounding trick: shifted is in [0.5, 255.5]
+                    // here, where the add rounds to integer at ulp 1.
+                    // Near an integer means near a half-byte boundary.
+                    let rounded = shifted + 4503599627370496.0 - 4503599627370496.0;
+                    if (shifted - rounded).abs() < 1e-6 {
                         hit = true;
                     }
-                    color[channel] = shifted as u8;
+                    color[channel] = byte;
                 }
                 t += inv_span;
                 if hit {
@@ -614,11 +619,12 @@ impl Target<'_> {
             for channel in 0..3 {
                 let value = (from[channel] + t * (to[channel] - from[channel])) * 255.;
                 let shifted = value + 0.5;
-                let frac = shifted - (shifted as u32) as f64;
-                if frac < 1e-6 || frac > 1.0 - 1e-6 {
+                let byte = shifted as u8;
+                let rounded = shifted + 4503599627370496.0 - 4503599627370496.0;
+                if (shifted - rounded).abs() < 1e-6 {
                     row_ambiguous = true;
                 }
-                color[channel] = shifted as u8;
+                color[channel] = byte;
             }
             if row_ambiguous {
                 if ambiguous_count == ambiguous.len() {
@@ -739,16 +745,25 @@ impl Target<'_> {
         };
         // Z clipping stays within the original bounds. Strict comparisons
         // keep centers on a top-left edge eligible for coverage.
-        if !tri.iter().all(|v| v.position.iter().all(|c| c.is_finite())) {
+        let (p0, p1, p2) = (tri[0].position, tri[1].position, tri[2].position);
+        if !(p0[0].is_finite()
+            && p0[1].is_finite()
+            && p0[2].is_finite()
+            && p1[0].is_finite()
+            && p1[1].is_finite()
+            && p1[2].is_finite()
+            && p2[0].is_finite()
+            && p2[1].is_finite()
+            && p2[2].is_finite())
+        {
             return;
         }
-        let (p0, p1, p2) = (tri[0].position, tri[1].position, tri[2].position);
-        let min_x = p0[0].min(p1[0]).min(p2[0]);
-        let min_y = p0[1].min(p1[1]).min(p2[1]);
-        let min_z = p0[2].min(p1[2]).min(p2[2]);
-        let max_x = p0[0].max(p1[0]).max(p2[0]);
-        let max_y = p0[1].max(p1[1]).max(p2[1]);
-        let max_z = p0[2].max(p1[2]).max(p2[2]);
+        let min_x = min_f32(p0[0], min_f32(p1[0], p2[0]));
+        let min_y = min_f32(p0[1], min_f32(p1[1], p2[1]));
+        let min_z = min_f32(p0[2], min_f32(p1[2], p2[2]));
+        let max_x = max_f32(p0[0], max_f32(p1[0], p2[0]));
+        let max_y = max_f32(p0[1], max_f32(p1[1], p2[1]));
+        let max_z = max_f32(p0[2], max_f32(p1[2], p2[2]));
         if max_z < -1. || min_z > 1. {
             return;
         }
@@ -759,16 +774,16 @@ impl Target<'_> {
         {
             return;
         }
-        let mut nodes = [Node::default(); 3];
-        for (node, vertex) in nodes.iter_mut().zip(tri.iter()) {
+        let make_node = |vertex: &Vertex| {
             let [x, y, z] = vertex.position;
-            *node = Node {
+            Node {
                 x: f64::from(x),
                 y: f64::from(y),
                 z: f64::from(z),
                 color: vertex.color.map(|c| f32::from(c) / 255.),
-            };
-        }
+            }
+        };
+        let nodes = [make_node(&tri[0]), make_node(&tri[1]), make_node(&tri[2])];
         // The common case keeps every Z in range and rasterizes in
         // place. Only a triangle that crosses a plane pays for clipping,
         // and only against the planes it crosses. A clipped
@@ -840,7 +855,7 @@ impl Target<'_> {
         // byte from every half step. The recovered byte must also
         // reproduce the stored f32 color exactly, which excludes
         // colors interpolated during clipping.
-        let uniform_color = uniform_color(&[*v0, *v1, *v2], uniform, area, span_prod);
+        let uniform_color = uniform_color(tri, uniform, area, span_prod);
         // Stepping keeps byte-identical output only under this guard.
         // Rows at least two pixels wide repay the per-row direct
         // initialization at each row start: narrow gradient strips
@@ -912,9 +927,11 @@ impl Target<'_> {
         let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
         for y in y_start..y_end {
             let py = f64::from(y) + 0.5;
+            let mut px = f64::from(span.x_start) + 0.5;
             for x in span.x_start..span.x_end {
-                let px = f64::from(x) + 0.5;
-                let Some(weights) = covered_weights(v0, v1, v2, &span.top_left, px, py) else {
+                let covered = covered_weights(v0, v1, v2, &span.top_left, px, py);
+                px += 1.0;
+                let Some(weights) = covered else {
                     continue;
                 };
                 let index = y as usize * self.stride + x as usize * 4;
@@ -1376,6 +1393,20 @@ const BYTE_TO_F64: [f64; 256] = {
 #[inline]
 fn byte_to_f64(byte: u8) -> f64 {
     BYTE_TO_F64[byte as usize]
+}
+
+/// Min and max for operands already known finite, where the
+/// `f32::min`/`max` NaN handling cannot trigger. The sign of a zero
+/// result can differ from `f32::min`/`max`; every call site here
+/// only compares or casts the result, where zero sign is invisible.
+#[inline]
+fn min_f32(a: f32, b: f32) -> f32 {
+    if b < a { b } else { a }
+}
+
+#[inline]
+fn max_f32(a: f32, b: f32) -> f32 {
+    if b > a { b } else { a }
 }
 
 #[inline]
