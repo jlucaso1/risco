@@ -1,0 +1,41 @@
+name: Install Forge
+description: >-
+  Install the pinned Forge release (which also installs the exact
+  toolchain its backend needs) and, on Linux, apt packages in
+  parallel with it. Setup, not checks, is most of a warm run's
+  wall time, so the two downloads run side by side.
+
+inputs:
+  apt-packages:
+    description: Space-separated apt packages for Linux. Empty installs Forge only.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Install Forge and native libraries (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        apt_pid=
+        if [ -n "${{ inputs.apt-packages }}" ]; then
+          sudo apt-get update &&
+            sudo apt-get install -y --no-install-recommends ${{ inputs.apt-packages }} &
+          apt_pid=$!
+        fi
+        curl --proto '=https' --tlsv1.2 -fsSL \
+          "https://raw.githubusercontent.com/0xtlt/forge/$FORGE_VERSION/install.sh" |
+          sh -s -- --version "$FORGE_VERSION" &
+        forge_pid=$!
+        status=0
+        if [ -n "$apt_pid" ]; then wait "$apt_pid" || status=1; fi
+        wait "$forge_pid" || status=1
+        echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+        exit "$status"
+    - name: Install Forge (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        & ([scriptblock]::Create((irm "https://raw.githubusercontent.com/0xtlt/forge/$env:FORGE_VERSION/install.ps1"))) -Version $env:FORGE_VERSION
+        Add-Content $env:GITHUB_PATH "$HOME\.forge\bin"
