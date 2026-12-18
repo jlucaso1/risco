@@ -745,10 +745,19 @@ impl Target<'_> {
         };
         // Z clipping stays within the original bounds. Strict comparisons
         // keep centers on a top-left edge eligible for coverage.
-        if !tri.iter().all(|v| v.position.iter().all(|c| c.is_finite())) {
+        let (p0, p1, p2) = (tri[0].position, tri[1].position, tri[2].position);
+        if !(p0[0].is_finite()
+            && p0[1].is_finite()
+            && p0[2].is_finite()
+            && p1[0].is_finite()
+            && p1[1].is_finite()
+            && p1[2].is_finite()
+            && p2[0].is_finite()
+            && p2[1].is_finite()
+            && p2[2].is_finite())
+        {
             return;
         }
-        let (p0, p1, p2) = (tri[0].position, tri[1].position, tri[2].position);
         let min_x = min_f32(p0[0], min_f32(p1[0], p2[0]));
         let min_y = min_f32(p0[1], min_f32(p1[1], p2[1]));
         let min_z = min_f32(p0[2], min_f32(p1[2], p2[2]));
@@ -765,16 +774,16 @@ impl Target<'_> {
         {
             return;
         }
-        let mut nodes = [Node::default(); 3];
-        for (node, vertex) in nodes.iter_mut().zip(tri.iter()) {
+        let make_node = |vertex: &Vertex| {
             let [x, y, z] = vertex.position;
-            *node = Node {
+            Node {
                 x: f64::from(x),
                 y: f64::from(y),
                 z: f64::from(z),
                 color: vertex.color.map(|c| f32::from(c) / 255.),
-            };
-        }
+            }
+        };
+        let nodes = [make_node(&tri[0]), make_node(&tri[1]), make_node(&tri[2])];
         // The common case keeps every Z in range and rasterizes in
         // place. Only a triangle that crosses a plane pays for clipping,
         // and only against the planes it crosses. A clipped
