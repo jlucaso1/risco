@@ -1877,21 +1877,6 @@ macro_rules! rect_pair_geometry {
     }};
 }
 
-fn two_distinct(values: [f32; 6]) -> Option<(f32, f32)> {
-    let mut seen = [values[0], values[0]];
-    let mut count = 1usize;
-    for &v in &values[1..] {
-        if v != seen[0] && (count < 2 || v != seen[1]) {
-            if count == 2 {
-                return None;
-            }
-            seen[count] = v;
-            count += 1;
-        }
-    }
-    (count == 2).then(|| (seen[0].min(seen[1]), seen[0].max(seen[1])))
-}
-
 /// Corner classification for a non-canonical rect pair: edges
 /// plus corner colors in top-left, top-right, bottom-left,
 /// bottom-right order, when the six vertices are the corners of
@@ -1919,8 +1904,10 @@ fn rect_corners(
         second[1].position[1],
         second[2].position[1],
     ];
-    let (left, right) = two_distinct(xs)?;
-    let (top, bottom) = two_distinct(ys)?;
+    let left = xs.iter().copied().fold(xs[0], f32::min);
+    let right = xs.iter().copied().fold(xs[0], f32::max);
+    let top = ys.iter().copied().fold(ys[0], f32::min);
+    let bottom = ys.iter().copied().fold(ys[0], f32::max);
     if !(left < right && top < bottom) {
         return None;
     }
