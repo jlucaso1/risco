@@ -908,7 +908,115 @@ impl Target<'_> {
     }
 
     #[inline]
+    #[allow(unreachable_code)]
     fn scan_rows(&mut self, span: &Span, y_start: u32, y_end: u32) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            // SSE2 pair loop. Safety: SSE2 is part of the x86_64
+            // baseline target; every intrinsic works on by-value
+            // vectors with all lanes initialized (no pointers).
+            // Broadcasts hoist per triangle; lane extraction
+            // happens only for gradient blends.
+            use core::arch::x86_64::*;
+            let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
+            macro_rules! store_pixel {
+                ($x:expr, $y:expr, $weights:expr) => {{
+                    let index = $y as usize * self.stride + $x as usize * 4;
+                    if let Some(color) = span.uniform {
+                        self.pixels[index..index + 4].copy_from_slice(&color);
+                    } else if let Some(fg) = span.uniform_color {
+                        self.blend_uniform_color_at(index, fg);
+                    } else {
+                        self.blend_gradient_at(index, $weights, span.area, [v0, v1, v2]);
+                    }
+                }};
+            }
+            let dx0 = _mm_set1_pd(v2.x - v1.x);
+            let dy0 = _mm_set1_pd(v2.y - v1.y);
+            let ax0 = _mm_set1_pd(v1.x);
+            let ay0 = _mm_set1_pd(v1.y);
+            let dx1 = _mm_set1_pd(v0.x - v2.x);
+            let dy1 = _mm_set1_pd(v0.y - v2.y);
+            let ax1 = _mm_set1_pd(v2.x);
+            let ay1 = _mm_set1_pd(v2.y);
+            let dx2 = _mm_set1_pd(v1.x - v0.x);
+            let dy2 = _mm_set1_pd(v1.y - v0.y);
+            let ax2 = _mm_set1_pd(v0.x);
+            let ay2 = _mm_set1_pd(v0.y);
+            let tl0 = _mm_set1_pd(if span.top_left[0] { -1.0 } else { 0.0 });
+            let tl1 = _mm_set1_pd(if span.top_left[1] { -1.0 } else { 0.0 });
+            let tl2 = _mm_set1_pd(if span.top_left[2] { -1.0 } else { 0.0 });
+            let zero = _mm_setzero_pd();
+            let two = _mm_set1_pd(2.0);
+            let mut py = f64::from(y_start) + 0.5;
+            for y in y_start..y_end {
+                let pyv = _mm_set1_pd(py);
+                let t0 = _mm_mul_pd(dx0, _mm_sub_pd(pyv, ay0));
+                let t1 = _mm_mul_pd(dx1, _mm_sub_pd(pyv, ay1));
+                let t2 = _mm_mul_pd(dx2, _mm_sub_pd(pyv, ay2));
+                let mut pxv =
+                    _mm_set_pd(f64::from(span.x_start) + 1.5, f64::from(span.x_start) + 0.5);
+                let mut x = span.x_start;
+                while x + 1 < span.x_end {
+                    let w0 = _mm_sub_pd(t0, _mm_mul_pd(dy0, _mm_sub_pd(pxv, ax0)));
+                    let w1 = _mm_sub_pd(t1, _mm_mul_pd(dy1, _mm_sub_pd(pxv, ax1)));
+                    let w2 = _mm_sub_pd(t2, _mm_mul_pd(dy2, _mm_sub_pd(pxv, ax2)));
+                    let inside = _mm_and_pd(
+                        _mm_and_pd(
+                            _mm_or_pd(
+                                _mm_cmpgt_pd(w0, zero),
+                                _mm_and_pd(_mm_cmpeq_pd(w0, zero), tl0),
+                            ),
+                            _mm_or_pd(
+                                _mm_cmpgt_pd(w1, zero),
+                                _mm_and_pd(_mm_cmpeq_pd(w1, zero), tl1),
+                            ),
+                        ),
+                        _mm_or_pd(
+                            _mm_cmpgt_pd(w2, zero),
+                            _mm_and_pd(_mm_cmpeq_pd(w2, zero), tl2),
+                        ),
+                    );
+                    let bits = _mm_movemask_pd(inside);
+                    if bits & 1 != 0 {
+                        if span.uniform.is_some() || span.uniform_color.is_some() {
+                            store_pixel!(x, y, [0.0, 0.0, 0.0]);
+                        } else {
+                            store_pixel!(
+                                x,
+                                y,
+                                [_mm_cvtsd_f64(w0), _mm_cvtsd_f64(w1), _mm_cvtsd_f64(w2)]
+                            );
+                        }
+                    }
+                    if bits & 2 != 0 {
+                        if span.uniform.is_some() || span.uniform_color.is_some() {
+                            store_pixel!(x + 1, y, [0.0, 0.0, 0.0]);
+                        } else {
+                            store_pixel!(
+                                x + 1,
+                                y,
+                                [
+                                    _mm_cvtsd_f64(_mm_unpackhi_pd(w0, w0)),
+                                    _mm_cvtsd_f64(_mm_unpackhi_pd(w1, w1)),
+                                    _mm_cvtsd_f64(_mm_unpackhi_pd(w2, w2))
+                                ]
+                            );
+                        }
+                    }
+                    pxv = _mm_add_pd(pxv, two);
+                    x += 2;
+                }
+                if x < span.x_end
+                    && let Some(weights) =
+                        covered_weights(v0, v1, v2, &span.top_left, _mm_cvtsd_f64(pxv), py)
+                {
+                    store_pixel!(x, y, weights);
+                }
+                py += 1.0;
+            }
+            return;
+        }
         let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
         let mut py = f64::from(y_start) + 0.5;
         for y in y_start..y_end {
