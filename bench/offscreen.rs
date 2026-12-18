@@ -154,74 +154,70 @@ fn workload(base: &str, direct: bool) -> DrawResult<Draw> {
         Ok(Draw::Rects(deck(base)))
     } else {
         match base {
-            "gradient" => gradient_batch().map(Draw::Batch),
-            "gradient-y" => gradient_y_batch().map(Draw::Batch),
+            "gradient" | "gradient-y" => gradient_batch(base == "gradient").map(Draw::Batch),
             "circles" => circles_batch().map(Draw::Batch),
             _ => batch_from_rects(&deck(base)).map(Draw::Batch),
         }
     }
 }
 
-/// Eight full-width bands, each a three-stop horizontal gradient
-/// drawn as two vertex-colored quads. Vertices follow the order
-/// `Batch::rect` emits so the rect-span path sees the same pairs.
-fn gradient_batch() -> DrawResult<Batch> {
-    const STOPS: [(Color, Color, Color); 8] = [
-        ([9, 16, 33, 255], [37, 168, 229, 255], [9, 16, 33, 255]),
-        ([38, 54, 78, 255], [255, 193, 109, 255], [38, 54, 78, 255]),
-        ([9, 16, 33, 255], [255, 134, 120, 255], [37, 168, 229, 255]),
-        ([255, 193, 109, 255], [38, 54, 78, 255], [9, 16, 33, 255]),
-        ([37, 168, 229, 255], [9, 16, 33, 255], [255, 134, 120, 255]),
-        ([9, 16, 33, 255], [38, 54, 78, 255], [255, 193, 109, 255]),
-        ([255, 134, 120, 255], [37, 168, 229, 255], [9, 16, 33, 255]),
-        ([38, 54, 78, 255], [9, 16, 33, 255], [255, 193, 109, 255]),
-    ];
-    let vertex = |x, y, color| Vertex::new([x, y, 0.], color);
-    let mut batch = Batch::default();
-    batch.reserve_triangles(32)?;
-    for (band, &(left, mid, right)) in STOPS.iter().enumerate() {
-        let y = (band * 65) as f32;
-        let bottom = y + 65.;
-        for (x0, x1, c0, c1) in [(0., 400., left, mid), (400., 800., mid, right)] {
-            let a = vertex(x0, y, c0);
-            let b = vertex(x1, y, c1);
-            let c = vertex(x1, bottom, c1);
-            let d = vertex(x0, bottom, c0);
-            batch.triangle([a, b, c])?;
-            batch.triangle([a, c, d])?;
-        }
-    }
-    Ok(batch)
-}
+const GRADIENT_STOPS: [(Color, Color, Color); 8] = [
+    ([9, 16, 33, 255], [37, 168, 229, 255], [9, 16, 33, 255]),
+    ([38, 54, 78, 255], [255, 193, 109, 255], [38, 54, 78, 255]),
+    ([9, 16, 33, 255], [255, 134, 120, 255], [37, 168, 229, 255]),
+    ([255, 193, 109, 255], [38, 54, 78, 255], [9, 16, 33, 255]),
+    ([37, 168, 229, 255], [9, 16, 33, 255], [255, 134, 120, 255]),
+    ([9, 16, 33, 255], [38, 54, 78, 255], [255, 193, 109, 255]),
+    ([255, 134, 120, 255], [37, 168, 229, 255], [9, 16, 33, 255]),
+    ([38, 54, 78, 255], [9, 16, 33, 255], [255, 193, 109, 255]),
+];
 
-/// Eight full-height stripes, each a three-stop vertical gradient
-/// drawn as two vertex-colored quads stacked along the stripe.
-/// Vertices follow the order `Batch::rect` emits so the rect-span
-/// path sees the same pairs.
-fn gradient_y_batch() -> DrawResult<Batch> {
-    const STOPS: [(Color, Color, Color); 8] = [
-        ([9, 16, 33, 255], [37, 168, 229, 255], [9, 16, 33, 255]),
-        ([38, 54, 78, 255], [255, 193, 109, 255], [38, 54, 78, 255]),
-        ([9, 16, 33, 255], [255, 134, 120, 255], [37, 168, 229, 255]),
-        ([255, 193, 109, 255], [38, 54, 78, 255], [9, 16, 33, 255]),
-        ([37, 168, 229, 255], [9, 16, 33, 255], [255, 134, 120, 255]),
-        ([9, 16, 33, 255], [38, 54, 78, 255], [255, 193, 109, 255]),
-        ([255, 134, 120, 255], [37, 168, 229, 255], [9, 16, 33, 255]),
-        ([38, 54, 78, 255], [9, 16, 33, 255], [255, 193, 109, 255]),
-    ];
-    let vertex = |x, y, color| Vertex::new([x, y, 0.], color);
+/// Eight three-stop gradient bands or stripes, each drawn as two
+/// vertex-colored quads. Vertices follow the order `Batch::rect`
+/// emits so the rect-span path sees the same pairs.
+fn gradient_batch(horizontal: bool) -> DrawResult<Batch> {
     let mut batch = Batch::default();
     batch.reserve_triangles(32)?;
-    for (stripe, &(top, mid, bottom)) in STOPS.iter().enumerate() {
-        let x0 = (stripe * 100) as f32;
-        let x1 = x0 + 100.;
-        for (y0, y1, c0, c1) in [(0., 260., top, mid), (260., 520., mid, bottom)] {
-            let a = vertex(x0, y0, c0);
-            let b = vertex(x1, y0, c0);
-            let c = vertex(x1, y1, c1);
-            let d = vertex(x0, y1, c1);
-            batch.triangle([a, b, c])?;
-            batch.triangle([a, c, d])?;
+    for (band, &(left, mid, right)) in GRADIENT_STOPS.iter().enumerate() {
+        let quads: [[(f32, f32, Color); 4]; 2] = if horizontal {
+            let y = (band * 65) as f32;
+            let bottom = y + 65.;
+            [
+                [
+                    (0., y, left),
+                    (400., y, mid),
+                    (400., bottom, mid),
+                    (0., bottom, left),
+                ],
+                [
+                    (400., y, mid),
+                    (800., y, right),
+                    (800., bottom, right),
+                    (400., bottom, mid),
+                ],
+            ]
+        } else {
+            let x0 = (band * 100) as f32;
+            let x1 = x0 + 100.;
+            [
+                [
+                    (x0, 0., left),
+                    (x1, 0., left),
+                    (x1, 260., mid),
+                    (x0, 260., mid),
+                ],
+                [
+                    (x0, 260., mid),
+                    (x1, 260., mid),
+                    (x1, 520., right),
+                    (x0, 520., right),
+                ],
+            ]
+        };
+        for quad in quads {
+            let v = quad.map(|(x, y, color)| Vertex::new([x, y, 0.], color));
+            batch.triangle([v[0], v[1], v[2]])?;
+            batch.triangle([v[0], v[2], v[3]])?;
         }
     }
     Ok(batch)
