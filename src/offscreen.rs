@@ -910,8 +910,8 @@ impl Target<'_> {
     #[inline]
     fn scan_rows(&mut self, span: &Span, y_start: u32, y_end: u32) {
         let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
+        let mut py = f64::from(y_start) + 0.5;
         for y in y_start..y_end {
-            let py = f64::from(y) + 0.5;
             let mut px = f64::from(span.x_start) + 0.5;
             for x in span.x_start..span.x_end {
                 let covered = covered_weights(v0, v1, v2, &span.top_left, px, py);
@@ -930,6 +930,7 @@ impl Target<'_> {
                 }
                 self.blend_gradient_at(index, weights, span.area, [v0, v1, v2]);
             }
+            py += 1.0;
         }
     }
 
