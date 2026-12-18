@@ -425,22 +425,8 @@ fn sin_cos64_soft(x: f64) -> (f64, f64) {
 }
 
 #[cfg(any(not(feature = "std"), test))]
-fn mul53_by_limbs(m: u64, limbs: &[u64; 4]) -> [u64; 5] {
-    let mut out = [0u64; 5];
-    let mut carry: u128 = 0;
-    for (i, limb) in limbs.iter().enumerate() {
-        let cur = u128::from(m) * u128::from(*limb) + carry;
-        out[i] = cur as u64;
-        carry = cur >> 64;
-    }
-    out[4] = carry as u64;
-    out
-}
-
-#[cfg(any(not(feature = "std"), test))]
-fn mul128_by_limbs(q: u128, limbs: &[u64; 4]) -> [u64; 7] {
+fn mul_limbs(words: &[u64], limbs: &[u64; 4]) -> [u64; 7] {
     let mut out = [0u64; 7];
-    let words = [q as u64, (q >> 64) as u64];
     for (j, word) in words.iter().enumerate() {
         let mut carry: u128 = 0;
         for (i, limb) in limbs.iter().enumerate() {
@@ -454,9 +440,9 @@ fn mul128_by_limbs(q: u128, limbs: &[u64; 4]) -> [u64; 7] {
 }
 
 #[cfg(any(not(feature = "std"), test))]
-fn add_half_then_shift(prod: &[u64; 5], shift: u32) -> u128 {
+fn add_half_then_shift(prod: &[u64; 7], shift: u32) -> u128 {
     let mut p = [0u64; 7];
-    p[..5].copy_from_slice(prod);
+    p.copy_from_slice(prod);
     let half = (shift - 1) as usize;
     let mut index = half / 64;
     let mut add = 1u64 << (half % 64);
@@ -558,7 +544,7 @@ fn limbs_to_f64(mag: &[u64; 7]) -> f64 {
 #[cfg(any(not(feature = "std"), test))]
 fn sin_cos_large(x: f64, exponent: i32) -> (f64, f64) {
     let m = (x.to_bits() & ((1u64 << 52) - 1)) | (1u64 << 52);
-    let product = mul53_by_limbs(m, &TWO_OVER_PI_256);
+    let product = mul_limbs(&[m], &TWO_OVER_PI_256);
     let shift = (307 - exponent) as u32;
     let mut count = add_half_then_shift(&product, shift);
 
@@ -571,7 +557,7 @@ fn sin_cos_large(x: f64, exponent: i32) -> (f64, f64) {
         scaled[word + 1] = m >> (64 - bits);
     }
 
-    let count_times_pi = mul128_by_limbs(count, &PIO2_256);
+    let count_times_pi = mul_limbs(&[count as u64, (count >> 64) as u64], &PIO2_256);
     let (mut mag, mut negative) = match cmp_limbs(&scaled, &count_times_pi) {
         core::cmp::Ordering::Less => (sub_limbs(&count_times_pi, &scaled), true),
         _ => (sub_limbs(&scaled, &count_times_pi), false),

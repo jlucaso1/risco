@@ -138,12 +138,6 @@ impl Transform3D {
         self.columns
     }
 
-    /// Column-major flat form, matching the layout of the projected
-    /// matrices Vulkan uploads.
-    pub fn to_array(&self) -> [f32; 16] {
-        core::array::from_fn(|i| self.columns[i / 4][i % 4])
-    }
-
     /// Reject any non-finite entry and any non-affine matrix with
     /// `InvalidGeometry`. Affine means the bottom row is exactly
     /// `(0, 0, 0, 1)`, so `w` stays one and the CPU expansion path

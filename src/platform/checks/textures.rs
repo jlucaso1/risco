@@ -124,25 +124,31 @@ fn textured_layer_orientation_alpha_and_update() -> DrawResult {
     })
 }
 
+fn green_quad<const N: usize>(gpu: &mut Gpu<'_, N>) -> DrawResult<crate::TexturedBatch> {
+    use crate::{Image, TexturedBatch, TexturedVertex};
+    let image = Image::new(1, 1, &[0, 255, 0, 255])?;
+    let texture = gpu.create_texture(&image)?;
+    let mut batch = TexturedBatch::default();
+    let corner = |x: f32, y: f32, uv: [f32; 2]| TexturedVertex::new([x, y, 0.], [255; 4], uv);
+    batch.quad(
+        texture,
+        [
+            corner(-2., -2., [0., 0.]),
+            corner(2., -2., [1., 0.]),
+            corner(2., 2., [1., 1.]),
+            corner(-2., 2., [0., 1.]),
+        ],
+    )?;
+    Ok(batch)
+}
+
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn textured_layer_projection_switch_with_same_counts() -> DrawResult {
-    use crate::{Image, Layer, TexturedBatch, TexturedVertex};
+    use crate::Layer;
     Connection::with_window(c"Risco texture projection test", [320, 240], |window| {
         let mut gpu = Gpu::open(window)?;
-        let image = Image::new(1, 1, &[0, 255, 0, 255])?;
-        let texture = gpu.create_texture(&image)?;
-        let mut batch = TexturedBatch::default();
-        let corner = |x: f32, y: f32, uv: [f32; 2]| TexturedVertex::new([x, y, 0.], [255; 4], uv);
-        batch.quad(
-            texture,
-            [
-                corner(-2., -2., [0., 0.]),
-                corner(2., -2., [1., 0.]),
-                corner(2., 2., [1., 1.]),
-                corner(-2., 2., [0., 1.]),
-            ],
-        )?;
+        let batch = green_quad(&mut gpu)?;
         let mut plan = comp(
             [0, 0, 0, 255],
             crate::Camera::default(),
@@ -172,22 +178,10 @@ fn textured_layer_projection_switch_with_same_counts() -> DrawResult {
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn textured_world_view_uses_its_own_view() -> DrawResult {
-    use crate::{Image, Layer, TexturedBatch, TexturedVertex, Transform3D};
+    use crate::{Layer, Transform3D};
     Connection::with_window(c"Risco textured view test", [320, 240], |window| {
         let mut gpu = Gpu::open(window)?;
-        let image = Image::new(1, 1, &[0, 255, 0, 255])?;
-        let texture = gpu.create_texture(&image)?;
-        let mut batch = TexturedBatch::default();
-        let corner = |x: f32, y: f32, uv: [f32; 2]| TexturedVertex::new([x, y, 0.], [255; 4], uv);
-        batch.quad(
-            texture,
-            [
-                corner(-2., -2., [0., 0.]),
-                corner(2., -2., [1., 0.]),
-                corner(2., 2., [1., 1.]),
-                corner(-2., 2., [0., 1.]),
-            ],
-        )?;
+        let batch = green_quad(&mut gpu)?;
         let view = Transform3D::look_at([0., 0., 6.], [0., 0., 0.], [0., 1., 0.])?;
         let mut plan = comp(
             [0, 0, 0, 255],

@@ -40,7 +40,7 @@ To check only the comparison logic against a measurements file, without building
 
 Instructions and sizes use paired budgets because absolute values depend on the machine architecture and the exact toolchain. The same job builds base and candidate, so the delta is the signal. Upload bytes and allocation counts are exact logic values, so their budgets are absolute. The allocation budget is zero today because every measured mode already runs at zero after warmup.
 
-Offscreen modes are `many`, `visible`, `tiny`, `mixed`, `resize`, `clipped`, `dots`, `gradient` and `circles`. Instruction counts cover `many`, `visible`, `clipped`, `dots`, `gradient` and `circles`, which are the modes whose cost matters. `mixed` is a correctness deck with hostile geometry, so it contributes hash and allocation rows only.
+Offscreen modes are `many`, `visible`, `tiny`, `mixed`, `resize`, `clipped`, `dots`, `gradient`, `circles` and `gradient-y`. Instruction counts cover `many`, `visible`, `clipped`, `dots`, `gradient`, `circles` and `gradient-y`, which are the modes whose cost matters. `mixed` is a correctness deck with hostile geometry, so it contributes hash and allocation rows only.
 
 Both sides build at one scratch path, sequentially, with a clean tree and `CARGO_INCREMENTAL=0` each time. Build path and leftover target state must not move a size or an instruction count. Upload rows come from the scale benchmark `budget` subset. A base older than that subset prints no rows, so the script falls back to the full sweep and filters the same rows from it.
 
@@ -50,7 +50,7 @@ The owner of `tools/budgets.json` is the Risco maintainers. Each field has a dif
 
 - Instructions and sizes. Raise `block_pct`, `attention_pct` or `min_delta` only with measurements from the failing pull request in the PR body. State the paired delta, what bought the cost, and why the cheaper design was rejected.
 - Allocations. Raise `max_calls` or `max_bytes` only when the new allocation is structural, and record which mode allocates and why warmup cannot absorb it.
-- Upload rows. The nine rows in the budget file must match `BUDGET_ROWS` in `src/platform/vulkan/frame/scale.rs`. Change both in the same PR, with the new byte counts derived from the journal logic, not only observed. The gate checks the candidate against these declared values. It does not also require the values to stay equal to the base, so a deliberate upload change with an updated budget passes on the budget alone.
+- Upload rows. The eleven rows in the budget file must match `BUDGET_ROWS` in `src/platform/vulkan/frame/scale.rs`. Change both in the same PR, with the new byte counts derived from the journal logic, not only observed. The gate checks the candidate against these declared values. It does not also require the values to stay equal to the base, so a deliberate upload change with an updated budget passes on the budget alone.
 - Pixel changes. A hash mismatch fails until `accepted_pixel_changes` carries one entry per affected mode with `fnv`, `cg_fnv` and a non-empty `reason`. Get the new hashes from a failing report. An entry without a reason never applies.
 
 A budget change merged without the matching justification in the PR body is a review failure, even when the check goes green. Tighten limits when the history shows room. A limit that flakes is a defect in the gate, and the fix is to widen that limit with evidence, never to retry until it passes.

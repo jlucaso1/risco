@@ -134,6 +134,7 @@ const DPI_PER_MONITOR_V2: isize = -4;
 const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
 
 #[repr(C)]
+#[derive(Default)]
 struct Rect {
     left: i32,
     top: i32,
@@ -843,6 +844,26 @@ fn ht_for(edge: ResizeEdge) -> usize {
     }
 }
 
+/// Move or resize the window to a rectangle's size.
+///
+/// # Safety
+/// `hwnd` must be this connection's live window on this thread.
+unsafe fn set_window_rect(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, rect: &Rect, flags: u32) {
+    // SAFETY: The caller contract covers the window. The size comes
+    // from the owned rect.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            after,
+            x,
+            y,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            flags,
+        );
+    }
+}
+
 /// Outer window size for one logical client size under the
 /// window's current style. `WM_GETMINMAXINFO` track sizes are
 /// outer sizes, while stored bounds are logical client sizes.
@@ -998,13 +1019,12 @@ impl Connection {
             let ok = AdjustWindowRectExForDpi(&mut rect, style, 0, 0, dpi) != 0
                 || AdjustWindowRectEx(&mut rect, style, 0, 0) != 0;
             if ok {
-                SetWindowPos(
+                set_window_rect(
                     self.hwnd,
                     null_mut(),
                     0,
                     0,
-                    rect.right - rect.left,
-                    rect.bottom - rect.top,
+                    &rect,
                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
             }
@@ -1014,12 +1034,7 @@ impl Connection {
     }
 
     fn sync_client(&self) {
-        let mut rect = Rect {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
+        let mut rect = Rect::default();
         // SAFETY: rect is valid owned storage for GetClientRect.
         if unsafe { GetClientRect(self.hwnd, &mut rect) } != 0 {
             let pixels = [rect.right - rect.left, rect.bottom - rect.top];
@@ -1064,13 +1079,12 @@ impl Connection {
         // SAFETY: This connection owns the window on this thread.
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWL_STYLE, style as isize);
-            SetWindowPos(
+            set_window_rect(
                 self.hwnd,
                 null_mut(),
                 0,
                 0,
-                0,
-                0,
+                &Rect::default(),
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
         }
@@ -1088,12 +1102,7 @@ impl Connection {
         // SAFETY: This connection owns the window on this thread.
         unsafe {
             if enabled {
-                let mut rect = Rect {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                };
+                let mut rect = Rect::default();
                 // Save the restore rectangle and the show state.
                 // A maximized window reports the monitor rectangle
                 // from GetWindowRect, which cannot restore its
@@ -1129,13 +1138,12 @@ impl Connection {
                 if !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0 {
                     let area = info.rc_monitor;
                     SetWindowLongPtrW(self.hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as isize);
-                    SetWindowPos(
+                    set_window_rect(
                         self.hwnd,
                         (-1isize) as Hwnd,
                         area.left,
                         area.top,
-                        area.right - area.left,
-                        area.bottom - area.top,
+                        &area,
                         SWP_FRAMECHANGED | SWP_SHOWWINDOW,
                     );
                 }
@@ -1169,13 +1177,12 @@ impl Connection {
                 // insert-after and keep the fullscreen topmost
                 // state alive.
                 if from_placement && SetWindowPlacement(self.hwnd, &placement) != 0 {
-                    SetWindowPos(
+                    set_window_rect(
                         self.hwnd,
                         (-2isize) as Hwnd,
                         0,
                         0,
-                        0,
-                        0,
+                        &Rect::default(),
                         SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
                     );
                 } else {
@@ -1842,13 +1849,12 @@ unsafe extern "system" fn window_proc(
                     state.dpi.set(dpi);
                 }
                 let suggested = &*(l_param as *const Rect);
-                SetWindowPos(
+                set_window_rect(
                     hwnd,
                     null_mut(),
                     suggested.left,
                     suggested.top,
-                    suggested.right - suggested.left,
-                    suggested.bottom - suggested.top,
+                    suggested,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 state.dirty.set(true);

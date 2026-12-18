@@ -14,7 +14,7 @@ grep -E '^(sweep|equal,|objects,)' target/scale-output.txt > target/scale.csv
 
 Without `RISCO_SCALE_BENCH=1` the test returns at once and prints nothing, so the usual `--lib -- --ignored` GPU pass does not run it. The sweeps are fixed constants in the test. Every upload, the initial seed writes included, is checked against a full copy of its batch outside the timed windows, on the same live buffers that the timed cycles write. There is no separate replay.
 
-With `RISCO_SCALE_BENCH=budget` the test runs only the nine rows gated by [tools/budgets.json](../tools/budgets.json), which `tools/budget-check.sh` measures on both sides of a pull request. The byte columns in those rows are exact. Keep the row list in the test and the budget file in sync.
+With `RISCO_SCALE_BENCH=budget` the test runs only the eleven rows gated by [tools/budgets.json](../tools/budgets.json), which `tools/budget-check.sh` measures on both sides of a pull request. The byte columns in those rows are exact. Keep the row list in the test and the budget file in sync.
 
 ```sh
 mkdir -p target

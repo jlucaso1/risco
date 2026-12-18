@@ -196,7 +196,7 @@ fn scene_signature(mesh: &Mesh, bases: &[Base], config: &Config) -> u64 {
         profile::fnv1a_update(&mut hash, &(frame as u64).to_le_bytes());
         update_instances(&mut scratch, bases, frame);
         for transform in &scratch {
-            for value in transform.to_array() {
+            for value in transform.columns().iter().flatten() {
                 profile::fnv1a_update(&mut hash, &value.to_bits().to_le_bytes());
             }
         }
@@ -510,14 +510,14 @@ mod tests {
                 instances
                     .iter()
                     .zip(&repeat)
-                    .all(|(a, b)| a.to_array() == b.to_array())
+                    .all(|(a, b)| a.columns() == b.columns())
             );
             update_instances(&mut repeat, &bases, 124);
             assert!(
                 instances
                     .iter()
                     .zip(&repeat)
-                    .any(|(a, b)| a.to_array() != b.to_array())
+                    .any(|(a, b)| a.columns() != b.columns())
             );
         }
     }

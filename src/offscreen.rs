@@ -424,7 +424,13 @@ impl Target<'_> {
                             }
                             0 => {}
                             _alpha => {
-                                self.fill_rect_span_alpha(x_start, x_end, y_start, y_end, color);
+                                for row in y_start..y_end {
+                                    let start = row as usize * self.stride + x_start as usize * 4;
+                                    let end = start + (x_end - x_start) as usize * 4;
+                                    for pixel in self.pixels[start..end].as_chunks_mut::<4>().0 {
+                                        blend_over_stored(pixel, color);
+                                    }
+                                }
                             }
                         }
                         consumed = true;
@@ -435,14 +441,11 @@ impl Target<'_> {
                         self.height,
                         IGNORE_Z,
                     ) {
-                        if !self.fill_gradient_rect_span(
+                        self.fill_gradient_rect_span(
                             gradient,
                             &triangles[index],
                             &triangles[index + 1],
-                        ) {
-                            self.draw_triangle_z::<IGNORE_Z>(&triangles[index]);
-                            self.draw_triangle_z::<IGNORE_Z>(&triangles[index + 1]);
-                        }
+                        );
                         consumed = true;
                     }
                 } else {
@@ -458,23 +461,6 @@ impl Target<'_> {
         }
         if index < triangles.len() {
             self.draw_triangle_z::<IGNORE_Z>(&triangles[index]);
-        }
-    }
-
-    fn fill_rect_span_alpha(
-        &mut self,
-        x_start: u32,
-        x_end: u32,
-        y_start: u32,
-        y_end: u32,
-        color: Color,
-    ) {
-        for row in y_start..y_end {
-            let start = row as usize * self.stride + x_start as usize * 4;
-            let end = start + (x_end - x_start) as usize * 4;
-            for pixel in self.pixels[start..end].as_chunks_mut::<4>().0 {
-                blend_over_stored(pixel, color);
-            }
         }
     }
 
@@ -498,9 +484,10 @@ impl Target<'_> {
         gradient: GradientRect,
         first: &[Vertex; 3],
         second: &[Vertex; 3],
-    ) -> bool {
+    ) {
         if gradient.8 {
-            return self.fill_gradient_columns(gradient, first, second);
+            self.fill_gradient_rows(gradient, first, second);
+            return;
         }
         let (x_start, x_end, y_start, y_end, left, right, left_color, right_color, _) = gradient;
         let from: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(left_color[i]) / 255.));
@@ -588,7 +575,6 @@ impl Target<'_> {
             }
             block_start = block_end;
         }
-        true
     }
 
     /// Fill an opaque vertical gradient rect one row at a time.
@@ -599,12 +585,12 @@ impl Target<'_> {
     /// land on either side of the boundary, so the row keeps its
     /// original destination pixels here and is blended by the
     /// general arithmetic in `fix_gradient_rows` instead.
-    fn fill_gradient_columns(
+    fn fill_gradient_rows(
         &mut self,
         gradient: GradientRect,
         first: &[Vertex; 3],
         second: &[Vertex; 3],
-    ) -> bool {
+    ) {
         let (x_start, x_end, y_start, y_end, top, bottom, top_color, bottom_color, _) = gradient;
         let from: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(top_color[i]) / 255.));
         let to: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(bottom_color[i]) / 255.));
@@ -647,7 +633,6 @@ impl Target<'_> {
         if ambiguous_count > 0 {
             self.fix_gradient_rows(&ambiguous[..ambiguous_count], x_start, x_end, first, second);
         }
-        true
     }
 
     /// Blend one pixel through the general path arithmetic over
@@ -1950,28 +1935,6 @@ fn rect_corners(
         second[1].position[1],
         second[2].position[1],
     ];
-    let mut seen_x = [xs[0], xs[0]];
-    let mut nx = 1usize;
-    for &v in &xs[1..] {
-        if v != seen_x[0] && (nx < 2 || v != seen_x[1]) {
-            if nx == 2 {
-                return None;
-            }
-            seen_x[nx] = v;
-            nx += 1;
-        }
-    }
-    let mut seen_y = [ys[0], ys[0]];
-    let mut ny = 1usize;
-    for &v in &ys[1..] {
-        if v != seen_y[0] && (ny < 2 || v != seen_y[1]) {
-            if ny == 2 {
-                return None;
-            }
-            seen_y[ny] = v;
-            ny += 1;
-        }
-    }
     let left = xs.iter().copied().fold(xs[0], f32::min);
     let right = xs.iter().copied().fold(xs[0], f32::max);
     let top = ys.iter().copied().fold(ys[0], f32::min);

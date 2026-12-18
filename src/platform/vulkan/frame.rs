@@ -339,23 +339,8 @@ fn backdrop_covers<const N: usize>(
             }
             continue;
         }
-        match scene.layers[i] {
-            Layer::Empty | Layer::Flat(_) | Layer::World(_) => {
-                if !opaque[i] {
-                    return false;
-                }
-            }
-            #[cfg(feature = "mesh3d")]
-            Layer::WorldView(_, _) | Layer::IndexedWorld(..) => {
-                if !opaque[i] {
-                    return false;
-                }
-            }
-            #[cfg(feature = "textures")]
-            Layer::TexturedFlat(_) | Layer::TexturedWorld(_) => return false,
-            #[cfg(all(feature = "textures", feature = "mesh3d"))]
-            Layer::TexturedWorldView(_, _) => return false,
-            Layer::Backdrop(_) => unreachable!(),
+        if !opaque[i] {
+            return false;
         }
     }
     false
@@ -483,6 +468,25 @@ impl Binder {
             self.bound = Some(Cached::Custom(pipeline));
         }
         self.push(layout, matrix);
+    }
+
+    // Dispatch one non-indexed layer through its explicit view when
+    // it has one, and through the space matrix otherwise.
+    fn bind_layer(
+        &mut self,
+        pipeline: vk::Pipeline,
+        layout: vk::PipelineLayout,
+        space: Space,
+        buffer: vk::Buffer,
+        _layer: &crate::Layer<'_>,
+        _size: [i32; 2],
+    ) {
+        #[cfg(feature = "mesh3d")]
+        if let Some((view, _)) = _layer.explicit_view() {
+            self.custom(pipeline, layout, &pipeline::projected(_size, view), buffer);
+            return;
+        }
+        self.plain(pipeline, layout, space, buffer);
     }
 
     #[cfg(feature = "mesh3d")]
@@ -1358,32 +1362,13 @@ impl<const N: usize> Frame<N> {
                     } else {
                         pipes.tex_flat
                     };
-                    #[cfg(feature = "mesh3d")]
-                    let custom = scene.layers[i]
-                        .explicit_view()
-                        .map(|(view, _)| pipeline::projected(size, view));
-                    #[cfg(feature = "mesh3d")]
-                    if let Some(matrix) = &custom {
-                        binder.custom(
-                            pipeline,
-                            pipes.tex_layout,
-                            matrix,
-                            self.buffers.tex_upload.handle,
-                        );
-                    } else {
-                        binder.plain(
-                            pipeline,
-                            pipes.tex_layout,
-                            key.space[i],
-                            self.buffers.tex_upload.handle,
-                        );
-                    }
-                    #[cfg(not(feature = "mesh3d"))]
-                    binder.plain(
+                    binder.bind_layer(
                         pipeline,
                         pipes.tex_layout,
                         key.space[i],
                         self.buffers.tex_upload.handle,
+                        &scene.layers[i],
+                        size,
                     );
                     for chunk in &batch.chunks {
                         let slot = textures.slot(chunk.texture)?;
@@ -1476,27 +1461,13 @@ impl<const N: usize> Frame<N> {
                 (Space::World, true) => pipes.world_opaque,
                 (Space::World, false) => pipes.world,
             };
-            #[cfg(feature = "mesh3d")]
-            let custom = scene.layers[i]
-                .explicit_view()
-                .map(|(view, _)| pipeline::projected(size, view));
-            #[cfg(feature = "mesh3d")]
-            if let Some(matrix) = &custom {
-                binder.custom(pipeline, pipes.layout, matrix, self.buffers.upload.handle);
-            } else {
-                binder.plain(
-                    pipeline,
-                    pipes.layout,
-                    key.space[i],
-                    self.buffers.upload.handle,
-                );
-            }
-            #[cfg(not(feature = "mesh3d"))]
-            binder.plain(
+            binder.bind_layer(
                 pipeline,
                 pipes.layout,
                 key.space[i],
                 self.buffers.upload.handle,
+                &scene.layers[i],
+                size,
             );
             #[cfg(test)]
             crate::platform::checks::draw(count as usize);
