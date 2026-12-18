@@ -61,6 +61,12 @@ fn diamond(b: &mut Batch, x: f32, y: f32, r: f32, c: Color) -> DrawResult {
     )
 }
 
+/// Triangles reserved for the dynamic HUD batch. Sized from the
+/// measured Playing peak of 1248 vertices (416 triangles) so the
+/// batch reaches its working capacity on the first frame instead
+/// of paying a pow2 growth step; larger frames grow as usual.
+const HUD_DYNAMIC_TRIANGLES: usize = 420;
+
 pub struct Hud {
     pub panel: Batch,
     pub dynamic: Batch,
@@ -71,7 +77,7 @@ pub struct Hud {
 impl Hud {
     pub fn new() -> DrawResult<Self> {
         let mut dynamic = Batch::default();
-        dynamic.reserve_triangles(360)?;
+        dynamic.reserve_triangles(HUD_DYNAMIC_TRIANGLES)?;
         Ok(Self {
             panel: Batch::default(),
             dynamic,
