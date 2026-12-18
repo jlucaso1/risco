@@ -814,10 +814,10 @@ impl Target<'_> {
         }
         let area = area.abs();
         let (v0, v1, v2) = (&tri[order[0]], &tri[order[1]], &tri[order[2]]);
-        let min_x = v0.x.min(v1.x).min(v2.x);
-        let max_x = v0.x.max(v1.x).max(v2.x);
-        let min_y = v0.y.min(v1.y).min(v2.y);
-        let max_y = v0.y.max(v1.y).max(v2.y);
+        let min_x = min_f64(min_f64(v0.x, v1.x), v2.x);
+        let max_x = max_f64(max_f64(v0.x, v1.x), v2.x);
+        let min_y = min_f64(min_f64(v0.y, v1.y), v2.y);
+        let max_y = max_f64(max_f64(v0.y, v1.y), v2.y);
         let x_start = clamp_floor_u32(min_x, self.width);
         let x_end = clamp_ceil_u32(max_x, self.width);
         let y_start = clamp_floor_u32(min_y, self.height);
@@ -1392,6 +1392,21 @@ fn min_f32(a: f32, b: f32) -> f32 {
 
 #[inline]
 fn max_f32(a: f32, b: f32) -> f32 {
+    if b > a { b } else { a }
+}
+
+/// Rasterize bounds over node coordinates, which are finite on
+/// every path here: inputs pass the finite check in
+/// `draw_triangle_z`, and clipped crossings mix endpoints with a
+/// factor in `[0, 1]`. Zero-sign differences from `f64::min`/`max`
+/// are invisible to the clamp casts that consume the bounds.
+#[inline]
+fn min_f64(a: f64, b: f64) -> f64 {
+    if b < a { b } else { a }
+}
+
+#[inline]
+fn max_f64(a: f64, b: f64) -> f64 {
     if b > a { b } else { a }
 }
 
