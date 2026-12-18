@@ -19,7 +19,7 @@ while IFS=$'\t' read -r example features; do
         --target "$target" --no-default-features --features "$features" --example "$example" \
         -Zbuild-std=std,panic_unwind,panic_abort \
         -Zbuild-std-features=backtrace,panic-unwind,backtrace-trace-only \
-        --config 'profile.release.package."*".opt-level="z"' \
+        --config 'profile.release.package."*".opt-level=3' \
         --config profile.release.strip=false --config profile.release.debug=1 \
         -- -C link-arg=-Wl,--exclude-libs,ALL
 
