@@ -544,8 +544,12 @@ impl Target<'_> {
                     let value = base[channel] + t * slope[channel];
                     let shifted = value + 0.5;
                     let byte = shifted as u8;
-                    let frac = shifted - f64::from(byte);
-                    if frac < 1e-6 || frac > 1.0 - 1e-6 {
+                    // Distance to the nearest integer through the
+                    // 2^52 rounding trick: shifted is in [0.5, 255.5]
+                    // here, where the add rounds to integer at ulp 1.
+                    // Near an integer means near a half-byte boundary.
+                    let rounded = shifted + 4503599627370496.0 - 4503599627370496.0;
+                    if (shifted - rounded).abs() < 1e-6 {
                         hit = true;
                     }
                     color[channel] = byte;
@@ -616,8 +620,8 @@ impl Target<'_> {
                 let value = (from[channel] + t * (to[channel] - from[channel])) * 255.;
                 let shifted = value + 0.5;
                 let byte = shifted as u8;
-                let frac = shifted - f64::from(byte);
-                if frac < 1e-6 || frac > 1.0 - 1e-6 {
+                let rounded = shifted + 4503599627370496.0 - 4503599627370496.0;
+                if (shifted - rounded).abs() < 1e-6 {
                     row_ambiguous = true;
                 }
                 color[channel] = byte;
