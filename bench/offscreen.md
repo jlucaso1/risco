@@ -28,6 +28,9 @@ Wrap `perf` itself with `taskset` so the counters report 100.00 percent running 
 | `clipped-direct` | The same rectangles as `clipped`, drawn with `fill_rgb_rect`. Its hash matches `clipped`. |
 | `dots` | 1,024 two by two squares drawn as a triangle batch. |
 | `dots-direct` | The same squares as `dots`, drawn with `fill_rgb_rect`. Its hash matches `dots`. |
+| `gradient` | Eight full-width bands, each a three-stop horizontal gradient drawn as two vertex-colored quads. |
+| `circles` | A 32 by 32 grid of radius 6 circles, each a 24-segment fan in one opaque color. |
+| `gradient-y` | Eight full-height stripes, each a three-stop vertical gradient drawn as two vertex-colored quads. |
 
 Direct pairs draw the same rectangles in the same order into the same size target after the same clear. Storage differs between the paths. The batch side holds packed vertices for every rectangle. The direct side holds one compact integer rectangle per call in caller owned storage, and this benchmark prepares that storage before warmup. Neither side counts geometry construction in the timed loop.
 
