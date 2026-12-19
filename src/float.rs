@@ -150,6 +150,7 @@ impl Float for f64 {
 #[cfg(any(not(feature = "std"), test))]
 macro_rules! soft_rounding {
     ($float:ty, $int:ty, $limit:expr, $floor:ident, $ceil:ident, $round:ident) => {
+        #[inline(never)]
         fn $floor(x: $float) -> $float {
             if !x.is_finite() || x == 0. || x.abs() >= $limit {
                 return x;
@@ -161,6 +162,7 @@ macro_rules! soft_rounding {
                 truncated
             }
         }
+        #[inline(never)]
         fn $ceil(x: $float) -> $float {
             if !x.is_finite() || x == 0. || x.abs() >= $limit {
                 return x;
@@ -174,6 +176,7 @@ macro_rules! soft_rounding {
                 truncated
             }
         }
+        #[inline(never)]
         fn $round(x: $float) -> $float {
             if !x.is_finite() || x == 0. || x.abs() >= $limit {
                 return x;
