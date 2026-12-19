@@ -146,8 +146,9 @@ jobs:
   # History on main only. This job never builds candidate code, so it
   # is the one job allowed a write token. It appends the measured
   # merge to the history record, regenerates the trend table and the
-  # README badge data, and opens one issue if cumulative drift past
-  # the recorded first entry exceeds the drift limits.
+  # README badge data, and syncs one bot-owned issue with cumulative
+  # drift past the recorded first entry. The issue closes when every
+  # metric is back within the drift limits and reopens on new drift.
   budget-history:
     name: Budget history
     needs: budgets
@@ -218,16 +219,14 @@ jobs:
           set -e
           echo "exit=$code" >> "$GITHUB_OUTPUT"
           cat drift.md >> "$GITHUB_STEP_SUMMARY"
-      - name: Alert on drift
-        if: steps.drift.outputs.exit == '1'
+      - name: Sync budget drift issue
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          title="Budget drift detected"
-          number=$(gh issue list --search "\"$title\" in:title" \
-            --state open --json number --jq '.[0].number // empty')
-          if [[ -n $number ]]; then
-            gh issue comment "$number" --body-file drift.md
-          else
-            gh issue create --title "$title" --body-file drift.md
-          fi
+          # Exit 0 is in limits and 1 is drift. Any other code fails
+          # the drift check itself, so it must never close the issue.
+          case "${{ steps.drift.outputs.exit }}" in
+            0) ./tools/budget-drift-issue.sh ok drift.md bench/budget-history.jsonl ;;
+            1) ./tools/budget-drift-issue.sh exceeded drift.md bench/budget-history.jsonl ;;
+            *) echo "unexpected drift exit code: ${{ steps.drift.outputs.exit }}" >&2; exit 1 ;;
+          esac
