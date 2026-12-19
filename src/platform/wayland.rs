@@ -1234,6 +1234,55 @@ unsafe fn bind_pending_output(s: &State, registry: Ptr, idx: usize) {
     }
 }
 
+#[cfg(feature = "input")]
+#[inline(never)]
+unsafe fn seat_global_removed(s: &State, name: u32) {
+    unsafe {
+        if s.seat_name.get() == 0 || name != s.seat_name.get() {
+            return;
+        }
+        s.seat_name.set(0);
+        s.input.borrow_mut().lose_pointer();
+        s.input.borrow_mut().lose_keyboard();
+        for slot in [&s.text_input, &s.cursor_device] {
+            let proxy = slot.replace(null_mut());
+            if !proxy.is_null() {
+                wl_proxy_destroy(proxy);
+            }
+        }
+        for slot in [&s.keyboard, &s.pointer, &s.seat] {
+            let proxy = slot.replace(null_mut());
+            if !proxy.is_null() {
+                wl_proxy_destroy(proxy);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "input")]
+#[inline(never)]
+unsafe fn registry_input_bound(
+    s: &State,
+    seat: bool,
+    text_input_manager: bool,
+    cursor_manager: bool,
+    bind_version: u32,
+) {
+    unsafe {
+        if !(seat || text_input_manager || cursor_manager) {
+            return;
+        }
+        // The seat, text input manager and cursor manager can arrive
+        // in any order. Creating after each relevant bind covers the
+        // last arrival without binding anything twice.
+        if text_input_manager {
+            s.text_input_version.set(bind_version);
+        }
+        maybe_create_text_input(s);
+        maybe_create_cursor_device(s);
+    }
+}
+
 // SAFETY: Every dispatcher belongs to this connection on the calling thread.
 // The shared State outlives the proxies. Opcodes and argument layouts follow
 // the bound interface versions, checked against the installed headers.
@@ -1330,23 +1379,7 @@ unsafe extern "C" fn event(
                 // global_remove. Losing the seat global ends pointer and
                 // keyboard focus here, before any later event can arrive.
                 #[cfg(feature = "input")]
-                if s.seat_name.get() != 0 && (*args).uint == s.seat_name.get() {
-                    s.seat_name.set(0);
-                    s.input.borrow_mut().lose_pointer();
-                    s.input.borrow_mut().lose_keyboard();
-                    for slot in [&s.text_input, &s.cursor_device] {
-                        let proxy = slot.replace(null_mut());
-                        if !proxy.is_null() {
-                            wl_proxy_destroy(proxy);
-                        }
-                    }
-                    for slot in [&s.keyboard, &s.pointer, &s.seat] {
-                        let proxy = slot.replace(null_mut());
-                        if !proxy.is_null() {
-                            wl_proxy_destroy(proxy);
-                        }
-                    }
-                }
+                seat_global_removed(s, (*args).uint);
                 let (proxy, factor) = s.remove_output((*args).uint);
                 if let Some(proxy) = proxy {
                     let version = wl_proxy_get_version(proxy);
@@ -1434,17 +1467,13 @@ unsafe extern "C" fn event(
                     let proxy = bind_global(object, api, bind_version, (*args).uint);
                     s.watch(slot, proxy);
                     #[cfg(feature = "input")]
-                    if is_seat || is_text_input_manager || is_cursor_manager {
-                        // The seat, text input manager and cursor
-                        // manager can arrive in any order. Creating
-                        // after each relevant bind covers the last
-                        // arrival without binding anything twice.
-                        if is_text_input_manager {
-                            s.text_input_version.set(bind_version);
-                        }
-                        maybe_create_text_input(s);
-                        maybe_create_cursor_device(s);
-                    }
+                    registry_input_bound(
+                        s,
+                        is_seat,
+                        is_text_input_manager,
+                        is_cursor_manager,
+                        bind_version,
+                    );
                 }
             }
         } else if object == s.wm.get() && op == 0 {
