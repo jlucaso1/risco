@@ -284,3 +284,17 @@ impl Hud {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::SUNWARD_GLYPHS;
+
+    #[test]
+    fn glyph_subset_pins_every_hud_character() {
+        // The subset selects shared-table entries by index. Pinning the
+        // characters here turns a reorder or insertion in that table
+        // into a test failure instead of silently wrong glyphs.
+        let chars: String = SUNWARD_GLYPHS.iter().map(|glyph| glyph.ch).collect();
+        assert_eq!(chars, " /0123456?ACDEGHIKLMNOPRSTUVWXYZ");
+    }
+}
