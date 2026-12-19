@@ -456,7 +456,6 @@ impl Batch {
         Ok(())
     }
 
-    #[inline]
     fn grow_for(&mut self, additional: usize) -> DrawResult {
         if self.vertex_limit != u32::MAX {
             self.check_vertex_limit(additional)?;
@@ -536,7 +535,6 @@ impl Batch {
         self.append(triangles.as_flattened())
     }
 
-    #[inline]
     fn append(&mut self, vertices: &[Vertex]) -> DrawResult {
         self.grow_for(vertices.len())?;
         self.vertices.extend_from_slice(vertices);
