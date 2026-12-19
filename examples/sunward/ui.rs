@@ -6,6 +6,16 @@ use risco::{Batch, BitmapFont, Color, DrawResult, Glyph, Point, Rect};
 
 include!("../shared/glyphs.rs");
 
+// Every character the HUD strings below draw, plus the '?' fallback,
+// in the shared table's ascending order. Sunward draws no lowercase,
+// digits past 6, or accented letters, so it pays only for these rows.
+static SUNWARD_GLYPHS: [Glyph<'static>; 32] = [
+    GLYPHS[0], GLYPHS[12], GLYPHS[13], GLYPHS[14], GLYPHS[15], GLYPHS[16], GLYPHS[17], GLYPHS[18],
+    GLYPHS[19], GLYPHS[26], GLYPHS[27], GLYPHS[29], GLYPHS[30], GLYPHS[31], GLYPHS[33], GLYPHS[34],
+    GLYPHS[35], GLYPHS[37], GLYPHS[38], GLYPHS[39], GLYPHS[40], GLYPHS[41], GLYPHS[42], GLYPHS[44],
+    GLYPHS[45], GLYPHS[46], GLYPHS[47], GLYPHS[48], GLYPHS[49], GLYPHS[50], GLYPHS[51], GLYPHS[52],
+];
+
 const INK: Color = [31, 28, 56, 255];
 const GLASS: Color = [34, 29, 57, 226];
 const WHITE: Color = [255, 246, 213, 255];
@@ -81,7 +91,7 @@ impl Hud {
         Ok(Self {
             panel: Batch::default(),
             dynamic,
-            font: BitmapFont::new(&GLYPHS, Some('?'))?,
+            font: BitmapFont::new(&SUNWARD_GLYPHS, Some('?'))?,
             key: None,
         })
     }
