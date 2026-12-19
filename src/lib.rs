@@ -673,7 +673,6 @@ impl Batch {
         }
     }
 
-    #[inline]
     /// Remove every vertex and invalidate marks and tracked rectangles from
     /// this batch. The storage stays allocated for reuse.
     pub fn clear(&mut self) {
