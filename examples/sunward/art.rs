@@ -325,17 +325,62 @@ fn model(make: impl FnOnce(&mut Batch) -> DrawResult) -> DrawResult<Mesh> {
     indexed(&b)
 }
 
+type VertexKey = ([u32; 3], Color);
+type SeenEntry = Option<(VertexKey, u32)>;
+
+fn key_hash(key: &VertexKey) -> u64 {
+    // FxHash-style mix over the position bits and color. Only the low
+    // bits select the slot, so the final xor folds the high bits in.
+    let mut hash = 0u64;
+    for word in key.0 {
+        hash = (hash.rotate_left(5) ^ u64::from(word)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    hash = (hash.rotate_left(5) ^ u64::from(u32::from_le_bytes(key.1)))
+        .wrapping_mul(0x517c_c1b7_2722_0a95);
+    hash ^ (hash >> 32)
+}
+
+fn grow_seen(seen: &mut Vec<SeenEntry>) {
+    let capacity = if seen.is_empty() { 64 } else { seen.len() * 2 };
+    let mut next: Vec<SeenEntry> = vec![None; capacity];
+    let mask = capacity - 1;
+    for entry in seen.iter().flatten() {
+        let mut slot = key_hash(&entry.0) as usize & mask;
+        while next[slot].is_some() {
+            slot = (slot + 1) & mask;
+        }
+        next[slot] = Some(*entry);
+    }
+    *seen = next;
+}
+
 fn indexed(b: &Batch) -> DrawResult<Mesh> {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
-    let mut seen = std::collections::BTreeMap::new();
+    // Open addressing over the unique vertices seen so far. Vertices
+    // and indices keep first-seen and input order, exactly as the
+    // sorted map did, without a tree node per vertex.
+    let mut seen: Vec<SeenEntry> = Vec::new();
     for &v in b.vertices() {
         let key = (v.position.map(f32::to_bits), v.color);
-        let index = seen.entry(key).or_insert_with(|| {
-            vertices.push(v);
-            (vertices.len() - 1) as u32
-        });
-        indices.push(*index);
+        if seen.is_empty() || (vertices.len() + 1) * 10 > seen.len() * 7 {
+            grow_seen(&mut seen);
+        }
+        let mask = seen.len() - 1;
+        let mut slot = key_hash(&key) as usize & mask;
+        let index = loop {
+            match seen[slot] {
+                Some((seen_key, found)) if seen_key == key => break found,
+                Some(_) => slot = (slot + 1) & mask,
+                None => {
+                    let found = vertices.len() as u32;
+                    vertices.push(v);
+                    seen[slot] = Some((key, found));
+                    break found;
+                }
+            }
+        };
+        indices.push(index);
     }
     Mesh::new(&vertices, &indices)
 }
@@ -621,6 +666,36 @@ mod tests {
             assert_eq!(rings.dirs[2 * i].0.to_bits(), a.cos().to_bits());
             assert_eq!(rings.dirs[2 * i].1.to_bits(), a.sin().to_bits());
         }
+    }
+
+    #[test]
+    fn indexed_keeps_first_seen_order_and_forces_rehash() -> DrawResult {
+        // Enough distinct corners to grow the table past its first
+        // capacity, plus repeats, so rehashing and probing both run.
+        let mut b = Batch::default();
+        for i in 0..200u32 {
+            let p = [i as f32, (i * 7 % 13) as f32, -(i as f32) * 0.5];
+            let c = [i as u8, 3, 5, 255];
+            tri(&mut b, [p, p, [9., 9., 9.]], c)?;
+            tri(&mut b, [[9., 9., 9.], p, p], c)?;
+        }
+        let mesh = indexed(&b)?;
+        let mut want_vertices: Vec<Vertex> = Vec::new();
+        let mut want_indices: Vec<u32> = Vec::new();
+        for &v in b.vertices() {
+            let found = want_vertices.iter().position(|seen| {
+                seen.position.map(f32::to_bits) == v.position.map(f32::to_bits)
+                    && seen.color == v.color
+            });
+            let index = found.unwrap_or_else(|| {
+                want_vertices.push(v);
+                want_vertices.len() - 1
+            });
+            want_indices.push(index as u32);
+        }
+        assert_eq!(mesh.vertices(), want_vertices.as_slice());
+        assert_eq!(mesh.indices(), want_indices.as_slice());
+        Ok(())
     }
 
     #[test]
