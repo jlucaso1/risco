@@ -873,7 +873,6 @@ impl Scene {
         self.overlay.canvas()
     }
 
-    #[inline]
     /// Borrow the batches as flat, world and flat layers in draw order.
     pub fn composition(&self) -> Composition<'_, 3> {
         Composition {
@@ -888,7 +887,6 @@ impl Scene {
     }
 
     /// Clear transient batches and keep the camera, clear color and retained geometry.
-    #[inline]
     pub fn reset(&mut self) {
         for layer in [&mut self.background, &mut self.world, &mut self.overlay] {
             if layer.retained.is_none() && layer.key.is_none() {
