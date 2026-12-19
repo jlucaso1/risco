@@ -9,7 +9,7 @@ src/platform/vulkan/mod.rs 10 0
 src/platform/vulkan/pipeline.rs 6 0
 src/platform/vulkan/readback.rs 2 1
 src/platform/vulkan/texture.rs 8 0
-src/platform/wayland.rs 88 17
+src/platform/wayland.rs 90 19
 src/platform/wayland/wake.rs 3 0
 src/platform/win32.rs 56 2
 src/vector_font/ft.rs 14 1
