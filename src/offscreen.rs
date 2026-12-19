@@ -214,7 +214,7 @@ impl Offscreen {
     /// [`Error::UnsupportedLayer`] without touching the target. The
     /// CPU path skips empty world layers.
     pub fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
-        self.target().draw_composition(scene)
+        self.target().draw_composition(&scene.layers, scene.clear)
     }
 }
 
@@ -343,7 +343,7 @@ impl<'a> SurfaceMut<'a> {
     /// A nonempty world or textured layer returns
     /// [`Error::UnsupportedLayer`] without touching the surface.
     pub fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
-        self.target.draw_composition(scene)
+        self.target.draw_composition(&scene.layers, scene.clear)
     }
 }
 
@@ -671,8 +671,8 @@ impl Target<'_> {
         }
     }
 
-    fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
-        for layer in &scene.layers {
+    fn draw_composition(&mut self, layers: &[Layer<'_>], clear: Color) -> DrawResult {
+        for layer in layers {
             #[cfg(feature = "mesh3d")]
             if let Some((_, nonempty)) = (*layer).explicit_view()
                 && nonempty
@@ -700,8 +700,8 @@ impl Target<'_> {
                 Layer::TexturedWorldView(..) => {}
             }
         }
-        self.clear(scene.clear);
-        for layer in &scene.layers {
+        self.clear(clear);
+        for layer in layers {
             match layer {
                 Layer::Flat(batch) => self.draw_batch_z::<false>(batch),
                 Layer::Backdrop(batch) => self.draw_batch_z::<true>(batch),
