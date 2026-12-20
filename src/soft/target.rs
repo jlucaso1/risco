@@ -544,6 +544,10 @@ impl Target<'_> {
         if y_lo >= y_hi {
             return;
         }
+        let step_q = plan.step_q();
+        let alpha_step_q = plan.alpha_step_q();
+        let blend = plan.blend();
+        let const_alpha_q = plan.const_alpha_q();
         // Narrow triangles: per-row span setup costs more than the
         // scalar scan over the bounding box, and the scalar path
         // is exact, so small triangles skip the kernel machinery.
@@ -624,17 +628,17 @@ impl Target<'_> {
                 let dx = i64::from(x) - resync_x;
                 let mut acc_block = [0i32; 4];
                 for c in 0..3 {
-                    let value = i64::from(acc[c]) + i64::from(plan.step_q()[c]) * dx;
+                    let value = i64::from(acc[c]) + i64::from(step_q[c]) * dx;
                     acc_block[c] = value.clamp(-(255 << 16), 2 * (255 << 16)) as i32;
                 }
-                let alpha_value = i64::from(alpha_acc) + i64::from(plan.alpha_step_q()) * dx;
+                let alpha_value = i64::from(alpha_acc) + i64::from(alpha_step_q) * dx;
                 let ctx = super::FlatCtx {
                     acc: acc_block,
-                    step: plan.step_q(),
+                    step: step_q,
                     alpha_acc: alpha_value.clamp(0, 1 << 24) as i32,
-                    alpha_step: plan.alpha_step_q(),
-                    blend: plan.blend(),
-                    const_alpha_q: plan.const_alpha_q(),
+                    alpha_step: alpha_step_q,
+                    blend,
+                    const_alpha_q,
                 };
                 let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
                 let mut saved = [0u8; 64];
@@ -1141,6 +1145,9 @@ impl Target<'_> {
                 ys.iter().copied().fold(f64::NEG_INFINITY, f64::max),
                 self.height,
             );
+            if y1 <= self.strip_top || y0 >= self.strip_bottom {
+                return;
+            }
             let cand_min = raw.depth.iter().copied().fold(f64::INFINITY, f64::min);
             let area_px = (x1 - x0) as u64 * (y1 - y0) as u64;
             if area_px >= 8192 && self.depth_rejects_all(x0, x1, y0, y1, cand_min) {
@@ -1260,6 +1267,8 @@ impl Target<'_> {
             }
             return;
         }
+        let blend = plan.blend();
+        let const_alpha_q = plan.const_alpha_q();
         let step_iw = plan.step_iw_x() as f32;
         let step_zw = plan.step_zw_x();
         let step_cw: [f32; 4] = core::array::from_fn(|c| (plan.step_cw_x()[c] * 255.) as f32);
@@ -1310,6 +1319,11 @@ impl Target<'_> {
                     &mut resync_x,
                     row_w0,
                     plan.x_start(),
+                    raw,
+                    top_left,
+                    area,
+                    blend,
+                    const_alpha_q,
                 );
             }
             let mut x = first;
@@ -1337,8 +1351,8 @@ impl Target<'_> {
                     step_cw,
                     acc_zw: acc_zw + step_zw * dx64,
                     step_zw,
-                    blend: plan.blend(),
-                    const_alpha_q: plan.const_alpha_q(),
+                    blend,
+                    const_alpha_q,
                 };
                 let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
                 let depth_base = (y - self.y_offset) as usize * self.width as usize + x as usize;
@@ -1386,9 +1400,23 @@ impl Target<'_> {
                     &mut resync_x,
                     row_w0,
                     plan.x_start(),
+                    raw,
+                    top_left,
+                    area,
+                    blend,
+                    const_alpha_q,
                 );
             }
         }
+    }
+
+    /// Exact coverage test for one world pixel center, factored
+    /// out so row probes can reuse it.
+    #[cfg(feature = "soft")]
+    fn world_covered(plan: &super::SlimWorldTri, px: f64, py: f64) -> bool {
+        let top_left = plan.top_left();
+        let w = weights_at(plan.xs(), plan.ys(), px, py);
+        (0..3).all(|i| w[i] > 0. || (w[i] == 0. && top_left[i]))
     }
 
     /// One world fringe or tail pixel on the f32 accumulator path
@@ -1412,16 +1440,15 @@ impl Target<'_> {
         resync_x: &mut i64,
         row_w0: [f64; 3],
         x_start: u32,
+        raw: &super::WorldTriRaw,
+        top_left: [bool; 3],
+        area: f64,
+        blend: super::BlendMode,
+        const_alpha_q: i32,
     ) {
-        let raw = plan.raw();
-        let top_left = plan.top_left();
-        let area = plan.area();
         let px = f64::from(x) + 0.5;
-        let w = weights_at(plan.xs(), plan.ys(), px, py);
-        for i in 0..3 {
-            if !(w[i] > 0. || (w[i] == 0. && top_left[i])) {
-                return;
-            }
+        if !Self::world_covered(plan, px, py) {
+            return;
         }
         if i64::from(x) - *resync_x >= 128 {
             let dxw = f64::from(x - x_start);
@@ -1460,8 +1487,8 @@ impl Target<'_> {
             let straight = ((acc_cw[c] + step_cw[c] * dx) * inv_iw).clamp(0., 255.);
             src[c] = (straight * 65_536. + 0.5) as i32;
         }
-        if plan.blend() == super::BlendMode::ConstAlpha {
-            let factor = i64::from(plan.const_alpha_q());
+        if blend == super::BlendMode::ConstAlpha {
+            let factor = i64::from(const_alpha_q);
             for lane_src in &mut src {
                 *lane_src = ((i64::from(*lane_src) * factor) >> 24) as i32;
             }
@@ -1474,8 +1501,8 @@ impl Target<'_> {
             step: [0; 4],
             alpha_acc: alpha_q,
             alpha_step: 0,
-            blend: plan.blend(),
-            const_alpha_q: plan.const_alpha_q(),
+            blend,
+            const_alpha_q,
         };
         let saved_px: [u8; 4] = self.pixels[index..index + 4].try_into().unwrap();
         let mask = super::kernel::flat_kernel::<1>(&mut self.pixels[index..index + 4], &ctx1);
