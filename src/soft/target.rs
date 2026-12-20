@@ -1462,23 +1462,19 @@ impl Target<'_> {
     fn draw_world_entry(&mut self, entry: super::WorldEntry) {
         match entry {
             super::WorldEntry::Plan(plan) => {
-                let area_px =
-                    (plan.x_end() - plan.x_start()) as u64 * (plan.y_end() - plan.y_start()) as u64;
                 let cand_min = plan
                     .raw()
                     .depth
                     .iter()
                     .copied()
                     .fold(f64::INFINITY, f64::min);
-                if area_px >= 8192
-                    && self.depth_rejects_all(
-                        plan.x_start(),
-                        plan.x_end(),
-                        plan.y_start(),
-                        plan.y_end(),
-                        cand_min,
-                    )
-                {
+                if self.depth_rejects_all(
+                    plan.x_start(),
+                    plan.x_end(),
+                    plan.y_start(),
+                    plan.y_end(),
+                    cand_min,
+                ) {
                     return;
                 }
                 match self.kernel_width() {
@@ -1593,7 +1589,7 @@ impl Target<'_> {
     }
 
     fn draw_world_triangle_raw(&mut self, raw: super::WorldTriRaw) {
-        // Early depth reject for large triangles. Depth is affine
+        // Early depth reject for every triangle. Depth is affine
         // over the triangle in screen space, so the vertex depth
         // range bounds every fragment. When that range sits past
         // the farthest stored depth over the bounds by more than
@@ -1619,8 +1615,7 @@ impl Target<'_> {
                 return;
             }
             let cand_min = raw.depth.iter().copied().fold(f64::INFINITY, f64::min);
-            let area_px = (x1 - x0) as u64 * (y1 - y0) as u64;
-            if area_px >= 8192 && self.depth_rejects_all(x0, x1, y0, y1, cand_min) {
+            if self.depth_rejects_all(x0, x1, y0, y1, cand_min) {
                 return;
             }
         }
