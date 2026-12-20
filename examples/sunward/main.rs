@@ -79,12 +79,16 @@ fn run_soft() -> DrawResult<()> {
             }
             target.write_straight(&mut straight)?;
             window.present_pixels(&straight, width, height)?;
-            for &byte in &straight {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-            }
             frames += 1;
             if frames % 300 == 0 {
+                // Hash only the reported frame. Hashing every
+                // frame would tax the presenter the stats are
+                // meant to measure.
+                hash = 0xcbf2_9ce4_8422_2325;
+                for &byte in &straight {
+                    hash ^= u64::from(byte);
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
                 let secs = marked.elapsed().as_secs_f64();
                 eprintln!(
                     "sunward soft frames={frames} fps={:.1} fnv={hash:016x}",

@@ -151,6 +151,13 @@ impl Offscreen {
         self.pixels.resize(bytes, 0);
         self.width = width;
         self.height = height;
+        #[cfg(feature = "soft")]
+        {
+            // Cached plans carry bounds for the old size. Dropping
+            // the Vec frees their storage instead of holding it
+            // until the next build.
+            let _ = core::mem::take(&mut self.cache);
+        }
         Ok(())
     }
 
@@ -168,6 +175,8 @@ impl Offscreen {
             cache: &mut self.cache,
             #[cfg(feature = "soft")]
             simd_batch_ok: true,
+            #[cfg(feature = "soft")]
+            depth_min: 1.,
             #[cfg(all(test, feature = "soft"))]
             lanes_override: None,
             #[cfg(all(test, feature = "soft"))]
@@ -299,6 +308,8 @@ pub(crate) struct Target<'a> {
     pub(crate) cache: &'a mut Vec<crate::soft::PlanCache>,
     #[cfg(feature = "soft")]
     pub(crate) simd_batch_ok: bool,
+    #[cfg(feature = "soft")]
+    pub(crate) depth_min: f32,
     #[cfg(all(test, feature = "soft"))]
     pub(crate) lanes_override: Option<u8>,
     #[cfg(all(test, feature = "soft"))]
@@ -361,6 +372,8 @@ impl<'a> SurfaceMut<'a> {
             cache: &mut self.cache,
             #[cfg(feature = "soft")]
             simd_batch_ok: true,
+            #[cfg(feature = "soft")]
+            depth_min: 1.,
             #[cfg(all(test, feature = "soft"))]
             lanes_override: None,
             #[cfg(all(test, feature = "soft"))]
@@ -822,6 +835,7 @@ impl Target<'_> {
         #[cfg(feature = "soft")]
         if depth_needed {
             self.depth.fill(1.);
+            self.depth_min = 1.;
         }
         for layer in layers {
             match layer {

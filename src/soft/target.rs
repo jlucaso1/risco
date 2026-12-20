@@ -34,6 +34,25 @@ fn blend_src_over(pixel: &mut [u8; 4], src: [f64; 4]) {
 /// rebuilding, which stays correct and allocates only on a miss.
 const PLAN_CACHE_ENTRIES: usize = 4;
 
+/// Ceiling on retained snapshot plus plan bytes across all cache
+/// entries. The newest entry always stays, even past the cap.
+const CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+fn cache_entry_bytes(entry: &super::PlanCache) -> usize {
+    entry.snapshot.len() * size_of::<Vertex>()
+        + match &entry.kind {
+            super::CacheKind::Flat(plans) => plans.len() * size_of::<super::FlatEntry>(),
+            super::CacheKind::World { plans, .. } => plans.len() * size_of::<super::WorldEntry>(),
+        }
+}
+
+fn cache_enforce_cap(cache: &mut Vec<super::PlanCache>) {
+    cache.truncate(PLAN_CACHE_ENTRIES);
+    while cache.len() > 1 && cache.iter().map(cache_entry_bytes).sum::<usize>() > CACHE_MAX_BYTES {
+        cache.pop();
+    }
+}
+
 impl Target<'_> {
     #[cfg(feature = "soft")]
     fn kernel_width(&self) -> u8 {
@@ -321,7 +340,13 @@ impl Target<'_> {
                 && vertices_bit_eq(&entry.snapshot, batch.vertices())
         });
         let index = match found {
-            Some(index) => index,
+            Some(index) => {
+                if index > 0 {
+                    let entry = self.cache.remove(index);
+                    self.cache.insert(0, entry);
+                }
+                0
+            }
             None => {
                 let Some(plans) = self.build_flat_stream(batch) else {
                     return false;
@@ -340,7 +365,7 @@ impl Target<'_> {
                         kind: super::CacheKind::Flat(plans),
                     },
                 );
-                self.cache.truncate(PLAN_CACHE_ENTRIES);
+                cache_enforce_cap(self.cache);
                 0
             }
         };
@@ -482,7 +507,13 @@ impl Target<'_> {
                 super::CacheKind::Flat(_) => false,
             });
             let index = match found {
-                Some(index) => Some(index),
+                Some(index) => {
+                    if index > 0 {
+                        let entry = self.cache.remove(index);
+                        self.cache.insert(0, entry);
+                    }
+                    Some(0)
+                }
                 None => match self.build_world_stream(batch, proj) {
                     Some(plans) => {
                         let mut snapshot = Vec::new();
@@ -497,7 +528,7 @@ impl Target<'_> {
                                     kind: super::CacheKind::World { stamp, plans },
                                 },
                             );
-                            self.cache.truncate(PLAN_CACHE_ENTRIES);
+                            cache_enforce_cap(self.cache);
                             Some(0)
                         } else {
                             None
@@ -730,6 +761,9 @@ impl Target<'_> {
         let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
         blend_src_over(pixel, src);
         self.depth[depth_index] = depth32;
+        if depth32 < self.depth_min {
+            self.depth_min = depth32;
+        }
     }
 
     #[cfg(feature = "soft")]
@@ -851,6 +885,11 @@ impl Target<'_> {
                         }
                     }
                 }
+                for &stored in &self.depth[depth_base..depth_base + L] {
+                    if stored < self.depth_min {
+                        self.depth_min = stored;
+                    }
+                }
                 x += L as u32;
             }
             for lane_x in x..outer_last {
@@ -966,6 +1005,9 @@ impl Target<'_> {
             self.world_pixel(raw, &top_left, area, x, y);
         } else {
             self.depth[depth_index] = depth;
+            if depth < self.depth_min {
+                self.depth_min = depth;
+            }
         }
     }
 
@@ -1008,13 +1050,10 @@ impl Target<'_> {
     #[cfg(feature = "soft")]
     pub(crate) fn draw_backdrop(&mut self, batch: &Batch) {
         const BACKDROP_DEPTH: f32 = 65534. / 65535.;
-        let passes = self.depth.is_empty()
-            || self
-                .depth
-                .iter()
-                .map(|d| d.to_bits())
-                .min()
-                .is_some_and(|bits| bits > BACKDROP_DEPTH.to_bits());
+        // `depth_min` tracks the smallest depth written since
+        // the composition clear (1.0 while a pixel is unwritten),
+        // so this decides the pass without scanning the buffer.
+        let passes = self.depth.is_empty() || self.depth_min > BACKDROP_DEPTH;
         if passes {
             self.draw_batch_z::<true>(batch);
             return;
@@ -1085,10 +1124,12 @@ impl Target<'_> {
 /// still match their snapshot instead of rebuilding every frame.
 /// A -0.0 against 0.0 mismatch only rebuilds, which is safe.
 fn vertices_bit_eq(a: &[Vertex], b: &[Vertex]) -> bool {
+    // SAFETY: Vertex is repr(C) with position then color and no
+    // padding (the layout assertions in lib.rs pin size 16 and the
+    // color offset), so byte equality is bit equality.
     a.len() == b.len()
-        && a.iter().zip(b).all(|(x, y)| {
-            x.color == y.color && x.position.map(f32::to_bits) == y.position.map(f32::to_bits)
-        })
+        && unsafe { core::slice::from_raw_parts(a.as_ptr().cast::<u8>(), size_of_val(a)) }
+            == unsafe { core::slice::from_raw_parts(b.as_ptr().cast::<u8>(), size_of_val(b)) }
 }
 
 /// Rebuild scalar nodes from a flat plan for the stream path.
