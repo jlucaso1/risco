@@ -627,7 +627,7 @@ impl Target<'_> {
         // better on stream and depth scenes.
         let (chunks_per_thread, min_chunk) = match &job {
             StripJob::BatchZ { .. } => (2, 16),
-            _ => (8, 1),
+            _ => (8, 8),
         };
         self.run_ranges(job, run, self.height, chunks_per_thread, min_chunk);
         let pool = self.pool.expect("run_strips requires a pool");
@@ -856,7 +856,7 @@ impl Target<'_> {
             strip_run_build_world,
             total as u32,
             8,
-            1,
+            8,
         );
         self.band_scratch_world()
     }
@@ -893,7 +893,7 @@ impl Target<'_> {
             strip_run_build_indexed,
             total as u32,
             8,
-            1,
+            8,
         );
         self.band_scratch_world()
     }
@@ -916,7 +916,7 @@ impl Target<'_> {
             strip_run_build_flat,
             total as u32,
             8,
-            1,
+            8,
         );
         true
     }
