@@ -147,6 +147,9 @@ pub(crate) fn premultiplied(color: Color) -> [f32; 4] {
 /// zero has no straight color to recover and becomes `[0, 0, 0, 0]`.
 pub(crate) fn straight_bytes(color: Color) -> Color {
     let alpha = u16::from(color[3]);
+    if alpha == 255 {
+        return color;
+    }
     if alpha == 0 {
         return [0, 0, 0, 0];
     }

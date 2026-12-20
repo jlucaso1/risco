@@ -228,6 +228,8 @@ impl Offscreen {
             simd_batch_ok: true,
             #[cfg(feature = "soft")]
             depth_min: 1.,
+            #[cfg(feature = "soft")]
+            track_depth_min: true,
             y_offset: 0,
             strip_top: 0,
             strip_bottom: self.height,
@@ -400,6 +402,8 @@ pub(crate) struct Target<'a> {
     pub(crate) simd_batch_ok: bool,
     #[cfg(feature = "soft")]
     pub(crate) depth_min: f32,
+    #[cfg(feature = "soft")]
+    pub(crate) track_depth_min: bool,
     pub(crate) y_offset: u32,
     pub(crate) strip_top: u32,
     pub(crate) strip_bottom: u32,
@@ -515,6 +519,8 @@ impl<'a> SurfaceMut<'a> {
             simd_batch_ok: true,
             #[cfg(feature = "soft")]
             depth_min: 1.,
+            #[cfg(feature = "soft")]
+            track_depth_min: true,
             y_offset: 0,
             strip_top: 0,
             strip_bottom: self.height,
@@ -1001,6 +1007,15 @@ impl Target<'_> {
                 #[cfg(all(feature = "textures", feature = "mesh3d"))]
                 Layer::TexturedWorldView(..) => {}
             }
+        }
+        #[cfg(feature = "soft")]
+        {
+            // Depth minima only feed the backdrop fast path. A
+            // composition without a backdrop layer never reads
+            // it, so the per-block scans stay off there.
+            self.track_depth_min = layers
+                .iter()
+                .any(|layer| matches!(layer, Layer::Backdrop(_)));
         }
         #[cfg(all(feature = "soft", feature = "std"))]
         let cleared = depth_needed && self.dispatch_clear(scene.clear, true);

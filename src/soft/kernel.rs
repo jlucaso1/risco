@@ -64,21 +64,24 @@ fn blend_core<const L: usize, const PREMULTIPLIED: bool, const OPAQUE: bool>(
     dst: &[u8],
     src: [Simd<i32, L>; 3],
     alpha_q: Simd<i32, L>,
-) -> (Simd<u32, L>, Mask<i32, L>) {
+) -> (Simd<u32, L>, Mask<i32, L>, Simd<u32, L>) {
     let alpha = alpha_q
         .simd_max(Simd::splat(0))
         .simd_min(Simd::splat(1 << 24));
     let rest = Simd::splat(1 << 24) - alpha;
     let rest_u = rest.cast::<u32>();
+    // One packed load feeds every channel extraction and lets
+    // callers restore flagged lanes from the original values
+    // already in registers. Values are identical to the strided
+    // byte loads they replace.
+    let packed_dst = load_packed(dst);
     let mut fallback = Mask::splat(false);
     let mut out = [Simd::<i32, L>::splat(0); 4];
     for channel in 0..3 {
         let dst_term = if OPAQUE {
             Simd::splat(0)
         } else {
-            let dst_u = Simd::<u32, L>::from_array(core::array::from_fn(|i| {
-                u32::from(dst[i * 4 + channel])
-            }));
+            let dst_u = (packed_dst >> Simd::splat((8 * channel) as u32)) & Simd::splat(0xFFu32);
             ((dst_u * rest_u) >> 8).cast::<i32>()
         };
         let source = if PREMULTIPLIED {
@@ -100,7 +103,7 @@ fn blend_core<const L: usize, const PREMULTIPLIED: bool, const OPAQUE: bool>(
     if OPAQUE {
         out[3] = Simd::splat(255);
     } else {
-        let dst_u = Simd::<u32, L>::from_array(core::array::from_fn(|i| u32::from(dst[i * 4 + 3])));
+        let dst_u = (packed_dst >> Simd::splat(24u32)) & Simd::splat(0xFFu32);
         let dst_term = ((dst_u * rest_u) >> 8).cast::<i32>();
         let alpha_term = ((alpha.cast::<u32>() * Simd::splat(255u32)) >> 8).cast::<i32>();
         let mut value = alpha_term + dst_term;
@@ -117,7 +120,7 @@ fn blend_core<const L: usize, const PREMULTIPLIED: bool, const OPAQUE: bool>(
         | (out[1].cast::<u32>() << 8)
         | (out[2].cast::<u32>() << 16)
         | (out[3].cast::<u32>() << 24);
-    (packed, fallback)
+    (packed, fallback, packed_dst)
 }
 
 /// Flat affine kernel over one full lane block. `dst` holds exactly
@@ -126,7 +129,7 @@ fn blend_core<const L: usize, const PREMULTIPLIED: bool, const OPAQUE: bool>(
 pub(crate) fn flat_kernel<const L: usize>(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
     let lanes = Simd::<i32, L>::from_array(core::array::from_fn(|i| i as i32));
     let src = core::array::from_fn(|c| Simd::splat(ctx.acc[c]) + Simd::splat(ctx.step[c]) * lanes);
-    let (packed, fallback) = match ctx.blend {
+    let (packed, fallback, packed_dst) = match ctx.blend {
         BlendMode::Opaque => blend_core::<L, true, true>(dst, src, Simd::splat(1 << 24)),
         BlendMode::ConstAlpha => {
             blend_core::<L, true, false>(dst, src, Simd::splat(ctx.const_alpha_q))
@@ -137,7 +140,9 @@ pub(crate) fn flat_kernel<const L: usize>(dst: &mut [u8], ctx: &FlatCtx) -> u32 
             Simd::splat(ctx.alpha_acc) + Simd::splat(ctx.alpha_step) * lanes,
         ),
     };
-    store_packed(dst, packed);
+    // Flagged lanes keep their original pixels so the caller
+    // recomputes them over the untouched destination.
+    store_packed(dst, fallback.select(packed_dst, packed));
     mask_bits(fallback)
 }
 
@@ -227,16 +232,20 @@ pub(crate) fn world_kernel<const L: usize>(
         | ((Simd::splat(1.) - candidate).simd_gt(Simd::splat(-1e-5f32))
             & (Simd::splat(1.) - candidate).simd_lt(eps))
         | iw.simd_le(Simd::splat(0.));
-    let (blended, color_fallback) = match (premultiplied, opaque) {
+    let (blended, color_fallback, packed_dst) = match (premultiplied, opaque) {
         (true, true) => blend_core::<L, true, true>(dst, src, alpha_q),
         (true, false) => blend_core::<L, true, false>(dst, src, alpha_q),
         _ => blend_core::<L, false, false>(dst, src, alpha_q),
     };
-    let packed_dst = load_packed(dst);
-    store_packed(dst, pass.select(blended, packed_dst));
-    let kept_depth = pass.select(candidate, stored);
+    // Flagged lanes are recomputed by the caller over the
+    // untouched destination, so they keep the original pixel
+    // and depth here.
+    let flagged = tie | color_fallback;
+    let kept_pixel = flagged.select(packed_dst, blended);
+    store_packed(dst, pass.select(kept_pixel, packed_dst));
+    let kept_depth = pass.select(flagged.select(stored, candidate), stored);
     depth.copy_from_slice(&kept_depth.to_array());
-    mask_bits(tie | color_fallback)
+    mask_bits(flagged)
 }
 
 #[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]

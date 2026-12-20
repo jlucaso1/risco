@@ -1884,11 +1884,18 @@ impl Connection {
                 .iter_mut()
                 .zip(pixels.as_chunks::<4>().0)
             {
-                let premultiplied = crate::premultiplied_bytes(*src);
-                dst[0] = premultiplied[2];
-                dst[1] = premultiplied[1];
-                dst[2] = premultiplied[0];
-                dst[3] = premultiplied[3];
+                if src[3] == 255 {
+                    dst[0] = src[2];
+                    dst[1] = src[1];
+                    dst[2] = src[0];
+                    dst[3] = 255;
+                } else {
+                    let premultiplied = crate::premultiplied_bytes(*src);
+                    dst[0] = premultiplied[2];
+                    dst[1] = premultiplied[1];
+                    dst[2] = premultiplied[0];
+                    dst[3] = premultiplied[3];
+                }
             }
             let dc = GetDC(self.hwnd);
             if dc.is_null() {

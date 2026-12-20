@@ -100,6 +100,7 @@ struct StripCtx<'x> {
     stride: usize,
     mins: *mut f32,
     oks: *mut bool,
+    track_depth_min: bool,
     #[cfg(test)]
     lanes_override: Option<u8>,
     #[cfg(test)]
@@ -149,6 +150,7 @@ impl StripCtx<'_> {
             pool: None,
             simd_batch_ok: true,
             depth_min: 1.,
+            track_depth_min: self.track_depth_min,
             y_offset: top,
             strip_top: top,
             strip_bottom: bottom,
@@ -378,6 +380,7 @@ impl Target<'_> {
             stride: self.stride,
             mins: pool.result_ptrs().0,
             oks: pool.result_ptrs().1,
+            track_depth_min: self.track_depth_min,
             #[cfg(test)]
             lanes_override: self.lanes_override,
             #[cfg(test)]
@@ -641,8 +644,6 @@ impl Target<'_> {
                     const_alpha_q,
                 };
                 let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
-                let mut saved = [0u8; 64];
-                saved[..L * 4].copy_from_slice(&self.pixels[base..base + L * 4]);
                 let fallback =
                     super::flat_block_for::<L>(&mut self.pixels[base..base + L * 4], &ctx);
                 if fallback != 0 {
@@ -651,8 +652,6 @@ impl Target<'_> {
                             let lane_x = x + lane as u32;
                             let index =
                                 (y - self.y_offset) as usize * self.stride + lane_x as usize * 4;
-                            self.pixels[index..index + 4]
-                                .copy_from_slice(&saved[lane * 4..lane * 4 + 4]);
                             let (w, _) = direct_at(
                                 &tri[0],
                                 &tri[1],
@@ -1356,10 +1355,6 @@ impl Target<'_> {
                 };
                 let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
                 let depth_base = (y - self.y_offset) as usize * self.width as usize + x as usize;
-                let mut saved = [0u8; 64];
-                saved[..L * 4].copy_from_slice(&self.pixels[base..base + L * 4]);
-                let mut saved_depth = [0f32; 16];
-                saved_depth[..L].copy_from_slice(&self.depth[depth_base..depth_base + L]);
                 let fallback = super::world_block_for::<L>(
                     &mut self.pixels[base..base + L * 4],
                     &mut self.depth[depth_base..depth_base + L],
@@ -1369,18 +1364,15 @@ impl Target<'_> {
                     for lane in 0..L {
                         if (fallback >> lane) & 1 == 1 {
                             let lane_x = x + lane as u32;
-                            let index =
-                                (y - self.y_offset) as usize * self.stride + lane_x as usize * 4;
-                            self.pixels[index..index + 4]
-                                .copy_from_slice(&saved[lane * 4..lane * 4 + 4]);
-                            self.depth[depth_base + lane] = saved_depth[lane];
                             self.world_pixel(raw, &top_left, area, lane_x, y);
                         }
                     }
                 }
-                for &stored in &self.depth[depth_base..depth_base + L] {
-                    if stored < self.depth_min {
-                        self.depth_min = stored;
+                if self.track_depth_min {
+                    for &stored in &self.depth[depth_base..depth_base + L] {
+                        if stored < self.depth_min {
+                            self.depth_min = stored;
+                        }
                     }
                 }
                 x += L as u32;
@@ -1617,6 +1609,34 @@ impl Target<'_> {
         );
         let y_start = y_start.max(self.strip_top);
         let y_end = y_end.min(self.strip_bottom);
+        // Classify the bounds against the backdrop depth once.
+        // A chunk with a pixel on each side decides "partial"
+        // immediately. All-pass bounds draw through the flat
+        // kernel path, which is byte-identical to the scalar
+        // loop below; all-fail bounds draw nothing, exactly as
+        // the per-pixel depth test would decide.
+        let mut seen_pass = false;
+        let mut seen_fail = false;
+        'scan: for y in y_start..y_end {
+            let base = (y - self.y_offset) as usize * self.width as usize;
+            let row = &self.depth[base + x_start as usize..base + x_end as usize];
+            for chunk in row.chunks(16) {
+                let chunk_min = chunk.iter().copied().fold(f32::INFINITY, f32::min);
+                let chunk_max = chunk.iter().copied().fold(0f32, f32::max);
+                seen_pass |= chunk_max > BACKDROP_DEPTH;
+                seen_fail |= chunk_min <= BACKDROP_DEPTH;
+                if seen_pass && seen_fail {
+                    break 'scan;
+                }
+            }
+        }
+        if seen_pass && !seen_fail {
+            self.draw_triangle_z::<true>(tri);
+            return;
+        }
+        if !seen_pass {
+            return;
+        }
         for y in y_start..y_end {
             let py = f64::from(y) + 0.5;
             for x in x_start..x_end {
