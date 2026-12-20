@@ -53,6 +53,26 @@ if [[ ${RUNNER_OS:-$(uname -s)} == Windows* || ${OSTYPE:-} == msys* ]]; then
     # platform test binaries, linking the import stubs without running
     # them, so no separate build pass is needed.
     test --locked --release --all-targets --all-features --no-run
+    # The GUI examples must keep the Windows GUI subsystem (2) and
+    # the stdout tools the console subsystem (3). Read the field
+    # from the PE optional header of the binaries just built. It
+    # sits 68 bytes into that header.
+    pe_subsystem() {
+        local a b c d e_lfanew lo hi
+        read -r a b c d <<<"$(od -An -tu1 -j 60 -N 4 "$1")"
+        e_lfanew=$((a + b * 256 + c * 65536 + d * 16777216))
+        read -r lo hi <<<"$(od -An -tu1 -j $((e_lfanew + 24 + 68)) -N 2 "$1")"
+        echo $((lo + hi * 256))
+    }
+    check_subsystem() {
+        local got
+        got=$(pe_subsystem "target/release/examples/$1.exe")
+        [[ $got == "$2" ]] || { echo "$1.exe subsystem $got, expected $2" >&2; exit 1; }
+    }
+    check_subsystem panel 2
+    check_subsystem vkcube 2
+    check_subsystem sunward 2
+    check_subsystem sunward-replay 3
     exit
 fi
 
