@@ -2816,6 +2816,42 @@ mod tests {
         }
     }
 
+    /// Regression for repeated translucent blending. Step
+    /// rounding accumulated from a stepped row seed compounds
+    /// across source-over draws and broke the one-step bound
+    /// at wide widths and low alpha (soft read red 0 where
+    /// scalar read 2 after two draws at alpha 1). Translucent
+    /// rows now seed and resync from direct evaluation.
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_flat_repeated_translucent_draws_stay_within_one() {
+        let v = |x, y, color| Vertex::new([x, y, 0.], color);
+        let mut batch = Batch::default();
+        batch
+            .triangle([
+                v(0., 0., [0, 0, 0, 1]),
+                v(30000., 0., [255, 255, 255, 1]),
+                v(30000., 2., [255, 255, 255, 1]),
+            ])
+            .unwrap();
+        let draw = |lanes: u8, skip: bool| {
+            let mut offscreen = Offscreen::new(30000, 2).unwrap();
+            offscreen.clear([0, 0, 0, 0]);
+            {
+                let mut target = offscreen.target();
+                target.lanes_override = Some(lanes);
+                target.skip_simd = skip;
+                target.draw_batch_z::<false>(&batch);
+                target.draw_batch_z::<false>(&batch);
+            }
+            offscreen.pixels().to_vec()
+        };
+        let want = draw(8, true);
+        for lanes in [4u8, 8, 16] {
+            assert_within_one(&draw(lanes, false), &want, &format!("trans lanes {lanes}"));
+        }
+    }
+
     /// Row accumulator state is anchored at the triangle top,
     /// so strips starting mid-triangle step the same state the
     /// serial path carries. Output bytes must not depend on

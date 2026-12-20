@@ -1308,6 +1308,22 @@ impl Target<'_> {
             // the horizontal step times their distance from it.
             let mut acc = acc_row;
             let mut alpha_acc = alpha_row;
+            let opaque = blend == super::BlendMode::Opaque;
+            if !opaque {
+                // Translucent blends compound rounding error
+                // across overlapping draws, so their row seed
+                // comes from direct evaluation every row and
+                // the interior resyncs every 128 pixels below.
+                // The stepped row accumulator keeps drift to a
+                // quarter byte within one draw at maximum
+                // width, which repeated source-over draws then
+                // compound past the one-step contract.
+                let src = src_from_weights(row_w0, area, [&tri[0], &tri[1], &tri[2]]);
+                for c in 0..3 {
+                    acc[c] = (src[c] * premultiply * 255. * 65_536.).round() as i64;
+                }
+                alpha_acc = (src[3] * 16_777_216.).round() as i64;
+            }
             for x in outer_first..first {
                 self.soft_fringe::<false>(
                     tri,
@@ -1327,18 +1343,28 @@ impl Target<'_> {
                 );
             }
             let mut x = first;
-            let opaque = blend == super::BlendMode::Opaque;
             // Unclamped accumulator values at the current x,
             // seeded from the row-start value and advanced by
-            // exact i64 stepping across segments.
+            // exact i64 stepping across segments. Translucent
+            // spans seed directly at the first interior pixel
+            // and resync every 128 pixels (see the row seed).
             let mut acc_at = [0i64; 3];
             let mut alpha_at: i64;
-            {
+            let mut resync_x = i64::from(first);
+            if opaque {
                 let dx0 = i64::from(first) - i64::from(plan.x_start());
                 for c in 0..3 {
                     acc_at[c] = acc[c] + i64::from(step_q[c]) * dx0;
                 }
                 alpha_at = alpha_acc + i64::from(alpha_step_q) * dx0;
+            } else {
+                let dxw = f64::from(first - plan.x_start());
+                let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
+                let src = src_from_weights(w_at, area, [&tri[0], &tri[1], &tri[2]]);
+                for c in 0..3 {
+                    acc_at[c] = (src[c] * premultiply * 255. * 65_536.).round() as i64;
+                }
+                alpha_at = (src[3] * 16_777_216.).round() as i64;
             }
             while x < last {
                 if last - x < L as u32 {
@@ -1367,6 +1393,16 @@ impl Target<'_> {
                     continue;
                 }
                 for _ in 0..seg_blocks {
+                    if i64::from(x) - resync_x >= 128 {
+                        let dxw = f64::from(x - plan.x_start());
+                        let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
+                        let src = src_from_weights(w_at, area, [&tri[0], &tri[1], &tri[2]]);
+                        for c in 0..3 {
+                            acc_at[c] = (src[c] * premultiply * 255. * 65_536.).round() as i64;
+                        }
+                        alpha_at = (src[3] * 16_777_216.).round() as i64;
+                        resync_x = i64::from(x);
+                    }
                     let mut acc_block = [0i32; 4];
                     for c in 0..3 {
                         acc_block[c] = acc_at[c].clamp(-(255 << 16), 2 * (255 << 16)) as i32;
@@ -1398,6 +1434,15 @@ impl Target<'_> {
             // read it.
             let mut tail_done = false;
             if x < last && x + L as u32 <= self.width {
+                if !opaque && i64::from(x) - resync_x >= 128 {
+                    let dxw = f64::from(x - plan.x_start());
+                    let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
+                    let src = src_from_weights(w_at, area, [&tri[0], &tri[1], &tri[2]]);
+                    for c in 0..3 {
+                        acc_at[c] = (src[c] * premultiply * 255. * 65_536.).round() as i64;
+                    }
+                    alpha_at = (src[3] * 16_777_216.).round() as i64;
+                }
                 let mut acc_block = [0i32; 4];
                 for c in 0..3 {
                     acc_block[c] = if opaque {
@@ -1544,17 +1589,32 @@ impl Target<'_> {
             }
         }
         let dx = i64::from(x) - i64::from(x_start);
-        let mut src = [0i32; 3];
-        for c in 0..3 {
-            let value = acc[c] + i64::from(step_q[c]) * dx;
-            src[c] = if blend == super::BlendMode::Opaque {
-                value.clamp(0, 255 << 16) as i32
-            } else {
-                value.clamp(-(255 << 16), 2 * (255 << 16)) as i32
-            };
-        }
-        let alpha_value = *alpha_acc + i64::from(alpha_step_q) * dx;
-        let alpha_block = alpha_value.clamp(0, 1 << 24) as i32;
+        // Translucent fringe pixels evaluate directly. Step
+        // rounding accumulated from the row seed compounds
+        // across overlapping draws (see the row seed in
+        // rasterize_soft_flat), and fringe pixels sit at most
+        // a guard band outside the triangle where direct
+        // evaluation stays exact.
+        let (src, alpha_block) = if blend == super::BlendMode::Opaque {
+            let mut src = [0i32; 3];
+            for c in 0..3 {
+                let value = acc[c] + i64::from(step_q[c]) * dx;
+                src[c] = value.clamp(0, 255 << 16) as i32;
+            }
+            let alpha_value = *alpha_acc + i64::from(alpha_step_q) * dx;
+            (src, alpha_value.clamp(0, 1 << 24) as i32)
+        } else {
+            let dxw = f64::from(x - x_start);
+            let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
+            let direct = src_from_weights(w_at, plan.area(), [&tri[0], &tri[1], &tri[2]]);
+            let mut src = [0i32; 3];
+            for c in 0..3 {
+                src[c] = ((direct[c] * plan.premultiply() * 255. * 65_536.).round() as i64)
+                    .clamp(-(255 << 16), 2 * (255 << 16)) as i32;
+            }
+            let alpha_block = ((direct[3] * 16_777_216.).round() as i64).clamp(0, 1 << 24) as i32;
+            (src, alpha_block)
+        };
         let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
         blend_one(
             &mut self.pixels[index..index + 4],
