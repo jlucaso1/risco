@@ -1091,13 +1091,20 @@ impl Target<'_> {
         let mut stored_max = 0f32;
         for y in y0..y1 {
             let base = (y - self.y_offset) as usize * self.width as usize;
-            for &stored in &self.depth[base + x0 as usize..base + x1 as usize] {
-                if stored >= limit {
+            let row = &self.depth[base + x0 as usize..base + x1 as usize];
+            // Chunked scan: a chunk whose maximum reaches the
+            // limit proves some pixel can pass, exactly as the
+            // first such pixel did. Chunk maxima are exact f32
+            // comparisons, so the tie margin is unchanged, and
+            // compilers unroll the fixed-size chunk fold.
+            for chunk in row.chunks(16) {
+                let chunk_max = chunk.iter().copied().fold(0f32, f32::max);
+                if chunk_max >= limit {
                     // Some pixel can pass. The caller draws.
                     return false;
                 }
-                if stored > stored_max {
-                    stored_max = stored;
+                if chunk_max > stored_max {
+                    stored_max = chunk_max;
                 }
             }
         }
