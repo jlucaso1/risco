@@ -108,6 +108,18 @@ pub(crate) enum CacheKind {
     },
 }
 
+/// Reusable strip-job plan storage for dynamic batches. The
+/// calling thread projects and plans the batch once here, and
+/// every strip rasterizes from the same entries instead of
+/// repeating projection and plan construction per strip.
+/// Capacity persists across draws, so steady state allocates
+/// nothing. Retained batches keep their cache streams instead.
+#[cfg(feature = "std")]
+pub(crate) struct ScratchPlans {
+    pub(crate) world: Vec<Option<WorldEntry>>,
+    pub(crate) flat: Vec<Option<FlatEntry>>,
+}
+
 /// One projected vertex: screen position in pixels, inverse clip
 /// w, and Vulkan NDC depth.
 pub(crate) struct Projected {

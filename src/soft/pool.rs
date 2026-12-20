@@ -4,17 +4,19 @@
 //! a condition variable between jobs. A job is a strip runner
 //! function plus an opaque context pointer owned by the caller.
 //! The caller guarantees the context outlives the job: `run`
-//! returns only after every worker finished its strip, and the
-//! calling thread runs strip zero itself while the spawned
-//! workers run the rest. Strips are disjoint row ranges computed
-//! by [`strip_range`], so workers write disjoint pixels and
-//! depths by construction.
+//! returns only after every worker finished its chunks, and the
+//! calling thread grabs chunks itself while the spawned workers
+//! grab theirs. Chunks are disjoint row ranges from
+//! [`chunk_range`] handed out by an atomic counter, so workers
+//! write disjoint pixels and depths by construction and dense
+//! row bands cannot strand one worker with the whole horizon.
 //!
 //! No allocation happens per job after creation. The strip
 //! computation is arithmetic on the job bounds, and the result
 //! buffers (per-worker depth minima and guard flags) are reused
 //! across jobs.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Maximum worker count including the calling thread. Bounds the
@@ -34,6 +36,7 @@ struct Job {
     y0: u32,
     y1: u32,
     threads: usize,
+    chunk: u32,
 }
 
 // SAFETY: A Job is only published to workers while the creating
@@ -54,19 +57,21 @@ struct Shared {
     state: Mutex<PoolState>,
     work: Condvar,
     done: Condvar,
+    next: AtomicUsize,
 }
 
-/// Row range of strip `id` when `[y0, y1)` splits over `threads`
-/// strips. Sizes differ by at most one row, earlier strips take
-/// the remainder, and strips past the row count are empty.
-pub(crate) fn strip_range(y0: u32, y1: u32, threads: usize, id: usize) -> (u32, u32) {
-    let len = y1 - y0;
-    let base = len / threads as u32;
-    let rem = len % threads as u32;
-    let extra = u32::try_from(id).unwrap_or(u32::MAX).min(rem);
-    let start = y0 + id as u32 * base + extra;
-    let rows = base + u32::from((id as u32) < rem);
-    (start, start + rows)
+/// Row range of the chunk starting `offset` rows into
+/// `[y0, y1)`, `chunk` rows at a time and clipped at `y1`.
+/// Returns `None` once the offset reaches the end, which is
+/// how grabbing workers learn the job is exhausted. Grabbing
+/// in offset order partitions the range with no overlap and
+/// no gap.
+pub(crate) fn chunk_range(y0: u32, y1: u32, chunk: u32, offset: usize) -> Option<(u32, u32)> {
+    let start = y0.checked_add(u32::try_from(offset).ok()?)?;
+    if start >= y1 {
+        return None;
+    }
+    Some((start, start.saturating_add(chunk).min(y1)))
 }
 
 /// A persistent pool of `threads - 1` worker threads plus the
@@ -93,6 +98,7 @@ impl WorkerPool {
             }),
             work: Condvar::new(),
             done: Condvar::new(),
+            next: AtomicUsize::new(0),
         });
         let mut pool = Self {
             shared,
@@ -182,6 +188,23 @@ impl WorkerPool {
     /// runner function, which owns the sync contract for the
     /// strips it writes.
     pub(crate) fn run(&self, ctx: *mut core::ffi::c_void, run: StripRun, y0: u32, y1: u32) {
+        // Aim for roughly eight chunks per participant so a
+        // dense band settles on whoever frees up first, without
+        // turning small jobs into a stream of tiny grabs.
+        let chunk = ((y1 - y0) / (self.threads as u32 * 8)).clamp(1, 64);
+        // SAFETY: The previous job joined before this call, and
+        // workers write only their own slot during a job, so
+        // resetting every slot here cannot race. Slots start
+        // neutral so workers accumulate minima over their
+        // chunks with plain min and AND.
+        unsafe {
+            for slot in (*self.mins.get()).iter_mut() {
+                *slot = f32::INFINITY;
+            }
+            for slot in (*self.oks.get()).iter_mut() {
+                *slot = true;
+            }
+        }
         let generation = {
             let mut state = self.shared.state.lock().unwrap();
             state.generation = state.generation.wrapping_add(1).max(1);
@@ -192,15 +215,22 @@ impl WorkerPool {
                 y0,
                 y1,
                 threads: self.threads,
+                chunk,
             });
             state.workers_done = 0;
+            self.shared.next.store(0, Ordering::SeqCst);
             let generation = state.generation;
             self.shared.work.notify_all();
             generation
         };
-        // This thread runs strip zero while workers run theirs.
-        let (top, bottom) = strip_range(y0, y1, self.threads, 0);
-        run(ctx, top, bottom, 0);
+        // This thread grabs chunks while workers grab theirs.
+        loop {
+            let offset = self.shared.next.fetch_add(chunk as usize, Ordering::AcqRel);
+            let Some((top, bottom)) = chunk_range(y0, y1, chunk, offset) else {
+                break;
+            };
+            run(ctx, top, bottom, 0);
+        }
         let mut state = self.shared.state.lock().unwrap();
         while state.workers_done < self.threads - 1 {
             state = self.shared.done.wait(state).unwrap();
@@ -232,9 +262,12 @@ fn worker_loop(shared: Arc<Shared>, id: usize) {
             }
         };
         seen = job.generation;
-        let (y0, y1) = strip_range(job.y0, job.y1, job.threads, id);
-        if y0 < y1 {
-            (job.run)(job.ctx, y0, y1, id);
+        loop {
+            let offset = shared.next.fetch_add(job.chunk as usize, Ordering::AcqRel);
+            let Some((top, bottom)) = chunk_range(job.y0, job.y1, job.chunk, offset) else {
+                break;
+            };
+            (job.run)(job.ctx, top, bottom, id);
         }
         let mut state = shared.state.lock().unwrap();
         state.workers_done += 1;
@@ -246,35 +279,27 @@ fn worker_loop(shared: Arc<Shared>, id: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::strip_range;
+    use super::chunk_range;
 
     #[test]
-    fn strips_partition_the_range() {
+    fn chunks_partition_the_range() {
         for len in [0u32, 1, 7, 64, 520, 101] {
-            for threads in [1usize, 2, 3, 4, 8, 64] {
+            for chunk in [1u32, 3, 16, 64] {
                 let mut covered = vec![false; len as usize];
-                let mut previous_end = 0u32;
-                for id in 0..threads {
-                    let (top, bottom) = strip_range(10, 10 + len, threads, id);
-                    assert_eq!(
-                        top,
-                        10 + previous_end,
-                        "len={len} threads={threads} id={id}"
-                    );
-                    assert!(bottom >= top);
+                let mut offset = 0usize;
+                while let Some((top, bottom)) = chunk_range(10, 10 + len, chunk, offset) {
+                    assert_eq!(top, 10 + offset as u32, "len={len} chunk={chunk}");
+                    assert!(bottom > top && bottom <= 10 + len);
                     for y in top..bottom {
                         assert!(
                             !covered[(y - 10) as usize],
-                            "overlap len={len} threads={threads}"
+                            "overlap len={len} chunk={chunk}"
                         );
                         covered[(y - 10) as usize] = true;
                     }
-                    previous_end = bottom - 10;
+                    offset += chunk as usize;
                 }
-                assert!(
-                    covered.iter().all(|&c| c),
-                    "gap len={len} threads={threads}"
-                );
+                assert!(covered.iter().all(|&c| c), "gap len={len} chunk={chunk}");
             }
         }
     }

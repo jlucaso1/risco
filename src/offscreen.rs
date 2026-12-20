@@ -30,6 +30,8 @@ pub struct Offscreen {
     #[cfg(feature = "soft")]
     cache: core::cell::UnsafeCell<Vec<crate::soft::PlanCache>>,
     #[cfg(all(feature = "soft", feature = "std"))]
+    scratch: core::cell::UnsafeCell<crate::soft::ScratchPlans>,
+    #[cfg(all(feature = "soft", feature = "std"))]
     pool: Option<crate::soft::WorkerPool>,
 }
 
@@ -80,6 +82,11 @@ impl Offscreen {
             depth: Vec::new(),
             #[cfg(feature = "soft")]
             cache: core::cell::UnsafeCell::new(Vec::new()),
+            #[cfg(all(feature = "soft", feature = "std"))]
+            scratch: core::cell::UnsafeCell::new(crate::soft::ScratchPlans {
+                world: Vec::new(),
+                flat: Vec::new(),
+            }),
             #[cfg(all(feature = "soft", feature = "std"))]
             pool: None,
         })
@@ -222,6 +229,8 @@ impl Offscreen {
             depth: &mut self.depth,
             #[cfg(feature = "soft")]
             cache: &self.cache,
+            #[cfg(all(feature = "soft", feature = "std"))]
+            scratch: &self.scratch,
             #[cfg(all(feature = "soft", feature = "std"))]
             pool: self.pool.as_ref(),
             #[cfg(feature = "soft")]
@@ -378,6 +387,8 @@ pub struct SurfaceMut<'a> {
     #[cfg(feature = "soft")]
     cache: core::cell::UnsafeCell<Vec<crate::soft::PlanCache>>,
     #[cfg(all(feature = "soft", feature = "std"))]
+    scratch: core::cell::UnsafeCell<crate::soft::ScratchPlans>,
+    #[cfg(all(feature = "soft", feature = "std"))]
     pool: Option<crate::soft::WorkerPool>,
 }
 
@@ -396,6 +407,8 @@ pub(crate) struct Target<'a> {
     pub(crate) depth: &'a mut [f32],
     #[cfg(feature = "soft")]
     pub(crate) cache: &'a core::cell::UnsafeCell<Vec<crate::soft::PlanCache>>,
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pub(crate) scratch: &'a core::cell::UnsafeCell<crate::soft::ScratchPlans>,
     #[cfg(all(feature = "soft", feature = "std"))]
     pub(crate) pool: Option<&'a crate::soft::WorkerPool>,
     #[cfg(feature = "soft")]
@@ -455,6 +468,11 @@ impl<'a> SurfaceMut<'a> {
             #[cfg(feature = "soft")]
             cache: core::cell::UnsafeCell::new(Vec::new()),
             #[cfg(all(feature = "soft", feature = "std"))]
+            scratch: core::cell::UnsafeCell::new(crate::soft::ScratchPlans {
+                world: Vec::new(),
+                flat: Vec::new(),
+            }),
+            #[cfg(all(feature = "soft", feature = "std"))]
             pool: None,
         })
     }
@@ -513,6 +531,8 @@ impl<'a> SurfaceMut<'a> {
             depth: &mut self.depth,
             #[cfg(feature = "soft")]
             cache: &self.cache,
+            #[cfg(all(feature = "soft", feature = "std"))]
+            scratch: &self.scratch,
             #[cfg(all(feature = "soft", feature = "std"))]
             pool: self.pool.as_ref(),
             #[cfg(feature = "soft")]
@@ -5859,6 +5879,34 @@ mod tests {
                 "threshold tie skip {skip}"
             );
         }
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_backdrop_large_tri_matches_scalar() {
+        let mut world = Batch::default();
+        world
+            .triangle([
+                Vertex::new([-2., -2., 3.], [255, 0, 0, 255]),
+                Vertex::new([2., -2., 3.], [255, 0, 0, 255]),
+                Vertex::new([0., 2., 3.], [255, 0, 0, 255]),
+            ])
+            .unwrap();
+        let mut backdrop = Batch::default();
+        backdrop
+            .triangle([
+                Vertex::new([-40., -10., 0.], [10, 200, 30, 255]),
+                Vertex::new([140., -10., 0.], [40, 90, 220, 255]),
+                Vertex::new([50., 90., 0.], [240, 180, 20, 255]),
+            ])
+            .unwrap();
+        let scene = Composition {
+            clear: [0, 255, 0, 255],
+            camera: Camera::default(),
+            layers: [Layer::World(&world), Layer::Backdrop(&backdrop)],
+        };
+        let want = soft_world_pixels(&scene, 96, 64, None, true);
+        assert_eq!(soft_world_pixels(&scene, 96, 64, None, false), want);
     }
 
     #[cfg(feature = "soft")]

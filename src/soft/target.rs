@@ -67,6 +67,21 @@ enum StripJob<'x> {
     WorldStream {
         index: usize,
     },
+    ScratchWorld,
+    ScratchFlat,
+    BuildWorld {
+        batch: &'x Batch,
+        proj: &'x super::Projection,
+    },
+    #[cfg(feature = "mesh3d")]
+    BuildIndexed {
+        mesh: &'x crate::Mesh,
+        instances: &'x [crate::Transform3D],
+        base: [[f32; 4]; 4],
+    },
+    BuildFlat {
+        batch: &'x Batch,
+    },
     WorldBatch {
         batch: &'x Batch,
         proj: &'x super::Projection,
@@ -95,6 +110,7 @@ struct StripCtx<'x> {
     depth_base: *mut f32,
     depth_len: usize,
     cache: *const core::cell::UnsafeCell<Vec<super::PlanCache>>,
+    scratch: *const core::cell::UnsafeCell<super::ScratchPlans>,
     width: u32,
     height: u32,
     stride: usize,
@@ -147,6 +163,7 @@ impl StripCtx<'_> {
             // the calling thread before dispatch and after the
             // pool returns.
             cache: unsafe { &*self.cache },
+            scratch: unsafe { &*self.scratch },
             pool: None,
             simd_batch_ok: true,
             depth_min: 1.,
@@ -161,18 +178,48 @@ impl StripCtx<'_> {
         }
     }
 
+    fn scratch_world(&self) -> &[Option<super::WorldEntry>] {
+        // SAFETY: Same contract as `cache_ref`. The calling
+        // thread fills the scratch before dispatch and the pool
+        // blocks until every strip finishes, so reads here never
+        // race a mutation.
+        unsafe { &(*(*self.scratch).get()).world }
+    }
+
+    fn scratch_flat(&self) -> &[Option<super::FlatEntry>] {
+        // SAFETY: Same contract as `scratch_world`.
+        unsafe { &(*(*self.scratch).get()).flat }
+    }
+
+    fn scratch_world_ptr(&self) -> *mut Option<super::WorldEntry> {
+        // SAFETY: Same contract as `scratch_world`. Build jobs
+        // write disjoint ranges through this pointer after the
+        // caller sized the vec before dispatch.
+        unsafe { (*(*self.scratch).get()).world.as_mut_ptr() }
+    }
+
+    fn scratch_flat_ptr(&self) -> *mut Option<super::FlatEntry> {
+        // SAFETY: Same contract as `scratch_world_ptr`.
+        unsafe { (*(*self.scratch).get()).flat.as_mut_ptr() }
+    }
+
     fn finish(&self, id: usize, top: u32, bottom: u32, sub: &Target<'_>) {
         // SAFETY: `mins` and `oks` are the pool result buffers
-        // with one slot per worker. Each strip writes only its
-        // own slot, and the calling thread reads them after the
-        // pool job completes.
+        // with one slot per worker. Each worker writes only its
+        // own slot, reset to neutral by `run` before the job,
+        // and the calling thread reads them after the pool job
+        // completes. A worker may finish several chunks in one
+        // job, so results accumulate with min and AND.
         unsafe {
-            *self.mins.add(id) = if top < bottom {
+            let min_slot = self.mins.add(id);
+            let sub_min = if top < bottom {
                 sub.depth_min
             } else {
                 f32::INFINITY
             };
-            *self.oks.add(id) = sub.simd_batch_ok;
+            *min_slot = (*min_slot).min(sub_min);
+            let ok_slot = self.oks.add(id);
+            *ok_slot = *ok_slot && sub.simd_batch_ok;
         }
     }
 }
@@ -230,19 +277,8 @@ fn strip_run_flat_stream(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id:
             super::CacheKind::Flat(plans) => plans[entry_index],
             super::CacheKind::World { .. } => None,
         };
-        match plan {
-            Some(super::FlatEntry::Plan(plan)) => {
-                let tri = plan_nodes(&plan);
-                match sub.kernel_width() {
-                    8 => sub.rasterize_soft_flat::<8>(&tri, &plan),
-                    16 => sub.rasterize_soft_flat::<16>(&tri, &plan),
-                    _ => sub.rasterize_soft_flat::<4>(&tri, &plan),
-                }
-            }
-            Some(super::FlatEntry::Scalar(verts)) => {
-                sub.draw_triangle_z::<false>(&verts);
-            }
-            None => {}
+        if let Some(entry) = plan {
+            sub.draw_flat_entry(entry);
         }
     }
     ctx.finish(id, top, bottom, &sub);
@@ -264,38 +300,8 @@ fn strip_run_world_stream(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id
             super::CacheKind::World { plans, .. } => plans[entry_index],
             super::CacheKind::Flat(_) => None,
         };
-        match plan {
-            Some(super::WorldEntry::Plan(plan)) => {
-                let area_px =
-                    (plan.x_end() - plan.x_start()) as u64 * (plan.y_end() - plan.y_start()) as u64;
-                let cand_min = plan
-                    .raw()
-                    .depth
-                    .iter()
-                    .copied()
-                    .fold(f64::INFINITY, f64::min);
-                if area_px >= 8192
-                    && sub.depth_rejects_all(
-                        plan.x_start(),
-                        plan.x_end(),
-                        plan.y_start(),
-                        plan.y_end(),
-                        cand_min,
-                    )
-                {
-                    continue;
-                }
-                match sub.kernel_width() {
-                    8 => sub.rasterize_world_simd::<8>(&plan),
-                    16 => sub.rasterize_world_simd::<16>(&plan),
-                    _ => sub.rasterize_world_simd::<4>(&plan),
-                }
-            }
-            Some(super::WorldEntry::Scalar(raw)) => {
-                let (raw, top_left, area) = super::normalize_world(&raw);
-                sub.rasterize_world_scalar(&raw, &top_left, area);
-            }
-            None => {}
+        if let Some(entry) = plan {
+            sub.draw_world_entry(entry);
         }
     }
     ctx.finish(id, top, bottom, &sub);
@@ -351,6 +357,142 @@ fn strip_run_backdrop(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: us
     ctx.finish(id, top, bottom, &sub);
 }
 
+/// Classify one projected world triangle into a scratch entry.
+/// Matches the retained stream builder: the per-triangle plan
+/// proof gates kernel use, an ineligible triangle keeps its own
+/// scalar entry, and neighbors are unaffected. The dynamic
+/// serial path adds a whole-batch sliver guard on top; planning
+/// in parallel ranges cannot reproduce that ordering, and the
+/// retained streams establish that per-triangle classification
+/// alone keeps the bytes identical to the scalar reference.
+#[cfg(feature = "std")]
+fn world_entry_for(
+    raw: Option<super::WorldTriRaw>,
+    width: u32,
+    height: u32,
+) -> Option<super::WorldEntry> {
+    let raw = raw?;
+    match super::SlimWorldTri::try_new(&raw, width, height) {
+        super::Build::Plan(plan) => Some(super::WorldEntry::Plan(plan)),
+        super::Build::Skip => None,
+        super::Build::Ineligible => Some(super::WorldEntry::Scalar(raw)),
+    }
+}
+
+#[cfg(feature = "std")]
+fn strip_run_build_world(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
+    let _ = id;
+    let ctx = strip_ctx(ptr);
+    let StripJob::BuildWorld { batch, proj } = ctx.job else {
+        return;
+    };
+    let triangles = batch.vertices().as_chunks::<3>().0;
+    let entries = ctx.scratch_world_ptr();
+    for index in top..bottom {
+        let entry = world_entry_for(
+            project_raw(&triangles[index as usize], proj, ctx.width, ctx.height),
+            ctx.width,
+            ctx.height,
+        );
+        // SAFETY: The pool partitioned [0, total) into disjoint
+        // ranges, the caller sized the vec to total before
+        // dispatch, and this worker owns [top, bottom).
+        unsafe {
+            entries.add(index as usize).write(entry);
+        }
+    }
+}
+
+#[cfg(all(feature = "std", feature = "mesh3d"))]
+fn strip_run_build_indexed(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
+    let _ = id;
+    let ctx = strip_ctx(ptr);
+    let StripJob::BuildIndexed {
+        mesh,
+        instances,
+        base,
+    } = ctx.job
+    else {
+        return;
+    };
+    let triangles = mesh.indices().as_chunks::<3>().0;
+    let per_instance = triangles.len();
+    let entries = ctx.scratch_world_ptr();
+    let mut index = top as usize;
+    let end = bottom as usize;
+    while index < end {
+        let instance = index / per_instance;
+        let offset = index % per_instance;
+        let take = (per_instance - offset).min(end - index);
+        let composed = crate::multiply_matrix(&base, &instances[instance].columns());
+        for step in 0..take {
+            let indices = triangles[offset + step];
+            let tri = indices.map(|i| mesh.vertices()[i as usize]);
+            let entry = world_entry_for(
+                project_raw_matrix(&composed, &tri, ctx.width, ctx.height),
+                ctx.width,
+                ctx.height,
+            );
+            // SAFETY: Same disjoint-range contract as the batch
+            // build runner.
+            unsafe {
+                entries.add(index + step).write(entry);
+            }
+        }
+        index += take;
+    }
+}
+
+#[cfg(feature = "std")]
+fn strip_run_build_flat(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
+    let _ = id;
+    let ctx = strip_ctx(ptr);
+    let StripJob::BuildFlat { batch } = ctx.job else {
+        return;
+    };
+    let sub = ctx.subtarget(0, 0);
+    let triangles = batch.vertices().as_chunks::<3>().0;
+    let entries = ctx.scratch_flat_ptr();
+    for index in top..bottom {
+        let entry = sub.flat_entry_for(&triangles[index as usize]);
+        // SAFETY: Same disjoint-range contract as the batch
+        // build runner.
+        unsafe {
+            entries.add(index as usize).write(entry);
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+fn strip_run_scratch_world(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
+    let ctx = strip_ctx(ptr);
+    if !matches!(ctx.job, StripJob::ScratchWorld) {
+        return;
+    }
+    let mut sub = ctx.subtarget(top, bottom);
+    for &entry in ctx.scratch_world() {
+        if let Some(entry) = entry {
+            sub.draw_world_entry(entry);
+        }
+    }
+    ctx.finish(id, top, bottom, &sub);
+}
+
+#[cfg(feature = "std")]
+fn strip_run_scratch_flat(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
+    let ctx = strip_ctx(ptr);
+    if !matches!(ctx.job, StripJob::ScratchFlat) {
+        return;
+    }
+    let mut sub = ctx.subtarget(top, bottom);
+    for &entry in ctx.scratch_flat() {
+        if let Some(entry) = entry {
+            sub.draw_flat_entry(entry);
+        }
+    }
+    ctx.finish(id, top, bottom, &sub);
+}
+
 impl Target<'_> {
     #[cfg(feature = "soft")]
     fn kernel_width(&self) -> u8 {
@@ -366,15 +508,19 @@ impl Target<'_> {
     /// unchanged. Small targets and empty batches stay serial so
     /// dispatch cost never dominates. Depth minima and guard
     /// flags merge back after the join.
+    /// Publish one pool job over `[0, y1)` and wait for every
+    /// worker. Row jobs pass the target height. Plan-build jobs
+    /// pass a triangle count instead and read the range as
+    /// triangle indices; the pool only splits ranges.
     #[cfg(feature = "std")]
-    fn run_strips(&mut self, job: StripJob<'_>, run: super::pool::StripRun) {
-        let pool = self.pool.expect("run_strips requires a pool");
-        let threads = pool.threads();
+    fn run_ranges(&mut self, job: StripJob<'_>, run: super::pool::StripRun, y1: u32) {
+        let pool = self.pool.expect("run_ranges requires a pool");
         let mut ctx = StripCtx {
             pixels_base: self.pixels.as_mut_ptr(),
             depth_base: self.depth.as_mut_ptr(),
             depth_len: self.depth.len(),
             cache: self.cache as *const _,
+            scratch: self.scratch as *const _,
             width: self.width,
             height: self.height,
             stride: self.stride,
@@ -391,15 +537,21 @@ impl Target<'_> {
             &mut ctx as *mut StripCtx<'_> as *mut core::ffi::c_void,
             run,
             0,
-            self.height,
+            y1,
         );
+    }
+
+    #[cfg(feature = "std")]
+    fn run_strips(&mut self, job: StripJob<'_>, run: super::pool::StripRun) {
+        let threads = self.pool.expect("run_strips requires a pool").threads();
+        self.run_ranges(job, run, self.height);
+        let pool = self.pool.expect("run_strips requires a pool");
         let mut min_depth = f32::INFINITY;
         let mut all_ok = true;
         for id in 0..threads {
-            let (top, bottom) = super::pool::strip_range(0, self.height, threads, id);
-            if top < bottom {
-                min_depth = min_depth.min(pool.mins()[id]);
-            }
+            // Idle workers keep the neutral slot values the pool
+            // reset at publish, so they cannot move the merge.
+            min_depth = min_depth.min(pool.mins()[id]);
             all_ok &= pool.oks()[id];
         }
         if min_depth < self.depth_min {
@@ -429,6 +581,10 @@ impl Target<'_> {
             self.run_strips(StripJob::FlatStream { index: 0 }, strip_run_flat_stream);
             return true;
         }
+        if !IGNORE_Z && self.build_scratch_flat(batch) {
+            self.run_strips(StripJob::ScratchFlat, strip_run_scratch_flat);
+            return true;
+        }
         self.run_strips(
             StripJob::BatchZ {
                 batch,
@@ -448,6 +604,10 @@ impl Target<'_> {
             self.run_strips(StripJob::WorldStream { index: 0 }, strip_run_world_stream);
             return true;
         }
+        if self.build_scratch_world(batch, proj) {
+            self.run_strips(StripJob::ScratchWorld, strip_run_scratch_world);
+            return true;
+        }
         self.run_strips(StripJob::WorldBatch { batch, proj }, strip_run_world_batch);
         true
     }
@@ -461,6 +621,10 @@ impl Target<'_> {
     ) -> bool {
         if !self.strips_enabled() || instances.is_empty() || mesh.indices().is_empty() {
             return false;
+        }
+        if self.build_scratch_indexed(mesh, instances, base) {
+            self.run_strips(StripJob::ScratchWorld, strip_run_scratch_world);
+            return true;
         }
         self.run_strips(
             StripJob::IndexedWorld {
@@ -488,6 +652,118 @@ impl Target<'_> {
             return false;
         }
         self.run_strips(StripJob::Backdrop { batch }, strip_run_backdrop);
+        true
+    }
+
+    /// Size the world scratch for `total` entries and clear it.
+    /// Only the calling thread touches the scratch here; no
+    /// strip job runs while it sizes. Capacity persists across
+    /// draws, so steady state allocates nothing.
+    #[cfg(feature = "std")]
+    fn scratch_world_size(&mut self, total: usize) -> bool {
+        if u32::try_from(total).is_err() {
+            return false;
+        }
+        // SAFETY: Only the calling thread touches the scratch
+        // here; no strip job runs while it sizes.
+        let scratch = unsafe { &mut *self.scratch.get() };
+        scratch.world.clear();
+        if reserve_exact(&mut scratch.world, total).is_err() {
+            return false;
+        }
+        scratch.world.resize(total, None);
+        true
+    }
+
+    /// Size the flat scratch for `total` entries and clear it.
+    /// Same calling-thread contract as `scratch_world_size`.
+    #[cfg(feature = "std")]
+    fn scratch_flat_size(&mut self, total: usize) -> bool {
+        if u32::try_from(total).is_err() {
+            return false;
+        }
+        // SAFETY: Only the calling thread touches the scratch
+        // here; no strip job runs while it sizes.
+        let scratch = unsafe { &mut *self.scratch.get() };
+        scratch.flat.clear();
+        if reserve_exact(&mut scratch.flat, total).is_err() {
+            return false;
+        }
+        scratch.flat.resize(total, None);
+        true
+    }
+
+    /// Project and plan one dynamic world batch into the scratch
+    /// in parallel triangle ranges. Returns false when capacity
+    /// cannot be reserved, leaving the per-strip batch job as
+    /// the fallback.
+    #[cfg(feature = "std")]
+    fn build_scratch_world(&mut self, batch: &Batch, proj: &super::Projection) -> bool {
+        let total = batch.vertices().as_chunks::<3>().0.len();
+        if !self.scratch_world_size(total) {
+            return false;
+        }
+        self.run_ranges(
+            StripJob::BuildWorld { batch, proj },
+            strip_run_build_world,
+            total as u32,
+        );
+        true
+    }
+
+    /// Project and plan one indexed draw into the scratch in
+    /// parallel flattened (instance, triangle) ranges. Returns
+    /// false on capacity failure, leaving the per-strip indexed
+    /// job as fallback.
+    #[cfg(all(feature = "std", feature = "mesh3d"))]
+    fn build_scratch_indexed(
+        &mut self,
+        mesh: &crate::Mesh,
+        instances: &[crate::Transform3D],
+        base: &[[f32; 4]; 4],
+    ) -> bool {
+        let Some(total) = mesh
+            .indices()
+            .as_chunks::<3>()
+            .0
+            .len()
+            .checked_mul(instances.len())
+        else {
+            return false;
+        };
+        if !self.scratch_world_size(total) {
+            return false;
+        }
+        self.run_ranges(
+            StripJob::BuildIndexed {
+                mesh,
+                instances,
+                base: *base,
+            },
+            strip_run_build_indexed,
+            total as u32,
+        );
+        true
+    }
+
+    /// Plan one dynamic flat batch into the scratch in parallel
+    /// triangle ranges. Returns false on the same eligibility
+    /// exits as the retained builder, leaving the per-strip span
+    /// job as the fallback for rect and z-crossing batches.
+    #[cfg(feature = "std")]
+    fn build_scratch_flat(&mut self, batch: &Batch) -> bool {
+        if !self.flat_batch_eligible(batch) {
+            return false;
+        }
+        let total = batch.vertices().as_chunks::<3>().0.len();
+        if !self.scratch_flat_size(total) {
+            return false;
+        }
+        self.run_ranges(
+            StripJob::BuildFlat { batch },
+            strip_run_build_flat,
+            total as u32,
+        );
         true
     }
 
@@ -711,8 +987,19 @@ impl Target<'_> {
         x_start: u32,
     ) {
         let px = f64::from(x) + 0.5;
-        if covered_weights(&tri[0], &tri[1], &tri[2], top_left, px, py).is_none() {
-            return;
+        match stepped_coverage(
+            plan.step_w_x(),
+            row_w0,
+            f64::from(x - x_start),
+            plan.guard_eps(),
+        ) {
+            Some(true) => {}
+            Some(false) => return,
+            None => {
+                if covered_weights(&tri[0], &tri[1], &tri[2], top_left, px, py).is_none() {
+                    return;
+                }
+            }
         }
         if i64::from(x) - *resync_x >= 128 {
             let dxw = f64::from(x - x_start);
@@ -837,33 +1124,35 @@ impl Target<'_> {
                 super::CacheKind::Flat(plans) => plans[entry_index],
                 super::CacheKind::World { .. } => return,
             };
-            match plan {
-                Some(super::FlatEntry::Plan(plan)) => {
-                    let tri = plan_nodes(&plan);
-                    match self.kernel_width() {
-                        8 => self.rasterize_soft_flat::<8>(&tri, &plan),
-                        16 => self.rasterize_soft_flat::<16>(&tri, &plan),
-                        _ => self.rasterize_soft_flat::<4>(&tri, &plan),
-                    }
-                }
-                Some(super::FlatEntry::Scalar(verts)) => {
-                    self.draw_triangle_z::<false>(&verts);
-                }
-                None => {}
+            if let Some(entry) = plan {
+                self.draw_flat_entry(entry);
             }
         }
     }
 
     #[cfg(feature = "soft")]
-    #[cfg(feature = "soft")]
     fn build_flat_stream(&self, batch: &Batch) -> Option<Vec<Option<super::FlatEntry>>> {
-        use super::{Build, SlimTri};
+        let mut plans = Vec::new();
+        if self.build_flat_into(batch, &mut plans) {
+            Some(plans)
+        } else {
+            None
+        }
+    }
+
+    /// Fill `plans` with flat entries for `batch`, reusing its
+    /// capacity. Returns false when the batch keeps the dynamic
+    /// span path (rect pairs or z crossings) or capacity cannot
+    /// be reserved; retained and scratch callers both fall back
+    /// to their dynamic paths in that case.
+    /// Whether a flat batch may use stream entries at all.
+    /// Rect pairs keep their faster span path and Z-crossing
+    /// triangles keep the scalar clip path, so either one keeps
+    /// the whole batch dynamic. Checking here keeps repeated
+    /// draws of such a retained batch allocation-free.
+    #[cfg(feature = "soft")]
+    fn flat_batch_eligible(&self, batch: &Batch) -> bool {
         let triangles = batch.vertices().as_chunks::<3>().0;
-        // Eligibility first, before allocating. Rect pairs keep
-        // their faster span path and Z-crossing triangles keep the
-        // scalar clip path, so either one keeps the whole batch
-        // dynamic. Checking here keeps repeated draws of such a
-        // retained batch allocation-free.
         let mut scan = 0;
         while scan < triangles.len() {
             if scan + 1 < triangles.len()
@@ -875,59 +1164,72 @@ impl Target<'_> {
                 )
                 .is_some()
             {
-                return None;
+                return false;
             }
             if triangles[scan]
                 .iter()
                 .any(|v| v.position[2] < -1. || v.position[2] > 1.)
             {
-                return None;
+                return false;
             }
             scan += 1;
         }
-        let mut plans = Vec::new();
-        reserve_exact(&mut plans, triangles.len()).ok()?;
-        let mut index = 0;
-        while index < triangles.len() {
-            let tri = &triangles[index];
-            let positions = [tri[0].position, tri[1].position, tri[2].position];
-            if !positions.iter().all(|p| p.iter().all(|v| v.is_finite())) {
-                plans.push(None);
-                index += 1;
-                continue;
-            }
-            let xs = [
-                f64::from(positions[0][0]),
-                f64::from(positions[1][0]),
-                f64::from(positions[2][0]),
-            ];
-            let ys = [
-                f64::from(positions[0][1]),
-                f64::from(positions[1][1]),
-                f64::from(positions[2][1]),
-            ];
-            let min_x = xs.iter().copied().fold(f64::INFINITY, f64::min);
-            let max_x = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let min_y = ys.iter().copied().fold(f64::INFINITY, f64::min);
-            let max_y = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            if max_x < 0.5
-                || min_x > f64::from(self.width) - 0.5
-                || max_y < 0.5
-                || min_y > f64::from(self.height) - 0.5
-            {
-                plans.push(None);
-                index += 1;
-                continue;
-            }
-            let colors = core::array::from_fn(|i| tri[i].color.map(|c| f32::from(c) / 255.));
-            match SlimTri::try_new(xs, ys, colors, self.width, self.height) {
-                Build::Plan(plan) => plans.push(Some(super::FlatEntry::Plan(plan))),
-                Build::Skip => plans.push(None),
-                Build::Ineligible => plans.push(Some(super::FlatEntry::Scalar(*tri))),
-            }
-            index += 1;
+        true
+    }
+
+    /// Classify one flat triangle into a stream entry. Shared
+    /// by the sequential retained builder and the parallel
+    /// scratch build, so both classify identically.
+    #[cfg(feature = "soft")]
+    fn flat_entry_for(&self, tri: &[Vertex; 3]) -> Option<super::FlatEntry> {
+        use super::{Build, SlimTri};
+        let positions = [tri[0].position, tri[1].position, tri[2].position];
+        if !positions.iter().all(|p| p.iter().all(|v| v.is_finite())) {
+            return None;
         }
-        Some(plans)
+        let xs = [
+            f64::from(positions[0][0]),
+            f64::from(positions[1][0]),
+            f64::from(positions[2][0]),
+        ];
+        let ys = [
+            f64::from(positions[0][1]),
+            f64::from(positions[1][1]),
+            f64::from(positions[2][1]),
+        ];
+        let min_x = xs.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_x = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let min_y = ys.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_y = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if max_x < 0.5
+            || min_x > f64::from(self.width) - 0.5
+            || max_y < 0.5
+            || min_y > f64::from(self.height) - 0.5
+        {
+            return None;
+        }
+        let colors = core::array::from_fn(|i| tri[i].color.map(|c| f32::from(c) / 255.));
+        match SlimTri::try_new(xs, ys, colors, self.width, self.height) {
+            Build::Plan(plan) => Some(super::FlatEntry::Plan(plan)),
+            Build::Skip => None,
+            Build::Ineligible => Some(super::FlatEntry::Scalar(*tri)),
+        }
+    }
+
+    #[cfg(feature = "soft")]
+    fn build_flat_into(&self, batch: &Batch, plans: &mut Vec<Option<super::FlatEntry>>) -> bool {
+        if !self.flat_batch_eligible(batch) {
+            return false;
+        }
+        let triangles = batch.vertices().as_chunks::<3>().0;
+        plans.clear();
+        if reserve_exact(plans, triangles.len()).is_err() {
+            return false;
+        }
+        for tri in triangles {
+            plans.push(self.flat_entry_for(tri));
+        }
+        true
     }
 
     #[cfg(feature = "soft")]
@@ -1021,6 +1323,65 @@ impl Target<'_> {
         }
     }
 
+    /// Draw one world stream entry through the path its kind
+    /// selects. Shared by retained replay, scratch strip jobs
+    /// and cached stream strip jobs so every route rasterizes
+    /// an entry identically.
+    #[cfg(feature = "soft")]
+    fn draw_world_entry(&mut self, entry: super::WorldEntry) {
+        match entry {
+            super::WorldEntry::Plan(plan) => {
+                let area_px =
+                    (plan.x_end() - plan.x_start()) as u64 * (plan.y_end() - plan.y_start()) as u64;
+                let cand_min = plan
+                    .raw()
+                    .depth
+                    .iter()
+                    .copied()
+                    .fold(f64::INFINITY, f64::min);
+                if area_px >= 8192
+                    && self.depth_rejects_all(
+                        plan.x_start(),
+                        plan.x_end(),
+                        plan.y_start(),
+                        plan.y_end(),
+                        cand_min,
+                    )
+                {
+                    return;
+                }
+                match self.kernel_width() {
+                    8 => self.rasterize_world_simd::<8>(&plan),
+                    16 => self.rasterize_world_simd::<16>(&plan),
+                    _ => self.rasterize_world_simd::<4>(&plan),
+                }
+            }
+            super::WorldEntry::Scalar(raw) => {
+                let (raw, top_left, area) = super::normalize_world(&raw);
+                self.rasterize_world_scalar(&raw, &top_left, area);
+            }
+        }
+    }
+
+    /// Draw one flat stream entry through the path its kind
+    /// selects. Shared by retained replay and scratch strip jobs.
+    #[cfg(feature = "soft")]
+    fn draw_flat_entry(&mut self, entry: super::FlatEntry) {
+        match entry {
+            super::FlatEntry::Plan(plan) => {
+                let tri = plan_nodes(&plan);
+                match self.kernel_width() {
+                    8 => self.rasterize_soft_flat::<8>(&tri, &plan),
+                    16 => self.rasterize_soft_flat::<16>(&tri, &plan),
+                    _ => self.rasterize_soft_flat::<4>(&tri, &plan),
+                }
+            }
+            super::FlatEntry::Scalar(verts) => {
+                self.draw_triangle_z::<false>(&verts);
+            }
+        }
+    }
+
     #[cfg(feature = "soft")]
     fn stream_world(&mut self, cache_index: usize) {
         let count = match &self.cache_ref()[cache_index].kind {
@@ -1032,38 +1393,8 @@ impl Target<'_> {
                 super::CacheKind::World { plans, .. } => plans[index],
                 super::CacheKind::Flat(_) => return,
             };
-            match plan {
-                Some(super::WorldEntry::Plan(plan)) => {
-                    let area_px = (plan.x_end() - plan.x_start()) as u64
-                        * (plan.y_end() - plan.y_start()) as u64;
-                    let cand_min = plan
-                        .raw()
-                        .depth
-                        .iter()
-                        .copied()
-                        .fold(f64::INFINITY, f64::min);
-                    if area_px >= 8192
-                        && self.depth_rejects_all(
-                            plan.x_start(),
-                            plan.x_end(),
-                            plan.y_start(),
-                            plan.y_end(),
-                            cand_min,
-                        )
-                    {
-                        continue;
-                    }
-                    match self.kernel_width() {
-                        8 => self.rasterize_world_simd::<8>(&plan),
-                        16 => self.rasterize_world_simd::<16>(&plan),
-                        _ => self.rasterize_world_simd::<4>(&plan),
-                    }
-                }
-                Some(super::WorldEntry::Scalar(raw)) => {
-                    let (raw, top_left, area) = super::normalize_world(&raw);
-                    self.rasterize_world_scalar(&raw, &top_left, area);
-                }
-                None => {}
+            if let Some(entry) = plan {
+                self.draw_world_entry(entry);
             }
         }
     }
@@ -1448,8 +1779,19 @@ impl Target<'_> {
         const_alpha_q: i32,
     ) {
         let px = f64::from(x) + 0.5;
-        if !Self::world_covered(plan, px, py) {
-            return;
+        match stepped_coverage(
+            plan.step_w_x(),
+            row_w0,
+            f64::from(x - x_start),
+            plan.guard_eps(),
+        ) {
+            Some(true) => {}
+            Some(false) => return,
+            None => {
+                if !Self::world_covered(plan, px, py) {
+                    return;
+                }
+            }
         }
         if i64::from(x) - *resync_x >= 128 {
             let dxw = f64::from(x - x_start);
@@ -1601,6 +1943,33 @@ impl Target<'_> {
         if area == 0. {
             return;
         }
+        // Span path for wide triangles: interior blocks classify
+        // by their depth slice in one pass. All-pass blocks draw
+        // through the flat kernel exactly as the all-pass bounds
+        // path below does, all-fail blocks draw nothing, and
+        // partial blocks plus fringe pixels keep the exact
+        // scalar test. Narrow triangles keep the scalar loop.
+        #[cfg(test)]
+        let skip_simd = self.skip_simd;
+        #[cfg(not(test))]
+        let skip_simd = false;
+        if !skip_simd {
+            let xs = [nodes[0].x, nodes[1].x, nodes[2].x];
+            let ys = [nodes[0].y, nodes[1].y, nodes[2].y];
+            // Node colors already ride in 0..1 fractions.
+            let colors = [nodes[0].color, nodes[1].color, nodes[2].color];
+            if let super::Build::Plan(plan) =
+                super::SlimTri::try_new(xs, ys, colors, self.width, self.height)
+                && plan.x_end() - plan.x_start() >= 32
+            {
+                match self.kernel_width() {
+                    8 => self.rasterize_backdrop_plan::<8>(&nodes, &top_left, area, &plan),
+                    16 => self.rasterize_backdrop_plan::<16>(&nodes, &top_left, area, &plan),
+                    _ => self.rasterize_backdrop_plan::<4>(&nodes, &top_left, area, &plan),
+                }
+                return;
+            }
+        }
         let xs = [nodes[0].x, nodes[1].x, nodes[2].x];
         let ys = [nodes[0].y, nodes[1].y, nodes[2].y];
         let x_start = clamp_floor_u32(xs.iter().copied().fold(f64::INFINITY, f64::min), self.width);
@@ -1662,6 +2031,170 @@ impl Target<'_> {
             }
         }
     }
+
+    /// One backdrop pixel through the exact scalar test and
+    /// blend. Used for fringe pixels and depth-partial blocks
+    /// in the span path.
+    #[cfg(feature = "soft")]
+    fn backdrop_pixel(
+        &mut self,
+        nodes: &[Node; 3],
+        top_left: &[bool; 3],
+        area: f64,
+        x: u32,
+        y: u32,
+    ) {
+        const BACKDROP_DEPTH: f32 = 65534. / 65535.;
+        let depth_index = (y - self.y_offset) as usize * self.width as usize + x as usize;
+        if self.depth[depth_index] <= BACKDROP_DEPTH {
+            return;
+        }
+        let px = f64::from(x) + 0.5;
+        let py = f64::from(y) + 0.5;
+        if let Some(w) = covered_weights(&nodes[0], &nodes[1], &nodes[2], top_left, px, py) {
+            let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
+            self.blend_gradient_at(index, w, area, [&nodes[0], &nodes[1], &nodes[2]]);
+        }
+    }
+
+    /// Backdrop triangle through its slim plan. Interior blocks
+    /// classify by depth slice: all-fail blocks skip, all-pass
+    /// blocks run the flat kernel, and partial blocks plus
+    /// fringe pixels use the scalar test, so bytes match the
+    /// scalar loop pixel for pixel.
+    #[cfg(feature = "soft")]
+    fn rasterize_backdrop_plan<const L: usize>(
+        &mut self,
+        nodes: &[Node; 3],
+        top_left: &[bool; 3],
+        area: f64,
+        plan: &super::SlimTri,
+    ) {
+        const BACKDROP_DEPTH: f32 = 65534. / 65535.;
+        let tri = plan_nodes(plan);
+        let plan_area = plan.area();
+        let premultiply = plan.premultiply();
+        let y_lo = plan.y_start().max(self.strip_top);
+        let y_hi = plan.y_end().min(self.strip_bottom);
+        if y_lo >= y_hi {
+            return;
+        }
+        let step_q = plan.step_q();
+        let alpha_step_q = plan.alpha_step_q();
+        let blend = plan.blend();
+        let const_alpha_q = plan.const_alpha_q();
+        let step_w_y = [
+            plan.xs()[2] - plan.xs()[1],
+            plan.xs()[0] - plan.xs()[2],
+            plan.xs()[1] - plan.xs()[0],
+        ];
+        let mut w0 = weights_at(
+            plan.xs(),
+            plan.ys(),
+            f64::from(plan.x_start()) + 0.5,
+            f64::from(y_lo) + 0.5,
+        );
+        for y in y_lo..y_hi {
+            let py = f64::from(y) + 0.5;
+            if (y - y_lo) % 256 == 0 {
+                w0 = weights_at(plan.xs(), plan.ys(), f64::from(plan.x_start()) + 0.5, py);
+            }
+            let (outer_first, first, last, outer_last) = interior_span(
+                plan.step_w_x(),
+                plan.inv_step_w_x(),
+                plan.guard_eps(),
+                plan.x_start(),
+                plan.x_end(),
+                &w0,
+            );
+            let row_w0 = w0;
+            for i in 0..3 {
+                w0[i] += step_w_y[i];
+            }
+            let mut resync_x: i64 = i64::from(outer_first) - 128;
+            let mut acc = [0i32; 3];
+            let mut alpha_acc = 0i32;
+            for x in outer_first..first {
+                self.backdrop_pixel(nodes, top_left, area, x, y);
+            }
+            let mut x = first;
+            while x < last {
+                if i64::from(x) - resync_x >= 128 {
+                    let dxw = f64::from(x - plan.x_start());
+                    let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
+                    let src = src_from_weights(w_at, plan_area, [&tri[0], &tri[1], &tri[2]]);
+                    for c in 0..3 {
+                        acc[c] = (src[c] * premultiply * 255. * 65_536.).round() as i32;
+                    }
+                    alpha_acc = (src[3] * 16_777_216.).round() as i32;
+                    resync_x = i64::from(x);
+                }
+                if last - x < L as u32 {
+                    break;
+                }
+                let depth_base = (y - self.y_offset) as usize * self.width as usize + x as usize;
+                let mut chunk_min = f32::INFINITY;
+                let mut chunk_max = 0f32;
+                for &stored in &self.depth[depth_base..depth_base + L] {
+                    chunk_min = chunk_min.min(stored);
+                    chunk_max = chunk_max.max(stored);
+                }
+                if chunk_max <= BACKDROP_DEPTH {
+                    x += L as u32;
+                    continue;
+                }
+                if chunk_min <= BACKDROP_DEPTH {
+                    for lane_x in x..x + L as u32 {
+                        self.backdrop_pixel(nodes, top_left, area, lane_x, y);
+                    }
+                    x += L as u32;
+                    continue;
+                }
+                let dx = i64::from(x) - resync_x;
+                let mut acc_block = [0i32; 4];
+                for c in 0..3 {
+                    let value = i64::from(acc[c]) + i64::from(step_q[c]) * dx;
+                    acc_block[c] = value.clamp(-(255 << 16), 2 * (255 << 16)) as i32;
+                }
+                let alpha_value = i64::from(alpha_acc) + i64::from(alpha_step_q) * dx;
+                let ctx = super::FlatCtx {
+                    acc: acc_block,
+                    step: step_q,
+                    alpha_acc: alpha_value.clamp(0, 1 << 24) as i32,
+                    alpha_step: alpha_step_q,
+                    blend,
+                    const_alpha_q,
+                };
+                let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
+                let fallback =
+                    super::flat_block_for::<L>(&mut self.pixels[base..base + L * 4], &ctx);
+                if fallback != 0 {
+                    for lane in 0..L {
+                        if (fallback >> lane) & 1 == 1 {
+                            let lane_x = x + lane as u32;
+                            let index =
+                                (y - self.y_offset) as usize * self.stride + lane_x as usize * 4;
+                            let (w, _) = direct_at(
+                                &tri[0],
+                                &tri[1],
+                                &tri[2],
+                                f64::from(lane_x) + 0.5,
+                                py,
+                                plan_area,
+                            );
+                            let pixel =
+                                &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
+                            blend_gradient_pixel(pixel, w, plan_area, [&tri[0], &tri[1], &tri[2]]);
+                        }
+                    }
+                }
+                x += L as u32;
+            }
+            for lane_x in x..outer_last {
+                self.backdrop_pixel(nodes, top_left, area, lane_x, y);
+            }
+        }
+    }
 }
 
 /// Size the depth buffer for one composition. Growth reserves
@@ -1701,6 +2234,33 @@ fn plan_nodes(plan: &super::SlimTri) -> [Node; 3] {
         z: 0.,
         color: plan.colors()[i],
     })
+}
+
+/// Coverage decision from weights stepped from the row start.
+/// Stepped weights differ from the direct edge functions by
+/// far below the plan guard epsilon, the same margin the
+/// interior span proof relies on, so a weight past the margin
+/// decides coverage outright. Weights inside the margin
+/// return `None` and the caller runs the exact direct test.
+/// Edge pixels live inside the margin by construction, so
+/// top-left ties keep the exact path.
+fn stepped_coverage(
+    step_w_x: [f64; 3],
+    row_w0: [f64; 3],
+    dxw: f64,
+    guard_eps: f64,
+) -> Option<bool> {
+    let mut borderline = false;
+    for i in 0..3 {
+        let w = row_w0[i] + step_w_x[i] * dxw;
+        if w < -guard_eps {
+            return Some(false);
+        }
+        if w <= guard_eps {
+            borderline = true;
+        }
+    }
+    if borderline { None } else { Some(true) }
 }
 
 /// Proven interior span of one row for the soft kernels. The
