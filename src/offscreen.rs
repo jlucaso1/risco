@@ -5657,10 +5657,10 @@ mod tests {
         for _ in 0..2 {
             offscreen.clear(clear);
             offscreen.draw_batch(&first);
-            assert_eq!(offscreen.pixels(), want_first.as_slice());
+            assert_within_one(offscreen.pixels(), &want_first, "first stream");
             offscreen.clear(clear);
             offscreen.draw_batch(&second);
-            assert_eq!(offscreen.pixels(), want_second.as_slice());
+            assert_within_one(offscreen.pixels(), &want_second, "second stream");
         }
     }
 

@@ -1172,6 +1172,8 @@ impl Target<'_> {
         }
         let step_q = plan.step_q();
         let alpha_step_q = plan.alpha_step_q();
+        let step_q_y = plan.step_q_y();
+        let alpha_step_q_y = plan.alpha_step_q_y();
         let blend = plan.blend();
         let const_alpha_q = plan.const_alpha_q();
         // Narrow triangles: per-row span setup costs more than the
@@ -1202,10 +1204,31 @@ impl Target<'_> {
             f64::from(plan.x_start()) + 0.5,
             f64::from(y_lo) + 0.5,
         );
+        // Row accumulator at (x_start, y_lo), stepped down the
+        // triangle by the per-row fixed-point steps and resynced
+        // from direct evaluation with the weights every 256
+        // rows. The drift between resyncs stays under the
+        // quarter-byte bound the plan width guard proves.
+        let mut acc_row = [0i64; 3];
+        let mut alpha_row: i64;
+        {
+            let src = src_from_weights(w0, area, [&tri[0], &tri[1], &tri[2]]);
+            for c in 0..3 {
+                acc_row[c] = i64::from(round_i32(src[c] * premultiply * 255. * 65_536.));
+            }
+            alpha_row = i64::from(round_i32(src[3] * 16_777_216.));
+        }
         for y in y_lo..y_hi {
             let py = f64::from(y) + 0.5;
             if (y - y_lo) % 256 == 0 {
                 w0 = weights_at(plan.xs(), plan.ys(), f64::from(plan.x_start()) + 0.5, py);
+                if y != y_lo {
+                    let src = src_from_weights(w0, area, [&tri[0], &tri[1], &tri[2]]);
+                    for c in 0..3 {
+                        acc_row[c] = i64::from(round_i32(src[c] * premultiply * 255. * 65_536.));
+                    }
+                    alpha_row = i64::from(round_i32(src[3] * 16_777_216.));
+                }
                 if walk.ok {
                     walk.resync(
                         plan.step_w_x(),
@@ -1241,25 +1264,21 @@ impl Target<'_> {
             for i in 0..3 {
                 w0[i] += step_w_y[i];
             }
-            // Resync state walks the row left to right across all
-            // three segments. Starting it 128 pixels behind the
-            // row forces a direct evaluation before the first use.
-            let mut resync_x: i64 = i64::from(outer_first) - 128;
-            let mut acc = [0i32; 3];
-            let mut alpha_acc = 0i32;
+            // Accumulator state for this row: the row-start
+            // value at x_start. Fringe and interior pixels add
+            // the horizontal step times their distance from it.
+            let mut acc = acc_row;
+            let mut alpha_acc = alpha_row;
             for x in outer_first..first {
                 self.soft_fringe::<false>(
                     tri,
                     &top_left,
-                    area,
                     plan,
-                    premultiply,
                     py,
                     y,
                     x,
                     &mut acc,
                     &mut alpha_acc,
-                    &mut resync_x,
                     row_w0,
                     plan.x_start(),
                     step_q,
@@ -1269,42 +1288,64 @@ impl Target<'_> {
                 );
             }
             let mut x = first;
-            while x < last {
-                if i64::from(x) - resync_x >= 128 {
-                    let dxw = f64::from(x - plan.x_start());
-                    let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
-                    let src = src_from_weights(w_at, area, [&tri[0], &tri[1], &tri[2]]);
-                    for c in 0..3 {
-                        acc[c] = round_i32(src[c] * premultiply * 255. * 65_536.);
-                    }
-                    alpha_acc = round_i32(src[3] * 16_777_216.);
-                    resync_x = i64::from(x);
+            let opaque = blend == super::BlendMode::Opaque;
+            // Unclamped accumulator values at the current x,
+            // seeded from the row-start value and advanced by
+            // exact i64 stepping across segments.
+            let mut acc_at = [0i64; 3];
+            let mut alpha_at: i64;
+            {
+                let dx0 = i64::from(first) - i64::from(plan.x_start());
+                for c in 0..3 {
+                    acc_at[c] = acc[c] + i64::from(step_q[c]) * dx0;
                 }
+                alpha_at = alpha_acc + i64::from(alpha_step_q) * dx0;
+            }
+            while x < last {
                 if last - x < L as u32 {
                     break;
                 }
-                let dx = i64::from(x) - resync_x;
-                let mut acc_block = [0i32; 4];
-                for c in 0..3 {
-                    let value = i64::from(acc[c]) + i64::from(step_q[c]) * dx;
-                    acc_block[c] = if blend == super::BlendMode::Opaque {
-                        value.clamp(0, 255 << 16) as i32
-                    } else {
-                        value.clamp(-(255 << 16), 2 * (255 << 16)) as i32
-                    };
+                // One segment covers every full block left in
+                // the span. The opaque arm steps its accumulator
+                // in registers across the segment, which repeats
+                // the per-block `acc + step * dx` values in exact
+                // integer arithmetic from the same clamped start.
+                let seg_blocks = ((last - x) / L as u32) as usize;
+                let seg_px = (seg_blocks * L) as i64;
+                if opaque {
+                    let mut acc_block = [0i32; 4];
+                    for c in 0..3 {
+                        acc_block[c] = acc_at[c].clamp(0, 255 << 16) as i32;
+                        acc_at[c] += i64::from(step_q[c]) * seg_px;
+                    }
+                    let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
+                    super::flat_segment_for::<L>(
+                        &mut self.pixels[base..base + seg_blocks * L * 4],
+                        acc_block,
+                        step_q,
+                    );
+                    x += (seg_blocks * L) as u32;
+                    continue;
                 }
-                let alpha_value = i64::from(alpha_acc) + i64::from(alpha_step_q) * dx;
-                let ctx = super::FlatCtx {
-                    acc: acc_block,
-                    step: step_q,
-                    alpha_acc: alpha_value.clamp(0, 1 << 24) as i32,
-                    alpha_step: alpha_step_q,
-                    blend,
-                    const_alpha_q,
-                };
-                let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
-                super::flat_block_for::<L>(&mut self.pixels[base..base + L * 4], &ctx);
-                x += L as u32;
+                for _ in 0..seg_blocks {
+                    let mut acc_block = [0i32; 4];
+                    for c in 0..3 {
+                        acc_block[c] = acc_at[c].clamp(-(255 << 16), 2 * (255 << 16)) as i32;
+                        acc_at[c] += i64::from(step_q[c]) * L as i64;
+                    }
+                    let ctx = super::FlatCtx {
+                        acc: acc_block,
+                        step: step_q,
+                        alpha_acc: alpha_at.clamp(0, 1 << 24) as i32,
+                        alpha_step: alpha_step_q,
+                        blend,
+                        const_alpha_q,
+                    };
+                    alpha_at += i64::from(alpha_step_q) * L as i64;
+                    let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
+                    super::flat_block_for::<L>(&mut self.pixels[base..base + L * 4], &ctx);
+                    x += L as u32;
+                }
             }
             // Tail pixels inside the proven interior span skip
             // the coverage retest; only the band past `last`
@@ -1318,48 +1359,25 @@ impl Target<'_> {
             // read it.
             let mut tail_done = false;
             if x < last && x + L as u32 <= self.width {
-                if i64::from(x) - resync_x >= 128 {
-                    let dxw = f64::from(x - plan.x_start());
-                    let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
-                    let src = src_from_weights(w_at, area, [&tri[0], &tri[1], &tri[2]]);
-                    for c in 0..3 {
-                        acc[c] = round_i32(src[c] * premultiply * 255. * 65_536.);
-                    }
-                    alpha_acc = round_i32(src[3] * 16_777_216.);
-                    resync_x = i64::from(x);
-                }
-                let dx = i64::from(x) - resync_x;
                 let mut acc_block = [0i32; 4];
                 for c in 0..3 {
-                    let value = i64::from(acc[c]) + i64::from(step_q[c]) * dx;
-                    acc_block[c] = if blend == super::BlendMode::Opaque {
-                        value.clamp(0, 255 << 16) as i32
+                    acc_block[c] = if opaque {
+                        acc_at[c].clamp(0, 255 << 16) as i32
                     } else {
-                        value.clamp(-(255 << 16), 2 * (255 << 16)) as i32
+                        acc_at[c].clamp(-(255 << 16), 2 * (255 << 16)) as i32
                     };
                 }
-                let alpha_value = i64::from(alpha_acc) + i64::from(alpha_step_q) * dx;
-                let ctx = super::FlatCtx {
-                    acc: acc_block,
-                    step: step_q,
-                    alpha_acc: alpha_value.clamp(0, 1 << 24) as i32,
-                    alpha_step: alpha_step_q,
-                    blend,
-                    const_alpha_q,
-                };
+                let alpha_value = alpha_at;
                 for lane_x in last..outer_last {
                     self.soft_fringe::<false>(
                         tri,
                         &top_left,
-                        area,
                         plan,
-                        premultiply,
                         py,
                         y,
                         lane_x,
                         &mut acc,
                         &mut alpha_acc,
-                        &mut resync_x,
                         row_w0,
                         plan.x_start(),
                         step_q,
@@ -1369,11 +1387,28 @@ impl Target<'_> {
                     );
                 }
                 let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
-                super::flat_block_tail_for::<L>(
-                    &mut self.pixels[base..base + L * 4],
-                    &ctx,
-                    last - x,
-                );
+                if opaque {
+                    super::flat_tail_opaque_for::<L>(
+                        &mut self.pixels[base..base + L * 4],
+                        acc_block,
+                        step_q,
+                        last - x,
+                    );
+                } else {
+                    let ctx = super::FlatCtx {
+                        acc: acc_block,
+                        step: step_q,
+                        alpha_acc: alpha_value.clamp(0, 1 << 24) as i32,
+                        alpha_step: alpha_step_q,
+                        blend,
+                        const_alpha_q,
+                    };
+                    super::flat_block_tail_for::<L>(
+                        &mut self.pixels[base..base + L * 4],
+                        &ctx,
+                        last - x,
+                    );
+                }
                 tail_done = true;
             }
             for lane_x in x..last {
@@ -1383,15 +1418,12 @@ impl Target<'_> {
                 self.soft_fringe::<true>(
                     tri,
                     &top_left,
-                    area,
                     plan,
-                    premultiply,
                     py,
                     y,
                     lane_x,
                     &mut acc,
                     &mut alpha_acc,
-                    &mut resync_x,
                     row_w0,
                     plan.x_start(),
                     step_q,
@@ -1405,15 +1437,12 @@ impl Target<'_> {
                     self.soft_fringe::<false>(
                         tri,
                         &top_left,
-                        area,
                         plan,
-                        premultiply,
                         py,
                         y,
                         lane_x,
                         &mut acc,
                         &mut alpha_acc,
-                        &mut resync_x,
                         row_w0,
                         plan.x_start(),
                         step_q,
@@ -1423,6 +1452,10 @@ impl Target<'_> {
                     );
                 }
             }
+            for c in 0..3 {
+                acc_row[c] += i64::from(step_q_y[c]);
+            }
+            alpha_row += i64::from(alpha_step_q_y);
         }
     }
 
@@ -1441,15 +1474,12 @@ impl Target<'_> {
         &mut self,
         tri: &[Node; 3],
         top_left: &[bool; 3],
-        area: f64,
         plan: &super::SlimTri,
-        premultiply: f64,
         py: f64,
         y: u32,
         x: u32,
-        acc: &mut [i32; 3],
-        alpha_acc: &mut i32,
-        resync_x: &mut i64,
+        acc: &mut [i64; 3],
+        alpha_acc: &mut i64,
         row_w0: [f64; 3],
         x_start: u32,
         step_q: [i32; 4],
@@ -1474,27 +1504,17 @@ impl Target<'_> {
                 }
             }
         }
-        if i64::from(x) - *resync_x >= 128 {
-            let dxw = f64::from(x - x_start);
-            let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
-            let src = src_from_weights(w_at, area, [&tri[0], &tri[1], &tri[2]]);
-            for c in 0..3 {
-                acc[c] = round_i32(src[c] * premultiply * 255. * 65_536.);
-            }
-            *alpha_acc = round_i32(src[3] * 16_777_216.);
-            *resync_x = i64::from(x);
-        }
-        let dx = i64::from(x) - *resync_x;
+        let dx = i64::from(x) - i64::from(x_start);
         let mut src = [0i32; 3];
         for c in 0..3 {
-            let value = i64::from(acc[c]) + i64::from(step_q[c]) * dx;
+            let value = acc[c] + i64::from(step_q[c]) * dx;
             src[c] = if blend == super::BlendMode::Opaque {
                 value.clamp(0, 255 << 16) as i32
             } else {
                 value.clamp(-(255 << 16), 2 * (255 << 16)) as i32
             };
         }
-        let alpha_value = i64::from(*alpha_acc) + i64::from(alpha_step_q) * dx;
+        let alpha_value = *alpha_acc + i64::from(alpha_step_q) * dx;
         let alpha_block = alpha_value.clamp(0, 1 << 24) as i32;
         let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
         blend_one(
