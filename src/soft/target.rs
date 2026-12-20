@@ -11,9 +11,9 @@ use crate::{Batch, DrawResult, Error, Vertex, reserve_exact};
 
 use alloc::vec::Vec;
 #[cfg(target_arch = "x86_64")]
-use core::simd::prelude::*;
-#[cfg(target_arch = "x86_64")]
 use core::simd::Simd;
+#[cfg(target_arch = "x86_64")]
+use core::simd::prelude::*;
 
 /// Blend one premultiplied destination pixel source-over with a
 /// straight f64 source in `[0, 1]` channels. This is the f64 blend
@@ -1745,23 +1745,15 @@ impl Target<'_> {
             // SAFETY: the AVX2 check above just passed on this process.
             return match unsafe { self.depth_scan_avx2(y0, y1, x0, x1, limit_bits) } {
                 None => false,
-                Some(stored_bits) => {
-                    cand_min > f64::from(f32::from_bits(stored_bits)) + 1e-5
-                }
+                Some(stored_bits) => cand_min > f64::from(f32::from_bits(stored_bits)) + 1e-5,
             };
         }
-        #[cfg(all(
-            target_arch = "x86_64",
-            not(feature = "std"),
-            target_feature = "avx2"
-        ))]
+        #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
         {
             // SAFETY: the compiler enabled AVX2 for this target.
             return match unsafe { self.depth_scan_avx2(y0, y1, x0, x1, limit_bits) } {
                 None => false,
-                Some(stored_bits) => {
-                    cand_min > f64::from(f32::from_bits(stored_bits)) + 1e-5
-                }
+                Some(stored_bits) => cand_min > f64::from(f32::from_bits(stored_bits)) + 1e-5,
             };
         }
         match self.depth_scan_scalar(y0, y1, x0, x1, limit_bits) {
@@ -1824,14 +1816,13 @@ impl Target<'_> {
             let row = &self.depth[base + x0 as usize..base + x1 as usize];
             // SAFETY: f32 and u32 share size and alignment, and
             // the slice is only read here.
-            let bits: &[u32] = unsafe {
-                core::slice::from_raw_parts(row.as_ptr().cast::<u32>(), row.len())
-            };
+            let bits: &[u32] =
+                unsafe { core::slice::from_raw_parts(row.as_ptr().cast::<u32>(), row.len()) };
             let mut acc = Simd::<u32, 8>::splat(stored_bits);
-            let mut chunks = bits.chunks_exact(8);
+            let (blocks, remainder) = bits.as_chunks::<8>();
             let mut since_check = 0u32;
-            for chunk in &mut chunks {
-                let block = Simd::from_array(chunk.try_into().unwrap()) & sign_mask;
+            for block in blocks {
+                let block = Simd::from_array(*block) & sign_mask;
                 acc = acc.simd_max(block);
                 since_check += 1;
                 if since_check == 8 {
@@ -1845,7 +1836,7 @@ impl Target<'_> {
                 return None;
             }
             stored_bits = acc.reduce_max();
-            for &stored in chunks.remainder() {
+            for &stored in remainder {
                 let masked = stored & 0x7fff_ffff;
                 if masked >= limit_bits {
                     return None;
@@ -1874,11 +1865,7 @@ impl Target<'_> {
             // SAFETY: the AVX2 check above just passed on this process.
             return unsafe { self.backdrop_classify_avx2(y0, y1, x0, x1, limit_bits) };
         }
-        #[cfg(all(
-            target_arch = "x86_64",
-            not(feature = "std"),
-            target_feature = "avx2"
-        ))]
+        #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
         {
             // SAFETY: the compiler enabled AVX2 for this target.
             return unsafe { self.backdrop_classify_avx2(y0, y1, x0, x1, limit_bits) };
@@ -1940,13 +1927,12 @@ impl Target<'_> {
             let row = &self.depth[base + x0 as usize..base + x1 as usize];
             // SAFETY: f32 and u32 share size and alignment, and
             // the slice is only read here.
-            let bits: &[u32] = unsafe {
-                core::slice::from_raw_parts(row.as_ptr().cast::<u32>(), row.len())
-            };
-            let mut chunks = bits.chunks_exact(8);
+            let bits: &[u32] =
+                unsafe { core::slice::from_raw_parts(row.as_ptr().cast::<u32>(), row.len()) };
+            let (blocks, remainder) = bits.as_chunks::<8>();
             let mut since_check = 0u32;
-            for chunk in &mut chunks {
-                let block = Simd::from_array(chunk.try_into().unwrap()) & sign_mask;
+            for block in blocks {
+                let block = Simd::from_array(*block) & sign_mask;
                 acc_min = acc_min.simd_min(block);
                 acc_max = acc_max.simd_max(block);
                 since_check += 1;
@@ -1964,7 +1950,7 @@ impl Target<'_> {
             if seen_pass && seen_fail {
                 break 'scan;
             }
-            for &stored in chunks.remainder() {
+            for &stored in remainder {
                 let masked = stored & 0x7fff_ffff;
                 seen_pass |= masked > limit_bits;
                 seen_fail |= masked <= limit_bits;
