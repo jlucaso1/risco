@@ -101,6 +101,12 @@ const PLAN_CACHE_ENTRIES: usize = 4;
 /// entries. The newest entry always stays, even past the cap.
 const CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
+/// Bounds width past which the world reject proof scans covered
+/// row spans instead of the full bounding rectangle. The span
+/// proof pays one span computation per row, so narrow triangles
+/// keep the rectangle scan.
+const SPAN_REJECT_MIN_WIDTH: u32 = 128;
+
 fn cache_entry_bytes(entry: &super::PlanCache) -> usize {
     entry.snapshot.len() * size_of::<Vertex>()
         + match &entry.kind {
@@ -1634,19 +1640,24 @@ impl Target<'_> {
     fn draw_world_entry(&mut self, entry: super::WorldEntry) {
         match entry {
             super::WorldEntry::Plan(plan) => {
-                let cand_min = plan
-                    .raw()
-                    .depth
-                    .iter()
-                    .copied()
-                    .fold(f64::INFINITY, f64::min);
-                if self.depth_rejects_all(
-                    plan.x_start(),
-                    plan.x_end(),
-                    plan.y_start(),
-                    plan.y_end(),
-                    cand_min,
-                ) {
+                let rejected = if plan.x_end() - plan.x_start() >= SPAN_REJECT_MIN_WIDTH {
+                    self.depth_rejects_all_span(&plan)
+                } else {
+                    let cand_min = plan
+                        .raw()
+                        .depth
+                        .iter()
+                        .copied()
+                        .fold(f64::INFINITY, f64::min);
+                    self.depth_rejects_all(
+                        plan.x_start(),
+                        plan.x_end(),
+                        plan.y_start(),
+                        plan.y_end(),
+                        cand_min,
+                    )
+                };
+                if rejected {
                     return;
                 }
                 match self.kernel_width() {
@@ -1850,6 +1861,181 @@ impl Target<'_> {
         Some(stored_bits)
     }
 
+    /// True when every candidate depth at or past the plan
+    /// minimum fails strict LESS against the stored depths over
+    /// the covered row spans, with the same margin as
+    /// [`Self::depth_rejects_all`]. The outer span of each row is
+    /// a superset of the covered pixels and a subset of the
+    /// bounding rectangle, so the proof decides the same skip
+    /// over fewer stored depths. Edge weights carry across rows
+    /// and resync every 256 rows exactly as in
+    /// [`Self::rasterize_world_simd`], which keeps the outer
+    /// spans covering under the same guard argument.
+    #[cfg(feature = "soft")]
+    fn depth_rejects_all_span(&self, plan: &super::SlimWorldTri) -> bool {
+        let y_lo = plan.y_start().max(self.strip_top);
+        let y_hi = plan.y_end().min(self.strip_bottom);
+        if y_lo >= y_hi {
+            return true;
+        }
+        let cand_min = plan
+            .raw()
+            .depth
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        let limit = (cand_min - 1e-5) as f32;
+        let limit_bits = if limit <= 0. {
+            0
+        } else {
+            limit.to_bits() & 0x7fff_ffff
+        };
+        let step_w_y = [
+            plan.xs()[2] - plan.xs()[1],
+            plan.xs()[0] - plan.xs()[2],
+            plan.xs()[1] - plan.xs()[0],
+        ];
+        let mut w0 = weights_at(
+            plan.xs(),
+            plan.ys(),
+            f64::from(plan.x_start()) + 0.5,
+            f64::from(y_lo) + 0.5,
+        );
+        let mut stored_bits = 0u32;
+        for y in y_lo..y_hi {
+            if (y - y_lo) % 256 == 0 {
+                w0 = weights_at(
+                    plan.xs(),
+                    plan.ys(),
+                    f64::from(plan.x_start()) + 0.5,
+                    f64::from(y) + 0.5,
+                );
+            }
+            let (outer_first, _, _, outer_last) = interior_span(
+                plan.step_w_x(),
+                plan.inv_step_w_x(),
+                plan.guard_eps(),
+                plan.x_start(),
+                plan.x_end(),
+                &w0,
+            );
+            for i in 0..3 {
+                w0[i] += step_w_y[i];
+            }
+            if outer_first < outer_last {
+                match self.depth_row_scan(y, outer_first, outer_last, limit_bits, stored_bits) {
+                    None => return false,
+                    Some(bits) => stored_bits = bits,
+                }
+            }
+        }
+        cand_min > f64::from(f32::from_bits(stored_bits)) + 1e-5
+    }
+
+    /// One row segment of the span reject scan. Returns `None`
+    /// when some stored depth reaches `limit_bits` (some covered
+    /// pixel can pass), else the running masked maximum.
+    #[cfg(feature = "soft")]
+    fn depth_row_scan(
+        &self,
+        y: u32,
+        x0: u32,
+        x1: u32,
+        limit_bits: u32,
+        acc_bits: u32,
+    ) -> Option<u32> {
+        #[cfg(all(target_arch = "x86_64", feature = "std"))]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: the AVX2 check above just passed on this process.
+            return unsafe { self.depth_row_scan_avx2(y, x0, x1, limit_bits, acc_bits) };
+        }
+        #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
+        {
+            // SAFETY: the compiler enabled AVX2 for this target.
+            return unsafe { self.depth_row_scan_avx2(y, x0, x1, limit_bits, acc_bits) };
+        }
+        self.depth_row_scan_scalar(y, x0, x1, limit_bits, acc_bits)
+    }
+
+    #[cfg(feature = "soft")]
+    fn depth_row_scan_scalar(
+        &self,
+        y: u32,
+        x0: u32,
+        x1: u32,
+        limit_bits: u32,
+        acc_bits: u32,
+    ) -> Option<u32> {
+        let base = (y - self.y_offset) as usize * self.width as usize;
+        let row = &self.depth[base + x0 as usize..base + x1 as usize];
+        let mut stored_bits = acc_bits;
+        for chunk in row.chunks(16) {
+            let mut chunk_max = 0u32;
+            for &stored in chunk {
+                chunk_max = chunk_max.max(stored.to_bits() & 0x7fff_ffff);
+            }
+            if chunk_max >= limit_bits {
+                return None;
+            }
+            stored_bits = stored_bits.max(chunk_max);
+        }
+        Some(stored_bits)
+    }
+
+    /// AVX2 row segment scan for [`Self::depth_rejects_all_span`];
+    /// see [`Self::depth_row_scan_scalar`] for the contract.
+    #[cfg(all(
+        feature = "soft",
+        target_arch = "x86_64",
+        any(feature = "std", target_feature = "avx2")
+    ))]
+    #[target_feature(enable = "avx2")]
+    // The iterator form measured fewer instructions than
+    // as_chunks in these scan loops.
+    #[allow(clippy::chunks_exact_to_as_chunks)]
+    unsafe fn depth_row_scan_avx2(
+        &self,
+        y: u32,
+        x0: u32,
+        x1: u32,
+        limit_bits: u32,
+        acc_bits: u32,
+    ) -> Option<u32> {
+        let sign_mask = Simd::splat(0x7fff_ffffu32);
+        let base = (y - self.y_offset) as usize * self.width as usize;
+        let row = &self.depth[base + x0 as usize..base + x1 as usize];
+        // SAFETY: f32 and u32 share size and alignment, and
+        // the slice is only read here.
+        let bits: &[u32] =
+            unsafe { core::slice::from_raw_parts(row.as_ptr().cast::<u32>(), row.len()) };
+        let mut acc = Simd::<u32, 8>::splat(acc_bits);
+        let mut chunks = bits.chunks_exact(8);
+        let mut since_check = 0u32;
+        for chunk in &mut chunks {
+            let block = Simd::from_array(chunk.try_into().unwrap()) & sign_mask;
+            acc = acc.simd_max(block);
+            since_check += 1;
+            if since_check == 8 {
+                since_check = 0;
+                if acc.reduce_max() >= limit_bits {
+                    return None;
+                }
+            }
+        }
+        if acc.reduce_max() >= limit_bits {
+            return None;
+        }
+        let mut stored_bits = acc.reduce_max();
+        for &stored in chunks.remainder() {
+            let masked = stored & 0x7fff_ffff;
+            if masked >= limit_bits {
+                return None;
+            }
+            stored_bits = stored_bits.max(masked);
+        }
+        Some(stored_bits)
+    }
+
     /// Whether the bounds hold any depth past `limit_bits`
     /// (pass) and any at or below it (fail), over masked depth
     /// bits with the same ordering argument as the reject scan.
@@ -1982,53 +2168,78 @@ impl Target<'_> {
         // the farthest stored depth over the bounds by more than
         // the tie margin, no fragment can pass strict LESS and
         // one stored-buffer scan replaces the whole pipeline.
-        {
-            let xs = [raw.screen[0][0], raw.screen[1][0], raw.screen[2][0]];
-            let ys = [raw.screen[0][1], raw.screen[1][1], raw.screen[2][1]];
-            let x0 = clamp_floor_u32(xs.iter().copied().fold(f64::INFINITY, f64::min), self.width);
-            let x1 = clamp_ceil_u32(
-                xs.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-                self.width,
-            );
-            let y0 = clamp_floor_u32(
-                ys.iter().copied().fold(f64::INFINITY, f64::min),
-                self.height,
-            );
-            let y1 = clamp_ceil_u32(
-                ys.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-                self.height,
-            );
-            if y1 <= self.strip_top || y0 >= self.strip_bottom {
-                return;
-            }
-            let cand_min = raw.depth.iter().copied().fold(f64::INFINITY, f64::min);
-            if self.depth_rejects_all(x0, x1, y0, y1, cand_min) {
-                return;
-            }
+        // Wide triangles prove the reject over covered row spans
+        // instead, which needs the plan, so they plan first and
+        // scan spans. Narrow triangles and the scalar fallback
+        // keep the rectangle scan order.
+        let xs = [raw.screen[0][0], raw.screen[1][0], raw.screen[2][0]];
+        let ys = [raw.screen[0][1], raw.screen[1][1], raw.screen[2][1]];
+        let x0 = clamp_floor_u32(xs.iter().copied().fold(f64::INFINITY, f64::min), self.width);
+        let x1 = clamp_ceil_u32(
+            xs.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            self.width,
+        );
+        let y0 = clamp_floor_u32(
+            ys.iter().copied().fold(f64::INFINITY, f64::min),
+            self.height,
+        );
+        let y1 = clamp_ceil_u32(
+            ys.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            self.height,
+        );
+        if y1 <= self.strip_top || y0 >= self.strip_bottom {
+            return;
         }
-        #[cfg(test)]
-        let skip = self.skip_simd;
-        #[cfg(not(test))]
-        let skip = false;
-        match super::SlimWorldTri::try_new(&raw, self.width, self.height) {
-            super::Build::Plan(plan) => {
-                if self.simd_batch_ok && !skip {
-                    match self.kernel_width() {
-                        8 => self.rasterize_world_simd::<8>(&plan),
-                        16 => self.rasterize_world_simd::<16>(&plan),
-                        _ => self.rasterize_world_simd::<4>(&plan),
+        let cand_min = raw.depth.iter().copied().fold(f64::INFINITY, f64::min);
+        if x1 - x0 >= SPAN_REJECT_MIN_WIDTH {
+            match super::SlimWorldTri::try_new(&raw, self.width, self.height) {
+                super::Build::Plan(plan) => {
+                    if self.depth_rejects_all_span(&plan) {
+                        return;
                     }
-                } else {
-                    let (raw, top_left, area) = super::normalize_world(plan.raw());
+                    self.draw_world_plan(&plan);
+                }
+                super::Build::Skip => {}
+                super::Build::Ineligible => {
+                    if self.depth_rejects_all(x0, x1, y0, y1, cand_min) {
+                        return;
+                    }
+                    self.simd_batch_ok = false;
+                    let (raw, top_left, area) = super::normalize_world(&raw);
                     self.rasterize_world_scalar(&raw, &top_left, area);
                 }
             }
+            return;
+        }
+        if self.depth_rejects_all(x0, x1, y0, y1, cand_min) {
+            return;
+        }
+        match super::SlimWorldTri::try_new(&raw, self.width, self.height) {
+            super::Build::Plan(plan) => self.draw_world_plan(&plan),
             super::Build::Skip => {}
             super::Build::Ineligible => {
                 self.simd_batch_ok = false;
                 let (raw, top_left, area) = super::normalize_world(&raw);
                 self.rasterize_world_scalar(&raw, &top_left, area);
             }
+        }
+    }
+
+    #[cfg(feature = "soft")]
+    fn draw_world_plan(&mut self, plan: &super::SlimWorldTri) {
+        #[cfg(test)]
+        let skip = self.skip_simd;
+        #[cfg(not(test))]
+        let skip = false;
+        if self.simd_batch_ok && !skip {
+            match self.kernel_width() {
+                8 => self.rasterize_world_simd::<8>(plan),
+                16 => self.rasterize_world_simd::<16>(plan),
+                _ => self.rasterize_world_simd::<4>(plan),
+            }
+        } else {
+            let (raw, top_left, area) = super::normalize_world(plan.raw());
+            self.rasterize_world_scalar(&raw, &top_left, area);
         }
     }
 
