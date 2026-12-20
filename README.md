@@ -19,6 +19,10 @@ cargo run --locked --release --features input,text,mesh3d,vector --example sunwa
 
 Only `vector-font` needs a FreeType DLL on Windows. Put the matching x64 `freetype.dll` beside the executable and pass the font path as the first argument. The Vulkan probe reports working set and private commit on Windows. The rotation comparison is Linux-only.
 
+The windowed examples are Windows GUI executables. Their crate roots carry `#![cfg_attr(windows, windows_subsystem = "windows")]`, so a double-click opens no terminal window next to the game window. The library itself sets nothing. A binary that embeds Risco makes the same choice in its own crate root, and removing the line brings the console window back.
+
+There is a cost when the process starts without a terminal. `println!`, `eprintln!`, panic messages and the error text of a failing `main` then have no destination. A GUI process does not attach to a parent terminal by itself, and typing its name into a terminal does not give it valid standard handles unless the parent supplies them. Redirect both streams to a file when you need the output. `sunward.exe >sunward.log 2>&1` sends stdout and stderr to that file, panic messages included. A program that must report failures on a double-click launch needs its own reporting, such as a log file or a dialog, in its own code. The replay and benchmark binaries keep the console subsystem, because their stdout rows are the output.
+
 ## Run the examples
 
 Use Forge with a Rust 2024 toolchain and the development libraries listed above.

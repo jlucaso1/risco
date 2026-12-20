@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use risco::{
     Color, DrawResult, Error, InputEvent, Key, Point, PointerAxis, PointerButton, Rect, RectRun,
     Scene, run,

@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use risco::{
     Batch, Camera, Composition, DrawResult, Event, Image, ImageRect, Layer, Rect, TexturedBatch,
     with_window,
