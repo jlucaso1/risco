@@ -1050,7 +1050,16 @@ pub(crate) fn world_kernel<const L: usize>(
     };
     let packed_dst = load_packed(dst);
     store_packed(dst, pass.select(blended, packed_dst));
-    let kept_depth = pass.select(candidate, stored);
+    // Store passing depths a few ulp toward the camera. The
+    // scalar tie fallback later compares its exact candidate
+    // against this stored value, and an f32 stepped candidate
+    // rounded up would let an identical fragment through. The
+    // bias keeps stored SIMD depths at or below the reference
+    // depth for the same fragment, so ties resolve to the first
+    // draw in every mixed path order. Surfaces within a few ulp
+    // of depth are tied by construction.
+    let biased = Simd::<f32, L>::from_bits(candidate.to_bits().saturating_sub(Simd::splat(4u32)));
+    let kept_depth = pass.select(biased, stored);
     depth.copy_from_slice(&kept_depth.to_array());
     mask_bits(tie | color_fallback)
 }
@@ -2224,7 +2233,9 @@ impl Target<'_> {
         if crate::soft::blend_pixel_fixed(pixel, src, alpha_q, plan.blend(), plan.const_alpha_q()) {
             self.world_pixel(raw, &top_left, area, x, y);
         } else {
-            self.depth[depth_index] = depth;
+            // Same toward-camera bias as the kernel store. See
+            // the depth store note in `world_kernel`.
+            self.depth[depth_index] = f32::from_bits(depth.to_bits().saturating_sub(4));
         }
     }
 
