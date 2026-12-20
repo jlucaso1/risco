@@ -1804,6 +1804,26 @@ impl Connection {
     /// channels swapped into the DIB byte order.
     #[cfg(feature = "soft-present")]
     pub fn present_pixels(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
+        self.present_frame(pixels, width, height, false)
+    }
+
+    /// Present one premultiplied RGBA8 frame. Same DIB blit path
+    /// as [`Connection::present_pixels`]; only the copy into the
+    /// section differs, because the input needs no alpha
+    /// conversion.
+    #[cfg(feature = "soft-present")]
+    pub fn present_premultiplied(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
+        self.present_frame(pixels, width, height, true)
+    }
+
+    #[cfg(feature = "soft-present")]
+    fn present_frame(
+        &self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        premultiplied: bool,
+    ) -> DrawResult {
         // SAFETY: The window thread owns the HWND. The cached
         // DIB section is recreated only on a size change, holds
         // exactly width*height*4 bytes for the validated caller
@@ -1879,23 +1899,26 @@ impl Connection {
             GdiFlush();
             let map =
                 core::slice::from_raw_parts_mut(self.dib_bits.get().cast::<u8>(), pixels.len());
-            for (dst, src) in map
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(pixels.as_chunks::<4>().0)
-            {
-                if src[3] == 255 {
-                    dst[0] = src[2];
-                    dst[1] = src[1];
-                    dst[2] = src[0];
-                    dst[3] = 255;
-                } else {
-                    let premultiplied = crate::premultiplied_bytes(*src);
-                    dst[0] = premultiplied[2];
-                    dst[1] = premultiplied[1];
-                    dst[2] = premultiplied[0];
-                    dst[3] = premultiplied[3];
+            if premultiplied {
+                super::copy_bgra_from_premultiplied_rgba(map, pixels);
+            } else {
+                for (dst, src) in map
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(pixels.as_chunks::<4>().0)
+                {
+                    if src[3] == 255 {
+                        dst.copy_from_slice(&[src[2], src[1], src[0], 255]);
+                    } else {
+                        let converted = crate::premultiplied_bytes(*src);
+                        dst.copy_from_slice(&[
+                            converted[2],
+                            converted[1],
+                            converted[0],
+                            converted[3],
+                        ]);
+                    }
                 }
             }
             let dc = GetDC(self.hwnd);

@@ -2225,6 +2225,26 @@ impl Connection {
     /// frame without attaching it.
     #[cfg(feature = "soft-present")]
     pub fn present_pixels(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
+        self.present_frame(pixels, width, height, false)
+    }
+
+    /// Present one premultiplied RGBA8 frame. Same pool, damage
+    /// and commit path as [`Connection::present_pixels`]; only
+    /// the copy into the buffer half differs, because the input
+    /// needs no alpha conversion.
+    #[cfg(feature = "soft-present")]
+    pub fn present_premultiplied(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
+        self.present_frame(pixels, width, height, true)
+    }
+
+    #[cfg(feature = "soft-present")]
+    fn present_frame(
+        &self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        premultiplied: bool,
+    ) -> DrawResult {
         // SAFETY: The window thread owns this connection. The
         // pools are only touched here and in Drop, which keeps
         // each memfd mapping, its wl_shm_pool and its wl_buffers
@@ -2350,24 +2370,29 @@ impl Connection {
             }
             // Straight RGBA to premultiplied ARGB8888, the layout
             // wl_shm formats require, in this buffer half.
+            // Premultiplied input skips the alpha conversion and
+            // swaps channels only.
             let region = core::slice::from_raw_parts_mut(pool.map.add(index * pool.len), pool.len);
-            for (dst, src) in region
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(pixels.as_chunks::<4>().0)
-            {
-                if src[3] == 255 {
-                    dst[0] = src[2];
-                    dst[1] = src[1];
-                    dst[2] = src[0];
-                    dst[3] = 255;
-                } else {
-                    let premultiplied = crate::premultiplied_bytes(*src);
-                    dst[0] = premultiplied[2];
-                    dst[1] = premultiplied[1];
-                    dst[2] = premultiplied[0];
-                    dst[3] = premultiplied[3];
+            if premultiplied {
+                super::copy_bgra_from_premultiplied_rgba(region, pixels);
+            } else {
+                for (dst, src) in region
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(pixels.as_chunks::<4>().0)
+                {
+                    if src[3] == 255 {
+                        dst.copy_from_slice(&[src[2], src[1], src[0], 255]);
+                    } else {
+                        let converted = crate::premultiplied_bytes(*src);
+                        dst.copy_from_slice(&[
+                            converted[2],
+                            converted[1],
+                            converted[0],
+                            converted[3],
+                        ]);
+                    }
                 }
             }
             let version = wl_proxy_get_version(self.surface);

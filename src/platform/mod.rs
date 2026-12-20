@@ -1169,6 +1169,23 @@ impl Window<'_> {
         checked_present_len(width, height, pixels.len())?;
         self.0.present_pixels(pixels, width, height)
     }
+
+    /// Present one premultiplied RGBA8 frame, in red, green, blue,
+    /// alpha byte order with the color channels already scaled by
+    /// alpha. This is the layout
+    /// [`Offscreen::pixels`](crate::Offscreen::pixels) and
+    /// `SurfaceMut` store, so a CPU-rendered frame presents with
+    /// only the channel-order copy into the native layout and no
+    /// alpha conversion pass. The bytes presented are identical
+    /// to presenting the straight-alpha form of the same pixels
+    /// through [`Window::present_pixels`]. Validation, the
+    /// stale-frame skip and the synchronous completion match
+    /// `present_pixels`.
+    #[cfg(feature = "soft-present")]
+    pub fn present_premultiplied(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
+        checked_present_len(width, height, pixels.len())?;
+        self.0.present_premultiplied(pixels, width, height)
+    }
 }
 
 /// Validate one CPU-presented frame size before any native call.
@@ -1195,6 +1212,27 @@ fn checked_present_len(width: u32, height: u32, len: usize) -> DrawResult {
         return Err(crate::Error::InvalidSize);
     }
     Ok(())
+}
+
+/// Copy premultiplied RGBA8 pixels into premultiplied BGRA byte
+/// order, the layout both CPU presentation backends store. The
+/// swap runs one pixel per u32 word: red and blue trade places,
+/// green and alpha stay. `dst` and `src` hold whole pixels; the
+/// caller validated equal lengths, so any trailing partial pixel
+/// (which validation excludes) is left untouched.
+#[cfg(feature = "soft-present")]
+pub(crate) fn copy_bgra_from_premultiplied_rgba(dst: &mut [u8], src: &[u8]) {
+    for (out, input) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0)
+    {
+        let pixel = u32::from_le_bytes(*input);
+        let swapped =
+            ((pixel & 0x00FF_00FF) << 16) | ((pixel >> 16) & 0x00FF_00FF) | (pixel & 0xFF00_FF00);
+        out.copy_from_slice(&swapped.to_le_bytes());
+    }
 }
 
 /// GPU renderer bound to one window session. Get one from the
@@ -1505,6 +1543,36 @@ mod tests {
         assert_eq!(
             checked_present_len(u32::MAX, u32::MAX, 0),
             Err(crate::Error::CapacityOverflow)
+        );
+    }
+
+    #[cfg(feature = "soft-present")]
+    #[test]
+    fn premultiplied_copy_swaps_channels_only() {
+        use super::copy_bgra_from_premultiplied_rgba;
+        // Opaque, translucent and transparent pixels: the copy
+        // swaps red and blue and carries every byte value
+        // through unchanged, alpha included.
+        let src: [u8; 12] = [10, 20, 30, 255, 200, 100, 50, 128, 0, 0, 0, 0];
+        let mut dst = [0u8; 12];
+        copy_bgra_from_premultiplied_rgba(&mut dst, &src);
+        assert_eq!(dst, [30, 20, 10, 255, 50, 100, 200, 128, 0, 0, 0, 0]);
+        // Presenting premultiplied bytes lands on the same native
+        // bytes as presenting the straight form: premultiplying
+        // the straight pixel first, then swapping, is the whole
+        // straight conversion.
+        let straight: crate::Color = [200, 100, 50, 128];
+        let premultiplied = crate::premultiplied_bytes(straight);
+        let mut via_premultiplied = [0u8; 4];
+        copy_bgra_from_premultiplied_rgba(&mut via_premultiplied, &premultiplied);
+        assert_eq!(
+            via_premultiplied,
+            [
+                premultiplied[2],
+                premultiplied[1],
+                premultiplied[0],
+                premultiplied[3]
+            ]
         );
     }
 

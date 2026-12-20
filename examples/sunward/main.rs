@@ -6,7 +6,7 @@ mod sim;
 mod ui;
 
 use risco::{
-    Composition, DrawResult, Error, Event, INPUT_QUEUE_CAPACITY, InputEvent, Window, with_window,
+    Composition, DrawResult, Event, INPUT_QUEUE_CAPACITY, InputEvent, Window, with_window,
 };
 #[cfg(all(feature = "soft", feature = "soft-present"))]
 use risco::{Offscreen, with_cpu_window};
@@ -54,22 +54,25 @@ fn run() -> DrawResult<()> {
 
 /// CPU presentation route. No Vulkan device is created. Each
 /// frame renders into an `Offscreen` with the soft renderer,
-/// split over row strips on the available cores (at most eight),
-/// and blits straight pixels to the window. Stats print every 300
-/// frames so a terminal run reports fps and a frame hash.
+/// split over row strips on the available cores (at most
+/// sixteen), and presents the stored premultiplied pixels to
+/// the window. Stats print every 300 frames so a terminal run
+/// reports fps and a frame hash.
 #[cfg(all(feature = "soft", feature = "soft-present"))]
 fn run_soft() -> DrawResult<()> {
     with_cpu_window(c"Sunward | Risco (soft)", [1152, 720], |window| {
         let mut target = Offscreen::new(1152, 720)?;
         // Split soft draws over row strips on every available
-        // core, capped at eight so a many-core box does not
-        // oversubscribe strips the frame cannot feed. The output
-        // bytes are the same as the single-thread path.
+        // core, capped at sixteen. Past the physical cores the
+        // extra strips still measured faster on this scene
+        // (dynamic chunks settle dense bands on whoever frees
+        // up first), while the full logical count measured
+        // slower, so sixteen is the measured-balanced cap. The
+        // output bytes are the same as the single-thread path.
         #[cfg(feature = "std")]
         target.set_threads(
-            std::thread::available_parallelism().map_or(1, |count| count.get().min(8)),
+            std::thread::available_parallelism().map_or(1, |count| count.get().min(16)),
         );
-        let mut straight: Vec<u8> = Vec::new();
         let mut frames = 0u64;
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         let mut marked = Instant::now();
@@ -79,22 +82,16 @@ fn run_soft() -> DrawResult<()> {
                 target.resize(width, height)?;
             }
             target.draw_composition(frame)?;
-            let len = (width as usize)
-                .checked_mul(height as usize)
-                .and_then(|n| n.checked_mul(4))
-                .ok_or(Error::CapacityOverflow)?;
-            if straight.len() != len {
-                straight.resize(len, 0);
-            }
-            target.write_straight(&mut straight)?;
-            window.present_pixels(&straight, width, height)?;
+            // The offscreen stores premultiplied bytes already,
+            // so presenting needs no straight conversion pass.
+            window.present_premultiplied(target.pixels(), width, height)?;
             frames += 1;
             if frames % 300 == 0 {
                 // Hash only the reported frame. Hashing every
                 // frame would tax the presenter the stats are
                 // meant to measure.
                 hash = 0xcbf2_9ce4_8422_2325;
-                for &byte in &straight {
+                for &byte in target.pixels() {
                     hash ^= u64::from(byte);
                     hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
                 }
