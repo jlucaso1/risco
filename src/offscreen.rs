@@ -351,6 +351,56 @@ fn composition_needs_depth<const N: usize>(scene: &Composition<'_, N>) -> bool {
     false
 }
 
+/// Whether any layer of this composition will dispatch to the
+/// pool, reusing the same work estimates as the dispatch gates.
+/// The composition clear rides the wake those draws already pay:
+/// dispatching it beside them is nearly free, while a clear
+/// before only serial draws pays a wake of its own.
+#[cfg(all(feature = "soft", feature = "std"))]
+fn composition_parallel_ahead<const N: usize>(
+    scene: &Composition<'_, N>,
+    width: u32,
+    height: u32,
+) -> bool {
+    for layer in &scene.layers {
+        match layer {
+            Layer::Flat(batch) | Layer::Backdrop(batch) => {
+                if crate::soft::flat_work_estimate(batch) >= crate::soft::FLAT_DISPATCH_MIN_WORK {
+                    return true;
+                }
+            }
+            Layer::World(batch) => {
+                let proj = crate::soft::Projection::Camera(scene.camera);
+                if crate::soft::world_work_estimate(batch, &proj, width, height)
+                    >= crate::soft::WORLD_DISPATCH_MIN_WORK
+                {
+                    return true;
+                }
+            }
+            #[cfg(feature = "mesh3d")]
+            Layer::WorldView(batch, view) => {
+                let proj = crate::soft::Projection::View(**view);
+                if crate::soft::world_work_estimate(batch, &proj, width, height)
+                    >= crate::soft::WORLD_DISPATCH_MIN_WORK
+                {
+                    return true;
+                }
+            }
+            #[cfg(feature = "mesh3d")]
+            Layer::IndexedWorld(mesh, instances, _) => {
+                let total = instances
+                    .len()
+                    .saturating_mul(mesh.indices().as_chunks::<3>().0.len());
+                if total >= crate::soft::WORLD_DISPATCH_MIN_TRIS {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// A borrowed RGBA8 surface that draws flat batches on the CPU into
 /// memory the caller already owns.
 ///
@@ -610,7 +660,7 @@ impl<'a> SurfaceMut<'a> {
 impl Target<'_> {
     pub(crate) fn clear(&mut self, color: Color) {
         #[cfg(all(feature = "soft", feature = "std"))]
-        if self.dispatch_clear(color, false) {
+        if self.dispatch_clear(color, false, false) {
             return;
         }
         let stored = premultiplied_bytes(color);
@@ -1044,7 +1094,12 @@ impl Target<'_> {
                 .any(|layer| matches!(layer, Layer::Backdrop(_)));
         }
         #[cfg(all(feature = "soft", feature = "std"))]
-        let cleared = depth_needed && self.dispatch_clear(scene.clear, true);
+        let cleared = depth_needed
+            && self.dispatch_clear(
+                scene.clear,
+                true,
+                composition_parallel_ahead(scene, self.width, self.height),
+            );
         #[cfg(not(all(feature = "soft", feature = "std")))]
         let cleared = false;
         if !cleared {
