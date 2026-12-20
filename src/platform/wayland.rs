@@ -554,9 +554,9 @@ struct State {
     #[cfg(feature = "soft")]
     shm: Cell<Ptr>,
     #[cfg(feature = "soft")]
-    cpu_buffer: Cell<Ptr>,
+    cpu_buffers: [Cell<Ptr>; 2],
     #[cfg(feature = "soft")]
-    cpu_released: Cell<bool>,
+    cpu_released: [Cell<bool>; 2],
     wm: Cell<Ptr>,
     compositor: Cell<Ptr>,
     compositor_version: Cell<u32>,
@@ -1399,8 +1399,10 @@ unsafe extern "C" fn event(
             return 0;
         }
         #[cfg(feature = "soft")]
-        if object == s.cpu_buffer.get() && op == 0 {
-            s.cpu_released.set(true);
+        if op == 0
+            && let Some(slot) = (0..2).find(|&i| object == s.cpu_buffers[i].get())
+        {
+            s.cpu_released[slot].set(true);
             return 0;
         }
         if object == s.callback.get() {
@@ -1581,7 +1583,8 @@ pub(super) struct Connection {
 #[cfg(feature = "soft")]
 struct CpuPool {
     pool: Ptr,
-    buffer: Ptr,
+    buffers: [Ptr; 2],
+    next: usize,
     map: *mut u8,
     len: usize,
     width: u32,
@@ -2188,22 +2191,24 @@ impl Connection {
     }
 
     /// Present one validated straight RGBA8 frame through a
-    /// shared-memory buffer. The pool is created for the first
-    /// frame at each size and rebuilt on resize. Presentation is
-    /// synchronous: a roundtrip after the commit collects the
-    /// buffer release before the next frame reuses it. The
-    /// dispatcher ignores buffer release events, which is what
-    /// makes the roundtrip sufficient synchronization here.
+    /// shared-memory buffer. The pool holds two frames and the
+    /// presenter alternates between them, waiting for the chosen
+    /// buffer release event before rewriting it, so a compositor
+    /// that retains a buffer until its replacement arrives cannot
+    /// deadlock the window thread. A size or scale change that
+    /// lands during that wait skips this frame without attaching
+    /// it. The pool is rebuilt on resize.
     #[cfg(feature = "soft")]
     pub fn present_pixels(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
         // SAFETY: The window thread owns this connection. The pool
         // is only touched here and in Drop, which keeps the memfd
-        // mapping, the wl_shm_pool and its single wl_buffer in
-        // step: the mapping covers exactly the pool size, the
-        // buffer views the whole mapping, and both proxies live
-        // until the pool is replaced or the connection drops.
-        // Pixel bytes come from the caller validated by
-        // `Window::present_pixels` to match width and height.
+        // mapping, the wl_shm_pool and its two wl_buffers in step:
+        // the mapping covers exactly twice the frame size, each
+        // buffer views one half, and every proxy lives until the
+        // pool is replaced or the connection drops. Pixel bytes
+        // come from the caller validated by
+        // `Window::present_pixels` to match width and height
+        // within the native representable range.
         unsafe {
             let mut slot = self.cpu_pool.borrow_mut();
             let stale = slot
@@ -2211,22 +2216,35 @@ impl Connection {
                 .is_none_or(|pool| pool.width != width || pool.height != height);
             if stale {
                 if let Some(old) = slot.take() {
+                    drop(slot);
                     self.destroy_cpu_pool(&old);
+                    slot = self.cpu_pool.borrow_mut();
                 }
                 *slot = Some(self.make_cpu_pool(width, height)?);
             }
-            let pool = slot.as_ref().expect("pool just created");
-            // A sync roundtrip does not prove the compositor
-            // finished reading the previous buffer. Wait for its
-            // actual release event before rewriting the mapping.
-            // The dispatcher records it in `cpu_released`.
-            while !self.state.cpu_released.get() {
+            let pool = slot.as_mut().expect("pool just created");
+            let index = pool.next;
+            // Wait for this buffer release. A sync roundtrip does
+            // not prove it: the compositor may still be reading.
+            // The dispatcher records releases per buffer. A close
+            // racing the wait ends it with Disconnected instead
+            // of blocking the window thread forever.
+            while !self.state.cpu_released[index].get() {
                 self.dispatch()?;
+                if self.state.close.get() {
+                    return Err(Error::Disconnected);
+                }
+            }
+            // A resize or scale change processed during the wait
+            // invalidates this frame size. Skip the attach and
+            // let the redraw it raises present at the new size.
+            if self.size() != [width as i32, height as i32] {
+                return Ok(());
             }
             // Straight RGBA to premultiplied ARGB8888, the layout
-            // wl_shm formats require, in place.
-            let map = core::slice::from_raw_parts_mut(pool.map, pool.len);
-            for (dst, src) in map
+            // wl_shm formats require, in this buffer half.
+            let region = core::slice::from_raw_parts_mut(pool.map.add(index * pool.len), pool.len);
+            for (dst, src) in region
                 .as_chunks_mut::<4>()
                 .0
                 .iter_mut()
@@ -2239,45 +2257,51 @@ impl Connection {
                 dst[3] = premultiplied[3];
             }
             let version = wl_proxy_get_version(self.surface);
-            self.state.cpu_released.set(false);
-            marshal!(self.surface, 1, version, pool.buffer, 0, 0);
+            self.state.cpu_released[index].set(false);
+            marshal!(self.surface, 1, version, pool.buffers[index], 0, 0);
             marshal!(self.surface, 2, version, 0, 0, width as i32, height as i32);
             marshal!(self.surface, 6, version);
             if wl_display_roundtrip(self.display) < 0 {
                 return Err(Error::Disconnected);
             }
+            pool.next = 1 - index;
             Ok(())
         }
     }
 
     /// Release one CPU presentation pool. Protocol destructors go
     /// out with the destroy flag first so the compositor drops its
-    /// references, then the local proxies and the mapping.
+    /// references. The flag already frees each proxy on the
+    /// client side, so no `wl_proxy_destroy` follows. Pool
+    /// opcodes follow the generated header order: create_buffer
+    /// (0), destroy (1), resize (2).
     ///
     /// # Safety
     /// `pool` holds proxies of this connection and a mapping of
-    /// exactly `pool.len` bytes. No frame may be in flight on it.
+    /// exactly twice `pool.len` bytes. No frame may be in flight
+    /// on it.
     #[cfg(feature = "soft")]
     unsafe fn destroy_cpu_pool(&self, pool: &CpuPool) {
         unsafe {
-            if self.state.cpu_buffer.get() == pool.buffer {
-                self.state.cpu_buffer.set(null_mut());
+            for (slot, &buffer) in pool.buffers.iter().enumerate() {
+                if self.state.cpu_buffers[slot].get() == buffer {
+                    self.state.cpu_buffers[slot].set(null_mut());
+                }
+                let buffer_version = wl_proxy_get_version(buffer);
+                wl_proxy_marshal_flags(buffer, 0, null(), buffer_version, 1);
             }
-            // The destroy flag already frees each proxy on the
-            // client side, so no `wl_proxy_destroy` follows.
-            let buffer_version = wl_proxy_get_version(pool.buffer);
-            wl_proxy_marshal_flags(pool.buffer, 0, null(), buffer_version, 1);
-            wl_proxy_marshal_flags(pool.pool, 2, null(), 1, 1);
-            munmap(pool.map.cast(), pool.len);
+            wl_proxy_marshal_flags(pool.pool, 1, null(), 1, 1);
+            munmap(pool.map.cast(), pool.len * 2);
         }
     }
 
-    /// Create the shared-memory pool for one frame size.
+    /// Create the shared-memory pool for one frame size, with two
+    /// buffers in one mapping.
     ///
     /// # Safety
-    /// `width` and `height` are nonzero and their byte count fits
-    /// the validated frame the caller checked. The caller holds
-    /// the pool slot borrow for the lifetime of the returned pool.
+    /// `width` and `height` are nonzero, positive in i32, and
+    /// their doubled byte count fits the i32 pool size argument.
+    /// The caller checked both through `checked_present_len`.
     #[cfg(feature = "soft")]
     unsafe fn make_cpu_pool(&self, width: u32, height: u32) -> DrawResult<CpuPool> {
         unsafe {
@@ -2296,49 +2320,67 @@ impl Connection {
                 }
                 Err(Error::SurfaceCreation)
             };
-            if ftruncate(fd, len as i64) != 0 {
+            if ftruncate(fd, (len * 2) as i64) != 0 {
                 close(fd);
                 return fail(null_mut());
             }
             // PROT_READ | PROT_WRITE, MAP_SHARED.
-            let map = mmap(null_mut(), len, 3, 1, fd, 0);
+            let map = mmap(null_mut(), len * 2, 3, 1, fd, 0);
             if (map as usize) == usize::MAX {
                 close(fd);
                 return fail(null_mut());
             }
-            let pool = wl_proxy_marshal_flags(shm, 0, &wl_shm_pool_interface, 1, 0, fd, len as i32);
-            close(fd);
-            if pool.is_null() {
-                munmap(map, len);
-                return fail(null_mut());
-            }
-            let buffer = wl_proxy_marshal_flags(
-                pool,
+            let pool = wl_proxy_marshal_flags(
+                shm,
                 0,
-                &wl_buffer_interface,
+                &wl_shm_pool_interface,
                 1,
                 0,
                 null_mut::<c_void>(),
-                0,
-                width as i32,
-                height as i32,
-                (width * 4) as i32,
-                0,
+                fd,
+                (len * 2) as i32,
             );
-            if buffer.is_null() {
-                munmap(map, len);
-                return fail(pool);
+            close(fd);
+            if pool.is_null() {
+                munmap(map, len * 2);
+                return fail(null_mut());
             }
-            self.state.watch(&self.state.cpu_buffer, buffer);
-            if self.state.failed.get() {
-                wl_proxy_destroy(buffer);
-                munmap(map, len);
-                return fail(pool);
+            let mut buffers = [null_mut::<c_void>(); 2];
+            for (index, buffer) in buffers.iter_mut().enumerate() {
+                *buffer = wl_proxy_marshal_flags(
+                    pool,
+                    0,
+                    &wl_buffer_interface,
+                    1,
+                    0,
+                    null_mut::<c_void>(),
+                    (index * len) as i32,
+                    width as i32,
+                    height as i32,
+                    (width * 4) as i32,
+                    0,
+                );
+                if buffer.is_null() {
+                    for &made in &buffers[..index] {
+                        if !made.is_null() {
+                            wl_proxy_destroy(made);
+                        }
+                    }
+                    munmap(map, len * 2);
+                    return fail(pool);
+                }
+                self.state.watch(&self.state.cpu_buffers[index], *buffer);
+                if self.state.failed.get() {
+                    wl_proxy_destroy(*buffer);
+                    munmap(map, len * 2);
+                    return fail(pool);
+                }
+                self.state.cpu_released[index].set(true);
             }
-            self.state.cpu_released.set(true);
             Ok(CpuPool {
                 pool,
-                buffer,
+                buffers,
+                next: 0,
                 map: map.cast(),
                 len,
                 width,

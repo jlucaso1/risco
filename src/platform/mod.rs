@@ -1167,15 +1167,25 @@ impl Window<'_> {
 }
 
 /// Validate one CPU-presented frame size before any native call.
+/// Both native backends take signed dimensions (the Wayland pool
+/// also takes a signed byte size, doubled for its two buffers),
+/// so anything past those ranges is rejected here instead of
+/// narrowing inside a native call.
 #[cfg(feature = "soft")]
 fn checked_present_len(width: u32, height: u32, len: usize) -> DrawResult {
     if width == 0 || height == 0 {
         return Err(crate::Error::InvalidSize);
     }
+    if width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return Err(crate::Error::CapacityOverflow);
+    }
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4))
         .ok_or(crate::Error::CapacityOverflow)?;
+    if expected > (i32::MAX / 2) as usize {
+        return Err(crate::Error::CapacityOverflow);
+    }
     if len != expected {
         return Err(crate::Error::InvalidSize);
     }
@@ -1461,6 +1471,37 @@ mod tests {
     };
     use crate::Error;
     use std::time::{Duration, Instant};
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn cpu_present_sizes_reject_unrepresentable_frames() {
+        use super::checked_present_len;
+        assert_eq!(checked_present_len(4, 3, 48), Ok(()));
+        assert_eq!(checked_present_len(0, 3, 0), Err(crate::Error::InvalidSize));
+        assert_eq!(checked_present_len(4, 0, 0), Err(crate::Error::InvalidSize));
+        assert_eq!(
+            checked_present_len(4, 3, 47),
+            Err(crate::Error::InvalidSize)
+        );
+        // Past the signed native range, and past the doubled
+        // pool size the Wayland backend passes as i32.
+        assert_eq!(
+            checked_present_len(i32::MAX as u32 + 1, 1, 4),
+            Err(crate::Error::CapacityOverflow)
+        );
+        assert_eq!(
+            checked_present_len(1, i32::MAX as u32 + 1, 4),
+            Err(crate::Error::CapacityOverflow)
+        );
+        assert_eq!(
+            checked_present_len(30000, 30000, 3_600_000_000),
+            Err(crate::Error::CapacityOverflow)
+        );
+        assert_eq!(
+            checked_present_len(u32::MAX, u32::MAX, 0),
+            Err(crate::Error::CapacityOverflow)
+        );
+    }
 
     #[test]
     fn skip_presents_only_until_the_first_frame() {
