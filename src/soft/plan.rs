@@ -410,6 +410,9 @@ pub(crate) struct SlimWorldTri {
     step_zw_x: f64,
     blend: BlendMode,
     const_alpha: f32,
+    /// Shared straight color as framebuffer bytes when every
+    /// vertex carries the same in-range color, else `None`.
+    uniform_rgb: Option<[u8; 3]>,
     raw: WorldTriRaw,
 }
 
@@ -519,6 +522,21 @@ impl SlimWorldTri {
             raw.colors[2][3] as f32,
         ];
         let (blend, const_alpha) = BlendMode::classify(alphas);
+        // A shared straight color interpolates to itself at
+        // every pixel, so its perspective division cancels. The
+        // recovery rounds to the byte the scalar blend writes:
+        // for an in-range channel the scalar writes
+        // trunc(clamp(c) * 255 + 0.5), which is this round.
+        let uniform_rgb = if raw.colors[0] == raw.colors[1] && raw.colors[1] == raw.colors[2] {
+            let channels = raw.colors[0];
+            if channels[..3].iter().all(|c| (0. ..=1.).contains(c)) {
+                Some(core::array::from_fn(|c| (channels[c] * 255.).round() as u8))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Build::Plan(Self {
             xs,
             ys,
@@ -539,6 +557,7 @@ impl SlimWorldTri {
             step_zw_x,
             blend,
             const_alpha,
+            uniform_rgb,
             raw,
         })
     }
@@ -597,6 +616,17 @@ impl SlimWorldTri {
 
     pub(crate) fn const_alpha_q(&self) -> i32 {
         self.blend.const_alpha_q(self.const_alpha)
+    }
+
+    /// Packed framebuffer pixel for an opaque triangle whose
+    /// vertices share one straight color, else `None`. The pack
+    /// matches `load_packed` byte order (red in the low byte).
+    pub(crate) fn uniform_opaque_packed(&self) -> Option<u32> {
+        if self.blend != BlendMode::Opaque {
+            return None;
+        }
+        let rgb = self.uniform_rgb?;
+        Some(u32::from(rgb[0]) | (u32::from(rgb[1]) << 8) | (u32::from(rgb[2]) << 16) | 0xFF00_0000)
     }
 
     /// Perspective attributes at a point: inverse w, color over w
