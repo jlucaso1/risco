@@ -41,16 +41,34 @@ fn mask_bits<const L: usize>(mask: Mask<i32, L>) -> u32 {
 }
 
 fn load_packed<const L: usize>(dst: &[u8]) -> Simd<u32, L> {
-    // SAFETY: Callers pass exactly `L` pixels (4L bytes), the size
-    // of one `Simd<u32, L>`. The read is unaligned, so any byte
-    // offset the caller computed is valid.
-    unsafe { core::ptr::read_unaligned(dst.as_ptr().cast::<Simd<u32, L>>()) }
+    // Packed lanes are little-endian words (low byte is red).
+    // A native unaligned load reads them correctly only on
+    // little-endian targets, so big-endian targets keep the
+    // per-pixel conversion. The cfg! folds away on LE.
+    if cfg!(target_endian = "little") {
+        // SAFETY: Callers pass exactly `L` pixels (4L bytes),
+        // the size of one `Simd<u32, L>`. The read is
+        // unaligned, so any byte offset the caller computed
+        // is valid. LE only, per the branch condition.
+        unsafe { core::ptr::read_unaligned(dst.as_ptr().cast::<Simd<u32, L>>()) }
+    } else {
+        Simd::from_array(core::array::from_fn(|i| {
+            u32::from_le_bytes(dst[i * 4..i * 4 + 4].try_into().unwrap())
+        }))
+    }
 }
 
 fn store_packed<const L: usize>(dst: &mut [u8], packed: Simd<u32, L>) {
-    // SAFETY: Same contract as `load_packed`: `dst` holds `L`
-    // pixels and the write covers exactly those bytes.
-    unsafe { core::ptr::write_unaligned(dst.as_mut_ptr().cast::<Simd<u32, L>>(), packed) }
+    if cfg!(target_endian = "little") {
+        // SAFETY: Same contract as `load_packed`: `dst` holds
+        // `L` pixels and the write covers exactly those
+        // bytes. LE only, per the branch condition.
+        unsafe { core::ptr::write_unaligned(dst.as_mut_ptr().cast::<Simd<u32, L>>(), packed) }
+    } else {
+        for (i, pixel) in packed.to_array().iter().enumerate() {
+            dst[i * 4..i * 4 + 4].copy_from_slice(&pixel.to_le_bytes());
+        }
+    }
 }
 
 /// Shared fixed-point source-over blend over one lane block. `src`
