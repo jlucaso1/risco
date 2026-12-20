@@ -1769,6 +1769,9 @@ impl Target<'_> {
         any(feature = "std", target_feature = "avx2")
     ))]
     #[target_feature(enable = "avx2")]
+    // The iterator form measured fewer instructions than
+    // as_chunks in these scan loops.
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     unsafe fn depth_scan_avx2(
         &self,
         y0: u32,
@@ -1787,10 +1790,10 @@ impl Target<'_> {
             let bits: &[u32] =
                 unsafe { core::slice::from_raw_parts(row.as_ptr().cast::<u32>(), row.len()) };
             let mut acc = Simd::<u32, 8>::splat(stored_bits);
-            let (blocks, remainder) = bits.as_chunks::<8>();
+            let mut chunks = bits.chunks_exact(8);
             let mut since_check = 0u32;
-            for block in blocks {
-                let block = Simd::from_array(*block) & sign_mask;
+            for chunk in &mut chunks {
+                let block = Simd::from_array(chunk.try_into().unwrap()) & sign_mask;
                 acc = acc.simd_max(block);
                 since_check += 1;
                 if since_check == 8 {
@@ -1804,7 +1807,7 @@ impl Target<'_> {
                 return None;
             }
             stored_bits = acc.reduce_max();
-            for &stored in remainder {
+            for &stored in chunks.remainder() {
                 let masked = stored & 0x7fff_ffff;
                 if masked >= limit_bits {
                     return None;
@@ -1878,6 +1881,9 @@ impl Target<'_> {
         any(feature = "std", target_feature = "avx2")
     ))]
     #[target_feature(enable = "avx2")]
+    // The iterator form measured fewer instructions than
+    // as_chunks in these scan loops.
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     unsafe fn backdrop_classify_avx2(
         &self,
         y0: u32,
@@ -1897,10 +1903,10 @@ impl Target<'_> {
             // the slice is only read here.
             let bits: &[u32] =
                 unsafe { core::slice::from_raw_parts(row.as_ptr().cast::<u32>(), row.len()) };
-            let (blocks, remainder) = bits.as_chunks::<8>();
+            let mut chunks = bits.chunks_exact(8);
             let mut since_check = 0u32;
-            for block in blocks {
-                let block = Simd::from_array(*block) & sign_mask;
+            for chunk in &mut chunks {
+                let block = Simd::from_array(chunk.try_into().unwrap()) & sign_mask;
                 acc_min = acc_min.simd_min(block);
                 acc_max = acc_max.simd_max(block);
                 since_check += 1;
@@ -1918,7 +1924,7 @@ impl Target<'_> {
             if seen_pass && seen_fail {
                 break 'scan;
             }
-            for &stored in remainder {
+            for &stored in chunks.remainder() {
                 let masked = stored & 0x7fff_ffff;
                 seen_pass |= masked > limit_bits;
                 seen_fail |= masked <= limit_bits;
