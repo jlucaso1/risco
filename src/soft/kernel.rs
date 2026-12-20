@@ -257,6 +257,43 @@ pub(crate) fn world_kernel<const L: usize>(
 ) -> u32 {
     let lanes = Simd::<f32, L>::from_array(core::array::from_fn(|i| i as f32));
     let iw = Simd::splat(ctx.acc_iw) + Simd::splat(ctx.step_iw) * lanes;
+    // Depth candidates are evaluated in f64 lanes and narrowed to
+    // f32, matching the scalar reference depth (the f32 cast of
+    // its f64 affine candidate) up to carried-weight rounding far
+    // below the tie band. Storing a stepped f32 candidate instead
+    // could round up past the reference depth and let an identical
+    // later fragment through the tie fallback.
+    let lanes64 = Simd::<f64, L>::from_array(core::array::from_fn(|i| i as f64));
+    let candidate: Simd<f32, L> =
+        (Simd::splat(ctx.acc_zw) + Simd::splat(ctx.step_zw) * lanes64).cast::<f32>();
+    // SAFETY: Callers pass exactly `L` depth lanes, the size of
+    // one `Simd<f32, L>`, at any byte offset. The read does not
+    // require alignment.
+    let stored = unsafe { core::ptr::read_unaligned(depth.as_ptr().cast::<Simd<f32, L>>()) };
+    // The tie band below is a superset of the exact band (the two
+    // range-end terms widen to a plain threshold each), so an
+    // unflagged lane has its candidate inside [eps, 1 - eps] and
+    // the range test in `pass` is already decided. Flagged lanes
+    // keep the stored pixel and depth regardless of `pass`, and
+    // the scalar redo applies the exact range test itself.
+    let eps = Simd::splat(1e-5f32);
+    let diff = candidate - stored;
+    let tie = diff.abs().simd_le(eps)
+        | candidate.simd_lt(eps)
+        | candidate.simd_gt(Simd::splat(1. - 1e-5))
+        | iw.simd_le(Simd::splat(0.));
+    let pass = candidate.simd_lt(stored);
+    let pass_bits = mask_bits(pass);
+    let tie_bits = mask_bits(tie);
+    // No lane passes, so color and blend cannot change any pixel
+    // and every store would rewrite the loaded values. Skip them
+    // and report only the tie lanes, which the caller redoes over
+    // the untouched destination. The color fallback is always
+    // empty (see `blend_core`), so the tie bits are the full
+    // flagged set here.
+    if pass_bits == 0 {
+        return tie_bits;
+    }
     // One reciprocal feeds every channel. The rounding difference
     // against per-channel division is about 1e-7 relative, far
     // inside the one-step color bound.
@@ -291,32 +328,6 @@ pub(crate) fn world_kernel<const L: usize>(
             (q, false, false)
         }
     };
-    // Depth candidates are evaluated in f64 lanes and narrowed to
-    // f32, matching the scalar reference depth (the f32 cast of
-    // its f64 affine candidate) up to carried-weight rounding far
-    // below the tie band. Storing a stepped f32 candidate instead
-    // could round up past the reference depth and let an identical
-    // later fragment through the tie fallback.
-    let lanes64 = Simd::<f64, L>::from_array(core::array::from_fn(|i| i as f64));
-    let candidate: Simd<f32, L> =
-        (Simd::splat(ctx.acc_zw) + Simd::splat(ctx.step_zw) * lanes64).cast::<f32>();
-    // SAFETY: Callers pass exactly `L` depth lanes, the size of
-    // one `Simd<f32, L>`, at any byte offset. The read does not
-    // require alignment.
-    let stored = unsafe { core::ptr::read_unaligned(depth.as_ptr().cast::<Simd<f32, L>>()) };
-    // The tie band below is a superset of the exact band (the two
-    // range-end terms widen to a plain threshold each), so an
-    // unflagged lane has its candidate inside [eps, 1 - eps] and
-    // the range test in `pass` is already decided. Flagged lanes
-    // keep the stored pixel and depth regardless of `pass`, and
-    // the scalar redo applies the exact range test itself.
-    let eps = Simd::splat(1e-5f32);
-    let diff = candidate - stored;
-    let tie = diff.abs().simd_le(eps)
-        | candidate.simd_lt(eps)
-        | candidate.simd_gt(Simd::splat(1. - 1e-5))
-        | iw.simd_le(Simd::splat(0.));
-    let pass = candidate.simd_lt(stored);
     let (blended, color_fallback, packed_dst) = match (premultiplied, opaque) {
         (true, true) => blend_core::<L, true, true, false>(dst, src, alpha_q),
         (true, false) => blend_core::<L, true, false, false>(dst, src, alpha_q),
@@ -326,6 +337,15 @@ pub(crate) fn world_kernel<const L: usize>(
     // untouched destination, so they keep the original pixel
     // and depth here.
     let flagged = tie | color_fallback;
+    let all_bits = if L >= 32 { u32::MAX } else { (1u32 << L) - 1 };
+    if pass_bits == all_bits && tie_bits == 0 && mask_bits(color_fallback) == 0 {
+        // Every lane passes unflagged, so the selects below would
+        // all pick the blended pixel and the candidate depth.
+        store_packed(dst, blended);
+        // SAFETY: Same `L`-lane contract as the stored load above.
+        unsafe { core::ptr::write_unaligned(depth.as_mut_ptr().cast::<Simd<f32, L>>(), candidate) };
+        return 0;
+    }
     let kept_pixel = flagged.select(packed_dst, blended);
     store_packed(dst, pass.select(kept_pixel, packed_dst));
     let kept_depth = pass.select(flagged.select(stored, candidate), stored);
