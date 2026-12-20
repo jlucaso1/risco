@@ -1357,6 +1357,7 @@ impl Target<'_> {
             let mut acc_at = [0i64; 3];
             let mut alpha_at: i64;
             let mut resync_x = i64::from(first);
+            let mut tail_done = false;
             if opaque {
                 let dx0 = i64::from(first) - i64::from(plan.x_start());
                 for c in 0..3 {
@@ -1384,18 +1385,60 @@ impl Target<'_> {
                 let seg_blocks = ((last - x) / L as u32) as usize;
                 let seg_px = (seg_blocks * L) as i64;
                 if opaque {
+                    // One row kernel covers the full blocks and,
+                    // when it fits inside the row, the masked tail
+                    // block too. The fringe band past `last` draws
+                    // first (into the destination the tail block
+                    // loads), as in the separate tail path below.
+                    let tail_x = x + (seg_blocks * L) as u32;
+                    let has_tail = tail_x < last && tail_x + L as u32 <= self.width;
                     let mut acc_block = [0i32; 4];
                     for c in 0..3 {
                         acc_block[c] = acc_at[c].clamp(0, 255 << 16) as i32;
                         acc_at[c] += i64::from(step_q[c]) * seg_px;
                     }
-                    let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
-                    super::flat_segment_for::<L>(
-                        &mut self.pixels[base..base + seg_blocks * L * 4],
-                        acc_block,
-                        step_q,
-                    );
-                    x += (seg_blocks * L) as u32;
+                    if has_tail {
+                        for lane_x in last..outer_last {
+                            self.soft_fringe::<false>(
+                                tri,
+                                &top_left,
+                                plan,
+                                py,
+                                y,
+                                lane_x,
+                                &mut acc,
+                                &mut alpha_acc,
+                                row_w0,
+                                plan.x_start(),
+                                step_q,
+                                alpha_step_q,
+                                blend,
+                                const_alpha_q,
+                            );
+                        }
+                        let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
+                        super::flat_row_opaque_for::<L>(
+                            &mut self.pixels[base..base + (seg_blocks + 1) * L * 4],
+                            acc_block,
+                            step_q,
+                            last - tail_x,
+                        );
+                        for c in 0..3 {
+                            acc_at[c] += i64::from(step_q[c]) * L as i64;
+                        }
+                        alpha_at += i64::from(alpha_step_q) * L as i64;
+                        x = last;
+                        tail_done = true;
+                    } else {
+                        let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
+                        super::flat_row_opaque_for::<L>(
+                            &mut self.pixels[base..base + seg_blocks * L * 4],
+                            acc_block,
+                            step_q,
+                            L as u32,
+                        );
+                        x = tail_x;
+                    }
                     continue;
                 }
                 for _ in 0..seg_blocks {
@@ -1438,8 +1481,7 @@ impl Target<'_> {
             // state for the block context is captured before the
             // fringe draws, exactly as the scalar tail would
             // read it.
-            let mut tail_done = false;
-            if x < last && x + L as u32 <= self.width {
+            if !tail_done && x < last && x + L as u32 <= self.width {
                 if !opaque && i64::from(x) - resync_x >= 128 {
                     let dxw = f64::from(x - plan.x_start());
                     let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
