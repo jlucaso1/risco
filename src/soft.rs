@@ -800,8 +800,8 @@ pub(crate) struct WorldCtx {
     pub(crate) step_iw: f32,
     pub(crate) acc_cw: [f32; 4],
     pub(crate) step_cw: [f32; 4],
-    pub(crate) acc_zw: f32,
-    pub(crate) step_zw: f32,
+    pub(crate) acc_zw: f64,
+    pub(crate) step_zw: f64,
     pub(crate) blend: BlendMode,
     pub(crate) const_alpha_q: i32,
 }
@@ -1030,7 +1030,24 @@ pub(crate) fn world_kernel<const L: usize>(
             (q, false, false)
         }
     };
-    let candidate = Simd::splat(ctx.acc_zw) + Simd::splat(ctx.step_zw) * lanes;
+    // Depth candidates are evaluated in f64 pairs and narrowed
+    // to f32, matching the scalar reference depth (the f32 cast
+    // of its f64 affine candidate) up to carried-weight rounding
+    // far below the tie band. Storing a stepped f32 candidate
+    // instead could round up past the reference depth and let
+    // an identical later fragment through the tie fallback.
+    let mut depth_arr = [0f32; L];
+    let mut pair = 0usize;
+    while pair < L {
+        let lane_pair = Simd::<f64, 2>::from_array([pair as f64, (pair + 1) as f64]);
+        let narrowed: Simd<f32, 2> =
+            (Simd::splat(ctx.acc_zw) + Simd::splat(ctx.step_zw) * lane_pair).cast::<f32>();
+        let values = narrowed.to_array();
+        depth_arr[pair] = values[0];
+        depth_arr[pair + 1] = values[1];
+        pair += 2;
+    }
+    let candidate = Simd::<f32, L>::from_array(depth_arr);
     let stored = Simd::<f32, L>::from_array(core::array::from_fn(|i| depth[i]));
     let pass = candidate.simd_lt(stored)
         & candidate.simd_ge(Simd::splat(0.))
@@ -1050,16 +1067,7 @@ pub(crate) fn world_kernel<const L: usize>(
     };
     let packed_dst = load_packed(dst);
     store_packed(dst, pass.select(blended, packed_dst));
-    // Store passing depths a few ulp toward the camera. The
-    // scalar tie fallback later compares its exact candidate
-    // against this stored value, and an f32 stepped candidate
-    // rounded up would let an identical fragment through. The
-    // bias keeps stored SIMD depths at or below the reference
-    // depth for the same fragment, so ties resolve to the first
-    // draw in every mixed path order. Surfaces within a few ulp
-    // of depth are tied by construction.
-    let biased = Simd::<f32, L>::from_bits(candidate.to_bits().saturating_sub(Simd::splat(4u32)));
-    let kept_depth = pass.select(biased, stored);
+    let kept_depth = pass.select(candidate, stored);
     depth.copy_from_slice(&kept_depth.to_array());
     mask_bits(tie | color_fallback)
 }
@@ -1274,6 +1282,22 @@ pub(crate) fn project_vertex(
         #[cfg(feature = "mesh3d")]
         Projection::View(view) => crate::projected_matrix(width, height, view),
     };
+    project_with_matrix(&matrix, width, height, position)
+}
+
+/// Project one vertex through a composed matrix. The matrix
+/// entries are f32 (composed on the CPU side exactly as the
+/// Vulkan pipelines compose them), the vertex transform itself
+/// runs in f64.
+pub(crate) fn project_with_matrix(
+    matrix: &[[f32; 4]; 4],
+    width: u32,
+    height: u32,
+    position: [f32; 3],
+) -> Option<Projected> {
+    if width == 0 || height == 0 {
+        return None;
+    }
     let point = [
         f64::from(position[0]),
         f64::from(position[1]),
@@ -1894,6 +1918,10 @@ impl Target<'_> {
         let Some(raw) = project_raw(tri, proj, self.width, self.height) else {
             return;
         };
+        self.draw_world_triangle_raw(raw);
+    }
+
+    fn draw_world_triangle_raw(&mut self, raw: crate::soft::WorldTriRaw) {
         // Early depth reject for large triangles. Depth is affine
         // over the triangle in screen space, so the vertex depth
         // range bounds every fragment. When that range sits past
@@ -2030,7 +2058,7 @@ impl Target<'_> {
             return;
         }
         let step_iw = plan.step_iw_x() as f32;
-        let step_zw = plan.step_zw_x() as f32;
+        let step_zw = plan.step_zw_x();
         let step_cw: [f32; 4] = core::array::from_fn(|c| (plan.step_cw_x()[c] * 255.) as f32);
         let step_w_y = [
             plan.xs()[2] - plan.xs()[1],
@@ -2062,7 +2090,7 @@ impl Target<'_> {
             }
             let mut resync_x: i64 = i64::from(outer_first) - 128;
             let mut acc_iw = 0f32;
-            let mut acc_zw = 0f32;
+            let mut acc_zw = 0f64;
             let mut acc_cw = [0f32; 4];
             for x in outer_first..first {
                 self.world_fringe(
@@ -2088,7 +2116,7 @@ impl Target<'_> {
                     let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
                     let (iw, cw, zw) = plan.eval_weights(w_at);
                     acc_iw = iw as f32;
-                    acc_zw = zw as f32;
+                    acc_zw = zw;
                     for c in 0..4 {
                         acc_cw[c] = (cw[c] * 255.) as f32;
                     }
@@ -2098,12 +2126,13 @@ impl Target<'_> {
                     break;
                 }
                 let dx = (x as i64 - resync_x) as f32;
+                let dx64 = (x as i64 - resync_x) as f64;
                 let ctx = crate::soft::WorldCtx {
                     acc_iw: acc_iw + step_iw * dx,
                     step_iw,
                     acc_cw: core::array::from_fn(|c| acc_cw[c] + step_cw[c] * dx),
                     step_cw,
-                    acc_zw: acc_zw + step_zw * dx,
+                    acc_zw: acc_zw + step_zw * dx64,
                     step_zw,
                     blend: plan.blend(),
                     const_alpha_q: plan.const_alpha_q(),
@@ -2166,10 +2195,10 @@ impl Target<'_> {
         y: u32,
         x: u32,
         step_iw: f32,
-        step_zw: f32,
+        step_zw: f64,
         step_cw: [f32; 4],
         acc_iw: &mut f32,
-        acc_zw: &mut f32,
+        acc_zw: &mut f64,
         acc_cw: &mut [f32; 4],
         resync_x: &mut i64,
         row_w0: [f64; 3],
@@ -2190,7 +2219,7 @@ impl Target<'_> {
             let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
             let (iw, cw, zw) = plan.eval_weights(w_at);
             *acc_iw = iw as f32;
-            *acc_zw = zw as f32;
+            *acc_zw = zw;
             for c in 0..4 {
                 acc_cw[c] = (cw[c] * 255.) as f32;
             }
@@ -2202,18 +2231,20 @@ impl Target<'_> {
             self.world_pixel(raw, &top_left, area, x, y);
             return;
         }
-        let depth = *acc_zw + step_zw * dx;
+        let depth64 = *acc_zw + step_zw * (i64::from(x) - *resync_x) as f64;
         let depth_index = y as usize * self.width as usize + x as usize;
         let stored = self.depth[depth_index];
-        let near_tie =
-            (depth - stored).abs() <= 1e-5 || depth.abs() <= 1e-5 || (1. - depth).abs() <= 1e-5;
+        let near_tie = (depth64 - f64::from(stored)).abs() <= 1e-5
+            || depth64.abs() <= 1e-5
+            || (1. - depth64).abs() <= 1e-5;
         if near_tie {
             self.world_pixel(raw, &top_left, area, x, y);
             return;
         }
-        if !(0. ..=1.).contains(&depth) || depth >= stored {
+        if !(0. ..=1.).contains(&depth64) || (depth64 as f32) >= stored {
             return;
         }
+        let depth = depth64 as f32;
         let inv_iw = 1. / iw;
         let mut src = [0i32; 3];
         for c in 0..3 {
@@ -2233,9 +2264,7 @@ impl Target<'_> {
         if crate::soft::blend_pixel_fixed(pixel, src, alpha_q, plan.blend(), plan.const_alpha_q()) {
             self.world_pixel(raw, &top_left, area, x, y);
         } else {
-            // Same toward-camera bias as the kernel store. See
-            // the depth store note in `world_kernel`.
-            self.depth[depth_index] = f32::from_bits(depth.to_bits().saturating_sub(4));
+            self.depth[depth_index] = depth;
         }
     }
 
@@ -2247,13 +2276,27 @@ impl Target<'_> {
         proj: &crate::soft::Projection,
     ) {
         self.simd_batch_ok = true;
+        // Compose projection times instance once per instance, as
+        // the Vulkan indexed path does, instead of materializing
+        // f32 world positions. At large translations the rounded
+        // intermediate positions would collapse local geometry
+        // before the view could cancel the offset.
+        let base = match proj {
+            crate::soft::Projection::Camera(camera) => {
+                crate::perspective_matrix(self.width, self.height, *camera)
+            }
+            #[cfg(feature = "mesh3d")]
+            crate::soft::Projection::View(view) => {
+                crate::projected_matrix(self.width, self.height, view)
+            }
+        };
         for instance in instances {
+            let composed = crate::multiply_matrix(&base, &instance.columns());
             for indices in mesh.indices().as_chunks::<3>().0 {
-                let tri = indices.map(|index| {
-                    let source = mesh.vertices()[index as usize];
-                    Vertex::new(instance.transform_point(source.position), source.color)
-                });
-                self.draw_world_triangle(&tri, proj);
+                let tri = indices.map(|index| mesh.vertices()[index as usize]);
+                if let Some(raw) = project_raw_matrix(&composed, &tri, self.width, self.height) {
+                    self.draw_world_triangle_raw(raw);
+                }
             }
         }
     }
@@ -2438,6 +2481,31 @@ fn interior_span(
 /// Project one batch triangle into the raw world form, or `None`
 /// when any vertex sits behind the camera or is not finite.
 #[cfg(feature = "soft")]
+fn project_raw_matrix(
+    matrix: &[[f32; 4]; 4],
+    tri: &[Vertex; 3],
+    width: u32,
+    height: u32,
+) -> Option<crate::soft::WorldTriRaw> {
+    let mut screen = [[0.; 2]; 3];
+    let mut inv_w = [0.; 3];
+    let mut depth = [0.; 3];
+    let mut colors = [[0.; 4]; 3];
+    for i in 0..3 {
+        let projected = crate::soft::project_with_matrix(matrix, width, height, tri[i].position)?;
+        screen[i] = projected.screen;
+        inv_w[i] = projected.inv_w;
+        depth[i] = projected.depth;
+        colors[i] = crate::soft::color01(tri[i].color);
+    }
+    Some(crate::soft::WorldTriRaw {
+        screen,
+        inv_w,
+        colors,
+        depth,
+    })
+}
+
 fn project_raw(
     tri: &[Vertex; 3],
     proj: &crate::soft::Projection,

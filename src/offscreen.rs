@@ -5732,4 +5732,32 @@ mod tests {
         );
         assert_eq!(offscreen.pixels(), before.as_slice());
     }
+
+    #[cfg(all(feature = "soft", feature = "mesh3d"))]
+    #[test]
+    fn soft_indexed_large_translation_stays_visible() {
+        // Instance at x=1e8 with a view that cancels it. The
+        // composed matrix keeps the local triangle intact. The
+        // materialized f32 world positions used before collapsed
+        // all three vertices to one x coordinate.
+        let verts = [
+            Vertex::new([-1., -1., 0.], [255, 0, 0, 255]),
+            Vertex::new([1., -1., 0.], [255, 0, 0, 255]),
+            Vertex::new([0., 1., 0.], [255, 0, 0, 255]),
+        ];
+        let mesh = crate::Mesh::new(&verts, &[0, 1, 2]).unwrap();
+        let shifted = crate::Transform3D::translation([100_000_000., 0., 0.]);
+        let view =
+            Camera::default().view() * crate::Transform3D::translation([-100_000_000., 0., 0.]);
+        let mut offscreen = Offscreen::new(64, 48).unwrap();
+        offscreen
+            .draw_composition(&Composition {
+                clear: [0, 0, 255, 255],
+                camera: Camera::default(),
+                layers: [Layer::IndexedWorld(&mesh, &[shifted], Some(&view))],
+            })
+            .unwrap();
+        let center = 24 * (64 * 4) + 32 * 4;
+        assert_eq!(&offscreen.pixels()[center..center + 4], &[255, 0, 0, 255]);
+    }
 }
