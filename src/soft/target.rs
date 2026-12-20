@@ -1773,7 +1773,22 @@ impl Target<'_> {
         let const_alpha_q = plan.const_alpha_q();
         let step_iw = plan.step_iw_x() as f32;
         let step_zw = plan.step_zw_x();
-        let step_cw: [f32; 4] = core::array::from_fn(|c| (plan.step_cw_x()[c] * 255.) as f32);
+        // Color steps ride in byte units over w. The constant
+        // alpha blend premultiplies here, once per triangle, and
+        // the alpha lane stays in 0..1 units over w so the kernel
+        // never divides by 255 (its ctx contract).
+        let premultiply = if blend == super::BlendMode::ConstAlpha {
+            const_alpha_q as f64 / 16_777_216.
+        } else {
+            1.
+        };
+        let step_cw: [f32; 4] = core::array::from_fn(|c| {
+            if c == 3 {
+                plan.step_cw_x()[3] as f32
+            } else {
+                (plan.step_cw_x()[c] * 255. * premultiply) as f32
+            }
+        });
         let step_w_y = [
             plan.xs()[2] - plan.xs()[1],
             plan.xs()[0] - plan.xs()[2],
@@ -1836,9 +1851,10 @@ impl Target<'_> {
                     let (iw, cw, zw) = plan.eval_weights(w_at);
                     acc_iw = iw as f32;
                     acc_zw = zw;
-                    for c in 0..4 {
-                        acc_cw[c] = (cw[c] * 255.) as f32;
+                    for c in 0..3 {
+                        acc_cw[c] = (cw[c] * 255. * premultiply) as f32;
                     }
+                    acc_cw[3] = cw[3] as f32;
                     resync_x = i64::from(x);
                 }
                 if last - x < L as u32 {
@@ -1963,9 +1979,18 @@ impl Target<'_> {
             let (iw, cw, zw) = plan.eval_weights(w_at);
             *acc_iw = iw as f32;
             *acc_zw = zw;
-            for c in 0..4 {
-                acc_cw[c] = (cw[c] * 255.) as f32;
+            // Same gradient contract as the kernel ctx: color
+            // lanes premultiplied for the constant alpha blend,
+            // alpha lane in 0..1 units over w.
+            let premultiply = if blend == super::BlendMode::ConstAlpha {
+                const_alpha_q as f64 / 16_777_216.
+            } else {
+                1.
+            };
+            for c in 0..3 {
+                acc_cw[c] = (cw[c] * 255. * premultiply) as f32;
             }
+            acc_cw[3] = cw[3] as f32;
             *resync_x = i64::from(x);
         }
         let dx = (i64::from(x) - *resync_x) as f32;
@@ -1994,13 +2019,7 @@ impl Target<'_> {
             let straight = ((acc_cw[c] + step_cw[c] * dx) * inv_iw).clamp(0., 255.);
             src[c] = (straight * 65_536. + 0.5) as i32;
         }
-        if blend == super::BlendMode::ConstAlpha {
-            let factor = i64::from(const_alpha_q);
-            for lane_src in &mut src {
-                *lane_src = ((i64::from(*lane_src) * factor) >> 24) as i32;
-            }
-        }
-        let alpha01 = (((acc_cw[3] + step_cw[3] * dx) * inv_iw) / 255.).clamp(0., 1.);
+        let alpha01 = ((acc_cw[3] + step_cw[3] * dx) * inv_iw).clamp(0., 1.);
         let alpha_q = (alpha01 * 16_777_216. + 0.5) as i32;
         let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
         let ctx1 = super::FlatCtx {
