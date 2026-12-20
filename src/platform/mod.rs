@@ -1145,6 +1145,41 @@ impl Window<'_> {
     pub fn request_frame(&mut self) -> DrawResult {
         self.0.request_frame()
     }
+
+    /// Present one straight-alpha RGBA8 frame. `pixels` must hold
+    /// exactly `width * height * 4` bytes in red, green, blue,
+    /// alpha order, which is the layout
+    /// [`Offscreen::write_straight`](crate::Offscreen::write_straight)
+    /// produces. The bytes are converted to the native layout of
+    /// the window system during the copy. Presentation is
+    /// synchronous: the call returns after the compositor has
+    /// taken the buffer. A validation failure presents nothing
+    /// and leaves the previous frame on screen.
+    ///
+    /// This is the presentation route for the `soft` CPU renderer.
+    /// It needs no Vulkan device. Get the window from
+    /// [`with_cpu_window`].
+    #[cfg(feature = "soft")]
+    pub fn present_pixels(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
+        checked_present_len(width, height, pixels.len())?;
+        self.0.present_pixels(pixels, width, height)
+    }
+}
+
+/// Validate one CPU-presented frame size before any native call.
+#[cfg(feature = "soft")]
+fn checked_present_len(width: u32, height: u32, len: usize) -> DrawResult {
+    if width == 0 || height == 0 {
+        return Err(crate::Error::InvalidSize);
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(crate::Error::CapacityOverflow)?;
+    if len != expected {
+        return Err(crate::Error::InvalidSize);
+    }
+    Ok(())
 }
 
 /// GPU renderer bound to one window session. Get one from the
@@ -1307,6 +1342,28 @@ pub fn with_window_options<const N: usize, T>(
             failed: false,
         };
         body(&mut Window(connection), &mut renderer)
+    })
+}
+
+/// Open a window for CPU presentation with `title` and logical
+/// `size`, decorated and resizable like [`with_window`], but never
+/// create a Vulkan device. The body presents frames with
+/// [`Window::present_pixels`] instead of a [`Renderer`]. Input,
+/// wait and frame-request semantics match `with_window`. On
+/// Wayland a compositor without `wl_shm` fails the open with
+/// [`crate::Error::MissingProtocol`] before the body runs.
+#[cfg(feature = "soft")]
+pub fn with_cpu_window<T>(
+    title: &CStr,
+    size: [u16; 2],
+    body: impl FnOnce(&mut Window<'_>) -> DrawResult<T>,
+) -> DrawResult<T> {
+    Connection::with_window_options(&WindowOptions::new(title, size), |connection| {
+        #[cfg(target_os = "linux")]
+        if !connection.has_shm() {
+            return Err(crate::Error::MissingProtocol);
+        }
+        body(&mut Window(connection))
     })
 }
 

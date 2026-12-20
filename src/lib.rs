@@ -17,6 +17,12 @@ extern crate alloc;
 mod platform;
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "wake"))]
 pub use platform::RedrawHandle;
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    feature = "window",
+    feature = "soft"
+))]
+pub use platform::with_cpu_window;
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
 pub use platform::{
     Control, Decorations, Event, Frame, NativeHandle, Renderer, Window, WindowCapabilities,

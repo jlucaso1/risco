@@ -412,6 +412,56 @@ impl Signal {
     }
 }
 
+#[cfg(feature = "soft")]
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn GetDC(hwnd: Hwnd) -> *mut std::ffi::c_void;
+    fn ReleaseDC(hwnd: Hwnd, dc: *mut std::ffi::c_void) -> i32;
+    fn CreateCompatibleDC(dc: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn DeleteDC(dc: *mut std::ffi::c_void) -> i32;
+    fn CreateDIBSection(
+        dc: *mut std::ffi::c_void,
+        info: *const BitmapInfo,
+        usage: u32,
+        bits: *mut *mut std::ffi::c_void,
+        section: *mut std::ffi::c_void,
+        offset: u32,
+    ) -> *mut std::ffi::c_void;
+    fn SelectObject(dc: *mut std::ffi::c_void, obj: *mut std::ffi::c_void)
+    -> *mut std::ffi::c_void;
+    fn DeleteObject(obj: *mut std::ffi::c_void) -> i32;
+    fn BitBlt(
+        dst: *mut std::ffi::c_void,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        src: *mut std::ffi::c_void,
+        src_x: i32,
+        src_y: i32,
+        rop: u32,
+    ) -> i32;
+}
+
+/// BITMAPINFOHEADER plus the one color entry a 32-bit BI_RGB
+/// section needs in its header block.
+#[cfg(feature = "soft")]
+#[repr(C)]
+struct BitmapInfo {
+    size: u32,
+    width: i32,
+    height: i32,
+    planes: u16,
+    bit_count: u16,
+    compression: u32,
+    size_image: u32,
+    x_pels_per_meter: i32,
+    y_pels_per_meter: i32,
+    colors_used: u32,
+    colors_important: u32,
+    colors: [u32; 1],
+}
+
 #[link(name = "dwmapi")]
 unsafe extern "system" {
     fn DwmFlush() -> i32;
@@ -1717,6 +1767,87 @@ impl Connection {
         // loop still receives redraws at frame cadence.
         self.complete_frame_and_wake()?;
         Ok(self.pending())
+    }
+
+    /// Present one validated straight RGBA8 frame through a
+    /// top-down DIB section blitted to the window. The section
+    /// lives for this call only. Rows copy with the red and blue
+    /// channels swapped into the DIB byte order.
+    #[cfg(feature = "soft")]
+    pub fn present_pixels(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
+        // SAFETY: The window thread owns the HWND. Every GDI
+        // handle created here is released before returning, the
+        // DIB bits hold exactly width*height*4 bytes for the
+        // validated caller length, and the blit reads only the
+        // section the call selected.
+        unsafe {
+            let dc = GetDC(self.hwnd);
+            if dc.is_null() {
+                return Err(Error::SurfaceCreation);
+            }
+            let mem_dc = CreateCompatibleDC(dc);
+            if mem_dc.is_null() {
+                ReleaseDC(self.hwnd, dc);
+                return Err(Error::SurfaceCreation);
+            }
+            let info = BitmapInfo {
+                size: 40,
+                width: width as i32,
+                height: -(height as i32),
+                planes: 1,
+                bit_count: 32,
+                compression: 0,
+                size_image: pixels.len() as u32,
+                x_pels_per_meter: 0,
+                y_pels_per_meter: 0,
+                colors_used: 0,
+                colors_important: 0,
+                colors: [0],
+            };
+            let mut bits: *mut std::ffi::c_void = null_mut();
+            // DIB_RGB_COLORS.
+            let bmp = CreateDIBSection(mem_dc, &info, 0, &mut bits, null_mut(), 0);
+            if bmp.is_null() || bits.is_null() {
+                DeleteDC(mem_dc);
+                ReleaseDC(self.hwnd, dc);
+                return Err(Error::SurfaceCreation);
+            }
+            let map = core::slice::from_raw_parts_mut(bits.cast::<u8>(), pixels.len());
+            for (dst, src) in map
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(pixels.as_chunks::<4>().0)
+            {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = src[3];
+            }
+            let old = SelectObject(mem_dc, bmp);
+            // SRCCOPY.
+            let ok = BitBlt(
+                dc,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                mem_dc,
+                0,
+                0,
+                0x00CC_0020,
+            );
+            if !old.is_null() {
+                SelectObject(mem_dc, old);
+            }
+            DeleteObject(bmp);
+            DeleteDC(mem_dc);
+            ReleaseDC(self.hwnd, dc);
+            if ok == 0 {
+                return Err(Error::SurfaceCreation);
+            }
+            Ok(())
+        }
     }
 
     pub fn request_frame(&self) -> DrawResult {

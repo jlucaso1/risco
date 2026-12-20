@@ -191,6 +191,14 @@ With `soft`, `World`, `WorldView` and `IndexedWorld` layers project with the sam
 
 A retained batch (`Batch::retain`) reuses its plan stream across draws. The key is exact. The renderer stores a snapshot of the batch vertices and replays the plans only when the snapshot, the target size and, for world layers, the projection bits all match. An edit, a truncation or a same-length refill fails the match and rebuilds. Dynamic batches build plans per draw. After warmup both paths allocate nothing. A retained stream allocates its snapshot and plan list on its first build, and a world composition allocates its depth buffer on its first use. Existing budgets measure the scalar build, so the gate numbers in this repository do not change when `soft` is off. Measure the soft paths with the [soft benchmark](bench/soft.md), which prints an FNV-1a hash per mode. Reject a build whose soft and scalar hashes differ.
 
+The sunward example presents through the CPU renderer with `--soft`. It opens the same window and reuses the same session and painter. The loop renders into an `Offscreen` and presents straight pixels with `Window::present_pixels`, so no Vulkan device is created at all:
+
+```sh
+forge run --locked --features="soft input mesh3d text vector" --example sunward -- --soft
+```
+
+Every 300 presented frames the soft route prints one stats line with the frame count, fps and an FNV-1a hash of the presented pixels. Check a soft run in `nvtop` or with MangoHud: the process should show no GPU load and no Vulkan overlay, unlike a plain sunward run. Building sunward without the `soft` feature excludes the CPU presentation route from the binary. On Wayland the route needs a compositor with `wl_shm` and presents synchronously (one roundtrip per frame). On Windows it blits through GDI.
+
 ## Draw without a window
 
 The drawing core needs no window, GPU or `std`. Store batches and draw into memory you own with `--no-default-features --features text,image,vector,mesh3d`. The `std` feature is on by default and the `window` feature enables it. It adds `std` pieces such as the `std::error::Error` implementation for `Error`. Without it the crate builds as `no_std` with `alloc`, for targets such as `wasm32-unknown-unknown` and `thumbv7em-none-eabihf`. [portable-check.sh](tools/portable-check.sh) compiles the library and a minimal external consumer for both targets in CI, so a change that needs `std` in the core fails the build there.

@@ -5,40 +5,108 @@ mod session;
 mod sim;
 mod ui;
 
-use risco::{DrawResult, Event, INPUT_QUEUE_CAPACITY, InputEvent, with_window};
+use risco::{
+    Composition, DrawResult, Error, Event, INPUT_QUEUE_CAPACITY, InputEvent, Window, with_window,
+};
+#[cfg(feature = "soft")]
+use risco::{Offscreen, with_cpu_window};
 use session::{LAYERS, Painter, Session};
 use sim::Phase;
 use std::time::Instant;
 
+/// Shared play loop for both presentation routes. The presenter
+/// is generic so each route monomorphizes its own copy and the
+/// scene and input code exists once.
+fn play<P>(window: &mut Window<'_>, mut present: P) -> DrawResult<()>
+where
+    P: FnMut(&mut Window<'_>, &Composition<'_, LAYERS>, [f32; 2]) -> DrawResult<()>,
+{
+    let mut session = Session::new();
+    let mut painter = Painter::new()?;
+    let mut events = [InputEvent::Reset; INPUT_QUEUE_CAPACITY];
+    let mut last = Instant::now();
+    while let Event::Redraw { size, .. } = window.wait()? {
+        let size = size.map(|d| d as f32);
+        let now = Instant::now();
+        let dt = now.duration_since(last).as_secs_f64();
+        last = now;
+        let was_playing = session.game.phase == Phase::Playing;
+        for &event in window.drain_input(&mut events) {
+            session.input(event, size);
+        }
+        if was_playing {
+            session.advance(dt);
+        }
+        let frame = painter.render(&session, size)?;
+        if session.game.phase == Phase::Playing {
+            window.request_frame()?;
+        }
+        present(window, &frame, size)?;
+    }
+    Ok(())
+}
+
 fn run() -> DrawResult<()> {
     with_window::<LAYERS, _>(c"Sunward | Risco", [1152, 720], |window, renderer| {
-        let mut session = Session::new();
-        let mut painter = Painter::new()?;
-        let mut events = [InputEvent::Reset; INPUT_QUEUE_CAPACITY];
-        let mut last = Instant::now();
-        while let Event::Redraw { size, .. } = window.wait()? {
-            let size = size.map(|d| d as f32);
-            let now = Instant::now();
-            let dt = now.duration_since(last).as_secs_f64();
-            last = now;
-            let was_playing = session.game.phase == Phase::Playing;
-            for &event in window.drain_input(&mut events) {
-                session.input(event, size);
+        play(window, |_window, frame, _size| renderer.present(frame))
+    })
+}
+
+/// CPU presentation route. No Vulkan device is created. Each
+/// frame renders into an `Offscreen` with the soft renderer and
+/// blits straight pixels to the window. Stats print every 300
+/// frames so a terminal run reports fps and a frame hash.
+#[cfg(feature = "soft")]
+fn run_soft() -> DrawResult<()> {
+    with_cpu_window(c"Sunward | Risco (soft)", [1152, 720], |window| {
+        let mut target = Offscreen::new(1152, 720)?;
+        let mut straight: Vec<u8> = Vec::new();
+        let mut frames = 0u64;
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut marked = Instant::now();
+        play(window, |window, frame, size| {
+            let (width, height) = (size[0].max(1.) as u32, size[1].max(1.) as u32);
+            if target.width() != width || target.height() != height {
+                target.resize(width, height)?;
             }
-            if was_playing {
-                session.advance(dt);
+            target.draw_composition(frame)?;
+            let len = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or(Error::CapacityOverflow)?;
+            if straight.len() != len {
+                straight.resize(len, 0);
             }
-            let frame = painter.render(&session, size)?;
-            if session.game.phase == Phase::Playing {
-                window.request_frame()?;
+            target.write_straight(&mut straight)?;
+            window.present_pixels(&straight, width, height)?;
+            for &byte in &straight {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
             }
-            renderer.present(&frame)?;
-        }
-        Ok(())
+            frames += 1;
+            if frames % 300 == 0 {
+                let secs = marked.elapsed().as_secs_f64();
+                eprintln!(
+                    "sunward soft frames={frames} fps={:.1} fnv={hash:016x}",
+                    300. / secs
+                );
+                marked = Instant::now();
+            }
+            Ok(())
+        })
     })
 }
 
 fn main() -> DrawResult {
+    if std::env::args().any(|arg| arg == "--soft") {
+        #[cfg(feature = "soft")]
+        return run_soft();
+        #[cfg(not(feature = "soft"))]
+        {
+            eprintln!("--soft needs the soft feature (build with --features soft)");
+            std::process::exit(2);
+        }
+    }
     run()
 }
 
@@ -172,6 +240,39 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_frame_renders_the_scene() -> DrawResult {
+        // The composition the GPU presents also draws through the
+        // soft CPU renderer, world layers and backdrop included.
+        // Two renders of the same session match byte for byte.
+        let mut painter = Painter::new()?;
+        let session = Session::new();
+        let mut target = risco::Offscreen::new(SIZE[0] as u32, SIZE[1] as u32)?;
+        for _ in 0..2 {
+            let frame = painter.render(&session, SIZE)?;
+            target.draw_composition(&frame)?;
+            if target.pixel(0, 0).is_none() {
+                return Err(risco::Error::InvalidSize);
+            }
+        }
+        let first = target.pixels().to_vec();
+        let frame = painter.render(&session, SIZE)?;
+        target.draw_composition(&frame)?;
+        assert_eq!(target.pixels(), first.as_slice());
+        assert_eq!(target.pixel(0, 0).map(|p| p[3]), Some(255));
+        assert!(
+            target
+                .pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p != &[246, 165, 122, 255]),
+            "soft frame is only the clear color"
+        );
         Ok(())
     }
 }
