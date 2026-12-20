@@ -59,7 +59,10 @@ if [[ ${RUNNER_OS:-$(uname -s)} == Windows* || ${OSTYPE:-} == msys* ]]; then
     # The GUI examples must keep the Windows GUI subsystem (2) and
     # the stdout tools the console subsystem (3). Read the field
     # from the PE optional header of the binaries just built. It
-    # sits 68 bytes into that header.
+    # sits 68 bytes into that header. The metadata above resolves
+    # the real target directory, so a custom CARGO_TARGET_DIR moves
+    # the binaries with the build instead of stranding this check.
+    target_dir=$(jq -er '.target_directory' <<<"$metadata")
     pe_subsystem() {
         local a b c d e_lfanew lo hi
         read -r a b c d <<<"$(od -An -tu1 -j 60 -N 4 "$1")"
@@ -68,7 +71,7 @@ if [[ ${RUNNER_OS:-$(uname -s)} == Windows* || ${OSTYPE:-} == msys* ]]; then
         echo $((lo + hi * 256))
     }
     check_subsystem() {
-        local got path="target/release/examples/$1.exe"
+        local got path="$target_dir/release/examples/$1.exe"
         [[ -f $path ]] || { echo "missing executable $path" >&2; exit 1; }
         got=$(pe_subsystem "$path")
         [[ $got == "$2" ]] || { echo "$1.exe subsystem $got, expected $2" >&2; exit 1; }
