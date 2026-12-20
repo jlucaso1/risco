@@ -789,6 +789,20 @@ impl Target<'_> {
         // SAFETY: Only the calling thread touches the scratch
         // here; no strip job runs while it buckets.
         let scratch = unsafe { &mut *self.scratch.get() };
+        // Serial guard parity: the single-threaded path turns
+        // every entry after the first ineligible one scalar.
+        // Mirror that ordering here so thread count cannot
+        // change pixels.
+        let mut guard_tripped = false;
+        for entry in scratch.world.iter_mut() {
+            match entry {
+                Some(super::WorldEntry::Scalar(_)) => guard_tripped = true,
+                Some(super::WorldEntry::Plan(plan)) if guard_tripped => {
+                    *entry = Some(super::WorldEntry::Scalar(*plan.raw()));
+                }
+                _ => {}
+            }
+        }
         scratch.world_bands.clear();
         scratch.world_bands.resize(bands + 1, 0);
         for entry in scratch.world.iter().flatten() {
@@ -918,6 +932,25 @@ impl Target<'_> {
             8,
             8,
         );
+        // Serial guard parity (see band_scratch_world): entries
+        // after the first scalar replay scalar here too, so
+        // thread count cannot change pixels.
+        {
+            // SAFETY: Only the calling thread touches the scratch
+            // here; no strip job runs while it downgrades.
+            let scratch = unsafe { &mut *self.scratch.get() };
+            let triangles = batch.vertices().as_chunks::<3>().0;
+            let mut guard_tripped = false;
+            for (entry, tri) in scratch.flat.iter_mut().zip(triangles.iter()) {
+                match entry {
+                    Some(super::FlatEntry::Scalar(_)) => guard_tripped = true,
+                    Some(super::FlatEntry::Plan(_)) if guard_tripped => {
+                        *entry = Some(super::FlatEntry::Scalar(*tri));
+                    }
+                    _ => {}
+                }
+            }
+        }
         true
     }
 
