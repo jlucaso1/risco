@@ -5457,6 +5457,40 @@ mod tests {
 
     #[cfg(feature = "soft")]
     #[test]
+    fn soft_world_identical_sloped_triangles_tie_to_the_first() {
+        // Two identical sloped triangles. Stepped f32 depth
+        // storage once rounded up on some lanes, letting the
+        // second triangle through the scalar tie fallback.
+        let z = 0.0531f32;
+        let points = [
+            Vertex::new([-2., -2., 4. - z], [255, 0, 0, 255]),
+            Vertex::new([2., -2., -2. + z], [255, 0, 0, 255]),
+            Vertex::new([0., 2., -2. - z], [255, 0, 0, 255]),
+        ];
+        let mut batch = Batch::default();
+        batch.triangle(points).unwrap();
+        batch
+            .triangle(points.map(|v| Vertex::new(v.position, [0, 255, 0, 255])))
+            .unwrap();
+        let scene = Composition {
+            clear: [0, 0, 255, 255],
+            camera: Camera::default(),
+            layers: [Layer::World(&batch)],
+        };
+        for skip in [true, false] {
+            let pixels = soft_world_pixels(&scene, 128, 96, None, skip);
+            let green = pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| **p == [0, 255, 0, 255])
+                .count();
+            assert_eq!(green, 0, "second triangle won lanes, skip {skip}");
+        }
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
     fn soft_world_matches_scalar_on_a_random_deck() {
         let mut rng = TestRng::new(7);
         let mut batch = Batch::default();
