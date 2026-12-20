@@ -13,10 +13,14 @@ taskset -c 2 ./target/release/examples/soft-bench mesh-retained 200
 ```
 
 The binary warms up for 20 frames, resets the allocation counter,
-then times the requested frames including the per-frame FNV-1a hash
-over all pixels. It prints milliseconds per frame, the hash and the
-allocation calls and bytes counted after warmup. Run each mode at
-least twice and alternate order when comparing builds. Check that
+then times the requested frames. It prints total milliseconds per
+frame (clear, draw and the per-frame FNV-1a hash over all pixels),
+draw-only milliseconds per frame (clear and draw, plus mesh
+expansion in `mesh-dynamic`, excluding the hash pass), the hash and
+the allocation calls and bytes counted after warmup. Compare
+draw-only numbers against a software Vulkan device timed by submit
+and fence wait, which carries no readback in its loop. Run each mode
+at least twice and alternate order when comparing builds. Check that
 hashes match between builds before comparing timings. A hash change
 against the scalar build is a correctness failure, not a tuning
 result. The unit tests in `src/offscreen.rs` pin soft against scalar
@@ -31,6 +35,8 @@ byte equality per lane width.
 | `grad` | Eight full-width three-stop horizontal gradient bands as vertex-colored quads. |
 | `mesh-dynamic` | A sphere of about 1,700 triangles re-expanded from its mesh with a rotating transform every frame, then drawn as a world layer. Expansion time is inside the measurement. |
 | `mesh-retained` | The same sphere expanded once, retained, and drawn as a world layer every frame. After the first frame the plan stream replays. |
+| `depth` | Eight opaque fullscreen quads at increasing distances, retained and drawn nearest first. Every later layer fails the depth test at covered pixels. |
+| `fallback` | Flat triangles the plan guards reject or the scalar paths own: shared-color translucent, Z-crossing, and subpixel-width steep gradients. |
 
 Frames are 800 by 520 unless a mode says otherwise. CPU time here is
 single-threaded. Compare against a software Vulkan device (llvmpipe)

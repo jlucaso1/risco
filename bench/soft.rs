@@ -11,13 +11,15 @@ use risco::{
     Batch, Camera, Color, Composition, DrawResult, Layer, Mesh, Offscreen, Transform3D, Vertex,
 };
 
-const MODES: [&str; 6] = [
+const MODES: [&str; 8] = [
     "ui",
     "ui-retained",
     "flat",
     "grad",
     "mesh-dynamic",
     "mesh-retained",
+    "depth",
+    "fallback",
 ];
 const CLEAR: Color = [9, 16, 33, 255];
 
@@ -155,6 +157,87 @@ fn sphere_mesh() -> DrawResult<Mesh> {
     Mesh::new(&vertices, &indices)
 }
 
+/// Eight opaque quads at increasing eye distances, drawn
+/// nearest first. Every later fragment fails the depth test at
+/// the covered pixels, which is the depth-reject stress case.
+fn depth_batch() -> DrawResult<Batch> {
+    const COLORS: [[u8; 4]; 8] = [
+        [230, 60, 60, 255],
+        [230, 140, 60, 255],
+        [230, 210, 60, 255],
+        [120, 230, 80, 255],
+        [60, 220, 180, 255],
+        [60, 160, 230, 255],
+        [120, 90, 230, 255],
+        [200, 70, 200, 255],
+    ];
+    let mut batch = Batch::default();
+    batch.reserve_triangles(16)?;
+    for (layer, color) in COLORS.iter().enumerate() {
+        let z = 3.5 - layer as f32;
+        let v = |x: f32, y: f32| Vertex::new([x, y, z], *color);
+        batch.triangle([v(-3., -3.), v(3., -3.), v(3., 3.)])?;
+        batch.triangle([v(-3., -3.), v(3., 3.), v(-3., 3.)])?;
+    }
+    Ok(batch)
+}
+
+/// Flat deck built from triangles the plan guards reject or the
+/// scalar paths own: shared-color translucent triangles, Z
+/// crossings that need clipping, and subpixel-width steep
+/// gradients past the per-pixel step bound. Drawing it exercises
+/// the f64 fallback paths by construction.
+fn fallback_batch() -> DrawResult<Batch> {
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    let mut next = move || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    let v = |x: f32, y: f32, z: f32, color: Color| Vertex::new([x, y, z], color);
+    let mut batch = Batch::default();
+    batch.reserve_triangles(720)?;
+    for _ in 0..120 {
+        let (x, y) = ((next() % 200) as f32, (next() % 440) as f32);
+        let color = [
+            (next() % 256) as u8,
+            (next() % 256) as u8,
+            (next() % 256) as u8,
+            [90, 160, 230][(next() % 3) as usize],
+        ];
+        batch.triangle([
+            v(x, y, 0., color),
+            v(x + 500., y + 20., 0., color),
+            v(x + 250., y + 60., 0., color),
+        ])?;
+    }
+    for _ in 0..120 {
+        let (x, y) = ((next() % 200) as f32, (next() % 380) as f32);
+        let color = [
+            (next() % 256) as u8,
+            (next() % 256) as u8,
+            (next() % 256) as u8,
+            255,
+        ];
+        batch.triangle([
+            v(x, y, -2., color),
+            v(x + 420., y + 30., 2., color),
+            v(x + 120., y + 110., 0.5, color),
+        ])?;
+    }
+    for _ in 0..240 {
+        let x = (next() % 760) as f32 + 10.;
+        let y = (next() % 100) as f32;
+        batch.triangle([
+            v(x, y, 0., [0, 0, 0, 255]),
+            v(x + 0.5, y + 200., 0., [255, 255, 255, 255]),
+            v(x, y + 400., 0., [0, 0, 0, 255]),
+        ])?;
+    }
+    Ok(batch)
+}
+
 fn frame_hash(target: &Offscreen, hash: &mut u64) {
     black_box(target.pixels());
     profile::fnv1a_update(hash, target.pixels());
@@ -170,13 +253,16 @@ fn run_flat(mode: &str, batch: &Batch, frames: usize) -> DrawResult<u64> {
     }
     alloc_meter::reset_cost();
     let start = Instant::now();
+    let mut draw_time = std::time::Duration::ZERO;
     for _ in 0..frames {
+        let draw_start = Instant::now();
         target.clear(CLEAR);
         target.draw_batch(batch);
+        draw_time += draw_start.elapsed();
         frame_hash(&target, &mut hash);
     }
     let elapsed = start.elapsed();
-    report(mode, frames, elapsed, hash);
+    report(mode, frames, elapsed, draw_time, hash);
     Ok(hash)
 }
 
@@ -190,14 +276,12 @@ fn run_mesh(mode: &str, frames: usize) -> DrawResult<u64> {
     }
     let mut target = Offscreen::new(800, 520)?;
     let mut hash = 0xcbf2_9ce4_8422_2325;
-    let draw = |target: &mut Offscreen, batch: &Batch, hash: &mut u64| -> DrawResult {
+    let draw = |target: &mut Offscreen, batch: &Batch| -> DrawResult {
         target.draw_composition(&Composition {
             clear: CLEAR,
             camera: Camera::default(),
             layers: [Layer::World(batch)],
-        })?;
-        frame_hash(target, hash);
-        Ok(())
+        })
     };
     for frame in 0..20 {
         if !retained {
@@ -205,28 +289,71 @@ fn run_mesh(mode: &str, frames: usize) -> DrawResult<u64> {
             let angle = frame as f32 * 0.02;
             batch.mesh_instance(&mesh, Transform3D::rotation_y(angle))?;
         }
-        draw(&mut target, &batch, &mut hash)?;
+        draw(&mut target, &batch)?;
+        frame_hash(&target, &mut hash);
     }
     alloc_meter::reset_cost();
     let start = Instant::now();
+    let mut draw_time = std::time::Duration::ZERO;
     for frame in 0..frames {
+        let draw_start = Instant::now();
         if !retained {
             batch.clear();
             let angle = (20 + frame) as f32 * 0.02;
             batch.mesh_instance(&mesh, Transform3D::rotation_y(angle))?;
         }
-        draw(&mut target, &batch, &mut hash)?;
+        draw(&mut target, &batch)?;
+        draw_time += draw_start.elapsed();
+        frame_hash(&target, &mut hash);
     }
     let elapsed = start.elapsed();
-    report(mode, frames, elapsed, hash);
+    report(mode, frames, elapsed, draw_time, hash);
     Ok(hash)
 }
 
-fn report(mode: &str, frames: usize, elapsed: std::time::Duration, hash: u64) {
+fn run_depth(frames: usize) -> DrawResult<u64> {
+    let mut batch = depth_batch()?;
+    batch.retain();
+    let mut target = Offscreen::new(800, 520)?;
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    for _ in 0..20 {
+        target.draw_composition(&Composition {
+            clear: CLEAR,
+            camera: Camera::default(),
+            layers: [Layer::World(&batch)],
+        })?;
+        frame_hash(&target, &mut hash);
+    }
+    alloc_meter::reset_cost();
+    let start = Instant::now();
+    let mut draw_time = std::time::Duration::ZERO;
+    for _ in 0..frames {
+        let draw_start = Instant::now();
+        target.draw_composition(&Composition {
+            clear: CLEAR,
+            camera: Camera::default(),
+            layers: [Layer::World(&batch)],
+        })?;
+        draw_time += draw_start.elapsed();
+        frame_hash(&target, &mut hash);
+    }
+    let elapsed = start.elapsed();
+    report("depth", frames, elapsed, draw_time, hash);
+    Ok(hash)
+}
+
+fn report(
+    mode: &str,
+    frames: usize,
+    elapsed: std::time::Duration,
+    draw_elapsed: std::time::Duration,
+    hash: u64,
+) {
     let (calls, bytes) = alloc_meter::cost();
     let per_frame_ms = elapsed.as_secs_f64() * 1000. / frames as f64;
+    let draw_ms = draw_elapsed.as_secs_f64() * 1000. / frames as f64;
     println!(
-        "mode={mode} frames={frames} fnv={hash:016x} ms_per_frame={per_frame_ms:.3} alloc_calls={calls} alloc_bytes={bytes}"
+        "mode={mode} frames={frames} fnv={hash:016x} ms_per_frame={per_frame_ms:.3} draw_ms_per_frame={draw_ms:.3} alloc_calls={calls} alloc_bytes={bytes}"
     );
 }
 
@@ -254,6 +381,8 @@ fn main() -> DrawResult {
         "flat" => run_flat(mode, &flat_batch()?, frames)?,
         "grad" => run_flat(mode, &grad_batch()?, frames)?,
         "mesh-dynamic" | "mesh-retained" => run_mesh(mode, frames)?,
+        "depth" => run_depth(frames)?,
+        "fallback" => run_flat(mode, &fallback_batch()?, frames)?,
         _ => unreachable!("mode checked in main"),
     };
     Ok(())
