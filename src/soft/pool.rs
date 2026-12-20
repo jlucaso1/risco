@@ -16,7 +16,7 @@
 //! buffers (per-worker depth minima and guard flags) are reused
 //! across jobs.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Maximum worker count including the calling thread. Bounds the
@@ -58,6 +58,32 @@ struct Shared {
     work: Condvar,
     done: Condvar,
     next: AtomicUsize,
+    // Lock-free mirrors of the generation and of the finished
+    // worker count. Workers and the caller spin briefly on these
+    // before parking on the condition variables, so a job that
+    // follows the previous one within a frame does not pay a
+    // futex sleep and wake round trip. The mutex state stays the
+    // authority for the job payload and for the parked path.
+    generation: AtomicU64,
+    finished: AtomicUsize,
+}
+
+/// Spin budget for the lock-free wait front-end, in atomic-load
+/// iterations. Jobs inside one frame follow each other within
+/// microseconds, so a short spin covers the usual gap; a caller
+/// that presents and then waits for the next frame exhausts the
+/// budget once and parks, which bounds the wasted work to this
+/// many loads per worker per frame.
+const SPIN_BUDGET: usize = 2000;
+
+fn spin_until(mut ready: impl FnMut() -> bool) -> bool {
+    for _ in 0..SPIN_BUDGET {
+        if ready() {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    ready()
 }
 
 /// Row range of the chunk starting `offset` rows into
@@ -99,6 +125,8 @@ impl WorkerPool {
             work: Condvar::new(),
             done: Condvar::new(),
             next: AtomicUsize::new(0),
+            generation: AtomicU64::new(0),
+            finished: AtomicUsize::new(0),
         });
         let mut pool = Self {
             shared,
@@ -232,6 +260,11 @@ impl WorkerPool {
             state.workers_done = 0;
             self.shared.next.store(0, Ordering::SeqCst);
             let generation = state.generation;
+            // Reset the mirror before publishing the generation so
+            // a worker that finishes this job cannot increment the
+            // previous job's count.
+            self.shared.finished.store(0, Ordering::SeqCst);
+            self.shared.generation.store(generation, Ordering::Release);
             self.shared.work.notify_all();
             generation
         };
@@ -243,6 +276,11 @@ impl WorkerPool {
             };
             run(ctx, top, bottom, 0);
         }
+        // Spin briefly on the mirror count before parking. The
+        // condvar wait below stays the authority and rechecks
+        // the mutex state, so a missed mirror update only costs
+        // the spin, never correctness.
+        let _ = spin_until(|| self.shared.finished.load(Ordering::Acquire) >= self.threads - 1);
         let mut state = self.shared.state.lock().unwrap();
         while state.workers_done < self.threads - 1 {
             state = self.shared.done.wait(state).unwrap();
@@ -261,6 +299,12 @@ impl Drop for WorkerPool {
 fn worker_loop(shared: Arc<Shared>, id: usize) {
     let mut seen = 0u64;
     loop {
+        // Spin briefly on the mirrored generation before parking
+        // on the condition variable. A spinning worker still
+        // takes the mutex to copy the job, which keeps the job
+        // payload under its existing publication contract; the
+        // spin only skips the futex sleep and wake.
+        let _ = spin_until(|| shared.generation.load(Ordering::Acquire) != seen);
         let job = {
             let mut state = shared.state.lock().unwrap();
             loop {
@@ -281,6 +325,11 @@ fn worker_loop(shared: Arc<Shared>, id: usize) {
             };
             (job.run)(job.ctx, top, bottom, id);
         }
+        // Mirror the completion before taking the mutex so a
+        // spinning caller can leave its wait without queueing
+        // behind this lock. The mutex count below stays the
+        // parked path's authority.
+        shared.finished.fetch_add(1, Ordering::AcqRel);
         let mut state = shared.state.lock().unwrap();
         state.workers_done += 1;
         if state.workers_done == job.threads - 1 {
@@ -291,7 +340,7 @@ fn worker_loop(shared: Arc<Shared>, id: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::chunk_range;
+    use super::{WorkerPool, chunk_range};
 
     #[test]
     fn chunks_partition_the_range() {
@@ -313,6 +362,32 @@ mod tests {
                 }
                 assert!(covered.iter().all(|&c| c), "gap len={len} chunk={chunk}");
             }
+        }
+    }
+
+    // Empty-job dispatch cost: publish, wake, grab exhausted
+    // chunks and join, with no strip work. This is the floor
+    // every real job pays on top of its raster work, and the
+    // number the spin front-end exists to cut. Ignored because
+    // it measures wall time on the current machine.
+    #[test]
+    #[ignore]
+    fn pool_sync_bench() {
+        fn noop(_ctx: *mut core::ffi::c_void, _top: u32, _bottom: u32, _id: usize) {}
+        for threads in [2usize, 4, 8, 12, 16, 24] {
+            let pool = WorkerPool::new(threads);
+            let jobs = 20_000usize;
+            // Warmup published once per worker.
+            pool.run(core::ptr::null_mut(), noop, 0, 720, 8, 8);
+            let start = std::time::Instant::now();
+            for _ in 0..jobs {
+                pool.run(core::ptr::null_mut(), noop, 0, 720, 8, 8);
+            }
+            let elapsed = start.elapsed();
+            println!(
+                "pool_sync threads={threads} jobs={jobs} ns_per_job={:.0}",
+                elapsed.as_nanos() as f64 / jobs as f64
+            );
         }
     }
 }
