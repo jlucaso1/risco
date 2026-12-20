@@ -8,7 +8,7 @@ thread-count switches need `std`).
 ## Run
 
 ```sh
-forge build --locked --release --no-default-features --features soft,mesh3d,std --example soft-bench
+cargo build --locked --release --no-default-features --features soft,mesh3d,std --example soft-bench
 taskset -c 2 ./target/release/examples/soft-bench ui 200
 taskset -c 2 ./target/release/examples/soft-bench mesh-retained 200
 taskset -c 2-3 ./target/release/examples/soft-bench mesh-retained 200 2

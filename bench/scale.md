@@ -8,7 +8,7 @@ Run the release benchmark from the repository root.
 
 ```sh
 mkdir -p target
-env RISCO_SCALE_BENCH=1 forge test --locked --release --lib platform::vulkan::frame::scale::scale_benchmark -- --ignored --nocapture --test-threads=1 > target/scale-output.txt
+env RISCO_SCALE_BENCH=1 cargo test --locked --release --lib platform::vulkan::frame::scale::scale_benchmark -- --ignored --nocapture --test-threads=1 > target/scale-output.txt
 grep -E '^(sweep|equal,|objects,)' target/scale-output.txt > target/scale.csv
 ```
 
@@ -18,7 +18,7 @@ With `RISCO_SCALE_BENCH=budget` the test runs only the eleven rows gated by [too
 
 ```sh
 mkdir -p target
-env RISCO_SCALE_BENCH=budget forge test --locked --release --lib platform::vulkan::frame::scale::scale_benchmark -- --ignored --nocapture --test-threads=1 > target/scale-budget-output.txt
+env RISCO_SCALE_BENCH=budget cargo test --locked --release --lib platform::vulkan::frame::scale::scale_benchmark -- --ignored --nocapture --test-threads=1 > target/scale-budget-output.txt
 ```
 
 ## What it measures
