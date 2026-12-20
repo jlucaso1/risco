@@ -2194,6 +2194,23 @@ impl Connection {
         !self.state.shm.get().is_null()
     }
 
+    /// Retire the outstanding frame callback so the queued
+    /// redraw behind it can proceed. Used when a present is
+    /// skipped: no commit remains to complete the callback.
+    #[cfg(feature = "soft-present")]
+    fn retire_frame_callback(&self) {
+        let callback = self.state.callback.replace(null_mut());
+        if !callback.is_null() {
+            // SAFETY: The callback proxy belongs to this
+            // connection and no commit is outstanding on it in
+            // the skip paths that call this. Destroying it
+            // locally drops any done event the compositor still
+            // sends, which libwayland ignores for dead proxies.
+            unsafe { wl_proxy_destroy(callback) };
+        }
+        self.state.dirty.set(true);
+    }
+
     /// Present one validated straight RGBA8 frame through a
     /// shared-memory buffer. The pool holds two frames and the
     /// presenter alternates between them, waiting for the chosen
@@ -2218,6 +2235,17 @@ impl Connection {
         // by `Window::present_pixels` to match width and height
         // within the native representable range.
         unsafe {
+            // A configure processed by an earlier wait may have
+            // changed the surface size since the caller rendered
+            // this frame. Decide before touching pool ownership:
+            // skipping after a replacement pool is installed
+            // would strand the still-attached pool in the retired
+            // slot, where the next resize waits for its release
+            // before any replacement commit can happen.
+            if self.size() != [width as i32, height as i32] {
+                self.retire_frame_callback();
+                return Ok(());
+            }
             let mut slot = self.cpu_pool.borrow_mut();
             let stale = slot
                 .as_ref()
@@ -2232,6 +2260,13 @@ impl Connection {
                     self.wait_retired_releases()?;
                     // SAFETY: Both retired buffers have released.
                     self.destroy_cpu_pool(&previous);
+                }
+                if self.size() != [width as i32, height as i32] {
+                    if let Some(old) = old {
+                        *self.cpu_pool.borrow_mut() = Some(old);
+                    }
+                    self.retire_frame_callback();
+                    return Ok(());
                 }
                 // Move the old pool registrations to the retired
                 // slots before the replacement overwrites the
@@ -2298,11 +2333,7 @@ impl Connection {
             // would suppress the queued redraw forever because
             // no commit remains to complete it.
             if self.size() != [width as i32, height as i32] {
-                let callback = self.state.callback.replace(null_mut());
-                if !callback.is_null() {
-                    wl_proxy_destroy(callback);
-                }
-                self.state.dirty.set(true);
+                self.retire_frame_callback();
                 self.finish_retired_if_released();
                 return Ok(());
             }
