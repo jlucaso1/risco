@@ -5857,6 +5857,141 @@ mod tests {
         }
     }
 
+    /// Wide triangles take the covered-span reject proof and the
+    /// depth-first kernel blocks. A fully occluded wide quad
+    /// stays invisible, an identical wide sloped partner still
+    /// ties to the first draw, and the SIMD frame stays within
+    /// one byte step of the scalar frame on both the dynamic
+    /// and the retained-stream routes.
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_world_wide_reject_keeps_ties_and_matches_scalar() {
+        let quad = |half: f32, z: f32, color| {
+            let v = |x: f32, y: f32| Vertex::new([x, y, z], color);
+            [
+                [v(-half, -half), v(half, -half), v(half, half)],
+                [v(-half, -half), v(half, half), v(-half, half)],
+            ]
+        };
+        let mut scenes: Vec<(Batch, bool)> = Vec::new();
+        // Near quad spans the view; the far quad behind it loses
+        // every fragment in both draw orders.
+        for swap in [false, true] {
+            let mut batch = Batch::default();
+            let near = quad(2., 3.5, [255, 0, 0, 255]);
+            let far = quad(2., -1., [0, 0, 255, 255]);
+            let (first, second) = if swap { (far, near) } else { (near, far) };
+            for tri in [first[0], first[1], second[0], second[1]] {
+                batch.triangle(tri).unwrap();
+            }
+            scenes.push((batch, true));
+        }
+        // Identical wide sloped pair: the second must lose.
+        let z = 0.0531f32;
+        let sloped = [
+            Vertex::new([-3., -2., 4. - z], [255, 0, 0, 255]),
+            Vertex::new([3., -2., -2. + z], [255, 0, 0, 255]),
+            Vertex::new([0., 2.5, -2. - z], [255, 0, 0, 255]),
+        ];
+        let mut tied = Batch::default();
+        tied.triangle(sloped).unwrap();
+        tied.triangle(sloped.map(|v| Vertex::new(v.position, [0, 255, 0, 255])))
+            .unwrap();
+        scenes.push((tied, false));
+        for (batch, full_cover) in &scenes {
+            let scene = Composition {
+                clear: [0, 0, 255, 255],
+                camera: Camera::default(),
+                layers: [Layer::World(batch)],
+            };
+            for skip in [true, false] {
+                let pixels = soft_world_pixels(&scene, 400, 260, None, skip);
+                if *full_cover {
+                    let center = (130 * 400 + 200) * 4;
+                    assert_eq!(
+                        pixels[center], 255,
+                        "wide reject changed the center, skip {skip}"
+                    );
+                    let blue = pixels
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|p| **p == [0, 0, 255, 255])
+                        .count();
+                    assert_eq!(blue, 0, "far color leaked, skip {skip}");
+                }
+                let green = pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|p| **p == [0, 255, 0, 255])
+                    .count();
+                assert_eq!(green, 0, "occluded or tied partner won, skip {skip}");
+                if !*full_cover {
+                    let red = pixels
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|p| **p == [255, 0, 0, 255])
+                        .count();
+                    assert!(red > 0, "wide sloped triangle never drew, skip {skip}");
+                }
+            }
+            let scalar = soft_world_pixels(&scene, 400, 260, None, true);
+            let simd = soft_world_pixels(&scene, 400, 260, None, false);
+            for (got, want) in simd
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(scalar.as_chunks::<4>().0)
+            {
+                assert_close(
+                    *got,
+                    [
+                        i32::from(want[0]),
+                        i32::from(want[1]),
+                        i32::from(want[2]),
+                        i32::from(want[3]),
+                    ],
+                );
+            }
+        }
+        // Retained replay takes the stream entry route.
+        let mut kept = Batch::default();
+        for tri in quad(2., 3.5, [255, 0, 0, 255]) {
+            kept.triangle(tri).unwrap();
+        }
+        for tri in quad(2., -1., [0, 0, 255, 255]) {
+            kept.triangle(tri).unwrap();
+        }
+        kept.retain();
+        let scene = Composition {
+            clear: [0, 0, 255, 255],
+            camera: Camera::default(),
+            layers: [Layer::World(&kept)],
+        };
+        let scalar = soft_world_pixels(&scene, 400, 260, None, true);
+        let simd = soft_world_pixels(&scene, 400, 260, None, false);
+        let center = (130 * 400 + 200) * 4;
+        assert_eq!(simd[center], 255, "retained wide reject changed the center");
+        for (got, want) in simd
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(scalar.as_chunks::<4>().0)
+        {
+            assert_close(
+                *got,
+                [
+                    i32::from(want[0]),
+                    i32::from(want[1]),
+                    i32::from(want[2]),
+                    i32::from(want[3]),
+                ],
+            );
+        }
+    }
+
     #[cfg(feature = "soft")]
     #[test]
     fn soft_world_matches_scalar_on_a_random_deck() {
