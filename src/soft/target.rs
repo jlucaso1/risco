@@ -2071,6 +2071,12 @@ impl Target<'_> {
             plan.xs()[0] - plan.xs()[2],
             plan.xs()[1] - plan.xs()[0],
         ];
+        let mut walk = SpanWalk::new(
+            plan.step_w_x(),
+            plan.inv_step_w_x(),
+            step_w_y,
+            plan.guard_eps(),
+        );
         let mut w0 = weights_at(
             plan.xs(),
             plan.ys(),
@@ -2086,15 +2092,37 @@ impl Target<'_> {
                     f64::from(plan.x_start()) + 0.5,
                     f64::from(y) + 0.5,
                 );
+                if walk.ok {
+                    walk.resync(
+                        plan.step_w_x(),
+                        plan.inv_step_w_x(),
+                        plan.guard_eps(),
+                        plan.x_start(),
+                        &w0,
+                    );
+                }
             }
-            let (outer_first, _, _, outer_last) = interior_span(
-                plan.step_w_x(),
-                plan.inv_step_w_x(),
-                plan.guard_eps(),
-                plan.x_start(),
-                plan.x_end(),
-                &w0,
-            );
+            let (outer_first, _, _, outer_last) = if walk.ok {
+                walk.span(
+                    plan.step_w_x(),
+                    plan.guard_eps(),
+                    plan.x_start(),
+                    plan.x_end(),
+                    &w0,
+                )
+            } else {
+                interior_span(
+                    plan.step_w_x(),
+                    plan.inv_step_w_x(),
+                    plan.guard_eps(),
+                    plan.x_start(),
+                    plan.x_end(),
+                    &w0,
+                )
+            };
+            if walk.ok {
+                walk.step_row();
+            }
             for i in 0..3 {
                 w0[i] += step_w_y[i];
             }
