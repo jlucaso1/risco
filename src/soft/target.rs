@@ -3359,7 +3359,6 @@ fn stepped_coverage(
 struct SpanWalk {
     cross: [i64; 3],
     slope: [i64; 3],
-    outer_off: [i64; 3],
     ok: bool,
 }
 
@@ -3380,7 +3379,6 @@ impl SpanWalk {
             }
         }
         let mut slope = [0i64; 3];
-        let mut outer_off = [0i64; 3];
         let mut ok = guard_eps * 8. <= min_step;
         for i in 0..3 {
             // The crossing moves against the row weight step:
@@ -3390,12 +3388,10 @@ impl SpanWalk {
                 ok = false;
             }
             slope[i] = (slope_i * 4_294_967_296.).round() as i64;
-            outer_off[i] = (-2. * guard_eps * inv_step_w_x[i] * 4_294_967_296.).round() as i64;
         }
         Self {
             cross: [0; 3],
             slope,
-            outer_off,
             ok,
         }
     }
@@ -3436,10 +3432,11 @@ impl SpanWalk {
     /// the same tuple form as `interior_span`. Interior pixels
     /// keep a quarter pixel of slack from the stepped crossings
     /// (the stepped crossing sits within an eighth pixel of the
-    /// exact one, plus quantization far below that), and the
-    /// outer span widens by the same slack from the outer
-    /// crossings, so covered pixels stay inside the outer span
-    /// and interior pixels stay covered.
+    /// exact one, plus quantization far below that). The exact
+    /// outer crossings sit within a quarter pixel of the
+    /// interior ones, so widening the interior bounds by one
+    /// pixel contains the exact outer span: covered pixels stay
+    /// inside the outer span and interior pixels stay covered.
     #[inline(always)]
     fn span(
         &self,
@@ -3454,8 +3451,6 @@ impl SpanWalk {
         let (xf, xe) = (i64::from(x_start), i64::from(x_end));
         let mut lower = i64::MIN;
         let mut upper = i64::MAX;
-        let mut lower_outer = i64::MIN;
-        let mut upper_outer = i64::MAX;
         let mut interior_empty = false;
         macro_rules! cross_walk {
             ($i:literal) => {{
@@ -3465,18 +3460,10 @@ impl SpanWalk {
                     if c > lower {
                         lower = c;
                     }
-                    let co = c + self.outer_off[$i];
-                    if co > lower_outer {
-                        lower_outer = co;
-                    }
                 } else if step < 0. {
                     let c = self.cross[$i];
                     if c < upper {
                         upper = c;
-                    }
-                    let co = c + self.outer_off[$i];
-                    if co < upper_outer {
-                        upper_outer = co;
                     }
                 } else if w0[$i] <= -guard_eps {
                     return (x_start, x_start, x_start, x_start);
@@ -3488,21 +3475,30 @@ impl SpanWalk {
         cross_walk!(0);
         cross_walk!(1);
         cross_walk!(2);
-        let outer_first =
-            walk_ceil_px(lower_outer.saturating_sub(THREE_QUARTER)).clamp(xf, xe) as u32;
-        let outer_last =
-            ((upper_outer.saturating_sub(QUARTER) >> WALK_SHIFT) + 1).clamp(xf, xe) as u32;
+        // Outer crossings sit within a quarter pixel of the
+        // interior crossings (the eligibility gate bounds every
+        // outer offset by guard_eps*8 <= min_step, so each shift
+        // is at most a quarter pixel), hence the exact outer
+        // bounds differ from the interior bounds by at most one
+        // pixel on each side after the ceiling. Widening the
+        // interior bounds by one pixel therefore contains the
+        // exact outer span, and fringe candidates stay exact:
+        // extra candidates simply fail their coverage test.
+        let first_raw = walk_ceil_px(lower.saturating_sub(QUARTER));
+        let last_raw = (upper.saturating_sub(THREE_QUARTER) >> WALK_SHIFT) + 1;
+        let outer_first = (first_raw - 1).clamp(xf, xe) as u32;
+        let outer_last = (last_raw + 1).clamp(xf, xe) as u32;
         if interior_empty {
             return (outer_first, x_start, x_start, outer_last.max(x_start));
         }
-        let first = walk_ceil_px(lower.saturating_sub(QUARTER)).clamp(xf, xe);
-        let last = ((upper.saturating_sub(THREE_QUARTER) >> WALK_SHIFT) + 1).clamp(xf, xe);
+        let first = first_raw.clamp(xf, xe);
+        let last = last_raw.clamp(xf, xe);
         if first > last {
             return (outer_first, x_start, x_start, outer_last.max(x_start));
         }
         let first = first as u32;
         let last = last as u32;
-        (outer_first.min(first), first, last, outer_last.max(last))
+        (outer_first, first, last, outer_last)
     }
 }
 
