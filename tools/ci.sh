@@ -3,6 +3,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo=${CARGO:-forge}
 metadata=$("$cargo" metadata --locked --no-deps --format-version 1)
+# cargo metadata resolves the real target directory, so a custom
+# CARGO_TARGET_DIR moves every build output with the build. Both
+# the Windows and the Linux branches below read binaries from it.
+target_dir=$(jq -er '.target_directory' <<<"$metadata" | tr -d '\r')
 ./tools/features-test.sh
 ./tools/unsafe-count.sh
 
@@ -68,7 +72,7 @@ if [[ ${RUNNER_OS:-$(uname -s)} == Windows* || ${OSTYPE:-} == msys* ]]; then
         echo $((lo + hi * 256))
     }
     check_subsystem() {
-        local got path="target/release/examples/$1.exe"
+        local got path="$target_dir/release/examples/$1.exe"
         [[ -f $path ]] || { echo "missing executable $path" >&2; exit 1; }
         got=$(pe_subsystem "$path")
         [[ $got == "$2" ]] || { echo "$1.exe subsystem $got, expected $2" >&2; exit 1; }
@@ -105,7 +109,7 @@ check --all-features
 # link the Vulkan loader and no GL library.
 "$cargo" build --locked --release --no-default-features --features window --example panel
 if command -v readelf >/dev/null 2>&1; then
-    needed=$(readelf -d target/release/examples/panel)
+    needed=$(readelf -d "$target_dir/release/examples/panel")
     grep -q 'libvulkan\.so' <<<"$needed" || { echo "window-only panel does not link libvulkan" >&2; exit 1; }
     ! grep -Eq 'libEGL|libGL|libOpenGL|opengl' <<<"$needed" || { echo "window-only panel linked a GL library" >&2; exit 1; }
 fi
