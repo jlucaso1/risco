@@ -2128,18 +2128,34 @@ impl Target<'_> {
             let bits: &[u32] =
                 unsafe { core::slice::from_raw_parts(row.as_ptr().cast::<u32>(), row.len()) };
             let mut acc = Simd::<u32, 8>::splat(stored_bits);
-            let mut chunks = bits.chunks_exact(8);
+            // Four blocks per iteration: the single-block loop
+            // spent five scalar instructions of counter and
+            // branch overhead on every eight depths, more than
+            // the two vector instructions it guarded. The early
+            // exit now checks every 128 depths instead of 64;
+            // on the reject path it never fires, and on the
+            // pass path it reads at most 64 extra depths per row
+            // before bailing.
+            let mut chunks = bits.chunks_exact(32);
             let mut since_check = 0u32;
             for chunk in &mut chunks {
-                let block = Simd::from_array(chunk.try_into().unwrap()) & sign_mask;
-                acc = acc.simd_max(block);
+                let blocks = chunk.as_chunks::<8>().0;
+                acc = acc.simd_max(Simd::from_array(blocks[0]) & sign_mask);
+                acc = acc.simd_max(Simd::from_array(blocks[1]) & sign_mask);
+                acc = acc.simd_max(Simd::from_array(blocks[2]) & sign_mask);
+                acc = acc.simd_max(Simd::from_array(blocks[3]) & sign_mask);
                 since_check += 1;
-                if since_check == 8 {
+                if since_check == 4 {
                     since_check = 0;
                     if acc.reduce_max() >= limit_bits {
                         return None;
                     }
                 }
+            }
+            let mut chunks = chunks.remainder().chunks_exact(8);
+            for chunk in &mut chunks {
+                let block = Simd::from_array(chunk.try_into().unwrap()) & sign_mask;
+                acc = acc.simd_max(block);
             }
             if acc.reduce_max() >= limit_bits {
                 return None;
@@ -2332,18 +2348,29 @@ impl Target<'_> {
         let bits: &[u32] =
             unsafe { core::slice::from_raw_parts(row.as_ptr().cast::<u32>(), row.len()) };
         let mut acc = Simd::<u32, 8>::splat(acc_bits);
-        let mut chunks = bits.chunks_exact(8);
+        // Four blocks per iteration, as in `depth_scan_avx2`:
+        // the single-block loop's scalar counter and branch
+        // overhead cost more instructions than its vector work.
+        let mut chunks = bits.chunks_exact(32);
         let mut since_check = 0u32;
         for chunk in &mut chunks {
-            let block = Simd::from_array(chunk.try_into().unwrap()) & sign_mask;
-            acc = acc.simd_max(block);
+            let blocks = chunk.as_chunks::<8>().0;
+            acc = acc.simd_max(Simd::from_array(blocks[0]) & sign_mask);
+            acc = acc.simd_max(Simd::from_array(blocks[1]) & sign_mask);
+            acc = acc.simd_max(Simd::from_array(blocks[2]) & sign_mask);
+            acc = acc.simd_max(Simd::from_array(blocks[3]) & sign_mask);
             since_check += 1;
-            if since_check == 8 {
+            if since_check == 4 {
                 since_check = 0;
                 if acc.reduce_max() >= limit_bits {
                     return None;
                 }
             }
+        }
+        let mut chunks = chunks.remainder().chunks_exact(8);
+        for chunk in &mut chunks {
+            let block = Simd::from_array(chunk.try_into().unwrap()) & sign_mask;
+            acc = acc.simd_max(block);
         }
         if acc.reduce_max() >= limit_bits {
             return None;
