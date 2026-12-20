@@ -5475,6 +5475,52 @@ mod tests {
         }
     }
 
+    /// Tail blocks at the right edge: interior spans ending at
+    /// the target edge run the masked tail kernel (or its scalar
+    /// fallback when the block would leave the row), in every
+    /// blend mode, at every lane width. The fringe past the span
+    /// end draws before the masked block loads the destination,
+    /// so a double blend or a kept stale lane shows up here as
+    /// more than a one-step delta.
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_flat_tail_blocks_match_scalar_at_the_right_edge() {
+        let clear = [9, 16, 33, 255];
+        let v = |x, y, color| Vertex::new([x, y, 0.], color);
+        let mut batch = Batch::default();
+        // Opaque span ending flush with the right edge.
+        batch
+            .triangle([
+                v(20., 2., [255, 0, 0, 255]),
+                v(64., 2., [0, 255, 0, 255]),
+                v(64., 30., [0, 0, 255, 255]),
+            ])
+            .unwrap();
+        // Constant-alpha span overrunning the right edge.
+        batch
+            .triangle([
+                v(18., 34., [255, 255, 0, 128]),
+                v(80., 34., [0, 255, 255, 128]),
+                v(80., 47., [255, 0, 255, 128]),
+            ])
+            .unwrap();
+        // General-alpha diagonal ending mid-row on every row.
+        batch
+            .triangle([
+                v(2., 6., [255, 0, 0, 64]),
+                v(50., 20., [0, 255, 0, 160]),
+                v(6., 44., [0, 0, 255, 255]),
+            ])
+            .unwrap();
+        let want = soft_flat_pixels(&batch, 64, 48, clear, None, true);
+        for lanes in [4u8, 8, 16] {
+            let got = soft_flat_pixels(&batch, 64, 48, clear, Some(lanes), false);
+            assert_within_one(&got, &want, &format!("tail lanes {lanes}"));
+        }
+        let got = soft_flat_pixels(&batch, 64, 48, clear, None, false);
+        assert_within_one(&got, &want, "tail dispatched");
+    }
+
     /// Saturated steep gradients: the opaque clamp moved from
     /// the kernel into the rasterizers relies on the stepped
     /// value staying within half a byte of the true source at

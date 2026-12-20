@@ -1184,6 +1184,12 @@ impl Target<'_> {
             plan.xs()[0] - plan.xs()[2],
             plan.xs()[1] - plan.xs()[0],
         ];
+        let mut walk = SpanWalk::new(
+            plan.step_w_x(),
+            plan.inv_step_w_x(),
+            step_w_y,
+            plan.guard_eps(),
+        );
         let mut w0 = weights_at(
             plan.xs(),
             plan.ys(),
@@ -1194,15 +1200,37 @@ impl Target<'_> {
             let py = f64::from(y) + 0.5;
             if (y - y_lo) % 256 == 0 {
                 w0 = weights_at(plan.xs(), plan.ys(), f64::from(plan.x_start()) + 0.5, py);
+                if walk.ok {
+                    walk.resync(
+                        plan.step_w_x(),
+                        plan.inv_step_w_x(),
+                        plan.guard_eps(),
+                        plan.x_start(),
+                        &w0,
+                    );
+                }
             }
-            let (outer_first, first, last, outer_last) = interior_span(
-                plan.step_w_x(),
-                plan.inv_step_w_x(),
-                plan.guard_eps(),
-                plan.x_start(),
-                plan.x_end(),
-                &w0,
-            );
+            let (outer_first, first, last, outer_last) = if walk.ok {
+                walk.span(
+                    plan.step_w_x(),
+                    plan.guard_eps(),
+                    plan.x_start(),
+                    plan.x_end(),
+                    &w0,
+                )
+            } else {
+                interior_span(
+                    plan.step_w_x(),
+                    plan.inv_step_w_x(),
+                    plan.guard_eps(),
+                    plan.x_start(),
+                    plan.x_end(),
+                    &w0,
+                )
+            };
+            if walk.ok {
+                walk.step_row();
+            }
             let row_w0 = w0;
             for i in 0..3 {
                 w0[i] += step_w_y[i];
@@ -1274,8 +1302,78 @@ impl Target<'_> {
             }
             // Tail pixels inside the proven interior span skip
             // the coverage retest; only the band past `last`
-            // still needs it.
+            // still needs it. When the tail block fits inside
+            // the row, one masked kernel block covers the tail:
+            // the fringe band past `last` draws first (into the
+            // destination the block then loads), and lanes at or
+            // after `last` keep the loaded values. The accumulator
+            // state for the block context is captured before the
+            // fringe draws, exactly as the scalar tail would
+            // read it.
+            let mut tail_done = false;
+            if x < last && x + L as u32 <= self.width {
+                if i64::from(x) - resync_x >= 128 {
+                    let dxw = f64::from(x - plan.x_start());
+                    let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
+                    let src = src_from_weights(w_at, area, [&tri[0], &tri[1], &tri[2]]);
+                    for c in 0..3 {
+                        acc[c] = round_i32(src[c] * premultiply * 255. * 65_536.);
+                    }
+                    alpha_acc = round_i32(src[3] * 16_777_216.);
+                    resync_x = i64::from(x);
+                }
+                let dx = i64::from(x) - resync_x;
+                let mut acc_block = [0i32; 4];
+                for c in 0..3 {
+                    let value = i64::from(acc[c]) + i64::from(step_q[c]) * dx;
+                    acc_block[c] = if blend == super::BlendMode::Opaque {
+                        value.clamp(0, 255 << 16) as i32
+                    } else {
+                        value.clamp(-(255 << 16), 2 * (255 << 16)) as i32
+                    };
+                }
+                let alpha_value = i64::from(alpha_acc) + i64::from(alpha_step_q) * dx;
+                let ctx = super::FlatCtx {
+                    acc: acc_block,
+                    step: step_q,
+                    alpha_acc: alpha_value.clamp(0, 1 << 24) as i32,
+                    alpha_step: alpha_step_q,
+                    blend,
+                    const_alpha_q,
+                };
+                for lane_x in last..outer_last {
+                    self.soft_fringe::<false>(
+                        tri,
+                        &top_left,
+                        area,
+                        plan,
+                        premultiply,
+                        py,
+                        y,
+                        lane_x,
+                        &mut acc,
+                        &mut alpha_acc,
+                        &mut resync_x,
+                        row_w0,
+                        plan.x_start(),
+                        step_q,
+                        alpha_step_q,
+                        blend,
+                        const_alpha_q,
+                    );
+                }
+                let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
+                super::flat_block_tail_for::<L>(
+                    &mut self.pixels[base..base + L * 4],
+                    &ctx,
+                    last - x,
+                );
+                tail_done = true;
+            }
             for lane_x in x..last {
+                if tail_done {
+                    break;
+                }
                 self.soft_fringe::<true>(
                     tri,
                     &top_left,
@@ -1296,26 +1394,28 @@ impl Target<'_> {
                     const_alpha_q,
                 );
             }
-            for lane_x in last..outer_last {
-                self.soft_fringe::<false>(
-                    tri,
-                    &top_left,
-                    area,
-                    plan,
-                    premultiply,
-                    py,
-                    y,
-                    lane_x,
-                    &mut acc,
-                    &mut alpha_acc,
-                    &mut resync_x,
-                    row_w0,
-                    plan.x_start(),
-                    step_q,
-                    alpha_step_q,
-                    blend,
-                    const_alpha_q,
-                );
+            if !tail_done {
+                for lane_x in last..outer_last {
+                    self.soft_fringe::<false>(
+                        tri,
+                        &top_left,
+                        area,
+                        plan,
+                        premultiply,
+                        py,
+                        y,
+                        lane_x,
+                        &mut acc,
+                        &mut alpha_acc,
+                        &mut resync_x,
+                        row_w0,
+                        plan.x_start(),
+                        step_q,
+                        alpha_step_q,
+                        blend,
+                        const_alpha_q,
+                    );
+                }
             }
         }
     }
@@ -2884,6 +2984,170 @@ fn stepped_coverage(
     }
 }
 
+/// Stepped fixed-point edge crossings for one flat triangle.
+/// Crossings are the x positions (pixel-center coordinates)
+/// where each edge weight equals the guard epsilon, recomputed
+/// directly every 256 rows like the row weights and advanced by
+/// a fixed slope between resyncs. Eligibility gates the bands
+/// and slopes so the stepped crossing stays within a quarter
+/// pixel of the exact one: the guard band is at most an eighth
+/// pixel on every edge, the crossed weights differ from the
+/// direct weights by far below the guard epsilon (the same
+/// margin the `interior_span` proof relies on), and slope
+/// quantization over 256 rows is below 1e-4 pixel. The span
+/// then keeps a quarter pixel of slack from the stepped
+/// crossings on every side, which the bound proves safe.
+/// Triangles outside the gates keep `interior_span`.
+struct SpanWalk {
+    cross: [i64; 3],
+    slope: [i64; 3],
+    outer_off: [i64; 3],
+    ok: bool,
+}
+
+const WALK_SHIFT: u32 = 32;
+const WALK_ONE: i64 = 1 << WALK_SHIFT;
+
+fn walk_ceil_px(value: i64) -> i64 {
+    (value >> WALK_SHIFT) + if value & (WALK_ONE - 1) != 0 { 1 } else { 0 }
+}
+
+impl SpanWalk {
+    fn new(step_w_x: [f64; 3], inv_step_w_x: [f64; 3], step_w_y: [f64; 3], guard_eps: f64) -> Self {
+        let mut min_step = f64::INFINITY;
+        for step in step_w_x {
+            let step = step.abs();
+            if step > 0. && step < min_step {
+                min_step = step;
+            }
+        }
+        let mut slope = [0i64; 3];
+        let mut outer_off = [0i64; 3];
+        let mut ok = guard_eps * 8. <= min_step;
+        for i in 0..3 {
+            // The crossing moves against the row weight step:
+            // dx/dy = -step_w_y / step_w_x.
+            let slope_i = -step_w_y[i] * inv_step_w_x[i];
+            if !slope_i.is_finite() || slope_i.abs() > 4096. {
+                ok = false;
+            }
+            slope[i] = (slope_i * 4_294_967_296.).round() as i64;
+            outer_off[i] = (-2. * guard_eps * inv_step_w_x[i] * 4_294_967_296.).round() as i64;
+        }
+        Self {
+            cross: [0; 3],
+            slope,
+            outer_off,
+            ok,
+        }
+    }
+
+    /// Recompute crossings from the row-start weights. Returns
+    /// false when a crossing leaves the bounded range, which
+    /// retires the walk for the rest of the triangle.
+    fn resync(
+        &mut self,
+        step_w_x: [f64; 3],
+        inv_step_w_x: [f64; 3],
+        guard_eps: f64,
+        x_start: u32,
+        w0: &[f64; 3],
+    ) -> bool {
+        let start_c = f64::from(x_start) + 0.5;
+        for i in 0..3 {
+            if step_w_x[i] != 0. {
+                let c = start_c + (guard_eps - w0[i]) * inv_step_w_x[i];
+                if !c.is_finite() || c.abs() > 1_073_741_824. {
+                    self.ok = false;
+                    return false;
+                }
+                self.cross[i] = (c * 4_294_967_296.).round() as i64;
+            }
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn step_row(&mut self) {
+        for i in 0..3 {
+            self.cross[i] += self.slope[i];
+        }
+    }
+
+    /// Proven span for one row from the stepped crossings, in
+    /// the same tuple form as `interior_span`. Interior pixels
+    /// keep a quarter pixel of slack from the stepped crossings
+    /// (the stepped crossing sits within an eighth pixel of the
+    /// exact one, plus quantization far below that), and the
+    /// outer span widens by the same slack from the outer
+    /// crossings, so covered pixels stay inside the outer span
+    /// and interior pixels stay covered.
+    #[inline(always)]
+    fn span(
+        &self,
+        step_w_x: [f64; 3],
+        guard_eps: f64,
+        x_start: u32,
+        x_end: u32,
+        w0: &[f64; 3],
+    ) -> (u32, u32, u32, u32) {
+        const QUARTER: i64 = 1 << 30;
+        const THREE_QUARTER: i64 = 3 << 30;
+        let (xf, xe) = (i64::from(x_start), i64::from(x_end));
+        let mut lower = i64::MIN;
+        let mut upper = i64::MAX;
+        let mut lower_outer = i64::MIN;
+        let mut upper_outer = i64::MAX;
+        let mut interior_empty = false;
+        macro_rules! cross_walk {
+            ($i:literal) => {{
+                let step = step_w_x[$i];
+                if step > 0. {
+                    let c = self.cross[$i];
+                    if c > lower {
+                        lower = c;
+                    }
+                    let co = c + self.outer_off[$i];
+                    if co > lower_outer {
+                        lower_outer = co;
+                    }
+                } else if step < 0. {
+                    let c = self.cross[$i];
+                    if c < upper {
+                        upper = c;
+                    }
+                    let co = c + self.outer_off[$i];
+                    if co < upper_outer {
+                        upper_outer = co;
+                    }
+                } else if w0[$i] <= -guard_eps {
+                    return (x_start, x_start, x_start, x_start);
+                } else if w0[$i] <= guard_eps {
+                    interior_empty = true;
+                }
+            }};
+        }
+        cross_walk!(0);
+        cross_walk!(1);
+        cross_walk!(2);
+        let outer_first =
+            walk_ceil_px(lower_outer.saturating_sub(THREE_QUARTER)).clamp(xf, xe) as u32;
+        let outer_last =
+            ((upper_outer.saturating_sub(QUARTER) >> WALK_SHIFT) + 1).clamp(xf, xe) as u32;
+        if interior_empty {
+            return (outer_first, x_start, x_start, outer_last.max(x_start));
+        }
+        let first = walk_ceil_px(lower.saturating_sub(QUARTER)).clamp(xf, xe);
+        let last = ((upper.saturating_sub(THREE_QUARTER) >> WALK_SHIFT) + 1).clamp(xf, xe);
+        if first > last {
+            return (outer_first, x_start, x_start, outer_last.max(x_start));
+        }
+        let first = first as u32;
+        let last = last as u32;
+        (outer_first.min(first), first, last, outer_last.max(last))
+    }
+}
+
 /// Proven interior span of one row for the soft kernels. The
 /// caller carries edge weights at the row start across rows by
 /// the exact y steps and recomputes them every 256 rows, which
@@ -2943,10 +3207,11 @@ fn interior_span(
     cross!(0);
     cross!(1);
     cross!(2);
+    let x_end_f = f64::from(x_end);
     let ceil_to_end = |value: f64| -> u32 {
         if value.is_nan() || value <= 0. {
             0
-        } else if value >= f64::from(x_end) {
+        } else if value >= x_end_f {
             x_end
         } else {
             // In-range cast ceiling: the saturating cast truncates
@@ -2962,10 +3227,10 @@ fn interior_span(
             }
         }
     };
-    let outer_first = ceil_to_end(lower_outer - 0.5).clamp(x_start, x_end);
-    let outer_last = ceil_to_end(upper_outer - 0.5).clamp(x_start, x_end);
     let mut first = ceil_to_end(lower - 0.5).max(x_start);
     let mut last = ceil_to_end(upper - 0.5).min(x_end);
+    let outer_first = ceil_to_end(lower_outer - 0.5).clamp(x_start, x_end);
+    let outer_last = ceil_to_end(upper_outer - 0.5).clamp(x_start, x_end);
     if first > last {
         return (outer_first, x_start, x_start, outer_last.max(x_start));
     }
