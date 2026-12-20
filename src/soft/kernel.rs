@@ -80,15 +80,18 @@ fn store_packed<const L: usize>(dst: &mut [u8], packed: Simd<u32, L>) {
 ///
 /// Color contract: near-identical to the direct f64 reference, at
 /// most one byte step per channel apart. Accumulators resync from
-/// direct evaluation at least every 128 pixels, fixed-point steps
-/// are exact integers between resyncs, and the f32 world path
-/// rounds each operation by a few Q16 units at most, so the
-/// blended value stays within a few hundred Q16 units (under
-/// 0.01 byte) of the direct value by construction of the plan
-/// guards (bounded steps, bounded inverse-w ratio). Rounding both
-/// to bytes can therefore differ by at most one. No lane recomputes
-/// through f64 for color; depth ties and coverage keep their exact
-/// fallbacks in the callers.
+/// direct evaluation at least every 128 pixels on the world and
+/// backdrop paths. The flat rasterizer instead steps a row
+/// accumulator in fixed point and resyncs it every 256 rows, and
+/// the plan width guard bounds the horizontal drift over one row
+/// to a quarter byte, so its blended values stay under half a
+/// byte from the direct value. Fixed-point steps are exact
+/// integers between resyncs, and the f32 world path rounds each
+/// operation by a few Q16 units at most, by construction of the
+/// plan guards (bounded steps, bounded inverse-w ratio).
+/// Rounding both to bytes can therefore differ by at most one.
+/// No lane recomputes through f64 for color; depth ties and
+/// coverage keep their exact fallbacks in the callers.
 ///
 /// Opaque lanes skip the clamp below for the same reason: every
 /// opaque source reaching this core is already in [0, 255<<16].
@@ -98,7 +101,8 @@ fn store_packed<const L: usize>(dst: &mut [u8], packed: Simd<u32, L>) {
 /// the clamped block start, the
 /// stepped value at a covered lane differs from the true source
 /// there (a convex combination of vertex colors, hence in range)
-/// by the resync error above, under 0.01 byte, so it cannot reach
+/// by the resync error above, under a quarter byte on the flat
+/// path, so it cannot reach
 /// the half-byte overshoot that would bleed into a neighboring
 /// packed channel after rounding. Non-opaque lanes keep the
 /// clamp: their blended sum can legitimately exceed the source
@@ -239,6 +243,67 @@ pub(crate) fn flat_kernel_tail<const L: usize>(
     let keep: Mask<i32, L> = Mask::from_array(core::array::from_fn(|i| (i as u32) < keep_below));
     store_packed(dst, keep.select(packed, packed_dst));
     0
+}
+
+/// Pack one opaque accumulator block exactly as the opaque arm of
+/// [`blend_core`] does: round-to-nearest byte per channel and
+/// alpha 255. Callers keep every lane inside the range the blend
+/// contract proves, so the rounded values fit their bytes.
+#[inline(always)]
+fn pack_opaque<const L: usize>(acc: [Simd<i32, L>; 3]) -> Simd<u32, L> {
+    let out: [Simd<i32, L>; 3] = core::array::from_fn(|c| (acc[c] + Simd::splat(32768)) >> 16);
+    out[0].cast::<u32>()
+        | (out[1].cast::<u32>() << 8)
+        | (out[2].cast::<u32>() << 16)
+        | Simd::splat(0xFF00_0000u32)
+}
+
+/// Opaque flat segment: `blocks` full lane blocks stepped
+/// incrementally in registers. `acc` is the clamped accumulator
+/// at the first lane and `dst` holds exactly `blocks` blocks.
+/// Stepping the vector accumulator by `step` per block repeats
+/// the per-block `acc + step * lanes` values of [`flat_kernel`]
+/// in exact integer arithmetic, so the packed bytes match.
+#[inline(always)]
+pub(crate) fn flat_segment_opaque<const L: usize>(dst: &mut [u8], acc: [i32; 4], step: [i32; 4]) {
+    let lanes = Simd::<i32, L>::from_array(core::array::from_fn(|i| i as i32));
+    let mut cur = [
+        Simd::<i32, L>::splat(acc[0]) + Simd::<i32, L>::splat(step[0]) * lanes,
+        Simd::<i32, L>::splat(acc[1]) + Simd::<i32, L>::splat(step[1]) * lanes,
+        Simd::<i32, L>::splat(acc[2]) + Simd::<i32, L>::splat(step[2]) * lanes,
+    ];
+    let step_v = [
+        Simd::<i32, L>::splat(step[0] * L as i32),
+        Simd::<i32, L>::splat(step[1] * L as i32),
+        Simd::<i32, L>::splat(step[2] * L as i32),
+    ];
+    for chunk in dst.chunks_exact_mut(L * 4) {
+        store_packed(chunk, pack_opaque::<L>(cur));
+        for c in 0..3 {
+            cur[c] += step_v[c];
+        }
+    }
+}
+
+/// Opaque flat tail block: lanes below `keep_below` take the
+/// packed accumulator value, the rest keep the loaded
+/// destination. `dst` holds exactly `L` pixels.
+#[inline(always)]
+pub(crate) fn flat_tail_opaque<const L: usize>(
+    dst: &mut [u8],
+    acc: [i32; 4],
+    step: [i32; 4],
+    keep_below: u32,
+) {
+    let lanes = Simd::<i32, L>::from_array(core::array::from_fn(|i| i as i32));
+    let cur = [
+        Simd::<i32, L>::splat(acc[0]) + Simd::<i32, L>::splat(step[0]) * lanes,
+        Simd::<i32, L>::splat(acc[1]) + Simd::<i32, L>::splat(step[1]) * lanes,
+        Simd::<i32, L>::splat(acc[2]) + Simd::<i32, L>::splat(step[2]) * lanes,
+    ];
+    let packed = pack_opaque::<L>(cur);
+    let keep = lanes.simd_lt(Simd::splat(keep_below as i32));
+    store_packed(dst, keep.select(packed, load_packed(dst)));
 }
 
 /// World perspective kernel over one full lane block. Depth tests
@@ -564,6 +629,138 @@ pub(crate) fn flat_block_w16(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
         return unsafe { flat_kernel_avx512(dst, ctx) };
     }
     flat_kernel::<16>(dst, ctx)
+}
+
+#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+unsafe fn flat_segment_opaque_avx2(dst: &mut [u8], acc: [i32; 4], step: [i32; 4]) {
+    flat_segment_opaque::<8>(dst, acc, step)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(feature = "std", target_feature = "avx512f")
+))]
+#[target_feature(enable = "avx512f")]
+unsafe fn flat_segment_opaque_avx512(dst: &mut [u8], acc: [i32; 4], step: [i32; 4]) {
+    flat_segment_opaque::<16>(dst, acc, step)
+}
+
+#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+unsafe fn flat_tail_opaque_avx2(dst: &mut [u8], acc: [i32; 4], step: [i32; 4], keep_below: u32) {
+    flat_tail_opaque::<8>(dst, acc, step, keep_below)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(feature = "std", target_feature = "avx512f")
+))]
+#[target_feature(enable = "avx512f")]
+unsafe fn flat_tail_opaque_avx512(dst: &mut [u8], acc: [i32; 4], step: [i32; 4], keep_below: u32) {
+    flat_tail_opaque::<16>(dst, acc, step, keep_below)
+}
+
+/// Width-selected opaque segment. One dispatch covers every block
+/// up to the next accumulator resync.
+#[inline(always)]
+pub(crate) fn flat_segment_for<const L: usize>(dst: &mut [u8], acc: [i32; 4], step: [i32; 4]) {
+    if L >= 16 {
+        flat_segment_w16(dst, acc, step)
+    } else if L >= 8 {
+        flat_segment_w8(dst, acc, step)
+    } else {
+        flat_segment_opaque::<4>(dst, acc, step)
+    }
+}
+
+pub(crate) fn flat_segment_w8(dst: &mut [u8], acc: [i32; 4], step: [i32; 4]) {
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    if detected_features() & 1 != 0 {
+        // SAFETY: the cached AVX2 bit above just passed on this process.
+        unsafe { flat_segment_opaque_avx2(dst, acc, step) };
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
+    {
+        // SAFETY: the compiler enabled AVX2 for this target.
+        unsafe { flat_segment_opaque_avx2(dst, acc, step) };
+        return;
+    }
+    flat_segment_opaque::<8>(dst, acc, step)
+}
+
+pub(crate) fn flat_segment_w16(dst: &mut [u8], acc: [i32; 4], step: [i32; 4]) {
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    if detected_features() & 2 != 0 {
+        // SAFETY: the cached AVX-512F bit above just passed on this process.
+        unsafe { flat_segment_opaque_avx512(dst, acc, step) };
+        return;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(feature = "std"),
+        target_feature = "avx512f"
+    ))]
+    {
+        // SAFETY: the compiler enabled AVX-512F for this target.
+        unsafe { flat_segment_opaque_avx512(dst, acc, step) };
+        return;
+    }
+    flat_segment_opaque::<16>(dst, acc, step)
+}
+
+/// Width-selected opaque tail block.
+#[inline(always)]
+pub(crate) fn flat_tail_opaque_for<const L: usize>(
+    dst: &mut [u8],
+    acc: [i32; 4],
+    step: [i32; 4],
+    keep_below: u32,
+) {
+    if L >= 16 {
+        flat_tail_opaque_w16(dst, acc, step, keep_below)
+    } else if L >= 8 {
+        flat_tail_opaque_w8(dst, acc, step, keep_below)
+    } else {
+        flat_tail_opaque::<4>(dst, acc, step, keep_below)
+    }
+}
+
+pub(crate) fn flat_tail_opaque_w8(dst: &mut [u8], acc: [i32; 4], step: [i32; 4], keep_below: u32) {
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    if detected_features() & 1 != 0 {
+        // SAFETY: the cached AVX2 bit above just passed on this process.
+        unsafe { flat_tail_opaque_avx2(dst, acc, step, keep_below) };
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
+    {
+        // SAFETY: the compiler enabled AVX2 for this target.
+        unsafe { flat_tail_opaque_avx2(dst, acc, step, keep_below) };
+        return;
+    }
+    flat_tail_opaque::<8>(dst, acc, step, keep_below)
+}
+
+pub(crate) fn flat_tail_opaque_w16(dst: &mut [u8], acc: [i32; 4], step: [i32; 4], keep_below: u32) {
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    if detected_features() & 2 != 0 {
+        // SAFETY: the cached AVX-512F bit above just passed on this process.
+        unsafe { flat_tail_opaque_avx512(dst, acc, step, keep_below) };
+        return;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(feature = "std"),
+        target_feature = "avx512f"
+    ))]
+    {
+        // SAFETY: the compiler enabled AVX-512F for this target.
+        unsafe { flat_tail_opaque_avx512(dst, acc, step, keep_below) };
+        return;
+    }
+    flat_tail_opaque::<16>(dst, acc, step, keep_below)
 }
 
 pub(crate) fn world_block_w4(dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx) -> u32 {

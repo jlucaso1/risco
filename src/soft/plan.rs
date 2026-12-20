@@ -144,6 +144,8 @@ pub(crate) struct SlimTri {
     inv_step_w_x: [f64; 3],
     step_q: [i32; 4],
     alpha_step_q: i32,
+    step_q_y: [i32; 4],
+    alpha_step_q_y: i32,
     blend: BlendMode,
     const_alpha: f32,
 }
@@ -219,25 +221,54 @@ impl SlimTri {
                 step_src_x[channel] += weight_step * f64::from(colors[i][channel]);
             }
         }
+        let step_w_y = [xs[2] - xs[1], xs[0] - xs[2], xs[1] - xs[0]];
+        let mut step_src_y = [0f64; 4];
+        for (i, step) in step_w_y.iter().enumerate() {
+            let weight_step = step / area;
+            for channel in 0..4 {
+                step_src_y[channel] += weight_step * f64::from(colors[i][channel]);
+            }
+        }
         // Bound each per-pixel fixed-point step to one full byte
-        // range. The rasterizer multiplies steps by run lengths up
-        // to the 128 pixel resync distance in i64 and clamps the
-        // lane sums, and this bound keeps every lane sum inside
-        // i32 with wide margin.
+        // range. The rasterizer multiplies steps by run lengths
+        // in i64 and clamps the lane sums, and this bound keeps
+        // every lane sum inside i32 with wide margin. The width
+        // bound caps the accumulated step rounding along a row
+        // at a quarter byte: each step rounds by at most half a
+        // Q16 unit, and the row accumulator resyncs from direct
+        // evaluation every 256 rows, so the total drift stays
+        // far under the half byte that could move a blended
+        // byte by more than the one-step contract allows.
+        if x_end - x_start > 32_768 {
+            return Build::Ineligible;
+        }
         let step_bound = 255. * 65_536.;
         let mut step_q = [0i32; 4];
+        let mut step_q_y = [0i32; 4];
         for channel in 0..3 {
             let value = (step_src_x[channel] * premultiply * 255. * 65_536.).round();
             if !value.is_finite() || value.abs() > step_bound {
                 return Build::Ineligible;
             }
             step_q[channel] = value as i32;
+            let value_y = (step_src_y[channel] * premultiply * 255. * 65_536.).round();
+            if !value_y.is_finite() || value_y.abs() > step_bound {
+                return Build::Ineligible;
+            }
+            step_q_y[channel] = value_y as i32;
         }
         let alpha_step = match blend {
             BlendMode::General => (step_src_x[3] * 16_777_216.).round(),
             _ => 0.,
         };
         if !alpha_step.is_finite() || alpha_step.abs() > 16_777_216. {
+            return Build::Ineligible;
+        }
+        let alpha_step_y = match blend {
+            BlendMode::General => (step_src_y[3] * 16_777_216.).round(),
+            _ => 0.,
+        };
+        if !alpha_step_y.is_finite() || alpha_step_y.abs() > 16_777_216. {
             return Build::Ineligible;
         }
         Build::Plan(Self {
@@ -255,6 +286,8 @@ impl SlimTri {
             inv_step_w_x,
             step_q,
             alpha_step_q: alpha_step as i32,
+            step_q_y,
+            alpha_step_q_y: alpha_step_y as i32,
             blend,
             const_alpha,
         })
@@ -314,6 +347,14 @@ impl SlimTri {
 
     pub(crate) fn alpha_step_q(&self) -> i32 {
         self.alpha_step_q
+    }
+
+    pub(crate) fn step_q_y(&self) -> [i32; 4] {
+        self.step_q_y
+    }
+
+    pub(crate) fn alpha_step_q_y(&self) -> i32 {
+        self.alpha_step_q_y
     }
 
     pub(crate) fn blend(&self) -> BlendMode {

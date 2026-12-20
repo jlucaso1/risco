@@ -13,11 +13,12 @@
 //! uses, and fringe pixels stay on the scalar path. Inside a span
 //! the blend runs in fixed point. Color contract: soft output is
 //! near-identical to the scalar reference, differing by at most one
-//! byte step per channel. Accumulators resync from direct f64
-//! evaluation at least every 128 pixels and the plan guards bound
-//! every step, which keeps the blended value within a few hundred
-//! Q16 units (under 0.01 byte) of the direct value, so rounding
-//! can differ by at most one. Depth and coverage keep their exact
+//! byte step per channel. World and backdrop accumulators resync
+//! from direct f64 evaluation at least every 128 pixels. The flat
+//! rasterizer steps a row accumulator in fixed point, resyncs it
+//! every 256 rows, and the plan width guard bounds the drift
+//! along a row to a quarter byte, so rounding can differ by at
+//! most one. Depth and coverage keep their exact
 //! bands and fallbacks: for world triangles a lane whose f32
 //! candidate sits within the tie band of the stored depth or of
 //! the range ends goes back to the scalar f64 test, so ties
@@ -50,7 +51,8 @@ mod target;
 pub(crate) use pool::WorkerPool;
 
 pub(crate) use kernel::{
-    FlatCtx, WorldCtx, flat_block_for, flat_block_tail_for, pick_lanes, world_block_for,
+    FlatCtx, WorldCtx, flat_block_for, flat_block_tail_for, flat_segment_for, flat_tail_opaque_for,
+    pick_lanes, world_block_for,
 };
 pub(crate) use plan::{
     BlendMode, Build, SlimTri, SlimWorldTri, WorldTriRaw, eval_world_pixel, normalize_world,
