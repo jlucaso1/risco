@@ -2644,6 +2644,8 @@ impl Drop for Connection {
                 s.cursor_manager.get(),
                 s.viewporter.get(),
                 s.compositor.get(),
+                #[cfg(feature = "soft-present")]
+                s.shm.get(),
                 s.registry.get(),
             ] {
                 if !proxy.is_null() {

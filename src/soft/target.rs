@@ -111,6 +111,8 @@ struct StripCtx<'x> {
     depth_len: usize,
     cache: *const core::cell::UnsafeCell<Vec<super::PlanCache>>,
     scratch: *const core::cell::UnsafeCell<super::ScratchPlans>,
+    scratch_world_base: *mut Option<super::WorldEntry>,
+    scratch_flat_base: *mut Option<super::FlatEntry>,
     width: u32,
     height: u32,
     stride: usize,
@@ -192,15 +194,15 @@ impl StripCtx<'_> {
     }
 
     fn scratch_world_ptr(&self) -> *mut Option<super::WorldEntry> {
-        // SAFETY: Same contract as `scratch_world`. Build jobs
-        // write disjoint ranges through this pointer after the
-        // caller sized the vec before dispatch.
-        unsafe { (*(*self.scratch).get()).world.as_mut_ptr() }
+        // The publishing thread obtained this base pointer from
+        // exclusive access before dispatch. Workers only offset
+        // it into their assigned ranges; nobody re-borrows the
+        // vec header concurrently.
+        self.scratch_world_base
     }
 
     fn scratch_flat_ptr(&self) -> *mut Option<super::FlatEntry> {
-        // SAFETY: Same contract as `scratch_world_ptr`.
-        unsafe { (*(*self.scratch).get()).flat.as_mut_ptr() }
+        self.scratch_flat_base
     }
 
     fn finish(&self, id: usize, top: u32, bottom: u32, sub: &Target<'_>) {
@@ -515,12 +517,23 @@ impl Target<'_> {
     #[cfg(feature = "std")]
     fn run_ranges(&mut self, job: StripJob<'_>, run: super::pool::StripRun, y1: u32) {
         let pool = self.pool.expect("run_ranges requires a pool");
+        // SAFETY: The publishing thread owns the scratch here.
+        // Build jobs sized the vecs before dispatch and the
+        // previous job joined, so no worker aliases them.
+        // Workers receive only these base pointers and write
+        // disjoint ranges through computed offsets.
+        let (scratch_world_base, scratch_flat_base) = unsafe {
+            let scratch = &mut *self.scratch.get();
+            (scratch.world.as_mut_ptr(), scratch.flat.as_mut_ptr())
+        };
         let mut ctx = StripCtx {
             pixels_base: self.pixels.as_mut_ptr(),
             depth_base: self.depth.as_mut_ptr(),
             depth_len: self.depth.len(),
             cache: self.cache as *const _,
             scratch: self.scratch as *const _,
+            scratch_world_base,
+            scratch_flat_base,
             width: self.width,
             height: self.height,
             stride: self.stride,
