@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use risco::{BitmapFont, Color, Control, DrawResult, Glyph, Scene, run};
 
 const ICE: Color = [220, 238, 255, 255];

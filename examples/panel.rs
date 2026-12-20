@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use risco::{Control, Point, Rect, Transform2D, run};
 #[cfg(feature = "input")]
 use risco::{InputEvent, PointerButton};

@@ -7,6 +7,8 @@
 //! shows length and edits without pulling in a font stack. The
 //! integration points are the subject, not the rendering.
 
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use risco::{
     Color, CursorShape, DrawResult, Event, INPUT_QUEUE_CAPACITY, InputEvent, Key, Scene,
     with_window,

@@ -4,6 +4,8 @@
 //! minimize, maximize and close. F9 asks for server decorations
 //! instead, F11 toggles fullscreen, and Escape exits.
 
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use risco::{
     Color, Decorations, DrawResult, Event, INPUT_QUEUE_CAPACITY, InputEvent, Key, PointerButton,
     ResizeEdge, Scene, WindowOptions, with_window_options,

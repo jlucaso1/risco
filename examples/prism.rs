@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use risco::{Batch, Color, Control, DrawResult, Mark, Rect, RectId, RotationY, Scene, Vertex, run};
 use std::{f32::consts::TAU, time::Instant};
 
