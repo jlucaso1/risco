@@ -187,11 +187,23 @@ impl WorkerPool {
     /// until this returns; workers only read it through the
     /// runner function, which owns the sync contract for the
     /// strips it writes.
-    pub(crate) fn run(&self, ctx: *mut core::ffi::c_void, run: StripRun, y0: u32, y1: u32) {
-        // Aim for roughly eight chunks per participant so a
-        // dense band settles on whoever frees up first, without
-        // turning small jobs into a stream of tiny grabs.
-        let chunk = ((y1 - y0) / (self.threads as u32 * 8)).clamp(1, 64);
+    pub(crate) fn run(
+        &self,
+        ctx: *mut core::ffi::c_void,
+        run: StripRun,
+        y0: u32,
+        y1: u32,
+        chunks_per_thread: u32,
+        min_chunk: u32,
+    ) {
+        // Aim for roughly `chunks_per_thread` chunks per
+        // participant so a dense band settles on whoever frees
+        // up first, without turning small jobs into a stream of
+        // tiny grabs. BatchZ span jobs pass fewer, larger
+        // chunks: their per-chunk entry scans dominate at fine
+        // granularity while their work is uniform enough that
+        // coarse chunks still balance.
+        let chunk = ((y1 - y0) / (self.threads as u32 * chunks_per_thread)).clamp(min_chunk, 64);
         // SAFETY: The previous job joined before this call, and
         // workers write only their own slot during a job, so
         // resetting every slot here cannot race. Slots start

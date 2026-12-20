@@ -570,7 +570,14 @@ impl Target<'_> {
     /// pass a triangle count instead and read the range as
     /// triangle indices; the pool only splits ranges.
     #[cfg(feature = "std")]
-    fn run_ranges(&mut self, job: StripJob<'_>, run: super::pool::StripRun, y1: u32) {
+    fn run_ranges(
+        &mut self,
+        job: StripJob<'_>,
+        run: super::pool::StripRun,
+        y1: u32,
+        chunks_per_thread: u32,
+        min_chunk: u32,
+    ) {
         let pool = self.pool.expect("run_ranges requires a pool");
         // SAFETY: The publishing thread owns the scratch here.
         // Build jobs sized the vecs before dispatch and the
@@ -606,13 +613,23 @@ impl Target<'_> {
             run,
             0,
             y1,
+            chunks_per_thread,
+            min_chunk,
         );
     }
 
     #[cfg(feature = "std")]
     fn run_strips(&mut self, job: StripJob<'_>, run: super::pool::StripRun) {
         let threads = self.pool.expect("run_strips requires a pool").threads();
-        self.run_ranges(job, run, self.height);
+        // BatchZ span jobs re-scan every entry per chunk, so
+        // they want fewer, larger chunks. Everything else
+        // keeps the finer-grained default, which measured
+        // better on stream and depth scenes.
+        let (chunks_per_thread, min_chunk) = match &job {
+            StripJob::BatchZ { .. } => (2, 16),
+            _ => (8, 1),
+        };
+        self.run_ranges(job, run, self.height, chunks_per_thread, min_chunk);
         let pool = self.pool.expect("run_strips requires a pool");
         let mut min_depth = f32::INFINITY;
         let mut all_ok = true;
@@ -838,6 +855,8 @@ impl Target<'_> {
             StripJob::BuildWorld { batch, proj },
             strip_run_build_world,
             total as u32,
+            8,
+            1,
         );
         self.band_scratch_world()
     }
@@ -873,6 +892,8 @@ impl Target<'_> {
             },
             strip_run_build_indexed,
             total as u32,
+            8,
+            1,
         );
         self.band_scratch_world()
     }
@@ -894,6 +915,8 @@ impl Target<'_> {
             StripJob::BuildFlat { batch },
             strip_run_build_flat,
             total as u32,
+            8,
+            1,
         );
         true
     }
