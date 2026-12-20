@@ -305,6 +305,51 @@ fn strip_ctx(ptr: *mut core::ffi::c_void) -> &'static StripCtx<'static> {
     unsafe { &*ptr.cast::<StripCtx<'static>>() }
 }
 
+/// Conservative row-overlap test for a flat or backdrop
+/// triangle from its screen-space vertex Y values. Runners
+/// that visit every entry per chunk skip the triangles a chunk
+/// cannot touch instead of paying their full setup per visit.
+/// Non-finite coordinates never skip: the draw paths own the
+/// exact handling of those.
+#[cfg(feature = "std")]
+fn tri_rows_overlap(ys: [f32; 3], top: u32, bottom: u32, height: u32) -> bool {
+    if !ys.iter().all(|y| y.is_finite()) {
+        return true;
+    }
+    let lo = clamp_floor_u32(
+        ys.iter()
+            .copied()
+            .map(f64::from)
+            .fold(f64::INFINITY, f64::min),
+        height,
+    );
+    let hi = clamp_ceil_u32(
+        ys.iter()
+            .copied()
+            .map(f64::from)
+            .fold(f64::NEG_INFINITY, f64::max),
+        height,
+    );
+    lo < bottom && hi > top
+}
+
+#[cfg(feature = "std")]
+fn flat_entry_overlaps(entry: &super::FlatEntry, top: u32, bottom: u32, height: u32) -> bool {
+    match entry {
+        super::FlatEntry::Plan(plan) => plan.y_start() < bottom && plan.y_end() > top,
+        super::FlatEntry::Scalar(verts) => tri_rows_overlap(
+            [
+                verts[0].position[1],
+                verts[1].position[1],
+                verts[2].position[1],
+            ],
+            top,
+            bottom,
+            height,
+        ),
+    }
+}
+
 #[cfg(feature = "std")]
 fn strip_run_clear(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
     let ctx = strip_ctx(ptr);
@@ -341,17 +386,18 @@ fn strip_run_flat_stream(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id:
         return;
     };
     let mut sub = ctx.subtarget(top, bottom);
-    let count = match &sub.cache_ref()[index].kind {
-        super::CacheKind::Flat(plans) => plans.len(),
-        super::CacheKind::World { .. } => 0,
+    // SAFETY: Same read-only cache contract as the subtarget
+    // cache field. Reading the plans through the context
+    // pointer (not through `sub`) keeps the slice independent
+    // of the mutable subtarget borrow below.
+    let cache: &Vec<super::PlanCache> = unsafe { &*(*ctx.cache).get() };
+    let plans: &[Option<super::FlatEntry>] = match &cache[index].kind {
+        super::CacheKind::Flat(plans) => plans,
+        super::CacheKind::World { .. } => &[],
     };
-    for entry_index in 0..count {
-        let plan = match &sub.cache_ref()[index].kind {
-            super::CacheKind::Flat(plans) => plans[entry_index],
-            super::CacheKind::World { .. } => None,
-        };
-        if let Some(entry) = plan {
-            sub.draw_flat_entry(entry);
+    for entry in plans.iter().flatten() {
+        if flat_entry_overlaps(entry, top, bottom, sub.height) {
+            sub.draw_flat_entry_ref(entry);
         }
     }
     ctx.finish(id, top, bottom, &sub);
@@ -425,6 +471,14 @@ fn strip_run_backdrop(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: us
     };
     let mut sub = ctx.subtarget(top, bottom);
     for tri in batch.vertices().as_chunks::<3>().0 {
+        if !tri_rows_overlap(
+            [tri[0].position[1], tri[1].position[1], tri[2].position[1]],
+            top,
+            bottom,
+            sub.height,
+        ) {
+            continue;
+        }
         sub.draw_backdrop_triangle(tri);
     }
     ctx.finish(id, top, bottom, &sub);
@@ -568,10 +622,8 @@ fn strip_run_scratch_world(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, i
     let (offsets, band_entries) = ctx.scratch_world_bands();
     if offsets.is_empty() {
         let mut sub = ctx.subtarget(top, bottom);
-        for &entry in entries {
-            if let Some(entry) = entry {
-                sub.draw_world_entry(entry);
-            }
+        for entry in entries.iter().flatten() {
+            sub.draw_world_entry_ref(entry);
         }
         ctx.finish(id, top, bottom, &sub);
         return;
@@ -590,8 +642,8 @@ fn strip_run_scratch_world(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, i
         }
         let mut sub = ctx.subtarget(band_top, band_bottom);
         for &index in &band_entries[offsets[band] as usize..offsets[band + 1] as usize] {
-            if let Some(entry) = entries[index as usize] {
-                sub.draw_world_entry(entry);
+            if let Some(entry) = &entries[index as usize] {
+                sub.draw_world_entry_ref(entry);
             }
         }
         ctx.finish(id, band_top, band_bottom, &sub);
@@ -605,9 +657,9 @@ fn strip_run_scratch_flat(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id
         return;
     }
     let mut sub = ctx.subtarget(top, bottom);
-    for &entry in ctx.scratch_flat() {
-        if let Some(entry) = entry {
-            sub.draw_flat_entry(entry);
+    for entry in ctx.scratch_flat().iter().flatten() {
+        if flat_entry_overlaps(entry, top, bottom, sub.height) {
+            sub.draw_flat_entry_ref(entry);
         }
     }
     ctx.finish(id, top, bottom, &sub);
@@ -722,6 +774,13 @@ impl Target<'_> {
             {
                 (2, 16)
             }
+            // The banded world scratch runner visits only the
+            // entries overlapping its chunk, so finer chunks
+            // cost it no rescans and shorten the tail chunk the
+            // caller waits on at the join. Every other runner
+            // still rescans or reprojects per chunk and keeps
+            // the coarser split.
+            StripJob::ScratchWorld => (32, 4),
             _ => (8, 8),
         };
         self.run_ranges(job, run, self.height, chunks_per_thread, min_chunk);
@@ -964,7 +1023,7 @@ impl Target<'_> {
             StripJob::BuildWorld { batch, proj },
             strip_run_build_world,
             total as u32,
-            8,
+            32,
             8,
         );
         self.band_scratch_world()
@@ -1001,7 +1060,7 @@ impl Target<'_> {
             },
             strip_run_build_indexed,
             total as u32,
-            8,
+            32,
             8,
         );
         self.band_scratch_world()
@@ -1024,7 +1083,7 @@ impl Target<'_> {
             StripJob::BuildFlat { batch },
             strip_run_build_flat,
             total as u32,
-            8,
+            32,
             8,
         );
         // Serial guard parity (see band_scratch_world): entries
@@ -1632,6 +1691,16 @@ impl Target<'_> {
     /// an entry identically.
     #[cfg(feature = "soft")]
     fn draw_world_entry(&mut self, entry: super::WorldEntry) {
+        self.draw_world_entry_ref(&entry);
+    }
+
+    /// Reference form of [`Self::draw_world_entry`] for strip
+    /// runners, avoiding a full plan copy per band visit. The
+    /// caller guarantees the entry outlives the call and is not
+    /// mutated meanwhile (strip jobs read the shared scratch or
+    /// cache while the pool blocks the publisher).
+    #[cfg(feature = "soft")]
+    fn draw_world_entry_ref(&mut self, entry: &super::WorldEntry) {
         match entry {
             super::WorldEntry::Plan(plan) => {
                 let cand_min = plan
@@ -1650,13 +1719,13 @@ impl Target<'_> {
                     return;
                 }
                 match self.kernel_width() {
-                    8 => self.rasterize_world_simd::<8>(&plan),
-                    16 => self.rasterize_world_simd::<16>(&plan),
-                    _ => self.rasterize_world_simd::<4>(&plan),
+                    8 => self.rasterize_world_simd::<8>(plan),
+                    16 => self.rasterize_world_simd::<16>(plan),
+                    _ => self.rasterize_world_simd::<4>(plan),
                 }
             }
             super::WorldEntry::Scalar(raw) => {
-                let (raw, top_left, area) = super::normalize_world(&raw);
+                let (raw, top_left, area) = super::normalize_world(raw);
                 self.rasterize_world_scalar(&raw, &top_left, area);
             }
         }
@@ -1666,17 +1735,24 @@ impl Target<'_> {
     /// selects. Shared by retained replay and scratch strip jobs.
     #[cfg(feature = "soft")]
     fn draw_flat_entry(&mut self, entry: super::FlatEntry) {
+        self.draw_flat_entry_ref(&entry);
+    }
+
+    /// Reference form of [`Self::draw_flat_entry`]; same caller
+    /// contract as [`Self::draw_world_entry_ref`].
+    #[cfg(feature = "soft")]
+    fn draw_flat_entry_ref(&mut self, entry: &super::FlatEntry) {
         match entry {
             super::FlatEntry::Plan(plan) => {
-                let tri = plan_nodes(&plan);
+                let tri = plan_nodes(plan);
                 match self.kernel_width() {
-                    8 => self.rasterize_soft_flat::<8>(&tri, &plan),
-                    16 => self.rasterize_soft_flat::<16>(&tri, &plan),
-                    _ => self.rasterize_soft_flat::<4>(&tri, &plan),
+                    8 => self.rasterize_soft_flat::<8>(&tri, plan),
+                    16 => self.rasterize_soft_flat::<16>(&tri, plan),
+                    _ => self.rasterize_soft_flat::<4>(&tri, plan),
                 }
             }
             super::FlatEntry::Scalar(verts) => {
-                self.draw_triangle_z::<false>(&verts);
+                self.draw_triangle_z::<false>(verts);
             }
         }
     }
