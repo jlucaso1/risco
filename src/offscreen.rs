@@ -2790,6 +2790,61 @@ mod tests {
         assert_within_one(&[11, 19, 31, 254], &[10, 20, 30, 255], "positive control");
     }
 
+    /// Regression for the fixed-point row seed. The bounding
+    /// box corner of a thin diagonal triangle lies far outside
+    /// the triangle, so the extrapolated seed source can
+    /// exceed i32 range. Seeding through a saturating i32 cast
+    /// rendered the far edge pure red against the scalar
+    /// renderer's midpoint color.
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_flat_thin_diagonal_seed_stays_within_one() {
+        let clear = [9, 16, 33, 255];
+        let v = |x, y, color| Vertex::new([x, y, 0.], color);
+        let mut batch = Batch::default();
+        batch
+            .triangle([
+                v(0., 1024., [0, 0, 0, 255]),
+                v(1024., 0., [0, 0, 0, 255]),
+                v(1024., 2., [255, 0, 0, 255]),
+            ])
+            .unwrap();
+        let want = soft_flat_pixels(&batch, 1024, 1024, clear, None, true);
+        for lanes in [4u8, 8, 16] {
+            let got = soft_flat_pixels(&batch, 1024, 1024, clear, Some(lanes), false);
+            assert_within_one(&got, &want, &format!("thin diagonal lanes {lanes}"));
+        }
+    }
+
+    /// Row accumulator state is anchored at the triangle top,
+    /// so strips starting mid-triangle step the same state the
+    /// serial path carries. Output bytes must not depend on
+    /// the worker count.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    #[test]
+    fn soft_flat_output_does_not_depend_on_thread_count() {
+        let clear = [9, 16, 33, 255];
+        let v = |x, y, color| Vertex::new([x, y, 0.], color);
+        let mut batch = Batch::default();
+        batch
+            .triangle([
+                v(0., 0., [60, 107, 206, 255]),
+                v(512., 50., [213, 48, 207, 255]),
+                v(100., 384., [226, 217, 100, 255]),
+            ])
+            .unwrap();
+        let draw = |threads: usize| {
+            let mut target = Offscreen::new(512, 384).unwrap();
+            target.set_threads(threads);
+            target.clear(clear);
+            target.draw_batch(&batch);
+            target.pixels().to_vec()
+        };
+        let one = draw(1);
+        assert_eq!(draw(4), one);
+        assert_eq!(draw(8), one);
+    }
+
     fn assert_draw_within_one(
         width: u32,
         height: u32,

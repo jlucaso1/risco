@@ -1204,30 +1204,69 @@ impl Target<'_> {
             f64::from(plan.x_start()) + 0.5,
             f64::from(y_lo) + 0.5,
         );
-        // Row accumulator at (x_start, y_lo), stepped down the
-        // triangle by the per-row fixed-point steps and resynced
-        // from direct evaluation with the weights every 256
-        // rows. The drift between resyncs stays under the
-        // quarter-byte bound the plan width guard proves.
+        // Row accumulator anchored at the triangle top, not
+        // at this strip's first row. Seeding at the last
+        // resync row at or above y_lo and stepping down with
+        // the same fixed steps the serial path uses makes the
+        // state at every row identical for any strip split, so
+        // thread count cannot change pixels. The seed converts
+        // straight to i64: the bounding-box corner can lie far
+        // outside a thin triangle, where the extrapolated
+        // source exceeds i32 range and a saturating cast would
+        // lose it before horizontal stepping reaches covered
+        // pixels. Plan guards bound the extrapolation far
+        // inside i64. Resyncs every 256 rows from the triangle
+        // top keep drift under the quarter-byte bound the plan
+        // width guard proves.
+        let tri_top = plan.y_start();
+        let anchor_y = tri_top + ((y_lo - tri_top) / 256) * 256;
+        let anchor_w = if anchor_y == y_lo {
+            w0
+        } else {
+            weights_at(
+                plan.xs(),
+                plan.ys(),
+                f64::from(plan.x_start()) + 0.5,
+                f64::from(anchor_y) + 0.5,
+            )
+        };
         let mut acc_row = [0i64; 3];
         let mut alpha_row: i64;
         {
-            let src = src_from_weights(w0, area, [&tri[0], &tri[1], &tri[2]]);
+            let src = src_from_weights(anchor_w, area, [&tri[0], &tri[1], &tri[2]]);
+            let rows_down = i64::from(y_lo - anchor_y);
             for c in 0..3 {
-                acc_row[c] = i64::from(round_i32(src[c] * premultiply * 255. * 65_536.));
+                acc_row[c] = (src[c] * premultiply * 255. * 65_536.).round() as i64
+                    + i64::from(step_q_y[c]) * rows_down;
             }
-            alpha_row = i64::from(round_i32(src[3] * 16_777_216.));
+            alpha_row =
+                (src[3] * 16_777_216.).round() as i64 + i64::from(alpha_step_q_y) * rows_down;
+        }
+        if walk.ok {
+            walk.resync(
+                plan.step_w_x(),
+                plan.inv_step_w_x(),
+                plan.guard_eps(),
+                plan.x_start(),
+                &anchor_w,
+            );
+            if walk.ok {
+                let rows_down = i64::from(y_lo - anchor_y);
+                for i in 0..3 {
+                    walk.cross[i] += walk.slope[i] * rows_down;
+                }
+            }
         }
         for y in y_lo..y_hi {
             let py = f64::from(y) + 0.5;
-            if (y - y_lo) % 256 == 0 {
+            if (y - tri_top) % 256 == 0 {
                 w0 = weights_at(plan.xs(), plan.ys(), f64::from(plan.x_start()) + 0.5, py);
                 if y != y_lo {
                     let src = src_from_weights(w0, area, [&tri[0], &tri[1], &tri[2]]);
                     for c in 0..3 {
-                        acc_row[c] = i64::from(round_i32(src[c] * premultiply * 255. * 65_536.));
+                        acc_row[c] = (src[c] * premultiply * 255. * 65_536.).round() as i64;
                     }
-                    alpha_row = i64::from(round_i32(src[3] * 16_777_216.));
+                    alpha_row = (src[3] * 16_777_216.).round() as i64;
                 }
                 if walk.ok {
                     walk.resync(
