@@ -1,0 +1,212 @@
+//! Slim-plan SIMD rasterizer behind the `soft` feature.
+//!
+//! A plan is built once per triangle and holds plain copied data:
+//! ordered screen nodes, edge steps, source steps in fixed point and
+//! a blend classification. The constructors validate every guard the
+//! kernels rely on (finite coordinates, a fat-enough triangle for the
+//! error bound, bounded per-pixel steps). A triangle that fails a
+//! guard never becomes a plan. The caller keeps the exact scalar
+//! path for it, so the stored bytes match the scalar reference.
+//!
+//! The kernels run over proven interior spans. Coverage at the span
+//! ends is proven with the same f64 edge functions the scalar path
+//! uses, the guard band keeps the proof sound under f64 rounding,
+//! and fringe pixels stay on the scalar path. Inside a span the
+//! blend runs in fixed point. A lane whose value lands within the
+//! guard band of a rounding step is recomputed through the scalar
+//! f64 path (the OR-fold of the lane masks picks those lanes). For
+//! world triangles the depth decision uses a tie band the same way:
+//! a lane whose f32 candidate sits within the band of the stored
+//! depth or of the range ends goes back to the scalar f64 test, so
+//! ties resolve exactly as the scalar path resolves them.
+//!
+//! One portable kernel serves every target. Lane width is 16, 8 or
+//! 4. On x86_64 with `std` the width follows runtime detection
+//! (AVX-512F, then AVX2) through `target_feature` instantiations of
+//! the same generic kernel. Without `std` the compile-time target
+//! features decide. Other targets use 4 lanes, which is NEON on
+//! aarch64 and SSE2 on baseline x86_64. Stores are always full
+//! width. Uncovered or depth-rejected lanes select the loaded
+//! destination value instead of using a masked store, because a
+//! masked store measured slower on the AVX2 path.
+
+#[cfg(feature = "mesh3d")]
+use crate::Transform3D;
+#[cfg(all(not(feature = "std"), not(test)))]
+use crate::float::Float as _;
+use crate::{Camera, Color, Vertex};
+use alloc::vec::Vec;
+
+mod kernel;
+mod plan;
+mod target;
+
+pub(crate) use kernel::{
+    FlatCtx, WorldCtx, blend_pixel_fixed, flat_block_for, pick_lanes, world_block_for,
+};
+pub(crate) use plan::{
+    BlendMode, Build, SlimTri, SlimWorldTri, WorldTriRaw, eval_world_pixel, normalize_world,
+};
+
+/// A stamp for cached world plans. Holds the exact f32 bits of the
+/// projection inputs so a changed camera or view rebuilds. Fixed
+/// size, so stamping a draw allocates nothing: tag word, then the
+/// camera pair or the 16 view column words.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProjStamp {
+    bits: [u32; 17],
+    len: u8,
+}
+
+impl ProjStamp {
+    fn new(tag: u32, values: &[u32]) -> Self {
+        let mut bits = [0u32; 17];
+        bits[0] = tag;
+        bits[1..1 + values.len()].copy_from_slice(values);
+        Self {
+            bits,
+            len: (values.len() + 1) as u8,
+        }
+    }
+}
+
+/// One flat stream entry. `Scalar` keeps the original vertices so
+/// replay draws the triangle through the exact scalar path.
+#[derive(Clone, Copy)]
+pub(crate) enum FlatEntry {
+    Plan(SlimTri),
+    Scalar([Vertex; 3]),
+}
+
+/// One world stream entry, same split as [`FlatEntry`]. Entries
+/// live in the contiguous plan list, so the plan payload stays
+/// unboxed for streaming replay.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Copy)]
+pub(crate) enum WorldEntry {
+    Plan(SlimWorldTri),
+    Scalar(WorldTriRaw),
+}
+
+/// Retained plan cache for one batch snapshot.
+pub(crate) struct PlanCache {
+    pub(crate) snapshot: Vec<Vertex>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) kind: CacheKind,
+}
+
+pub(crate) enum CacheKind {
+    Flat(Vec<Option<FlatEntry>>),
+    World {
+        stamp: ProjStamp,
+        plans: Vec<Option<WorldEntry>>,
+    },
+}
+
+/// One projected vertex: screen position in pixels, inverse clip
+/// w, and Vulkan NDC depth.
+pub(crate) struct Projected {
+    pub(crate) screen: [f64; 2],
+    pub(crate) inv_w: f64,
+    pub(crate) depth: f64,
+}
+
+/// How world vertices reach clip space.
+#[derive(Clone, Copy)]
+pub(crate) enum Projection {
+    Camera(Camera),
+    #[cfg(feature = "mesh3d")]
+    View(Transform3D),
+}
+
+impl Projection {
+    pub(crate) fn stamp(&self) -> ProjStamp {
+        match self {
+            Self::Camera(camera) => ProjStamp::new(
+                0,
+                &[camera.distance.to_bits(), camera.pitch_degrees.to_bits()],
+            ),
+            #[cfg(feature = "mesh3d")]
+            Self::View(view) => {
+                let mut values = [0u32; 16];
+                for (i, column) in view.columns().iter().enumerate() {
+                    for (j, value) in column.iter().enumerate() {
+                        values[i * 4 + j] = value.to_bits();
+                    }
+                }
+                ProjStamp::new(1, &values)
+            }
+        }
+    }
+}
+
+/// Project one vertex. Returns `None` when the vertex sits behind
+/// the camera plane (`w <= 0`), when any clip component is not
+/// finite, or when the target has a zero dimension. The caller
+/// pairs the result with the vertex color.
+pub(crate) fn project_vertex(
+    projection: &Projection,
+    width: u32,
+    height: u32,
+    position: [f32; 3],
+) -> Option<Projected> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let matrix = match projection {
+        Projection::Camera(camera) => crate::perspective_matrix(width, height, *camera),
+        #[cfg(feature = "mesh3d")]
+        Projection::View(view) => crate::projected_matrix(width, height, view),
+    };
+    project_with_matrix(&matrix, width, height, position)
+}
+
+/// Project one vertex through a composed matrix. The matrix
+/// entries are f32 (composed on the CPU side exactly as the
+/// Vulkan pipelines compose them), the vertex transform itself
+/// runs in f64.
+pub(crate) fn project_with_matrix(
+    matrix: &[[f32; 4]; 4],
+    width: u32,
+    height: u32,
+    position: [f32; 3],
+) -> Option<Projected> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let point = [
+        f64::from(position[0]),
+        f64::from(position[1]),
+        f64::from(position[2]),
+        1.,
+    ];
+    let mut clip = [0f64; 4];
+    for row in 0..4 {
+        clip[row] = (0..4)
+            .map(|col| f64::from(matrix[col][row]) * point[col])
+            .sum();
+    }
+    let w = clip[3];
+    if !w.is_finite() || w <= 0. || !clip[..3].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let ndc = [clip[0] / w, clip[1] / w, clip[2] / w];
+    if !ndc.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some(Projected {
+        screen: [
+            (ndc[0] * 0.5 + 0.5) * f64::from(width),
+            (ndc[1] * 0.5 + 0.5) * f64::from(height),
+        ],
+        inv_w: 1. / w,
+        depth: ndc[2],
+    })
+}
+
+/// Straight f64 color of one vertex, the same conversion the flat
+/// scalar path applies to packed bytes.
+pub(crate) fn color01(color: Color) -> [f64; 4] {
+    core::array::from_fn(|i| f64::from(f32::from(color[i]) / 255.))
+}

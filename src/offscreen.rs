@@ -2336,8 +2336,31 @@ fn uniform_color(
 }
 
 #[inline]
+pub(crate) fn edge_xy(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 {
+    (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+}
+
+#[inline]
+pub(crate) fn top_left_xy(ax: f64, ay: f64, bx: f64, by: f64) -> bool {
+    let dy = by - ay;
+    dy < 0. || (dy == 0. && bx > ax)
+}
+
+/// Raw edge weights at a point, in winding order. Only the soft
+/// rasterizer calls this. The scalar path keeps its own fused
+/// `covered_weights` check, which short-circuits outside pixels.
+#[cfg(feature = "soft")]
+pub(crate) fn weights_at(xs: [f64; 3], ys: [f64; 3], px: f64, py: f64) -> [f64; 3] {
+    [
+        edge_xy(xs[1], ys[1], xs[2], ys[2], px, py),
+        edge_xy(xs[2], ys[2], xs[0], ys[0], px, py),
+        edge_xy(xs[0], ys[0], xs[1], ys[1], px, py),
+    ]
+}
+
+#[inline]
 fn edge(a: Node, b: Node, px: f64, py: f64) -> f64 {
-    (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x)
+    edge_xy(a.x, a.y, b.x, b.y, px, py)
 }
 
 /// In the positive winding used by the rasterizer, top and left edges
@@ -2345,8 +2368,7 @@ fn edge(a: Node, b: Node, px: f64, py: f64) -> f64 {
 /// excludes them, which keeps shared edges drawn exactly once.
 #[inline]
 fn is_top_left(a: Node, b: Node) -> bool {
-    let dy = b.y - a.y;
-    dy < 0. || (dy == 0. && b.x > a.x)
+    top_left_xy(a.x, a.y, b.x, b.y)
 }
 
 fn clip_z(input: &[Node], plane: f64, above: bool, out: &mut [Node; 8]) -> usize {
