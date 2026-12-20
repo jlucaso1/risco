@@ -2841,18 +2841,40 @@ fn interior_span(
     let mut upper = f64::INFINITY;
     let mut lower_outer = f64::NEG_INFINITY;
     let mut upper_outer = f64::INFINITY;
-    for i in 0..3 {
-        let step = step_w_x[i];
-        if step > 0. {
-            lower = lower.max(start_c + (guard_eps - w0[i]) * inv_step_w_x[i]);
-            lower_outer = lower_outer.max(start_c + (-guard_eps - w0[i]) * inv_step_w_x[i]);
-        } else if step < 0. {
-            upper = upper.min(start_c + (guard_eps - w0[i]) * inv_step_w_x[i]);
-            upper_outer = upper_outer.min(start_c + (-guard_eps - w0[i]) * inv_step_w_x[i]);
-        } else if w0[i] <= -guard_eps {
-            return (x_start, x_start, x_start, x_start);
-        }
+    // Crossings unrolled over the three edges: the loop form
+    // paid indexing and iterator overhead on every row. Branch
+    // updates match the f64 max/min folds here because a NaN
+    // crossing (a zero difference times an infinite reciprocal)
+    // loses every comparison, exactly as maxnum skipped it.
+    macro_rules! cross {
+        ($i:literal) => {{
+            let step = step_w_x[$i];
+            if step > 0. {
+                let c = start_c + (guard_eps - w0[$i]) * inv_step_w_x[$i];
+                if c > lower {
+                    lower = c;
+                }
+                let c = start_c + (-guard_eps - w0[$i]) * inv_step_w_x[$i];
+                if c > lower_outer {
+                    lower_outer = c;
+                }
+            } else if step < 0. {
+                let c = start_c + (guard_eps - w0[$i]) * inv_step_w_x[$i];
+                if c < upper {
+                    upper = c;
+                }
+                let c = start_c + (-guard_eps - w0[$i]) * inv_step_w_x[$i];
+                if c < upper_outer {
+                    upper_outer = c;
+                }
+            } else if w0[$i] <= -guard_eps {
+                return (x_start, x_start, x_start, x_start);
+            }
+        }};
     }
+    cross!(0);
+    cross!(1);
+    cross!(2);
     let ceil_to_end = |value: f64| -> u32 {
         if value.is_nan() || value <= 0. {
             0
