@@ -49,7 +49,9 @@ mod target;
 #[cfg(feature = "std")]
 pub(crate) use pool::WorkerPool;
 
-pub(crate) use kernel::{FlatCtx, WorldCtx, flat_block_for, pick_lanes, world_block_for};
+pub(crate) use kernel::{
+    FlatCtx, WorldCtx, flat_block_for, flat_block_tail_for, pick_lanes, world_block_for,
+};
 pub(crate) use plan::{
     BlendMode, Build, SlimTri, SlimWorldTri, WorldTriRaw, eval_world_pixel, normalize_world,
 };

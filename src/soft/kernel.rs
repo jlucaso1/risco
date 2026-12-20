@@ -211,6 +211,36 @@ pub(crate) fn flat_kernel<const L: usize>(dst: &mut [u8], ctx: &FlatCtx) -> u32 
     0
 }
 
+/// Flat kernel over a tail block: lanes below `keep_below` take
+/// the blended value, the rest keep the loaded destination. The
+/// caller draws any fringe pixels inside the block first, so the
+/// loaded destination already carries them. `dst` holds exactly
+/// `L` pixels and the caller proves the block lies inside the
+/// row. Returns zero, as [`flat_kernel`].
+#[inline(always)]
+pub(crate) fn flat_kernel_tail<const L: usize>(
+    dst: &mut [u8],
+    ctx: &FlatCtx,
+    keep_below: u32,
+) -> u32 {
+    let lanes = Simd::<i32, L>::from_array(core::array::from_fn(|i| i as i32));
+    let src = core::array::from_fn(|c| Simd::splat(ctx.acc[c]) + Simd::splat(ctx.step[c]) * lanes);
+    let (packed, _fallback, packed_dst) = match ctx.blend {
+        BlendMode::Opaque => blend_core::<L, true, true, false>(dst, src, Simd::splat(1 << 24)),
+        BlendMode::ConstAlpha => {
+            blend_core::<L, true, false, false>(dst, src, Simd::splat(ctx.const_alpha_q))
+        }
+        BlendMode::General => blend_core::<L, false, false, true>(
+            dst,
+            src,
+            Simd::splat(ctx.alpha_acc) + Simd::splat(ctx.alpha_step) * lanes,
+        ),
+    };
+    let keep: Mask<i32, L> = Mask::from_array(core::array::from_fn(|i| (i as u32) < keep_below));
+    store_packed(dst, keep.select(packed, packed_dst));
+    0
+}
+
 /// World perspective kernel over one full lane block. Depth tests
 /// LESS strictly against the stored f32 depth and writes only
 /// passing lanes. The full-width store carries the loaded values
@@ -431,6 +461,71 @@ pub(crate) fn flat_block_w8(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
         return unsafe { flat_kernel_avx2(dst, ctx) };
     }
     flat_kernel::<8>(dst, ctx)
+}
+
+#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+unsafe fn flat_kernel_tail_avx2(dst: &mut [u8], ctx: &FlatCtx, keep_below: u32) -> u32 {
+    flat_kernel_tail::<8>(dst, ctx, keep_below)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(feature = "std", target_feature = "avx512f")
+))]
+#[target_feature(enable = "avx512f")]
+unsafe fn flat_kernel_tail_avx512(dst: &mut [u8], ctx: &FlatCtx, keep_below: u32) -> u32 {
+    flat_kernel_tail::<16>(dst, ctx, keep_below)
+}
+
+/// Width-selected masked flat tail block. The const comparisons
+/// fold away in each generic instantiation.
+#[inline(always)]
+pub(crate) fn flat_block_tail_for<const L: usize>(
+    dst: &mut [u8],
+    ctx: &FlatCtx,
+    keep_below: u32,
+) -> u32 {
+    if L >= 16 {
+        flat_block_tail_w16(dst, ctx, keep_below)
+    } else if L >= 8 {
+        flat_block_tail_w8(dst, ctx, keep_below)
+    } else {
+        flat_kernel_tail::<4>(dst, ctx, keep_below)
+    }
+}
+
+pub(crate) fn flat_block_tail_w8(dst: &mut [u8], ctx: &FlatCtx, keep_below: u32) -> u32 {
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    if detected_features() & 1 != 0 {
+        // SAFETY: the cached AVX2 bit above just passed on this process.
+        return unsafe { flat_kernel_tail_avx2(dst, ctx, keep_below) };
+    }
+    #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
+    {
+        // SAFETY: the compiler enabled AVX2 for this target, so the
+        // instructions in the AVX2 instantiation are valid here.
+        return unsafe { flat_kernel_tail_avx2(dst, ctx, keep_below) };
+    }
+    flat_kernel_tail::<8>(dst, ctx, keep_below)
+}
+
+pub(crate) fn flat_block_tail_w16(dst: &mut [u8], ctx: &FlatCtx, keep_below: u32) -> u32 {
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    if detected_features() & 2 != 0 {
+        // SAFETY: the cached AVX-512F bit above just passed on this process.
+        return unsafe { flat_kernel_tail_avx512(dst, ctx, keep_below) };
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(feature = "std"),
+        target_feature = "avx512f"
+    ))]
+    {
+        // SAFETY: the compiler enabled AVX-512F for this target.
+        return unsafe { flat_kernel_tail_avx512(dst, ctx, keep_below) };
+    }
+    flat_kernel_tail::<16>(dst, ctx, keep_below)
 }
 
 pub(crate) fn flat_block_w16(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
