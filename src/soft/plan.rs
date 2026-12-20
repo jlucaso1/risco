@@ -486,12 +486,16 @@ impl SlimWorldTri {
         let cw =
             core::array::from_fn(|i| core::array::from_fn(|c| raw.colors[i][c] * raw.inv_w[i]));
         let zw = raw.depth;
+        // One reciprocal feeds every gradient: the rounding
+        // difference against per-term division is about 1e-16
+        // relative, far inside the color bound and the depth tie
+        // band the kernel already absorbs.
+        let inv_area = 1. / area;
         let gradient =
-            |values: [f64; 3]| (0..3).map(|i| values[i] * step_w_x[i] / area).sum::<f64>();
+            |values: [f64; 3]| (0..3).map(|i| values[i] * step_w_x[i]).sum::<f64>() * inv_area;
         let step_iw_x = gradient(raw.inv_w);
         let step_zw_x = gradient(zw);
-        let step_cw_x =
-            core::array::from_fn(|c| (0..3).map(|i| cw[i][c] * step_w_x[i] / area).sum::<f64>());
+        let step_cw_x = core::array::from_fn(|c| gradient(core::array::from_fn(|i| cw[i][c])));
         let iw_max = raw.inv_w.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let iw_min = raw.inv_w.iter().copied().fold(f64::INFINITY, f64::min);
         // Perspective color steps lose precision when inverse-w

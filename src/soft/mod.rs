@@ -52,12 +52,15 @@ pub(crate) use pool::WorkerPool;
 
 pub(crate) use kernel::{
     FlatCtx, WorldCtx, flat_block_for, flat_block_tail_for, flat_row_opaque_for,
-    flat_tail_opaque_for, pick_lanes, world_block_for,
+    flat_tail_opaque_for, pick_lanes, world_block_for, world_block_tail_for,
 };
 pub(crate) use plan::{
     BlendMode, Build, SlimTri, SlimWorldTri, WorldTriRaw, eval_world_pixel, normalize_world,
 };
-pub(crate) use target::ensure_depth_buffer;
+pub(crate) use target::{
+    FLAT_DISPATCH_MIN_WORK, WORLD_DISPATCH_MIN_TRIS, WORLD_DISPATCH_MIN_WORK, ensure_depth_buffer,
+    flat_work_estimate, world_work_estimate,
+};
 
 /// A stamp for cached world plans. Holds the exact f32 bits of the
 /// projection inputs so a changed camera or view rebuilds. Fixed
@@ -112,6 +115,13 @@ pub(crate) enum CacheKind {
     World {
         stamp: ProjStamp,
         plans: Vec<Option<WorldEntry>>,
+        /// Row-band index over `plans`, built once beside the
+        /// stream under `std`: band offsets and the entry indices
+        /// in each band, in batch order. Empty when banding was
+        /// unavailable, and strip runners fall back to scanning
+        /// every entry per chunk then.
+        bands: Vec<u32>,
+        band_entries: Vec<u32>,
     },
 }
 
@@ -171,25 +181,17 @@ impl Projection {
     }
 }
 
-/// Project one vertex. Returns `None` when the vertex sits behind
-/// the camera plane (`w <= 0`), when any clip component is not
-/// finite, or when the target has a zero dimension. The caller
-/// pairs the result with the vertex color.
-pub(crate) fn project_vertex(
-    projection: &Projection,
-    width: u32,
-    height: u32,
-    position: [f32; 3],
-) -> Option<Projected> {
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let matrix = match projection {
+/// Composed projection matrix for one draw. Composing it once per
+/// batch instead of once per vertex keeps the per-vertex transform
+/// to the matrix multiply alone; the matrix bits are identical
+/// either way because the composition is a pure function of the
+/// projection and the target size.
+pub(crate) fn projection_matrix(projection: &Projection, width: u32, height: u32) -> [[f32; 4]; 4] {
+    match projection {
         Projection::Camera(camera) => crate::perspective_matrix(width, height, *camera),
         #[cfg(feature = "mesh3d")]
         Projection::View(view) => crate::projected_matrix(width, height, view),
-    };
-    project_with_matrix(&matrix, width, height, position)
+    }
 }
 
 /// Project one vertex through a composed matrix. The matrix
