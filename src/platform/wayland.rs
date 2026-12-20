@@ -2256,7 +2256,8 @@ impl Connection {
                 // Finish the previously retired pool first. Its
                 // replacement committed frames ago, so its
                 // releases are no longer gated on a future commit.
-                if let Some(previous) = self.cpu_retired.borrow_mut().take() {
+                let previous = self.cpu_retired.borrow_mut().take();
+                if let Some(previous) = previous {
                     if let Err(error) = self.wait_retired_releases() {
                         // Restore both owners so their raw
                         // resources stay tracked for a later
