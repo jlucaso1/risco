@@ -6,7 +6,7 @@ metadata=$("$cargo" metadata --locked --no-deps --format-version 1)
 # cargo metadata resolves the real target directory, so a custom
 # CARGO_TARGET_DIR moves every build output with the build. Both
 # the Windows and the Linux branches below read binaries from it.
-target_dir=$(jq -er '.target_directory' <<<"$metadata")
+target_dir=$(jq -er '.target_directory' <<<"$metadata" | tr -d '\r')
 ./tools/features-test.sh
 ./tools/unsafe-count.sh
 
