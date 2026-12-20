@@ -86,6 +86,9 @@ impl Offscreen {
             scratch: core::cell::UnsafeCell::new(crate::soft::ScratchPlans {
                 world: Vec::new(),
                 flat: Vec::new(),
+                world_bands: Vec::new(),
+                world_band_entries: Vec::new(),
+                band_cursors: Vec::new(),
             }),
             #[cfg(all(feature = "soft", feature = "std"))]
             pool: None,
@@ -471,6 +474,9 @@ impl<'a> SurfaceMut<'a> {
             scratch: core::cell::UnsafeCell::new(crate::soft::ScratchPlans {
                 world: Vec::new(),
                 flat: Vec::new(),
+                world_bands: Vec::new(),
+                world_band_entries: Vec::new(),
+                band_cursors: Vec::new(),
             }),
             #[cfg(all(feature = "soft", feature = "std"))]
             pool: None,

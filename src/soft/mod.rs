@@ -118,6 +118,13 @@ pub(crate) enum CacheKind {
 pub(crate) struct ScratchPlans {
     pub(crate) world: Vec<Option<WorldEntry>>,
     pub(crate) flat: Vec<Option<FlatEntry>>,
+    /// Row-band index over `world`: band offsets (one entry per
+    /// band plus a final total) and the entry indices in each
+    /// band, in batch order. Strip runners visit only the
+    /// bands their chunk overlaps.
+    pub(crate) world_bands: Vec<u32>,
+    pub(crate) world_band_entries: Vec<u32>,
+    pub(crate) band_cursors: Vec<u32>,
 }
 
 /// One projected vertex: screen position in pixels, inverse clip

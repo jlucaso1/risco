@@ -180,6 +180,14 @@ impl StripCtx<'_> {
         }
     }
 
+    fn scratch_world_bands(&self) -> (&[u32], &[u32]) {
+        // SAFETY: Same contract as `scratch_world`.
+        unsafe {
+            let scratch = &*(*self.scratch).get();
+            (&scratch.world_bands, &scratch.world_band_entries)
+        }
+    }
+
     fn scratch_world(&self) -> &[Option<super::WorldEntry>] {
         // SAFETY: Same contract as `cache_ref`. The calling
         // thread fills the scratch before dispatch and the pool
@@ -381,6 +389,28 @@ fn world_entry_for(
     }
 }
 
+/// Rows spanned by one entry band index. World scratch
+/// entries bucket into bands of this many rows so strip
+/// runners visit only entries overlapping their chunk
+/// instead of rescanning the whole batch per chunk.
+#[cfg(feature = "std")]
+const BAND_ROWS: u32 = 16;
+
+/// Row range an entry can draw into, as a superset of the
+/// rows its rasterizer touches. `None` draws nothing.
+#[cfg(feature = "std")]
+fn world_entry_rows(entry: &super::WorldEntry, height: u32) -> Option<(u32, u32)> {
+    match entry {
+        super::WorldEntry::Plan(plan) => Some((plan.y_start(), plan.y_end())),
+        super::WorldEntry::Scalar(raw) => {
+            let ys = [raw.screen[0][1], raw.screen[1][1], raw.screen[2][1]];
+            let y0 = clamp_floor_u32(ys.iter().copied().fold(f64::INFINITY, f64::min), height);
+            let y1 = clamp_ceil_u32(ys.iter().copied().fold(f64::NEG_INFINITY, f64::max), height);
+            Some((y0, y1))
+        }
+    }
+}
+
 #[cfg(feature = "std")]
 fn strip_run_build_world(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
     let _ = id;
@@ -471,13 +501,38 @@ fn strip_run_scratch_world(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, i
     if !matches!(ctx.job, StripJob::ScratchWorld) {
         return;
     }
-    let mut sub = ctx.subtarget(top, bottom);
-    for &entry in ctx.scratch_world() {
-        if let Some(entry) = entry {
-            sub.draw_world_entry(entry);
+    let entries = ctx.scratch_world();
+    let (offsets, band_entries) = ctx.scratch_world_bands();
+    if offsets.is_empty() {
+        let mut sub = ctx.subtarget(top, bottom);
+        for &entry in entries {
+            if let Some(entry) = entry {
+                sub.draw_world_entry(entry);
+            }
         }
+        ctx.finish(id, top, bottom, &sub);
+        return;
     }
-    ctx.finish(id, top, bottom, &sub);
+    // Visit only the bands this chunk overlaps, with the
+    // subtarget clamped to each band so an entry spanning two
+    // bands draws each row exactly once. Band lists preserve
+    // batch order, so per-pixel order matches serial.
+    let first_band = (top / BAND_ROWS) as usize;
+    let last_band = (bottom.div_ceil(BAND_ROWS) as usize).min(offsets.len() - 1);
+    for band in first_band..last_band {
+        let band_top = top.max(band as u32 * BAND_ROWS);
+        let band_bottom = bottom.min((band as u32 + 1) * BAND_ROWS);
+        if band_top >= band_bottom {
+            continue;
+        }
+        let mut sub = ctx.subtarget(band_top, band_bottom);
+        for &index in &band_entries[offsets[band] as usize..offsets[band + 1] as usize] {
+            if let Some(entry) = entries[index as usize] {
+                sub.draw_world_entry(entry);
+            }
+        }
+        ctx.finish(id, band_top, band_bottom, &sub);
+    }
 }
 
 #[cfg(feature = "std")]
@@ -706,6 +761,69 @@ impl Target<'_> {
         true
     }
 
+    /// Bucket the built world entries into row bands on the
+    /// calling thread. Entry order inside each band is batch
+    /// order, so per-pixel blend and depth order matches the
+    /// serial draw exactly. Returns false on capacity failure.
+    #[cfg(feature = "std")]
+    fn band_scratch_world(&mut self) -> bool {
+        let height = self.height;
+        let bands = height.div_ceil(BAND_ROWS) as usize;
+        // SAFETY: Only the calling thread touches the scratch
+        // here; no strip job runs while it buckets.
+        let scratch = unsafe { &mut *self.scratch.get() };
+        scratch.world_bands.clear();
+        scratch.world_bands.resize(bands + 1, 0);
+        for entry in scratch.world.iter().flatten() {
+            if let Some((y0, y1)) = world_entry_rows(entry, height)
+                && y1 > y0
+            {
+                let first = (y0 / BAND_ROWS) as usize;
+                let last = ((y1 - 1) / BAND_ROWS) as usize;
+                for band in first..=last {
+                    scratch.world_bands[band + 1] += 1;
+                }
+            }
+        }
+        for i in 1..=bands {
+            scratch.world_bands[i] += scratch.world_bands[i - 1];
+        }
+        let total = scratch.world_bands[bands] as usize;
+        if reserve_exact(&mut scratch.world_band_entries, total).is_err()
+            || reserve_exact(&mut scratch.band_cursors, bands).is_err()
+        {
+            return false;
+        }
+        scratch.world_band_entries.clear();
+        scratch.world_band_entries.resize(total, 0);
+        scratch.band_cursors.clear();
+        scratch
+            .band_cursors
+            .extend_from_slice(&scratch.world_bands[..bands]);
+        for (index, entry) in scratch.world.iter().enumerate() {
+            let Some(entry) = entry else {
+                continue;
+            };
+            let Some((y0, y1)) = world_entry_rows(entry, height) else {
+                continue;
+            };
+            if y1 <= y0 {
+                continue;
+            }
+            let Ok(index_u32) = u32::try_from(index) else {
+                return false;
+            };
+            let first = (y0 / BAND_ROWS) as usize;
+            let last = ((y1 - 1) / BAND_ROWS) as usize;
+            for band in first..=last {
+                let cursor = &mut scratch.band_cursors[band];
+                scratch.world_band_entries[*cursor as usize] = index_u32;
+                *cursor += 1;
+            }
+        }
+        true
+    }
+
     /// Project and plan one dynamic world batch into the scratch
     /// in parallel triangle ranges. Returns false when capacity
     /// cannot be reserved, leaving the per-strip batch job as
@@ -721,7 +839,7 @@ impl Target<'_> {
             strip_run_build_world,
             total as u32,
         );
-        true
+        self.band_scratch_world()
     }
 
     /// Project and plan one indexed draw into the scratch in
@@ -756,7 +874,7 @@ impl Target<'_> {
             strip_run_build_indexed,
             total as u32,
         );
-        true
+        self.band_scratch_world()
     }
 
     /// Plan one dynamic flat batch into the scratch in parallel
