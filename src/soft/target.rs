@@ -1103,6 +1103,7 @@ impl Target<'_> {
     /// and shares its at-most-one-step color contract.
     #[cfg(feature = "soft")]
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn soft_fringe(
         &mut self,
         tri: &[Node; 3],
@@ -1878,6 +1879,7 @@ impl Target<'_> {
     /// stored bytes and depth match the reference exactly.
     #[cfg(feature = "soft")]
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn world_fringe(
         &mut self,
         plan: &super::SlimWorldTri,
@@ -2152,6 +2154,7 @@ impl Target<'_> {
     /// blend. Used for fringe pixels and depth-partial blocks
     /// in the span path.
     #[cfg(feature = "soft")]
+    #[inline(always)]
     fn backdrop_pixel(
         &mut self,
         nodes: &[Node; 3],
