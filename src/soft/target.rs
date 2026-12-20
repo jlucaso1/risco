@@ -32,6 +32,65 @@ fn blend_src_over(pixel: &mut [u8; 4], src: [f64; 4]) {
     pixel[3] = (blended * 255. + 0.5) as u8;
 }
 
+/// Round to the nearest integer with the libm `round` result,
+/// without the call. Callers feed it resync values bounded by
+/// the plan guards (a convex color combination scaled to Q16,
+/// well inside the range where adding a half is exact), so the
+/// shift-and-truncate form matches `round` exactly there.
+fn round_i32(value: f64) -> i32 {
+    if value >= 0. {
+        (value + 0.5) as i32
+    } else {
+        (value - 0.5) as i32
+    }
+}
+
+/// One-pixel form of the kernel blend (`blend_core` at lane
+/// width one), with the same integer operations in the same
+/// order, so fringe bytes match the block kernel exactly. The
+/// generic lane machinery costs more per pixel than the blend
+/// itself at this width.
+fn blend_one(
+    pixel: &mut [u8],
+    src: [i32; 3],
+    alpha_q: i32,
+    blend: super::BlendMode,
+    const_alpha_q: i32,
+) {
+    let alpha_in = match blend {
+        super::BlendMode::Opaque => 1 << 24,
+        super::BlendMode::ConstAlpha => const_alpha_q,
+        super::BlendMode::General => alpha_q,
+    };
+    let alpha = alpha_in.clamp(0, 1 << 24);
+    let rest = ((1 << 24) - alpha) as u32;
+    let opaque = blend == super::BlendMode::Opaque;
+    for c in 0..3 {
+        let source = if blend == super::BlendMode::General {
+            ((i64::from(src[c]) * i64::from(alpha)) >> 24) as i32
+        } else {
+            src[c]
+        };
+        let mut value = if opaque {
+            source
+        } else {
+            source + (((u32::from(pixel[c]) * rest) >> 8) as i32)
+        };
+        if !opaque {
+            value = value.clamp(0, 255 << 16);
+        }
+        pixel[c] = ((value + 32768) >> 16) as u8;
+    }
+    if opaque {
+        pixel[3] = 255;
+    } else {
+        let mut value =
+            (((alpha as u32) * 255) >> 8) as i32 + (((u32::from(pixel[3]) * rest) >> 8) as i32);
+        value = value.clamp(0, 255 << 16);
+        pixel[3] = ((value + 32768) >> 16) as u8;
+    }
+}
+
 /// Retained plan cache capacity in entries. Compositions draw a
 /// handful of retained batches per frame in practice. Four entries
 /// keep alternating batches resident; more than that falls back to
@@ -1096,7 +1155,7 @@ impl Target<'_> {
             let mut acc = [0i32; 3];
             let mut alpha_acc = 0i32;
             for x in outer_first..first {
-                self.soft_fringe(
+                self.soft_fringe::<false>(
                     tri,
                     &top_left,
                     area,
@@ -1110,6 +1169,10 @@ impl Target<'_> {
                     &mut resync_x,
                     row_w0,
                     plan.x_start(),
+                    step_q,
+                    alpha_step_q,
+                    blend,
+                    const_alpha_q,
                 );
             }
             let mut x = first;
@@ -1119,9 +1182,9 @@ impl Target<'_> {
                     let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
                     let src = src_from_weights(w_at, area, [&tri[0], &tri[1], &tri[2]]);
                     for c in 0..3 {
-                        acc[c] = (src[c] * premultiply * 255. * 65_536.).round() as i32;
+                        acc[c] = round_i32(src[c] * premultiply * 255. * 65_536.);
                     }
-                    alpha_acc = (src[3] * 16_777_216.).round() as i32;
+                    alpha_acc = round_i32(src[3] * 16_777_216.);
                     resync_x = i64::from(x);
                 }
                 if last - x < L as u32 {
@@ -1150,8 +1213,11 @@ impl Target<'_> {
                 super::flat_block_for::<L>(&mut self.pixels[base..base + L * 4], &ctx);
                 x += L as u32;
             }
-            for lane_x in x..outer_last {
-                self.soft_fringe(
+            // Tail pixels inside the proven interior span skip
+            // the coverage retest; only the band past `last`
+            // still needs it.
+            for lane_x in x..last {
+                self.soft_fringe::<true>(
                     tri,
                     &top_left,
                     area,
@@ -1165,6 +1231,31 @@ impl Target<'_> {
                     &mut resync_x,
                     row_w0,
                     plan.x_start(),
+                    step_q,
+                    alpha_step_q,
+                    blend,
+                    const_alpha_q,
+                );
+            }
+            for lane_x in last..outer_last {
+                self.soft_fringe::<false>(
+                    tri,
+                    &top_left,
+                    area,
+                    plan,
+                    premultiply,
+                    py,
+                    y,
+                    lane_x,
+                    &mut acc,
+                    &mut alpha_acc,
+                    &mut resync_x,
+                    row_w0,
+                    plan.x_start(),
+                    step_q,
+                    alpha_step_q,
+                    blend,
+                    const_alpha_q,
                 );
             }
         }
@@ -1173,11 +1264,15 @@ impl Target<'_> {
     /// One fringe or tail pixel on the fixed-point accumulator
     /// path. Coverage still comes from the exact f64 edge
     /// functions. The blend mirrors the kernel in scalar form
-    /// and shares its at-most-one-step color contract.
+    /// and shares its at-most-one-step color contract. With
+    /// `PROVEN` the pixel sits inside the proven interior span,
+    /// so the coverage retest is skipped. Plan scalars arrive
+    /// hoisted from the row loop instead of being re-derived
+    /// per pixel.
     #[cfg(feature = "soft")]
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    fn soft_fringe(
+    fn soft_fringe<const PROVEN: bool>(
         &mut self,
         tri: &[Node; 3],
         top_left: &[bool; 3],
@@ -1192,19 +1287,25 @@ impl Target<'_> {
         resync_x: &mut i64,
         row_w0: [f64; 3],
         x_start: u32,
+        step_q: [i32; 4],
+        alpha_step_q: i32,
+        blend: super::BlendMode,
+        const_alpha_q: i32,
     ) {
-        let px = f64::from(x) + 0.5;
-        match stepped_coverage(
-            plan.step_w_x(),
-            row_w0,
-            f64::from(x - x_start),
-            plan.guard_eps(),
-        ) {
-            Some(true) => {}
-            Some(false) => return,
-            None => {
-                if covered_weights(&tri[0], &tri[1], &tri[2], top_left, px, py).is_none() {
-                    return;
+        if !PROVEN {
+            let px = f64::from(x) + 0.5;
+            match stepped_coverage(
+                plan.step_w_x(),
+                row_w0,
+                f64::from(x - x_start),
+                plan.guard_eps(),
+            ) {
+                Some(true) => {}
+                Some(false) => return,
+                None => {
+                    if covered_weights(&tri[0], &tri[1], &tri[2], top_left, px, py).is_none() {
+                        return;
+                    }
                 }
             }
         }
@@ -1213,33 +1314,31 @@ impl Target<'_> {
             let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
             let src = src_from_weights(w_at, area, [&tri[0], &tri[1], &tri[2]]);
             for c in 0..3 {
-                acc[c] = (src[c] * premultiply * 255. * 65_536.).round() as i32;
+                acc[c] = round_i32(src[c] * premultiply * 255. * 65_536.);
             }
-            *alpha_acc = (src[3] * 16_777_216.).round() as i32;
+            *alpha_acc = round_i32(src[3] * 16_777_216.);
             *resync_x = i64::from(x);
         }
         let dx = i64::from(x) - *resync_x;
         let mut src = [0i32; 3];
         for c in 0..3 {
-            let value = i64::from(acc[c]) + i64::from(plan.step_q()[c]) * dx;
-            src[c] = if plan.blend() == super::BlendMode::Opaque {
+            let value = i64::from(acc[c]) + i64::from(step_q[c]) * dx;
+            src[c] = if blend == super::BlendMode::Opaque {
                 value.clamp(0, 255 << 16) as i32
             } else {
                 value.clamp(-(255 << 16), 2 * (255 << 16)) as i32
             };
         }
-        let alpha_value = i64::from(*alpha_acc) + i64::from(plan.alpha_step_q()) * dx;
+        let alpha_value = i64::from(*alpha_acc) + i64::from(alpha_step_q) * dx;
         let alpha_block = alpha_value.clamp(0, 1 << 24) as i32;
         let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
-        let ctx1 = super::FlatCtx {
-            acc: [src[0], src[1], src[2], 0],
-            step: [0; 4],
-            alpha_acc: alpha_block,
-            alpha_step: 0,
-            blend: plan.blend(),
-            const_alpha_q: plan.const_alpha_q(),
-        };
-        super::kernel::flat_kernel::<1>(&mut self.pixels[index..index + 4], &ctx1);
+        blend_one(
+            &mut self.pixels[index..index + 4],
+            src,
+            alpha_block,
+            blend,
+            const_alpha_q,
+        );
     }
 
     /// Retained flat stream. A cache hit replays the saved plans.
@@ -1961,7 +2060,7 @@ impl Target<'_> {
             let mut acc_zw = 0f64;
             let mut acc_cw = [0f32; 4];
             for x in outer_first..first {
-                self.world_fringe(
+                self.world_fringe::<false>(
                     plan,
                     py,
                     y,
@@ -2035,8 +2134,32 @@ impl Target<'_> {
                 }
                 x += L as u32;
             }
-            for lane_x in x..outer_last {
-                self.world_fringe(
+            // Tail pixels inside the proven interior span skip
+            // the coverage retest; depth ties still fall back.
+            for lane_x in x..last {
+                self.world_fringe::<true>(
+                    plan,
+                    py,
+                    y,
+                    lane_x,
+                    step_iw,
+                    step_zw,
+                    step_cw,
+                    &mut acc_iw,
+                    &mut acc_zw,
+                    &mut acc_cw,
+                    &mut resync_x,
+                    row_w0,
+                    plan.x_start(),
+                    raw,
+                    top_left,
+                    area,
+                    blend,
+                    const_alpha_q,
+                );
+            }
+            for lane_x in last..outer_last {
+                self.world_fringe::<false>(
                     plan,
                     py,
                     y,
@@ -2072,11 +2195,14 @@ impl Target<'_> {
     /// One world fringe or tail pixel on the f32 accumulator path
     /// with the integer blend. Coverage, depth ties and color
     /// guard-band lanes go back to the scalar f64 pixel, so the
-    /// stored bytes and depth match the reference exactly.
+    /// stored bytes and depth match the reference exactly. With
+    /// `PROVEN` the pixel sits inside the proven interior span,
+    /// so the coverage retest is skipped; depth ties still take
+    /// the scalar pixel.
     #[cfg(feature = "soft")]
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    fn world_fringe(
+    fn world_fringe<const PROVEN: bool>(
         &mut self,
         plan: &super::SlimWorldTri,
         py: f64,
@@ -2097,18 +2223,20 @@ impl Target<'_> {
         blend: super::BlendMode,
         const_alpha_q: i32,
     ) {
-        let px = f64::from(x) + 0.5;
-        match stepped_coverage(
-            plan.step_w_x(),
-            row_w0,
-            f64::from(x - x_start),
-            plan.guard_eps(),
-        ) {
-            Some(true) => {}
-            Some(false) => return,
-            None => {
-                if !Self::world_covered(plan, px, py) {
-                    return;
+        if !PROVEN {
+            let px = f64::from(x) + 0.5;
+            match stepped_coverage(
+                plan.step_w_x(),
+                row_w0,
+                f64::from(x - x_start),
+                plan.guard_eps(),
+            ) {
+                Some(true) => {}
+                Some(false) => return,
+                None => {
+                    if !Self::world_covered(plan, px, py) {
+                        return;
+                    }
                 }
             }
         }
@@ -2161,15 +2289,13 @@ impl Target<'_> {
         let alpha01 = ((acc_cw[3] + step_cw[3] * dx) * inv_iw).clamp(0., 1.);
         let alpha_q = (alpha01 * 16_777_216. + 0.5) as i32;
         let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
-        let ctx1 = super::FlatCtx {
-            acc: [src[0], src[1], src[2], 0],
-            step: [0; 4],
-            alpha_acc: alpha_q,
-            alpha_step: 0,
+        blend_one(
+            &mut self.pixels[index..index + 4],
+            src,
+            alpha_q,
             blend,
             const_alpha_q,
-        };
-        super::kernel::flat_kernel::<1>(&mut self.pixels[index..index + 4], &ctx1);
+        );
         self.depth[depth_index] = depth;
         if depth < self.depth_min {
             self.depth_min = depth;
@@ -2442,9 +2568,9 @@ impl Target<'_> {
                     let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
                     let src = src_from_weights(w_at, plan_area, [&tri[0], &tri[1], &tri[2]]);
                     for c in 0..3 {
-                        acc[c] = (src[c] * premultiply * 255. * 65_536.).round() as i32;
+                        acc[c] = round_i32(src[c] * premultiply * 255. * 65_536.);
                     }
-                    alpha_acc = (src[3] * 16_777_216.).round() as i32;
+                    alpha_acc = round_i32(src[3] * 16_777_216.);
                     resync_x = i64::from(x);
                 }
                 if last - x < L as u32 {
@@ -2551,17 +2677,23 @@ fn stepped_coverage(
     dxw: f64,
     guard_eps: f64,
 ) -> Option<bool> {
-    let mut borderline = false;
-    for i in 0..3 {
-        let w = row_w0[i] + step_w_x[i] * dxw;
-        if w < -guard_eps {
-            return Some(false);
-        }
-        if w <= guard_eps {
-            borderline = true;
-        }
+    let w0v = row_w0[0] + step_w_x[0] * dxw;
+    if w0v < -guard_eps {
+        return Some(false);
     }
-    if borderline { None } else { Some(true) }
+    let w1v = row_w0[1] + step_w_x[1] * dxw;
+    if w1v < -guard_eps {
+        return Some(false);
+    }
+    let w2v = row_w0[2] + step_w_x[2] * dxw;
+    if w2v < -guard_eps {
+        return Some(false);
+    }
+    if w0v <= guard_eps || w1v <= guard_eps || w2v <= guard_eps {
+        None
+    } else {
+        Some(true)
+    }
 }
 
 /// Proven interior span of one row for the soft kernels. The
