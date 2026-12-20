@@ -28,7 +28,9 @@ pub struct Offscreen {
     #[cfg(feature = "soft")]
     depth: Vec<f32>,
     #[cfg(feature = "soft")]
-    cache: Vec<crate::soft::PlanCache>,
+    cache: core::cell::UnsafeCell<Vec<crate::soft::PlanCache>>,
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pool: Option<crate::soft::WorkerPool>,
 }
 
 fn checked_bytes(width: u32, height: u32) -> DrawResult<usize> {
@@ -77,8 +79,51 @@ impl Offscreen {
             #[cfg(feature = "soft")]
             depth: Vec::new(),
             #[cfg(feature = "soft")]
-            cache: Vec::new(),
+            cache: core::cell::UnsafeCell::new(Vec::new()),
+            #[cfg(all(feature = "soft", feature = "std"))]
+            pool: None,
         })
+    }
+
+    /// Create a target that draws batches across `threads` raster
+    /// strips. Requires the `soft` and `std` features. Thread
+    /// counts of 0 or 1 keep the single-thread path. Counts above
+    /// the pool ceiling clamp to it. The result bytes are identical
+    /// for every thread count. See [`Offscreen::set_threads`].
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pub fn with_threads(width: u32, height: u32, threads: usize) -> DrawResult<Self> {
+        let mut target = Self::new(width, height)?;
+        target.set_threads(threads);
+        Ok(target)
+    }
+
+    /// Set how many row strips later draws split across, counting
+    /// the calling thread. Requires the `soft` and `std` features.
+    /// `0` and `1` select the single-thread path and drop any
+    /// pool. Values above the pool ceiling clamp. Changing the
+    /// count spawns or drops worker threads once; steady draws on
+    /// an existing pool allocate nothing. Output bytes do not
+    /// depend on the count. Panics if the operating system refuses
+    /// to spawn a worker.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pub fn set_threads(&mut self, threads: usize) {
+        if threads <= 1 {
+            self.pool = None;
+        } else if self
+            .pool
+            .as_ref()
+            .is_none_or(|pool| pool.threads() != threads)
+        {
+            self.pool = Some(crate::soft::WorkerPool::new(threads));
+        }
+    }
+
+    /// Strip count later draws split across, counting the calling
+    /// thread. Always at least 1. Requires the `soft` and `std`
+    /// features.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pub fn threads(&self) -> usize {
+        self.pool.as_ref().map_or(1, |pool| pool.threads())
     }
 
     /// Image width in pixels.
@@ -160,7 +205,7 @@ impl Offscreen {
             // Cached plans carry bounds for the old size. Dropping
             // the Vec frees their storage instead of holding it
             // until the next build.
-            let _ = core::mem::take(&mut self.cache);
+            let _ = core::mem::take(self.cache.get_mut());
         }
         Ok(())
     }
@@ -176,11 +221,16 @@ impl Offscreen {
             #[cfg(feature = "soft")]
             depth: &mut self.depth,
             #[cfg(feature = "soft")]
-            cache: &mut self.cache,
+            cache: &self.cache,
+            #[cfg(all(feature = "soft", feature = "std"))]
+            pool: self.pool.as_ref(),
             #[cfg(feature = "soft")]
             simd_batch_ok: true,
             #[cfg(feature = "soft")]
             depth_min: 1.,
+            y_offset: 0,
+            strip_top: 0,
+            strip_bottom: self.height,
             #[cfg(all(test, feature = "soft"))]
             lanes_override: None,
             #[cfg(all(test, feature = "soft"))]
@@ -254,8 +304,37 @@ impl Offscreen {
     /// triangle with any vertex at or behind the camera plane draws
     /// nothing. See the README soft renderer section.
     pub fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
+        #[cfg(feature = "soft")]
+        if composition_needs_depth(scene) {
+            crate::soft::ensure_depth_buffer(&mut self.depth, self.width, self.height)?;
+        }
         self.target().draw_composition(scene)
     }
+}
+
+/// Whether any layer needs the depth buffer. Mirrors the layer
+/// scan in `Target::draw_composition` without validating, so the
+/// public wrappers size the buffer before lending a slice target.
+/// Validation still runs inside the draw and still precedes any
+/// pixel write.
+#[cfg(feature = "soft")]
+fn composition_needs_depth<const N: usize>(scene: &Composition<'_, N>) -> bool {
+    for layer in &scene.layers {
+        match layer {
+            Layer::Flat(_) | Layer::Backdrop(_) | Layer::Empty => {}
+            Layer::World(batch) if !batch.vertices().is_empty() => return true,
+            #[cfg(feature = "mesh3d")]
+            Layer::WorldView(batch, _) if !batch.vertices().is_empty() => return true,
+            #[cfg(feature = "mesh3d")]
+            Layer::IndexedWorld(mesh, instances, _)
+                if !instances.is_empty() && !mesh.indices().is_empty() =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// A borrowed RGBA8 surface that draws flat batches on the CPU into
@@ -295,7 +374,9 @@ pub struct SurfaceMut<'a> {
     #[cfg(feature = "soft")]
     depth: Vec<f32>,
     #[cfg(feature = "soft")]
-    cache: Vec<crate::soft::PlanCache>,
+    cache: core::cell::UnsafeCell<Vec<crate::soft::PlanCache>>,
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pool: Option<crate::soft::WorkerPool>,
 }
 
 /// The borrowed destination both surfaces draw into. Construction
@@ -310,13 +391,18 @@ pub(crate) struct Target<'a> {
     pub(crate) height: u32,
     pub(crate) stride: usize,
     #[cfg(feature = "soft")]
-    pub(crate) depth: &'a mut Vec<f32>,
+    pub(crate) depth: &'a mut [f32],
     #[cfg(feature = "soft")]
-    pub(crate) cache: &'a mut Vec<crate::soft::PlanCache>,
+    pub(crate) cache: &'a core::cell::UnsafeCell<Vec<crate::soft::PlanCache>>,
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pub(crate) pool: Option<&'a crate::soft::WorkerPool>,
     #[cfg(feature = "soft")]
     pub(crate) simd_batch_ok: bool,
     #[cfg(feature = "soft")]
     pub(crate) depth_min: f32,
+    pub(crate) y_offset: u32,
+    pub(crate) strip_top: u32,
+    pub(crate) strip_bottom: u32,
     #[cfg(all(test, feature = "soft"))]
     pub(crate) lanes_override: Option<u8>,
     #[cfg(all(test, feature = "soft"))]
@@ -363,8 +449,54 @@ impl<'a> SurfaceMut<'a> {
             #[cfg(feature = "soft")]
             depth: Vec::new(),
             #[cfg(feature = "soft")]
-            cache: Vec::new(),
+            cache: core::cell::UnsafeCell::new(Vec::new()),
+            #[cfg(all(feature = "soft", feature = "std"))]
+            pool: None,
         })
+    }
+
+    /// Wrap caller memory as a drawing surface that draws batches
+    /// across `threads` raster strips. Requires the `soft` and
+    /// `std` features. Thread counts of 0 or 1 keep the
+    /// single-thread path. See [`Offscreen::set_threads`] for the
+    /// clamping and identity rules.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pub fn with_threads(
+        pixels: &'a mut [u8],
+        width: u32,
+        height: u32,
+        stride: usize,
+        threads: usize,
+    ) -> DrawResult<Self> {
+        let mut surface = Self::new(pixels, width, height, stride)?;
+        surface.set_threads(threads);
+        Ok(surface)
+    }
+
+    /// Set how many row strips later draws split across, counting
+    /// the calling thread. Requires the `soft` and `std` features.
+    /// `0` and `1` drop any pool. Output bytes do not depend on
+    /// the count. Panics if the operating system refuses to spawn
+    /// a worker.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pub fn set_threads(&mut self, threads: usize) {
+        if threads <= 1 {
+            self.pool = None;
+        } else if self
+            .pool
+            .as_ref()
+            .is_none_or(|pool| pool.threads() != threads)
+        {
+            self.pool = Some(crate::soft::WorkerPool::new(threads));
+        }
+    }
+
+    /// Strip count later draws split across, counting the calling
+    /// thread. Always at least 1. Requires the `soft` and `std`
+    /// features.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pub fn threads(&self) -> usize {
+        self.pool.as_ref().map_or(1, |pool| pool.threads())
     }
 
     fn target(&mut self) -> Target<'_> {
@@ -376,11 +508,16 @@ impl<'a> SurfaceMut<'a> {
             #[cfg(feature = "soft")]
             depth: &mut self.depth,
             #[cfg(feature = "soft")]
-            cache: &mut self.cache,
+            cache: &self.cache,
+            #[cfg(all(feature = "soft", feature = "std"))]
+            pool: self.pool.as_ref(),
             #[cfg(feature = "soft")]
             simd_batch_ok: true,
             #[cfg(feature = "soft")]
             depth_min: 1.,
+            y_offset: 0,
+            strip_top: 0,
+            strip_bottom: self.height,
             #[cfg(all(test, feature = "soft"))]
             lanes_override: None,
             #[cfg(all(test, feature = "soft"))]
@@ -430,15 +567,23 @@ impl<'a> SurfaceMut<'a> {
     /// With the `soft` feature, world layers draw with depth into a
     /// buffer this surface owns while it lives.
     pub fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
+        #[cfg(feature = "soft")]
+        if composition_needs_depth(scene) {
+            crate::soft::ensure_depth_buffer(&mut self.depth, self.width, self.height)?;
+        }
         self.target().draw_composition(scene)
     }
 }
 
 impl Target<'_> {
-    fn clear(&mut self, color: Color) {
+    pub(crate) fn clear(&mut self, color: Color) {
+        #[cfg(all(feature = "soft", feature = "std"))]
+        if self.dispatch_clear(color, false) {
+            return;
+        }
         let stored = premultiplied_bytes(color);
         let row_bytes = self.width as usize * 4;
-        if self.stride == row_bytes {
+        if self.stride == row_bytes && self.y_offset == 0 && self.strip_bottom == self.height {
             // Packed rows form one run; trailing bytes past the last
             // row stay untouched.
             let extent = row_bytes * self.height as usize;
@@ -473,11 +618,13 @@ impl Target<'_> {
         y_end: usize,
         stored: Color,
     ) {
+        let y_start = y_start.max(self.strip_top as usize);
+        let y_end = y_end.min(self.strip_bottom as usize);
         if x_start >= x_end || y_start >= y_end {
             return;
         }
         for row in y_start..y_end {
-            let start = row * self.stride + x_start * 4;
+            let start = (row - self.y_offset as usize) * self.stride + x_start * 4;
             let end = start + (x_end - x_start) * 4;
             self.pixels[start..end].as_chunks_mut::<4>().0.fill(stored);
         }
@@ -487,6 +634,10 @@ impl Target<'_> {
     // that places every fragment at the far plane. The const flag
     // keeps the flat path free of the extra check.
     pub(crate) fn draw_batch_z<const IGNORE_Z: bool>(&mut self, batch: &Batch) {
+        #[cfg(all(feature = "soft", feature = "std"))]
+        if self.dispatch_batch_z::<IGNORE_Z>(batch) {
+            return;
+        }
         #[cfg(feature = "soft")]
         {
             self.simd_batch_ok = true;
@@ -494,6 +645,10 @@ impl Target<'_> {
                 return;
             }
         }
+        self.draw_batch_z_loop::<IGNORE_Z>(batch);
+    }
+
+    pub(crate) fn draw_batch_z_loop<const IGNORE_Z: bool>(&mut self, batch: &Batch) {
         let triangles = batch.vertices().as_chunks::<3>().0;
         let mut index = 0;
         while index + 1 < triangles.len() {
@@ -518,8 +673,10 @@ impl Target<'_> {
                             }
                             0 => {}
                             _alpha => {
-                                for row in y_start..y_end {
-                                    let start = row as usize * self.stride + x_start as usize * 4;
+                                for row in y_start.max(self.strip_top)..y_end.min(self.strip_bottom)
+                                {
+                                    let start = (row - self.y_offset) as usize * self.stride
+                                        + x_start as usize * 4;
                                     let end = start + (x_end - x_start) as usize * 4;
                                     for pixel in self.pixels[start..end].as_chunks_mut::<4>().0 {
                                         blend_over_stored(pixel, color);
@@ -584,6 +741,11 @@ impl Target<'_> {
             return;
         }
         let (x_start, x_end, y_start, y_end, left, right, left_color, right_color, _) = gradient;
+        let y_start = y_start.max(self.strip_top);
+        let y_end = y_end.min(self.strip_bottom);
+        if y_start >= y_end {
+            return;
+        }
         let from: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(left_color[i]) / 255.));
         let to: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(right_color[i]) / 255.));
         let span = right - left;
@@ -599,7 +761,7 @@ impl Target<'_> {
             (to[1] - from[1]) * 255.,
             (to[2] - from[2]) * 255.,
         ];
-        let row_start = y_start as usize * self.stride + x_start as usize * 4;
+        let row_start = (y_start - self.y_offset) as usize * self.stride + x_start as usize * 4;
         let tris = [ordered_nodes(first), ordered_nodes(second)];
         let mut ambiguous = [0u32; 512];
         let mut saved = [[0u8; 4]; 512];
@@ -645,7 +807,8 @@ impl Target<'_> {
                 *pixel = color;
             }
             for row in y_start + 1..y_end {
-                let dst_base = row as usize * self.stride + block_start as usize * 4;
+                let dst_base =
+                    (row - self.y_offset) as usize * self.stride + block_start as usize * 4;
                 if ambiguous_count == 0 {
                     self.pixels
                         .copy_within(block_row_start..block_row_end, dst_base);
@@ -686,6 +849,8 @@ impl Target<'_> {
         second: &[Vertex; 3],
     ) {
         let (x_start, x_end, y_start, y_end, top, bottom, top_color, bottom_color, _) = gradient;
+        let y_start = y_start.max(self.strip_top);
+        let y_end = y_end.min(self.strip_bottom);
         let from: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(top_color[i]) / 255.));
         let to: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(bottom_color[i]) / 255.));
         let span = bottom - top;
@@ -737,7 +902,7 @@ impl Target<'_> {
         let py = f64::from(y) + 0.5;
         for (nodes, top_left, area) in tris {
             if let Some(w) = covered_weights(&nodes[0], &nodes[1], &nodes[2], top_left, px, py) {
-                let index = y as usize * self.stride + x as usize * 4;
+                let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
                 let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
                 blend_gradient_pixel(pixel, w, *area, [&nodes[0], &nodes[1], &nodes[2]]);
                 break;
@@ -767,6 +932,9 @@ impl Target<'_> {
 
     fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
         let layers = &scene.layers;
+        // The depth slice arrives sized by the public wrappers
+        // (or test helpers) through `ensure_depth_buffer` before
+        // this target exists.
         #[cfg(feature = "soft")]
         let mut depth_needed = false;
         for layer in layers {
@@ -834,14 +1002,20 @@ impl Target<'_> {
                 Layer::TexturedWorldView(..) => {}
             }
         }
-        #[cfg(feature = "soft")]
-        if depth_needed {
-            self.ensure_depth()?;
+        #[cfg(all(feature = "soft", feature = "std"))]
+        let cleared = depth_needed && self.dispatch_clear(scene.clear, true);
+        #[cfg(not(all(feature = "soft", feature = "std")))]
+        let cleared = false;
+        if !cleared {
+            self.clear(scene.clear);
+            #[cfg(feature = "soft")]
+            if depth_needed {
+                self.depth.fill(1.);
+                self.depth_min = 1.;
+            }
         }
-        self.clear(scene.clear);
-        #[cfg(feature = "soft")]
-        if depth_needed {
-            self.depth.fill(1.);
+        #[cfg(all(feature = "soft", feature = "std"))]
+        if cleared {
             self.depth_min = 1.;
         }
         for layer in layers {
@@ -1003,6 +1177,8 @@ impl Target<'_> {
         let x_end = clamp_ceil_u32(max_x, self.width);
         let y_start = clamp_floor_u32(min_y, self.height);
         let y_end = clamp_ceil_u32(max_y, self.height);
+        let y_start = y_start.max(self.strip_top);
+        let y_end = y_end.min(self.strip_bottom);
         if x_start >= x_end || y_start >= y_end {
             return;
         }
@@ -1104,7 +1280,7 @@ impl Target<'_> {
                 let Some(weights) = covered else {
                     continue;
                 };
-                let index = y as usize * self.stride + x as usize * 4;
+                let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
                 if let Some(color) = span.uniform {
                     self.pixels[index..index + 4].copy_from_slice(&color);
                     continue;
@@ -1163,8 +1339,8 @@ impl Target<'_> {
                 RowSpan::Span(start, end) => (start, end),
             };
             if let Some(color) = span.uniform {
-                let row_start = y as usize * self.stride + start as usize * 4;
-                let row_end = y as usize * self.stride + end as usize * 4;
+                let row_start = (y - self.y_offset) as usize * self.stride + start as usize * 4;
+                let row_end = (y - self.y_offset) as usize * self.stride + end as usize * 4;
                 self.pixels[row_start..row_end]
                     .as_chunks_mut::<4>()
                     .0
@@ -1173,7 +1349,7 @@ impl Target<'_> {
             }
             if let Some(fg) = span.uniform_color {
                 for x in start..end {
-                    let index = y as usize * self.stride + x as usize * 4;
+                    let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
                     self.blend_uniform_color_at(index, fg);
                 }
                 continue;
@@ -1181,7 +1357,7 @@ impl Target<'_> {
             for x in start..end {
                 let px = f64::from(x) + 0.5;
                 if let Some(weights) = covered_weights(v0, v1, v2, &span.top_left, px, py) {
-                    let index = y as usize * self.stride + x as usize * 4;
+                    let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
                     self.blend_gradient_at(index, weights, span.area, [v0, v1, v2]);
                 }
             }
@@ -1313,7 +1489,7 @@ impl Target<'_> {
             let (mut w, src) = direct_at(v0, v1, v2, px0, py, area);
             let mut src_q = to_q(src);
             let mut steps = 0u32;
-            let row_base = y as usize * self.stride;
+            let row_base = (y - self.y_offset) as usize * self.stride;
             for x in row_start..row_end {
                 if steps >= 128
                     || (!spanned
@@ -5351,6 +5527,9 @@ mod tests {
         skip: bool,
     ) -> Vec<u8> {
         let mut offscreen = Offscreen::new(width, height).unwrap();
+        if composition_needs_depth(scene) {
+            crate::soft::ensure_depth_buffer(&mut offscreen.depth, width, height).unwrap();
+        }
         {
             let mut target = offscreen.target();
             target.lanes_override = lanes;
@@ -5802,5 +5981,200 @@ mod tests {
             .unwrap();
         let center = 24 * (64 * 4) + 32 * 4;
         assert_eq!(&offscreen.pixels()[center..center + 4], &[255, 0, 0, 255]);
+    }
+}
+
+#[cfg(all(test, feature = "soft", feature = "std"))]
+mod thread_tests {
+    use super::*;
+    use crate::{Camera, Composition, Layer, Vertex};
+
+    fn deck_batch() -> Batch {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        let mut batch = Batch::default();
+        for _ in 0..160 {
+            let x = (next() % 280) as f32;
+            let y = (next() % 180) as f32;
+            let w = 20. + (next() % 120) as f32;
+            let h = 15. + (next() % 90) as f32;
+            let color = [
+                (next() % 256) as u8,
+                (next() % 256) as u8,
+                (next() % 256) as u8,
+                [255, 200, 128][(next() % 3) as usize],
+            ];
+            let v = |dx: f32, dy: f32, z: f32| Vertex::new([x + dx, y + dy, z], color);
+            batch
+                .triangle([v(0., 0., 0.), v(w, h * 0.2, 0.), v(w * 0.4, h, 0.5)])
+                .unwrap();
+        }
+        // A Z-crossing triangle takes the clipping path.
+        let zc = [255u8, 80, 40, 180];
+        batch
+            .triangle([
+                Vertex::new([10., 190., -2.], zc),
+                Vertex::new([300., 210., 2.], zc),
+                Vertex::new([150., 60., 0.5], zc),
+            ])
+            .unwrap();
+        // Opaque and translucent rects plus a gradient quad deck.
+        batch.rect(20., 20., 180., 90., [30, 90, 200, 255]).unwrap();
+        batch
+            .rect(60., 50., 180., 90., [220, 120, 40, 160])
+            .unwrap();
+        let g = [
+            Vertex::new([0., 120., 0.], [0, 0, 0, 255]),
+            Vertex::new([320., 120., 0.], [255, 255, 255, 255]),
+            Vertex::new([320., 200., 0.], [255, 255, 255, 255]),
+            Vertex::new([0., 200., 0.], [0, 0, 0, 255]),
+        ];
+        batch.triangle([g[0], g[1], g[2]]).unwrap();
+        batch.triangle([g[0], g[2], g[3]]).unwrap();
+        batch
+    }
+
+    fn world_batch() -> Batch {
+        let mut batch = Batch::default();
+        let tri = |batch: &mut Batch, z: f32, color: Color| {
+            let v = |x: f32, y: f32| Vertex::new([x, y, z], color);
+            batch
+                .triangle([v(-2., -2.), v(2., -1.), v(0., 2.)])
+                .unwrap();
+        };
+        tri(&mut batch, 1.5, [230, 60, 60, 255]);
+        // Exact depth tie with the first triangle. First draw wins.
+        tri(&mut batch, 1.5, [60, 230, 60, 255]);
+        tri(&mut batch, 0.5, [60, 120, 230, 200]);
+        tri(&mut batch, 2.5, [230, 220, 60, 255]);
+        batch
+    }
+
+    fn render_flat(threads: usize, batch: &Batch) -> Vec<u8> {
+        let mut target = Offscreen::with_threads(320, 240, threads).unwrap();
+        assert_eq!(
+            target.threads(),
+            if threads <= 1 { 1 } else { threads.min(64) }
+        );
+        target.clear([9, 16, 33, 255]);
+        target.draw_batch(batch);
+        target.draw_batch(batch);
+        target.pixels().to_vec()
+    }
+
+    #[test]
+    fn threaded_flat_matches_single_thread() {
+        let batch = deck_batch();
+        let single = render_flat(1, &batch);
+        for threads in [2usize, 3, 4, 8] {
+            assert_eq!(render_flat(threads, &batch), single, "threads={threads}");
+        }
+    }
+
+    #[test]
+    fn threaded_retained_flat_matches_single_thread() {
+        let mut batch = deck_batch();
+        batch.retain();
+        let single = render_flat(1, &batch);
+        for threads in [2usize, 4] {
+            assert_eq!(render_flat(threads, &batch), single, "threads={threads}");
+        }
+    }
+
+    #[test]
+    fn threaded_world_and_backdrop_match_single_thread() {
+        let world = world_batch();
+        let mut retained_world = world_batch();
+        retained_world.retain();
+        let backdrop = deck_batch();
+        let render = |threads: usize, retained: bool| -> Vec<u8> {
+            let mut target = Offscreen::with_threads(320, 240, threads).unwrap();
+            for _ in 0..2 {
+                target
+                    .draw_composition(&Composition {
+                        clear: [9, 16, 33, 255],
+                        camera: Camera::default(),
+                        layers: [
+                            Layer::World(if retained { &retained_world } else { &world }),
+                            Layer::Backdrop(&backdrop),
+                        ],
+                    })
+                    .unwrap();
+            }
+            target.pixels().to_vec()
+        };
+        for retained in [false, true] {
+            let single = render(1, retained);
+            for threads in [2usize, 4] {
+                assert_eq!(
+                    render(threads, retained),
+                    single,
+                    "threads={threads} retained={retained}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn threaded_surface_matches_offscreen() {
+        let batch = deck_batch();
+        let single = render_flat(1, &batch);
+        let (width, height, stride) = (320u32, 240u32, 320usize * 4 + 16);
+        let mut buffer = vec![0xABu8; (height as usize - 1) * stride + width as usize * 4];
+        for row in 0..height as usize {
+            let start = row * stride;
+            buffer[start..start + width as usize * 4]
+                .copy_from_slice(&single[row * width as usize * 4..(row + 1) * width as usize * 4]);
+        }
+        // Draw the same two passes over the copied single-thread
+        // result would double-blend translucent pixels, so instead
+        // compare a fresh threaded surface against a fresh threaded
+        // offscreen at equal counts and against single-thread
+        // offscreen from an empty buffer.
+        let mut surface = SurfaceMut::with_threads(&mut buffer, width, height, stride, 4).unwrap();
+        assert_eq!(surface.threads(), 4);
+        surface.clear([9, 16, 33, 255]);
+        surface.draw_batch(&batch);
+        surface.draw_batch(&batch);
+        let mut expected = Offscreen::with_threads(width, height, 1).unwrap();
+        expected.clear([9, 16, 33, 255]);
+        expected.draw_batch(&batch);
+        expected.draw_batch(&batch);
+        for row in 0..height as usize {
+            let start = row * stride;
+            assert_eq!(
+                &buffer[start..start + width as usize * 4],
+                &expected.pixels()[row * width as usize * 4..(row + 1) * width as usize * 4],
+                "row {row}"
+            );
+            if row + 1 < height as usize {
+                assert!(
+                    buffer[start + width as usize * 4..start + stride]
+                        .iter()
+                        .all(|&b| b == 0xAB)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn set_threads_updates_the_reported_count() {
+        let mut target = Offscreen::new(320, 240).unwrap();
+        assert_eq!(target.threads(), 1);
+        target.set_threads(0);
+        assert_eq!(target.threads(), 1);
+        target.set_threads(3);
+        assert_eq!(target.threads(), 3);
+        target.set_threads(3);
+        assert_eq!(target.threads(), 3);
+        target.set_threads(1);
+        assert_eq!(target.threads(), 1);
+        target.set_threads(1000);
+        assert_eq!(target.threads(), 64);
     }
 }

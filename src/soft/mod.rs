@@ -39,12 +39,18 @@ use alloc::vec::Vec;
 
 mod kernel;
 mod plan;
+#[cfg(feature = "std")]
+pub(crate) mod pool;
 mod target;
+
+#[cfg(feature = "std")]
+pub(crate) use pool::WorkerPool;
 
 pub(crate) use kernel::{FlatCtx, WorldCtx, flat_block_for, pick_lanes, world_block_for};
 pub(crate) use plan::{
     BlendMode, Build, SlimTri, SlimWorldTri, WorldTriRaw, eval_world_pixel, normalize_world,
 };
+pub(crate) use target::ensure_depth_buffer;
 
 /// A stamp for cached world plans. Holds the exact f32 bits of the
 /// projection inputs so a changed camera or view rebuilds. Fixed

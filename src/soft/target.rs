@@ -53,6 +53,296 @@ fn cache_enforce_cap(cache: &mut Vec<super::PlanCache>) {
     }
 }
 
+/// One batch draw split over row strips. Payloads borrow the
+/// batch and projection for the duration of the pool job.
+#[cfg(feature = "std")]
+enum StripJob<'x> {
+    BatchZ {
+        batch: &'x Batch,
+        ignore_z: bool,
+    },
+    FlatStream {
+        index: usize,
+    },
+    WorldStream {
+        index: usize,
+    },
+    WorldBatch {
+        batch: &'x Batch,
+        proj: &'x super::Projection,
+    },
+    #[cfg(feature = "mesh3d")]
+    IndexedWorld {
+        mesh: &'x crate::Mesh,
+        instances: &'x [crate::Transform3D],
+        base: [[f32; 4]; 4],
+    },
+    Backdrop {
+        batch: &'x Batch,
+    },
+    Clear {
+        color: crate::Color,
+        fill_depth: bool,
+    },
+}
+
+/// Shared read data plus the disjoint pixel and depth bases for
+/// one strip job. Lives on the calling thread stack while
+/// `WorkerPool::run` blocks, so raw pointers stay valid.
+#[cfg(feature = "std")]
+struct StripCtx<'x> {
+    pixels_base: *mut u8,
+    depth_base: *mut f32,
+    depth_len: usize,
+    cache: *const core::cell::UnsafeCell<Vec<super::PlanCache>>,
+    width: u32,
+    height: u32,
+    stride: usize,
+    mins: *mut f32,
+    oks: *mut bool,
+    #[cfg(test)]
+    lanes_override: Option<u8>,
+    #[cfg(test)]
+    skip_simd: bool,
+    job: StripJob<'x>,
+}
+
+#[cfg(feature = "std")]
+impl StripCtx<'_> {
+    fn subtarget(&self, top: u32, bottom: u32) -> Target<'_> {
+        // SAFETY: Strip row ranges are disjoint and cover the
+        // target height once, so the pixel slice for `[top,
+        // bottom)` and the depth slice of the same rows never
+        // alias another strip. The base pointers come from the
+        // owning target, which outlives the job.
+        let pixels = if bottom > top {
+            let offset = top as usize * self.stride;
+            let len = (bottom - 1 - top) as usize * self.stride + self.width as usize * 4;
+            unsafe { core::slice::from_raw_parts_mut(self.pixels_base.add(offset), len) }
+        } else {
+            unsafe { core::slice::from_raw_parts_mut(self.pixels_base, 0) }
+        };
+        let depth = if self.depth_len == 0 {
+            unsafe { core::slice::from_raw_parts_mut(self.depth_base, 0) }
+        } else {
+            let offset = top as usize * self.width as usize;
+            let len = (bottom - top) as usize * self.width as usize;
+            unsafe { core::slice::from_raw_parts_mut(self.depth_base.add(offset), len) }
+        };
+        Target {
+            pixels,
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            depth,
+            // SAFETY: Strips only read the cache through
+            // `cache_ref` while a job runs. Mutation happens on
+            // the calling thread before dispatch and after the
+            // pool returns.
+            cache: unsafe { &*self.cache },
+            pool: None,
+            simd_batch_ok: true,
+            depth_min: 1.,
+            y_offset: top,
+            strip_top: top,
+            strip_bottom: bottom,
+            #[cfg(test)]
+            lanes_override: self.lanes_override,
+            #[cfg(test)]
+            skip_simd: self.skip_simd,
+        }
+    }
+
+    fn finish(&self, id: usize, top: u32, bottom: u32, sub: &Target<'_>) {
+        // SAFETY: `mins` and `oks` are the pool result buffers
+        // with one slot per worker. Each strip writes only its
+        // own slot, and the calling thread reads them after the
+        // pool job completes.
+        unsafe {
+            *self.mins.add(id) = if top < bottom {
+                sub.depth_min
+            } else {
+                f32::INFINITY
+            };
+            *self.oks.add(id) = sub.simd_batch_ok;
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+fn strip_ctx(ptr: *mut core::ffi::c_void) -> &'static StripCtx<'static> {
+    // SAFETY: The context lives on the dispatching thread stack
+    // for the whole pool job. The job blocks until every strip
+    // reports done, so references derived here cannot outlive it.
+    unsafe { &*ptr.cast::<StripCtx<'static>>() }
+}
+
+#[cfg(feature = "std")]
+fn strip_run_clear(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
+    let ctx = strip_ctx(ptr);
+    let StripJob::Clear { color, fill_depth } = ctx.job else {
+        return;
+    };
+    let mut sub = ctx.subtarget(top, bottom);
+    sub.clear(color);
+    if fill_depth {
+        sub.depth.fill(1.);
+    }
+    ctx.finish(id, top, bottom, &sub);
+}
+
+#[cfg(feature = "std")]
+fn strip_run_batch_z(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
+    let ctx = strip_ctx(ptr);
+    let StripJob::BatchZ { batch, ignore_z } = ctx.job else {
+        return;
+    };
+    let mut sub = ctx.subtarget(top, bottom);
+    if ignore_z {
+        sub.draw_batch_z_loop::<true>(batch);
+    } else {
+        sub.draw_batch_z_loop::<false>(batch);
+    }
+    ctx.finish(id, top, bottom, &sub);
+}
+
+#[cfg(feature = "std")]
+fn strip_run_flat_stream(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
+    let ctx = strip_ctx(ptr);
+    let StripJob::FlatStream { index } = ctx.job else {
+        return;
+    };
+    let mut sub = ctx.subtarget(top, bottom);
+    let count = match &sub.cache_ref()[index].kind {
+        super::CacheKind::Flat(plans) => plans.len(),
+        super::CacheKind::World { .. } => 0,
+    };
+    for entry_index in 0..count {
+        let plan = match &sub.cache_ref()[index].kind {
+            super::CacheKind::Flat(plans) => plans[entry_index],
+            super::CacheKind::World { .. } => None,
+        };
+        match plan {
+            Some(super::FlatEntry::Plan(plan)) => {
+                let tri = plan_nodes(&plan);
+                match sub.kernel_width() {
+                    8 => sub.rasterize_soft_flat::<8>(&tri, &plan),
+                    16 => sub.rasterize_soft_flat::<16>(&tri, &plan),
+                    _ => sub.rasterize_soft_flat::<4>(&tri, &plan),
+                }
+            }
+            Some(super::FlatEntry::Scalar(verts)) => {
+                sub.draw_triangle_z::<false>(&verts);
+            }
+            None => {}
+        }
+    }
+    ctx.finish(id, top, bottom, &sub);
+}
+
+#[cfg(feature = "std")]
+fn strip_run_world_stream(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
+    let ctx = strip_ctx(ptr);
+    let StripJob::WorldStream { index } = ctx.job else {
+        return;
+    };
+    let mut sub = ctx.subtarget(top, bottom);
+    let count = match &sub.cache_ref()[index].kind {
+        super::CacheKind::World { plans, .. } => plans.len(),
+        super::CacheKind::Flat(_) => 0,
+    };
+    for entry_index in 0..count {
+        let plan = match &sub.cache_ref()[index].kind {
+            super::CacheKind::World { plans, .. } => plans[entry_index],
+            super::CacheKind::Flat(_) => None,
+        };
+        match plan {
+            Some(super::WorldEntry::Plan(plan)) => {
+                let area_px =
+                    (plan.x_end() - plan.x_start()) as u64 * (plan.y_end() - plan.y_start()) as u64;
+                let cand_min = plan
+                    .raw()
+                    .depth
+                    .iter()
+                    .copied()
+                    .fold(f64::INFINITY, f64::min);
+                if area_px >= 8192
+                    && sub.depth_rejects_all(
+                        plan.x_start(),
+                        plan.x_end(),
+                        plan.y_start(),
+                        plan.y_end(),
+                        cand_min,
+                    )
+                {
+                    continue;
+                }
+                match sub.kernel_width() {
+                    8 => sub.rasterize_world_simd::<8>(&plan),
+                    16 => sub.rasterize_world_simd::<16>(&plan),
+                    _ => sub.rasterize_world_simd::<4>(&plan),
+                }
+            }
+            Some(super::WorldEntry::Scalar(raw)) => {
+                let (raw, top_left, area) = super::normalize_world(&raw);
+                sub.rasterize_world_scalar(&raw, &top_left, area);
+            }
+            None => {}
+        }
+    }
+    ctx.finish(id, top, bottom, &sub);
+}
+
+#[cfg(feature = "std")]
+fn strip_run_world_batch(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
+    let ctx = strip_ctx(ptr);
+    let StripJob::WorldBatch { batch, proj } = ctx.job else {
+        return;
+    };
+    let mut sub = ctx.subtarget(top, bottom);
+    for tri in batch.vertices().as_chunks::<3>().0 {
+        sub.draw_world_triangle(tri, proj);
+    }
+    ctx.finish(id, top, bottom, &sub);
+}
+
+#[cfg(all(feature = "std", feature = "mesh3d"))]
+fn strip_run_indexed(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
+    let ctx = strip_ctx(ptr);
+    let StripJob::IndexedWorld {
+        mesh,
+        instances,
+        base,
+    } = ctx.job
+    else {
+        return;
+    };
+    let mut sub = ctx.subtarget(top, bottom);
+    for instance in instances {
+        let composed = crate::multiply_matrix(&base, &instance.columns());
+        for indices in mesh.indices().as_chunks::<3>().0 {
+            let tri = indices.map(|index| mesh.vertices()[index as usize]);
+            if let Some(raw) = project_raw_matrix(&composed, &tri, sub.width, sub.height) {
+                sub.draw_world_triangle_raw(raw);
+            }
+        }
+    }
+    ctx.finish(id, top, bottom, &sub);
+}
+
+#[cfg(feature = "std")]
+fn strip_run_backdrop(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
+    let ctx = strip_ctx(ptr);
+    let StripJob::Backdrop { batch } = ctx.job else {
+        return;
+    };
+    let mut sub = ctx.subtarget(top, bottom);
+    for tri in batch.vertices().as_chunks::<3>().0 {
+        sub.draw_backdrop_triangle(tri);
+    }
+    ctx.finish(id, top, bottom, &sub);
+}
+
 impl Target<'_> {
     #[cfg(feature = "soft")]
     fn kernel_width(&self) -> u8 {
@@ -61,6 +351,135 @@ impl Target<'_> {
             return lanes;
         }
         super::pick_lanes()
+    }
+
+    /// Dispatch one batch over the pool strips. Returns false on
+    /// the single-thread path, where callers keep the serial code
+    /// unchanged. Small targets and empty batches stay serial so
+    /// dispatch cost never dominates. Depth minima and guard
+    /// flags merge back after the join.
+    #[cfg(feature = "std")]
+    fn run_strips(&mut self, job: StripJob<'_>, run: super::pool::StripRun) {
+        let pool = self.pool.expect("run_strips requires a pool");
+        let threads = pool.threads();
+        let mut ctx = StripCtx {
+            pixels_base: self.pixels.as_mut_ptr(),
+            depth_base: self.depth.as_mut_ptr(),
+            depth_len: self.depth.len(),
+            cache: self.cache as *const _,
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            mins: pool.mins().as_ptr() as *mut f32,
+            oks: pool.oks().as_ptr() as *mut bool,
+            #[cfg(test)]
+            lanes_override: self.lanes_override,
+            #[cfg(test)]
+            skip_simd: self.skip_simd,
+            job,
+        };
+        pool.run(
+            &mut ctx as *mut StripCtx<'_> as *mut core::ffi::c_void,
+            run,
+            0,
+            self.height,
+        );
+        let mut min_depth = f32::INFINITY;
+        let mut all_ok = true;
+        for id in 0..threads {
+            let (top, bottom) = super::pool::strip_range(0, self.height, threads, id);
+            if top < bottom {
+                min_depth = min_depth.min(pool.mins()[id]);
+            }
+            all_ok &= pool.oks()[id];
+        }
+        if min_depth < self.depth_min {
+            self.depth_min = min_depth;
+        }
+        self.simd_batch_ok = all_ok;
+    }
+
+    #[cfg(feature = "std")]
+    #[cfg(not(test))]
+    fn strips_enabled(&self) -> bool {
+        self.pool.is_some() && self.height >= 64
+    }
+
+    #[cfg(test)]
+    fn strips_enabled(&self) -> bool {
+        self.pool.is_some() && self.height >= 64 && !self.skip_simd
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn dispatch_batch_z<const IGNORE_Z: bool>(&mut self, batch: &Batch) -> bool {
+        if !self.strips_enabled() || batch.vertices().is_empty() {
+            return false;
+        }
+        self.simd_batch_ok = true;
+        if batch.retained() && self.resolve_flat_stream(batch) {
+            self.run_strips(StripJob::FlatStream { index: 0 }, strip_run_flat_stream);
+            return true;
+        }
+        self.run_strips(
+            StripJob::BatchZ {
+                batch,
+                ignore_z: IGNORE_Z,
+            },
+            strip_run_batch_z,
+        );
+        true
+    }
+
+    #[cfg(feature = "std")]
+    fn dispatch_world_batch(&mut self, batch: &Batch, proj: &super::Projection) -> bool {
+        if !self.strips_enabled() || batch.vertices().is_empty() {
+            return false;
+        }
+        if batch.retained() && self.resolve_world_stream(batch, proj).is_some() {
+            self.run_strips(StripJob::WorldStream { index: 0 }, strip_run_world_stream);
+            return true;
+        }
+        self.run_strips(StripJob::WorldBatch { batch, proj }, strip_run_world_batch);
+        true
+    }
+
+    #[cfg(all(feature = "std", feature = "mesh3d"))]
+    fn dispatch_indexed(
+        &mut self,
+        mesh: &crate::Mesh,
+        instances: &[crate::Transform3D],
+        base: &[[f32; 4]; 4],
+    ) -> bool {
+        if !self.strips_enabled() || instances.is_empty() || mesh.indices().is_empty() {
+            return false;
+        }
+        self.run_strips(
+            StripJob::IndexedWorld {
+                mesh,
+                instances,
+                base: *base,
+            },
+            strip_run_indexed,
+        );
+        true
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn dispatch_clear(&mut self, color: crate::Color, fill_depth: bool) -> bool {
+        if !self.strips_enabled() || self.y_offset != 0 {
+            return false;
+        }
+        self.run_strips(StripJob::Clear { color, fill_depth }, strip_run_clear);
+        true
+    }
+
+    #[cfg(feature = "std")]
+    fn dispatch_backdrop(&mut self, batch: &Batch) -> bool {
+        if !self.strips_enabled() || batch.vertices().is_empty() {
+            return false;
+        }
+        self.run_strips(StripJob::Backdrop { batch }, strip_run_backdrop);
+        true
     }
 
     /// Try the slim-plan kernel for one general triangle. The
@@ -104,7 +523,7 @@ impl Target<'_> {
         let px = f64::from(x) + 0.5;
         let py = f64::from(y) + 0.5;
         if let Some(w) = covered_weights(&tri[0], &tri[1], &tri[2], top_left, px, py) {
-            let index = y as usize * self.stride + x as usize * 4;
+            let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
             self.blend_gradient_at(index, w, area, [&tri[0], &tri[1], &tri[2]]);
         }
     }
@@ -114,11 +533,16 @@ impl Target<'_> {
         let top_left = plan.top_left();
         let area = plan.area();
         let premultiply = plan.premultiply();
+        let y_lo = plan.y_start().max(self.strip_top);
+        let y_hi = plan.y_end().min(self.strip_bottom);
+        if y_lo >= y_hi {
+            return;
+        }
         // Narrow triangles: per-row span setup costs more than the
         // scalar scan over the bounding box, and the scalar path
         // is exact, so small triangles skip the kernel machinery.
         if plan.x_end() - plan.x_start() < 32 {
-            for y in plan.y_start()..plan.y_end() {
+            for y in y_lo..y_hi {
                 for x in plan.x_start()..plan.x_end() {
                     self.soft_pixel(tri, &top_left, area, x, y);
                 }
@@ -134,11 +558,11 @@ impl Target<'_> {
             plan.xs(),
             plan.ys(),
             f64::from(plan.x_start()) + 0.5,
-            f64::from(plan.y_start()) + 0.5,
+            f64::from(y_lo) + 0.5,
         );
-        for y in plan.y_start()..plan.y_end() {
+        for y in y_lo..y_hi {
             let py = f64::from(y) + 0.5;
-            if (y - plan.y_start()) % 256 == 0 {
+            if (y - y_lo) % 256 == 0 {
                 w0 = weights_at(plan.xs(), plan.ys(), f64::from(plan.x_start()) + 0.5, py);
             }
             let (outer_first, first, last, outer_last) = interior_span(
@@ -206,7 +630,7 @@ impl Target<'_> {
                     blend: plan.blend(),
                     const_alpha_q: plan.const_alpha_q(),
                 };
-                let base = y as usize * self.stride + x as usize * 4;
+                let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
                 let mut saved = [0u8; 64];
                 saved[..L * 4].copy_from_slice(&self.pixels[base..base + L * 4]);
                 let fallback =
@@ -215,7 +639,8 @@ impl Target<'_> {
                     for lane in 0..L {
                         if (fallback >> lane) & 1 == 1 {
                             let lane_x = x + lane as u32;
-                            let index = y as usize * self.stride + lane_x as usize * 4;
+                            let index =
+                                (y - self.y_offset) as usize * self.stride + lane_x as usize * 4;
                             self.pixels[index..index + 4]
                                 .copy_from_slice(&saved[lane * 4..lane * 4 + 4]);
                             let (w, _) = direct_at(
@@ -298,7 +723,7 @@ impl Target<'_> {
         }
         let alpha_value = i64::from(*alpha_acc) + i64::from(plan.alpha_step_q()) * dx;
         let alpha_block = alpha_value.clamp(0, 1 << 24) as i32;
-        let index = y as usize * self.stride + x as usize * 4;
+        let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
         let ctx1 = super::FlatCtx {
             acc: [src[0], src[1], src[2], 0],
             step: [0; 4],
@@ -333,19 +758,31 @@ impl Target<'_> {
         if !batch.retained() {
             return false;
         }
-        let found = self.cache.iter().position(|entry| {
+        if !self.resolve_flat_stream(batch) {
+            return false;
+        }
+        self.replay_flat_stream(0);
+        true
+    }
+
+    /// Put the flat stream for `batch` at cache index zero,
+    /// building its snapshot and plans on a miss. Runs on the
+    /// calling thread before any strip dispatch or replay.
+    #[cfg(feature = "soft")]
+    fn resolve_flat_stream(&mut self, batch: &Batch) -> bool {
+        let found = self.cache_ref().iter().position(|entry| {
             matches!(entry.kind, super::CacheKind::Flat(_))
                 && entry.width == self.width
                 && entry.height == self.height
                 && vertices_bit_eq(&entry.snapshot, batch.vertices())
         });
-        let index = match found {
+        match found {
             Some(index) => {
                 if index > 0 {
-                    let entry = self.cache.remove(index);
-                    self.cache.insert(0, entry);
+                    let entry = self.cache_mut().remove(index);
+                    self.cache_mut().insert(0, entry);
                 }
-                0
+                true
             }
             None => {
                 let Some(plans) = self.build_flat_stream(batch) else {
@@ -356,27 +793,32 @@ impl Target<'_> {
                     return false;
                 }
                 snapshot.extend_from_slice(batch.vertices());
-                self.cache.insert(
+                let (width, height) = (self.width, self.height);
+                self.cache_mut().insert(
                     0,
                     super::PlanCache {
                         snapshot,
-                        width: self.width,
-                        height: self.height,
+                        width,
+                        height,
                         kind: super::CacheKind::Flat(plans),
                     },
                 );
-                cache_enforce_cap(self.cache);
-                0
+                cache_enforce_cap(self.cache_mut());
+                true
             }
-        };
-        let count = match &self.cache[index].kind {
+        }
+    }
+
+    #[cfg(feature = "soft")]
+    fn replay_flat_stream(&mut self, cache_index: usize) {
+        let count = match &self.cache_ref()[cache_index].kind {
             super::CacheKind::Flat(plans) => plans.len(),
-            super::CacheKind::World { .. } => return false,
+            super::CacheKind::World { .. } => return,
         };
         for entry_index in 0..count {
-            let plan = match &self.cache[index].kind {
+            let plan = match &self.cache_ref()[cache_index].kind {
                 super::CacheKind::Flat(plans) => plans[entry_index],
-                super::CacheKind::World { .. } => return false,
+                super::CacheKind::World { .. } => return,
             };
             match plan {
                 Some(super::FlatEntry::Plan(plan)) => {
@@ -393,9 +835,9 @@ impl Target<'_> {
                 None => {}
             }
         }
-        true
     }
 
+    #[cfg(feature = "soft")]
     #[cfg(feature = "soft")]
     fn build_flat_stream(&self, batch: &Batch) -> Option<Vec<Option<super::FlatEntry>>> {
         use super::{Build, SlimTri};
@@ -472,89 +914,103 @@ impl Target<'_> {
     }
 
     #[cfg(feature = "soft")]
-    pub(crate) fn ensure_depth(&mut self) -> DrawResult {
-        let count = (self.width as usize)
-            .checked_mul(self.height as usize)
-            .ok_or(Error::CapacityOverflow)?;
-        if self.depth.len() != count {
-            if count > self.depth.len() {
-                reserve_exact(self.depth, count - self.depth.len())?;
-            }
-            self.depth.resize(count, 1.);
-        }
-        Ok(())
+    fn cache_ref(&self) -> &Vec<super::PlanCache> {
+        // SAFETY: The cache is only mutated on the calling thread
+        // outside strip jobs. During a job every strip only reads
+        // it, and the pool returns before any later mutation.
+        unsafe { &*self.cache.get() }
+    }
+
+    #[cfg(feature = "soft")]
+    fn cache_mut(&mut self) -> &mut Vec<super::PlanCache> {
+        // SAFETY: Only called on the calling thread while no strip
+        // job runs, so no other thread can alias the cache.
+        unsafe { &mut *self.cache.get() }
     }
 
     #[cfg(feature = "soft")]
     pub(crate) fn draw_world_batch(&mut self, batch: &Batch, proj: &super::Projection) {
         self.simd_batch_ok = true;
-        let stamp = proj.stamp();
         #[cfg(test)]
         let skip = self.skip_simd;
         #[cfg(not(test))]
         let skip = false;
-        if batch.retained() && !skip {
-            let found = self.cache.iter().position(|entry| match &entry.kind {
-                super::CacheKind::World {
-                    stamp: cached,
-                    plans: _,
-                } => {
-                    entry.width == self.width
-                        && entry.height == self.height
-                        && *cached == stamp
-                        && vertices_bit_eq(&entry.snapshot, batch.vertices())
-                }
-                super::CacheKind::Flat(_) => false,
-            });
-            let index = match found {
-                Some(index) => {
-                    if index > 0 {
-                        let entry = self.cache.remove(index);
-                        self.cache.insert(0, entry);
-                    }
-                    Some(0)
-                }
-                None => match self.build_world_stream(batch, proj) {
-                    Some(plans) => {
-                        let mut snapshot = Vec::new();
-                        if reserve_exact(&mut snapshot, batch.vertices().len()).is_ok() {
-                            snapshot.extend_from_slice(batch.vertices());
-                            self.cache.insert(
-                                0,
-                                super::PlanCache {
-                                    snapshot,
-                                    width: self.width,
-                                    height: self.height,
-                                    kind: super::CacheKind::World { stamp, plans },
-                                },
-                            );
-                            cache_enforce_cap(self.cache);
-                            Some(0)
-                        } else {
-                            None
-                        }
-                    }
-                    None => None,
-                },
-            };
-            if let Some(index) = index {
-                self.stream_world(index);
-                return;
-            }
+        #[cfg(feature = "std")]
+        if !skip && self.dispatch_world_batch(batch, proj) {
+            return;
+        }
+        if batch.retained()
+            && !skip
+            && let Some(index) = self.resolve_world_stream(batch, proj)
+        {
+            self.stream_world(index);
+            return;
         }
         for tri in batch.vertices().as_chunks::<3>().0 {
             self.draw_world_triangle(tri, proj);
         }
     }
 
+    /// Put the world stream for `batch` and `proj` at cache
+    /// index zero, building on a miss. Runs on the calling
+    /// thread before any strip dispatch or replay.
+    #[cfg(feature = "soft")]
+    fn resolve_world_stream(&mut self, batch: &Batch, proj: &super::Projection) -> Option<usize> {
+        let stamp = proj.stamp();
+        let found = self.cache_ref().iter().position(|entry| match &entry.kind {
+            super::CacheKind::World {
+                stamp: cached,
+                plans: _,
+            } => {
+                entry.width == self.width
+                    && entry.height == self.height
+                    && *cached == stamp
+                    && vertices_bit_eq(&entry.snapshot, batch.vertices())
+            }
+            super::CacheKind::Flat(_) => false,
+        });
+        match found {
+            Some(index) => {
+                if index > 0 {
+                    let entry = self.cache_mut().remove(index);
+                    self.cache_mut().insert(0, entry);
+                }
+                Some(0)
+            }
+            None => match self.build_world_stream(batch, proj) {
+                Some(plans) => {
+                    let mut snapshot = Vec::new();
+                    if reserve_exact(&mut snapshot, batch.vertices().len()).is_ok() {
+                        snapshot.extend_from_slice(batch.vertices());
+                        let (width, height) = (self.width, self.height);
+                        self.cache_mut().insert(
+                            0,
+                            super::PlanCache {
+                                snapshot,
+                                width,
+                                height,
+                                kind: super::CacheKind::World { stamp, plans },
+                            },
+                        );
+                        cache_enforce_cap(self.cache_mut());
+                        Some(0)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            },
+        }
+    }
+
     #[cfg(feature = "soft")]
     fn stream_world(&mut self, cache_index: usize) {
-        let count = match &self.cache[cache_index].kind {
+        let count = match &self.cache_ref()[cache_index].kind {
             super::CacheKind::World { plans, .. } => plans.len(),
             super::CacheKind::Flat(_) => return,
         };
         for index in 0..count {
-            let plan = match &self.cache[cache_index].kind {
+            let plan = match &self.cache_ref()[cache_index].kind {
                 super::CacheKind::World { plans, .. } => plans[index],
                 super::CacheKind::Flat(_) => return,
             };
@@ -623,10 +1079,12 @@ impl Target<'_> {
     /// bounds, with a margin wider than quantization rounding.
     #[cfg(feature = "soft")]
     fn depth_rejects_all(&self, x0: u32, x1: u32, y0: u32, y1: u32, cand_min: f64) -> bool {
+        let y0 = y0.max(self.strip_top);
+        let y1 = y1.min(self.strip_bottom);
         let limit = (cand_min - 1e-5) as f32;
         let mut stored_max = 0f32;
         for y in y0..y1 {
-            let base = y as usize * self.width as usize;
+            let base = (y - self.y_offset) as usize * self.width as usize;
             for &stored in &self.depth[base + x0 as usize..base + x1 as usize] {
                 if stored >= limit {
                     // Some pixel can pass. The caller draws.
@@ -724,6 +1182,8 @@ impl Target<'_> {
             ys.iter().copied().fold(f64::NEG_INFINITY, f64::max),
             self.height,
         );
+        let y_start = y_start.max(self.strip_top);
+        let y_end = y_end.min(self.strip_bottom);
         for y in y_start..y_end {
             for x in x_start..x_end {
                 self.world_pixel(raw, top_left, area, x, y);
@@ -753,11 +1213,11 @@ impl Target<'_> {
         // would pass a strict LESS test against an identical
         // fragment, breaking the tie rule.
         let depth32 = depth as f32;
-        let depth_index = y as usize * self.width as usize + x as usize;
+        let depth_index = (y - self.y_offset) as usize * self.width as usize + x as usize;
         if depth32 >= self.depth[depth_index] {
             return;
         }
-        let index = y as usize * self.stride + x as usize * 4;
+        let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
         let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
         blend_src_over(pixel, src);
         self.depth[depth_index] = depth32;
@@ -771,11 +1231,16 @@ impl Target<'_> {
         let raw = plan.raw();
         let top_left = plan.top_left();
         let area = plan.area();
+        let y_lo = plan.y_start().max(self.strip_top);
+        let y_hi = plan.y_end().min(self.strip_bottom);
+        if y_lo >= y_hi {
+            return;
+        }
         // Very narrow triangles take the exact scalar scan. Per-row
         // span setup would cost more than it saves below one
         // kernel block pair, and the scan stays exact.
         if plan.x_end() - plan.x_start() < 8 {
-            for y in plan.y_start()..plan.y_end() {
+            for y in y_lo..y_hi {
                 for x in plan.x_start()..plan.x_end() {
                     self.world_pixel(raw, &top_left, area, x, y);
                 }
@@ -794,11 +1259,11 @@ impl Target<'_> {
             plan.xs(),
             plan.ys(),
             f64::from(plan.x_start()) + 0.5,
-            f64::from(plan.y_start()) + 0.5,
+            f64::from(y_lo) + 0.5,
         );
-        for y in plan.y_start()..plan.y_end() {
+        for y in y_lo..y_hi {
             let py = f64::from(y) + 0.5;
-            if (y - plan.y_start()) % 256 == 0 {
+            if (y - y_lo) % 256 == 0 {
                 w0 = weights_at(plan.xs(), plan.ys(), f64::from(plan.x_start()) + 0.5, py);
             }
             let (outer_first, first, last, outer_last) = interior_span(
@@ -862,8 +1327,8 @@ impl Target<'_> {
                     blend: plan.blend(),
                     const_alpha_q: plan.const_alpha_q(),
                 };
-                let base = y as usize * self.stride + x as usize * 4;
-                let depth_base = y as usize * self.width as usize + x as usize;
+                let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
+                let depth_base = (y - self.y_offset) as usize * self.width as usize + x as usize;
                 let mut saved = [0u8; 64];
                 saved[..L * 4].copy_from_slice(&self.pixels[base..base + L * 4]);
                 let mut saved_depth = [0f32; 16];
@@ -877,7 +1342,8 @@ impl Target<'_> {
                     for lane in 0..L {
                         if (fallback >> lane) & 1 == 1 {
                             let lane_x = x + lane as u32;
-                            let index = y as usize * self.stride + lane_x as usize * 4;
+                            let index =
+                                (y - self.y_offset) as usize * self.stride + lane_x as usize * 4;
                             self.pixels[index..index + 4]
                                 .copy_from_slice(&saved[lane * 4..lane * 4 + 4]);
                             self.depth[depth_base + lane] = saved_depth[lane];
@@ -962,7 +1428,7 @@ impl Target<'_> {
             return;
         }
         let depth64 = *acc_zw + step_zw * (i64::from(x) - *resync_x) as f64;
-        let depth_index = y as usize * self.width as usize + x as usize;
+        let depth_index = (y - self.y_offset) as usize * self.width as usize + x as usize;
         let stored = self.depth[depth_index];
         let near_tie = (depth64 - f64::from(stored)).abs() <= 1e-5
             || depth64.abs() <= 1e-5
@@ -989,7 +1455,7 @@ impl Target<'_> {
         }
         let alpha01 = (((acc_cw[3] + step_cw[3] * dx) * inv_iw) / 255.).clamp(0., 1.);
         let alpha_q = (alpha01 * 16_777_216. + 0.5) as i32;
-        let index = y as usize * self.stride + x as usize * 4;
+        let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
         let ctx1 = super::FlatCtx {
             acc: [src[0], src[1], src[2], 0],
             step: [0; 4],
@@ -1031,6 +1497,10 @@ impl Target<'_> {
             #[cfg(feature = "mesh3d")]
             super::Projection::View(view) => crate::projected_matrix(self.width, self.height, view),
         };
+        #[cfg(feature = "std")]
+        if self.dispatch_indexed(mesh, instances, &base) {
+            return;
+        }
         for instance in instances {
             let composed = crate::multiply_matrix(&base, &instance.columns());
             for indices in mesh.indices().as_chunks::<3>().0 {
@@ -1056,6 +1526,10 @@ impl Target<'_> {
         let passes = self.depth.is_empty() || self.depth_min > BACKDROP_DEPTH;
         if passes {
             self.draw_batch_z::<true>(batch);
+            return;
+        }
+        #[cfg(feature = "std")]
+        if self.dispatch_backdrop(batch) {
             return;
         }
         for tri in batch.vertices().as_chunks::<3>().0 {
@@ -1101,22 +1575,40 @@ impl Target<'_> {
             ys.iter().copied().fold(f64::NEG_INFINITY, f64::max),
             self.height,
         );
+        let y_start = y_start.max(self.strip_top);
+        let y_end = y_end.min(self.strip_bottom);
         for y in y_start..y_end {
             let py = f64::from(y) + 0.5;
             for x in x_start..x_end {
-                let depth_index = y as usize * self.width as usize + x as usize;
+                let depth_index = (y - self.y_offset) as usize * self.width as usize + x as usize;
                 if self.depth[depth_index] <= BACKDROP_DEPTH {
                     continue;
                 }
                 let px = f64::from(x) + 0.5;
                 if let Some(w) = covered_weights(&nodes[0], &nodes[1], &nodes[2], &top_left, px, py)
                 {
-                    let index = y as usize * self.stride + x as usize * 4;
+                    let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
                     self.blend_gradient_at(index, w, area, [&nodes[0], &nodes[1], &nodes[2]]);
                 }
             }
         }
     }
+}
+
+/// Size the depth buffer for one composition. Growth reserves
+/// fallibly before anything resizes, so on failure the previous
+/// buffer stays in place.
+pub(crate) fn ensure_depth_buffer(depth: &mut Vec<f32>, width: u32, height: u32) -> DrawResult {
+    let count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or(Error::CapacityOverflow)?;
+    if depth.len() != count {
+        if count > depth.len() {
+            reserve_exact(depth, count - depth.len())?;
+        }
+        depth.resize(count, 1.);
+    }
+    Ok(())
 }
 
 /// Exact snapshot equality for stream cache keys. Compares bit

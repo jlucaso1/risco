@@ -1,0 +1,236 @@
+//! Persistent worker pool for strip-parallel rasterization.
+//!
+//! Workers are spawned once when the pool is created and park on
+//! a condition variable between jobs. A job is a strip runner
+//! function plus an opaque context pointer owned by the caller.
+//! The caller guarantees the context outlives the job: `run`
+//! returns only after every worker finished its strip, and the
+//! calling thread runs strip zero itself while the spawned
+//! workers run the rest. Strips are disjoint row ranges computed
+//! by [`strip_range`], so workers write disjoint pixels and
+//! depths by construction.
+//!
+//! No allocation happens per job after creation. The strip
+//! computation is arithmetic on the job bounds, and the result
+//! buffers (per-worker depth minima and guard flags) are reused
+//! across jobs.
+
+use std::sync::{Arc, Condvar, Mutex};
+
+/// Maximum worker count including the calling thread. Bounds the
+/// reused result buffers and keeps strip setup trivial.
+pub(crate) const MAX_THREADS: usize = 64;
+
+/// One strip job. The runner receives the context pointer given
+/// to [`WorkerPool::run`], its absolute row range and its worker
+/// index (0 is the calling thread).
+pub(crate) type StripRun = fn(*mut core::ffi::c_void, u32, u32, usize);
+
+#[derive(Clone, Copy)]
+struct Job {
+    generation: u64,
+    run: StripRun,
+    ctx: *mut core::ffi::c_void,
+    y0: u32,
+    y1: u32,
+    threads: usize,
+}
+
+// SAFETY: A Job is only published to workers while the creating
+// call is inside `run`, which blocks until every worker reports
+// done. The context pointer therefore stays valid and unaliased
+// by the caller for the whole job.
+unsafe impl Send for Job {}
+unsafe impl Sync for Job {}
+
+struct PoolState {
+    generation: u64,
+    job: Option<Job>,
+    workers_done: usize,
+    shutdown: bool,
+}
+
+struct Shared {
+    state: Mutex<PoolState>,
+    work: Condvar,
+    done: Condvar,
+}
+
+/// Row range of strip `id` when `[y0, y1)` splits over `threads`
+/// strips. Sizes differ by at most one row, earlier strips take
+/// the remainder, and strips past the row count are empty.
+pub(crate) fn strip_range(y0: u32, y1: u32, threads: usize, id: usize) -> (u32, u32) {
+    let len = y1 - y0;
+    let base = len / threads as u32;
+    let rem = len % threads as u32;
+    let extra = u32::try_from(id).unwrap_or(u32::MAX).min(rem);
+    let start = y0 + id as u32 * base + extra;
+    let rows = base + u32::from((id as u32) < rem);
+    (start, start + rows)
+}
+
+/// A persistent pool of `threads - 1` worker threads plus the
+/// calling thread, which always runs strip zero itself.
+pub(crate) struct WorkerPool {
+    shared: Arc<Shared>,
+    threads: usize,
+    workers: Vec<std::thread::JoinHandle<()>>,
+    mins: Vec<f32>,
+    oks: Vec<bool>,
+}
+
+impl WorkerPool {
+    /// Spawn a pool with `threads` total participants, counting
+    /// the calling thread. Values above [`MAX_THREADS`] clamp.
+    pub(crate) fn new(threads: usize) -> Self {
+        let threads = threads.clamp(2, MAX_THREADS);
+        let shared = Arc::new(Shared {
+            state: Mutex::new(PoolState {
+                generation: 0,
+                job: None,
+                workers_done: 0,
+                shutdown: false,
+            }),
+            work: Condvar::new(),
+            done: Condvar::new(),
+        });
+        let mut workers = Vec::with_capacity(threads - 1);
+        for id in 1..threads {
+            let shared = Arc::clone(&shared);
+            workers.push(std::thread::spawn(move || worker_loop(shared, id)));
+        }
+        Self {
+            shared,
+            threads,
+            workers,
+            mins: vec![f32::INFINITY; threads],
+            oks: vec![true; threads],
+        }
+    }
+
+    /// Total participants including the caller.
+    pub(crate) fn threads(&self) -> usize {
+        self.threads
+    }
+
+    /// Per-strip depth minima written by the last job. Index by
+    /// worker id; strip zero is the calling thread.
+    pub(crate) fn mins(&self) -> &[f32] {
+        &self.mins
+    }
+
+    /// Per-strip guard flags written by the last job.
+    pub(crate) fn oks(&self) -> &[bool] {
+        &self.oks
+    }
+
+    /// Run `run` over the row range `[y0, y1)` split across the
+    /// pool. `ctx` must stay valid and unmutated by the caller
+    /// until this returns; workers only read it through the
+    /// runner function, which owns the sync contract for the
+    /// strips it writes.
+    pub(crate) fn run(&self, ctx: *mut core::ffi::c_void, run: StripRun, y0: u32, y1: u32) {
+        let generation = {
+            let mut state = self.shared.state.lock().unwrap();
+            state.generation = state.generation.wrapping_add(1).max(1);
+            state.job = Some(Job {
+                generation: state.generation,
+                run,
+                ctx,
+                y0,
+                y1,
+                threads: self.threads,
+            });
+            state.workers_done = 0;
+            let generation = state.generation;
+            self.shared.work.notify_all();
+            generation
+        };
+        // This thread runs strip zero while workers run theirs.
+        let (top, bottom) = strip_range(y0, y1, self.threads, 0);
+        run(ctx, top, bottom, 0);
+        let mut state = self.shared.state.lock().unwrap();
+        while state.workers_done < self.threads - 1 {
+            state = self.shared.done.wait(state).unwrap();
+        }
+        debug_assert_eq!(state.job.map(|job| job.generation), Some(generation));
+        state.job = None;
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        {
+            let mut state = self.shared.state.lock().unwrap();
+            state.shutdown = true;
+            self.shared.work.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn worker_loop(shared: Arc<Shared>, id: usize) {
+    let mut seen = 0u64;
+    loop {
+        let job = {
+            let mut state = shared.state.lock().unwrap();
+            loop {
+                if state.shutdown {
+                    return;
+                }
+                if state.generation != seen {
+                    break state.job.expect("generation bump publishes a job");
+                }
+                state = shared.work.wait(state).unwrap();
+            }
+        };
+        seen = job.generation;
+        let (y0, y1) = strip_range(job.y0, job.y1, job.threads, id);
+        if y0 < y1 {
+            (job.run)(job.ctx, y0, y1, id);
+        }
+        let mut state = shared.state.lock().unwrap();
+        state.workers_done += 1;
+        if state.workers_done == job.threads - 1 {
+            shared.done.notify_one();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_range;
+
+    #[test]
+    fn strips_partition_the_range() {
+        for len in [0u32, 1, 7, 64, 520, 101] {
+            for threads in [1usize, 2, 3, 4, 8, 64] {
+                let mut covered = vec![false; len as usize];
+                let mut previous_end = 0u32;
+                for id in 0..threads {
+                    let (top, bottom) = strip_range(10, 10 + len, threads, id);
+                    assert_eq!(
+                        top,
+                        10 + previous_end,
+                        "len={len} threads={threads} id={id}"
+                    );
+                    assert!(bottom >= top);
+                    for y in top..bottom {
+                        assert!(
+                            !covered[(y - 10) as usize],
+                            "overlap len={len} threads={threads}"
+                        );
+                        covered[(y - 10) as usize] = true;
+                    }
+                    previous_end = bottom - 10;
+                }
+                assert!(
+                    covered.iter().all(|&c| c),
+                    "gap len={len} threads={threads}"
+                );
+            }
+        }
+    }
+}
