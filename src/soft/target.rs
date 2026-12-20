@@ -622,11 +622,43 @@ impl Target<'_> {
     fn run_strips(&mut self, job: StripJob<'_>, run: super::pool::StripRun) {
         let threads = self.pool.expect("run_strips requires a pool").threads();
         // BatchZ span jobs re-scan every entry per chunk, so
-        // they want fewer, larger chunks. Everything else
-        // keeps the finer-grained default, which measured
-        // better on stream and depth scenes.
+        // they want fewer, larger chunks. The retained stream,
+        // flat scratch and backdrop runners also visit every
+        // entry per chunk. At the eight row minimum they rescan
+        // the whole entry list once per chunk, which for long
+        // lists measured far more instructions than the balance
+        // the fine split bought, while short lists (a handful of
+        // depth quads) gain nothing from the rescan saving and
+        // lose balance to coarse chunks. So the coarse split
+        // applies only once the entry list is long enough for
+        // rescans to dominate. The banded world scratch runner
+        // visits only overlapping bands and keeps the fine
+        // default.
+        let entries = match &job {
+            StripJob::FlatStream { index } => match &self.cache_ref()[*index].kind {
+                super::CacheKind::Flat(plans) => plans.len(),
+                super::CacheKind::World { .. } => 0,
+            },
+            StripJob::WorldStream { index } => match &self.cache_ref()[*index].kind {
+                super::CacheKind::World { plans, .. } => plans.len(),
+                super::CacheKind::Flat(_) => 0,
+            },
+            // SAFETY: Only the calling thread touches the scratch
+            // here, before dispatch.
+            StripJob::ScratchFlat => unsafe { (*self.scratch.get()).flat.len() },
+            StripJob::Backdrop { batch } => batch.vertices().as_chunks::<3>().0.len(),
+            _ => 0,
+        };
         let (chunks_per_thread, min_chunk) = match &job {
             StripJob::BatchZ { .. } => (2, 16),
+            StripJob::FlatStream { .. }
+            | StripJob::WorldStream { .. }
+            | StripJob::ScratchFlat
+            | StripJob::Backdrop { .. }
+                if entries >= 512 =>
+            {
+                (2, 16)
+            }
             _ => (8, 8),
         };
         self.run_ranges(job, run, self.height, chunks_per_thread, min_chunk);
