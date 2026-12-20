@@ -18,7 +18,10 @@ pub(crate) struct FlatCtx {
 
 /// Per-block f32 inputs for the world kernel. Colors ride in byte
 /// units over w (straight byte value times inverse w), matching
-/// the gradients the plan stores in 0..1 units scaled by 255.
+/// the gradients the plan stores in 0..1 units scaled by 255. The
+/// alpha lane rides in 0..1 units over w instead, and for the
+/// constant-alpha blend the rasterizer has already premultiplied
+/// the color lanes by the shared alpha.
 #[derive(Clone, Copy)]
 pub(crate) struct WorldCtx {
     pub(crate) acc_iw: f32,
@@ -32,22 +35,22 @@ pub(crate) struct WorldCtx {
 }
 
 fn mask_bits<const L: usize>(mask: Mask<i32, L>) -> u32 {
-    mask.to_array()
-        .iter()
-        .enumerate()
-        .fold(0u32, |bits, (i, &on)| bits | ((on as u32) << i))
+    let bits = mask.to_bitmask();
+    let valid = if L >= 32 { u32::MAX } else { (1u32 << L) - 1 };
+    (bits as u32) & valid
 }
 
 fn load_packed<const L: usize>(dst: &[u8]) -> Simd<u32, L> {
-    Simd::from_array(core::array::from_fn(|i| {
-        u32::from_le_bytes(dst[i * 4..i * 4 + 4].try_into().unwrap())
-    }))
+    // SAFETY: Callers pass exactly `L` pixels (4L bytes), the size
+    // of one `Simd<u32, L>`. The read is unaligned, so any byte
+    // offset the caller computed is valid.
+    unsafe { core::ptr::read_unaligned(dst.as_ptr().cast::<Simd<u32, L>>()) }
 }
 
 fn store_packed<const L: usize>(dst: &mut [u8], packed: Simd<u32, L>) {
-    for (i, pixel) in packed.to_array().iter().enumerate() {
-        dst[i * 4..i * 4 + 4].copy_from_slice(&pixel.to_le_bytes());
-    }
+    // SAFETY: Same contract as `load_packed`: `dst` holds `L`
+    // pixels and the write covers exactly those bytes.
+    unsafe { core::ptr::write_unaligned(dst.as_mut_ptr().cast::<Simd<u32, L>>(), packed) }
 }
 
 /// Shared fixed-point source-over blend over one lane block. `src`
@@ -74,22 +77,45 @@ fn store_packed<const L: usize>(dst: &mut [u8], packed: Simd<u32, L>) {
 /// The flat, backdrop and fringe rasterizers clamp their block
 /// accumulators to that range for opaque blends, and the world
 /// kernel clamps straight color to [0, 255] before scaling. From
-/// the clamped block start, the stepped value at a covered lane
-/// differs from the true source there (a convex combination of
-/// vertex colors, hence in range) by the resync error above,
-/// under 0.01 byte, so it cannot reach the half-byte overshoot
-/// that would bleed into a neighboring packed channel after
-/// rounding. Non-opaque lanes keep the clamp: their blended sum
-/// can legitimately exceed the source range before rounding.
+/// the clamped block start, the
+/// stepped value at a covered lane differs from the true source
+/// there (a convex combination of vertex colors, hence in range)
+/// by the resync error above, under 0.01 byte, so it cannot reach
+/// the half-byte overshoot that would bleed into a neighboring
+/// packed channel after rounding. Non-opaque lanes keep the
+/// clamp: their blended sum can legitimately exceed the source
+/// range before rounding.
+///
+/// The non-premultiplied premultiply runs in f32: `src` holds Q16
+/// magnitudes below 2^26 and the clamped `alpha_q` fits the f32
+/// mantissa exactly, so converting, multiplying by alpha scaled
+/// by 2^-24 and truncating back lands within a few Q16 units of
+/// the exact i64 product above, far inside the same margin.
 #[inline(always)]
-fn blend_core<const L: usize, const PREMULTIPLIED: bool, const OPAQUE: bool>(
+fn blend_core<
+    const L: usize,
+    const PREMULTIPLIED: bool,
+    const OPAQUE: bool,
+    const CLAMP_ALPHA: bool,
+>(
     dst: &[u8],
     src: [Simd<i32, L>; 3],
     alpha_q: Simd<i32, L>,
 ) -> (Simd<u32, L>, Mask<i32, L>, Simd<u32, L>) {
-    let alpha = alpha_q
-        .simd_max(Simd::splat(0))
-        .simd_min(Simd::splat(1 << 24));
+    // Callers pass a splat already proven inside [0, 1<<24] for the
+    // constant modes, so only the per-lane general alpha clamps.
+    let alpha = if CLAMP_ALPHA {
+        alpha_q
+            .simd_max(Simd::splat(0))
+            .simd_min(Simd::splat(1 << 24))
+    } else {
+        alpha_q
+    };
+    let alpha_f = if PREMULTIPLIED {
+        Simd::splat(0.)
+    } else {
+        alpha.cast::<f32>() * Simd::splat(1. / 16_777_216.)
+    };
     let rest = Simd::splat(1 << 24) - alpha;
     let rest_u = rest.cast::<u32>();
     // One packed load feeds every channel extraction and lets
@@ -109,8 +135,13 @@ fn blend_core<const L: usize, const PREMULTIPLIED: bool, const OPAQUE: bool>(
         let source = if PREMULTIPLIED {
             src[channel]
         } else {
-            let product = src[channel].cast::<i64>() * alpha.cast::<i64>();
-            (product >> 24).cast::<i32>()
+            // SAFETY: every source lane reaching this core is a
+            // block accumulator plus at most 15 bounded steps, so
+            // its magnitude stays below 2^29 (see the callers'
+            // clamps and the plan step bound), and alpha_f lies in
+            // [0, 1]. The product is finite and inside the i32
+            // conversion range.
+            unsafe { (src[channel].cast::<f32>() * alpha_f).to_int_unchecked() }
         };
         let mut value = if OPAQUE { source } else { source + dst_term };
         if !OPAQUE {
@@ -147,11 +178,11 @@ pub(crate) fn flat_kernel<const L: usize>(dst: &mut [u8], ctx: &FlatCtx) -> u32 
     let lanes = Simd::<i32, L>::from_array(core::array::from_fn(|i| i as i32));
     let src = core::array::from_fn(|c| Simd::splat(ctx.acc[c]) + Simd::splat(ctx.step[c]) * lanes);
     let (packed, fallback, packed_dst) = match ctx.blend {
-        BlendMode::Opaque => blend_core::<L, true, true>(dst, src, Simd::splat(1 << 24)),
+        BlendMode::Opaque => blend_core::<L, true, true, false>(dst, src, Simd::splat(1 << 24)),
         BlendMode::ConstAlpha => {
-            blend_core::<L, true, false>(dst, src, Simd::splat(ctx.const_alpha_q))
+            blend_core::<L, true, false, false>(dst, src, Simd::splat(ctx.const_alpha_q))
         }
-        BlendMode::General => blend_core::<L, false, false>(
+        BlendMode::General => blend_core::<L, false, false, true>(
             dst,
             src,
             Simd::splat(ctx.alpha_acc) + Simd::splat(ctx.alpha_step) * lanes,
@@ -188,30 +219,22 @@ pub(crate) fn world_kernel<const L: usize>(
         let straight = straight
             .simd_max(Simd::splat(0.))
             .simd_min(Simd::splat(255.));
-        // SAFETY: the clamp above bounds every lane to [0, 255], so
-        // the scaled value stays inside the i32 conversion range
-        // and the truncating cast is exact in range.
+        // SAFETY: the clamp bounds every lane to [0, 255], so the
+        // scaled value stays inside the i32 conversion range and
+        // the truncating cast is exact in range.
         src[c] = unsafe { (straight * Simd::splat(65_536.) + Simd::splat(0.5)).to_int_unchecked() };
     }
-    // acc_cw rides in byte units, so the alpha lane needs its
-    // 255 scale removed before the [0, 1] clamp.
-    let alpha01 = ((Simd::splat(ctx.acc_cw[3]) + Simd::splat(ctx.step_cw[3]) * lanes) * inv_iw
-        / Simd::splat(255.))
-    .simd_max(Simd::splat(0.))
-    .simd_min(Simd::splat(1.));
+    // The rasterizer premultiplies the constant-alpha gradients
+    // and carries the alpha lane in 0..1 units over w, so only the
+    // general blend evaluates an alpha lane here.
     let (alpha_q, premultiplied, opaque) = match ctx.blend {
         BlendMode::Opaque => (Simd::splat(1 << 24), true, true),
-        BlendMode::ConstAlpha => {
-            // Premultiply in kernel by the shared alpha. src lanes
-            // hold straight Q16 bytes in [0, 255 << 16], so the i64
-            // product cannot overflow.
-            let factor = Simd::<i64, L>::splat(i64::from(ctx.const_alpha_q));
-            for lane_src in &mut src {
-                *lane_src = (((*lane_src).cast::<i64>() * factor) >> 24).cast::<i32>();
-            }
-            (Simd::splat(ctx.const_alpha_q), true, false)
-        }
+        BlendMode::ConstAlpha => (Simd::splat(ctx.const_alpha_q), true, false),
         BlendMode::General => {
+            let alpha01 = ((Simd::splat(ctx.acc_cw[3]) + Simd::splat(ctx.step_cw[3]) * lanes)
+                * inv_iw)
+                .simd_max(Simd::splat(0.))
+                .simd_min(Simd::splat(1.));
             // SAFETY: alpha01 is clamped to [0, 1] above, so the
             // scaled value stays inside the i32 conversion range.
             let q: Simd<i32, L> = unsafe {
@@ -220,40 +243,36 @@ pub(crate) fn world_kernel<const L: usize>(
             (q, false, false)
         }
     };
-    // Depth candidates are evaluated in f64 pairs and narrowed
-    // to f32, matching the scalar reference depth (the f32 cast
-    // of its f64 affine candidate) up to carried-weight rounding
-    // far below the tie band. Storing a stepped f32 candidate
-    // instead could round up past the reference depth and let
-    // an identical later fragment through the tie fallback.
-    let mut depth_arr = [0f32; L];
-    let mut pair = 0usize;
-    while pair < L {
-        let lane_pair = Simd::<f64, 2>::from_array([pair as f64, (pair + 1) as f64]);
-        let narrowed: Simd<f32, 2> =
-            (Simd::splat(ctx.acc_zw) + Simd::splat(ctx.step_zw) * lane_pair).cast::<f32>();
-        let values = narrowed.to_array();
-        depth_arr[pair] = values[0];
-        depth_arr[pair + 1] = values[1];
-        pair += 2;
-    }
-    let candidate = Simd::<f32, L>::from_array(depth_arr);
-    let stored = Simd::<f32, L>::from_array(core::array::from_fn(|i| depth[i]));
-    let pass = candidate.simd_lt(stored)
-        & candidate.simd_ge(Simd::splat(0.))
-        & candidate.simd_le(Simd::splat(1.));
+    // Depth candidates are evaluated in f64 lanes and narrowed to
+    // f32, matching the scalar reference depth (the f32 cast of
+    // its f64 affine candidate) up to carried-weight rounding far
+    // below the tie band. Storing a stepped f32 candidate instead
+    // could round up past the reference depth and let an identical
+    // later fragment through the tie fallback.
+    let lanes64 = Simd::<f64, L>::from_array(core::array::from_fn(|i| i as f64));
+    let candidate: Simd<f32, L> =
+        (Simd::splat(ctx.acc_zw) + Simd::splat(ctx.step_zw) * lanes64).cast::<f32>();
+    // SAFETY: Callers pass exactly `L` depth lanes, the size of
+    // one `Simd<f32, L>`, at any byte offset. The read does not
+    // require alignment.
+    let stored = unsafe { core::ptr::read_unaligned(depth.as_ptr().cast::<Simd<f32, L>>()) };
+    // The tie band below is a superset of the exact band (the two
+    // range-end terms widen to a plain threshold each), so an
+    // unflagged lane has its candidate inside [eps, 1 - eps] and
+    // the range test in `pass` is already decided. Flagged lanes
+    // keep the stored pixel and depth regardless of `pass`, and
+    // the scalar redo applies the exact range test itself.
     let eps = Simd::splat(1e-5f32);
     let diff = candidate - stored;
-    let tie = candidate.simd_eq(stored)
-        | (diff.simd_lt(eps) & Simd::splat(-1e-5f32).simd_lt(diff))
-        | (candidate.simd_gt(Simd::splat(-1e-5f32)) & candidate.simd_lt(eps))
-        | ((Simd::splat(1.) - candidate).simd_gt(Simd::splat(-1e-5f32))
-            & (Simd::splat(1.) - candidate).simd_lt(eps))
+    let tie = diff.abs().simd_le(eps)
+        | candidate.simd_lt(eps)
+        | candidate.simd_gt(Simd::splat(1. - 1e-5))
         | iw.simd_le(Simd::splat(0.));
+    let pass = candidate.simd_lt(stored);
     let (blended, color_fallback, packed_dst) = match (premultiplied, opaque) {
-        (true, true) => blend_core::<L, true, true>(dst, src, alpha_q),
-        (true, false) => blend_core::<L, true, false>(dst, src, alpha_q),
-        _ => blend_core::<L, false, false>(dst, src, alpha_q),
+        (true, true) => blend_core::<L, true, true, false>(dst, src, alpha_q),
+        (true, false) => blend_core::<L, true, false, false>(dst, src, alpha_q),
+        _ => blend_core::<L, false, false, true>(dst, src, alpha_q),
     };
     // Flagged lanes are recomputed by the caller over the
     // untouched destination, so they keep the original pixel
@@ -262,7 +281,8 @@ pub(crate) fn world_kernel<const L: usize>(
     let kept_pixel = flagged.select(packed_dst, blended);
     store_packed(dst, pass.select(kept_pixel, packed_dst));
     let kept_depth = pass.select(flagged.select(stored, candidate), stored);
-    depth.copy_from_slice(&kept_depth.to_array());
+    // SAFETY: Same `L`-lane contract as the stored load above.
+    unsafe { core::ptr::write_unaligned(depth.as_mut_ptr().cast::<Simd<f32, L>>(), kept_depth) };
     mask_bits(flagged)
 }
 
@@ -296,13 +316,41 @@ unsafe fn world_kernel_avx512(dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx)
     world_kernel::<16>(dst, depth, ctx)
 }
 
-/// Pick the lane width for this process or target.
+/// Runtime AVX2 and AVX-512F presence bits (bit 0 and bit 1),
+/// detected once per process. The lane pick and every kernel
+/// dispatch read the cached byte, so a block costs one relaxed
+/// load where the detection macros threaded a check per call.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+fn detected_features() -> u8 {
+    static CACHE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    let cached = CACHE.load(core::sync::atomic::Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    let mut bits = 0u8;
+    if is_x86_feature_detected!("avx2") {
+        bits |= 1;
+    }
+    if is_x86_feature_detected!("avx512f") {
+        bits |= 2;
+    }
+    // Presence bits never change within a process, so the
+    // fallback lanes value 4 needs the sentinel in a spare bit
+    // to stay cacheable on a baseline machine (bits reads 0 only
+    // before the first store).
+    let bits = bits | 4;
+    CACHE.store(bits, core::sync::atomic::Ordering::Relaxed);
+    bits
+}
+
+/// Lane width for this process or target.
 pub(crate) fn pick_lanes() -> u8 {
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     {
-        if is_x86_feature_detected!("avx512f") {
+        let bits = detected_features();
+        if bits & 2 != 0 {
             16
-        } else if is_x86_feature_detected!("avx2") {
+        } else if bits & 1 != 0 {
             8
         } else {
             4
@@ -354,8 +402,8 @@ pub(crate) fn flat_block_w4(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
 
 pub(crate) fn flat_block_w8(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if is_x86_feature_detected!("avx2") {
-        // SAFETY: the AVX2 check above just passed on this process.
+    if detected_features() & 1 != 0 {
+        // SAFETY: the cached AVX2 bit above just passed on this process.
         return unsafe { flat_kernel_avx2(dst, ctx) };
     }
     #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
@@ -369,8 +417,8 @@ pub(crate) fn flat_block_w8(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
 
 pub(crate) fn flat_block_w16(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if is_x86_feature_detected!("avx512f") {
-        // SAFETY: the AVX-512F check above just passed on this process.
+    if detected_features() & 2 != 0 {
+        // SAFETY: the cached AVX-512F bit above just passed on this process.
         return unsafe { flat_kernel_avx512(dst, ctx) };
     }
     #[cfg(all(
@@ -391,8 +439,8 @@ pub(crate) fn world_block_w4(dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx) 
 
 pub(crate) fn world_block_w8(dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx) -> u32 {
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if is_x86_feature_detected!("avx2") {
-        // SAFETY: the AVX2 check above just passed on this process.
+    if detected_features() & 1 != 0 {
+        // SAFETY: the cached AVX2 bit above just passed on this process.
         return unsafe { world_kernel_avx2(dst, depth, ctx) };
     }
     #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
@@ -405,8 +453,8 @@ pub(crate) fn world_block_w8(dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx) 
 
 pub(crate) fn world_block_w16(dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx) -> u32 {
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if is_x86_feature_detected!("avx512f") {
-        // SAFETY: the AVX-512F check above just passed on this process.
+    if detected_features() & 2 != 0 {
+        // SAFETY: the cached AVX-512F bit above just passed on this process.
         return unsafe { world_kernel_avx512(dst, depth, ctx) };
     }
     #[cfg(all(
