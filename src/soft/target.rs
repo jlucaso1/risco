@@ -1810,7 +1810,7 @@ impl Target<'_> {
         match entry {
             super::WorldEntry::Plan(plan) => {
                 let rejected = if plan.x_end() - plan.x_start() >= SPAN_REJECT_MIN_WIDTH {
-                    self.depth_rejects_all_span(&plan)
+                    self.depth_rejects_all_span(plan)
                 } else {
                     let cand_min = plan
                         .raw()
