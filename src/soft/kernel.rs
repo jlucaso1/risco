@@ -68,6 +68,19 @@ fn store_packed<const L: usize>(dst: &mut [u8], packed: Simd<u32, L>) {
 /// to bytes can therefore differ by at most one. No lane recomputes
 /// through f64 for color; depth ties and coverage keep their exact
 /// fallbacks in the callers.
+///
+/// Opaque lanes skip the clamp below for the same reason: every
+/// opaque source reaching this core is already in [0, 255<<16].
+/// The flat, backdrop and fringe rasterizers clamp their block
+/// accumulators to that range for opaque blends, and the world
+/// kernel clamps straight color to [0, 255] before scaling. From
+/// the clamped block start, the stepped value at a covered lane
+/// differs from the true source there (a convex combination of
+/// vertex colors, hence in range) by the resync error above,
+/// under 0.01 byte, so it cannot reach the half-byte overshoot
+/// that would bleed into a neighboring packed channel after
+/// rounding. Non-opaque lanes keep the clamp: their blended sum
+/// can legitimately exceed the source range before rounding.
 #[inline(always)]
 fn blend_core<const L: usize, const PREMULTIPLIED: bool, const OPAQUE: bool>(
     dst: &[u8],

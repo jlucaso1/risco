@@ -5475,6 +5475,51 @@ mod tests {
         }
     }
 
+    /// Saturated steep gradients: the opaque clamp moved from
+    /// the kernel into the rasterizers relies on the stepped
+    /// value staying within half a byte of the true source at
+    /// every interior lane (see blend_core). These decks put
+    /// channels at 0 and 255 with long spans so an unbounded
+    /// overshoot would bleed into the neighboring packed
+    /// channel and show up here as a multi-step delta.
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_saturated_gradient_stays_within_one_step() {
+        let clear = [9, 16, 33, 255];
+        let mut batch = Batch::default();
+        for tri in [
+            [
+                Vertex::new([0., 0., 0.], [255, 0, 255, 255]),
+                Vertex::new([63., 0., 0.], [255, 255, 0, 255]),
+                Vertex::new([0., 47., 0.], [0, 255, 255, 255]),
+            ],
+            [
+                Vertex::new([63., 47., 0.], [0, 0, 0, 255]),
+                Vertex::new([0., 47., 0.], [255, 255, 255, 255]),
+                Vertex::new([63., 0., 0.], [255, 0, 0, 128]),
+            ],
+            [
+                Vertex::new([2., 40., 0.], [255, 255, 255, 200]),
+                Vertex::new([61., 44., 0.], [0, 0, 0, 200]),
+                Vertex::new([32., 4., 0.], [255, 0, 255, 90]),
+            ],
+            [
+                Vertex::new([0., 24., 0.], [0, 255, 0, 255]),
+                Vertex::new([63., 24., 0.], [255, 0, 255, 255]),
+                Vertex::new([63., 25., 0.], [0, 0, 255, 255]),
+            ],
+        ] {
+            batch.triangle(tri).unwrap();
+        }
+        let want = soft_flat_pixels(&batch, 64, 48, clear, None, true);
+        for lanes in [4u8, 8, 16] {
+            let got = soft_flat_pixels(&batch, 64, 48, clear, Some(lanes), false);
+            assert_within_one(&got, &want, &format!("saturated lanes {lanes}"));
+        }
+        let got = soft_flat_pixels(&batch, 64, 48, clear, None, false);
+        assert_within_one(&got, &want, "saturated dispatched");
+    }
+
     #[cfg(feature = "soft")]
     #[test]
     fn soft_retained_stream_matches_scalar_and_tracks_edits() {
