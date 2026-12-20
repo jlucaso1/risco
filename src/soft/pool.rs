@@ -58,14 +58,20 @@ struct Shared {
     work: Condvar,
     done: Condvar,
     next: AtomicUsize,
-    // Lock-free mirrors of the generation and of the finished
-    // worker count. Workers and the caller spin briefly on these
-    // before parking on the condition variables, so a job that
-    // follows the previous one within a frame does not pay a
-    // futex sleep and wake round trip. The mutex state stays the
-    // authority for the job payload and for the parked path.
-    generation: AtomicU64,
-    finished: AtomicUsize,
+    // Lock-free mirror packing the published generation in the
+    // high word and the finished-worker count for that
+    // generation in the low word. Workers and the caller spin
+    // briefly on it before parking on the condition variables,
+    // so a job that follows the previous one within a frame
+    // does not pay a futex sleep and wake round trip. Packing
+    // generation and count in one word lets the publisher reset
+    // the count and bump the generation with a single store, so
+    // a tardy increment from the previous job can never land in
+    // the next job's count: the compare-exchange below only
+    // increments while the generation still matches. The mutex
+    // state stays the authority for the job payload and for
+    // the parked completion path.
+    mirror: AtomicU64,
 }
 
 /// Spin budget for the lock-free wait front-end, in atomic-load
@@ -76,8 +82,29 @@ struct Shared {
 /// many loads per worker per frame.
 const SPIN_BUDGET: usize = 2000;
 
+/// Spin budget for the caller joining a job, in atomic-load
+/// iterations. The caller reaches the join when its own chunk
+/// grabs run out, which is usually while the slowest worker is
+/// still finishing its last chunk, so a short spin here would
+/// only trade places with the condvar wait below and pay its
+/// wake latency on top. A longer caller spin covers most of
+/// those tails outright. Workers keep the short budget above:
+/// spinning workers burn cores the caller could be using for
+/// serial phases between jobs, while the caller at the join
+/// has no other work to switch to.
+const JOIN_SPIN_BUDGET: usize = 200_000;
+
+/// Generation half of the packed mirror word.
+fn mirror_gen(mirror: u64) -> u64 {
+    (mirror >> 32) as u32 as u64
+}
+
 fn spin_until(mut ready: impl FnMut() -> bool) -> bool {
-    for _ in 0..SPIN_BUDGET {
+    spin_until_budget(&mut ready, SPIN_BUDGET)
+}
+
+fn spin_until_budget(mut ready: impl FnMut() -> bool, budget: usize) -> bool {
+    for _ in 0..budget {
         if ready() {
             return true;
         }
@@ -125,8 +152,7 @@ impl WorkerPool {
             work: Condvar::new(),
             done: Condvar::new(),
             next: AtomicUsize::new(0),
-            generation: AtomicU64::new(0),
-            finished: AtomicUsize::new(0),
+            mirror: AtomicU64::new(0),
         });
         let mut pool = Self {
             shared,
@@ -247,7 +273,14 @@ impl WorkerPool {
         }
         let generation = {
             let mut state = self.shared.state.lock().unwrap();
-            state.generation = state.generation.wrapping_add(1).max(1);
+            // Generations live in the mirror's high word, so
+            // they cycle through its low 32 bits and never take
+            // the value zero (zero means no job published yet
+            // to a spinning worker). A worker cannot lag a full
+            // cycle behind: every publish waits for the previous
+            // job's workers to report done first.
+            let next = (state.generation as u32).wrapping_add(1);
+            state.generation = u64::from(if next == 0 { 1 } else { next });
             state.job = Some(Job {
                 generation: state.generation,
                 run,
@@ -260,11 +293,13 @@ impl WorkerPool {
             state.workers_done = 0;
             self.shared.next.store(0, Ordering::SeqCst);
             let generation = state.generation;
-            // Reset the mirror before publishing the generation so
-            // a worker that finishes this job cannot increment the
-            // previous job's count.
-            self.shared.finished.store(0, Ordering::SeqCst);
-            self.shared.generation.store(generation, Ordering::Release);
+            // Publish the generation and reset the finished
+            // count in one store. Workers still completing the
+            // previous job see the new generation and skip
+            // their increment instead of corrupting this count.
+            self.shared
+                .mirror
+                .store((generation as u32 as u64) << 32, Ordering::Release);
             self.shared.work.notify_all();
             generation
         };
@@ -276,13 +311,25 @@ impl WorkerPool {
             };
             run(ctx, top, bottom, 0);
         }
-        // Spin briefly on the mirror count before parking. The
-        // condvar wait below stays the authority and rechecks
-        // the mutex state, so a missed mirror update only costs
-        // the spin, never correctness.
-        let _ = spin_until(|| self.shared.finished.load(Ordering::Acquire) >= self.threads - 1);
+        // Spin briefly on the mirror count before parking.
+        // Workers increment the mutex count before the mirror,
+        // so a completed mirror also proves the mutex count is
+        // complete and the lock below does not sleep on the
+        // condvar. The condvar wait stays for a caller whose
+        // spin budget ran out while a worker held a long tail
+        // chunk; it rechecks the mutex state, so a missed
+        // mirror update only costs the spin, never correctness.
+        let generation_word = (generation as u32 as u64) << 32;
+        let _ = spin_until_budget(
+            || {
+                let mirror = self.shared.mirror.load(Ordering::Acquire);
+                mirror >= generation_word + (self.threads - 1) as u64
+                    && (mirror & 0xffff_ffff_0000_0000) == generation_word
+            },
+            JOIN_SPIN_BUDGET,
+        );
         let mut state = self.shared.state.lock().unwrap();
-        while state.workers_done < self.threads - 1 {
+        while state.generation == generation && state.workers_done < self.threads - 1 {
             state = self.shared.done.wait(state).unwrap();
         }
         debug_assert_eq!(state.job.map(|job| job.generation), Some(generation));
@@ -304,7 +351,7 @@ fn worker_loop(shared: Arc<Shared>, id: usize) {
         // takes the mutex to copy the job, which keeps the job
         // payload under its existing publication contract; the
         // spin only skips the futex sleep and wake.
-        let _ = spin_until(|| shared.generation.load(Ordering::Acquire) != seen);
+        let _ = spin_until(|| mirror_gen(shared.mirror.load(Ordering::Acquire)) != seen);
         let job = {
             let mut state = shared.state.lock().unwrap();
             loop {
@@ -325,15 +372,37 @@ fn worker_loop(shared: Arc<Shared>, id: usize) {
             };
             (job.run)(job.ctx, top, bottom, id);
         }
-        // Mirror the completion before taking the mutex so a
-        // spinning caller can leave its wait without queueing
-        // behind this lock. The mutex count below stays the
-        // parked path's authority.
-        shared.finished.fetch_add(1, Ordering::AcqRel);
-        let mut state = shared.state.lock().unwrap();
-        state.workers_done += 1;
-        if state.workers_done == job.threads - 1 {
-            shared.done.notify_one();
+        // Count completion under the mutex first, then mirror
+        // it. The mirrored count therefore only reaches the
+        // worker total after every worker incremented the mutex
+        // count, so a caller leaving its spin on the mirror
+        // finds the mutex count already complete instead of
+        // sleeping on the condvar for the queued increments.
+        // The generation check keeps a tardy completion from
+        // counting toward a job the caller already replaced
+        // through the parked path.
+        {
+            let mut state = shared.state.lock().unwrap();
+            if state.generation == job.generation {
+                state.workers_done += 1;
+                if state.workers_done == job.threads - 1 {
+                    shared.done.notify_one();
+                }
+            }
+        }
+        loop {
+            let mirror = shared.mirror.load(Ordering::Acquire);
+            if mirror_gen(mirror) != job.generation {
+                break;
+            }
+            let bumped = (mirror & 0xffff_ffff_0000_0000) | (mirror as u32 as u64).wrapping_add(1);
+            if shared
+                .mirror
+                .compare_exchange_weak(mirror, bumped, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
         }
     }
 }
