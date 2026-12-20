@@ -8,6 +8,7 @@ edition = "2024"
 description = "Retained 2D and 3D drawing with native windows, Vulkan and CPU rasterization"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/jlucaso1/risco"
 keywords = ["graphics", "wayland", "windows", "vulkan"]
 categories = ["graphics", "rendering"]
 include = ["/src/**", "/examples/**", "/bench/**", "/tools/**", "/README.md", "/LICENSE"]
