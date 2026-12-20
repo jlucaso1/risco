@@ -2,7 +2,9 @@
 name = "risco"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100.1"
+# No rust-version field. The pinned nightly in rust-toolchain.toml
+# (nightly-2026-11-13) replaces the numeric MSRV, and the README
+# Test section documents the pin.
 description = "Retained 2D and 3D drawing with native windows, Vulkan and CPU rasterization"
 license = "MIT"
 readme = "README.md"
