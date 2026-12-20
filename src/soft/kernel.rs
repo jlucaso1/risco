@@ -396,10 +396,19 @@ pub(crate) fn world_kernel<const L: usize, const TAIL: bool>(
     // the scalar redo applies the exact range test itself.
     let eps = Simd::splat(1e-5f32);
     let diff = candidate - stored;
-    let tie = diff.abs().simd_le(eps)
-        | candidate.simd_lt(eps)
-        | candidate.simd_gt(Simd::splat(1. - 1e-5))
-        | iw.simd_le(Simd::splat(0.));
+    // Range-end flags as one clamp-and-compare in f32 lanes.
+    // Testing the narrowed candidate directly lets LLVM rewrite
+    // the compares onto the f64 lanes it was cast from, and the
+    // resulting 64-bit masks then pay pack conversions to merge
+    // with the f32 diff and inverse-w masks. Clamping through
+    // max/min keeps every mask in f32 lanes on AVX2. The flagged
+    // set is the old band (`candidate < eps || candidate >
+    // 1 - eps`) plus NaN candidates, which compare unequal
+    // against their clamp; flagged lanes redo through the scalar
+    // path either way, and it rejects a NaN depth on its range
+    // test exactly as the stored-value select did.
+    let clamped = candidate.simd_max(eps).simd_min(Simd::splat(1. - 1e-5));
+    let tie = diff.abs().simd_le(eps) | clamped.simd_ne(candidate) | iw.simd_le(Simd::splat(0.));
     let pass = candidate.simd_lt(stored);
     let (tie, pass) = if TAIL {
         let keep: Mask<i32, L> =
