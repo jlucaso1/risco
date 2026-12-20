@@ -14,7 +14,11 @@ use alloc::vec::Vec;
 /// composites correctly over translucent pixels, and the exported
 /// bytes from [`Offscreen::pixels`] and [`Offscreen::pixel`] are those
 /// premultiplied bytes. The width and height stay fixed until
-/// [`Offscreen::resize`] succeeds, and drawing never allocates.
+/// [`Offscreen::resize`] succeeds, and drawing allocates nothing
+/// after warmup. With the `soft` feature, a retained stream
+/// allocates its snapshot and plans on its first build and a
+/// world composition allocates its depth buffer on its first
+/// use. Both are then reused.
 /// Callers that already own compatible memory draw into it in
 /// place through [`SurfaceMut`] instead of copying each frame.
 pub struct Offscreen {
@@ -260,7 +264,10 @@ impl Offscreen {
 /// This is the [`Offscreen`] drawing surface without the owned
 /// buffer: wrap a framebuffer, a texture staging area or a subarea
 /// of a larger image and draw in place, with no per-frame copy and
-/// no allocation. The caller keeps control of the memory and its
+/// no allocation after warmup. With the `soft` feature the
+/// surface allocates a depth buffer and any retained stream
+/// snapshot on first use and keeps them while it lives. The
+/// caller keeps control of the memory and its
 /// lifetime; dropping the surface hands the bytes back.
 ///
 /// Rows run from the top of the image. Each pixel is four bytes in
