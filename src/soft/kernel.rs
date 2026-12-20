@@ -100,9 +100,11 @@ fn blend_core<const L: usize, const PREMULTIPLIED: bool, const OPAQUE: bool>(
             (product >> 24).cast::<i32>()
         };
         let mut value = if OPAQUE { source } else { source + dst_term };
-        value = value
-            .simd_max(Simd::splat(0))
-            .simd_min(Simd::splat(255 << 16));
+        if !OPAQUE {
+            value = value
+                .simd_max(Simd::splat(0))
+                .simd_min(Simd::splat(255 << 16));
+        }
         out[channel] = (value + Simd::splat(32768)) >> 16;
     }
     if OPAQUE {

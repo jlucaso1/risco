@@ -1062,7 +1062,11 @@ impl Target<'_> {
                 let mut acc_block = [0i32; 4];
                 for c in 0..3 {
                     let value = i64::from(acc[c]) + i64::from(step_q[c]) * dx;
-                    acc_block[c] = value.clamp(-(255 << 16), 2 * (255 << 16)) as i32;
+                    acc_block[c] = if blend == super::BlendMode::Opaque {
+                        value.clamp(0, 255 << 16) as i32
+                    } else {
+                        value.clamp(-(255 << 16), 2 * (255 << 16)) as i32
+                    };
                 }
                 let alpha_value = i64::from(alpha_acc) + i64::from(alpha_step_q) * dx;
                 let ctx = super::FlatCtx {
@@ -1149,7 +1153,11 @@ impl Target<'_> {
         let mut src = [0i32; 3];
         for c in 0..3 {
             let value = i64::from(acc[c]) + i64::from(plan.step_q()[c]) * dx;
-            src[c] = value.clamp(-(255 << 16), 2 * (255 << 16)) as i32;
+            src[c] = if plan.blend() == super::BlendMode::Opaque {
+                value.clamp(0, 255 << 16) as i32
+            } else {
+                value.clamp(-(255 << 16), 2 * (255 << 16)) as i32
+            };
         }
         let alpha_value = i64::from(*alpha_acc) + i64::from(plan.alpha_step_q()) * dx;
         let alpha_block = alpha_value.clamp(0, 1 << 24) as i32;
@@ -2273,7 +2281,11 @@ impl Target<'_> {
                 let mut acc_block = [0i32; 4];
                 for c in 0..3 {
                     let value = i64::from(acc[c]) + i64::from(step_q[c]) * dx;
-                    acc_block[c] = value.clamp(-(255 << 16), 2 * (255 << 16)) as i32;
+                    acc_block[c] = if blend == super::BlendMode::Opaque {
+                        value.clamp(0, 255 << 16) as i32
+                    } else {
+                        value.clamp(-(255 << 16), 2 * (255 << 16)) as i32
+                    };
                 }
                 let alpha_value = i64::from(alpha_acc) + i64::from(alpha_step_q) * dx;
                 let ctx = super::FlatCtx {
