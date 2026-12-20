@@ -412,7 +412,7 @@ impl Signal {
     }
 }
 
-#[cfg(feature = "soft")]
+#[cfg(feature = "soft-present")]
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn GetDC(hwnd: Hwnd) -> *mut std::ffi::c_void;
@@ -445,7 +445,7 @@ unsafe extern "system" {
 
 /// BITMAPINFOHEADER plus the one color entry a 32-bit BI_RGB
 /// section needs in its header block.
-#[cfg(feature = "soft")]
+#[cfg(feature = "soft-present")]
 #[repr(C)]
 struct BitmapInfo {
     size: u32,
@@ -1773,7 +1773,7 @@ impl Connection {
     /// top-down DIB section blitted to the window. The section
     /// lives for this call only. Rows copy with the red and blue
     /// channels swapped into the DIB byte order.
-    #[cfg(feature = "soft")]
+    #[cfg(feature = "soft-present")]
     pub fn present_pixels(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
         // SAFETY: The window thread owns the HWND. Every GDI
         // handle created here is released before returning, the

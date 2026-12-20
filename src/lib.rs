@@ -20,7 +20,7 @@ pub use platform::RedrawHandle;
 #[cfg(all(
     any(target_os = "linux", target_os = "windows"),
     feature = "window",
-    feature = "soft"
+    feature = "soft-present"
 ))]
 pub use platform::with_cpu_window;
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]

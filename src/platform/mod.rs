@@ -1159,7 +1159,7 @@ impl Window<'_> {
     /// This is the presentation route for the `soft` CPU renderer.
     /// It needs no Vulkan device. Get the window from
     /// [`with_cpu_window`].
-    #[cfg(feature = "soft")]
+    #[cfg(feature = "soft-present")]
     pub fn present_pixels(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
         checked_present_len(width, height, pixels.len())?;
         self.0.present_pixels(pixels, width, height)
@@ -1171,7 +1171,7 @@ impl Window<'_> {
 /// also takes a signed byte size, doubled for its two buffers),
 /// so anything past those ranges is rejected here instead of
 /// narrowing inside a native call.
-#[cfg(feature = "soft")]
+#[cfg(feature = "soft-present")]
 fn checked_present_len(width: u32, height: u32, len: usize) -> DrawResult {
     if width == 0 || height == 0 {
         return Err(crate::Error::InvalidSize);
@@ -1362,7 +1362,7 @@ pub fn with_window_options<const N: usize, T>(
 /// wait and frame-request semantics match `with_window`. On
 /// Wayland a compositor without `wl_shm` fails the open with
 /// [`crate::Error::MissingProtocol`] before the body runs.
-#[cfg(feature = "soft")]
+#[cfg(feature = "soft-present")]
 pub fn with_cpu_window<T>(
     title: &CStr,
     size: [u16; 2],
@@ -1472,7 +1472,7 @@ mod tests {
     use crate::Error;
     use std::time::{Duration, Instant};
 
-    #[cfg(feature = "soft")]
+    #[cfg(feature = "soft-present")]
     #[test]
     fn cpu_present_sizes_reject_unrepresentable_frames() {
         use super::checked_present_len;

@@ -29,6 +29,7 @@ vector-font = ["textures"]
 vector = []
 mesh3d = []
 soft = []
+soft-present = []
 
 [[example]]
 name = "prism"

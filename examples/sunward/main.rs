@@ -8,7 +8,7 @@ mod ui;
 use risco::{
     Composition, DrawResult, Error, Event, INPUT_QUEUE_CAPACITY, InputEvent, Window, with_window,
 };
-#[cfg(feature = "soft")]
+#[cfg(all(feature = "soft", feature = "soft-present"))]
 use risco::{Offscreen, with_cpu_window};
 use session::{LAYERS, Painter, Session};
 use sim::Phase;
@@ -56,7 +56,7 @@ fn run() -> DrawResult<()> {
 /// frame renders into an `Offscreen` with the soft renderer and
 /// blits straight pixels to the window. Stats print every 300
 /// frames so a terminal run reports fps and a frame hash.
-#[cfg(feature = "soft")]
+#[cfg(all(feature = "soft", feature = "soft-present"))]
 fn run_soft() -> DrawResult<()> {
     with_cpu_window(c"Sunward | Risco (soft)", [1152, 720], |window| {
         let mut target = Offscreen::new(1152, 720)?;
@@ -99,11 +99,13 @@ fn run_soft() -> DrawResult<()> {
 
 fn main() -> DrawResult {
     if std::env::args().any(|arg| arg == "--soft") {
-        #[cfg(feature = "soft")]
+        #[cfg(all(feature = "soft", feature = "soft-present"))]
         return run_soft();
-        #[cfg(not(feature = "soft"))]
+        #[cfg(not(all(feature = "soft", feature = "soft-present")))]
         {
-            eprintln!("--soft needs the soft feature (build with --features soft)");
+            eprintln!(
+                "--soft needs the soft and soft-present features (build with --features soft,soft-present)"
+            );
             std::process::exit(2);
         }
     }

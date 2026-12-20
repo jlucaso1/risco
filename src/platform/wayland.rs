@@ -107,11 +107,11 @@ unsafe extern "C" {
     #[cfg(feature = "input")]
     static wl_pointer_interface: Interface;
     static wl_keyboard_interface: Interface;
-    #[cfg(feature = "soft")]
+    #[cfg(feature = "soft-present")]
     static wl_shm_interface: Interface;
-    #[cfg(feature = "soft")]
+    #[cfg(feature = "soft-present")]
     static wl_shm_pool_interface: Interface;
-    #[cfg(feature = "soft")]
+    #[cfg(feature = "soft-present")]
     static wl_buffer_interface: Interface;
     fn wl_display_connect(name: *const c_char) -> Ptr;
     fn wl_display_disconnect(display: Ptr);
@@ -151,7 +151,7 @@ struct PollFd {
 }
 const _: () = assert!(size_of::<PollFd>() == 8 && align_of::<PollFd>() == 4);
 
-#[cfg(feature = "soft")]
+#[cfg(feature = "soft-present")]
 unsafe extern "C" {
     fn memfd_create(name: *const c_char, flags: u32) -> i32;
     fn ftruncate(fd: i32, len: i64) -> i32;
@@ -551,11 +551,11 @@ struct State {
     #[cfg(feature = "wake")]
     wake: super::wake::Wake,
     registry: Cell<Ptr>,
-    #[cfg(feature = "soft")]
+    #[cfg(feature = "soft-present")]
     shm: Cell<Ptr>,
-    #[cfg(feature = "soft")]
+    #[cfg(feature = "soft-present")]
     cpu_buffers: [Cell<Ptr>; 4],
-    #[cfg(feature = "soft")]
+    #[cfg(feature = "soft-present")]
     cpu_released: [Cell<bool>; 4],
     wm: Cell<Ptr>,
     compositor: Cell<Ptr>,
@@ -1398,7 +1398,7 @@ unsafe extern "C" fn event(
             }
             return 0;
         }
-        #[cfg(feature = "soft")]
+        #[cfg(feature = "soft-present")]
         if op == 0
             && let Some(slot) = (0..4).find(|&i| object == s.cpu_buffers[i].get())
         {
@@ -1456,7 +1456,7 @@ unsafe extern "C" fn event(
                         &wl_compositor_interface,
                         advertised.clamp(1, 6),
                     ),
-                    #[cfg(feature = "soft")]
+                    #[cfg(feature = "soft-present")]
                     b"wl_shm" => (&s.shm, &wl_shm_interface, 1),
                     b"xdg_wm_base" => (&s.wm, &WM, advertised.clamp(1, 6)),
                     b"wl_seat" => (&s.seat, &wl_seat_interface, 1),
@@ -1576,13 +1576,13 @@ pub(super) struct Connection {
     pub display: Ptr,
     pub surface: Ptr,
     state: State,
-    #[cfg(feature = "soft")]
+    #[cfg(feature = "soft-present")]
     cpu_pool: std::cell::RefCell<Option<CpuPool>>,
-    #[cfg(feature = "soft")]
+    #[cfg(feature = "soft-present")]
     cpu_retired: std::cell::RefCell<Option<CpuPool>>,
 }
 
-#[cfg(feature = "soft")]
+#[cfg(feature = "soft-present")]
 struct CpuPool {
     pool: Ptr,
     buffers: [Ptr; 2],
@@ -1609,9 +1609,9 @@ impl Connection {
                 display,
                 surface: null_mut(),
                 state: State::default(),
-                #[cfg(feature = "soft")]
+                #[cfg(feature = "soft-present")]
                 cpu_pool: std::cell::RefCell::new(None),
-                #[cfg(feature = "soft")]
+                #[cfg(feature = "soft-present")]
                 cpu_retired: std::cell::RefCell::new(None),
             };
             // The dispatcher stores this address. Keep the owner here until all
@@ -2189,7 +2189,7 @@ impl Connection {
 
     /// Whether the compositor advertised `wl_shm`. Checked by
     /// `with_cpu_window` before the body runs.
-    #[cfg(feature = "soft")]
+    #[cfg(feature = "soft-present")]
     pub fn has_shm(&self) -> bool {
         !self.state.shm.get().is_null()
     }
@@ -2206,7 +2206,7 @@ impl Connection {
     /// reading them and unmapping underneath it would fault. A
     /// size or scale change that lands during a wait skips this
     /// frame without attaching it.
-    #[cfg(feature = "soft")]
+    #[cfg(feature = "soft-present")]
     pub fn present_pixels(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
         // SAFETY: The window thread owns this connection. The
         // pools are only touched here and in Drop, which keeps
@@ -2339,7 +2339,7 @@ impl Connection {
     /// Wait until both retired-pool buffers have released. A
     /// close racing the wait ends it with Disconnected and
     /// leaves the retired pool installed for Drop to release.
-    #[cfg(feature = "soft")]
+    #[cfg(feature = "soft-present")]
     fn wait_retired_releases(&self) -> DrawResult {
         while !(self.state.cpu_released[2].get() && self.state.cpu_released[3].get()) {
             self.dispatch()?;
@@ -2353,7 +2353,7 @@ impl Connection {
     /// Destroy the retired pool when both of its buffers have
     /// already released. Non-blocking: an unreleased pool stays
     /// installed for the next resize or for Drop.
-    #[cfg(feature = "soft")]
+    #[cfg(feature = "soft-present")]
     fn finish_retired_if_released(&self) {
         if self.state.cpu_released[2].get()
             && self.state.cpu_released[3].get()
@@ -2375,7 +2375,7 @@ impl Connection {
     /// `pool` holds proxies of this connection and a mapping of
     /// exactly twice `pool.len` bytes. No frame may be in flight
     /// on it.
-    #[cfg(feature = "soft")]
+    #[cfg(feature = "soft-present")]
     unsafe fn destroy_cpu_pool(&self, pool: &CpuPool) {
         unsafe {
             for &buffer in &pool.buffers {
@@ -2405,7 +2405,7 @@ impl Connection {
     /// their doubled byte count fits the i32 pool size argument.
     /// The caller checked both through `checked_present_len`.
     /// `base` is 0 or 2 and those slots are free.
-    #[cfg(feature = "soft")]
+    #[cfg(feature = "soft-present")]
     unsafe fn make_cpu_pool(&self, width: u32, height: u32, base: usize) -> DrawResult<CpuPool> {
         unsafe {
             let len = (width as usize) * (height as usize) * 4;
@@ -2541,7 +2541,7 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         let s = &self.state;
-        #[cfg(feature = "soft")]
+        #[cfg(feature = "soft-present")]
         if let Some(pool) = self.cpu_retired.borrow_mut().take() {
             // SAFETY: No present is in flight while the connection
             // drops on the window thread. Teardown destroys
@@ -2549,7 +2549,7 @@ impl Drop for Connection {
             // the compositor side either way.
             unsafe { self.destroy_cpu_pool(&pool) };
         }
-        #[cfg(feature = "soft")]
+        #[cfg(feature = "soft-present")]
         if let Some(pool) = self.cpu_pool.borrow_mut().take() {
             // SAFETY: Same teardown contract as the retired pool.
             unsafe { self.destroy_cpu_pool(&pool) };
@@ -2978,9 +2978,9 @@ mod tests {
             display: null_mut(),
             surface: null_mut(),
             state: State::default(),
-            #[cfg(feature = "soft")]
+            #[cfg(feature = "soft-present")]
             cpu_pool: std::cell::RefCell::new(None),
-            #[cfg(feature = "soft")]
+            #[cfg(feature = "soft-present")]
             cpu_retired: std::cell::RefCell::new(None),
         };
         let s = &connection.state;
@@ -3273,9 +3273,9 @@ mod tests {
             display: null_mut(),
             surface: null_mut(),
             state: State::default(),
-            #[cfg(feature = "soft")]
+            #[cfg(feature = "soft-present")]
             cpu_pool: std::cell::RefCell::new(None),
-            #[cfg(feature = "soft")]
+            #[cfg(feature = "soft-present")]
             cpu_retired: std::cell::RefCell::new(None),
         };
         let s = &connection.state;
@@ -3303,9 +3303,9 @@ mod tests {
             display: null_mut(),
             surface: null_mut(),
             state: State::default(),
-            #[cfg(feature = "soft")]
+            #[cfg(feature = "soft-present")]
             cpu_pool: std::cell::RefCell::new(None),
-            #[cfg(feature = "soft")]
+            #[cfg(feature = "soft-present")]
             cpu_retired: std::cell::RefCell::new(None),
         };
         let s = &connection.state;
@@ -3455,9 +3455,9 @@ mod tests {
             display: null_mut(),
             surface: null_mut(),
             state: State::default(),
-            #[cfg(feature = "soft")]
+            #[cfg(feature = "soft-present")]
             cpu_pool: std::cell::RefCell::new(None),
-            #[cfg(feature = "soft")]
+            #[cfg(feature = "soft-present")]
             cpu_retired: std::cell::RefCell::new(None),
         };
         let s = &connection.state;
