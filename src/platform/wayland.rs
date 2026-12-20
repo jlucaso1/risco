@@ -2215,6 +2215,20 @@ impl Connection {
                 .as_ref()
                 .is_none_or(|pool| pool.width != width || pool.height != height);
             if stale {
+                // The compositor may still be reading either
+                // buffer of the old pool. Wait for both releases
+                // before destroying it and unmapping, or the
+                // compositor can fault on the gone mapping. A
+                // close racing the wait aborts with the pool
+                // still installed for Drop to release.
+                if slot.is_some() {
+                    while !(self.state.cpu_released[0].get() && self.state.cpu_released[1].get()) {
+                        self.dispatch()?;
+                        if self.state.close.get() {
+                            return Err(Error::Disconnected);
+                        }
+                    }
+                }
                 if let Some(old) = slot.take() {
                     drop(slot);
                     self.destroy_cpu_pool(&old);
@@ -2238,7 +2252,16 @@ impl Connection {
             // A resize or scale change processed during the wait
             // invalidates this frame size. Skip the attach and
             // let the redraw it raises present at the new size.
+            // Retire the outstanding frame callback first: it was
+            // requested before this present, and leaving it live
+            // would suppress the queued redraw forever because
+            // no commit remains to complete it.
             if self.size() != [width as i32, height as i32] {
+                let callback = self.state.callback.replace(null_mut());
+                if !callback.is_null() {
+                    wl_proxy_destroy(callback);
+                }
+                self.state.dirty.set(true);
                 return Ok(());
             }
             // Straight RGBA to premultiplied ARGB8888, the layout
@@ -2291,6 +2314,10 @@ impl Connection {
                 wl_proxy_marshal_flags(buffer, 0, null(), buffer_version, 1);
             }
             wl_proxy_marshal_flags(pool.pool, 1, null(), 1, 1);
+            // Let the compositor process the destructors before
+            // the mapping goes away. Best effort: a broken
+            // connection is already gone at this point.
+            let _ = wl_display_roundtrip(self.display);
             munmap(pool.map.cast(), pool.len * 2);
         }
     }
