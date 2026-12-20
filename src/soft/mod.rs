@@ -51,8 +51,8 @@ mod target;
 pub(crate) use pool::WorkerPool;
 
 pub(crate) use kernel::{
-    FlatCtx, WorldCtx, flat_block_for, flat_block_tail_for, flat_segment_for, flat_tail_opaque_for,
-    pick_lanes, world_block_for,
+    FlatCtx, WorldCtx, flat_block_for, flat_block_tail_for, flat_row_opaque_for,
+    flat_tail_opaque_for, pick_lanes, world_block_for,
 };
 pub(crate) use plan::{
     BlendMode, Build, SlimTri, SlimWorldTri, WorldTriRaw, eval_world_pixel, normalize_world,
