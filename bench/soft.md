@@ -23,8 +23,13 @@ and fence wait, which carries no readback in its loop. Run each mode
 at least twice and alternate order when comparing builds. Check that
 hashes match between builds before comparing timings. A hash change
 against the scalar build is a correctness failure, not a tuning
-result. The unit tests in `src/offscreen.rs` pin soft against scalar
-byte equality per lane width.
+result. Scalar equality is not a soft-bench comparison. The bench
+needs the `soft` feature, and a no-soft build of it cannot draw the
+world modes at all, since the scalar renderer rejects world layers.
+The scalar reference for every mode is the in-crate unit tests,
+which draw the same decks through the scalar path by disabling the
+SIMD dispatch and compare bytes directly. Compare soft-bench hashes
+across soft builds to catch regressions between soft revisions.
 
 ## Modes
 
