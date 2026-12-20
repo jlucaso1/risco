@@ -41,9 +41,7 @@ mod kernel;
 mod plan;
 mod target;
 
-pub(crate) use kernel::{
-    FlatCtx, WorldCtx, blend_pixel_fixed, flat_block_for, pick_lanes, world_block_for,
-};
+pub(crate) use kernel::{FlatCtx, WorldCtx, flat_block_for, pick_lanes, world_block_for};
 pub(crate) use plan::{
     BlendMode, Build, SlimTri, SlimWorldTri, WorldTriRaw, eval_world_pixel, normalize_world,
 };

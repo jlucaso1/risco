@@ -49,6 +49,82 @@ pub(crate) enum Build<T> {
     Ineligible,
 }
 
+/// Shared ordered geometry for both plan constructors: winding
+/// normalization, sliver guard, bounds and edge steps.
+struct PlanGeometry {
+    xs: [f64; 3],
+    ys: [f64; 3],
+    order: [usize; 3],
+    area: f64,
+    span_prod: f64,
+    x_start: u32,
+    x_end: u32,
+    y_start: u32,
+    y_end: u32,
+    top_left: [bool; 3],
+    step_w_x: [f64; 3],
+    inv_step_w_x: [f64; 3],
+    guard_eps: f64,
+}
+
+fn plan_geometry(xs_in: [f64; 3], ys_in: [f64; 3], width: u32, height: u32) -> Build<PlanGeometry> {
+    let signed = edge_xy(xs_in[0], ys_in[0], xs_in[1], ys_in[1], xs_in[2], ys_in[2]);
+    if signed == 0. {
+        return Build::Skip;
+    }
+    let order = if signed < 0. { [0, 2, 1] } else { [0, 1, 2] };
+    let xs = [xs_in[order[0]], xs_in[order[1]], xs_in[order[2]]];
+    let ys = [ys_in[order[0]], ys_in[order[1]], ys_in[order[2]]];
+    let area = signed.abs();
+    let (min_x, max_x) = (
+        xs.iter().copied().fold(f64::INFINITY, f64::min),
+        xs.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+    );
+    let (min_y, max_y) = (
+        ys.iter().copied().fold(f64::INFINITY, f64::min),
+        ys.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+    );
+    let span_prod = (max_x - min_x + 1.) * (max_y - min_y + 1.);
+    if !span_prod.is_finite() {
+        return Build::Ineligible;
+    }
+    // Sliver guard, the same ratio the scalar stepped path
+    // requires before its fixed-point steps may stand in for
+    // direct f64 weights.
+    if area * 16_777_216. < span_prod {
+        return Build::Ineligible;
+    }
+    let x_start = clamp_floor_u32(min_x, width);
+    let x_end = clamp_ceil_u32(max_x, width);
+    let y_start = clamp_floor_u32(min_y, height);
+    let y_end = clamp_ceil_u32(max_y, height);
+    if x_start >= x_end || y_start >= y_end {
+        return Build::Skip;
+    }
+    let top_left = [
+        top_left_xy(xs[1], ys[1], xs[2], ys[2]),
+        top_left_xy(xs[2], ys[2], xs[0], ys[0]),
+        top_left_xy(xs[0], ys[0], xs[1], ys[1]),
+    ];
+    let step_w_x = [-(ys[2] - ys[1]), -(ys[0] - ys[2]), -(ys[1] - ys[0])];
+    let inv_step_w_x = step_w_x.map(|step| if step == 0. { 0. } else { 1. / step });
+    Build::Plan(PlanGeometry {
+        xs,
+        ys,
+        order,
+        area,
+        span_prod,
+        x_start,
+        x_end,
+        y_start,
+        y_end,
+        top_left,
+        step_w_x,
+        inv_step_w_x,
+        guard_eps: span_prod * (1. / 1_099_511_627_776.),
+    })
+}
+
 /// One flat triangle as a slim plan. Fields stay private and the
 /// only constructor is [`SlimTri::try_new`], so every value of this
 /// type has passed the guards the affine kernel relies on.
@@ -90,45 +166,31 @@ impl SlimTri {
         {
             return Build::Skip;
         }
-        let signed = edge_xy(xs_in[0], ys_in[0], xs_in[1], ys_in[1], xs_in[2], ys_in[2]);
-        if signed == 0. {
-            return Build::Skip;
-        }
-        let order = if signed < 0. { [0, 2, 1] } else { [0, 1, 2] };
-        let pick = |xs: &[f64; 3]| [xs[order[0]], xs[order[1]], xs[order[2]]];
-        let xs = pick(&xs_in);
-        let ys = pick(&ys_in);
+        let geom = match plan_geometry(xs_in, ys_in, width, height) {
+            Build::Plan(geom) => geom,
+            Build::Skip => return Build::Skip,
+            Build::Ineligible => return Build::Ineligible,
+        };
+        let PlanGeometry {
+            xs,
+            ys,
+            order,
+            area,
+            span_prod,
+            x_start,
+            x_end,
+            y_start,
+            y_end,
+            top_left,
+            step_w_x,
+            inv_step_w_x,
+            guard_eps,
+        } = geom;
         let colors = [
             colors_in[order[0]],
             colors_in[order[1]],
             colors_in[order[2]],
         ];
-        let area = signed.abs();
-        let (min_x, max_x) = (
-            xs.iter().copied().fold(f64::INFINITY, f64::min),
-            xs.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-        );
-        let (min_y, max_y) = (
-            ys.iter().copied().fold(f64::INFINITY, f64::min),
-            ys.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-        );
-        let span_prod = (max_x - min_x + 1.) * (max_y - min_y + 1.);
-        if !span_prod.is_finite() {
-            return Build::Ineligible;
-        }
-        // Sliver guard, the same ratio the scalar stepped path
-        // requires before its fixed-point steps may stand in for
-        // direct f64 weights.
-        if area * 16_777_216. < span_prod {
-            return Build::Ineligible;
-        }
-        let x_start = clamp_floor_u32(min_x, width);
-        let x_end = clamp_ceil_u32(max_x, width);
-        let y_start = clamp_floor_u32(min_y, height);
-        let y_end = clamp_ceil_u32(max_y, height);
-        if x_start >= x_end || y_start >= y_end {
-            return Build::Skip;
-        }
         let alphas = [colors[0][3], colors[1][3], colors[2][3]];
         let (blend, const_alpha) = BlendMode::classify(alphas);
         if colors[0] == colors[1] && colors[1] == colors[2] {
@@ -145,13 +207,6 @@ impl SlimTri {
                 _ => return Build::Ineligible,
             }
         }
-        let top_left = [
-            top_left_xy(xs[1], ys[1], xs[2], ys[2]),
-            top_left_xy(xs[2], ys[2], xs[0], ys[0]),
-            top_left_xy(xs[0], ys[0], xs[1], ys[1]),
-        ];
-        let step_w_x = [-(ys[2] - ys[1]), -(ys[0] - ys[2]), -(ys[1] - ys[0])];
-        let inv_step_w_x = step_w_x.map(|step| if step == 0. { 0. } else { 1. / step });
         let premultiply = match blend {
             BlendMode::Opaque => 1.0,
             BlendMode::ConstAlpha => f64::from(const_alpha),
@@ -191,7 +246,7 @@ impl SlimTri {
             colors,
             top_left,
             area,
-            guard_eps: span_prod * (1. / 1_099_511_627_776.),
+            guard_eps,
             x_start,
             x_end,
             y_start,
@@ -348,37 +403,37 @@ impl SlimWorldTri {
                 raw.depth[order[2]],
             ],
         };
-        let (p, q, r) = (raw_in.screen[0], raw_in.screen[1], raw_in.screen[2]);
-        let signed = edge_xy(p[0], p[1], q[0], q[1], r[0], r[1]);
-        if signed == 0. {
-            return Build::Skip;
-        }
-        let raw = ordered(raw_in, if signed < 0. { [0, 2, 1] } else { [0, 1, 2] });
-        let xs = [raw.screen[0][0], raw.screen[1][0], raw.screen[2][0]];
-        let ys = [raw.screen[0][1], raw.screen[1][1], raw.screen[2][1]];
-        let area = signed.abs();
-        let (min_x, max_x) = (
-            xs.iter().copied().fold(f64::INFINITY, f64::min),
-            xs.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-        );
-        let (min_y, max_y) = (
-            ys.iter().copied().fold(f64::INFINITY, f64::min),
-            ys.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-        );
-        let span_prod = (max_x - min_x + 1.) * (max_y - min_y + 1.);
-        if !span_prod.is_finite() {
-            return Build::Ineligible;
-        }
-        if area * 16_777_216. < span_prod {
-            return Build::Ineligible;
-        }
-        let x_start = clamp_floor_u32(min_x, width);
-        let x_end = clamp_ceil_u32(max_x, width);
-        let y_start = clamp_floor_u32(min_y, height);
-        let y_end = clamp_ceil_u32(max_y, height);
-        if x_start >= x_end || y_start >= y_end {
-            return Build::Skip;
-        }
+        let xs_in = [
+            raw_in.screen[0][0],
+            raw_in.screen[1][0],
+            raw_in.screen[2][0],
+        ];
+        let ys_in = [
+            raw_in.screen[0][1],
+            raw_in.screen[1][1],
+            raw_in.screen[2][1],
+        ];
+        let geom = match plan_geometry(xs_in, ys_in, width, height) {
+            Build::Plan(geom) => geom,
+            Build::Skip => return Build::Skip,
+            Build::Ineligible => return Build::Ineligible,
+        };
+        let PlanGeometry {
+            xs,
+            ys,
+            order,
+            area,
+            x_start,
+            x_end,
+            y_start,
+            y_end,
+            top_left,
+            step_w_x,
+            inv_step_w_x,
+            guard_eps,
+            ..
+        } = geom;
+        let raw = ordered(raw_in, order);
         // Perspective interpolation is a convex combination with
         // positive weights inside the triangle, so a depth range
         // fully outside [0, 1] at the vertices covers nothing.
@@ -390,13 +445,6 @@ impl SlimWorldTri {
         let cw =
             core::array::from_fn(|i| core::array::from_fn(|c| raw.colors[i][c] * raw.inv_w[i]));
         let zw = raw.depth;
-        let top_left = [
-            top_left_xy(xs[1], ys[1], xs[2], ys[2]),
-            top_left_xy(xs[2], ys[2], xs[0], ys[0]),
-            top_left_xy(xs[0], ys[0], xs[1], ys[1]),
-        ];
-        let step_w_x = [-(ys[2] - ys[1]), -(ys[0] - ys[2]), -(ys[1] - ys[0])];
-        let inv_step_w_x = step_w_x.map(|step| if step == 0. { 0. } else { 1. / step });
         let gradient =
             |values: [f64; 3]| (0..3).map(|i| values[i] * step_w_x[i] / area).sum::<f64>();
         let step_iw_x = gradient(raw.inv_w);
@@ -438,7 +486,7 @@ impl SlimWorldTri {
             zw,
             top_left,
             area,
-            guard_eps: span_prod * (1. / 1_099_511_627_776.),
+            guard_eps,
             x_start,
             x_end,
             y_start,

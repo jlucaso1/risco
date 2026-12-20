@@ -120,64 +120,6 @@ fn blend_core<const L: usize, const PREMULTIPLIED: bool, const OPAQUE: bool>(
     (packed, fallback)
 }
 
-/// Scalar mirror of the kernel blend for one fringe pixel.
-/// Returns true when a channel lands in the guard band, leaving
-/// `dst` untouched for the direct f64 recompute. `src` follows the
-/// kernel convention: premultiplied for the constant modes,
-/// straight otherwise, with `alpha_acc` the Q24 alpha accumulator
-/// the general mode premultiplies by.
-pub(crate) fn blend_pixel_fixed(
-    dst: &mut [u8; 4],
-    src: [i32; 3],
-    alpha_acc: i32,
-    blend: BlendMode,
-    const_alpha_q: i32,
-) -> bool {
-    let alpha = match blend {
-        BlendMode::Opaque => 1 << 24,
-        BlendMode::ConstAlpha => const_alpha_q.clamp(0, 1 << 24),
-        BlendMode::General => alpha_acc.clamp(0, 1 << 24),
-    };
-    let rest = (1 << 24) - alpha;
-    let mut out = [0u8; 4];
-    let mut band = false;
-    for c in 0..3 {
-        let source = match blend {
-            BlendMode::General => ((i64::from(src[c]) * i64::from(alpha)) >> 24) as i32,
-            _ => src[c],
-        };
-        let mut value = if blend == BlendMode::Opaque {
-            source
-        } else {
-            source + (((u32::from(dst[c])) * (rest as u32)) >> 8) as i32
-        };
-        value = value.clamp(0, 255 << 16);
-        let dist = (value & 0xFFFF) - 32768;
-        if dist.abs() < 256 {
-            band = true;
-        }
-        out[c] = ((value + 32768) >> 16) as u8;
-    }
-    if blend == BlendMode::Opaque {
-        out[3] = 255;
-    } else {
-        let alpha_term = (((alpha as u32) * 255) >> 8) as i32;
-        let dst_term = ((u32::from(dst[3]) * (rest as u32)) >> 8) as i32;
-        let mut value = alpha_term + dst_term;
-        value = value.clamp(0, 255 << 16);
-        let dist = (value & 0xFFFF) - 32768;
-        if dist.abs() < 256 {
-            band = true;
-        }
-        out[3] = ((value + 32768) >> 16) as u8;
-    }
-    if band {
-        return true;
-    }
-    dst.copy_from_slice(&out);
-    false
-}
-
 /// Flat affine kernel over one full lane block. `dst` holds exactly
 /// `L` pixels. Returns the fallback lane bitmask.
 #[inline(always)]

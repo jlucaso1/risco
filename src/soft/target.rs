@@ -280,9 +280,20 @@ impl Target<'_> {
         let alpha_value = i64::from(*alpha_acc) + i64::from(plan.alpha_step_q()) * dx;
         let alpha_block = alpha_value.clamp(0, 1 << 24) as i32;
         let index = y as usize * self.stride + x as usize * 4;
-        let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
-        if super::blend_pixel_fixed(pixel, src, alpha_block, plan.blend(), plan.const_alpha_q()) {
+        let ctx1 = super::FlatCtx {
+            acc: [src[0], src[1], src[2], 0],
+            step: [0; 4],
+            alpha_acc: alpha_block,
+            alpha_step: 0,
+            blend: plan.blend(),
+            const_alpha_q: plan.const_alpha_q(),
+        };
+        let saved_px: [u8; 4] = self.pixels[index..index + 4].try_into().unwrap();
+        let mask = super::kernel::flat_kernel::<1>(&mut self.pixels[index..index + 4], &ctx1);
+        if mask & 1 == 1 {
+            self.pixels[index..index + 4].copy_from_slice(&saved_px);
             let (w, _) = direct_at(&tri[0], &tri[1], &tri[2], px, py, area);
+            let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
             blend_gradient_pixel(pixel, w, area, [&tri[0], &tri[1], &tri[2]]);
         }
     }
@@ -940,8 +951,18 @@ impl Target<'_> {
         let alpha01 = (((acc_cw[3] + step_cw[3] * dx) * inv_iw) / 255.).clamp(0., 1.);
         let alpha_q = (alpha01 * 16_777_216. + 0.5) as i32;
         let index = y as usize * self.stride + x as usize * 4;
-        let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
-        if super::blend_pixel_fixed(pixel, src, alpha_q, plan.blend(), plan.const_alpha_q()) {
+        let ctx1 = super::FlatCtx {
+            acc: [src[0], src[1], src[2], 0],
+            step: [0; 4],
+            alpha_acc: alpha_q,
+            alpha_step: 0,
+            blend: plan.blend(),
+            const_alpha_q: plan.const_alpha_q(),
+        };
+        let saved_px: [u8; 4] = self.pixels[index..index + 4].try_into().unwrap();
+        let mask = super::kernel::flat_kernel::<1>(&mut self.pixels[index..index + 4], &ctx1);
+        if mask & 1 == 1 {
+            self.pixels[index..index + 4].copy_from_slice(&saved_px);
             self.world_pixel(raw, &top_left, area, x, y);
         } else {
             self.depth[depth_index] = depth;
