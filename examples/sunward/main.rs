@@ -53,13 +53,22 @@ fn run() -> DrawResult<()> {
 }
 
 /// CPU presentation route. No Vulkan device is created. Each
-/// frame renders into an `Offscreen` with the soft renderer and
-/// blits straight pixels to the window. Stats print every 300
+/// frame renders into an `Offscreen` with the soft renderer,
+/// split over row strips on the available cores (at most eight),
+/// and blits straight pixels to the window. Stats print every 300
 /// frames so a terminal run reports fps and a frame hash.
 #[cfg(all(feature = "soft", feature = "soft-present"))]
 fn run_soft() -> DrawResult<()> {
     with_cpu_window(c"Sunward | Risco (soft)", [1152, 720], |window| {
         let mut target = Offscreen::new(1152, 720)?;
+        // Split soft draws over row strips on every available
+        // core, capped at eight so a many-core box does not
+        // oversubscribe strips the frame cannot feed. The output
+        // bytes are the same as the single-thread path.
+        #[cfg(feature = "std")]
+        target.set_threads(
+            std::thread::available_parallelism().map_or(1, |count| count.get().min(8)),
+        );
         let mut straight: Vec<u8> = Vec::new();
         let mut frames = 0u64;
         let mut hash = 0xcbf2_9ce4_8422_2325u64;

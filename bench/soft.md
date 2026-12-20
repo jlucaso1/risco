@@ -10,7 +10,11 @@ the pinned nightly and both the `soft` and `mesh3d` features.
 forge build --locked --release --no-default-features --features soft,mesh3d --example soft-bench
 taskset -c 2 ./target/release/examples/soft-bench ui 200
 taskset -c 2 ./target/release/examples/soft-bench mesh-retained 200
+taskset -c 2-3 ./target/release/examples/soft-bench mesh-retained 200 2
 ```
+
+The optional third argument sets the strip thread count (1 is the
+single-thread path). Hashes must match for every count.
 
 The binary warms up for 20 frames, resets the allocation counter,
 then times the requested frames. It prints total milliseconds per
@@ -43,8 +47,8 @@ across soft builds to catch regressions between soft revisions.
 | `depth` | Eight opaque fullscreen quads at increasing distances, retained and drawn nearest first. Every later layer fails the depth test at covered pixels. |
 | `fallback` | Flat triangles the plan guards reject or the scalar paths own: shared-color translucent, Z-crossing, and subpixel-width steep gradients. |
 
-Frames are 800 by 520 unless a mode says otherwise. CPU time here is
-single-threaded. Compare against a software Vulkan device (llvmpipe)
+Frames are 800 by 520 unless a mode says otherwise. The default
+thread count is 1. Compare against a software Vulkan device (llvmpipe)
 with the same frame size and draw state when you need a GPU-side
 reference. State the ICD, its thread count environment and the CPU
 beside any ratio. Ratios measured on a shared machine describe that

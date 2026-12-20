@@ -24,7 +24,7 @@ const MODES: [&str; 8] = [
 const CLEAR: Color = [9, 16, 33, 255];
 
 fn usage() -> ! {
-    eprintln!("usage: soft-bench <{}> [frames]", MODES.join("|"));
+    eprintln!("usage: soft-bench <{}> [frames] [threads]", MODES.join("|"));
     std::process::exit(2);
 }
 
@@ -243,8 +243,9 @@ fn frame_hash(target: &Offscreen, hash: &mut u64) {
     profile::fnv1a_update(hash, target.pixels());
 }
 
-fn run_flat(mode: &str, batch: &Batch, frames: usize) -> DrawResult<u64> {
+fn run_flat(mode: &str, batch: &Batch, frames: usize, threads: usize) -> DrawResult<u64> {
     let mut target = Offscreen::new(800, 520)?;
+    target.set_threads(threads);
     let mut hash = 0xcbf2_9ce4_8422_2325;
     for _ in 0..20 {
         target.clear(CLEAR);
@@ -262,11 +263,11 @@ fn run_flat(mode: &str, batch: &Batch, frames: usize) -> DrawResult<u64> {
         frame_hash(&target, &mut hash);
     }
     let elapsed = start.elapsed();
-    report(mode, frames, elapsed, draw_time, hash);
+    report(mode, frames, elapsed, draw_time, hash, threads);
     Ok(hash)
 }
 
-fn run_mesh(mode: &str, frames: usize) -> DrawResult<u64> {
+fn run_mesh(mode: &str, frames: usize, threads: usize) -> DrawResult<u64> {
     let mesh = sphere_mesh()?;
     let retained = mode == "mesh-retained";
     let mut batch = Batch::default();
@@ -275,6 +276,7 @@ fn run_mesh(mode: &str, frames: usize) -> DrawResult<u64> {
         batch.retain();
     }
     let mut target = Offscreen::new(800, 520)?;
+    target.set_threads(threads);
     let mut hash = 0xcbf2_9ce4_8422_2325;
     let draw = |target: &mut Offscreen, batch: &Batch| -> DrawResult {
         target.draw_composition(&Composition {
@@ -307,14 +309,15 @@ fn run_mesh(mode: &str, frames: usize) -> DrawResult<u64> {
         frame_hash(&target, &mut hash);
     }
     let elapsed = start.elapsed();
-    report(mode, frames, elapsed, draw_time, hash);
+    report(mode, frames, elapsed, draw_time, hash, threads);
     Ok(hash)
 }
 
-fn run_depth(frames: usize) -> DrawResult<u64> {
+fn run_depth(frames: usize, threads: usize) -> DrawResult<u64> {
     let mut batch = depth_batch()?;
     batch.retain();
     let mut target = Offscreen::new(800, 520)?;
+    target.set_threads(threads);
     let mut hash = 0xcbf2_9ce4_8422_2325;
     for _ in 0..20 {
         target.draw_composition(&Composition {
@@ -338,7 +341,7 @@ fn run_depth(frames: usize) -> DrawResult<u64> {
         frame_hash(&target, &mut hash);
     }
     let elapsed = start.elapsed();
-    report("depth", frames, elapsed, draw_time, hash);
+    report("depth", frames, elapsed, draw_time, hash, threads);
     Ok(hash)
 }
 
@@ -348,41 +351,50 @@ fn report(
     elapsed: std::time::Duration,
     draw_elapsed: std::time::Duration,
     hash: u64,
+    threads: usize,
 ) {
     let (calls, bytes) = alloc_meter::cost();
     let per_frame_ms = elapsed.as_secs_f64() * 1000. / frames as f64;
     let draw_ms = draw_elapsed.as_secs_f64() * 1000. / frames as f64;
     println!(
-        "mode={mode} frames={frames} fnv={hash:016x} ms_per_frame={per_frame_ms:.3} draw_ms_per_frame={draw_ms:.3} alloc_calls={calls} alloc_bytes={bytes}"
+        "mode={mode} frames={frames} threads={threads} fnv={hash:016x} ms_per_frame={per_frame_ms:.3} draw_ms_per_frame={draw_ms:.3} alloc_calls={calls} alloc_bytes={bytes}"
     );
 }
 
 fn main() -> DrawResult {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (mode, frames) = match args.as_slice() {
-        [] => ("ui", 200),
-        [mode] if MODES.contains(&mode.as_str()) => (mode.as_str(), 200),
+    let (mode, frames, threads) = match args.as_slice() {
+        [] => ("ui", 200, 1usize),
+        [mode] if MODES.contains(&mode.as_str()) => (mode.as_str(), 200, 1),
         [mode, count] if MODES.contains(&mode.as_str()) => {
             let frames = count.parse::<usize>().unwrap_or(0);
             if frames == 0 {
                 usage();
             }
-            (mode.as_str(), frames)
+            (mode.as_str(), frames, 1)
+        }
+        [mode, count, threads] if MODES.contains(&mode.as_str()) => {
+            let frames = count.parse::<usize>().unwrap_or(0);
+            let threads = threads.parse::<usize>().unwrap_or(0);
+            if frames == 0 {
+                usage();
+            }
+            (mode.as_str(), frames, threads)
         }
         _ => usage(),
     };
     match mode {
-        "ui" => run_flat(mode, &ui_batch()?, frames)?,
+        "ui" => run_flat(mode, &ui_batch()?, frames, threads)?,
         "ui-retained" => {
             let mut batch = ui_batch()?;
             batch.retain();
-            run_flat(mode, &batch, frames)?
+            run_flat(mode, &batch, frames, threads)?
         }
-        "flat" => run_flat(mode, &flat_batch()?, frames)?,
-        "grad" => run_flat(mode, &grad_batch()?, frames)?,
-        "mesh-dynamic" | "mesh-retained" => run_mesh(mode, frames)?,
-        "depth" => run_depth(frames)?,
-        "fallback" => run_flat(mode, &fallback_batch()?, frames)?,
+        "flat" => run_flat(mode, &flat_batch()?, frames, threads)?,
+        "grad" => run_flat(mode, &grad_batch()?, frames, threads)?,
+        "mesh-dynamic" | "mesh-retained" => run_mesh(mode, frames, threads)?,
+        "depth" => run_depth(frames, threads)?,
+        "fallback" => run_flat(mode, &fallback_batch()?, frames, threads)?,
         _ => unreachable!("mode checked in main"),
     };
     Ok(())
