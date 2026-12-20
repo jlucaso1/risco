@@ -10,6 +10,10 @@ use crate::offscreen::{
 use crate::{Batch, DrawResult, Error, Vertex, reserve_exact};
 
 use alloc::vec::Vec;
+#[cfg(target_arch = "x86_64")]
+use core::simd::prelude::*;
+#[cfg(target_arch = "x86_64")]
+use core::simd::Simd;
 
 /// Blend one premultiplied destination pixel source-over with a
 /// straight f64 source in `[0, 1]` channels. This is the f64 blend
@@ -1627,27 +1631,130 @@ impl Target<'_> {
         let y0 = y0.max(self.strip_top);
         let y1 = y1.min(self.strip_bottom);
         let limit = (cand_min - 1e-5) as f32;
-        let mut stored_max = 0f32;
+        // Stored depths are finite and in [0, 1] (the clear value
+        // is 1 and every writer range-checks, with -0.0 the only
+        // sign-bit case). Masking the sign bit makes the u32 bit
+        // order equal the float order on that domain, so integer
+        // maxima decide the same comparisons as the f32 fold.
+        let limit_bits = if limit <= 0. {
+            0
+        } else {
+            limit.to_bits() & 0x7fff_ffff
+        };
+        #[cfg(all(target_arch = "x86_64", feature = "std"))]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: the AVX2 check above just passed on this process.
+            return match unsafe { self.depth_scan_avx2(y0, y1, x0, x1, limit_bits) } {
+                None => false,
+                Some(stored_bits) => {
+                    cand_min > f64::from(f32::from_bits(stored_bits)) + 1e-5
+                }
+            };
+        }
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(feature = "std"),
+            target_feature = "avx2"
+        ))]
+        {
+            // SAFETY: the compiler enabled AVX2 for this target.
+            return match unsafe { self.depth_scan_avx2(y0, y1, x0, x1, limit_bits) } {
+                None => false,
+                Some(stored_bits) => {
+                    cand_min > f64::from(f32::from_bits(stored_bits)) + 1e-5
+                }
+            };
+        }
+        match self.depth_scan_scalar(y0, y1, x0, x1, limit_bits) {
+            None => false,
+            Some(stored_bits) => cand_min > f64::from(f32::from_bits(stored_bits)) + 1e-5,
+        }
+    }
+
+    /// Bounds scan for [`Self::depth_rejects_all`] over masked
+    /// depth bits. Returns `None` when some stored depth reaches
+    /// `limit_bits` (some pixel can pass), else the masked
+    /// maximum over the bounds.
+    #[cfg(feature = "soft")]
+    fn depth_scan_scalar(
+        &self,
+        y0: u32,
+        y1: u32,
+        x0: u32,
+        x1: u32,
+        limit_bits: u32,
+    ) -> Option<u32> {
+        let mut stored_bits = 0u32;
         for y in y0..y1 {
             let base = (y - self.y_offset) as usize * self.width as usize;
             let row = &self.depth[base + x0 as usize..base + x1 as usize];
-            // Chunked scan: a chunk whose maximum reaches the
-            // limit proves some pixel can pass, exactly as the
-            // first such pixel did. Chunk maxima are exact f32
-            // comparisons, so the tie margin is unchanged, and
-            // compilers unroll the fixed-size chunk fold.
             for chunk in row.chunks(16) {
-                let chunk_max = chunk.iter().copied().fold(0f32, f32::max);
-                if chunk_max >= limit {
-                    // Some pixel can pass. The caller draws.
-                    return false;
+                let mut chunk_max = 0u32;
+                for &stored in chunk {
+                    chunk_max = chunk_max.max(stored.to_bits() & 0x7fff_ffff);
                 }
-                if chunk_max > stored_max {
-                    stored_max = chunk_max;
+                if chunk_max >= limit_bits {
+                    return None;
                 }
+                stored_bits = stored_bits.max(chunk_max);
             }
         }
-        cand_min > f64::from(stored_max) + 1e-5
+        Some(stored_bits)
+    }
+
+    /// AVX2 bounds scan for [`Self::depth_rejects_all`]; see
+    /// [`Self::depth_scan_scalar`] for the contract.
+    #[cfg(all(
+        feature = "soft",
+        target_arch = "x86_64",
+        any(feature = "std", target_feature = "avx2")
+    ))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn depth_scan_avx2(
+        &self,
+        y0: u32,
+        y1: u32,
+        x0: u32,
+        x1: u32,
+        limit_bits: u32,
+    ) -> Option<u32> {
+        let sign_mask = Simd::splat(0x7fff_ffffu32);
+        let mut stored_bits = 0u32;
+        for y in y0..y1 {
+            let base = (y - self.y_offset) as usize * self.width as usize;
+            let row = &self.depth[base + x0 as usize..base + x1 as usize];
+            // SAFETY: f32 and u32 share size and alignment, and
+            // the slice is only read here.
+            let bits: &[u32] = unsafe {
+                core::slice::from_raw_parts(row.as_ptr().cast::<u32>(), row.len())
+            };
+            let mut acc = Simd::<u32, 8>::splat(stored_bits);
+            let mut chunks = bits.chunks_exact(8);
+            let mut since_check = 0u32;
+            for chunk in &mut chunks {
+                let block = Simd::from_array(chunk.try_into().unwrap()) & sign_mask;
+                acc = acc.simd_max(block);
+                since_check += 1;
+                if since_check == 8 {
+                    since_check = 0;
+                    if acc.reduce_max() >= limit_bits {
+                        return None;
+                    }
+                }
+            }
+            if acc.reduce_max() >= limit_bits {
+                return None;
+            }
+            stored_bits = acc.reduce_max();
+            for &stored in chunks.remainder() {
+                let masked = stored & 0x7fff_ffff;
+                if masked >= limit_bits {
+                    return None;
+                }
+                stored_bits = stored_bits.max(masked);
+            }
+        }
+        Some(stored_bits)
     }
 
     fn draw_world_triangle(&mut self, tri: &[Vertex; 3], proj: &super::Projection) {
