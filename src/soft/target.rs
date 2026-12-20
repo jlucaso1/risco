@@ -1824,6 +1824,126 @@ impl Target<'_> {
         Some(stored_bits)
     }
 
+    /// Whether the bounds hold any depth past `limit_bits`
+    /// (pass) and any at or below it (fail), over masked depth
+    /// bits with the same ordering argument as the reject scan.
+    /// Stops as soon as both outcomes are proven.
+    #[cfg(feature = "soft")]
+    fn backdrop_bounds_classify(
+        &self,
+        y0: u32,
+        y1: u32,
+        x0: u32,
+        x1: u32,
+        limit_bits: u32,
+    ) -> (bool, bool) {
+        #[cfg(all(target_arch = "x86_64", feature = "std"))]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: the AVX2 check above just passed on this process.
+            return unsafe { self.backdrop_classify_avx2(y0, y1, x0, x1, limit_bits) };
+        }
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(feature = "std"),
+            target_feature = "avx2"
+        ))]
+        {
+            // SAFETY: the compiler enabled AVX2 for this target.
+            return unsafe { self.backdrop_classify_avx2(y0, y1, x0, x1, limit_bits) };
+        }
+        self.backdrop_classify_scalar(y0, y1, x0, x1, limit_bits)
+    }
+
+    #[cfg(feature = "soft")]
+    fn backdrop_classify_scalar(
+        &self,
+        y0: u32,
+        y1: u32,
+        x0: u32,
+        x1: u32,
+        limit_bits: u32,
+    ) -> (bool, bool) {
+        let (mut seen_pass, mut seen_fail) = (false, false);
+        'scan: for y in y0..y1 {
+            let base = (y - self.y_offset) as usize * self.width as usize;
+            let row = &self.depth[base + x0 as usize..base + x1 as usize];
+            for chunk in row.chunks(16) {
+                let mut chunk_min = u32::MAX;
+                let mut chunk_max = 0u32;
+                for &stored in chunk {
+                    let masked = stored.to_bits() & 0x7fff_ffff;
+                    chunk_min = chunk_min.min(masked);
+                    chunk_max = chunk_max.max(masked);
+                }
+                seen_pass |= chunk_max > limit_bits;
+                seen_fail |= chunk_min <= limit_bits;
+                if seen_pass && seen_fail {
+                    break 'scan;
+                }
+            }
+        }
+        (seen_pass, seen_fail)
+    }
+
+    #[cfg(all(
+        feature = "soft",
+        target_arch = "x86_64",
+        any(feature = "std", target_feature = "avx2")
+    ))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn backdrop_classify_avx2(
+        &self,
+        y0: u32,
+        y1: u32,
+        x0: u32,
+        x1: u32,
+        limit_bits: u32,
+    ) -> (bool, bool) {
+        let sign_mask = Simd::splat(0x7fff_ffffu32);
+        let (mut seen_pass, mut seen_fail) = (false, false);
+        let mut acc_min = Simd::<u32, 8>::splat(u32::MAX);
+        let mut acc_max = Simd::<u32, 8>::splat(0u32);
+        'scan: for y in y0..y1 {
+            let base = (y - self.y_offset) as usize * self.width as usize;
+            let row = &self.depth[base + x0 as usize..base + x1 as usize];
+            // SAFETY: f32 and u32 share size and alignment, and
+            // the slice is only read here.
+            let bits: &[u32] = unsafe {
+                core::slice::from_raw_parts(row.as_ptr().cast::<u32>(), row.len())
+            };
+            let mut chunks = bits.chunks_exact(8);
+            let mut since_check = 0u32;
+            for chunk in &mut chunks {
+                let block = Simd::from_array(chunk.try_into().unwrap()) & sign_mask;
+                acc_min = acc_min.simd_min(block);
+                acc_max = acc_max.simd_max(block);
+                since_check += 1;
+                if since_check == 8 {
+                    since_check = 0;
+                    seen_pass |= acc_max.reduce_max() > limit_bits;
+                    seen_fail |= acc_min.reduce_min() <= limit_bits;
+                    if seen_pass && seen_fail {
+                        break 'scan;
+                    }
+                }
+            }
+            seen_pass |= acc_max.reduce_max() > limit_bits;
+            seen_fail |= acc_min.reduce_min() <= limit_bits;
+            if seen_pass && seen_fail {
+                break 'scan;
+            }
+            for &stored in chunks.remainder() {
+                let masked = stored & 0x7fff_ffff;
+                seen_pass |= masked > limit_bits;
+                seen_fail |= masked <= limit_bits;
+                if seen_pass && seen_fail {
+                    break 'scan;
+                }
+            }
+        }
+        (seen_pass, seen_fail)
+    }
+
     fn draw_world_triangle(&mut self, tri: &[Vertex; 3], proj: &super::Projection) {
         let Some(raw) = project_raw(tri, proj, self.width, self.height) else {
             return;
@@ -2385,21 +2505,13 @@ impl Target<'_> {
         // within one step per channel (see blend_core); all-fail
         // bounds draw nothing, exactly as the per-pixel depth
         // test would decide.
-        let mut seen_pass = false;
-        let mut seen_fail = false;
-        'scan: for y in y_start..y_end {
-            let base = (y - self.y_offset) as usize * self.width as usize;
-            let row = &self.depth[base + x_start as usize..base + x_end as usize];
-            for chunk in row.chunks(16) {
-                let chunk_min = chunk.iter().copied().fold(f32::INFINITY, f32::min);
-                let chunk_max = chunk.iter().copied().fold(0f32, f32::max);
-                seen_pass |= chunk_max > BACKDROP_DEPTH;
-                seen_fail |= chunk_min <= BACKDROP_DEPTH;
-                if seen_pass && seen_fail {
-                    break 'scan;
-                }
-            }
-        }
+        let (seen_pass, seen_fail) = self.backdrop_bounds_classify(
+            y_start,
+            y_end,
+            x_start,
+            x_end,
+            BACKDROP_DEPTH.to_bits() & 0x7fff_ffff,
+        );
         if seen_pass && !seen_fail {
             self.draw_triangle_z::<true>(tri);
             return;
@@ -2526,17 +2638,25 @@ impl Target<'_> {
                     break;
                 }
                 let depth_base = (y - self.y_offset) as usize * self.width as usize + x as usize;
-                let mut chunk_min = f32::INFINITY;
-                let mut chunk_max = 0f32;
+                // Masked-bit classification (see depth_scan_*):
+                // stop as soon as both outcomes are proven, since
+                // partial blocks redraw lane by lane anyway.
+                const BACKDROP_BITS: u32 = BACKDROP_DEPTH.to_bits() & 0x7fff_ffff;
+                let mut seen_pass = false;
+                let mut seen_fail = false;
                 for &stored in &self.depth[depth_base..depth_base + L] {
-                    chunk_min = chunk_min.min(stored);
-                    chunk_max = chunk_max.max(stored);
+                    let masked = stored.to_bits() & 0x7fff_ffff;
+                    seen_fail |= masked <= BACKDROP_BITS;
+                    seen_pass |= masked > BACKDROP_BITS;
+                    if seen_pass && seen_fail {
+                        break;
+                    }
                 }
-                if chunk_max <= BACKDROP_DEPTH {
+                if !seen_pass {
                     x += L as u32;
                     continue;
                 }
-                if chunk_min <= BACKDROP_DEPTH {
+                if seen_fail {
                     for lane_x in x..x + L as u32 {
                         self.backdrop_pixel(nodes, top_left, area, lane_x, y);
                     }
