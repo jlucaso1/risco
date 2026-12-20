@@ -53,6 +53,9 @@ if [[ ${RUNNER_OS:-$(uname -s)} == Windows* || ${OSTYPE:-} == msys* ]]; then
     # platform test binaries, linking the import stubs without running
     # them, so no separate build pass is needed.
     test --locked --release --all-targets --all-features --no-run
+    # --no-run built the test harnesses, not the example binaries.
+    # Build the four executables the subsystem check reads.
+    "$cargo" build --locked --release --all-features --example panel --example vkcube --example sunward --example sunward-replay
     # The GUI examples must keep the Windows GUI subsystem (2) and
     # the stdout tools the console subsystem (3). Read the field
     # from the PE optional header of the binaries just built. It
@@ -65,8 +68,9 @@ if [[ ${RUNNER_OS:-$(uname -s)} == Windows* || ${OSTYPE:-} == msys* ]]; then
         echo $((lo + hi * 256))
     }
     check_subsystem() {
-        local got
-        got=$(pe_subsystem "target/release/examples/$1.exe")
+        local got path="target/release/examples/$1.exe"
+        [[ -f $path ]] || { echo "missing executable $path" >&2; exit 1; }
+        got=$(pe_subsystem "$path")
         [[ $got == "$2" ]] || { echo "$1.exe subsystem $got, expected $2" >&2; exit 1; }
     }
     check_subsystem panel 2
