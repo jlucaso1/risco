@@ -2776,6 +2776,20 @@ mod tests {
         }
     }
 
+    /// Negative control for the helper above. A two-step delta
+    /// in any channel must fail, so the scenes guarded by this
+    /// helper cannot pass vacuously if the check ever weakens.
+    #[test]
+    #[should_panic(expected = "negative control")]
+    fn assert_within_one_rejects_a_two_step_delta() {
+        assert_within_one(&[12, 20, 30, 255], &[10, 20, 30, 255], "negative control");
+    }
+
+    #[test]
+    fn assert_within_one_accepts_a_one_step_delta() {
+        assert_within_one(&[11, 19, 31, 254], &[10, 20, 30, 255], "positive control");
+    }
+
     fn assert_draw_within_one(
         width: u32,
         height: u32,
