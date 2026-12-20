@@ -148,10 +148,6 @@ pub(crate) use vulkan::RetainedUpload;
 #[cfg(target_os = "windows")]
 use win32::Connection;
 
-const NEAR: f64 = 1.;
-const FAR: f64 = 64.;
-const HALF_HEIGHT: f64 = 0.5;
-
 /// Title and initial size checks shared by both window backends.
 /// An empty dimension, an overlong title, or a title that is not
 /// valid UTF-8 fails before any native connection is attempted.
@@ -577,10 +573,6 @@ fn pixel_dimension(logical: i32, numerator: u64, denominator: u64) -> i32 {
     let rounded =
         (logical as i128 * numerator as i128 + (denominator / 2) as i128) / denominator as i128;
     i32::try_from(rounded).map_or(0, |pixels| pixels.max(1))
-}
-
-fn half_width(w: i32, h: i32) -> f64 {
-    HALF_HEIGHT * w as f64 / h as f64
 }
 
 /// Longest single native wait, in milliseconds. Both backends cap one

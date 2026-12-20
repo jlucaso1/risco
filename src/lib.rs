@@ -1,4 +1,5 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
+#![cfg_attr(feature = "soft", feature(portable_simd))]
 #![cfg_attr(
     all(any(target_os = "linux", target_os = "windows"), feature = "window"),
     doc = include_str!("../README.md")
@@ -53,6 +54,8 @@ mod offscreen;
 pub use offscreen::{Offscreen, SurfaceMut};
 #[cfg(feature = "image")]
 mod image;
+#[cfg(feature = "soft")]
+mod soft;
 #[cfg(feature = "textures")]
 mod texture;
 #[cfg(feature = "vector")]
@@ -734,6 +737,64 @@ impl Camera {
             Err(Error::InvalidCamera)
         }
     }
+}
+
+/// Near plane of the shared camera projection.
+#[cfg(any(feature = "window", feature = "soft"))]
+pub(crate) const NEAR: f64 = 1.;
+/// Far plane of the shared camera projection.
+#[cfg(any(feature = "window", feature = "soft"))]
+pub(crate) const FAR: f64 = 64.;
+/// Half-height of the shared camera projection at unit distance.
+#[cfg(any(feature = "window", feature = "soft"))]
+pub(crate) const HALF_HEIGHT: f64 = 0.5;
+
+#[cfg(any(feature = "window", feature = "soft"))]
+fn half_width(width: u32, height: u32) -> f64 {
+    HALF_HEIGHT * f64::from(width) / f64::from(height)
+}
+
+/// Column-major camera projection shared by the Vulkan pipelines
+/// and the soft CPU renderer, so both targets project with the
+/// same math. Near 1 and far 64. The Y axis flips for the Vulkan
+/// framebuffer convention the pipelines use.
+#[cfg(any(feature = "window", feature = "soft"))]
+pub(crate) fn perspective_matrix(width: u32, height: u32, camera: Camera) -> [[f32; 4]; 4] {
+    let (s, c) = camera.pitch_degrees.to_radians().sin_cos();
+    let d = camera.distance;
+    let z = (FAR / (FAR - NEAR)) as f32;
+    let y = (NEAR / HALF_HEIGHT) as f32;
+    [
+        [(NEAR / half_width(width, height)) as f32, 0., 0., 0.],
+        [0., -y * c, -s * z, -s],
+        [0., y * s, -c * z, -c],
+        [0., 0., (d - NEAR as f32) * z, d],
+    ]
+}
+
+/// Projection times an explicit view transform, shared as above.
+/// Under `mesh3d` this equals `perspective_matrix` for
+/// `camera.view()`, which the Vulkan tests pin.
+#[cfg(all(feature = "mesh3d", any(feature = "window", feature = "soft")))]
+pub(crate) fn projected_matrix(width: u32, height: u32, view: &Transform3D) -> [[f32; 4]; 4] {
+    let z = (FAR / (FAR - NEAR)) as f32;
+    let y = (NEAR / HALF_HEIGHT) as f32;
+    let projection: [[f32; 4]; 4] = [
+        [(NEAR / half_width(width, height)) as f32, 0., 0., 0.],
+        [0., -y, 0., 0.],
+        [0., 0., -z, -1.],
+        [0., 0., -(NEAR as f32) * z, 0.],
+    ];
+    multiply_matrix(&projection, &view.columns())
+}
+
+/// Column-major matrix product `a * b`, shared as above.
+#[cfg(all(feature = "mesh3d", any(feature = "window", feature = "soft")))]
+#[inline]
+pub(crate) fn multiply_matrix(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    core::array::from_fn(|col| {
+        core::array::from_fn(|row| (0..4).map(|k| a[k][row] * b[col][k]).sum())
+    })
 }
 
 /// Layers share the frame's color and depth attachments and render in array order.

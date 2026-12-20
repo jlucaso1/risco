@@ -4,10 +4,7 @@ use super::{
 };
 #[cfg(feature = "textures")]
 use crate::TexturedVertex;
-use crate::{
-    Camera, Vertex,
-    platform::{FAR, HALF_HEIGHT, NEAR, half_width},
-};
+use crate::{Camera, Vertex};
 use std::ptr::null;
 
 pub(super) type Matrix = [[f32; 4]; 4];
@@ -39,38 +36,18 @@ pub(super) fn backdrop([w, h]: [i32; 2]) -> Matrix {
 #[cfg(feature = "mesh3d")]
 #[inline]
 pub(super) fn multiply(a: &Matrix, b: &Matrix) -> Matrix {
-    std::array::from_fn(|col| {
-        std::array::from_fn(|row| (0..4).map(|k| a[k][row] * b[col][k]).sum())
-    })
+    crate::multiply_matrix(a, b)
 }
 
 pub(super) fn perspective([w, h]: [i32; 2], camera: Camera) -> Matrix {
-    let (s, c) = camera.pitch_degrees.to_radians().sin_cos();
-    let d = camera.distance;
-    // Near 1 and far 64. Vulkan flips Y and clips Z to [0,w].
-    let z = (FAR / (FAR - NEAR)) as f32;
-    let y = (NEAR / HALF_HEIGHT) as f32;
-    [
-        [(NEAR / half_width(w, h)) as f32, 0., 0., 0.],
-        [0., -y * c, -s * z, -s],
-        [0., y * s, -c * z, -c],
-        [0., 0., (d - NEAR as f32) * z, d],
-    ]
+    crate::perspective_matrix(w as u32, h as u32, camera)
 }
 
 /// Projection times an explicit view transform. Under `mesh3d` this
 /// equals `perspective` for `camera.view()`, which the tests pin.
 #[cfg(feature = "mesh3d")]
 pub(super) fn projected(size: [i32; 2], view: &crate::Transform3D) -> Matrix {
-    let z = (FAR / (FAR - NEAR)) as f32;
-    let y = (NEAR / HALF_HEIGHT) as f32;
-    let projection: Matrix = [
-        [(NEAR / half_width(size[0], size[1])) as f32, 0., 0., 0.],
-        [0., -y, 0., 0.],
-        [0., 0., -z, -1.],
-        [0., 0., -(NEAR as f32) * z, 0.],
-    ];
-    multiply(&projection, &view.columns())
+    crate::projected_matrix(size[0] as u32, size[1] as u32, view)
 }
 
 /// Depth and blend state for one pipeline variant. The `Opaque*`
