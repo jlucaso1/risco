@@ -972,17 +972,17 @@ pub(super) struct Connection {
     /// the DIB selected between frames, with the original object
     /// stored for restore at teardown.
     #[cfg(feature = "soft-present")]
-    dib_dc: *mut std::ffi::c_void,
+    dib_dc: std::cell::Cell<*mut std::ffi::c_void>,
     #[cfg(feature = "soft-present")]
-    dib_bmp: *mut std::ffi::c_void,
+    dib_bmp: std::cell::Cell<*mut std::ffi::c_void>,
     #[cfg(feature = "soft-present")]
-    dib_old: *mut std::ffi::c_void,
+    dib_old: std::cell::Cell<*mut std::ffi::c_void>,
     #[cfg(feature = "soft-present")]
-    dib_bits: *mut std::ffi::c_void,
+    dib_bits: std::cell::Cell<*mut std::ffi::c_void>,
     #[cfg(feature = "soft-present")]
-    dib_width: u32,
+    dib_width: std::cell::Cell<u32>,
     #[cfg(feature = "soft-present")]
-    dib_height: u32,
+    dib_height: std::cell::Cell<u32>,
 }
 
 impl Connection {
@@ -1041,17 +1041,17 @@ impl Connection {
         let this = Self {
             hinstance: instance,
             #[cfg(feature = "soft-present")]
-            dib_dc: null_mut(),
+            dib_dc: std::cell::Cell::new(null_mut()),
             #[cfg(feature = "soft-present")]
-            dib_bmp: null_mut(),
+            dib_bmp: std::cell::Cell::new(null_mut()),
             #[cfg(feature = "soft-present")]
-            dib_old: null_mut(),
+            dib_old: std::cell::Cell::new(null_mut()),
             #[cfg(feature = "soft-present")]
-            dib_bits: null_mut(),
+            dib_bits: std::cell::Cell::new(null_mut()),
             #[cfg(feature = "soft-present")]
-            dib_width: 0,
+            dib_width: std::cell::Cell::new(0),
             #[cfg(feature = "soft-present")]
-            dib_height: 0,
+            dib_height: std::cell::Cell::new(0),
             hwnd,
             state,
         };
@@ -1813,7 +1813,7 @@ impl Connection {
         // composite identically on both systems even though
         // BitBlt itself ignores the alpha byte.
         unsafe {
-            if self.dib_width != width || self.dib_height != height {
+            if self.dib_width.get() != width || self.dib_height.get() != height {
                 self.destroy_dib_unchecked();
                 let dc = GetDC(self.hwnd);
                 if dc.is_null() {
@@ -1853,20 +1853,16 @@ impl Connection {
                     ReleaseDC(self.hwnd, dc);
                     return Err(Error::SurfaceCreation);
                 }
-                // SAFETY: The fields are plain handles written
-                // only on this thread, and `present_pixels` takes
-                // `&self` by the existing Window contract. The
-                // raw values stay valid until resize or Drop.
-                let this = self as *const Self as *mut Self;
-                (*this).dib_dc = mem_dc;
-                (*this).dib_bmp = bmp;
-                (*this).dib_old = old;
-                (*this).dib_bits = bits;
-                (*this).dib_width = width;
-                (*this).dib_height = height;
+                self.dib_dc.set(mem_dc);
+                self.dib_bmp.set(bmp);
+                self.dib_old.set(old);
+                self.dib_bits.set(bits);
+                self.dib_width.set(width);
+                self.dib_height.set(height);
                 ReleaseDC(self.hwnd, dc);
             }
-            let map = core::slice::from_raw_parts_mut(self.dib_bits.cast::<u8>(), pixels.len());
+            let map =
+                core::slice::from_raw_parts_mut(self.dib_bits.get().cast::<u8>(), pixels.len());
             for (dst, src) in map
                 .as_chunks_mut::<4>()
                 .0
@@ -1890,7 +1886,7 @@ impl Connection {
                 0,
                 width as i32,
                 height as i32,
-                self.dib_dc,
+                self.dib_dc.get(),
                 0,
                 0,
                 0x00CC_0020,
@@ -1912,21 +1908,20 @@ impl Connection {
     #[cfg(feature = "soft-present")]
     unsafe fn destroy_dib_unchecked(&self) {
         unsafe {
-            if self.dib_bmp.is_null() {
+            if self.dib_bmp.get().is_null() {
                 return;
             }
-            if !self.dib_old.is_null() {
-                SelectObject(self.dib_dc, self.dib_old);
+            if !self.dib_old.get().is_null() {
+                SelectObject(self.dib_dc.get(), self.dib_old.get());
             }
-            DeleteObject(self.dib_bmp);
-            DeleteDC(self.dib_dc);
-            let this = self as *const Self as *mut Self;
-            (*this).dib_dc = null_mut();
-            (*this).dib_bmp = null_mut();
-            (*this).dib_old = null_mut();
-            (*this).dib_bits = null_mut();
-            (*this).dib_width = 0;
-            (*this).dib_height = 0;
+            DeleteObject(self.dib_bmp.get());
+            DeleteDC(self.dib_dc.get());
+            self.dib_dc.set(null_mut());
+            self.dib_bmp.set(null_mut());
+            self.dib_old.set(null_mut());
+            self.dib_bits.set(null_mut());
+            self.dib_width.set(0);
+            self.dib_height.set(0);
         }
     }
 

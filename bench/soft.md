@@ -44,7 +44,7 @@ across soft builds to catch regressions between soft revisions.
 | `grad` | Eight full-width three-stop horizontal gradient bands as vertex-colored quads. |
 | `mesh-dynamic` | A sphere of about 1,700 triangles re-expanded from its mesh with a rotating transform every frame, then drawn as a world layer. Expansion time is inside the measurement. |
 | `mesh-retained` | The same sphere expanded once, retained, and drawn as a world layer every frame. After the first frame the plan stream replays. |
-| `depth` | Eight opaque fullscreen quads at increasing distances, retained and drawn nearest first. Every later layer fails the depth test at covered pixels. |
+| `depth` | Eight opaque quads at increasing eye distances, retained and drawn nearest first. The nearest spans the view and later quads shrink under perspective. Every later fragment at a covered pixel fails the depth test. |
 | `fallback` | Flat triangles the plan guards reject or the scalar paths own: shared-color translucent, Z-crossing, and subpixel-width steep gradients. |
 
 Frames are 800 by 520 unless a mode says otherwise. The default

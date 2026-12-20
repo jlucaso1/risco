@@ -75,8 +75,8 @@ pub(crate) struct WorkerPool {
     shared: Arc<Shared>,
     threads: usize,
     workers: Vec<std::thread::JoinHandle<()>>,
-    mins: Vec<f32>,
-    oks: Vec<bool>,
+    mins: core::cell::UnsafeCell<Vec<f32>>,
+    oks: core::cell::UnsafeCell<Vec<bool>>,
 }
 
 impl WorkerPool {
@@ -103,8 +103,8 @@ impl WorkerPool {
             shared,
             threads,
             workers,
-            mins: vec![f32::INFINITY; threads],
-            oks: vec![true; threads],
+            mins: core::cell::UnsafeCell::new(vec![f32::INFINITY; threads]),
+            oks: core::cell::UnsafeCell::new(vec![true; threads]),
         }
     }
 
@@ -114,14 +114,42 @@ impl WorkerPool {
     }
 
     /// Per-strip depth minima written by the last job. Index by
-    /// worker id; strip zero is the calling thread.
+    /// worker id; strip zero is the calling thread. Read only
+    /// after `run` returns.
     pub(crate) fn mins(&self) -> &[f32] {
-        &self.mins
+        // SAFETY: Interior mutability storage. Writes happen
+        // only through `result_ptrs` during a job, and reads
+        // happen after the job joins.
+        unsafe { &*self.mins.get() }
     }
 
     /// Per-strip guard flags written by the last job.
     pub(crate) fn oks(&self) -> &[bool] {
-        &self.oks
+        // SAFETY: Same storage contract as `mins`.
+        unsafe { &*self.oks.get() }
+    }
+
+    /// Writable pointers to the per-strip result buffers.
+    ///
+    /// # Safety
+    ///
+    /// The caller must be the only publisher of jobs on this
+    /// pool, must not read the buffers while a job runs, and
+    /// each worker may write only its own index. The dispatch
+    /// in `soft::target` upholds all three: one caller owns the
+    /// pool, strips write disjoint indices, and reads happen
+    /// after `run` returns.
+    pub(crate) fn result_ptrs(&self) -> (*mut f32, *mut bool) {
+        // SAFETY: The buffers live in `UnsafeCell`, so obtaining
+        // writable pointers from a shared pool reference is the
+        // sanctioned interior-mutability path. The caller-side
+        // contract above is what keeps the writes race-free.
+        unsafe {
+            (
+                (*self.mins.get()).as_mut_ptr(),
+                (*self.oks.get()).as_mut_ptr(),
+            )
+        }
     }
 
     /// Run `run` over the row range `[y0, y1)` split across the

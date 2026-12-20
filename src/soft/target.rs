@@ -122,7 +122,13 @@ impl StripCtx<'_> {
         } else {
             unsafe { core::slice::from_raw_parts_mut(self.pixels_base, 0) }
         };
-        let depth = if self.depth_len == 0 {
+        let depth = if self.depth_len < self.width as usize * self.height as usize {
+            // A stale depth buffer from before a resize does not
+            // match this target extent. Hand out an empty slice:
+            // flat jobs never read depth, and world jobs arrive
+            // only after the public wrapper sized the buffer.
+            unsafe { core::slice::from_raw_parts_mut(self.depth_base, 0) }
+        } else if self.depth_len == 0 {
             unsafe { core::slice::from_raw_parts_mut(self.depth_base, 0) }
         } else {
             let offset = top as usize * self.width as usize;
@@ -370,8 +376,8 @@ impl Target<'_> {
             width: self.width,
             height: self.height,
             stride: self.stride,
-            mins: pool.mins().as_ptr() as *mut f32,
-            oks: pool.oks().as_ptr() as *mut bool,
+            mins: pool.result_ptrs().0,
+            oks: pool.result_ptrs().1,
             #[cfg(test)]
             lanes_override: self.lanes_override,
             #[cfg(test)]

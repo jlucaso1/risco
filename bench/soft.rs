@@ -227,7 +227,7 @@ fn fallback_batch() -> DrawResult<Batch> {
         ])?;
     }
     for _ in 0..240 {
-        let x = (next() % 760) as f32 + 10.;
+        let x = (next() % 760) as f32 + 10.25;
         let y = (next() % 100) as f32;
         batch.triangle([
             v(x, y, 0., [0, 0, 0, 255]),

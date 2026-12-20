@@ -2257,7 +2257,17 @@ impl Connection {
                 // replacement committed frames ago, so its
                 // releases are no longer gated on a future commit.
                 if let Some(previous) = self.cpu_retired.borrow_mut().take() {
-                    self.wait_retired_releases()?;
+                    if let Err(error) = self.wait_retired_releases() {
+                        // Restore both owners so their raw
+                        // resources stay tracked for a later
+                        // retry or teardown instead of leaking
+                        // through this frame's locals.
+                        *self.cpu_retired.borrow_mut() = Some(previous);
+                        if let Some(old) = old {
+                            *self.cpu_pool.borrow_mut() = Some(old);
+                        }
+                        return Err(error);
+                    }
                     // SAFETY: Both retired buffers have released.
                     self.destroy_cpu_pool(&previous);
                 }
@@ -2355,7 +2365,16 @@ impl Connection {
             let version = wl_proxy_get_version(self.surface);
             self.state.cpu_released[index].set(false);
             marshal!(self.surface, 1, version, pool.buffers[index], 0, 0);
-            marshal!(self.surface, 2, version, 0, 0, width as i32, height as i32);
+            if version >= 4 {
+                // damage_buffer takes buffer coordinates.
+                marshal!(self.surface, 9, version, 0, 0, width as i32, height as i32);
+            } else {
+                // damage takes surface-local coordinates. Cover
+                // the whole logical surface, which the buffer
+                // region maps onto at any scale.
+                let [logical_w, logical_h] = self.size();
+                marshal!(self.surface, 2, version, 0, 0, logical_w, logical_h);
+            }
             marshal!(self.surface, 6, version);
             if wl_display_roundtrip(self.display) < 0 {
                 return Err(Error::Disconnected);

@@ -1159,6 +1159,11 @@ impl Window<'_> {
     /// This is the presentation route for the `soft` CPU renderer.
     /// It needs no Vulkan device. Get the window from
     /// [`with_cpu_window`].
+    ///
+    /// If the window size changed since the caller rendered
+    /// this frame, the call returns `Ok(())` without attaching
+    /// a buffer. The resize queues a redraw, and the caller
+    /// presents again at the new size on that redraw.
     #[cfg(feature = "soft-present")]
     pub fn present_pixels(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
         checked_present_len(width, height, pixels.len())?;
