@@ -2556,7 +2556,17 @@ fn interior_span(
         } else if value >= f64::from(x_end) {
             x_end
         } else {
-            value.ceil() as u32
+            // In-range cast ceiling: the saturating cast truncates
+            // toward zero, which is the floor for positive input,
+            // and one comparison decides the fractional case. The
+            // libm ceil call costs more per row than this whole
+            // span proof.
+            let floor = value as u32;
+            if value > f64::from(floor) {
+                floor + 1
+            } else {
+                floor
+            }
         }
     };
     let outer_first = ceil_to_end(lower_outer - 0.5).clamp(x_start, x_end);
@@ -2572,7 +2582,9 @@ fn interior_span(
     // crossing computation itself.
     let above = |x: u32| {
         let dx = f64::from(x - x_start);
-        (0..3).all(|i| w0[i] + step_w_x[i] * dx > guard_eps)
+        w0[0] + step_w_x[0] * dx > guard_eps
+            && w0[1] + step_w_x[1] * dx > guard_eps
+            && w0[2] + step_w_x[2] * dx > guard_eps
     };
     while first < last && !above(first) {
         first += 1;
