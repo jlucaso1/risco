@@ -554,9 +554,9 @@ struct State {
     #[cfg(feature = "soft")]
     shm: Cell<Ptr>,
     #[cfg(feature = "soft")]
-    cpu_buffers: [Cell<Ptr>; 2],
+    cpu_buffers: [Cell<Ptr>; 4],
     #[cfg(feature = "soft")]
-    cpu_released: [Cell<bool>; 2],
+    cpu_released: [Cell<bool>; 4],
     wm: Cell<Ptr>,
     compositor: Cell<Ptr>,
     compositor_version: Cell<u32>,
@@ -1400,7 +1400,7 @@ unsafe extern "C" fn event(
         }
         #[cfg(feature = "soft")]
         if op == 0
-            && let Some(slot) = (0..2).find(|&i| object == s.cpu_buffers[i].get())
+            && let Some(slot) = (0..4).find(|&i| object == s.cpu_buffers[i].get())
         {
             s.cpu_released[slot].set(true);
             return 0;
@@ -1578,6 +1578,8 @@ pub(super) struct Connection {
     state: State,
     #[cfg(feature = "soft")]
     cpu_pool: std::cell::RefCell<Option<CpuPool>>,
+    #[cfg(feature = "soft")]
+    cpu_retired: std::cell::RefCell<Option<CpuPool>>,
 }
 
 #[cfg(feature = "soft")]
@@ -1609,6 +1611,8 @@ impl Connection {
                 state: State::default(),
                 #[cfg(feature = "soft")]
                 cpu_pool: std::cell::RefCell::new(None),
+                #[cfg(feature = "soft")]
+                cpu_retired: std::cell::RefCell::new(None),
             };
             // The dispatcher stores this address. Keep the owner here until all
             // proxies have been destroyed and expose only a scoped borrow.
@@ -2195,19 +2199,23 @@ impl Connection {
     /// presenter alternates between them, waiting for the chosen
     /// buffer release event before rewriting it, so a compositor
     /// that retains a buffer until its replacement arrives cannot
-    /// deadlock the window thread. A size or scale change that
-    /// lands during that wait skips this frame without attaching
-    /// it. The pool is rebuilt on resize.
+    /// deadlock the window thread. On resize the replacement
+    /// pool is created and presented first. The old pool retires
+    /// into a holding slot and is destroyed only after both of
+    /// its buffers release, because a compositor may still be
+    /// reading them and unmapping underneath it would fault. A
+    /// size or scale change that lands during a wait skips this
+    /// frame without attaching it.
     #[cfg(feature = "soft")]
     pub fn present_pixels(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
-        // SAFETY: The window thread owns this connection. The pool
-        // is only touched here and in Drop, which keeps the memfd
-        // mapping, the wl_shm_pool and its two wl_buffers in step:
-        // the mapping covers exactly twice the frame size, each
-        // buffer views one half, and every proxy lives until the
-        // pool is replaced or the connection drops. Pixel bytes
-        // come from the caller validated by
-        // `Window::present_pixels` to match width and height
+        // SAFETY: The window thread owns this connection. The
+        // pools are only touched here and in Drop, which keeps
+        // each memfd mapping, its wl_shm_pool and its wl_buffers
+        // in step: a mapping lives exactly as long as its pool,
+        // buffers are only rewritten after their release event,
+        // and every proxy lives until its pool is retired and
+        // destroyed. Pixel bytes come from the caller validated
+        // by `Window::present_pixels` to match width and height
         // within the native representable range.
         unsafe {
             let mut slot = self.cpu_pool.borrow_mut();
@@ -2215,34 +2223,67 @@ impl Connection {
                 .as_ref()
                 .is_none_or(|pool| pool.width != width || pool.height != height);
             if stale {
-                // The compositor may still be reading either
-                // buffer of the old pool. Wait for both releases
-                // before destroying it and unmapping, or the
-                // compositor can fault on the gone mapping. A
-                // close racing the wait aborts with the pool
-                // still installed for Drop to release.
-                if slot.is_some() {
-                    while !(self.state.cpu_released[0].get() && self.state.cpu_released[1].get()) {
-                        self.dispatch()?;
-                        if self.state.close.get() {
-                            return Err(Error::Disconnected);
+                let old = slot.take();
+                drop(slot);
+                // Finish the previously retired pool first. Its
+                // replacement committed frames ago, so its
+                // releases are no longer gated on a future commit.
+                if let Some(previous) = self.cpu_retired.borrow_mut().take() {
+                    self.wait_retired_releases()?;
+                    // SAFETY: Both retired buffers have released.
+                    self.destroy_cpu_pool(&previous);
+                }
+                // Move the old pool registrations to the retired
+                // slots before the replacement overwrites the
+                // current ones, then create and install the
+                // replacement. This frame commits through the
+                // replacement below, which is what lets the
+                // compositor release the old buffers. They retire
+                // after that commit, never before it.
+                if let Some(old) = &old {
+                    for i in 0..2 {
+                        self.state.cpu_buffers[2 + i]
+                            .set(self.state.cpu_buffers[i].replace(null_mut()));
+                        self.state.cpu_released[2 + i].set(self.state.cpu_released[i].get());
+                    }
+                    *self.cpu_retired.borrow_mut() = Some(CpuPool {
+                        pool: old.pool,
+                        buffers: old.buffers,
+                        next: old.next,
+                        map: old.map,
+                        len: old.len,
+                        width: old.width,
+                        height: old.height,
+                    });
+                }
+                match self.make_cpu_pool(width, height, 0) {
+                    Ok(new_pool) => {
+                        slot = self.cpu_pool.borrow_mut();
+                        *slot = Some(new_pool);
+                    }
+                    Err(e) => {
+                        if let Some(old) = old {
+                            // Move the registrations back so the
+                            // restored pool stays tracked.
+                            for i in 0..2 {
+                                self.state.cpu_buffers[i]
+                                    .set(self.state.cpu_buffers[2 + i].replace(null_mut()));
+                                self.state.cpu_released[i]
+                                    .set(self.state.cpu_released[2 + i].get());
+                            }
+                            *self.cpu_retired.borrow_mut() = None;
+                            *self.cpu_pool.borrow_mut() = Some(old);
                         }
+                        return Err(e);
                     }
                 }
-                if let Some(old) = slot.take() {
-                    drop(slot);
-                    self.destroy_cpu_pool(&old);
-                    slot = self.cpu_pool.borrow_mut();
-                }
-                *slot = Some(self.make_cpu_pool(width, height)?);
             }
             let pool = slot.as_mut().expect("pool just created");
             let index = pool.next;
             // Wait for this buffer release. A sync roundtrip does
             // not prove it: the compositor may still be reading.
-            // The dispatcher records releases per buffer. A close
-            // racing the wait ends it with Disconnected instead
-            // of blocking the window thread forever.
+            // A close racing the wait ends it with Disconnected
+            // instead of blocking the window thread forever.
             while !self.state.cpu_released[index].get() {
                 self.dispatch()?;
                 if self.state.close.get() {
@@ -2262,6 +2303,7 @@ impl Connection {
                     wl_proxy_destroy(callback);
                 }
                 self.state.dirty.set(true);
+                self.finish_retired_if_released();
                 return Ok(());
             }
             // Straight RGBA to premultiplied ARGB8888, the layout
@@ -2288,7 +2330,37 @@ impl Connection {
                 return Err(Error::Disconnected);
             }
             pool.next = 1 - index;
+            drop(slot);
+            self.finish_retired_if_released();
             Ok(())
+        }
+    }
+
+    /// Wait until both retired-pool buffers have released. A
+    /// close racing the wait ends it with Disconnected and
+    /// leaves the retired pool installed for Drop to release.
+    #[cfg(feature = "soft")]
+    fn wait_retired_releases(&self) -> DrawResult {
+        while !(self.state.cpu_released[2].get() && self.state.cpu_released[3].get()) {
+            self.dispatch()?;
+            if self.state.close.get() {
+                return Err(Error::Disconnected);
+            }
+        }
+        Ok(())
+    }
+
+    /// Destroy the retired pool when both of its buffers have
+    /// already released. Non-blocking: an unreleased pool stays
+    /// installed for the next resize or for Drop.
+    #[cfg(feature = "soft")]
+    fn finish_retired_if_released(&self) {
+        if self.state.cpu_released[2].get()
+            && self.state.cpu_released[3].get()
+            && let Some(old) = self.cpu_retired.borrow_mut().take()
+        {
+            // SAFETY: Both buffers have released.
+            unsafe { self.destroy_cpu_pool(&old) };
         }
     }
 
@@ -2306,9 +2378,11 @@ impl Connection {
     #[cfg(feature = "soft")]
     unsafe fn destroy_cpu_pool(&self, pool: &CpuPool) {
         unsafe {
-            for (slot, &buffer) in pool.buffers.iter().enumerate() {
-                if self.state.cpu_buffers[slot].get() == buffer {
-                    self.state.cpu_buffers[slot].set(null_mut());
+            for &buffer in &pool.buffers {
+                for cell in &self.state.cpu_buffers {
+                    if cell.get() == buffer {
+                        cell.set(null_mut());
+                    }
                 }
                 let buffer_version = wl_proxy_get_version(buffer);
                 wl_proxy_marshal_flags(buffer, 0, null(), buffer_version, 1);
@@ -2323,14 +2397,16 @@ impl Connection {
     }
 
     /// Create the shared-memory pool for one frame size, with two
-    /// buffers in one mapping.
+    /// buffers in one mapping, registered in the dispatcher
+    /// slots starting at `base`.
     ///
     /// # Safety
     /// `width` and `height` are nonzero, positive in i32, and
     /// their doubled byte count fits the i32 pool size argument.
     /// The caller checked both through `checked_present_len`.
+    /// `base` is 0 or 2 and those slots are free.
     #[cfg(feature = "soft")]
-    unsafe fn make_cpu_pool(&self, width: u32, height: u32) -> DrawResult<CpuPool> {
+    unsafe fn make_cpu_pool(&self, width: u32, height: u32, base: usize) -> DrawResult<CpuPool> {
         unsafe {
             let len = (width as usize) * (height as usize) * 4;
             let shm = self.state.shm.get();
@@ -2390,19 +2466,24 @@ impl Connection {
                 if buffer.is_null() {
                     for &made in &buffers[..index] {
                         if !made.is_null() {
+                            self.state.cpu_buffers
+                                [base + buffers[..index].iter().position(|b| *b == made).unwrap()]
+                            .set(null_mut());
                             wl_proxy_destroy(made);
                         }
                     }
                     munmap(map, len * 2);
                     return fail(pool);
                 }
-                self.state.watch(&self.state.cpu_buffers[index], *buffer);
+                self.state
+                    .watch(&self.state.cpu_buffers[base + index], *buffer);
                 if self.state.failed.get() {
+                    self.state.cpu_buffers[base + index].set(null_mut());
                     wl_proxy_destroy(*buffer);
                     munmap(map, len * 2);
                     return fail(pool);
                 }
-                self.state.cpu_released[index].set(true);
+                self.state.cpu_released[base + index].set(true);
             }
             Ok(CpuPool {
                 pool,
@@ -2461,9 +2542,16 @@ impl Drop for Connection {
     fn drop(&mut self) {
         let s = &self.state;
         #[cfg(feature = "soft")]
-        if let Some(pool) = self.cpu_pool.borrow_mut().take() {
+        if let Some(pool) = self.cpu_retired.borrow_mut().take() {
             // SAFETY: No present is in flight while the connection
-            // drops on the window thread.
+            // drops on the window thread. Teardown destroys
+            // without waiting: the disconnect right below ends
+            // the compositor side either way.
+            unsafe { self.destroy_cpu_pool(&pool) };
+        }
+        #[cfg(feature = "soft")]
+        if let Some(pool) = self.cpu_pool.borrow_mut().take() {
+            // SAFETY: Same teardown contract as the retired pool.
             unsafe { self.destroy_cpu_pool(&pool) };
         }
         unsafe {
@@ -2892,6 +2980,8 @@ mod tests {
             state: State::default(),
             #[cfg(feature = "soft")]
             cpu_pool: std::cell::RefCell::new(None),
+            #[cfg(feature = "soft")]
+            cpu_retired: std::cell::RefCell::new(None),
         };
         let s = &connection.state;
         s.set_logical([320, 240]);
@@ -3185,6 +3275,8 @@ mod tests {
             state: State::default(),
             #[cfg(feature = "soft")]
             cpu_pool: std::cell::RefCell::new(None),
+            #[cfg(feature = "soft")]
+            cpu_retired: std::cell::RefCell::new(None),
         };
         let s = &connection.state;
         s.callback.set(fake(s, 8));
@@ -3213,6 +3305,8 @@ mod tests {
             state: State::default(),
             #[cfg(feature = "soft")]
             cpu_pool: std::cell::RefCell::new(None),
+            #[cfg(feature = "soft")]
+            cpu_retired: std::cell::RefCell::new(None),
         };
         let s = &connection.state;
         s.set_logical([320, 240]);
@@ -3363,6 +3457,8 @@ mod tests {
             state: State::default(),
             #[cfg(feature = "soft")]
             cpu_pool: std::cell::RefCell::new(None),
+            #[cfg(feature = "soft")]
+            cpu_retired: std::cell::RefCell::new(None),
         };
         let s = &connection.state;
         s.set_logical([200, 100]);
