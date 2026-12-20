@@ -967,6 +967,22 @@ pub(super) struct Connection {
     pub hinstance: Hinstance,
     pub hwnd: Hwnd,
     state: Box<State>,
+    /// Cached presentation DIB for the soft route. Handles are
+    /// null until the first present at a size. The mem DC keeps
+    /// the DIB selected between frames, with the original object
+    /// stored for restore at teardown.
+    #[cfg(feature = "soft-present")]
+    dib_dc: *mut std::ffi::c_void,
+    #[cfg(feature = "soft-present")]
+    dib_bmp: *mut std::ffi::c_void,
+    #[cfg(feature = "soft-present")]
+    dib_old: *mut std::ffi::c_void,
+    #[cfg(feature = "soft-present")]
+    dib_bits: *mut std::ffi::c_void,
+    #[cfg(feature = "soft-present")]
+    dib_width: u32,
+    #[cfg(feature = "soft-present")]
+    dib_height: u32,
 }
 
 impl Connection {
@@ -1024,6 +1040,18 @@ impl Connection {
         }
         let this = Self {
             hinstance: instance,
+            #[cfg(feature = "soft-present")]
+            dib_dc: null_mut(),
+            #[cfg(feature = "soft-present")]
+            dib_bmp: null_mut(),
+            #[cfg(feature = "soft-present")]
+            dib_old: null_mut(),
+            #[cfg(feature = "soft-present")]
+            dib_bits: null_mut(),
+            #[cfg(feature = "soft-present")]
+            dib_width: 0,
+            #[cfg(feature = "soft-present")]
+            dib_height: 0,
             hwnd,
             state,
         };
@@ -1775,56 +1803,86 @@ impl Connection {
     /// channels swapped into the DIB byte order.
     #[cfg(feature = "soft-present")]
     pub fn present_pixels(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
-        // SAFETY: The window thread owns the HWND. Every GDI
-        // handle created here is released before returning, the
-        // DIB bits hold exactly width*height*4 bytes for the
-        // validated caller length, and the blit reads only the
-        // section the call selected.
+        // SAFETY: The window thread owns the HWND. The cached
+        // DIB section is recreated only on a size change, holds
+        // exactly width*height*4 bytes for the validated caller
+        // length, and is released at connection teardown. The
+        // blit reads only the section the call selected. Pixel
+        // conversion matches the Wayland route: premultiplied
+        // channels in BGRA byte order, so translucent frames
+        // composite identically on both systems even though
+        // BitBlt itself ignores the alpha byte.
         unsafe {
-            let dc = GetDC(self.hwnd);
-            if dc.is_null() {
-                return Err(Error::SurfaceCreation);
-            }
-            let mem_dc = CreateCompatibleDC(dc);
-            if mem_dc.is_null() {
+            if self.dib_width != width || self.dib_height != height {
+                self.destroy_dib_unchecked();
+                let dc = GetDC(self.hwnd);
+                if dc.is_null() {
+                    return Err(Error::SurfaceCreation);
+                }
+                let mem_dc = CreateCompatibleDC(dc);
+                if mem_dc.is_null() {
+                    ReleaseDC(self.hwnd, dc);
+                    return Err(Error::SurfaceCreation);
+                }
+                let info = BitmapInfo {
+                    size: 40,
+                    width: width as i32,
+                    height: -(height as i32),
+                    planes: 1,
+                    bit_count: 32,
+                    compression: 0,
+                    size_image: pixels.len() as u32,
+                    x_pels_per_meter: 0,
+                    y_pels_per_meter: 0,
+                    colors_used: 0,
+                    colors_important: 0,
+                    colors: [0],
+                };
+                let mut bits: *mut std::ffi::c_void = null_mut();
+                // DIB_RGB_COLORS.
+                let bmp = CreateDIBSection(mem_dc, &info, 0, &mut bits, null_mut(), 0);
+                if bmp.is_null() || bits.is_null() {
+                    DeleteDC(mem_dc);
+                    ReleaseDC(self.hwnd, dc);
+                    return Err(Error::SurfaceCreation);
+                }
+                let old = SelectObject(mem_dc, bmp);
+                if old.is_null() {
+                    DeleteObject(bmp);
+                    DeleteDC(mem_dc);
+                    ReleaseDC(self.hwnd, dc);
+                    return Err(Error::SurfaceCreation);
+                }
+                // SAFETY: The fields are plain handles written
+                // only on this thread, and `present_pixels` takes
+                // `&self` by the existing Window contract. The
+                // raw values stay valid until resize or Drop.
+                let this = self as *const Self as *mut Self;
+                (*this).dib_dc = mem_dc;
+                (*this).dib_bmp = bmp;
+                (*this).dib_old = old;
+                (*this).dib_bits = bits;
+                (*this).dib_width = width;
+                (*this).dib_height = height;
                 ReleaseDC(self.hwnd, dc);
-                return Err(Error::SurfaceCreation);
             }
-            let info = BitmapInfo {
-                size: 40,
-                width: width as i32,
-                height: -(height as i32),
-                planes: 1,
-                bit_count: 32,
-                compression: 0,
-                size_image: pixels.len() as u32,
-                x_pels_per_meter: 0,
-                y_pels_per_meter: 0,
-                colors_used: 0,
-                colors_important: 0,
-                colors: [0],
-            };
-            let mut bits: *mut std::ffi::c_void = null_mut();
-            // DIB_RGB_COLORS.
-            let bmp = CreateDIBSection(mem_dc, &info, 0, &mut bits, null_mut(), 0);
-            if bmp.is_null() || bits.is_null() {
-                DeleteDC(mem_dc);
-                ReleaseDC(self.hwnd, dc);
-                return Err(Error::SurfaceCreation);
-            }
-            let map = core::slice::from_raw_parts_mut(bits.cast::<u8>(), pixels.len());
+            let map = core::slice::from_raw_parts_mut(self.dib_bits.cast::<u8>(), pixels.len());
             for (dst, src) in map
                 .as_chunks_mut::<4>()
                 .0
                 .iter_mut()
                 .zip(pixels.as_chunks::<4>().0)
             {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = src[3];
+                let premultiplied = crate::premultiplied_bytes(*src);
+                dst[0] = premultiplied[2];
+                dst[1] = premultiplied[1];
+                dst[2] = premultiplied[0];
+                dst[3] = premultiplied[3];
             }
-            let old = SelectObject(mem_dc, bmp);
+            let dc = GetDC(self.hwnd);
+            if dc.is_null() {
+                return Err(Error::SurfaceCreation);
+            }
             // SRCCOPY.
             let ok = BitBlt(
                 dc,
@@ -1832,21 +1890,43 @@ impl Connection {
                 0,
                 width as i32,
                 height as i32,
-                mem_dc,
+                self.dib_dc,
                 0,
                 0,
                 0x00CC_0020,
             );
-            if !old.is_null() {
-                SelectObject(mem_dc, old);
-            }
-            DeleteObject(bmp);
-            DeleteDC(mem_dc);
             ReleaseDC(self.hwnd, dc);
             if ok == 0 {
                 return Err(Error::SurfaceCreation);
             }
             Ok(())
+        }
+    }
+
+    /// Release the cached presentation DIB, restoring the memory
+    /// DC's original object first.
+    ///
+    /// # Safety
+    /// Called only on the window thread while this connection
+    /// owns the handles.
+    #[cfg(feature = "soft-present")]
+    unsafe fn destroy_dib_unchecked(&self) {
+        unsafe {
+            if self.dib_bmp.is_null() {
+                return;
+            }
+            if !self.dib_old.is_null() {
+                SelectObject(self.dib_dc, self.dib_old);
+            }
+            DeleteObject(self.dib_bmp);
+            DeleteDC(self.dib_dc);
+            let this = self as *const Self as *mut Self;
+            (*this).dib_dc = null_mut();
+            (*this).dib_bmp = null_mut();
+            (*this).dib_old = null_mut();
+            (*this).dib_bits = null_mut();
+            (*this).dib_width = 0;
+            (*this).dib_height = 0;
         }
     }
 
@@ -1864,6 +1944,12 @@ impl Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        #[cfg(feature = "soft-present")]
+        // SAFETY: No present is in flight while the connection
+        // drops on the window thread.
+        unsafe {
+            self.destroy_dib_unchecked()
+        };
         // Take the handle first so destruction happens exactly once,
         // here, after the renderer has dropped in with_window.
         let hwnd = std::mem::replace(&mut self.hwnd, null_mut());
