@@ -10,6 +10,11 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cargo=${CARGO:-cargo}
+# The gate also builds the base tree, and main carries no
+# rust-toolchain.toml, so pin the toolchain here instead of
+# inheriting whatever default rustup resolves in the scratch
+# tree. CI sets the same variable at job level.
+export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-nightly-2026-11-13}
 # Both sides compile fresh with plain cargo on the pinned nightly.
 # The forge store and its --no-store escape hatch left with the
 # Forge backend on 2026-12-20. A restored store unit entering only
