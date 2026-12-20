@@ -794,6 +794,14 @@ impl Target<'_> {
                 true
             }
             None => {
+                // Decline admission when the cache is full. A
+                // working set larger than the cache would
+                // otherwise evict the entry needed next and
+                // rebuild (and allocate) every frame. The
+                // dynamic path allocates nothing.
+                if self.cache_ref().len() >= PLAN_CACHE_ENTRIES {
+                    return false;
+                }
                 let Some(plans) = self.build_flat_stream(batch) else {
                     return false;
                 };
@@ -986,6 +994,7 @@ impl Target<'_> {
                 }
                 Some(0)
             }
+            None if self.cache_ref().len() >= PLAN_CACHE_ENTRIES => None,
             None => match self.build_world_stream(batch, proj) {
                 Some(plans) => {
                     let mut snapshot = Vec::new();

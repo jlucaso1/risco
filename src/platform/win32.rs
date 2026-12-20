@@ -1809,10 +1809,11 @@ impl Connection {
         // exactly width*height*4 bytes for the validated caller
         // length, and is released at connection teardown. The
         // blit reads only the section the call selected. Pixel
-        // conversion matches the Wayland route: premultiplied
-        // channels in BGRA byte order, so translucent frames
-        // composite identically on both systems even though
-        // BitBlt itself ignores the alpha byte.
+        // conversion matches the Wayland route byte for byte:
+        // premultiplied channels in BGRA byte order. The window
+        // itself is opaque, so translucent pixels blend against
+        // black here instead of against the desktop as they do
+        // under a Wayland compositor.
         unsafe {
             // Same stale-frame skip as the Wayland route: a
             // resize or fullscreen toggle since the caller
