@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cargo=${CARGO:-forge}
+cargo=${CARGO:-cargo}
 
 # One regression: alias/transitive features and a cycle must not leak
 # into without(...) sets, and example discovery must follow them.

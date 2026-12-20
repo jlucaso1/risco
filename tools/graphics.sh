@@ -9,7 +9,7 @@
 set -euo pipefail
 ulimit -c 0
 cd "$(dirname "$0")/.."
-cargo=${CARGO:-forge}
+cargo=${CARGO:-cargo}
 timeout_s=${RISCO_GRAPHICS_TIMEOUT:-120}
 if [[ ! $timeout_s =~ ^[0-9]+$ ]] || (( 10#$timeout_s == 0 )); then
     echo "RISCO_GRAPHICS_TIMEOUT must be a positive integer" >&2

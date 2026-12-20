@@ -27,7 +27,7 @@
 # script then runs it through wine, under Xvfb when xvfb-run exists.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cargo=${CARGO:-forge}
+cargo=${CARGO:-cargo}
 expected=7
 
 work=target/windows-window-tests

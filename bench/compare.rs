@@ -151,7 +151,7 @@ fn main() -> Result<()> {
         return Err("comparison requires Linux x86_64".into());
     }
     env::set_current_dir(env!("CARGO_MANIFEST_DIR"))?;
-    run(Command::new("forge").args([
+    run(Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into())).args([
         "build",
         "--locked",
         "--release",

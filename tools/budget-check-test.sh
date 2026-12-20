@@ -210,7 +210,7 @@ ok "replaying an older commit keeps the latest drift verdict"
 # A late workflow for an older merge that never recorded must not
 # become the drift endpoint after a newer commit was recorded. The
 # ancestor pair lives in a scratch repository so the case also
-# works in the shallow checkout the Forge job runs in.
+# works in the shallow checkout the CI job runs in.
 late_repo="$scratch/late-repo"
 mkdir -p "$late_repo"
 git -C "$late_repo" init -q
