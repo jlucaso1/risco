@@ -13,8 +13,9 @@
 //! uses, and fringe pixels stay on the scalar path. Inside a span
 //! the blend runs in fixed point. Color contract: soft output is
 //! near-identical to the scalar reference, differing by at most one
-//! byte step per channel. World and backdrop accumulators resync
-//! from direct f64 evaluation at least every 128 pixels. The flat
+//! byte step per channel. World accumulators resync from direct
+//! f64 evaluation at least every 512 pixels, backdrop accumulators
+//! every 128. The flat
 //! rasterizer steps a row accumulator in fixed point, resyncs it
 //! every 256 rows, and the plan width guard bounds the drift
 //! along a row to a quarter byte, so rounding can differ by at
@@ -51,8 +52,8 @@ mod target;
 pub(crate) use pool::WorkerPool;
 
 pub(crate) use kernel::{
-    FlatCtx, WorldCtx, flat_block_for, flat_block_tail_for, flat_row_opaque_for,
-    flat_tail_opaque_for, pick_lanes, world_block_for, world_block_tail_for,
+    FlatCtx, WorldCtx, WorldSegment, flat_block_for, flat_block_tail_for, flat_row_opaque_for,
+    flat_tail_opaque_for, pick_lanes, world_block_for, world_block_tail_for, world_segment_for,
 };
 pub(crate) use plan::{
     BlendMode, Build, SlimTri, SlimWorldTri, WorldTriRaw, eval_world_pixel, normalize_world,

@@ -3037,6 +3037,10 @@ impl Target<'_> {
         }
         let blend = plan.blend();
         let const_alpha_q = plan.const_alpha_q();
+        let (uniform_packed, uniform_opaque) = match plan.uniform_opaque_packed() {
+            Some(packed) => (packed, true),
+            None => (0, false),
+        };
         let step_iw = plan.step_iw_x() as f32;
         let step_zw = plan.step_zw_x();
         // Color steps ride in byte units over w. The constant
@@ -3186,6 +3190,79 @@ impl Target<'_> {
                 if last - x < L as u32 {
                     break;
                 }
+                let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
+                let depth_base = (y - self.y_offset) as usize * self.width as usize + x as usize;
+                if blend == super::BlendMode::Opaque {
+                    // One segment covers at most 512 pixels of
+                    // f32 stepping from its start. The start
+                    // values come from the carried f64 anchors
+                    // above, so segment rounding stays orders
+                    // below the half byte that could move a
+                    // packed byte by more than one step (see
+                    // `world_segment_opaque`). The segment holds
+                    // at least one block because the loop head
+                    // already kept L lanes.
+                    let dx64 = (i64::from(x) - anchor_x) as f64;
+                    let seg_blocks =
+                        ((512 / L as u32) as usize).min(((last - x) / L as u32) as usize);
+                    let seg_px = seg_blocks * L;
+                    let acc_cw_seg: [f32; 3] = if uniform_opaque {
+                        [0.; 3]
+                    } else {
+                        core::array::from_fn(|c| (acc_cw[c] + step_cw_x64[c] * dx64) as f32)
+                    };
+                    let segment = super::WorldSegment {
+                        acc_iw: (acc_iw + step_iw_x64 * dx64) as f32,
+                        step_iw,
+                        acc_cw: acc_cw_seg,
+                        step_cw: [step_cw[0], step_cw[1], step_cw[2]],
+                        acc_zw: acc_zw + step_zw * dx64,
+                        step_zw,
+                    };
+                    let mut fallbacks = [core::mem::MaybeUninit::<u32>::uninit(); 128];
+                    macro_rules! segment_call {
+                        ($uniform:literal) => {
+                            super::world_segment_for::<L, $uniform>(
+                                &mut self.pixels[base..base + seg_px * 4],
+                                &mut self.depth[depth_base..depth_base + seg_px],
+                                &segment,
+                                uniform_packed,
+                                &mut fallbacks[..seg_blocks],
+                            )
+                        };
+                    }
+                    if uniform_opaque {
+                        segment_call!(true)
+                    } else {
+                        segment_call!(false)
+                    }
+                    // SAFETY: The segment writes a tie mask for
+                    // every block it was handed, which is exactly
+                    // the `seg_blocks` range read back here.
+                    for (index, bits) in fallbacks[..seg_blocks].iter().enumerate() {
+                        let bits = unsafe { bits.assume_init() };
+                        if bits != 0 {
+                            for lane in 0..L {
+                                if (bits >> lane) & 1 == 1 {
+                                    let lane_x = x + (index * L + lane) as u32;
+                                    self.world_pixel(raw, &top_left, area, lane_x, y);
+                                }
+                            }
+                        }
+                    }
+                    if self.track_depth_min && self.depth_min > BACKDROP_DEPTH {
+                        for &stored in &self.depth[depth_base..depth_base + seg_px] {
+                            if stored < self.depth_min {
+                                self.depth_min = stored;
+                                if stored <= BACKDROP_DEPTH {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    x += seg_px as u32;
+                    continue;
+                }
                 let dx64 = (i64::from(x) - anchor_x) as f64;
                 let ctx = super::WorldCtx {
                     acc_iw: (acc_iw + step_iw_x64 * dx64) as f32,
@@ -3197,8 +3274,6 @@ impl Target<'_> {
                     blend,
                     const_alpha_q,
                 };
-                let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
-                let depth_base = (y - self.y_offset) as usize * self.width as usize + x as usize;
                 let fallback = super::world_block_for::<L>(
                     &mut self.pixels[base..base + L * 4],
                     &mut self.depth[depth_base..depth_base + L],
