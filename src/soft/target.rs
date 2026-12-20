@@ -411,7 +411,7 @@ impl Target<'_> {
         self.pool.is_some() && self.height >= 64
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "std"))]
     fn strips_enabled(&self) -> bool {
         self.pool.is_some() && self.height >= 64 && !self.skip_simd
     }

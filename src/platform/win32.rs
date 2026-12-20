@@ -441,6 +441,7 @@ unsafe extern "system" {
         src_y: i32,
         rop: u32,
     ) -> i32;
+    fn GdiFlush() -> i32;
 }
 
 /// BITMAPINFOHEADER plus the one color entry a 32-bit BI_RGB
@@ -1813,6 +1814,15 @@ impl Connection {
         // composite identically on both systems even though
         // BitBlt itself ignores the alpha byte.
         unsafe {
+            // Same stale-frame skip as the Wayland route: a
+            // resize or fullscreen toggle since the caller
+            // rendered changes the pixel size, and presenting
+            // the old extent would blit a partial frame. The
+            // queued redraw presents again at the new size.
+            let [pixel_w, pixel_h] = self.state.pixels.get();
+            if pixel_w != width as i32 || pixel_h != height as i32 {
+                return Ok(());
+            }
             if self.dib_width.get() != width || self.dib_height.get() != height {
                 self.destroy_dib_unchecked();
                 let dc = GetDC(self.hwnd);
@@ -1861,6 +1871,11 @@ impl Connection {
                 self.dib_height.set(height);
                 ReleaseDC(self.hwnd, dc);
             }
+            // A batched BitBlt from the previous frame may not
+            // have executed yet. Flush before touching the bits
+            // so the earlier presentation cannot land over this
+            // frame's pixels.
+            GdiFlush();
             let map =
                 core::slice::from_raw_parts_mut(self.dib_bits.get().cast::<u8>(), pixels.len());
             for (dst, src) in map
@@ -1891,6 +1906,9 @@ impl Connection {
                 0,
                 0x00CC_0020,
             );
+            // Complete the blit before returning so the frame
+            // is on screen when the caller proceeds.
+            GdiFlush();
             ReleaseDC(self.hwnd, dc);
             if ok == 0 {
                 return Err(Error::SurfaceCreation);

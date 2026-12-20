@@ -112,7 +112,7 @@ impl Offscreen {
         } else if self
             .pool
             .as_ref()
-            .is_none_or(|pool| pool.threads() != threads)
+            .is_none_or(|pool| pool.threads() != threads.min(crate::soft::pool::MAX_THREADS))
         {
             self.pool = Some(crate::soft::WorkerPool::new(threads));
         }
@@ -485,7 +485,7 @@ impl<'a> SurfaceMut<'a> {
         } else if self
             .pool
             .as_ref()
-            .is_none_or(|pool| pool.threads() != threads)
+            .is_none_or(|pool| pool.threads() != threads.min(crate::soft::pool::MAX_THREADS))
         {
             self.pool = Some(crate::soft::WorkerPool::new(threads));
         }

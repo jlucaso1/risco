@@ -115,7 +115,7 @@ required-features = ["vector"]
 [[example]]
 name = "soft-bench"
 path = "bench/soft.rs"
-required-features = ["soft", "mesh3d"]
+required-features = ["soft", "mesh3d", "std"]
 
 [[example]]
 name = "vulkan"

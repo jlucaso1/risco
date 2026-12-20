@@ -263,7 +263,7 @@ fn run_flat(mode: &str, batch: &Batch, frames: usize, threads: usize) -> DrawRes
         frame_hash(&target, &mut hash);
     }
     let elapsed = start.elapsed();
-    report(mode, frames, elapsed, draw_time, hash, threads);
+    report(mode, frames, elapsed, draw_time, hash, target.threads());
     Ok(hash)
 }
 
@@ -309,7 +309,7 @@ fn run_mesh(mode: &str, frames: usize, threads: usize) -> DrawResult<u64> {
         frame_hash(&target, &mut hash);
     }
     let elapsed = start.elapsed();
-    report(mode, frames, elapsed, draw_time, hash, threads);
+    report(mode, frames, elapsed, draw_time, hash, target.threads());
     Ok(hash)
 }
 
@@ -341,7 +341,7 @@ fn run_depth(frames: usize, threads: usize) -> DrawResult<u64> {
         frame_hash(&target, &mut hash);
     }
     let elapsed = start.elapsed();
-    report("depth", frames, elapsed, draw_time, hash, threads);
+    report("depth", frames, elapsed, draw_time, hash, target.threads());
     Ok(hash)
 }
 

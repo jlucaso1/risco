@@ -2,12 +2,13 @@
 
 This benchmark measures the `soft` feature paths in `Offscreen`. The
 binary is `bench/soft.rs`, built as the `soft-bench` example. It needs
-the pinned nightly and both the `soft` and `mesh3d` features.
+the pinned nightly and the `soft`, `mesh3d` and `std` features (the
+thread-count switches need `std`).
 
 ## Run
 
 ```sh
-forge build --locked --release --no-default-features --features soft,mesh3d --example soft-bench
+forge build --locked --release --no-default-features --features soft,mesh3d,std --example soft-bench
 taskset -c 2 ./target/release/examples/soft-bench ui 200
 taskset -c 2 ./target/release/examples/soft-bench mesh-retained 200
 taskset -c 2-3 ./target/release/examples/soft-bench mesh-retained 200 2

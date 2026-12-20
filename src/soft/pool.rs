@@ -94,17 +94,41 @@ impl WorkerPool {
             work: Condvar::new(),
             done: Condvar::new(),
         });
-        let mut workers = Vec::with_capacity(threads - 1);
-        for id in 1..threads {
-            let shared = Arc::clone(&shared);
-            workers.push(std::thread::spawn(move || worker_loop(shared, id)));
-        }
-        Self {
+        let mut pool = Self {
             shared,
             threads,
-            workers,
+            workers: Vec::with_capacity(threads - 1),
             mins: core::cell::UnsafeCell::new(vec![f32::INFINITY; threads]),
             oks: core::cell::UnsafeCell::new(vec![true; threads]),
+        };
+        for id in 1..threads {
+            let shared = Arc::clone(&pool.shared);
+            let spawned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                std::thread::spawn(move || worker_loop(shared, id))
+            }));
+            match spawned {
+                Ok(handle) => pool.workers.push(handle),
+                Err(error) => {
+                    // A failed spawn panics. Stop and join the
+                    // workers already running so none of them
+                    // leak parked on a pool nobody owns, then
+                    // propagate the original panic.
+                    pool.shutdown_and_join();
+                    std::panic::resume_unwind(error);
+                }
+            }
+        }
+        pool
+    }
+
+    fn shutdown_and_join(&mut self) {
+        {
+            let mut state = self.shared.state.lock().unwrap();
+            state.shutdown = true;
+            self.shared.work.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
         }
     }
 
@@ -188,14 +212,7 @@ impl WorkerPool {
 
 impl Drop for WorkerPool {
     fn drop(&mut self) {
-        {
-            let mut state = self.shared.state.lock().unwrap();
-            state.shutdown = true;
-            self.shared.work.notify_all();
-        }
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
-        }
+        self.shutdown_and_join();
     }
 }
 
