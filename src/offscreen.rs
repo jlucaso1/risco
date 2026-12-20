@@ -1446,7 +1446,7 @@ pub(crate) fn blend_gradient_pixel(
 }
 
 #[inline]
-fn src_from_weights(w: [f64; 3], area: f64, nodes: [&Node; 3]) -> [f64; 4] {
+pub(crate) fn src_from_weights(w: [f64; 3], area: f64, nodes: [&Node; 3]) -> [f64; 4] {
     let weights = [w[0] / area, w[1] / area, w[2] / area];
     let mut src = [0.; 4];
     for (weight, node) in weights.iter().zip(nodes) {

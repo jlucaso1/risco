@@ -36,7 +36,7 @@ use crate::Transform3D;
 use crate::float::Float as _;
 use crate::offscreen::{
     Node, Span, Target, blend_gradient_pixel, clamp_ceil_u32, clamp_floor_u32, covered_weights,
-    direct_at, ordered_nodes, rect_span_z,
+    direct_at, ordered_nodes, rect_span_z, src_from_weights,
 };
 use crate::{Batch, Camera, Color, DrawResult, Error, Vertex, reserve_exact};
 use alloc::vec::Vec;
@@ -169,6 +169,7 @@ pub(crate) struct SlimTri {
     y_start: u32,
     y_end: u32,
     step_w_x: [f64; 3],
+    inv_step_w_x: [f64; 3],
     step_q: [i32; 4],
     alpha_step_q: i32,
     blend: BlendMode,
@@ -254,6 +255,7 @@ impl SlimTri {
             top_left_xy(xs[0], ys[0], xs[1], ys[1]),
         ];
         let step_w_x = [-(ys[2] - ys[1]), -(ys[0] - ys[2]), -(ys[1] - ys[0])];
+        let inv_step_w_x = step_w_x.map(|step| if step == 0. { 0. } else { 1. / step });
         let premultiply = match blend {
             BlendMode::Opaque => 1.0,
             BlendMode::ConstAlpha => f64::from(const_alpha),
@@ -299,6 +301,7 @@ impl SlimTri {
             y_start,
             y_end,
             step_w_x,
+            inv_step_w_x,
             step_q,
             alpha_step_q: alpha_step as i32,
             blend,
@@ -348,6 +351,10 @@ impl SlimTri {
 
     pub(crate) fn step_w_x(&self) -> [f64; 3] {
         self.step_w_x
+    }
+
+    pub(crate) fn inv_step_w_x(&self) -> [f64; 3] {
+        self.inv_step_w_x
     }
 
     pub(crate) fn step_q(&self) -> [i32; 4] {
@@ -405,6 +412,7 @@ pub(crate) struct SlimWorldTri {
     y_start: u32,
     y_end: u32,
     step_w_x: [f64; 3],
+    inv_step_w_x: [f64; 3],
     step_iw_x: f64,
     step_cw_x: [f64; 4],
     step_zw_x: f64,
@@ -492,6 +500,7 @@ impl SlimWorldTri {
             top_left_xy(xs[0], ys[0], xs[1], ys[1]),
         ];
         let step_w_x = [-(ys[2] - ys[1]), -(ys[0] - ys[2]), -(ys[1] - ys[0])];
+        let inv_step_w_x = step_w_x.map(|step| if step == 0. { 0. } else { 1. / step });
         let gradient =
             |values: [f64; 3]| (0..3).map(|i| values[i] * step_w_x[i] / area).sum::<f64>();
         let step_iw_x = gradient(raw.inv_w);
@@ -539,6 +548,7 @@ impl SlimWorldTri {
             y_start,
             y_end,
             step_w_x,
+            inv_step_w_x,
             step_iw_x,
             step_cw_x,
             step_zw_x,
@@ -592,6 +602,10 @@ impl SlimWorldTri {
         self.step_w_x
     }
 
+    pub(crate) fn inv_step_w_x(&self) -> [f64; 3] {
+        self.inv_step_w_x
+    }
+
     pub(crate) fn blend(&self) -> BlendMode {
         self.blend
     }
@@ -606,8 +620,8 @@ impl SlimWorldTri {
     /// is the plain barycentric sum of vertex NDC depths: Vulkan
     /// interpolates post-divide depth affinely in screen space,
     /// verified against llvmpipe during development.
-    pub(crate) fn eval_at(&self, px: f64, py: f64) -> (f64, [f64; 4], f64) {
-        let w = weights_at(self.xs, self.ys, px, py);
+    /// Perspective attributes from carried edge weights.
+    pub(crate) fn eval_weights(&self, w: [f64; 3]) -> (f64, [f64; 4], f64) {
         let mut iw = 0.;
         let mut cw = [0.; 4];
         let mut zw = 0.;
@@ -1369,17 +1383,34 @@ impl Target<'_> {
             }
             return;
         }
+        let step_w_y = [
+            plan.xs()[2] - plan.xs()[1],
+            plan.xs()[0] - plan.xs()[2],
+            plan.xs()[1] - plan.xs()[0],
+        ];
+        let mut w0 = weights_at(
+            plan.xs(),
+            plan.ys(),
+            f64::from(plan.x_start()) + 0.5,
+            f64::from(plan.y_start()) + 0.5,
+        );
         for y in plan.y_start()..plan.y_end() {
             let py = f64::from(y) + 0.5;
+            if (y - plan.y_start()) % 256 == 0 {
+                w0 = weights_at(plan.xs(), plan.ys(), f64::from(plan.x_start()) + 0.5, py);
+            }
             let (outer_first, first, last, outer_last) = interior_span(
-                plan.xs(),
-                plan.ys(),
                 plan.step_w_x(),
+                plan.inv_step_w_x(),
                 plan.guard_eps(),
                 plan.x_start(),
                 plan.x_end(),
-                py,
+                &w0,
             );
+            let row_w0 = w0;
+            for i in 0..3 {
+                w0[i] += step_w_y[i];
+            }
             // Resync state walks the row left to right across all
             // three segments. Starting it 128 pixels behind the
             // row forces a direct evaluation before the first use.
@@ -1399,13 +1430,16 @@ impl Target<'_> {
                     &mut acc,
                     &mut alpha_acc,
                     &mut resync_x,
+                    row_w0,
+                    plan.x_start(),
                 );
             }
             let mut x = first;
             while x < last {
                 if i64::from(x) - resync_x >= 128 {
-                    let (_, src) =
-                        direct_at(&tri[0], &tri[1], &tri[2], f64::from(x) + 0.5, py, area);
+                    let dxw = f64::from(x - plan.x_start());
+                    let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
+                    let src = src_from_weights(w_at, area, [&tri[0], &tri[1], &tri[2]]);
                     for c in 0..3 {
                         acc[c] = (src[c] * premultiply * 255. * 65_536.).round() as i32;
                     }
@@ -1471,6 +1505,8 @@ impl Target<'_> {
                     &mut acc,
                     &mut alpha_acc,
                     &mut resync_x,
+                    row_w0,
+                    plan.x_start(),
                 );
             }
         }
@@ -1495,13 +1531,17 @@ impl Target<'_> {
         acc: &mut [i32; 3],
         alpha_acc: &mut i32,
         resync_x: &mut i64,
+        row_w0: [f64; 3],
+        x_start: u32,
     ) {
         let px = f64::from(x) + 0.5;
         if covered_weights(&tri[0], &tri[1], &tri[2], top_left, px, py).is_none() {
             return;
         }
         if i64::from(x) - *resync_x >= 128 {
-            let (_, src) = direct_at(&tri[0], &tri[1], &tri[2], px, py, area);
+            let dxw = f64::from(x - x_start);
+            let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
+            let src = src_from_weights(w_at, area, [&tri[0], &tri[1], &tri[2]]);
             for c in 0..3 {
                 acc[c] = (src[c] * premultiply * 255. * 65_536.).round() as i32;
             }
@@ -1760,11 +1800,32 @@ impl Target<'_> {
                 crate::soft::CacheKind::Flat(_) => return,
             };
             match plan {
-                Some(crate::soft::WorldEntry::Plan(plan)) => match self.kernel_width() {
-                    8 => self.rasterize_world_simd::<8>(&plan),
-                    16 => self.rasterize_world_simd::<16>(&plan),
-                    _ => self.rasterize_world_simd::<4>(&plan),
-                },
+                Some(crate::soft::WorldEntry::Plan(plan)) => {
+                    let area_px = (plan.x_end() - plan.x_start()) as u64
+                        * (plan.y_end() - plan.y_start()) as u64;
+                    let cand_min = plan
+                        .raw()
+                        .depth
+                        .iter()
+                        .copied()
+                        .fold(f64::INFINITY, f64::min);
+                    if area_px >= 8192
+                        && self.depth_rejects_all(
+                            plan.x_start(),
+                            plan.x_end(),
+                            plan.y_start(),
+                            plan.y_end(),
+                            cand_min,
+                        )
+                    {
+                        continue;
+                    }
+                    match self.kernel_width() {
+                        8 => self.rasterize_world_simd::<8>(&plan),
+                        16 => self.rasterize_world_simd::<16>(&plan),
+                        _ => self.rasterize_world_simd::<4>(&plan),
+                    }
+                }
                 Some(crate::soft::WorldEntry::Scalar(raw)) => {
                     let (raw, top_left, area) = crate::soft::normalize_world(&raw);
                     self.rasterize_world_scalar(&raw, &top_left, area);
@@ -1798,10 +1859,60 @@ impl Target<'_> {
     }
 
     #[cfg(feature = "soft")]
+    /// True when every candidate depth at or past `cand_min`
+    /// fails strict LESS against the stored depths over the
+    /// bounds, with a margin wider than quantization rounding.
+    #[cfg(feature = "soft")]
+    fn depth_rejects_all(&self, x0: u32, x1: u32, y0: u32, y1: u32, cand_min: f64) -> bool {
+        let limit = (cand_min - 1e-5) as f32;
+        let mut stored_max = 0f32;
+        for y in y0..y1 {
+            let base = y as usize * self.width as usize;
+            for &stored in &self.depth[base + x0 as usize..base + x1 as usize] {
+                if stored >= limit {
+                    // Some pixel can pass. The caller draws.
+                    return false;
+                }
+                if stored > stored_max {
+                    stored_max = stored;
+                }
+            }
+        }
+        cand_min > f64::from(stored_max) + 1e-5
+    }
+
     fn draw_world_triangle(&mut self, tri: &[Vertex; 3], proj: &crate::soft::Projection) {
         let Some(raw) = project_raw(tri, proj, self.width, self.height) else {
             return;
         };
+        // Early depth reject for large triangles. Depth is affine
+        // over the triangle in screen space, so the vertex depth
+        // range bounds every fragment. When that range sits past
+        // the farthest stored depth over the bounds by more than
+        // the tie margin, no fragment can pass strict LESS and
+        // one stored-buffer scan replaces the whole pipeline.
+        {
+            let xs = [raw.screen[0][0], raw.screen[1][0], raw.screen[2][0]];
+            let ys = [raw.screen[0][1], raw.screen[1][1], raw.screen[2][1]];
+            let x0 = clamp_floor_u32(xs.iter().copied().fold(f64::INFINITY, f64::min), self.width);
+            let x1 = clamp_ceil_u32(
+                xs.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                self.width,
+            );
+            let y0 = clamp_floor_u32(
+                ys.iter().copied().fold(f64::INFINITY, f64::min),
+                self.height,
+            );
+            let y1 = clamp_ceil_u32(
+                ys.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                self.height,
+            );
+            let cand_min = raw.depth.iter().copied().fold(f64::INFINITY, f64::min);
+            let area_px = (x1 - x0) as u64 * (y1 - y0) as u64;
+            if area_px >= 8192 && self.depth_rejects_all(x0, x1, y0, y1, cand_min) {
+                return;
+            }
+        }
         #[cfg(test)]
         let skip = self.skip_simd;
         #[cfg(not(test))]
@@ -1912,17 +2023,34 @@ impl Target<'_> {
         let step_iw = plan.step_iw_x() as f32;
         let step_zw = plan.step_zw_x() as f32;
         let step_cw: [f32; 4] = core::array::from_fn(|c| (plan.step_cw_x()[c] * 255.) as f32);
+        let step_w_y = [
+            plan.xs()[2] - plan.xs()[1],
+            plan.xs()[0] - plan.xs()[2],
+            plan.xs()[1] - plan.xs()[0],
+        ];
+        let mut w0 = weights_at(
+            plan.xs(),
+            plan.ys(),
+            f64::from(plan.x_start()) + 0.5,
+            f64::from(plan.y_start()) + 0.5,
+        );
         for y in plan.y_start()..plan.y_end() {
             let py = f64::from(y) + 0.5;
+            if (y - plan.y_start()) % 256 == 0 {
+                w0 = weights_at(plan.xs(), plan.ys(), f64::from(plan.x_start()) + 0.5, py);
+            }
             let (outer_first, first, last, outer_last) = interior_span(
-                plan.xs(),
-                plan.ys(),
                 plan.step_w_x(),
+                plan.inv_step_w_x(),
                 plan.guard_eps(),
                 plan.x_start(),
                 plan.x_end(),
-                py,
+                &w0,
             );
+            let row_w0 = w0;
+            for i in 0..3 {
+                w0[i] += step_w_y[i];
+            }
             let mut resync_x: i64 = i64::from(outer_first) - 128;
             let mut acc_iw = 0f32;
             let mut acc_zw = 0f32;
@@ -1940,12 +2068,16 @@ impl Target<'_> {
                     &mut acc_zw,
                     &mut acc_cw,
                     &mut resync_x,
+                    row_w0,
+                    plan.x_start(),
                 );
             }
             let mut x = first;
             while x < last {
                 if i64::from(x) - resync_x >= 128 {
-                    let (iw, cw, zw) = plan.eval_at(f64::from(x) + 0.5, py);
+                    let dxw = f64::from(x - plan.x_start());
+                    let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
+                    let (iw, cw, zw) = plan.eval_weights(w_at);
                     acc_iw = iw as f32;
                     acc_zw = zw as f32;
                     for c in 0..4 {
@@ -2005,6 +2137,8 @@ impl Target<'_> {
                     &mut acc_zw,
                     &mut acc_cw,
                     &mut resync_x,
+                    row_w0,
+                    plan.x_start(),
                 );
             }
         }
@@ -2029,6 +2163,8 @@ impl Target<'_> {
         acc_zw: &mut f32,
         acc_cw: &mut [f32; 4],
         resync_x: &mut i64,
+        row_w0: [f64; 3],
+        x_start: u32,
     ) {
         let raw = plan.raw();
         let top_left = plan.top_left();
@@ -2041,7 +2177,9 @@ impl Target<'_> {
             }
         }
         if i64::from(x) - *resync_x >= 128 {
-            let (iw, cw, zw) = plan.eval_at(px, py);
+            let dxw = f64::from(x - x_start);
+            let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
+            let (iw, cw, zw) = plan.eval_weights(w_at);
             *acc_iw = iw as f32;
             *acc_zw = zw as f32;
             for c in 0..4 {
@@ -2212,25 +2350,28 @@ fn plan_nodes(plan: &crate::soft::SlimTri) -> [Node; 3] {
     })
 }
 
-/// Proven interior span of one row for the soft kernels. Edge
-/// weights are affine in x, so the minimum on an interval sits at
-/// an end. The returned pixels have every edge weight above the
-/// guard epsilon at both ends by direct f64 evaluation, which
-/// proves coverage for the whole span. Callers draw the fringe
-/// pixels outside it with the scalar path. An empty result is
-/// `(x_start, x_start)`, which makes the second fringe the row.
+/// Proven interior span of one row for the soft kernels. The
+/// caller carries edge weights at the row start across rows by
+/// the exact y steps and recomputes them every 256 rows, which
+/// bounds the accumulated rounding far below the guard epsilon.
+/// Edge weights are affine in x, so the minimum on an interval
+/// sits at an end. The returned interior pixels have every edge
+/// weight above the guard epsilon at both ends, which proves
+/// coverage for the whole span. The outer bounds come from the
+/// same crossings at minus the epsilon, so every covered pixel
+/// lies inside them. Callers draw fringe pixels inside the outer
+/// bounds, outside the interior, with the scalar path.
 #[cfg(feature = "soft")]
 fn interior_span(
-    xs: [f64; 3],
-    ys: [f64; 3],
     step_w_x: [f64; 3],
+    inv_step_w_x: [f64; 3],
     guard_eps: f64,
     x_start: u32,
     x_end: u32,
-    py: f64,
+    w0: &[f64; 3],
 ) -> (u32, u32, u32, u32) {
     let start_c = f64::from(x_start) + 0.5;
-    let w0 = crate::soft::weights_at(xs, ys, start_c, py);
+    let w0 = *w0;
     let mut lower = f64::NEG_INFINITY;
     let mut upper = f64::INFINITY;
     let mut lower_outer = f64::NEG_INFINITY;
@@ -2238,11 +2379,11 @@ fn interior_span(
     for i in 0..3 {
         let step = step_w_x[i];
         if step > 0. {
-            lower = lower.max(start_c + (guard_eps - w0[i]) / step);
-            lower_outer = lower_outer.max(start_c + (-guard_eps - w0[i]) / step);
+            lower = lower.max(start_c + (guard_eps - w0[i]) * inv_step_w_x[i]);
+            lower_outer = lower_outer.max(start_c + (-guard_eps - w0[i]) * inv_step_w_x[i]);
         } else if step < 0. {
-            upper = upper.min(start_c + (guard_eps - w0[i]) / step);
-            upper_outer = upper_outer.min(start_c + (-guard_eps - w0[i]) / step);
+            upper = upper.min(start_c + (guard_eps - w0[i]) * inv_step_w_x[i]);
+            upper_outer = upper_outer.min(start_c + (-guard_eps - w0[i]) * inv_step_w_x[i]);
         } else if w0[i] <= -guard_eps {
             return (x_start, x_start, x_start, x_start);
         }
