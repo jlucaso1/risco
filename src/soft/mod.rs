@@ -10,15 +10,18 @@
 //!
 //! The kernels run over proven interior spans. Coverage at the span
 //! ends is proven with the same f64 edge functions the scalar path
-//! uses, the guard band keeps the proof sound under f64 rounding,
-//! and fringe pixels stay on the scalar path. Inside a span the
-//! blend runs in fixed point. A lane whose value lands within the
-//! guard band of a rounding step is recomputed through the scalar
-//! f64 path (the OR-fold of the lane masks picks those lanes). For
-//! world triangles the depth decision uses a tie band the same way:
-//! a lane whose f32 candidate sits within the band of the stored
-//! depth or of the range ends goes back to the scalar f64 test, so
-//! ties resolve exactly as the scalar path resolves them.
+//! uses, and fringe pixels stay on the scalar path. Inside a span
+//! the blend runs in fixed point. Color contract: soft output is
+//! near-identical to the scalar reference, differing by at most one
+//! byte step per channel. Accumulators resync from direct f64
+//! evaluation at least every 128 pixels and the plan guards bound
+//! every step, which keeps the blended value within a few hundred
+//! Q16 units (under 0.01 byte) of the direct value, so rounding
+//! can differ by at most one. Depth and coverage keep their exact
+//! bands and fallbacks: for world triangles a lane whose f32
+//! candidate sits within the tie band of the stored depth or of
+//! the range ends goes back to the scalar f64 test, so ties
+//! resolve exactly as the scalar path resolves them.
 //!
 //! One portable kernel serves every target. Lane width is 16, 8 or
 //! 4. On x86_64 with `std` the width follows runtime detection

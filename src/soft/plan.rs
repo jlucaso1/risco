@@ -455,7 +455,7 @@ impl SlimWorldTri {
         let iw_min = raw.inv_w.iter().copied().fold(f64::INFINITY, f64::min);
         // Perspective color steps lose precision when inverse-w
         // values span orders of magnitude: the f32 lane error then
-        // escapes the color guard band. Reject those plans here;
+        // escapes the one-step color bound. Reject those plans here;
         // the scalar path stays exact for them.
         if iw_max / iw_min > 4096. {
             return Build::Ineligible;

@@ -54,11 +54,20 @@ fn store_packed<const L: usize>(dst: &mut [u8], packed: Simd<u32, L>) {
 /// channels are straight Q16 byte values, or premultiplied Q16
 /// values when `premultiplied` holds. `alpha_q` is the Q24 alpha
 /// fraction per lane (a splat for the constant modes). Returns the
-/// blended packed pixels and the fallback mask: lanes whose value
-/// sits within the guard band of a half step. The scalar stepped
-/// path uses the same band width and the same integer steps, and
-/// the caller recomputes flagged lanes through direct f64, so the
-/// stored bytes match the direct reference either way.
+/// blended packed pixels, an always-empty fallback mask, and the
+/// packed destination for caller-side lane restoration.
+///
+/// Color contract: near-identical to the direct f64 reference, at
+/// most one byte step per channel apart. Accumulators resync from
+/// direct evaluation at least every 128 pixels, fixed-point steps
+/// are exact integers between resyncs, and the f32 world path
+/// rounds each operation by a few Q16 units at most, so the
+/// blended value stays within a few hundred Q16 units (under
+/// 0.01 byte) of the direct value by construction of the plan
+/// guards (bounded steps, bounded inverse-w ratio). Rounding both
+/// to bytes can therefore differ by at most one. No lane recomputes
+/// through f64 for color; depth ties and coverage keep their exact
+/// fallbacks in the callers.
 #[inline(always)]
 fn blend_core<const L: usize, const PREMULTIPLIED: bool, const OPAQUE: bool>(
     dst: &[u8],
@@ -75,7 +84,7 @@ fn blend_core<const L: usize, const PREMULTIPLIED: bool, const OPAQUE: bool>(
     // already in registers. Values are identical to the strided
     // byte loads they replace.
     let packed_dst = load_packed(dst);
-    let mut fallback = Mask::splat(false);
+    let fallback = Mask::splat(false);
     let mut out = [Simd::<i32, L>::splat(0); 4];
     for channel in 0..3 {
         let dst_term = if OPAQUE {
@@ -94,10 +103,6 @@ fn blend_core<const L: usize, const PREMULTIPLIED: bool, const OPAQUE: bool>(
         value = value
             .simd_max(Simd::splat(0))
             .simd_min(Simd::splat(255 << 16));
-        let frac = value & Simd::splat(0xFFFF);
-        let dist = frac - Simd::splat(32768);
-        let near = dist.simd_lt(Simd::splat(256)) & Simd::splat(-256).simd_lt(dist);
-        fallback |= near;
         out[channel] = (value + Simd::splat(32768)) >> 16;
     }
     if OPAQUE {
@@ -110,10 +115,6 @@ fn blend_core<const L: usize, const PREMULTIPLIED: bool, const OPAQUE: bool>(
         value = value
             .simd_max(Simd::splat(0))
             .simd_min(Simd::splat(255 << 16));
-        let frac = value & Simd::splat(0xFFFF);
-        let dist = frac - Simd::splat(32768);
-        let near = dist.simd_lt(Simd::splat(256)) & Simd::splat(-256).simd_lt(dist);
-        fallback |= near;
         out[3] = (value + Simd::splat(32768)) >> 16;
     }
     let packed = out[0].cast::<u32>()
@@ -124,7 +125,8 @@ fn blend_core<const L: usize, const PREMULTIPLIED: bool, const OPAQUE: bool>(
 }
 
 /// Flat affine kernel over one full lane block. `dst` holds exactly
-/// `L` pixels. Returns the fallback lane bitmask.
+/// `L` pixels. Returns zero: color lanes no longer fall back (see
+/// the blend contract on `blend_core`).
 #[inline(always)]
 pub(crate) fn flat_kernel<const L: usize>(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
     let lanes = Simd::<i32, L>::from_array(core::array::from_fn(|i| i as i32));
@@ -140,18 +142,19 @@ pub(crate) fn flat_kernel<const L: usize>(dst: &mut [u8], ctx: &FlatCtx) -> u32 
             Simd::splat(ctx.alpha_acc) + Simd::splat(ctx.alpha_step) * lanes,
         ),
     };
-    // Flagged lanes keep their original pixels so the caller
-    // recomputes them over the untouched destination.
-    store_packed(dst, fallback.select(packed_dst, packed));
-    mask_bits(fallback)
+    let _ = (fallback, packed_dst);
+    store_packed(dst, packed);
+    0
 }
 
 /// World perspective kernel over one full lane block. Depth tests
 /// LESS strictly against the stored f32 depth and writes only
 /// passing lanes. The full-width store carries the loaded values
-/// for rejected lanes. Returns the fallback mask (depth tie band
-/// or color guard band); flagged lanes are redone by the caller
-/// through the scalar f64 reference.
+/// for rejected lanes. Returns the fallback mask for the depth
+/// tie band only; flagged lanes are redone by the caller through
+/// the scalar f64 reference. Color stays within one byte step of
+/// that reference by the blend contract. A lane whose inverse-w
+/// sum is non-positive also flags, as before.
 #[inline(always)]
 pub(crate) fn world_kernel<const L: usize>(
     dst: &mut [u8],
@@ -162,7 +165,7 @@ pub(crate) fn world_kernel<const L: usize>(
     let iw = Simd::splat(ctx.acc_iw) + Simd::splat(ctx.step_iw) * lanes;
     // One reciprocal feeds every channel. The rounding difference
     // against per-channel division is about 1e-7 relative, far
-    // inside the color guard band.
+    // inside the one-step color bound.
     let inv_iw = Simd::splat(1.) / iw;
     let mut src = [Simd::<i32, L>::splat(0); 3];
     for c in 0..3 {

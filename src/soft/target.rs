@@ -4,8 +4,8 @@
 #[cfg(all(not(feature = "std"), not(test)))]
 use crate::float::Float as _;
 use crate::offscreen::{
-    Node, Span, Target, blend_gradient_pixel, clamp_ceil_u32, clamp_floor_u32, covered_weights,
-    direct_at, ordered_nodes, rect_span_z, src_from_weights, weights_at,
+    Node, Span, Target, clamp_ceil_u32, clamp_floor_u32, covered_weights, ordered_nodes,
+    rect_span_z, src_from_weights, weights_at,
 };
 use crate::{Batch, DrawResult, Error, Vertex, reserve_exact};
 
@@ -1051,28 +1051,7 @@ impl Target<'_> {
                     const_alpha_q,
                 };
                 let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
-                let fallback =
-                    super::flat_block_for::<L>(&mut self.pixels[base..base + L * 4], &ctx);
-                if fallback != 0 {
-                    for lane in 0..L {
-                        if (fallback >> lane) & 1 == 1 {
-                            let lane_x = x + lane as u32;
-                            let index =
-                                (y - self.y_offset) as usize * self.stride + lane_x as usize * 4;
-                            let (w, _) = direct_at(
-                                &tri[0],
-                                &tri[1],
-                                &tri[2],
-                                f64::from(lane_x) + 0.5,
-                                py,
-                                area,
-                            );
-                            let pixel =
-                                &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
-                            blend_gradient_pixel(pixel, w, area, [&tri[0], &tri[1], &tri[2]]);
-                        }
-                    }
-                }
+                super::flat_block_for::<L>(&mut self.pixels[base..base + L * 4], &ctx);
                 x += L as u32;
             }
             for lane_x in x..outer_last {
@@ -1097,8 +1076,8 @@ impl Target<'_> {
 
     /// One fringe or tail pixel on the fixed-point accumulator
     /// path. Coverage still comes from the exact f64 edge
-    /// functions. The blend mirrors the kernel in scalar form and
-    /// falls back to direct f64 inside the guard band.
+    /// functions. The blend mirrors the kernel in scalar form
+    /// and shares its at-most-one-step color contract.
     #[cfg(feature = "soft")]
     #[allow(clippy::too_many_arguments)]
     fn soft_fringe(
@@ -1159,14 +1138,7 @@ impl Target<'_> {
             blend: plan.blend(),
             const_alpha_q: plan.const_alpha_q(),
         };
-        let saved_px: [u8; 4] = self.pixels[index..index + 4].try_into().unwrap();
-        let mask = super::kernel::flat_kernel::<1>(&mut self.pixels[index..index + 4], &ctx1);
-        if mask & 1 == 1 {
-            self.pixels[index..index + 4].copy_from_slice(&saved_px);
-            let (w, _) = direct_at(&tri[0], &tri[1], &tri[2], px, py, area);
-            let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
-            blend_gradient_pixel(pixel, w, area, [&tri[0], &tri[1], &tri[2]]);
-        }
+        super::kernel::flat_kernel::<1>(&mut self.pixels[index..index + 4], &ctx1);
     }
 
     /// Retained flat stream. A cache hit replays the saved plans.
@@ -1973,16 +1945,10 @@ impl Target<'_> {
             blend,
             const_alpha_q,
         };
-        let saved_px: [u8; 4] = self.pixels[index..index + 4].try_into().unwrap();
-        let mask = super::kernel::flat_kernel::<1>(&mut self.pixels[index..index + 4], &ctx1);
-        if mask & 1 == 1 {
-            self.pixels[index..index + 4].copy_from_slice(&saved_px);
-            self.world_pixel(raw, &top_left, area, x, y);
-        } else {
-            self.depth[depth_index] = depth;
-            if depth < self.depth_min {
-                self.depth_min = depth;
-            }
+        super::kernel::flat_kernel::<1>(&mut self.pixels[index..index + 4], &ctx1);
+        self.depth[depth_index] = depth;
+        if depth < self.depth_min {
+            self.depth_min = depth;
         }
     }
 
@@ -2116,9 +2082,10 @@ impl Target<'_> {
         // Classify the bounds against the backdrop depth once.
         // A chunk with a pixel on each side decides "partial"
         // immediately. All-pass bounds draw through the flat
-        // kernel path, which is byte-identical to the scalar
-        // loop below; all-fail bounds draw nothing, exactly as
-        // the per-pixel depth test would decide.
+        // kernel path, which matches the scalar loop below to
+        // within one step per channel (see blend_core); all-fail
+        // bounds draw nothing, exactly as the per-pixel depth
+        // test would decide.
         let mut seen_pass = false;
         let mut seen_fail = false;
         'scan: for y in y_start..y_end {
@@ -2292,28 +2259,7 @@ impl Target<'_> {
                     const_alpha_q,
                 };
                 let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
-                let fallback =
-                    super::flat_block_for::<L>(&mut self.pixels[base..base + L * 4], &ctx);
-                if fallback != 0 {
-                    for lane in 0..L {
-                        if (fallback >> lane) & 1 == 1 {
-                            let lane_x = x + lane as u32;
-                            let index =
-                                (y - self.y_offset) as usize * self.stride + lane_x as usize * 4;
-                            let (w, _) = direct_at(
-                                &tri[0],
-                                &tri[1],
-                                &tri[2],
-                                f64::from(lane_x) + 0.5,
-                                py,
-                                plan_area,
-                            );
-                            let pixel =
-                                &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
-                            blend_gradient_pixel(pixel, w, plan_area, [&tri[0], &tri[1], &tri[2]]);
-                        }
-                    }
-                }
+                super::flat_block_for::<L>(&mut self.pixels[base..base + L * 4], &ctx);
                 x += L as u32;
             }
             for lane_x in x..outer_last {
