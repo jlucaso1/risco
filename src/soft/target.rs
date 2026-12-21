@@ -1934,6 +1934,22 @@ impl Target<'_> {
 
     #[cfg(feature = "soft")]
     fn rasterize_soft_flat<const L: usize>(&mut self, tri: &[Node; 3], plan: &super::SlimTri) {
+        // The opaque row loop keeps no translucent resync state.
+        // Splitting on the blend at compile time drops those
+        // branches and their live values from the opaque loop.
+        if plan.blend() == super::BlendMode::Opaque {
+            self.rasterize_soft_flat_impl::<L, true>(tri, plan);
+        } else {
+            self.rasterize_soft_flat_impl::<L, false>(tri, plan);
+        }
+    }
+
+    #[cfg(feature = "soft")]
+    fn rasterize_soft_flat_impl<const L: usize, const OPAQUE: bool>(
+        &mut self,
+        tri: &[Node; 3],
+        plan: &super::SlimTri,
+    ) {
         let top_left = plan.top_left();
         let area = plan.area();
         let premultiply = plan.premultiply();
@@ -1946,7 +1962,11 @@ impl Target<'_> {
         let alpha_step_q = plan.alpha_step_q();
         let step_q_y = plan.step_q_y();
         let alpha_step_q_y = plan.alpha_step_q_y();
-        let blend = plan.blend();
+        let blend = if OPAQUE {
+            super::BlendMode::Opaque
+        } else {
+            plan.blend()
+        };
         let const_alpha_q = plan.const_alpha_q();
         // Narrow triangles: per-row span setup costs more than the
         // scalar scan over the bounding box, and the scalar path
@@ -2080,7 +2100,7 @@ impl Target<'_> {
             // the horizontal step times their distance from it.
             let mut acc = acc_row;
             let mut alpha_acc = alpha_row;
-            let opaque = blend == super::BlendMode::Opaque;
+            let opaque = OPAQUE;
             if !opaque {
                 // Translucent blends compound rounding error
                 // across overlapping draws, so their row seed
@@ -2099,17 +2119,15 @@ impl Target<'_> {
             for x in outer_first..first {
                 self.soft_fringe::<false>(
                     tri,
-                    &top_left,
+                    top_left,
                     plan,
                     py,
                     y,
                     x,
-                    &mut acc,
-                    &mut alpha_acc,
+                    acc,
                     row_w0,
                     plan.x_start(),
                     step_q,
-                    alpha_step_q,
                     blend,
                     const_alpha_q,
                 );
@@ -2147,7 +2165,7 @@ impl Target<'_> {
                 // the span. The opaque arm steps its accumulator
                 // in registers across the segment, which repeats
                 // the per-block `acc + step * dx` values in exact
-                // integer arithmetic from the same clamped start.
+                // integer arithmetic from the same start.
                 let seg_blocks = ((last - x) / L as u32) as usize;
                 let seg_px = (seg_blocks * L) as i64;
                 if opaque {
@@ -2160,24 +2178,22 @@ impl Target<'_> {
                     let has_tail = tail_x < last && tail_x + L as u32 <= self.width;
                     let mut acc_block = [0i32; 4];
                     for c in 0..3 {
-                        acc_block[c] = acc_at[c].clamp(0, 255 << 16) as i32;
+                        acc_block[c] = acc_at[c] as i32;
                         acc_at[c] += i64::from(step_q[c]) * seg_px;
                     }
                     if has_tail {
                         for lane_x in last..outer_last {
                             self.soft_fringe::<false>(
                                 tri,
-                                &top_left,
+                                top_left,
                                 plan,
                                 py,
                                 y,
                                 lane_x,
-                                &mut acc,
-                                &mut alpha_acc,
+                                acc,
                                 row_w0,
                                 plan.x_start(),
                                 step_q,
-                                alpha_step_q,
                                 blend,
                                 const_alpha_q,
                             );
@@ -2260,7 +2276,7 @@ impl Target<'_> {
                 let mut acc_block = [0i32; 4];
                 for c in 0..3 {
                     acc_block[c] = if opaque {
-                        acc_at[c].clamp(0, 255 << 16) as i32
+                        acc_at[c] as i32
                     } else {
                         acc_at[c].clamp(-(255 << 16), 2 * (255 << 16)) as i32
                     };
@@ -2269,17 +2285,15 @@ impl Target<'_> {
                 for lane_x in last..outer_last {
                     self.soft_fringe::<false>(
                         tri,
-                        &top_left,
+                        top_left,
                         plan,
                         py,
                         y,
                         lane_x,
-                        &mut acc,
-                        &mut alpha_acc,
+                        acc,
                         row_w0,
                         plan.x_start(),
                         step_q,
-                        alpha_step_q,
                         blend,
                         const_alpha_q,
                     );
@@ -2315,17 +2329,15 @@ impl Target<'_> {
                 }
                 self.soft_fringe::<true>(
                     tri,
-                    &top_left,
+                    top_left,
                     plan,
                     py,
                     y,
                     lane_x,
-                    &mut acc,
-                    &mut alpha_acc,
+                    acc,
                     row_w0,
                     plan.x_start(),
                     step_q,
-                    alpha_step_q,
                     blend,
                     const_alpha_q,
                 );
@@ -2334,17 +2346,15 @@ impl Target<'_> {
                 for lane_x in last..outer_last {
                     self.soft_fringe::<false>(
                         tri,
-                        &top_left,
+                        top_left,
                         plan,
                         py,
                         y,
                         lane_x,
-                        &mut acc,
-                        &mut alpha_acc,
+                        acc,
                         row_w0,
                         plan.x_start(),
                         step_q,
-                        alpha_step_q,
                         blend,
                         const_alpha_q,
                     );
@@ -2371,17 +2381,15 @@ impl Target<'_> {
     fn soft_fringe<const PROVEN: bool>(
         &mut self,
         tri: &[Node; 3],
-        top_left: &[bool; 3],
+        top_left: [bool; 3],
         plan: &super::SlimTri,
         py: f64,
         y: u32,
         x: u32,
-        acc: &mut [i64; 3],
-        alpha_acc: &mut i64,
+        acc: [i64; 3],
         row_w0: [f64; 3],
         x_start: u32,
         step_q: [i32; 4],
-        alpha_step_q: i32,
         blend: super::BlendMode,
         const_alpha_q: i32,
     ) {
@@ -2396,7 +2404,7 @@ impl Target<'_> {
                 Some(true) => {}
                 Some(false) => return,
                 None => {
-                    if covered_weights(&tri[0], &tri[1], &tri[2], top_left, px, py).is_none() {
+                    if covered_weights(&tri[0], &tri[1], &tri[2], &top_left, px, py).is_none() {
                         return;
                     }
                 }
@@ -2413,10 +2421,9 @@ impl Target<'_> {
             let mut src = [0i32; 3];
             for c in 0..3 {
                 let value = acc[c] + i64::from(step_q[c]) * dx;
-                src[c] = value.clamp(0, 255 << 16) as i32;
+                src[c] = value as i32;
             }
-            let alpha_value = *alpha_acc + i64::from(alpha_step_q) * dx;
-            (src, alpha_value.clamp(0, 1 << 24) as i32)
+            (src, 1 << 24)
         } else {
             let dxw = f64::from(x - x_start);
             let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
@@ -2430,13 +2437,24 @@ impl Target<'_> {
             (src, alpha_block)
         };
         let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
-        blend_one(
-            &mut self.pixels[index..index + 4],
-            src,
-            alpha_block,
-            blend,
-            const_alpha_q,
-        );
+        if blend == super::BlendMode::Opaque {
+            // The opaque arm of blend_one writes exactly these
+            // rounded bytes and alpha 255, with no destination
+            // term. Packing here skips its call and blend match.
+            let pixel = &mut self.pixels[index..index + 4];
+            for c in 0..3 {
+                pixel[c] = ((src[c] + 32768) >> 16) as u8;
+            }
+            pixel[3] = 255;
+        } else {
+            blend_one(
+                &mut self.pixels[index..index + 4],
+                src,
+                alpha_block,
+                blend,
+                const_alpha_q,
+            );
+        }
     }
 
     /// Retained flat stream. A cache hit replays the saved plans.
@@ -4597,7 +4615,10 @@ const WALK_SHIFT: u32 = 32;
 const WALK_ONE: i64 = 1 << WALK_SHIFT;
 
 fn walk_ceil_px(value: i64) -> i64 {
-    (value >> WALK_SHIFT) + if value & (WALK_ONE - 1) != 0 { 1 } else { 0 }
+    // Ceiling at pixel granularity. The only caller passes a
+    // resync-bounded crossing, far from the i64 ends, so the add
+    // cannot overflow.
+    (value + (WALK_ONE - 1)) >> WALK_SHIFT
 }
 
 impl SpanWalk {
@@ -4715,15 +4736,32 @@ impl SpanWalk {
         // interior bounds by one pixel therefore contains the
         // exact outer span, and fringe candidates stay exact:
         // extra candidates simply fail their coverage test.
-        let first_raw = walk_ceil_px(lower.saturating_sub(QUARTER));
-        let last_raw = (upper.saturating_sub(THREE_QUARTER) >> WALK_SHIFT) + 1;
-        let outer_first = (first_raw - 1).clamp(xf, xe) as u32;
-        let outer_last = (last_raw + 1).clamp(xf, xe) as u32;
+        // Real crossings stay inside the resync bound (|c| below
+        // 2^30 pixels, stepped at most 256 rows from an anchor),
+        // so the quarter-pixel offsets cannot overflow. The
+        // sentinels only survive when no edge has that sign.
+        let first_raw = if lower == i64::MIN {
+            i64::MIN >> WALK_SHIFT
+        } else {
+            walk_ceil_px(lower - QUARTER)
+        };
+        let last_raw = if upper == i64::MAX {
+            (i64::MAX >> WALK_SHIFT) + 1
+        } else {
+            ((upper - THREE_QUARTER) >> WALK_SHIFT) + 1
+        };
+        let first = first_raw.max(xf).min(xe);
+        let last = last_raw.max(xf).min(xe);
+        // Widening the clamped bounds by one pixel matches
+        // clamping the raw bounds widened by one whenever the
+        // raw bound lies inside. Outside, the span is empty and
+        // the wider side adds at most one fringe candidate,
+        // which the exact coverage test rejects.
+        let outer_first = (first - 1).max(xf) as u32;
+        let outer_last = (last + 1).min(xe) as u32;
         if interior_empty {
             return (outer_first, x_start, x_start, outer_last.max(x_start));
         }
-        let first = first_raw.clamp(xf, xe);
-        let last = last_raw.clamp(xf, xe);
         if first > last {
             return (outer_first, x_start, x_start, outer_last.max(x_start));
         }

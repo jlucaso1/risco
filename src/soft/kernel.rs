@@ -117,16 +117,18 @@ fn store_packed<const L: usize>(dst: &mut [u8], packed: Simd<u32, L>) {
 ///
 /// Opaque lanes skip the clamp below for the same reason: every
 /// opaque source reaching this core is already in [0, 255<<16].
-/// The flat, backdrop and fringe rasterizers clamp their block
-/// accumulators to that range for opaque blends, and the world
-/// kernel clamps straight color to [0, 255] before scaling. From
-/// the clamped block start, the
-/// stepped value at a covered lane differs from the true source
-/// there (a convex combination of vertex colors, hence in range)
-/// by the resync error above, under a quarter byte on the flat
-/// path, so it cannot reach
+/// The backdrop rasterizer clamps its block accumulators to
+/// that range for opaque blends, and the world
+/// kernel clamps straight color to [0, 255] before scaling.
+/// The flat and fringe rasterizers do not clamp opaque
+/// accumulators. Their stepped value at a covered lane differs
+/// from the true source there (a convex combination of vertex
+/// colors, hence in range) by the resync and step rounding
+/// bound above, under half a byte on the flat path, so rounding
+/// it cannot reach
 /// the half-byte overshoot that would bleed into a neighboring
-/// packed channel after rounding. Non-opaque lanes keep the
+/// packed channel after rounding, and the rounded byte matches
+/// the clamped value. Non-opaque lanes keep the
 /// clamp: their blended sum can legitimately exceed the source
 /// range before rounding.
 ///
@@ -269,8 +271,9 @@ pub(crate) fn flat_kernel_tail<const L: usize>(
 
 /// Pack one opaque accumulator block exactly as the opaque arm of
 /// [`blend_core`] does: round-to-nearest byte per channel and
-/// alpha 255. Callers keep every lane inside the range the blend
-/// contract proves, so the rounded values fit their bytes.
+/// alpha 255. Callers keep every lane within half a byte of the
+/// range the blend contract proves, so the rounded values fit
+/// their bytes without spilling into a neighboring channel.
 #[inline(always)]
 fn pack_opaque<const L: usize>(acc: [Simd<i32, L>; 3]) -> Simd<u32, L> {
     let out: [Simd<i32, L>; 3] = core::array::from_fn(|c| (acc[c] + Simd::splat(32768)) >> 16);
@@ -315,16 +318,23 @@ pub(crate) fn flat_row_opaque<const L: usize>(
     step: [i32; 4],
     tail_keep: u32,
 ) {
+    debug_assert!(L.is_power_of_two());
     let lanes = Simd::<i32, L>::from_array(core::array::from_fn(|i| i as i32));
-    let mut cur = [
-        Simd::<i32, L>::splat(acc[0]) + Simd::<i32, L>::splat(step[0]) * lanes,
-        Simd::<i32, L>::splat(acc[1]) + Simd::<i32, L>::splat(step[1]) * lanes,
-        Simd::<i32, L>::splat(acc[2]) + Simd::<i32, L>::splat(step[2]) * lanes,
+    let step_v0 = [
+        Simd::<i32, L>::splat(step[0]),
+        Simd::<i32, L>::splat(step[1]),
+        Simd::<i32, L>::splat(step[2]),
     ];
+    let mut cur = [
+        Simd::<i32, L>::splat(acc[0]) + step_v0[0] * lanes,
+        Simd::<i32, L>::splat(acc[1]) + step_v0[1] * lanes,
+        Simd::<i32, L>::splat(acc[2]) + step_v0[2] * lanes,
+    ];
+    let step_shift = L.trailing_zeros() as i32;
     let step_v = [
-        Simd::<i32, L>::splat(step[0] * L as i32),
-        Simd::<i32, L>::splat(step[1] * L as i32),
-        Simd::<i32, L>::splat(step[2] * L as i32),
+        step_v0[0] << step_shift,
+        step_v0[1] << step_shift,
+        step_v0[2] << step_shift,
     ];
     let blocks = dst.len() / (L * 4);
     let tail = tail_keep < L as u32 && blocks > 0;
