@@ -37,7 +37,7 @@
 
 #[cfg(feature = "mesh3d")]
 use crate::Transform3D;
-use crate::{Camera, Vertex};
+use crate::{Camera, Color, Vertex};
 use alloc::vec::Vec;
 
 mod kernel;

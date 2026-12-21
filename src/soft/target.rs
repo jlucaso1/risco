@@ -5484,13 +5484,13 @@ fn project_raw_matrix(
     let mut screen = [[0.; 2]; 3];
     let mut inv_w = [0.; 3];
     let mut depth = [0.; 3];
-    let mut colors = [[0.; 4]; 3];
+    let mut colors = [[0f32; 4]; 3];
     for i in 0..3 {
         let projected = super::project_with_matrix(matrix, width, height, tri[i].position)?;
         screen[i] = projected.screen;
         inv_w[i] = projected.inv_w;
         depth[i] = projected.depth;
-        colors[i] = crate::color01(tri[i].color);
+        colors[i] = super::color01(tri[i].color);
     }
     Some(super::WorldTriRaw {
         screen,
