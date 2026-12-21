@@ -838,10 +838,13 @@ fn dynamic_font_texture_updates_only_new_glyphs() -> DrawResult {
         let [w, h] = window.size();
         let mut font = DynamicFont::load(&path, 32, Some('?'))?;
         let texture = gpu.create_dynamic_font_texture(&font)?;
+        // Readback rows start at the bottom, so flip into the
+        // top-origin rows the text was drawn at.
         let ink_rows = |pixels: &[u8], y0: usize, y1: usize| -> bool {
             let stride = w as usize * 4;
             pixels.chunks(4).enumerate().any(|(i, p)| {
-                let y = i * 4 / stride;
+                let buffer_y = i * 4 / stride;
+                let y = (h as usize - 1).saturating_sub(buffer_y);
                 p.len() == 4 && (y0..y1).contains(&y) && (p[0] > 16 || p[1] > 16 || p[2] > 16)
             })
         };
