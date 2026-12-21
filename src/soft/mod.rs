@@ -134,14 +134,26 @@ pub(crate) enum CacheKind {
 /// repeating projection and plan construction per strip.
 /// Capacity persists across draws, so steady state allocates
 /// nothing. Retained batches keep their cache streams instead.
+///
+/// World entries live in fixed-size triangle segments holding
+/// only drawable entries, in batch order within each segment,
+/// so culled triangles cost no slot. A segment is built by one
+/// worker invocation, which keeps its entries in batch order
+/// without a compaction copy. Segment headers past the active
+/// count keep their buffers for later, larger batches.
 #[cfg(feature = "std")]
 pub(crate) struct ScratchPlans {
-    pub(crate) world: Vec<Option<WorldEntry>>,
+    pub(crate) world_segments: Vec<Vec<Option<WorldEntry>>>,
+    /// Triangle count the active world segments were built for.
+    pub(crate) world_total: usize,
+    /// Active segment count, `world_total` rounded up to whole
+    /// segments.
+    pub(crate) world_segment_count: usize,
     pub(crate) flat: Vec<Option<FlatEntry>>,
-    /// Row-band index over `world`: band offsets (one entry per
-    /// band plus a final total) and the entry indices in each
-    /// band, in batch order. Strip runners visit only the
-    /// bands their chunk overlaps.
+    /// Row-band index over the world segments: band offsets
+    /// (one entry per band plus a final total) and the packed
+    /// segment references in each band, in batch order. Strip
+    /// runners visit only the bands their chunk overlaps.
     pub(crate) world_bands: Vec<u32>,
     pub(crate) world_band_entries: Vec<u32>,
     pub(crate) band_cursors: Vec<u32>,

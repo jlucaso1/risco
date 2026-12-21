@@ -480,7 +480,7 @@ struct StripCtx<'x> {
     depth_len: usize,
     cache: *const core::cell::UnsafeCell<Vec<super::PlanCache>>,
     scratch: *const core::cell::UnsafeCell<super::ScratchPlans>,
-    scratch_world_base: *mut Option<super::WorldEntry>,
+    scratch_world_segments_base: *mut Vec<Option<super::WorldEntry>>,
     scratch_flat_base: *mut Option<super::FlatEntry>,
     width: u32,
     height: u32,
@@ -568,12 +568,16 @@ impl StripCtx<'_> {
         }
     }
 
-    fn scratch_world(&self) -> &[Option<super::WorldEntry>] {
+    fn scratch_world_segments(&self) -> &[Vec<Option<super::WorldEntry>>] {
         // SAFETY: Same contract as `cache_ref`. The calling
         // thread fills the scratch before dispatch and the pool
         // blocks until every strip finishes, so reads here never
-        // race a mutation.
-        unsafe { &(*(*self.scratch).get()).world }
+        // race a mutation. Only the active segments are handed
+        // out; later headers keep buffers for larger batches.
+        unsafe {
+            let scratch = &*(*self.scratch).get();
+            &scratch.world_segments[..scratch.world_segment_count]
+        }
     }
 
     fn scratch_flat(&self) -> &[Option<super::FlatEntry>] {
@@ -586,12 +590,12 @@ impl StripCtx<'_> {
         unsafe { &(*(*self.scratch).get()).batch_steps }
     }
 
-    fn scratch_world_ptr(&self) -> *mut Option<super::WorldEntry> {
+    fn scratch_world_segments_ptr(&self) -> *mut Vec<Option<super::WorldEntry>> {
         // The publishing thread obtained this base pointer from
         // exclusive access before dispatch. Workers only offset
-        // it into their assigned ranges; nobody re-borrows the
-        // vec header concurrently.
-        self.scratch_world_base
+        // it into their assigned segment ranges; nobody
+        // re-borrows the vec headers concurrently.
+        self.scratch_world_segments_base
     }
 
     fn scratch_flat_ptr(&self) -> *mut Option<super::FlatEntry> {
@@ -723,24 +727,32 @@ fn strip_run_flat_stream(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id:
 }
 
 /// Replay one world entry list over a strip through its row-band
-/// index. Shared by the retained stream and scratch runners. An
+/// index. Shared by the retained stream and scratch runners,
+/// which resolve a band reference to its entry differently: the
+/// retained stream indexes its plan list directly, the scratch
+/// segments decode a packed segment and local position. An
 /// empty band index (the builder fallback both callers store)
 /// scans every entry instead. Band lists preserve batch order,
 /// so per-pixel order matches serial replay either way.
 #[cfg(feature = "std")]
-fn strip_run_world_entries(
+#[allow(clippy::too_many_arguments)]
+fn strip_run_world_entries<'a, R, I>(
     ctx: &StripCtx<'_>,
-    plans: &[Option<super::WorldEntry>],
+    resolve: R,
+    fallback: I,
     bands: &[u32],
     band_entries: &[u32],
     top: u32,
     bottom: u32,
     id: usize,
-) {
+) where
+    R: Fn(u32) -> Option<&'a super::WorldEntry>,
+    I: Iterator<Item = &'a super::WorldEntry>,
+{
     if bands.is_empty() {
         let mut sub = ctx.subtarget(top, bottom);
         ctx.fill_pending(&mut sub);
-        for entry in plans.iter().flatten() {
+        for entry in fallback {
             sub.draw_world_entry_ref(entry);
         }
         ctx.finish(id, top, bottom, &sub);
@@ -759,8 +771,8 @@ fn strip_run_world_entries(
         }
         let mut sub = ctx.subtarget(band_top, band_bottom);
         ctx.fill_pending(&mut sub);
-        for &entry_index in &band_entries[bands[band] as usize..bands[band + 1] as usize] {
-            if let Some(entry) = &plans[entry_index as usize] {
+        for &reference in &band_entries[bands[band] as usize..bands[band + 1] as usize] {
+            if let Some(entry) = resolve(reference) {
                 sub.draw_world_entry_ref(entry);
             }
         }
@@ -775,7 +787,7 @@ fn strip_run_world_stream(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id
         return;
     };
     // SAFETY: Same read-only cache contract as the subtarget
-    // cache field and `scratch_world`. No `&mut` cache lives
+    // cache field and `scratch_world_segments`. No `&mut` cache lives
     // during the run: mutation happens only on the calling
     // thread in the resolve_* paths before dispatch, and
     // `pool.run` blocks the publisher until every worker
@@ -793,7 +805,16 @@ fn strip_run_world_stream(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id
             } => (plans, bands, band_entries),
             super::CacheKind::Flat(_) => (&[], &[], &[]),
         };
-    strip_run_world_entries(ctx, plans, bands, band_entries, top, bottom, id);
+    strip_run_world_entries(
+        ctx,
+        |reference| plans.get(reference as usize).and_then(Option::as_ref),
+        plans.iter().flatten(),
+        bands,
+        band_entries,
+        top,
+        bottom,
+        id,
+    );
 }
 
 #[cfg(feature = "std")]
@@ -1088,6 +1109,106 @@ fn world_entry_for(
 #[cfg(feature = "std")]
 const BAND_ROWS: u32 = 16;
 
+/// Triangles per scratch world segment. One build invocation
+/// owns a whole segment, so its entries stay in batch order by
+/// construction and culled triangles never take a slot. The
+/// size is a power of two so a band reference packs its segment
+/// and local position into one word with a shift.
+#[cfg(feature = "std")]
+const WORLD_SEGMENT_TRIS: usize = 64;
+
+#[cfg(feature = "std")]
+const WORLD_SEGMENT_SHIFT: u32 = 6;
+
+#[cfg(feature = "std")]
+const _: () = assert!(WORLD_SEGMENT_TRIS == (1usize << WORLD_SEGMENT_SHIFT));
+
+/// Pack a scratch segment position into a band reference.
+#[cfg(feature = "std")]
+fn pack_world_segment_ref(segment: usize, local: usize) -> u32 {
+    debug_assert!(local < WORLD_SEGMENT_TRIS);
+    ((segment as u32) << WORLD_SEGMENT_SHIFT) | local as u32
+}
+
+/// Decode a packed scratch segment reference.
+#[cfg(feature = "std")]
+fn unpack_world_segment_ref(reference: u32) -> (usize, usize) {
+    (
+        (reference >> WORLD_SEGMENT_SHIFT) as usize,
+        (reference as usize) & (WORLD_SEGMENT_TRIS - 1),
+    )
+}
+
+/// Entry at a dense scratch position: segments in order, then
+/// local order. Positions past a segment's stored entries
+/// (culled triangles and segment tails) read as `None`, which
+/// keeps batch order across the gaps.
+#[cfg(feature = "std")]
+fn scratch_world_slot(
+    segments: &[Vec<Option<super::WorldEntry>>],
+    position: usize,
+) -> Option<super::WorldEntry> {
+    let (segment, local) = (position / WORLD_SEGMENT_TRIS, position % WORLD_SEGMENT_TRIS);
+    segments
+        .get(segment)
+        .and_then(|entries| entries.get(local))
+        .copied()
+        .flatten()
+}
+
+/// Mutable form of [`scratch_world_slot`].
+#[cfg(feature = "std")]
+fn scratch_world_slot_mut(
+    segments: &mut [Vec<Option<super::WorldEntry>>],
+    position: usize,
+) -> Option<&mut Option<super::WorldEntry>> {
+    let (segment, local) = (position / WORLD_SEGMENT_TRIS, position % WORLD_SEGMENT_TRIS);
+    segments
+        .get_mut(segment)
+        .and_then(|entries| entries.get_mut(local))
+}
+
+/// Append one entry to a segment under construction. Growth
+/// reserves in small blocks instead of doubling, so retained
+/// capacity tracks the segment's dense count within one block
+/// rather than holding the whole segment size. On allocation
+/// failure the caller abandons the build and falls back.
+#[cfg(feature = "std")]
+fn push_scratch_world_entry(
+    segment: &mut Vec<Option<super::WorldEntry>>,
+    entry: super::WorldEntry,
+) -> Result<(), ()> {
+    if segment.len() == segment.capacity() {
+        segment.try_reserve_exact(16).map_err(|_| ())?;
+    }
+    segment.push(Some(entry));
+    Ok(())
+}
+
+/// Row range source for the band builder: one stored entry
+/// and the rows it can draw into. `None` rows draw nothing.
+#[cfg(feature = "std")]
+trait WorldBandEntry {
+    fn band_rows(&self, height: u32) -> Option<(u32, u32)>;
+}
+
+#[cfg(feature = "std")]
+impl WorldBandEntry for super::WorldEntry {
+    fn band_rows(&self, height: u32) -> Option<(u32, u32)> {
+        world_entry_rows(self, height)
+    }
+}
+
+#[cfg(feature = "std")]
+impl WorldBandEntry for Option<super::WorldEntry> {
+    fn band_rows(&self, height: u32) -> Option<(u32, u32)> {
+        match self {
+            Some(entry) => entry.band_rows(height),
+            None => None,
+        }
+    }
+}
+
 /// Row range an entry can draw into, as a superset of the
 /// rows its rasterizer touches. `None` draws nothing.
 #[cfg(feature = "std")]
@@ -1103,16 +1224,18 @@ fn world_entry_rows(entry: &super::WorldEntry, height: u32) -> Option<(u32, u32)
     }
 }
 
-/// Build the row-band index over `plans` into caller-owned
-/// buffers, so the scratch path reuses its vecs across draws
-/// and steady state allocates nothing. Returns false on
-/// capacity failure or an entry index past `u32`; the buffers
-/// then hold partial state and the caller owns the fallback
-/// policy (the retained wrapper stores empty bands and strip
-/// runners scan every entry, the scratch dispatch abandons
-/// the banded job). Entry order inside each band is batch
-/// order, so per-pixel blend and depth order matches serial
-/// replay.
+/// Build the row-band index over one entry source into
+/// caller-owned buffers, so the scratch path reuses its vecs
+/// across draws and steady state allocates nothing. The
+/// source factory hands out a fresh iterator of (band
+/// reference, entry) pairs in batch order; calling it twice
+/// runs the counting and fill passes over the same entries.
+/// Returns false on capacity failure; the buffers then hold
+/// partial state and the caller owns the fallback policy (the
+/// retained wrapper stores empty bands and strip runners scan
+/// every entry, the scratch dispatch abandons the banded job).
+/// Entry order inside each band is batch order, so per-pixel
+/// blend and depth order matches serial replay.
 ///
 /// Counting uses a difference array: each entry adds one at
 /// its first band and subtracts one past its last, so a tall
@@ -1122,15 +1245,20 @@ fn world_entry_rows(entry: &super::WorldEntry, height: u32) -> Option<(u32, u32)
 /// arithmetic wraps modulo 2^32, which is exact for every
 /// count that fits the u32 offsets this index stores. The
 /// fill pass still visits every band an entry spans to write
-/// its index there in batch order.
+/// its reference there in batch order.
 #[cfg(feature = "std")]
-fn build_world_bands_into(
-    plans: &[Option<super::WorldEntry>],
+fn build_world_bands_into<'a, E, I, F>(
+    mut entries: F,
     height: u32,
     bands: &mut Vec<u32>,
     band_entries: &mut Vec<u32>,
     cursors: &mut Vec<u32>,
-) -> bool {
+) -> bool
+where
+    E: WorldBandEntry + 'a,
+    I: Iterator<Item = (u32, &'a E)> + 'a,
+    F: FnMut() -> I,
+{
     let bands_count = height.div_ceil(BAND_ROWS) as usize;
     bands.clear();
     if reserve_exact(bands, bands_count + 1).is_err() {
@@ -1142,8 +1270,8 @@ fn build_world_bands_into(
         cursors.clear();
         return true;
     }
-    for entry in plans.iter().flatten() {
-        if let Some((y0, y1)) = world_entry_rows(entry, height)
+    for (_, entry) in entries() {
+        if let Some((y0, y1)) = entry.band_rows(height)
             && y1 > y0
         {
             let first = (y0 / BAND_ROWS) as usize;
@@ -1162,16 +1290,13 @@ fn build_world_bands_into(
     bands[bands_count] = offset;
     let total = offset as usize;
     band_entries.clear();
-    // Reserve the whole upper bound once, not just this
-    // frame's total. Band totals vary frame to frame (a
-    // rotating mesh crosses different band counts), and an
-    // exact-fit reserve would reallocate mid-stream the
-    // first time a later total beats every warmup total.
-    // The bound is one slot per entry per band, capped so
-    // pathological batches fall back to exact reserves.
-    let upper = plans.len().saturating_mul(bands_count);
-    let want = if upper <= (1 << 20) { upper } else { total };
-    if reserve_exact(band_entries, want).is_err() {
+    // The prefix sum above is this frame's exact total, so
+    // reserve exactly it instead of the theoretical bound of
+    // one slot per entry per band. Capacity grows only when
+    // a later total beats every total seen so far; once the
+    // largest total has passed, steady state allocates
+    // nothing.
+    if reserve_exact(band_entries, total).is_err() {
         return false;
     }
     band_entries.resize(total, 0);
@@ -1180,23 +1305,17 @@ fn build_world_bands_into(
         return false;
     }
     cursors.extend_from_slice(&bands[..bands_count]);
-    for (index, entry) in plans.iter().enumerate() {
-        let Some(entry) = entry else {
-            continue;
-        };
-        let Some((y0, y1)) = world_entry_rows(entry, height) else {
+    for (reference, entry) in entries() {
+        let Some((y0, y1)) = entry.band_rows(height) else {
             continue;
         };
         if y1 <= y0 {
             continue;
         }
-        let Ok(index_u32) = u32::try_from(index) else {
-            return false;
-        };
         let first = (y0 / BAND_ROWS) as usize;
         let last = ((y1 - 1) / BAND_ROWS) as usize;
         for cursor in cursors.iter_mut().skip(first).take(last + 1 - first) {
-            band_entries[*cursor as usize] = index_u32;
+            band_entries[*cursor as usize] = reference;
             *cursor += 1;
         }
     }
@@ -1206,55 +1325,153 @@ fn build_world_bands_into(
 /// Row-band index for one retained world stream, built once
 /// beside the plans into fresh buffers. Empty on any builder
 /// failure, and the strip runner falls back to scanning every
-/// entry per chunk then.
+/// entry per chunk then. References are plan indices, the
+/// same values the retained runner resolves through its list.
 #[cfg(feature = "std")]
 fn build_world_bands(plans: &[Option<super::WorldEntry>], height: u32) -> (Vec<u32>, Vec<u32>) {
-    if height == 0 {
+    if height == 0 || plans.len() > u32::MAX as usize {
         return (Vec::new(), Vec::new());
     }
     let mut bands = Vec::new();
     let mut band_entries = Vec::new();
     let mut cursors = Vec::new();
-    if build_world_bands_into(plans, height, &mut bands, &mut band_entries, &mut cursors) {
+    if build_world_bands_into(
+        || {
+            plans
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| (index as u32, entry))
+        },
+        height,
+        &mut bands,
+        &mut band_entries,
+        &mut cursors,
+    ) {
         (bands, band_entries)
     } else {
         (Vec::new(), Vec::new())
     }
 }
 
+/// Build one scratch segment from a batch triangle range, in
+/// batch order. Returns false when a segment allocation fails;
+/// the caller then abandons the whole build.
+#[cfg(feature = "std")]
+#[allow(clippy::too_many_arguments)]
+fn fill_scratch_world_segment_batch(
+    segment: &mut Vec<Option<super::WorldEntry>>,
+    triangles: &[[Vertex; 3]],
+    matrix: &[[f32; 4]; 4],
+    start: usize,
+    end: usize,
+    width: u32,
+    height: u32,
+    depth: &[f32],
+) -> bool {
+    segment.clear();
+    for tri in &triangles[start..end] {
+        if let Some(entry) = world_entry_for(
+            project_raw_matrix(matrix, tri, width, height),
+            width,
+            height,
+            depth,
+        ) && push_scratch_world_entry(segment, entry).is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(feature = "std")]
 fn strip_run_build_world(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
-    let _ = id;
     let ctx = strip_ctx(ptr);
     let StripJob::BuildWorld { batch, proj } = ctx.job else {
         return;
     };
     let triangles = batch.vertices().as_chunks::<3>().0;
-    let entries = ctx.scratch_world_ptr();
+    let total = triangles.len();
+    let segments = ctx.scratch_world_segments_ptr();
     let matrix = super::projection_matrix(proj, ctx.width, ctx.height);
     // SAFETY: The depth buffer is read-only during the build
     // job. The publisher blocks until every worker reports
     // done, and no raster job runs concurrently.
     let depth = unsafe { core::slice::from_raw_parts(ctx.depth_base, ctx.depth_len) };
-    for index in top..bottom {
-        let entry = world_entry_for(
-            project_raw_matrix(&matrix, &triangles[index as usize], ctx.width, ctx.height),
-            ctx.width,
-            ctx.height,
-            depth,
-        );
-        // SAFETY: The pool partitioned [0, total) into disjoint
-        // ranges, the caller sized the vec to total before
-        // dispatch, and this worker owns [top, bottom).
-        unsafe {
-            entries.add(index as usize).write(entry);
+    for segment_id in top..bottom {
+        let start = segment_id as usize * WORLD_SEGMENT_TRIS;
+        let end = (start + WORLD_SEGMENT_TRIS).min(total);
+        // SAFETY: The pool partitioned the segment range into
+        // disjoint ranges, the caller sized the segment headers
+        // before dispatch, and this invocation owns segments
+        // [top, bottom). The headers vec cannot reallocate while
+        // the job runs: growth happens on the calling thread
+        // before dispatch and the publisher blocks in this job
+        // until every worker reports done. The oks slot write
+        // follows the per-worker slot contract of `ctx.finish`.
+        let built = unsafe {
+            let segment = &mut *segments.add(segment_id as usize);
+            let built = fill_scratch_world_segment_batch(
+                segment, triangles, &matrix, start, end, ctx.width, ctx.height, depth,
+            );
+            if !built {
+                *ctx.oks.add(id) = false;
+            }
+            built
+        };
+        if !built {
+            return;
         }
     }
 }
 
+/// Build one scratch segment from flattened instance ranges,
+/// in flattened order. Returns false when a segment allocation
+/// fails; the caller then abandons the whole build.
+#[cfg(all(feature = "std", feature = "mesh3d"))]
+#[allow(clippy::too_many_arguments)]
+fn fill_scratch_world_segment_indexed(
+    segment: &mut Vec<Option<super::WorldEntry>>,
+    mesh: &crate::Mesh,
+    instances: &[crate::Transform3D],
+    base: &[[f32; 4]; 4],
+    start: usize,
+    end: usize,
+    width: u32,
+    height: u32,
+    depth: &[f32],
+) -> bool {
+    segment.clear();
+    let triangles = mesh.indices().as_chunks::<3>().0;
+    let per_instance = triangles.len();
+    if per_instance == 0 {
+        return true;
+    }
+    let mut index = start;
+    while index < end {
+        let instance = index / per_instance;
+        let offset = index % per_instance;
+        let take = (per_instance - offset).min(end - index);
+        let composed = crate::multiply_matrix(base, &instances[instance].columns());
+        for step in 0..take {
+            let indices = triangles[offset + step];
+            let tri = indices.map(|i| mesh.vertices()[i as usize]);
+            if let Some(entry) = world_entry_for(
+                project_raw_matrix(&composed, &tri, width, height),
+                width,
+                height,
+                depth,
+            ) && push_scratch_world_entry(segment, entry).is_err()
+            {
+                return false;
+            }
+        }
+        index += take;
+    }
+    true
+}
+
 #[cfg(all(feature = "std", feature = "mesh3d"))]
 fn strip_run_build_indexed(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
-    let _ = id;
     let ctx = strip_ctx(ptr);
     let StripJob::BuildIndexed {
         mesh,
@@ -1264,35 +1481,34 @@ fn strip_run_build_indexed(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, i
     else {
         return;
     };
-    let triangles = mesh.indices().as_chunks::<3>().0;
-    let per_instance = triangles.len();
-    let entries = ctx.scratch_world_ptr();
+    let total = mesh
+        .indices()
+        .as_chunks::<3>()
+        .0
+        .len()
+        .saturating_mul(instances.len());
+    let segments = ctx.scratch_world_segments_ptr();
     // SAFETY: Same read-only depth contract as the batch
     // build runner.
     let depth = unsafe { core::slice::from_raw_parts(ctx.depth_base, ctx.depth_len) };
-    let mut index = top as usize;
-    let end = bottom as usize;
-    while index < end {
-        let instance = index / per_instance;
-        let offset = index % per_instance;
-        let take = (per_instance - offset).min(end - index);
-        let composed = crate::multiply_matrix(&base, &instances[instance].columns());
-        for step in 0..take {
-            let indices = triangles[offset + step];
-            let tri = indices.map(|i| mesh.vertices()[i as usize]);
-            let entry = world_entry_for(
-                project_raw_matrix(&composed, &tri, ctx.width, ctx.height),
-                ctx.width,
-                ctx.height,
-                depth,
+    for segment_id in top..bottom {
+        let start = segment_id as usize * WORLD_SEGMENT_TRIS;
+        let end = (start + WORLD_SEGMENT_TRIS).min(total);
+        // SAFETY: Same disjoint segment-range contract as the
+        // batch build runner.
+        let built = unsafe {
+            let segment = &mut *segments.add(segment_id as usize);
+            let built = fill_scratch_world_segment_indexed(
+                segment, mesh, instances, &base, start, end, ctx.width, ctx.height, depth,
             );
-            // SAFETY: Same disjoint-range contract as the batch
-            // build runner.
-            unsafe {
-                entries.add(index + step).write(entry);
+            if !built {
+                *ctx.oks.add(id) = false;
             }
+            built
+        };
+        if !built {
+            return;
         }
-        index += take;
     }
 }
 
@@ -1322,9 +1538,24 @@ fn strip_run_scratch_world(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, i
     if !matches!(ctx.job, StripJob::ScratchWorld) {
         return;
     }
-    let entries = ctx.scratch_world();
+    let segments = ctx.scratch_world_segments();
     let (bands, band_entries) = ctx.scratch_world_bands();
-    strip_run_world_entries(ctx, entries, bands, band_entries, top, bottom, id);
+    strip_run_world_entries(
+        ctx,
+        |reference| {
+            let (segment, local) = unpack_world_segment_ref(reference);
+            segments
+                .get(segment)
+                .and_then(|entries| entries.get(local))
+                .and_then(Option::as_ref)
+        },
+        segments.iter().flat_map(|entries| entries.iter()).flatten(),
+        bands,
+        band_entries,
+        top,
+        bottom,
+        id,
+    );
 }
 
 #[cfg(feature = "std")]
@@ -1370,9 +1601,12 @@ impl Target<'_> {
         // previous job joined, so no worker aliases them.
         // Workers receive only these base pointers and write
         // disjoint ranges through computed offsets.
-        let (scratch_world_base, scratch_flat_base) = unsafe {
+        let (scratch_world_segments_base, scratch_flat_base) = unsafe {
             let scratch = &mut *self.scratch.get();
-            (scratch.world.as_mut_ptr(), scratch.flat.as_mut_ptr())
+            (
+                scratch.world_segments.as_mut_ptr(),
+                scratch.flat.as_mut_ptr(),
+            )
         };
         // Raster jobs fill their rows with a deferred clear
         // color before drawing. Clear jobs paint their own
@@ -1392,7 +1626,7 @@ impl Target<'_> {
             depth_len: self.depth.len(),
             cache: self.cache as *const _,
             scratch: self.scratch as *const _,
-            scratch_world_base,
+            scratch_world_segments_base,
             scratch_flat_base,
             width: self.width,
             height: self.height,
@@ -1684,31 +1918,45 @@ impl Target<'_> {
         true
     }
 
-    /// Size the world scratch for `total` entries. Only the
-    /// calling thread touches the scratch here; no strip job
-    /// runs while it sizes. Capacity persists across draws, so
-    /// steady state allocates nothing. When the length already
-    /// matches, the slots keep their stale entries: both build
-    /// jobs overwrite every slot before any read, and entries
-    /// are plain-copy data with no drop, so reinitializing them
-    /// would only repaint bytes the build is about to replace.
+    /// Size the world scratch segments for `total` triangles.
+    /// Only the calling thread touches the scratch here; no
+    /// strip job runs while it sizes. Capacity persists across
+    /// draws, so steady state allocates nothing. Segment
+    /// headers past the active count keep their buffers, and
+    /// active segments keep their stale entries: both build
+    /// jobs clear their segment before appending, so stale
+    /// contents are never read.
     #[cfg(feature = "std")]
     fn scratch_world_size(&mut self, total: usize) -> bool {
         if u32::try_from(total).is_err() {
             return false;
         }
+        let segments = total.div_ceil(WORLD_SEGMENT_TRIS);
         // SAFETY: Only the calling thread touches the scratch
         // here; no strip job runs while it sizes.
         let scratch = unsafe { &mut *self.scratch.get() };
-        if scratch.world.len() == total {
-            return true;
+        if scratch.world_segments.len() < segments {
+            if reserve_exact(&mut scratch.world_segments, segments).is_err() {
+                return false;
+            }
+            scratch.world_segments.resize(segments, Vec::new());
         }
-        scratch.world.clear();
-        if reserve_exact(&mut scratch.world, total).is_err() {
-            return false;
-        }
-        scratch.world.resize(total, None);
+        scratch.world_total = total;
+        scratch.world_segment_count = segments;
         true
+    }
+
+    /// Whether the last build job reported no allocation
+    /// failure. Build jobs write only their worker's oks slot,
+    /// which the pool reset before the job, so any false slot
+    /// here is a failed segment append.
+    #[cfg(feature = "std")]
+    fn scratch_build_ok(&self) -> bool {
+        self.pool
+            .expect("scratch build requires a pool")
+            .oks()
+            .iter()
+            .all(|ok| *ok)
     }
 
     /// Size the flat scratch for `total` entries and clear it.
@@ -1756,10 +2004,17 @@ impl Target<'_> {
         // simulating.
         let width = self.width;
         let pixels = width as usize * height as usize;
-        let last_scalar = scratch
-            .world
-            .iter()
-            .rposition(|entry| matches!(entry, Some(super::WorldEntry::Scalar(_))));
+        // Dense position range over the active segments,
+        // segment tails included: positions past a segment's
+        // stored entries read as empty, so batch order scans
+        // below stay simple index loops.
+        let positions = scratch.world_segment_count * WORLD_SEGMENT_TRIS;
+        let last_scalar = (0..positions).rev().find(|&position| {
+            matches!(
+                scratch_world_slot(&scratch.world_segments, position),
+                Some(super::WorldEntry::Scalar(_))
+            )
+        });
         let mut guard_done = false;
         if let Some(last_scalar) = last_scalar.filter(|_| self.depth.len() == pixels) {
             // Bounding-box area of every entry before the last
@@ -1769,8 +2024,11 @@ impl Target<'_> {
             // simulation, which bounds the pass at roughly
             // twice the full simulation in the worst case.
             let mut budget: u64 = 0;
-            for entry in scratch.world[..last_scalar].iter().flatten() {
-                let (x0, x1, y0, y1) = world_entry_bounds(*entry, width, height);
+            for position in 0..last_scalar {
+                let Some(entry) = scratch_world_slot(&scratch.world_segments, position) else {
+                    continue;
+                };
+                let (x0, x1, y0, y1) = world_entry_bounds(entry, width, height);
                 budget = budget.saturating_add(
                     u64::from(x1.saturating_sub(x0)) * u64::from(y1.saturating_sub(y0)),
                 );
@@ -1780,8 +2038,10 @@ impl Target<'_> {
             // Once set, `sim_depth` holds the full-frame
             // simulation with this many leading entries folded in.
             let mut full_applied: Option<usize> = None;
-            for index in 0..scratch.world.len() {
-                let Some(super::WorldEntry::Scalar(raw)) = scratch.world[index] else {
+            for index in 0..positions {
+                let Some(super::WorldEntry::Scalar(raw)) =
+                    scratch_world_slot(&scratch.world_segments, index)
+                else {
                     continue;
                 };
                 let (x0, x1, y0, y1) =
@@ -1830,7 +2090,9 @@ impl Target<'_> {
                                 if rejected {
                                     break;
                                 }
-                                let Some(entry) = scratch.world[earlier] else {
+                                let Some(entry) =
+                                    scratch_world_slot(&scratch.world_segments, earlier)
+                                else {
                                     continue;
                                 };
                                 let (ex0, ex1, ey0, ey1) = world_entry_bounds(entry, width, height);
@@ -1876,7 +2138,9 @@ impl Target<'_> {
                         }
                         if let Some(applied) = full_applied {
                             for earlier in applied..index {
-                                if let Some(entry) = scratch.world[earlier] {
+                                if let Some(entry) =
+                                    scratch_world_slot(&scratch.world_segments, earlier)
+                                {
                                     apply_world_entry_depth(
                                         entry,
                                         &mut scratch.sim_depth,
@@ -1902,12 +2166,16 @@ impl Target<'_> {
                     }
                 }
                 if rejected {
-                    scratch.world[index] = None;
+                    if let Some(slot) = scratch_world_slot_mut(&mut scratch.world_segments, index) {
+                        *slot = None;
+                    }
                     continue;
                 }
-                for entry in scratch.world.iter_mut().skip(index + 1) {
-                    if let Some(super::WorldEntry::Plan(plan)) = entry {
-                        *entry = Some(super::WorldEntry::Scalar(plan.raw()));
+                for later in index + 1..positions {
+                    if let Some(slot) = scratch_world_slot_mut(&mut scratch.world_segments, later)
+                        && let Some(super::WorldEntry::Plan(plan)) = slot
+                    {
+                        *slot = Some(super::WorldEntry::Scalar(plan.raw()));
                     }
                 }
                 break;
@@ -1915,18 +2183,30 @@ impl Target<'_> {
         }
         if !guard_done {
             let mut guard_tripped = false;
-            for entry in scratch.world.iter_mut() {
-                match entry {
+            for position in 0..positions {
+                let Some(slot) = scratch_world_slot_mut(&mut scratch.world_segments, position)
+                else {
+                    continue;
+                };
+                match slot {
                     Some(super::WorldEntry::Scalar(_)) => guard_tripped = true,
                     Some(super::WorldEntry::Plan(plan)) if guard_tripped => {
-                        *entry = Some(super::WorldEntry::Scalar(plan.raw()));
+                        *slot = Some(super::WorldEntry::Scalar(plan.raw()));
                     }
                     _ => {}
                 }
             }
         }
+        let segments = &scratch.world_segments[..scratch.world_segment_count];
         build_world_bands_into(
-            &scratch.world,
+            || {
+                segments.iter().enumerate().flat_map(|(segment, entries)| {
+                    entries
+                        .iter()
+                        .enumerate()
+                        .map(move |(local, entry)| (pack_world_segment_ref(segment, local), entry))
+                })
+            },
             height,
             &mut scratch.world_bands,
             &mut scratch.world_band_entries,
@@ -1934,30 +2214,36 @@ impl Target<'_> {
         )
     }
 
-    /// Project and plan one dynamic world batch into the scratch
-    /// in parallel triangle ranges. Returns false when capacity
-    /// cannot be reserved, leaving the per-strip batch job as
-    /// the fallback.
+    /// Project and plan one dynamic world batch into the
+    /// scratch segments in parallel. The pool range counts
+    /// segments, one grab per segment, so every segment is
+    /// built by a single invocation in batch order. Returns
+    /// false when capacity cannot be reserved, leaving the
+    /// per-strip batch job as the fallback.
     #[cfg(feature = "std")]
     fn build_scratch_world(&mut self, batch: &Batch, proj: &super::Projection) -> bool {
         let total = batch.vertices().as_chunks::<3>().0.len();
         if !self.scratch_world_size(total) {
             return false;
         }
+        let segments = total.div_ceil(WORLD_SEGMENT_TRIS);
         self.run_ranges(
             StripJob::BuildWorld { batch, proj },
             strip_run_build_world,
-            total as u32,
+            segments as u32,
             32,
-            8,
+            1,
         );
+        if !self.scratch_build_ok() {
+            return false;
+        }
         self.band_scratch_world()
     }
 
-    /// Project and plan one indexed draw into the scratch in
-    /// parallel flattened (instance, triangle) ranges. Returns
-    /// false on capacity failure, leaving the per-strip indexed
-    /// job as fallback.
+    /// Project and plan one indexed draw into the scratch
+    /// segments in parallel over flattened (instance,
+    /// triangle) segment ranges. Returns false on capacity
+    /// failure, leaving the per-strip indexed job as fallback.
     #[cfg(all(feature = "std", feature = "mesh3d"))]
     fn build_scratch_indexed(
         &mut self,
@@ -1977,6 +2263,7 @@ impl Target<'_> {
         if !self.scratch_world_size(total) {
             return false;
         }
+        let segments = total.div_ceil(WORLD_SEGMENT_TRIS);
         self.run_ranges(
             StripJob::BuildIndexed {
                 mesh,
@@ -1984,10 +2271,13 @@ impl Target<'_> {
                 base: *base,
             },
             strip_run_build_indexed,
-            total as u32,
+            segments as u32,
             32,
-            8,
+            1,
         );
+        if !self.scratch_build_ok() {
+            return false;
+        }
         self.band_scratch_world()
     }
 
@@ -5295,7 +5585,10 @@ mod band_tests {
         let mut entries = alloc::vec![9];
         let mut cursors = alloc::vec![9, 9, 9];
         assert!(build_world_bands_into(
-            &plans,
+            || plans
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| (index as u32, entry)),
             64,
             &mut bands,
             &mut entries,
@@ -5307,7 +5600,10 @@ mod band_tests {
         // and keeps the capacity the scratch path reuses.
         let (bands_cap, entries_cap) = (bands.capacity(), entries.capacity());
         assert!(build_world_bands_into(
-            &plans,
+            || plans
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| (index as u32, entry)),
             64,
             &mut bands,
             &mut entries,
@@ -5324,7 +5620,10 @@ mod band_tests {
         assert_eq!(wrap_entries, entries);
         assert_eq!(build_world_bands(&plans, 0), (Vec::new(), Vec::new()));
         assert!(build_world_bands_into(
-            &plans,
+            || plans
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| (index as u32, entry)),
             0,
             &mut bands,
             &mut entries,
@@ -5332,5 +5631,106 @@ mod band_tests {
         ));
         assert_eq!(bands, [0]);
         assert!(entries.is_empty());
+    }
+
+    fn segmented_bands(
+        segments: &[alloc::vec::Vec<Option<crate::soft::WorldEntry>>],
+        height: u32,
+        bands: &mut alloc::vec::Vec<u32>,
+        entries: &mut alloc::vec::Vec<u32>,
+        cursors: &mut alloc::vec::Vec<u32>,
+    ) -> bool {
+        build_world_bands_into(
+            || {
+                segments.iter().enumerate().flat_map(|(segment, stored)| {
+                    stored
+                        .iter()
+                        .enumerate()
+                        .map(move |(local, entry)| (pack_world_segment_ref(segment, local), entry))
+                })
+            },
+            height,
+            bands,
+            entries,
+            cursors,
+        )
+    }
+
+    #[test]
+    fn segmented_bands_pack_resolve_and_survive_cycles() {
+        // Pack and decode are exact inverses inside the segment
+        // bounds the sizing step guarantees.
+        for (segment, local) in [(0usize, 0usize), (0, 63), (31, 32), (4095, 3)] {
+            assert_eq!(
+                unpack_world_segment_ref(pack_world_segment_ref(segment, local)),
+                (segment, local)
+            );
+        }
+        type Entry = Option<crate::soft::WorldEntry>;
+        let mut segments: alloc::vec::Vec<alloc::vec::Vec<Entry>> = alloc::vec![
+            alloc::vec![scalar(0., 16.), None, scalar(48., 64.)],
+            alloc::vec![scalar(16., 32.), scalar(0., 32.)],
+        ];
+        let (mut bands, mut entries, mut cursors) = (alloc::vec![], alloc::vec![], alloc::vec![]);
+        assert!(segmented_bands(
+            &segments,
+            64,
+            &mut bands,
+            &mut entries,
+            &mut cursors
+        ));
+        // Band 0: segment 0 local 0, then segment 1 local 1.
+        // Band 1: segment 1 local 0 and 1. Band 3: segment 0
+        // local 2. The tombstone at segment 0 local 1 never
+        // appears.
+        assert_eq!(bands, [0, 2, 4, 4, 5]);
+        assert_eq!(entries, [0, 65, 64, 65, 2]);
+        for &reference in &entries {
+            let (segment, local) = unpack_world_segment_ref(reference);
+            assert!(segments[segment][local].is_some());
+        }
+        assert!(matches!(
+            scratch_world_slot(&segments, WORLD_SEGMENT_TRIS),
+            Some(crate::soft::WorldEntry::Scalar(_))
+        ));
+        assert!(scratch_world_slot(&segments, 1).is_none());
+        assert!(scratch_world_slot(&segments, 3).is_none());
+
+        // A second cycle with different segment contents
+        // rebuilds the index into the same buffers and keeps
+        // their capacity.
+        let (bands_cap, entries_cap) = (bands.capacity(), entries.capacity());
+        segments[0].clear();
+        segments[0].push(scalar(16., 48.));
+        segments[1].clear();
+        segments[1].push(scalar(0., 16.));
+        assert!(segmented_bands(
+            &segments,
+            64,
+            &mut bands,
+            &mut entries,
+            &mut cursors
+        ));
+        // Band 0: segment 1 local 0. Bands 1 and 2: segment 0
+        // local 0.
+        assert_eq!(bands, [0, 1, 2, 3, 3]);
+        assert_eq!(entries, [64, 0, 0]);
+        assert!(bands.capacity() >= bands_cap);
+        assert!(entries.capacity() >= entries_cap);
+
+        // A third cycle back to fewer entries shrinks the
+        // index, never the retained capacity.
+        segments[0].clear();
+        segments[1].clear();
+        assert!(segmented_bands(
+            &segments,
+            64,
+            &mut bands,
+            &mut entries,
+            &mut cursors
+        ));
+        assert_eq!(bands, [0, 0, 0, 0, 0]);
+        assert!(entries.is_empty());
+        assert!(entries.capacity() >= entries_cap);
     }
 }

@@ -38,7 +38,9 @@ impl SoftState {
             cache: core::cell::UnsafeCell::new(Vec::new()),
             #[cfg(feature = "std")]
             scratch: core::cell::UnsafeCell::new(crate::soft::ScratchPlans {
-                world: Vec::new(),
+                world_segments: Vec::new(),
+                world_total: 0,
+                world_segment_count: 0,
                 flat: Vec::new(),
                 world_bands: Vec::new(),
                 world_band_entries: Vec::new(),
