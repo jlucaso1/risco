@@ -3165,6 +3165,27 @@ mod tests {
         (paired, generic)
     }
 
+    pub(super) fn world_scene<'a>(batch: &'a Batch, clear: Color) -> Composition<'a, 1> {
+        Composition {
+            clear,
+            camera: Camera::default(),
+            layers: [Layer::World(batch)],
+        }
+    }
+
+    #[cfg(feature = "soft")]
+    pub(super) fn world_backdrop_scene<'a>(
+        world: &'a Batch,
+        backdrop: &'a Batch,
+        clear: Color,
+    ) -> Composition<'a, 2> {
+        Composition {
+            clear,
+            camera: Camera::default(),
+            layers: [Layer::World(world), Layer::Backdrop(backdrop)],
+        }
+    }
+
     fn test_nodes(tri: &[(f32, f32); 3], colors: &[Color; 3]) -> [Node; 3] {
         core::array::from_fn(|i| {
             let (x, y) = tri[i];
@@ -3419,11 +3440,7 @@ mod tests {
         let draw = |threads: usize| {
             let mut target = Offscreen::with_threads(512, 384, threads).unwrap();
             target
-                .draw_composition(&Composition {
-                    clear: [9, 16, 33, 255],
-                    camera: Camera::default(),
-                    layers: [Layer::World(&batch)],
-                })
+                .draw_composition(&world_scene(&batch, [9, 16, 33, 255]))
                 .unwrap();
             target.pixels().to_vec()
         };
@@ -3482,11 +3499,7 @@ mod tests {
         let draw = |threads: usize| {
             let mut target = Offscreen::with_threads(512, 384, threads).unwrap();
             target
-                .draw_composition(&Composition {
-                    clear: [9, 16, 33, 255],
-                    camera: Camera::default(),
-                    layers: [Layer::World(&batch)],
-                })
+                .draw_composition(&world_scene(&batch, [9, 16, 33, 255]))
                 .unwrap();
             target.pixels().to_vec()
         };
@@ -3535,11 +3548,7 @@ mod tests {
         let draw = |threads: usize| {
             let mut target = Offscreen::with_threads(512, 384, threads).unwrap();
             target
-                .draw_composition(&Composition {
-                    clear: [9, 16, 33, 255],
-                    camera: Camera::default(),
-                    layers: [Layer::World(&batch)],
-                })
+                .draw_composition(&world_scene(&batch, [9, 16, 33, 255]))
                 .unwrap();
             target.pixels().to_vec()
         };
@@ -4845,11 +4854,7 @@ mod tests {
         // An empty world layer draws nothing.
         let empty = Batch::default();
         offscreen
-            .draw_composition(&Composition {
-                clear: [1, 2, 3, 255],
-                camera: Camera::default(),
-                layers: [Layer::World(&empty)],
-            })
+            .draw_composition(&world_scene(&empty, [1, 2, 3, 255]))
             .unwrap();
         assert_eq!(offscreen.pixel(0, 0), Some([1, 2, 3, 255]));
     }
@@ -5987,11 +5992,7 @@ mod tests {
             .unwrap();
         let rejected = {
             let mut surface = SurfaceMut::new(&mut buffer[2..], width, height, stride).unwrap();
-            surface.draw_composition(&Composition {
-                clear: [255; 4],
-                camera: Camera::default(),
-                layers: [Layer::World(&world)],
-            })
+            surface.draw_composition(&world_scene(&world, [255; 4]))
         };
         #[cfg(feature = "soft")]
         {
@@ -6493,11 +6494,7 @@ mod tests {
                 .unwrap();
         }
         batch.retain();
-        let scene = Composition {
-            clear,
-            camera: Camera::default(),
-            layers: [Layer::World(&batch)],
-        };
+        let scene = world_scene(&batch, clear);
         let want = soft_world_pixels(&scene, 64, 48, None, true);
         let mut offscreen = Offscreen::new(64, 48).unwrap();
         offscreen.draw_composition(&scene).unwrap();
@@ -6563,11 +6560,7 @@ mod tests {
                 batch.triangle(near).unwrap();
                 batch.triangle(far).unwrap();
             }
-            let scene = Composition {
-                clear: [0, 255, 0, 255],
-                camera: Camera::default(),
-                layers: [Layer::World(&batch)],
-            };
+            let scene = world_scene(&batch, [0, 255, 0, 255]);
             for skip in [true, false] {
                 let pixels = soft_world_pixels(&scene, 16, 16, None, skip);
                 let center = 8 * (16 * 4) + 8 * 4;
@@ -6598,11 +6591,7 @@ mod tests {
             [0, 255, 0, 255],
         ))
         .unwrap();
-        let scene = Composition {
-            clear: [0, 0, 255, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&tied)],
-        };
+        let scene = world_scene(&tied, [0, 0, 255, 255]);
         for skip in [true, false] {
             let pixels = soft_world_pixels(&scene, 16, 16, None, skip);
             let center = 8 * (16 * 4) + 8 * 4;
@@ -6626,11 +6615,7 @@ mod tests {
         };
         tied_up.triangle(flat_up([255, 0, 0, 255])).unwrap();
         tied_up.triangle(flat_up([0, 255, 0, 255])).unwrap();
-        let scene = Composition {
-            clear: [0, 0, 255, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&tied_up)],
-        };
+        let scene = world_scene(&tied_up, [0, 0, 255, 255]);
         for skip in [true, false] {
             let pixels = soft_world_pixels(&scene, 16, 16, None, skip);
             let center = 8 * (16 * 4) + 8 * 4;
@@ -6666,11 +6651,7 @@ mod tests {
                 Vertex::new([0., 2., -2.], [255, 0, 0, 255]),
             ])
             .unwrap();
-        let scene = Composition {
-            clear: [0, 255, 0, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&batch)],
-        };
+        let scene = world_scene(&batch, [0, 255, 0, 255]);
         for skip in [true, false] {
             let pixels = soft_world_pixels(&scene, 64, 48, None, skip);
             let at = 37 * (64 * 4) + 14 * 4;
@@ -6695,11 +6676,7 @@ mod tests {
         batch
             .triangle(points.map(|v| Vertex::new(v.position, [0, 255, 0, 255])))
             .unwrap();
-        let scene = Composition {
-            clear: [0, 0, 255, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&batch)],
-        };
+        let scene = world_scene(&batch, [0, 0, 255, 255]);
         for skip in [true, false] {
             let pixels = soft_world_pixels(&scene, 128, 96, None, skip);
             let green = pixels
@@ -6732,11 +6709,7 @@ mod tests {
         batch
             .triangle(points.map(|v| Vertex::new(v.position, [0, 255, 0, 255])))
             .unwrap();
-        let scene = Composition {
-            clear: [0, 0, 255, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&batch)],
-        };
+        let scene = world_scene(&batch, [0, 0, 255, 255]);
         let want = soft_world_pixels(&scene, 1024, 260, None, true);
         for lanes in [4u8, 8, 16] {
             let got = soft_world_pixels(&scene, 1024, 260, Some(lanes), false);
@@ -6796,11 +6769,7 @@ mod tests {
             .unwrap();
         scenes.push((tied, false));
         for (batch, full_cover) in &scenes {
-            let scene = Composition {
-                clear: [0, 0, 255, 255],
-                camera: Camera::default(),
-                layers: [Layer::World(batch)],
-            };
+            let scene = world_scene(batch, [0, 0, 255, 255]);
             for skip in [true, false] {
                 let pixels = soft_world_pixels(&scene, 400, 260, None, skip);
                 if *full_cover {
@@ -6862,11 +6831,7 @@ mod tests {
             kept.triangle(tri).unwrap();
         }
         kept.retain();
-        let scene = Composition {
-            clear: [0, 0, 255, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&kept)],
-        };
+        let scene = world_scene(&kept, [0, 0, 255, 255]);
         let scalar = soft_world_pixels(&scene, 400, 260, None, true);
         let simd = soft_world_pixels(&scene, 400, 260, None, false);
         let center = (130 * 400 + 200) * 4;
@@ -6912,11 +6877,7 @@ mod tests {
             });
             batch.triangle(tri).unwrap();
         }
-        let scene = Composition {
-            clear: [9, 16, 33, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&batch)],
-        };
+        let scene = world_scene(&batch, [9, 16, 33, 255]);
         let want = soft_world_pixels(&scene, 48, 36, None, true);
         for lanes in [4u8, 8, 16] {
             assert_eq!(
@@ -6967,11 +6928,7 @@ mod tests {
                 Vertex::new([3.8, 4.5, 1.5], [60, 90, 230, 200]),
             ])
             .unwrap();
-        let scene = Composition {
-            clear: [9, 16, 33, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&batch)],
-        };
+        let scene = world_scene(&batch, [9, 16, 33, 255]);
         let want = soft_world_pixels(&scene, 64, 48, None, true);
         for lanes in [4u8, 8, 16] {
             let got = soft_world_pixels(&scene, 64, 48, Some(lanes), false);
@@ -7006,11 +6963,7 @@ mod tests {
             .unwrap();
         let mut backdrop = Batch::default();
         backdrop.rect(0., 0., 16., 16., [0, 0, 255, 255]).unwrap();
-        let scene = Composition {
-            clear: [0, 255, 0, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&world), Layer::Backdrop(&backdrop)],
-        };
+        let scene = world_backdrop_scene(&world, &backdrop, [0, 255, 0, 255]);
         for skip in [true, false] {
             let pixels = soft_world_pixels(&scene, 16, 16, None, skip);
             let center = 4 * (16 * 4) + 8 * 4;
@@ -7041,11 +6994,7 @@ mod tests {
         assert_eq!(&want[center..center + 4], &[128, 0, 127, 255]);
         // A later backdrop-only composition must not test against
         // depth written by an earlier composition.
-        let scene = Composition {
-            clear: [0, 255, 0, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&world), Layer::Backdrop(&backdrop)],
-        };
+        let scene = world_backdrop_scene(&world, &backdrop, [0, 255, 0, 255]);
         let mut persistent = Offscreen::new(16, 16).unwrap();
         persistent.draw_composition(&scene).unwrap();
         persistent
@@ -7074,11 +7023,7 @@ mod tests {
             Vertex::new([0., 2., -57.938305], [255, 0, 0, 255]),
         ])
         .unwrap();
-        let scene = Composition {
-            clear: [0, 255, 0, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&far), Layer::Backdrop(&backdrop)],
-        };
+        let scene = world_backdrop_scene(&far, &backdrop, [0, 255, 0, 255]);
         for skip in [true, false] {
             let pixels = soft_world_pixels(&scene, 16, 16, None, skip);
             let center = 8 * (16 * 4) + 8 * 4;
@@ -7109,11 +7054,7 @@ mod tests {
                 Vertex::new([50., 90., 0.], [240, 180, 20, 255]),
             ])
             .unwrap();
-        let scene = Composition {
-            clear: [0, 255, 0, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&world), Layer::Backdrop(&backdrop)],
-        };
+        let scene = world_backdrop_scene(&world, &backdrop, [0, 255, 0, 255]);
         let want = soft_world_pixels(&scene, 96, 64, None, true);
         assert_eq!(soft_world_pixels(&scene, 96, 64, None, false), want);
     }
@@ -7161,11 +7102,7 @@ mod tests {
             ])
             .unwrap();
         batch.retain();
-        let scene = Composition {
-            clear: [9, 16, 33, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&batch)],
-        };
+        let scene = world_scene(&batch, [9, 16, 33, 255]);
         let want = soft_world_pixels(&scene, 32, 24, None, true);
         let mut offscreen = Offscreen::new(32, 24).unwrap();
         for _ in 0..2 {
@@ -7545,11 +7482,7 @@ mod thread_tests {
             let mut target = Offscreen::with_threads(320, 240, threads).unwrap();
             for _ in 0..2 {
                 target
-                    .draw_composition(&Composition {
-                        clear: [9, 16, 33, 255],
-                        camera: Camera::default(),
-                        layers: [Layer::World(&batch)],
-                    })
+                    .draw_composition(&super::tests::world_scene(&batch, [9, 16, 33, 255]))
                     .unwrap();
             }
             target.pixels().to_vec()
@@ -7598,11 +7531,7 @@ mod thread_tests {
             let mut target = Offscreen::with_threads(320, 240, threads).unwrap();
             for _ in 0..2 {
                 target
-                    .draw_composition(&Composition {
-                        clear: [9, 16, 33, 255],
-                        camera: Camera::default(),
-                        layers: [Layer::World(&small_world)],
-                    })
+                    .draw_composition(&super::tests::world_scene(&small_world, [9, 16, 33, 255]))
                     .unwrap();
             }
             target.pixels().to_vec()
