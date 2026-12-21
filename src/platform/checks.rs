@@ -1048,6 +1048,26 @@ pub(super) fn pixels_close_rgb(a: &[u8], b: &[u8]) -> bool {
         })
 }
 
+/// Alpha tolerance for a readback comparison: one step on 8-bit
+/// formats, `two_bit` steps on A2 formats whose alpha quantizes
+/// to two bits per blend step.
+fn readback_alpha_tolerance<const N: usize>(gpu: &Gpu<'_, N>, two_bit: u8) -> u8 {
+    if gpu.two_bit_alpha() { two_bit } else { 1 }
+}
+
+/// RGB tolerance for a readback comparison. A CPU device in an
+/// 8-bit swapchain blends through 8-bit storage at every step
+/// and can land two levels from the reference on gradient
+/// fringes. The 10-bit storage the same device prefers
+/// otherwise stays within one level.
+fn readback_rgb_tolerance<const N: usize>(gpu: &Gpu<'_, N>) -> u8 {
+    if gpu.memory_evidence().device_type == 4 && !gpu.two_bit_alpha() {
+        2
+    } else {
+        1
+    }
+}
+
 /// Compare GPU readback bytes against expected premultiplied bytes.
 /// GPU rows start at the bottom. RGB and alpha carry separate
 /// tolerances because A2 swapchain formats quantize alpha to two
@@ -1130,7 +1150,7 @@ fn offscreen_matches_gpu_flat_rendering() -> DrawResult {
         // GPU readback starts at the bottom and carries the same
         // premultiplied bytes as the CPU target. A2 swapchain formats
         // quantize alpha to two bits, so only that channel loosens.
-        let alpha_tolerance = if gpu.two_bit_alpha() { 43 } else { 1 };
+        let alpha_tolerance = readback_alpha_tolerance(&gpu, 43);
         let [w, h] = window.size();
         let mut cpu = crate::Offscreen::new(w as u32, h as u32)?;
         cpu.draw_composition(&composition)?;
@@ -1178,16 +1198,8 @@ fn clipped_external_triangles_match_offscreen() -> DrawResult {
         let mut cpu = Offscreen::new(w as u32, h as u32)?;
         cpu.draw_composition(&composition)?;
         assert_eq!(gpu_pixels.len(), cpu.pixels().len());
-        let alpha_tolerance = if gpu.two_bit_alpha() { 43 } else { 1 };
-        // A CPU device in an 8-bit swapchain blends through 8-bit
-        // storage at every step and can land two levels from the CPU
-        // reference on gradient fringes. The 10-bit storage the same
-        // device prefers otherwise stays within one level.
-        let rgb_tolerance = if gpu.memory_evidence().device_type == 4 && !gpu.two_bit_alpha() {
-            2
-        } else {
-            1
-        };
+        let alpha_tolerance = readback_alpha_tolerance(&gpu, 43);
+        let rgb_tolerance = readback_rgb_tolerance(&gpu);
         assert_readback_matches(&gpu_pixels, cpu.pixels(), w, rgb_tolerance, alpha_tolerance);
         // Outside the panel both targets keep the clear color. GPU rows
         // start at the bottom.
@@ -1237,7 +1249,7 @@ fn transparent_destination_layers_match_offscreen() -> DrawResult {
         // Two alpha bits quantize each layer. The stored alpha read
         // back into the next blend can push the result one full
         // two-bit step from the CPU byte, while RGB stays exact.
-        let alpha_tolerance = if gpu.two_bit_alpha() { 85 } else { 1 };
+        let alpha_tolerance = readback_alpha_tolerance(&gpu, 85);
         assert_readback_matches(&gpu_pixels, cpu.pixels(), w, 2, alpha_tolerance);
         // The zero alpha layer leaves the far right fully transparent.
         let [w, h] = window.size();
@@ -1287,7 +1299,7 @@ fn two_bit_alpha_matches_per_step_quantization() -> DrawResult {
                 pixel[3] = (((u16::from(pixel[3]) * 3 + 127) / 255) * 85) as u8;
             }
         }
-        let alpha_tolerance = if two_bit { 0 } else { 1 };
+        let alpha_tolerance = readback_alpha_tolerance(&gpu, 0);
         assert_readback_matches(&gpu_pixels, &expected, w, 1, alpha_tolerance);
         Ok(())
     })
@@ -1368,12 +1380,8 @@ fn world_backdrop_and_flat_match_offscreen() -> DrawResult {
             let mut cpu = Offscreen::new(w as u32, h as u32)?;
             cpu.draw_composition(&composition)?;
             assert_eq!(gpu_pixels.len(), cpu.pixels().len());
-            let alpha_tolerance = if gpu.two_bit_alpha() { 43 } else { 1 };
-            let rgb_tolerance = if gpu.memory_evidence().device_type == 4 && !gpu.two_bit_alpha() {
-                2
-            } else {
-                1
-            };
+            let alpha_tolerance = readback_alpha_tolerance(&gpu, 43);
+            let rgb_tolerance = readback_rgb_tolerance(&gpu);
             assert_readback_matches(&gpu_pixels, cpu.pixels(), w, rgb_tolerance, alpha_tolerance);
             #[cfg(feature = "std")]
             {
