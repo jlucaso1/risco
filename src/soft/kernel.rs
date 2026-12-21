@@ -731,6 +731,7 @@ macro_rules! dispatch {
     ) => {
         #[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
         #[target_feature(enable = "avx2")]
+        #[allow(unused_parens)]
         unsafe fn $avx2 $params -> $ret {
             $body8
         }
@@ -740,10 +741,12 @@ macro_rules! dispatch {
             any(feature = "std", target_feature = "avx512f")
         ))]
         #[target_feature(enable = "avx512f")]
+        #[allow(unused_parens)]
         unsafe fn $avx512 $params -> $ret {
             $body16
         }
 
+        #[allow(unused_parens)]
         pub(crate) fn $w8 $params -> $ret {
             #[cfg(all(target_arch = "x86_64", feature = "std"))]
             if detected_features() & 1 != 0 {
@@ -759,6 +762,7 @@ macro_rules! dispatch {
             $body8
         }
 
+        #[allow(unused_parens)]
         pub(crate) fn $w16 $params -> $ret {
             #[cfg(all(target_arch = "x86_64", feature = "std"))]
             if detected_features() & 2 != 0 {
@@ -780,6 +784,7 @@ macro_rules! dispatch {
         /// Width-selected block. The const comparisons fold away
         /// in each generic instantiation.
         #[inline(always)]
+        #[allow(unused_parens)]
         pub(crate) fn $forfn<const L: usize> $params -> $ret {
             if L >= 16 {
                 $w16 $args
@@ -804,6 +809,7 @@ macro_rules! dispatch {
     ) => {
         #[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
         #[target_feature(enable = "avx2")]
+        #[allow(unused_parens)]
         unsafe fn $avx2<const $u: bool> $params -> $ret {
             $body8
         }
@@ -813,10 +819,12 @@ macro_rules! dispatch {
             any(feature = "std", target_feature = "avx512f")
         ))]
         #[target_feature(enable = "avx512f")]
+        #[allow(unused_parens)]
         unsafe fn $avx512<const $u: bool> $params -> $ret {
             $body16
         }
 
+        #[allow(unused_parens)]
         pub(crate) fn $w8<const $u: bool> $params -> $ret {
             #[cfg(all(target_arch = "x86_64", feature = "std"))]
             if detected_features() & 1 != 0 {
@@ -832,6 +840,7 @@ macro_rules! dispatch {
             $body8
         }
 
+        #[allow(unused_parens)]
         pub(crate) fn $w16<const $u: bool> $params -> $ret {
             #[cfg(all(target_arch = "x86_64", feature = "std"))]
             if detected_features() & 2 != 0 {
@@ -853,6 +862,7 @@ macro_rules! dispatch {
         /// Width-selected block. The const comparisons fold away
         /// in each generic instantiation.
         #[inline(always)]
+        #[allow(unused_parens)]
         pub(crate) fn $forfn<const L: usize, const $u: bool> $params -> $ret {
             if L >= 16 {
                 $w16::<$u> $args
