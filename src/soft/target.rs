@@ -1316,10 +1316,14 @@ impl Target<'_> {
         // BatchZ span jobs visit the simulated loop steps per
         // chunk and skip the ones outside their rows, so the
         // per-chunk scan is a row test per step instead of the
-        // full rect geometry; the coarsest split then wins by
-        // duplicating the least triangle setup at chunk edges,
-        // with the sixteen row minimum keeping balance on short
-        // targets. The retained stream,
+        // full rect geometry. Measured on the integrated tree,
+        // the coarsest split still lost strip balance on
+        // fallback and depth class batches (fallback draw up
+        // 27 percent at eight threads), while two chunks per
+        // thread kept the rescan saving and measured neutral
+        // or better on every bench mode, so BatchZ keeps the
+        // two-chunk split below with the sixteen row minimum.
+        // The retained stream,
         // flat scratch and backdrop runners also visit every
         // entry per chunk. At the eight row minimum they rescan
         // the whole entry list once per chunk, which for long
@@ -1347,7 +1351,12 @@ impl Target<'_> {
             _ => 0,
         };
         let (chunks_per_thread, min_chunk) = match &job {
-            StripJob::BatchZ { .. } => (1, 16),
+            // One chunk on a single-thread pool: large triangles
+            // overlap every row band, so a second chunk on the
+            // only worker repeats their setup serially (measured
+            // sunward draw up 48 percent at one thread), while
+            // wider pools keep the balance the split buys.
+            StripJob::BatchZ { .. } => (u32::from(threads > 1) + 1, 16),
             StripJob::FlatStream { .. }
             | StripJob::WorldStream { .. }
             | StripJob::ScratchFlat
