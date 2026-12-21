@@ -409,7 +409,7 @@ impl HeldCodes {
         let Some(index) = self.codes[..self.len].iter().position(|&held| held == code) else {
             return false;
         };
-        self.codes[index..self.len].rotate_left(1);
+        self.codes.copy_within(index + 1..self.len, index);
         self.len -= 1;
         true
     }

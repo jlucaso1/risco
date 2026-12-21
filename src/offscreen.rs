@@ -1812,21 +1812,23 @@ impl Target<'_> {
             && span.tri[1].color[3] == span.tri[2].color[3]
         {
             if span.tri[0].color[3] == 1. {
-                self.rasterize_stepped_inner::<true, true>(span, y_start, y_end);
+                self.rasterize_stepped_inner(span, y_start, y_end, true, true);
             } else {
-                self.rasterize_stepped_inner::<true, false>(span, y_start, y_end);
+                self.rasterize_stepped_inner(span, y_start, y_end, true, false);
             }
         } else {
-            self.rasterize_stepped_inner::<false, false>(span, y_start, y_end);
+            self.rasterize_stepped_inner(span, y_start, y_end, false, false);
         }
     }
 
     #[inline(never)]
-    fn rasterize_stepped_inner<const CONSTANT_ALPHA: bool, const OPAQUE: bool>(
+    fn rasterize_stepped_inner(
         &mut self,
         span: &Span,
         y_start: u32,
         y_end: u32,
+        constant_alpha: bool,
+        opaque: bool,
     ) {
         let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
         let top_left = &span.top_left;
@@ -1864,12 +1866,12 @@ impl Target<'_> {
         // its alpha rounds to 255 from within 255 * 2^-26 of it,
         // so the band still decides every byte.
         let alpha = f64::from(v0.color[3]);
-        let premultiply = if CONSTANT_ALPHA { alpha } else { 1. };
+        let premultiply = if constant_alpha { alpha } else { 1. };
         let step_q = [
             (step_src[0] * premultiply * 255. * 65536.).round() as i64,
             (step_src[1] * premultiply * 255. * 65536.).round() as i64,
             (step_src[2] * premultiply * 255. * 65536.).round() as i64,
-            if CONSTANT_ALPHA {
+            if constant_alpha {
                 0
             } else {
                 (step_src[3] * 16777216.).round() as i64
@@ -1880,7 +1882,7 @@ impl Target<'_> {
                 (src[0] * premultiply * 255. * 65536.).round() as i64,
                 (src[1] * premultiply * 255. * 65536.).round() as i64,
                 (src[2] * premultiply * 255. * 65536.).round() as i64,
-                if CONSTANT_ALPHA {
+                if constant_alpha {
                     (alpha * 16777216.).round() as i64
                 } else {
                     (src[3] * 16777216.).round() as i64
@@ -1948,12 +1950,12 @@ impl Target<'_> {
                     let mut out = [0u8; 4];
                     let mut fallback = false;
                     for channel in 0..3 {
-                        let source = if CONSTANT_ALPHA {
+                        let source = if constant_alpha {
                             src_q[channel]
                         } else {
                             (src_q[channel] * alpha_q) >> 24
                         };
-                        let value = if OPAQUE {
+                        let value = if opaque {
                             source
                         } else {
                             source + ((i64::from(pixel[channel]) * rest_q) >> 8)
@@ -1964,7 +1966,7 @@ impl Target<'_> {
                         }
                         out[channel] = ((value + 32768) >> 16) as u8;
                     }
-                    if OPAQUE {
+                    if opaque {
                         out[3] = 255;
                     } else {
                         let dst_alpha = i64::from(pixel[3]);

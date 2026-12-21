@@ -3,6 +3,7 @@ use crate::Error;
 #[cfg(target_os = "linux")]
 use std::sync::Mutex;
 use std::{
+    alloc::{Layout, alloc, dealloc},
     ffi::CStr,
     ptr::{null, null_mut},
 };
@@ -74,32 +75,73 @@ fn vulkan_cstr(bytes: &[u8]) -> &CStr {
     CStr::from_bytes_until_nul(bytes).unwrap_or(c"")
 }
 
-pub(super) fn enumerate<T: Default + Copy>(
-    mut call: impl FnMut(*mut u32, *mut T) -> i32,
-) -> Result<Vec<T>> {
-    let mut items = Vec::new();
+/// Non-generic retry loop behind [`enumerate`]. Returns the raw
+/// allocation, the count the call reported, and the capacity in
+/// elements. Allocation failure is out of memory, as a failed
+/// reservation was before.
+fn enumerate_raw(
+    elem_size: usize,
+    elem_align: usize,
+    call: &mut dyn FnMut(*mut u32, *mut u8) -> i32,
+) -> Result<(*mut u8, usize, usize)> {
     for _ in 0..4 {
         let mut n = 0;
         check(call(&mut n, null_mut()))?;
         if n == 0 {
-            return Ok(Vec::new());
+            return Ok((null_mut(), 0, 0));
         }
-        items.clear();
-        items
-            .try_reserve_exact(n as usize)
-            .map_err(|_| Error::OutOfMemory)?;
-        items.resize(n as usize, T::default());
-        let result = call(&mut n, items.as_mut_ptr());
-        if result != vk::INCOMPLETE {
-            check(result)?;
-            if n as usize > items.len() {
-                return Err(Error::InvalidDeviceData);
-            }
-            items.truncate(n as usize);
-            return Ok(items);
+        let count = n as usize;
+        let Some(bytes) = count.checked_mul(elem_size) else {
+            return Err(Error::OutOfMemory);
+        };
+        let Ok(layout) = Layout::from_size_align(bytes, elem_align) else {
+            return Err(Error::OutOfMemory);
+        };
+        // SAFETY: `layout` is the exact allocation handed to the
+        // caller and freed on every error or retry path below.
+        let ptr = unsafe { alloc(layout) };
+        if ptr.is_null() {
+            return Err(Error::OutOfMemory);
         }
+        let result = call(&mut n, ptr);
+        if result == vk::INCOMPLETE {
+            // SAFETY: `ptr` came from `alloc(layout)` above and is
+            // freed once here.
+            unsafe { dealloc(ptr, layout) };
+            continue;
+        }
+        if let Err(error) = check(result) {
+            // SAFETY: as above.
+            unsafe { dealloc(ptr, layout) };
+            return Err(error);
+        }
+        if n as usize > count {
+            // SAFETY: as above.
+            unsafe { dealloc(ptr, layout) };
+            return Err(Error::InvalidDeviceData);
+        }
+        return Ok((ptr, n as usize, count));
     }
     Err(Error::InvalidDeviceData)
+}
+
+pub(super) fn enumerate<T: Default + Copy>(
+    mut call: impl FnMut(*mut u32, *mut T) -> i32,
+) -> Result<Vec<T>> {
+    let (ptr, count, cap) = enumerate_raw(
+        core::mem::size_of::<T>(),
+        core::mem::align_of::<T>(),
+        &mut |n, p| call(n, p.cast::<T>()),
+    )?;
+    if cap == 0 {
+        return Ok(Vec::new());
+    }
+    // SAFETY: `enumerate_raw` allocated `cap` elements with the
+    // layout of `[T; cap]`, the call filled the first `count`, and
+    // every other path freed the allocation. The layout matches
+    // what dropping this Vec computes, element size being a
+    // multiple of the alignment.
+    Ok(unsafe { Vec::from_raw_parts(ptr.cast::<T>(), count, cap) })
 }
 
 #[derive(Default)]
