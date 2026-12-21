@@ -2644,7 +2644,7 @@ impl Connection {
                     self.move_cpu_slots::<0, 2>();
                     *self.cpu_retired.borrow_mut() = old.take();
                 }
-                match self.make_cpu_pool(width, height, 0, format) {
+                match self.make_cpu_pool(width, height, format) {
                     Ok(new_pool) => {
                         slot = self.cpu_pool.borrow_mut();
                         *slot = Some(new_pool);
@@ -2762,24 +2762,19 @@ impl Connection {
     }
 
     /// Create the shared-memory pool for one frame size, with two
-    /// buffers in one mapping, registered in the dispatcher
-    /// slots starting at `base`.
+    /// buffers in one mapping, registered in the current
+    /// dispatcher slots.
     ///
     /// # Safety
     /// `width` and `height` are nonzero, positive in i32, and
     /// their doubled byte count fits the i32 pool size argument.
-    /// The caller checked both through `checked_present_len`.
-    /// `base` is 0 or 2 and those slots are free.
+    /// The caller checked both through `present_len`. Slots 0
+    /// and 1 are free.
     #[cfg(feature = "soft-present")]
-    unsafe fn make_cpu_pool(
-        &self,
-        width: u32,
-        height: u32,
-        base: usize,
-        format: u32,
-    ) -> DrawResult<CpuPool> {
+    unsafe fn make_cpu_pool(&self, width: u32, height: u32, format: u32) -> DrawResult<CpuPool> {
         unsafe {
             let len = (width as usize) * (height as usize) * 4;
+            let total = len * 2;
             let shm = self.state.shm.get();
             if shm.is_null() {
                 return Err(Error::MissingProtocol);
@@ -2794,12 +2789,12 @@ impl Connection {
                 }
                 Err(Error::SurfaceCreation)
             };
-            if ftruncate(fd, (len * 2) as i64) != 0 {
+            if ftruncate(fd, total as i64) != 0 {
                 close(fd);
                 return fail(null_mut());
             }
             // PROT_READ | PROT_WRITE, MAP_SHARED.
-            let map = mmap(null_mut(), len * 2, 3, 1, fd, 0);
+            let map = mmap(null_mut(), total, 3, 1, fd, 0);
             if (map as usize) == usize::MAX {
                 close(fd);
                 return fail(null_mut());
@@ -2812,11 +2807,11 @@ impl Connection {
                 0,
                 null_mut::<c_void>(),
                 fd,
-                (len * 2) as i32,
+                total as i32,
             );
             close(fd);
             if pool.is_null() {
-                munmap(map, len * 2);
+                munmap(map, total);
                 return fail(null_mut());
             }
             let mut buffers = [null_mut::<c_void>(); 2];
@@ -2838,21 +2833,20 @@ impl Connection {
                     // Earlier buffers made it past the null check
                     // above, so each one is live and registered.
                     for (made_index, &made) in buffers[..index].iter().enumerate() {
-                        self.state.cpu_buffers[base + made_index].set(null_mut());
+                        self.state.cpu_buffers[made_index].set(null_mut());
                         wl_proxy_destroy(made);
                     }
-                    munmap(map, len * 2);
+                    munmap(map, total);
                     return fail(pool);
                 }
-                self.state
-                    .watch(&self.state.cpu_buffers[base + index], *buffer);
+                self.state.watch(&self.state.cpu_buffers[index], *buffer);
                 if self.state.failed.get() {
-                    self.state.cpu_buffers[base + index].set(null_mut());
+                    self.state.cpu_buffers[index].set(null_mut());
                     wl_proxy_destroy(*buffer);
-                    munmap(map, len * 2);
+                    munmap(map, total);
                     return fail(pool);
                 }
-                self.state.cpu_released[base + index].set(true);
+                self.state.cpu_released[index].set(true);
             }
             Ok(CpuPool {
                 pool,
