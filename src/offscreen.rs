@@ -18,12 +18,19 @@ use alloc::vec::Vec;
 /// after warmup. With the `soft` feature, a retained stream
 /// allocates its snapshot and plans on its first build and a
 /// world composition allocates its depth buffer on its first
-/// use. Both are then reused.
+/// use. Both are then reused. With the `soft` and `std`
+/// features the pixel buffer sits behind an interior cell for
+/// the deferred clear, so an `Offscreen` cannot be shared by
+/// reference across threads there. Moving one to another
+/// thread still works.
 /// Callers that already own compatible memory draw into it in
 /// place through [`SurfaceMut`] instead of copying each frame.
 pub struct Offscreen {
     width: u32,
     height: u32,
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pixels: core::cell::UnsafeCell<Vec<u8>>,
+    #[cfg(not(all(feature = "soft", feature = "std")))]
     pixels: Vec<u8>,
     #[cfg(feature = "soft")]
     depth: Vec<f32>,
@@ -33,6 +40,20 @@ pub struct Offscreen {
     scratch: core::cell::UnsafeCell<crate::soft::ScratchPlans>,
     #[cfg(all(feature = "soft", feature = "std"))]
     pool: Option<crate::soft::WorkerPool>,
+    // Deferred standalone clear color. With a pool present,
+    // `clear` records the color here instead of filling, and the
+    // next dispatched draw fills its own rows with it before
+    // drawing, so the frame pays one dispatch instead of a
+    // serial fill plus a cold wake. Readers and serial draws
+    // materialize it first. The cell keeps `Offscreen` from
+    // being shared across threads, which the materialization
+    // through the buffer cell relies on.
+    // A panic inside a draw that took the color drops it. The
+    // frame is already partial in that case, matching how
+    // other draw panics leave the target, and the next clear
+    // or resize resets the state.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pending_clear: core::cell::Cell<Option<Color>>,
 }
 
 fn checked_bytes(width: u32, height: u32) -> DrawResult<usize> {
@@ -77,6 +98,9 @@ impl Offscreen {
         Ok(Self {
             width,
             height,
+            #[cfg(all(feature = "soft", feature = "std"))]
+            pixels: core::cell::UnsafeCell::new(pixels),
+            #[cfg(not(all(feature = "soft", feature = "std")))]
             pixels,
             #[cfg(feature = "soft")]
             depth: Vec::new(),
@@ -94,8 +118,55 @@ impl Offscreen {
             }),
             #[cfg(all(feature = "soft", feature = "std"))]
             pool: None,
+            #[cfg(all(feature = "soft", feature = "std"))]
+            pending_clear: core::cell::Cell::new(None),
         })
     }
+
+    #[cfg(all(feature = "soft", feature = "std"))]
+    fn buf(&self) -> &Vec<u8> {
+        // SAFETY: Reads through the cell happen only after
+        // `materialize_pending`, and `Offscreen` is not Sync, so
+        // no other thread can read or materialize concurrently.
+        // Writes happen through `buf_mut` under `&mut self` or
+        // during materialization, which the pending contract
+        // keeps disjoint from outstanding slices: pending is
+        // set only under `&mut self`, so no slice returned
+        // earlier can still be live when it materializes.
+        unsafe { &*self.pixels.get() }
+    }
+
+    #[cfg(not(all(feature = "soft", feature = "std")))]
+    fn buf(&self) -> &Vec<u8> {
+        &self.pixels
+    }
+
+    #[cfg(all(feature = "soft", feature = "std"))]
+    fn buf_mut(&mut self) -> &mut Vec<u8> {
+        self.pixels.get_mut()
+    }
+
+    #[cfg(not(all(feature = "soft", feature = "std")))]
+    fn buf_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.pixels
+    }
+
+    /// Apply a deferred clear serially. Runs on every reader so
+    /// a pending color is never observable as stale pixels.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    fn materialize_pending(&self) {
+        if let Some(color) = self.pending_clear.take() {
+            // SAFETY: Same disjointness contract as `buf`. The
+            // owned buffer length is exactly width times height
+            // times four, so filling it whole matches the packed
+            // serial clear.
+            let buf = unsafe { &mut *self.pixels.get() };
+            buf.as_chunks_mut::<4>().0.fill(premultiplied_bytes(color));
+        }
+    }
+
+    #[cfg(not(all(feature = "soft", feature = "std")))]
+    fn materialize_pending(&self) {}
 
     /// Create a target that draws batches across `threads` raster
     /// strips. Requires the `soft` and `std` features. Thread
@@ -153,7 +224,8 @@ impl Offscreen {
     /// straight input and translucent pixels read back darker than
     /// the straight color that produced them.
     pub fn pixels(&self) -> &[u8] {
-        &self.pixels
+        self.materialize_pending();
+        self.buf()
     }
 
     /// One stored premultiplied pixel by coordinates with the origin
@@ -162,11 +234,12 @@ impl Offscreen {
         if x >= self.width || y >= self.height {
             return None;
         }
+        self.materialize_pending();
         let index = (y as usize)
             .checked_mul(self.width as usize)?
             .checked_add(x as usize)?
             .checked_mul(4)?;
-        let pixel = self.pixels.get(index..index + 4)?;
+        let pixel = self.buf().get(index..index + 4)?;
         Some([pixel[0], pixel[1], pixel[2], pixel[3]])
     }
 
@@ -184,14 +257,16 @@ impl Offscreen {
     /// feature, so an offscreen result can move into a GPU texture
     /// through a buffer the caller owns.
     pub fn write_straight(&self, out: &mut [u8]) -> DrawResult {
-        if out.len() != self.pixels.len() {
+        self.materialize_pending();
+        let buf = self.buf();
+        if out.len() != buf.len() {
             return Err(Error::InvalidSize);
         }
         for (dst, src) in out
             .as_chunks_mut::<4>()
             .0
             .iter_mut()
-            .zip(self.pixels.as_chunks::<4>().0)
+            .zip(buf.as_chunks::<4>().0)
         {
             dst.copy_from_slice(&straight_bytes(*src));
         }
@@ -204,12 +279,23 @@ impl Offscreen {
     /// the previous size and pixels stay in place.
     pub fn resize(&mut self, width: u32, height: u32) -> DrawResult {
         let bytes = checked_bytes(width, height)?;
-        if bytes > self.pixels.capacity() {
-            let additional = bytes - self.pixels.len();
-            reserve_exact(&mut self.pixels, additional)?;
+        {
+            let buf = self.buf_mut();
+            if bytes > buf.capacity() {
+                let additional = bytes - buf.len();
+                reserve_exact(buf, additional)?;
+            }
         }
-        self.pixels.clear();
-        self.pixels.resize(bytes, 0);
+        #[cfg(all(feature = "soft", feature = "std"))]
+        {
+            // Resize zero-fills below, which supersedes any
+            // deferred clear color. Taken only after the
+            // reserve succeeded, so a failed resize keeps it.
+            let _ = self.pending_clear.take();
+        }
+        let buf = self.buf_mut();
+        buf.clear();
+        buf.resize(bytes, 0);
         self.width = width;
         self.height = height;
         #[cfg(feature = "soft")]
@@ -223,10 +309,19 @@ impl Offscreen {
     }
 
     fn target(&mut self) -> Target<'_> {
+        #[cfg(all(feature = "soft", feature = "std"))]
+        let pending_clear = self.pending_clear.take();
+        #[cfg(not(all(feature = "soft", feature = "std")))]
+        let pending_clear = None;
+        #[cfg(all(feature = "soft", feature = "std"))]
+        let pixels = self.pixels.get_mut();
+        #[cfg(not(all(feature = "soft", feature = "std")))]
+        let pixels = &mut self.pixels;
         Target {
-            pixels: &mut self.pixels,
+            pixels,
             width: self.width,
             height: self.height,
+            pending_clear,
             // checked_bytes bounded width * height * 4, so one row
             // of width * 4 bytes cannot overflow.
             stride: self.width as usize * 4,
@@ -256,6 +351,15 @@ impl Offscreen {
 
     /// Fill every pixel with one straight color, stored premultiplied.
     pub fn clear(&mut self, color: Color) {
+        #[cfg(all(feature = "soft", feature = "std"))]
+        if self.pool.is_some() {
+            // Defer the fill: the next dispatched draw fills its
+            // own rows with this color before drawing, and
+            // readers or serial draws materialize it first. A
+            // second clear simply replaces the deferred color.
+            self.pending_clear.set(Some(color));
+            return;
+        }
         self.target().clear(color);
     }
 
@@ -324,6 +428,22 @@ impl Offscreen {
         if composition_needs_depth(scene) {
             crate::soft::ensure_depth_buffer(&mut self.depth, self.width, self.height)?;
         }
+        #[cfg(all(feature = "soft", feature = "std"))]
+        {
+            // A validation error must leave a deferred clear
+            // pending and the pixels untouched, so hand the
+            // color back when the draw refuses.
+            let (result, pending) = {
+                let mut target = self.target();
+                let result = target.draw_composition(scene);
+                (result, target.pending_clear)
+            };
+            if result.is_err() {
+                self.pending_clear.set(pending);
+            }
+            result
+        }
+        #[cfg(not(all(feature = "soft", feature = "std")))]
         self.target().draw_composition(scene)
     }
 }
@@ -480,6 +600,11 @@ pub(crate) struct Target<'a> {
     pub(crate) pixels: &'a mut [u8],
     pub(crate) width: u32,
     pub(crate) height: u32,
+    // Deferred clear color taken from `Offscreen`. Dispatched
+    // draws fill their rows with it before drawing; serial
+    // draws materialize it first. Always `None` for borrowed
+    // surfaces, whose owner can read the bytes at any time.
+    pub(crate) pending_clear: Option<Color>,
     pub(crate) stride: usize,
     #[cfg(feature = "soft")]
     pub(crate) depth: &'a mut [f32],
@@ -609,6 +734,7 @@ impl<'a> SurfaceMut<'a> {
             pixels: &mut *self.pixels,
             width: self.width,
             height: self.height,
+            pending_clear: None,
             stride: self.stride,
             #[cfg(feature = "soft")]
             depth: &mut self.depth,
@@ -686,10 +812,20 @@ impl<'a> SurfaceMut<'a> {
 
 impl Target<'_> {
     pub(crate) fn clear(&mut self, color: Color) {
+        // The fill below covers every pixel, so a deferred
+        // color taken into this target is overwritten, never
+        // applied.
+        self.pending_clear = None;
         #[cfg(all(feature = "soft", feature = "std"))]
         if self.dispatch_clear(color, false, false) {
             return;
         }
+        self.clear_serial(color);
+    }
+
+    /// Fill every pixel serially, without dispatch. Strip
+    /// subtargets and deferred-clear materialization share it.
+    pub(crate) fn clear_serial(&mut self, color: Color) {
         let stored = premultiplied_bytes(color);
         let row_bytes = self.width as usize * 4;
         if self.stride == row_bytes && self.y_offset == 0 && self.strip_bottom == self.height {
@@ -702,7 +838,17 @@ impl Target<'_> {
         }
     }
 
+    /// Apply a deferred clear serially before a draw that does
+    /// not dispatch. Dispatched draws consume the color in
+    /// their strips instead.
+    fn materialize_pending(&mut self) {
+        if let Some(color) = self.pending_clear.take() {
+            self.clear_serial(color);
+        }
+    }
+
     fn fill_rgb_rect(&mut self, x: i32, y: i32, width: u32, height: u32, rgb: [u8; 3]) {
+        self.materialize_pending();
         let end = |origin: i32, size: u32, limit: u32| {
             (i64::from(origin) + i64::from(size)).clamp(0, i64::from(limit)) as usize
         };
@@ -745,6 +891,7 @@ impl Target<'_> {
         if self.dispatch_batch_z::<IGNORE_Z>(batch) {
             return;
         }
+        self.materialize_pending();
         #[cfg(feature = "soft")]
         {
             self.simd_batch_ok = true;
@@ -1175,6 +1322,10 @@ impl Target<'_> {
                 .iter()
                 .any(|layer| matches!(layer, Layer::Backdrop(_)));
         }
+        // The composition clear below fills every pixel before
+        // any layer draws, so a deferred color is overwritten.
+        // Validation returned above, so error paths keep it.
+        self.pending_clear = None;
         #[cfg(all(feature = "soft", feature = "std"))]
         let parallel_ahead =
             self.pool.is_some() && composition_parallel_ahead(scene, self.width, self.height);
@@ -4334,7 +4485,7 @@ mod tests {
             (clipped, [17, 231, 99, 128]),
         ] {
             let mut offscreen = Offscreen::new(48, 32).unwrap();
-            for pixel in offscreen.pixels.as_chunks_mut::<4>().0 {
+            for pixel in offscreen.buf_mut().as_chunks_mut::<4>().0 {
                 *pixel = core::array::from_fn(|_| rng.next() as u8);
             }
             let before = offscreen.pixels().to_vec();
@@ -7121,6 +7272,72 @@ mod thread_tests {
         for threads in [2usize, 3, 4, 8] {
             assert_eq!(render_flat(threads, &batch), single, "threads={threads}");
         }
+    }
+
+    #[cfg(all(feature = "soft", feature = "std"))]
+    #[test]
+    fn deferred_clear_matches_immediate_clear() {
+        const A: Color = [200, 30, 40, 255];
+        const B: Color = [10, 220, 90, 255];
+        // Readback materializes the deferred fill.
+        let mut pending = Offscreen::with_threads(320, 240, 8).unwrap();
+        pending.clear(A);
+        assert_eq!(pending.pixel(0, 0), Some(A));
+        assert_eq!(pending.pixel(319, 239), Some(A));
+        // A second clear replaces the deferred color.
+        pending.clear(B);
+        assert_eq!(pending.pixel(5, 5), Some(B));
+        // A partial fill materializes first, then draws.
+        pending.clear(A);
+        pending.fill_rgb_rect(3, 4, 10, 10, [1, 2, 3]);
+        assert_eq!(pending.pixel(0, 0), Some(A));
+        assert_eq!(pending.pixel(5, 5), Some([1, 2, 3, 255]));
+        // Dropping the pool keeps the deferred color readable.
+        pending.clear(B);
+        pending.set_threads(1);
+        assert_eq!(pending.pixel(0, 0), Some(B));
+        // Resize supersedes the deferred color with zeros.
+        pending.clear(A);
+        pending.resize(64, 64).unwrap();
+        assert_eq!(pending.pixel(0, 0), Some([0, 0, 0, 0]));
+        // A refused composition leaves the deferred clear
+        // pending instead of applying or losing it.
+        let mut world = Batch::default();
+        world
+            .triangle([Vertex::new([0., 0., 0.], [255; 4]); 3])
+            .unwrap();
+        let mut pending = Offscreen::with_threads(320, 240, 8).unwrap();
+        pending.clear(A);
+        let bad = Camera {
+            distance: -1.,
+            pitch_degrees: 0.,
+        };
+        assert_eq!(
+            pending.draw_composition(&Composition {
+                clear: [255; 4],
+                camera: bad,
+                layers: [Layer::World(&world)],
+            }),
+            Err(Error::InvalidCamera)
+        );
+        assert_eq!(pending.pixel(0, 0), Some(A));
+        // A small serial draw over the deferred clear matches
+        // the single-thread path byte for byte.
+        let mut small = Batch::default();
+        small
+            .triangle([
+                Vertex::new([10., 10., 0.], [255, 0, 0, 128]),
+                Vertex::new([60., 10., 0.], [255, 0, 0, 128]),
+                Vertex::new([10., 60., 0.], [255, 0, 0, 128]),
+            ])
+            .unwrap();
+        let render = |threads: usize| {
+            let mut target = Offscreen::with_threads(320, 240, threads).unwrap();
+            target.clear(A);
+            target.draw_batch(&small);
+            target.pixels().to_vec()
+        };
+        assert_eq!(render(8), render(1));
     }
 
     #[test]

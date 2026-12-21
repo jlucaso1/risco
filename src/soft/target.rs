@@ -163,6 +163,10 @@ pub(crate) const WORLD_DISPATCH_MIN_WORK: u64 = 200_000;
 /// Minimum target pixels before a standalone clear dispatches to
 /// the pool on its own. A composition whose layers will dispatch
 /// anyway wakes the workers once for the clear beside them.
+/// Owned targets with a pool defer the standalone clear into
+/// the next dispatched draw instead, so this floor governs
+/// borrowed surfaces and composition clears without a
+/// dispatched layer ahead.
 #[cfg(feature = "std")]
 const CLEAR_DISPATCH_MIN_PIXELS: u64 = 1 << 20;
 
@@ -484,6 +488,10 @@ struct StripCtx<'x> {
     mins: *mut f32,
     oks: *mut bool,
     track_depth_min: bool,
+    // Deferred clear color for raster jobs: each strip fills
+    // its rows with it before drawing its batch content.
+    // Clear and plan-build jobs carry `None`.
+    pending_clear: Option<crate::Color>,
     #[cfg(test)]
     lanes_override: Option<u8>,
     #[cfg(test)]
@@ -523,6 +531,7 @@ impl StripCtx<'_> {
             pixels,
             width: self.width,
             height: self.height,
+            pending_clear: None,
             stride: self.stride,
             depth,
             // SAFETY: Strips only read the cache through
@@ -542,6 +551,12 @@ impl StripCtx<'_> {
             lanes_override: self.lanes_override,
             #[cfg(test)]
             skip_simd: self.skip_simd,
+        }
+    }
+
+    fn fill_pending(&self, sub: &mut Target<'_>) {
+        if let Some(color) = self.pending_clear {
+            sub.clear_serial(color);
         }
     }
 
@@ -650,6 +665,7 @@ fn strip_run_batch_z(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usi
         return;
     };
     let mut sub = ctx.subtarget(top, bottom);
+    ctx.fill_pending(&mut sub);
     let steps = ctx.scratch_batch_steps();
     if ignore_z {
         if steps.is_empty() {
@@ -678,6 +694,7 @@ fn strip_run_flat_entries(
     id: usize,
 ) {
     let mut sub = ctx.subtarget(top, bottom);
+    ctx.fill_pending(&mut sub);
     for entry in plans.iter().flatten() {
         if flat_entry_overlaps(entry, top, bottom, sub.height) {
             sub.draw_flat_entry_ref(entry);
@@ -722,6 +739,7 @@ fn strip_run_world_entries(
 ) {
     if bands.is_empty() {
         let mut sub = ctx.subtarget(top, bottom);
+        ctx.fill_pending(&mut sub);
         for entry in plans.iter().flatten() {
             sub.draw_world_entry_ref(entry);
         }
@@ -740,6 +758,7 @@ fn strip_run_world_entries(
             continue;
         }
         let mut sub = ctx.subtarget(band_top, band_bottom);
+        ctx.fill_pending(&mut sub);
         for &entry_index in &band_entries[bands[band] as usize..bands[band + 1] as usize] {
             if let Some(entry) = &plans[entry_index as usize] {
                 sub.draw_world_entry_ref(entry);
@@ -784,6 +803,7 @@ fn strip_run_world_batch(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id:
         return;
     };
     let mut sub = ctx.subtarget(top, bottom);
+    ctx.fill_pending(&mut sub);
     let matrix = super::projection_matrix(proj, ctx.width, ctx.height);
     for tri in batch.vertices().as_chunks::<3>().0 {
         if let Some(raw) = project_raw_matrix(&matrix, tri, sub.width, sub.height) {
@@ -805,6 +825,7 @@ fn strip_run_indexed(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usi
         return;
     };
     let mut sub = ctx.subtarget(top, bottom);
+    ctx.fill_pending(&mut sub);
     for instance in instances {
         let composed = crate::multiply_matrix(&base, &instance.columns());
         for indices in mesh.indices().as_chunks::<3>().0 {
@@ -824,6 +845,7 @@ fn strip_run_backdrop(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: us
         return;
     };
     let mut sub = ctx.subtarget(top, bottom);
+    ctx.fill_pending(&mut sub);
     for tri in batch.vertices().as_chunks::<3>().0 {
         if !tri_rows_overlap(
             [tri[0].position[1], tri[1].position[1], tri[2].position[1]],
@@ -1352,6 +1374,18 @@ impl Target<'_> {
             let scratch = &mut *self.scratch.get();
             (scratch.world.as_mut_ptr(), scratch.flat.as_mut_ptr())
         };
+        // Raster jobs fill their rows with a deferred clear
+        // color before drawing. Clear jobs paint their own
+        // rows and build jobs write scratch entries only, so
+        // both carry no pending color.
+        let pending_clear = match &job {
+            StripJob::Clear { .. } | StripJob::BuildWorld { .. } | StripJob::BuildFlat { .. } => {
+                None
+            }
+            #[cfg(feature = "mesh3d")]
+            StripJob::BuildIndexed { .. } => None,
+            _ => self.pending_clear,
+        };
         let mut ctx = StripCtx {
             pixels_base: self.pixels.as_mut_ptr(),
             depth_base: self.depth.as_mut_ptr(),
@@ -1366,6 +1400,7 @@ impl Target<'_> {
             mins: pool.result_ptrs().0,
             oks: pool.result_ptrs().1,
             track_depth_min: self.track_depth_min,
+            pending_clear,
             #[cfg(test)]
             lanes_override: self.lanes_override,
             #[cfg(test)]
@@ -1455,9 +1490,21 @@ impl Target<'_> {
             {
                 (4, 16)
             }
+            // Clear fill work is uniform across rows, so coarse
+            // chunks keep balance while fine splits pay per-chunk
+            // setup and atomic grabs. Measured at 800 by 520 and
+            // eight threads, 32-row chunks beat the fine split on
+            // both the clear alone and clear plus draw.
+            StripJob::Clear { .. } => (2, 32),
             _ => (8, 8),
         };
+        let consumes_pending = !matches!(job, StripJob::Clear { .. });
         self.run_ranges(job, run, self.height, chunks_per_thread, min_chunk);
+        if consumes_pending {
+            // The strips filled their rows with the deferred
+            // color before drawing, so it is fully applied.
+            self.pending_clear = None;
+        }
         let pool = self.pool.expect("run_strips requires a pool");
         let mut min_depth = f32::INFINITY;
         let mut all_ok = true;
