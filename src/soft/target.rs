@@ -544,28 +544,88 @@ fn strip_run_batch_z(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usi
     ctx.finish(id, top, bottom, &sub);
 }
 
+/// Replay one flat entry list over a strip, skipping entries
+/// whose rows the strip cannot touch. Shared by the retained
+/// stream and scratch runners so both visit entries in batch
+/// order with the same overlap test.
 #[cfg(feature = "std")]
-fn strip_run_flat_stream(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
-    let ctx = strip_ctx(ptr);
-    let StripJob::FlatStream { index } = ctx.job else {
-        return;
-    };
+fn strip_run_flat_entries(
+    ctx: &StripCtx<'_>,
+    plans: &[Option<super::FlatEntry>],
+    top: u32,
+    bottom: u32,
+    id: usize,
+) {
     let mut sub = ctx.subtarget(top, bottom);
-    // SAFETY: Same read-only cache contract as the subtarget
-    // cache field. Reading the plans through the context
-    // pointer (not through `sub`) keeps the slice independent
-    // of the mutable subtarget borrow below.
-    let cache: &Vec<super::PlanCache> = unsafe { &*(*ctx.cache).get() };
-    let plans: &[Option<super::FlatEntry>] = match &cache[index].kind {
-        super::CacheKind::Flat(plans) => plans,
-        super::CacheKind::World { .. } => &[],
-    };
     for entry in plans.iter().flatten() {
         if flat_entry_overlaps(entry, top, bottom, sub.height) {
             sub.draw_flat_entry_ref(entry);
         }
     }
     ctx.finish(id, top, bottom, &sub);
+}
+
+#[cfg(feature = "std")]
+fn strip_run_flat_stream(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
+    let ctx = strip_ctx(ptr);
+    let StripJob::FlatStream { index } = ctx.job else {
+        return;
+    };
+    // SAFETY: Same read-only cache contract as the subtarget
+    // cache field. Reading the plans through the context
+    // pointer (not through a subtarget) keeps the slice
+    // independent of the mutable subtarget borrow inside the
+    // shared runner.
+    let cache: &Vec<super::PlanCache> = unsafe { &*(*ctx.cache).get() };
+    let plans: &[Option<super::FlatEntry>] = match &cache[index].kind {
+        super::CacheKind::Flat(plans) => plans,
+        super::CacheKind::World { .. } => &[],
+    };
+    strip_run_flat_entries(ctx, plans, top, bottom, id);
+}
+
+/// Replay one world entry list over a strip through its row-band
+/// index. Shared by the retained stream and scratch runners. An
+/// empty band index (the builder fallback both callers store)
+/// scans every entry instead. Band lists preserve batch order,
+/// so per-pixel order matches serial replay either way.
+#[cfg(feature = "std")]
+fn strip_run_world_entries(
+    ctx: &StripCtx<'_>,
+    plans: &[Option<super::WorldEntry>],
+    bands: &[u32],
+    band_entries: &[u32],
+    top: u32,
+    bottom: u32,
+    id: usize,
+) {
+    if bands.is_empty() {
+        let mut sub = ctx.subtarget(top, bottom);
+        for entry in plans.iter().flatten() {
+            sub.draw_world_entry_ref(entry);
+        }
+        ctx.finish(id, top, bottom, &sub);
+        return;
+    }
+    // Visit only the bands this chunk overlaps, with the
+    // subtarget clamped to each band so an entry spanning two
+    // bands draws each row exactly once.
+    let first_band = (top / BAND_ROWS) as usize;
+    let last_band = (bottom.div_ceil(BAND_ROWS) as usize).min(bands.len() - 1);
+    for band in first_band..last_band {
+        let band_top = top.max(band as u32 * BAND_ROWS);
+        let band_bottom = bottom.min((band as u32 + 1) * BAND_ROWS);
+        if band_top >= band_bottom {
+            continue;
+        }
+        let mut sub = ctx.subtarget(band_top, band_bottom);
+        for &entry_index in &band_entries[bands[band] as usize..bands[band + 1] as usize] {
+            if let Some(entry) = &plans[entry_index as usize] {
+                sub.draw_world_entry_ref(entry);
+            }
+        }
+        ctx.finish(id, band_top, band_bottom, &sub);
+    }
 }
 
 #[cfg(feature = "std")]
@@ -593,35 +653,7 @@ fn strip_run_world_stream(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id
             } => (plans, bands, band_entries),
             super::CacheKind::Flat(_) => (&[], &[], &[]),
         };
-    if bands.is_empty() {
-        let mut sub = ctx.subtarget(top, bottom);
-        for entry in plans.iter().flatten() {
-            sub.draw_world_entry_ref(entry);
-        }
-        ctx.finish(id, top, bottom, &sub);
-        return;
-    }
-    // Visit only the bands this chunk overlaps, with the
-    // subtarget clamped to each band so an entry spanning two
-    // bands draws each row exactly once, as in the scratch
-    // runner. Band lists preserve batch order, so per-pixel
-    // order matches serial replay.
-    let first_band = (top / BAND_ROWS) as usize;
-    let last_band = (bottom.div_ceil(BAND_ROWS) as usize).min(bands.len() - 1);
-    for band in first_band..last_band {
-        let band_top = top.max(band as u32 * BAND_ROWS);
-        let band_bottom = bottom.min((band as u32 + 1) * BAND_ROWS);
-        if band_top >= band_bottom {
-            continue;
-        }
-        let mut sub = ctx.subtarget(band_top, band_bottom);
-        for &entry_index in &band_entries[bands[band] as usize..bands[band + 1] as usize] {
-            if let Some(entry) = &plans[entry_index as usize] {
-                sub.draw_world_entry_ref(entry);
-            }
-        }
-        ctx.finish(id, band_top, band_bottom, &sub);
-    }
+    strip_run_world_entries(ctx, plans, bands, band_entries, top, bottom, id);
 }
 
 #[cfg(feature = "std")]
@@ -796,45 +828,72 @@ fn world_entry_rows(entry: &super::WorldEntry, height: u32) -> Option<(u32, u32)
     }
 }
 
-/// Row-band index for one retained world stream, built once
-/// beside the plans. Entry order inside each band is batch
+/// Build the row-band index over `plans` into caller-owned
+/// buffers, so the scratch path reuses its vecs across draws
+/// and steady state allocates nothing. Returns false on
+/// capacity failure or an entry index past `u32`; the buffers
+/// then hold partial state and the caller owns the fallback
+/// policy (the retained wrapper stores empty bands and strip
+/// runners scan every entry, the scratch dispatch abandons
+/// the banded job). Entry order inside each band is batch
 /// order, so per-pixel blend and depth order matches serial
-/// replay. Empty on capacity failure, and the strip runner
-/// falls back to scanning every entry per chunk then.
+/// replay.
+///
+/// Counting uses a difference array: each entry adds one at
+/// its first band and subtracts one past its last, so a tall
+/// entry costs two updates in the counting pass instead of
+/// one visit per band spanned. The prefix transform turns
+/// the differences into band offsets in place; difference
+/// arithmetic wraps modulo 2^32, which is exact for every
+/// count that fits the u32 offsets this index stores. The
+/// fill pass still visits every band an entry spans to write
+/// its index there in batch order.
 #[cfg(feature = "std")]
-fn build_world_bands(plans: &[Option<super::WorldEntry>], height: u32) -> (Vec<u32>, Vec<u32>) {
-    if height == 0 {
-        return (Vec::new(), Vec::new());
-    }
+fn build_world_bands_into(
+    plans: &[Option<super::WorldEntry>],
+    height: u32,
+    bands: &mut Vec<u32>,
+    band_entries: &mut Vec<u32>,
+    cursors: &mut Vec<u32>,
+) -> bool {
     let bands_count = height.div_ceil(BAND_ROWS) as usize;
-    let mut bands = Vec::new();
-    if reserve_exact(&mut bands, bands_count + 1).is_err() {
-        return (Vec::new(), Vec::new());
+    bands.clear();
+    if reserve_exact(bands, bands_count + 1).is_err() {
+        return false;
     }
     bands.resize(bands_count + 1, 0);
+    if bands_count == 0 {
+        band_entries.clear();
+        cursors.clear();
+        return true;
+    }
     for entry in plans.iter().flatten() {
         if let Some((y0, y1)) = world_entry_rows(entry, height)
             && y1 > y0
         {
             let first = (y0 / BAND_ROWS) as usize;
             let last = ((y1 - 1) / BAND_ROWS) as usize;
-            for band in first..=last {
-                bands[band + 1] += 1;
-            }
+            bands[first] = bands[first].wrapping_add(1);
+            bands[last + 1] = bands[last + 1].wrapping_sub(1);
         }
     }
-    for i in 1..=bands_count {
-        bands[i] += bands[i - 1];
+    let mut count = 0u32;
+    let mut offset = 0u32;
+    for slot in bands.iter_mut().take(bands_count) {
+        count = count.wrapping_add(*slot);
+        *slot = offset;
+        offset = offset.wrapping_add(count);
     }
-    let total = bands[bands_count] as usize;
-    let mut band_entries = Vec::new();
-    if reserve_exact(&mut band_entries, total).is_err() {
-        return (Vec::new(), Vec::new());
+    bands[bands_count] = offset;
+    let total = offset as usize;
+    band_entries.clear();
+    if reserve_exact(band_entries, total).is_err() {
+        return false;
     }
     band_entries.resize(total, 0);
-    let mut cursors = Vec::new();
-    if reserve_exact(&mut cursors, bands_count).is_err() {
-        return (Vec::new(), Vec::new());
+    cursors.clear();
+    if reserve_exact(cursors, bands_count).is_err() {
+        return false;
     }
     cursors.extend_from_slice(&bands[..bands_count]);
     for (index, entry) in plans.iter().enumerate() {
@@ -848,7 +907,7 @@ fn build_world_bands(plans: &[Option<super::WorldEntry>], height: u32) -> (Vec<u
             continue;
         }
         let Ok(index_u32) = u32::try_from(index) else {
-            return (Vec::new(), Vec::new());
+            return false;
         };
         let first = (y0 / BAND_ROWS) as usize;
         let last = ((y1 - 1) / BAND_ROWS) as usize;
@@ -857,7 +916,26 @@ fn build_world_bands(plans: &[Option<super::WorldEntry>], height: u32) -> (Vec<u
             *cursor += 1;
         }
     }
-    (bands, band_entries)
+    true
+}
+
+/// Row-band index for one retained world stream, built once
+/// beside the plans into fresh buffers. Empty on any builder
+/// failure, and the strip runner falls back to scanning every
+/// entry per chunk then.
+#[cfg(feature = "std")]
+fn build_world_bands(plans: &[Option<super::WorldEntry>], height: u32) -> (Vec<u32>, Vec<u32>) {
+    if height == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut bands = Vec::new();
+    let mut band_entries = Vec::new();
+    let mut cursors = Vec::new();
+    if build_world_bands_into(plans, height, &mut bands, &mut band_entries, &mut cursors) {
+        (bands, band_entries)
+    } else {
+        (Vec::new(), Vec::new())
+    }
 }
 
 #[cfg(feature = "std")]
@@ -961,35 +1039,8 @@ fn strip_run_scratch_world(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, i
         return;
     }
     let entries = ctx.scratch_world();
-    let (offsets, band_entries) = ctx.scratch_world_bands();
-    if offsets.is_empty() {
-        let mut sub = ctx.subtarget(top, bottom);
-        for entry in entries.iter().flatten() {
-            sub.draw_world_entry_ref(entry);
-        }
-        ctx.finish(id, top, bottom, &sub);
-        return;
-    }
-    // Visit only the bands this chunk overlaps, with the
-    // subtarget clamped to each band so an entry spanning two
-    // bands draws each row exactly once. Band lists preserve
-    // batch order, so per-pixel order matches serial.
-    let first_band = (top / BAND_ROWS) as usize;
-    let last_band = (bottom.div_ceil(BAND_ROWS) as usize).min(offsets.len() - 1);
-    for band in first_band..last_band {
-        let band_top = top.max(band as u32 * BAND_ROWS);
-        let band_bottom = bottom.min((band as u32 + 1) * BAND_ROWS);
-        if band_top >= band_bottom {
-            continue;
-        }
-        let mut sub = ctx.subtarget(band_top, band_bottom);
-        for &index in &band_entries[offsets[band] as usize..offsets[band + 1] as usize] {
-            if let Some(entry) = &entries[index as usize] {
-                sub.draw_world_entry_ref(entry);
-            }
-        }
-        ctx.finish(id, band_top, band_bottom, &sub);
-    }
+    let (bands, band_entries) = ctx.scratch_world_bands();
+    strip_run_world_entries(ctx, entries, bands, band_entries, top, bottom, id);
 }
 
 #[cfg(feature = "std")]
@@ -998,13 +1049,7 @@ fn strip_run_scratch_flat(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id
     if !matches!(ctx.job, StripJob::ScratchFlat) {
         return;
     }
-    let mut sub = ctx.subtarget(top, bottom);
-    for entry in ctx.scratch_flat().iter().flatten() {
-        if flat_entry_overlaps(entry, top, bottom, sub.height) {
-            sub.draw_flat_entry_ref(entry);
-        }
-    }
-    ctx.finish(id, top, bottom, &sub);
+    strip_run_flat_entries(ctx, ctx.scratch_flat(), top, bottom, id);
 }
 
 impl Target<'_> {
@@ -1331,7 +1376,6 @@ impl Target<'_> {
     #[cfg(feature = "std")]
     fn band_scratch_world(&mut self) -> bool {
         let height = self.height;
-        let bands = height.div_ceil(BAND_ROWS) as usize;
         // SAFETY: Only the calling thread touches the scratch
         // here; no strip job runs while it buckets.
         let scratch = unsafe { &mut *self.scratch.get() };
@@ -1349,56 +1393,13 @@ impl Target<'_> {
                 _ => {}
             }
         }
-        scratch.world_bands.clear();
-        scratch.world_bands.resize(bands + 1, 0);
-        for entry in scratch.world.iter().flatten() {
-            if let Some((y0, y1)) = world_entry_rows(entry, height)
-                && y1 > y0
-            {
-                let first = (y0 / BAND_ROWS) as usize;
-                let last = ((y1 - 1) / BAND_ROWS) as usize;
-                for band in first..=last {
-                    scratch.world_bands[band + 1] += 1;
-                }
-            }
-        }
-        for i in 1..=bands {
-            scratch.world_bands[i] += scratch.world_bands[i - 1];
-        }
-        let total = scratch.world_bands[bands] as usize;
-        if reserve_exact(&mut scratch.world_band_entries, total).is_err()
-            || reserve_exact(&mut scratch.band_cursors, bands).is_err()
-        {
-            return false;
-        }
-        scratch.world_band_entries.clear();
-        scratch.world_band_entries.resize(total, 0);
-        scratch.band_cursors.clear();
-        scratch
-            .band_cursors
-            .extend_from_slice(&scratch.world_bands[..bands]);
-        for (index, entry) in scratch.world.iter().enumerate() {
-            let Some(entry) = entry else {
-                continue;
-            };
-            let Some((y0, y1)) = world_entry_rows(entry, height) else {
-                continue;
-            };
-            if y1 <= y0 {
-                continue;
-            }
-            let Ok(index_u32) = u32::try_from(index) else {
-                return false;
-            };
-            let first = (y0 / BAND_ROWS) as usize;
-            let last = ((y1 - 1) / BAND_ROWS) as usize;
-            for band in first..=last {
-                let cursor = &mut scratch.band_cursors[band];
-                scratch.world_band_entries[*cursor as usize] = index_u32;
-                *cursor += 1;
-            }
-        }
-        true
+        build_world_bands_into(
+            &scratch.world,
+            height,
+            &mut scratch.world_bands,
+            &mut scratch.world_band_entries,
+            &mut scratch.band_cursors,
+        )
     }
 
     /// Project and plan one dynamic world batch into the scratch
@@ -4445,4 +4446,76 @@ fn project_raw_matrix(
         colors,
         depth,
     })
+}
+
+#[cfg(all(test, feature = "std"))]
+mod band_tests {
+    use super::*;
+
+    fn scalar(y0: f64, y1: f64) -> Option<crate::soft::WorldEntry> {
+        Some(crate::soft::WorldEntry::Scalar(crate::soft::WorldTriRaw {
+            screen: [[0., y0], [0., y1], [0., y0]],
+            inv_w: [1.; 3],
+            depth: [0.; 3],
+            colors: [[0.; 4]; 3],
+        }))
+    }
+
+    #[test]
+    fn bands_count_by_difference_and_keep_batch_order() {
+        // Height 64 is four 16-row bands. Entry 1 spans them
+        // all after clamping, entry 3 crosses one boundary,
+        // the rest sit in one band or draw no rows.
+        let plans = [
+            None,
+            scalar(-10., 70.),
+            scalar(16., 32.),
+            scalar(15., 17.),
+            scalar(10., 10.),
+            scalar(100., 120.),
+            scalar(-50., -10.),
+            scalar(48., 49.),
+        ];
+        let mut bands = alloc::vec![9, 9];
+        let mut entries = alloc::vec![9];
+        let mut cursors = alloc::vec![9, 9, 9];
+        assert!(build_world_bands_into(
+            &plans,
+            64,
+            &mut bands,
+            &mut entries,
+            &mut cursors
+        ));
+        assert_eq!(bands, [0, 2, 5, 6, 8]);
+        assert_eq!(entries, [1, 3, 1, 2, 3, 1, 1, 7]);
+        // Rebuilding into the same buffers replaces the index
+        // and keeps the capacity the scratch path reuses.
+        let (bands_cap, entries_cap) = (bands.capacity(), entries.capacity());
+        assert!(build_world_bands_into(
+            &plans,
+            64,
+            &mut bands,
+            &mut entries,
+            &mut cursors
+        ));
+        assert_eq!(bands, [0, 2, 5, 6, 8]);
+        assert_eq!(entries, [1, 3, 1, 2, 3, 1, 1, 7]);
+        assert!(bands.capacity() >= bands_cap);
+        assert!(entries.capacity() >= entries_cap);
+        // The retained wrapper agrees, and height zero keeps
+        // its historical empty index.
+        let (wrap_bands, wrap_entries) = build_world_bands(&plans, 64);
+        assert_eq!(wrap_bands, bands);
+        assert_eq!(wrap_entries, entries);
+        assert_eq!(build_world_bands(&plans, 0), (Vec::new(), Vec::new()));
+        assert!(build_world_bands_into(
+            &plans,
+            0,
+            &mut bands,
+            &mut entries,
+            &mut cursors
+        ));
+        assert_eq!(bands, [0]);
+        assert!(entries.is_empty());
+    }
 }
