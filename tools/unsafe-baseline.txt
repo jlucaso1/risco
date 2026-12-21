@@ -1,6 +1,6 @@
 # file blocks decls
 src/lib.rs 2 1
-src/offscreen.rs 2 0
+src/offscreen.rs 4 0
 src/platform/vulkan/device.rs 6 2
 src/platform/vulkan/evidence.rs 4 0
 src/platform/vulkan/frame.rs 31 1
