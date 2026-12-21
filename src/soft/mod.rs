@@ -143,6 +143,16 @@ pub(crate) struct ScratchPlans {
     pub(crate) world_bands: Vec<u32>,
     pub(crate) world_band_entries: Vec<u32>,
     pub(crate) band_cursors: Vec<u32>,
+    /// Simulated loop steps of one dynamic batch for the BatchZ
+    /// strip job: the triangle index each step starts at, in
+    /// order. A step advances to the next step's index (or the
+    /// triangle count past the last), which reproduces the
+    /// serial loop's rect-pair consumption exactly, so strips
+    /// skip steps outside their rows without re-running the
+    /// rect geometry per chunk. Empty when the simulation was
+    /// unavailable; the strip runner then scans every triangle.
+    /// Capacity persists across draws.
+    pub(crate) batch_steps: Vec<u32>,
     /// Simulated turn-time depth scratch for the band pass:
     /// one scalar rect at a time, or one full frame when the
     /// localized evaluation switches to the full simulation.

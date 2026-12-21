@@ -4,8 +4,8 @@
 #[cfg(all(not(feature = "std"), not(test)))]
 use crate::float::Float as _;
 use crate::offscreen::{
-    Node, Span, Target, clamp_ceil_u32, clamp_floor_u32, covered_weights, ordered_nodes,
-    rect_span_z, src_from_weights, weights_at,
+    Node, Span, Target, batch_z_steps, clamp_ceil_u32, clamp_floor_u32, covered_weights,
+    ordered_nodes, rect_span_z, src_from_weights, tri_rows_overlap, weights_at,
 };
 use crate::{Batch, DrawResult, Error, Vertex, reserve_exact};
 
@@ -494,6 +494,11 @@ impl StripCtx<'_> {
         unsafe { &(*(*self.scratch).get()).flat }
     }
 
+    fn scratch_batch_steps(&self) -> &[u32] {
+        // SAFETY: Same contract as `scratch_world`.
+        unsafe { &(*(*self.scratch).get()).batch_steps }
+    }
+
     fn scratch_world_ptr(&self) -> *mut Option<super::WorldEntry> {
         // The publishing thread obtained this base pointer from
         // exclusive access before dispatch. Workers only offset
@@ -535,34 +540,6 @@ fn strip_ctx(ptr: *mut core::ffi::c_void) -> &'static StripCtx<'static> {
     unsafe { &*ptr.cast::<StripCtx<'static>>() }
 }
 
-/// Conservative row-overlap test for a flat or backdrop
-/// triangle from its screen-space vertex Y values. Runners
-/// that visit every entry per chunk skip the triangles a chunk
-/// cannot touch instead of paying their full setup per visit.
-/// Non-finite coordinates never skip: the draw paths own the
-/// exact handling of those.
-#[cfg(feature = "std")]
-fn tri_rows_overlap(ys: [f32; 3], top: u32, bottom: u32, height: u32) -> bool {
-    if !ys.iter().all(|y| y.is_finite()) {
-        return true;
-    }
-    let lo = clamp_floor_u32(
-        ys.iter()
-            .copied()
-            .map(f64::from)
-            .fold(f64::INFINITY, f64::min),
-        height,
-    );
-    let hi = clamp_ceil_u32(
-        ys.iter()
-            .copied()
-            .map(f64::from)
-            .fold(f64::NEG_INFINITY, f64::max),
-        height,
-    );
-    lo < bottom && hi > top
-}
-
 #[cfg(feature = "std")]
 fn flat_entry_overlaps(entry: &super::FlatEntry, top: u32, bottom: u32, height: u32) -> bool {
     match entry {
@@ -601,10 +578,17 @@ fn strip_run_batch_z(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usi
         return;
     };
     let mut sub = ctx.subtarget(top, bottom);
+    let steps = ctx.scratch_batch_steps();
     if ignore_z {
-        sub.draw_batch_z_loop::<true>(batch);
-    } else {
+        if steps.is_empty() {
+            sub.draw_batch_z_loop::<true>(batch);
+        } else {
+            sub.draw_batch_z_steps::<true>(batch, steps);
+        }
+    } else if steps.is_empty() {
         sub.draw_batch_z_loop::<false>(batch);
+    } else {
+        sub.draw_batch_z_steps::<false>(batch, steps);
     }
     ctx.finish(id, top, bottom, &sub);
 }
@@ -1329,8 +1313,13 @@ impl Target<'_> {
     #[cfg(feature = "std")]
     fn run_strips(&mut self, job: StripJob<'_>, run: super::pool::StripRun) {
         let threads = self.pool.expect("run_strips requires a pool").threads();
-        // BatchZ span jobs re-scan every entry per chunk, so
-        // they want fewer, larger chunks. The retained stream,
+        // BatchZ span jobs visit the simulated loop steps per
+        // chunk and skip the ones outside their rows, so the
+        // per-chunk scan is a row test per step instead of the
+        // full rect geometry; the coarsest split then wins by
+        // duplicating the least triangle setup at chunk edges,
+        // with the sixteen row minimum keeping balance on short
+        // targets. The retained stream,
         // flat scratch and backdrop runners also visit every
         // entry per chunk. At the eight row minimum they rescan
         // the whole entry list once per chunk, which for long
@@ -1358,7 +1347,7 @@ impl Target<'_> {
             _ => 0,
         };
         let (chunks_per_thread, min_chunk) = match &job {
-            StripJob::BatchZ { .. } => (2, 16),
+            StripJob::BatchZ { .. } => (1, 16),
             StripJob::FlatStream { .. }
             | StripJob::WorldStream { .. }
             | StripJob::ScratchFlat
@@ -1437,6 +1426,11 @@ impl Target<'_> {
             self.run_strips(StripJob::ScratchFlat, strip_run_scratch_flat);
             return true;
         }
+        // Simulate the serial loop's rect-pair consumption once
+        // here, so strips skip steps outside their rows instead
+        // of re-running the rect geometry per chunk. On capacity
+        // failure the steps stay empty and strips scan as before.
+        let _ = self.build_batch_steps::<IGNORE_Z>(batch);
         self.run_strips(
             StripJob::BatchZ {
                 batch,
@@ -1445,6 +1439,17 @@ impl Target<'_> {
             strip_run_batch_z,
         );
         true
+    }
+
+    /// Simulate one dynamic batch's loop steps into the scratch
+    /// for the BatchZ strip job. Runs on the calling thread
+    /// before dispatch; capacity persists across draws.
+    #[cfg(feature = "std")]
+    fn build_batch_steps<const IGNORE_Z: bool>(&mut self, batch: &Batch) -> bool {
+        // SAFETY: Only the calling thread touches the scratch
+        // here; no strip job runs while it builds.
+        let scratch = unsafe { &mut *self.scratch.get() };
+        batch_z_steps::<IGNORE_Z>(batch, self.width, self.height, &mut scratch.batch_steps)
     }
 
     #[cfg(feature = "std")]

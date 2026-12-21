@@ -89,6 +89,7 @@ impl Offscreen {
                 world_bands: Vec::new(),
                 world_band_entries: Vec::new(),
                 band_cursors: Vec::new(),
+                batch_steps: Vec::new(),
                 sim_depth: Vec::new(),
             }),
             #[cfg(all(feature = "soft", feature = "std"))]
@@ -540,6 +541,7 @@ impl<'a> SurfaceMut<'a> {
                 world_bands: Vec::new(),
                 world_band_entries: Vec::new(),
                 band_cursors: Vec::new(),
+                batch_steps: Vec::new(),
                 sim_depth: Vec::new(),
             }),
             #[cfg(all(feature = "soft", feature = "std"))]
@@ -748,58 +750,7 @@ impl Target<'_> {
         let triangles = batch.vertices().as_chunks::<3>().0;
         let mut index = 0;
         while index + 1 < triangles.len() {
-            let mut consumed = false;
-            if let Some((x_start, x_end, y_start, y_end, color, solid)) = rect_span_z::<IGNORE_Z>(
-                &triangles[index],
-                &triangles[index + 1],
-                self.width,
-                self.height,
-            ) {
-                if x_start < x_end && y_start < y_end {
-                    if solid {
-                        match color[3] {
-                            255 => {
-                                self.fill_stored_span(
-                                    x_start as usize,
-                                    x_end as usize,
-                                    y_start as usize,
-                                    y_end as usize,
-                                    color,
-                                );
-                            }
-                            0 => {}
-                            _alpha => {
-                                for row in y_start.max(self.strip_top)..y_end.min(self.strip_bottom)
-                                {
-                                    let start = (row - self.y_offset) as usize * self.stride
-                                        + x_start as usize * 4;
-                                    let end = start + (x_end - x_start) as usize * 4;
-                                    for pixel in self.pixels[start..end].as_chunks_mut::<4>().0 {
-                                        blend_over_stored(pixel, color);
-                                    }
-                                }
-                            }
-                        }
-                        consumed = true;
-                    } else if let Some(gradient) = rect_gradient_span_z(
-                        &triangles[index],
-                        &triangles[index + 1],
-                        self.width,
-                        self.height,
-                        IGNORE_Z,
-                    ) {
-                        self.fill_gradient_rect_span(
-                            gradient,
-                            &triangles[index],
-                            &triangles[index + 1],
-                        );
-                        consumed = true;
-                    }
-                } else {
-                    consumed = true;
-                }
-            }
-            if consumed {
+            if self.rect_pair_step::<IGNORE_Z>(&triangles[index], &triangles[index + 1]) {
                 index += 2;
             } else {
                 self.draw_triangle_z::<IGNORE_Z>(&triangles[index]);
@@ -808,6 +759,114 @@ impl Target<'_> {
         }
         if index < triangles.len() {
             self.draw_triangle_z::<IGNORE_Z>(&triangles[index]);
+        }
+    }
+
+    /// Rect-pair fill for one loop step over `first` and `second`.
+    /// Returns true when the pair was consumed as a rect (the
+    /// caller advances two triangles), matching the consumption
+    /// decision [`batch_z_steps`] simulates: an empty rect span, a
+    /// solid rect, or a gradient rect consumes; anything else
+    /// leaves both triangles to the single-triangle path.
+    #[inline(always)]
+    fn rect_pair_step<const IGNORE_Z: bool>(
+        &mut self,
+        first: &[Vertex; 3],
+        second: &[Vertex; 3],
+    ) -> bool {
+        let Some((x_start, x_end, y_start, y_end, color, solid)) =
+            rect_span_z::<IGNORE_Z>(first, second, self.width, self.height)
+        else {
+            return false;
+        };
+        if x_start >= x_end || y_start >= y_end {
+            return true;
+        }
+        if solid {
+            match color[3] {
+                255 => {
+                    self.fill_stored_span(
+                        x_start as usize,
+                        x_end as usize,
+                        y_start as usize,
+                        y_end as usize,
+                        color,
+                    );
+                }
+                0 => {}
+                _alpha => {
+                    for row in y_start.max(self.strip_top)..y_end.min(self.strip_bottom) {
+                        let start =
+                            (row - self.y_offset) as usize * self.stride + x_start as usize * 4;
+                        let end = start + (x_end - x_start) as usize * 4;
+                        for pixel in self.pixels[start..end].as_chunks_mut::<4>().0 {
+                            blend_over_stored(pixel, color);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        if let Some(gradient) =
+            rect_gradient_span_z(first, second, self.width, self.height, IGNORE_Z)
+        {
+            self.fill_gradient_rect_span(gradient, first, second);
+            return true;
+        }
+        false
+    }
+
+    /// Strip replay of [`Self::draw_batch_z_loop`] over the
+    /// simulated steps from [`batch_z_steps`]. A step advances to
+    /// the next step's index, so the rect-pair consumption matches
+    /// the serial loop exactly for every strip split. Steps whose
+    /// triangles cannot touch this strip's rows are skipped
+    /// without the rect geometry or triangle setup the serial
+    /// loop pays per chunk visit.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pub(crate) fn draw_batch_z_steps<const IGNORE_Z: bool>(
+        &mut self,
+        batch: &Batch,
+        steps: &[u32],
+    ) {
+        let triangles = batch.vertices().as_chunks::<3>().0;
+        for (step, &head) in steps.iter().enumerate() {
+            let index = head as usize;
+            let Some(first) = triangles.get(index) else {
+                continue;
+            };
+            let next = steps
+                .get(step + 1)
+                .copied()
+                .map_or(triangles.len(), |n| n as usize);
+            let second = if next == index + 2 {
+                triangles.get(index + 1)
+            } else {
+                None
+            };
+            let overlaps = |tri: &[Vertex; 3]| {
+                tri_rows_overlap(
+                    [tri[0].position[1], tri[1].position[1], tri[2].position[1]],
+                    self.strip_top,
+                    self.strip_bottom,
+                    self.height,
+                )
+            };
+            if !overlaps(first) && !second.is_some_and(overlaps) {
+                continue;
+            }
+            match second {
+                Some(second) => {
+                    // The simulation consumed this pair, so the
+                    // step must consume here too. The single-draw
+                    // fallback only fires if a future edit breaks
+                    // that agreement.
+                    if !self.rect_pair_step::<IGNORE_Z>(first, second) {
+                        self.draw_triangle_z::<IGNORE_Z>(first);
+                    }
+                }
+                None => self.draw_triangle_z::<IGNORE_Z>(first),
+            }
         }
     }
 
@@ -2486,6 +2545,34 @@ fn rect_corners(
     Some((left, right, top, bottom, classified))
 }
 
+/// Conservative row-overlap test for a flat or backdrop
+/// triangle from its screen-space vertex Y values. Runners
+/// that visit every entry per chunk skip the triangles a chunk
+/// cannot touch instead of paying their full setup per visit.
+/// Non-finite coordinates never skip: the draw paths own the
+/// exact handling of those.
+#[cfg(all(feature = "soft", feature = "std"))]
+pub(crate) fn tri_rows_overlap(ys: [f32; 3], top: u32, bottom: u32, height: u32) -> bool {
+    if !ys.iter().all(|y| y.is_finite()) {
+        return true;
+    }
+    let lo = clamp_floor_u32(
+        ys.iter()
+            .copied()
+            .map(f64::from)
+            .fold(f64::INFINITY, f64::min),
+        height,
+    );
+    let hi = clamp_ceil_u32(
+        ys.iter()
+            .copied()
+            .map(f64::from)
+            .fold(f64::NEG_INFINITY, f64::max),
+        height,
+    );
+    lo < bottom && hi > top
+}
+
 /// The solid span of a rect pair. An empty span keeps the first
 /// corner color, matching the culled-pair return the geometry
 /// checks produced before the color scan.
@@ -2597,6 +2684,68 @@ fn rect_gradient_span_z(
     } else {
         None
     }
+}
+
+/// Whether one `draw_batch_z_loop` step over `first` and `second`
+/// consumes both triangles as a rect pair, without filling
+/// anything. Mirrors the decision in `Target::rect_pair_step`:
+/// an empty rect span, a solid rect, or a gradient rect consumes.
+#[cfg(all(feature = "soft", feature = "std"))]
+#[inline]
+fn rect_pair_consumed<const IGNORE_Z: bool>(
+    first: &[Vertex; 3],
+    second: &[Vertex; 3],
+    width: u32,
+    height: u32,
+) -> bool {
+    let Some((x_start, x_end, y_start, y_end, _color, solid)) =
+        rect_span_z::<IGNORE_Z>(first, second, width, height)
+    else {
+        return false;
+    };
+    if x_start >= x_end || y_start >= y_end || solid {
+        return true;
+    }
+    rect_gradient_span_z(first, second, width, height, IGNORE_Z).is_some()
+}
+
+/// Simulate the `draw_batch_z_loop` consumption of one batch into
+/// `steps`: the triangle index each step starts at, in order.
+/// The final odd triangle, when the loop draws it singly after
+/// the pair loop, is its own step. Returns false on capacity
+/// failure and leaves `steps` cleared, so the caller falls back
+/// to the scanning loop. Capacity persists in the caller's
+/// buffer across draws.
+#[cfg(all(feature = "soft", feature = "std"))]
+pub(crate) fn batch_z_steps<const IGNORE_Z: bool>(
+    batch: &Batch,
+    width: u32,
+    height: u32,
+    steps: &mut Vec<u32>,
+) -> bool {
+    let triangles = batch.vertices().as_chunks::<3>().0;
+    steps.clear();
+    if crate::reserve_exact(steps, triangles.len()).is_err() {
+        return false;
+    }
+    let mut index = 0;
+    while index + 1 < triangles.len() {
+        steps.push(index as u32);
+        index += if rect_pair_consumed::<IGNORE_Z>(
+            &triangles[index],
+            &triangles[index + 1],
+            width,
+            height,
+        ) {
+            2
+        } else {
+            1
+        };
+    }
+    if index < triangles.len() {
+        steps.push(index as u32);
+    }
+    true
 }
 
 /// The shared color when every vertex has the same fully opaque color
