@@ -121,7 +121,7 @@ required-features = ["vector"]
 [[example]]
 name = "soft-bench"
 path = "bench/soft.rs"
-required-features = ["soft", "mesh3d", "std"]
+required-features = ["soft", "mesh3d", "std", "textures"]
 
 [[example]]
 name = "sunward-soft-bench"

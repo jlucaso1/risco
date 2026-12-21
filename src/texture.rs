@@ -349,10 +349,21 @@ mod tests {
     }
 
     #[test]
-    fn offscreen_rejects_gpu_textures_before_clear() -> DrawResult {
+    fn offscreen_rejects_unknown_textures_before_clear() -> DrawResult {
+        // A handle no soft target issued is invalid there, and the
+        // scalar target rejects the layer outright. Either way the
+        // composition clear never lands.
+        #[cfg(feature = "soft")]
+        let want = Error::InvalidTexture;
+        #[cfg(not(feature = "soft"))]
+        let want = Error::UnsupportedLayer;
         let mut target = crate::Offscreen::new(2, 2)?;
         let mut batch = TexturedBatch::default();
-        batch.draw_image(texture(0), Rect::new(0., 0., 2., 2.), [255; 4])?;
+        batch.draw_image(
+            Texture::new(u64::MAX, 0, 0),
+            Rect::new(0., 0., 2., 2.),
+            [255; 4],
+        )?;
         for layer in [
             crate::Layer::TexturedFlat(&batch),
             crate::Layer::TexturedWorld(&batch),
@@ -362,10 +373,7 @@ mod tests {
                 camera: crate::Camera::default(),
                 layers: [layer],
             };
-            assert_eq!(
-                target.draw_composition(&scene),
-                Err(Error::UnsupportedLayer)
-            );
+            assert_eq!(target.draw_composition(&scene), Err(want));
             assert_eq!(target.pixels(), &[0; 16]);
         }
         #[cfg(feature = "mesh3d")]
@@ -376,12 +384,508 @@ mod tests {
                 camera: crate::Camera::default(),
                 layers: [crate::Layer::TexturedWorldView(&batch, &view)],
             };
-            assert_eq!(
-                target.draw_composition(&scene),
-                Err(Error::UnsupportedLayer)
-            );
+            assert_eq!(target.draw_composition(&scene), Err(want));
             assert_eq!(target.pixels(), &[0; 16]);
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "soft")]
+    fn soft_quad_image() -> crate::Image {
+        crate::Image::new(
+            2,
+            2,
+            &[
+                255, 0, 0, 255, //
+                0, 255, 0, 255, //
+                0, 0, 255, 255, //
+                255, 255, 255, 255,
+            ],
+        )
+        .unwrap()
+    }
+
+    #[cfg(feature = "soft")]
+    fn assert_close1(got: crate::Color, want: crate::Color) {
+        for channel in 0..4 {
+            assert!(
+                got[channel].abs_diff(want[channel]) <= 1,
+                "got {got:?}, want within one step of {want:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_draws_image_texels_exactly_at_texel_centers() -> DrawResult {
+        let image = soft_quad_image();
+        let mut target = crate::Offscreen::new(2, 2)?;
+        let texture = target.create_texture(&image)?;
+        let mut batch = TexturedBatch::default();
+        batch.draw_image(texture, Rect::new(0., 0., 2., 2.), [255; 4])?;
+        for _ in 0..3 {
+            target.draw_composition(&crate::Composition {
+                clear: [9, 16, 33, 255],
+                camera: crate::Camera::default(),
+                layers: [crate::Layer::TexturedFlat(&batch)],
+            })?;
+            // Opaque texels at pixel centers sample exactly, on
+            // every repeat.
+            assert_eq!(target.pixel(0, 0), Some([255, 0, 0, 255]));
+            assert_eq!(target.pixel(1, 0), Some([0, 255, 0, 255]));
+            assert_eq!(target.pixel(0, 1), Some([0, 0, 255, 255]));
+            assert_eq!(target.pixel(1, 1), Some([255, 255, 255, 255]));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_bilinear_matches_clamp_to_edge_between_centers() -> DrawResult {
+        // Black to white over four pixels. Vulkan linear filtering
+        // with clamp to edge puts texel centers at u 0.25 and 0.75,
+        // so the outer pixels clamp to the edge texels and the inner
+        // pixels land a quarter and three quarters along.
+        let image = crate::Image::new(2, 1, &[0, 0, 0, 255, 255, 255, 255, 255])?;
+        let mut target = crate::Offscreen::new(4, 1)?;
+        let texture = target.create_texture(&image)?;
+        let mut batch = TexturedBatch::default();
+        batch.draw_image(texture, Rect::new(0., 0., 4., 1.), [255; 4])?;
+        target.draw_composition(&crate::Composition {
+            clear: [9, 16, 33, 255],
+            camera: crate::Camera::default(),
+            layers: [crate::Layer::TexturedFlat(&batch)],
+        })?;
+        assert_eq!(target.pixel(0, 0), Some([0, 0, 0, 255]));
+        assert_close1(target.pixel(1, 0).unwrap(), [64, 64, 64, 255]);
+        assert_close1(target.pixel(2, 0).unwrap(), [191, 191, 191, 255]);
+        assert_eq!(target.pixel(3, 0), Some([255, 255, 255, 255]));
+        Ok(())
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_atlas_subrect_samples_only_its_texels() -> DrawResult {
+        let image = crate::Image::new(
+            4,
+            1,
+            &[
+                255, 0, 0, 255, //
+                0, 255, 0, 255, //
+                0, 0, 255, 255, //
+                255, 255, 0, 255,
+            ],
+        )?;
+        let mut target = crate::Offscreen::new(2, 1)?;
+        let texture = target.create_texture(&image)?;
+        let mut batch = TexturedBatch::default();
+        batch.draw_image_region(
+            texture,
+            Rect::new(0., 0., 2., 1.),
+            [0.5, 0., 1., 1.],
+            [255; 4],
+        )?;
+        target.draw_composition(&crate::Composition {
+            clear: [9, 16, 33, 255],
+            camera: crate::Camera::default(),
+            layers: [crate::Layer::TexturedFlat(&batch)],
+        })?;
+        assert_eq!(target.pixel(0, 0), Some([0, 0, 255, 255]));
+        assert_eq!(target.pixel(1, 0), Some([255, 255, 0, 255]));
+        Ok(())
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_uv_outside_unit_range_clamps_to_the_edge() -> DrawResult {
+        let image = crate::Image::new(2, 1, &[0, 0, 0, 255, 255, 255, 255, 255])?;
+        let mut target = crate::Offscreen::new(4, 1)?;
+        let texture = target.create_texture(&image)?;
+        let mut batch = TexturedBatch::default();
+        batch.draw_image_region(
+            texture,
+            Rect::new(0., 0., 4., 1.),
+            [-0.5, 0., 1.5, 1.],
+            [255; 4],
+        )?;
+        target.draw_composition(&crate::Composition {
+            clear: [9, 16, 33, 255],
+            camera: crate::Camera::default(),
+            layers: [crate::Layer::TexturedFlat(&batch)],
+        })?;
+        // u centers are -0.25, 0.25, 0.75, 1.25. The outer two clamp
+        // to the edge texels. The inner two sit on texel centers.
+        assert_eq!(target.pixel(0, 0), Some([0, 0, 0, 255]));
+        assert_eq!(target.pixel(1, 0), Some([0, 0, 0, 255]));
+        assert_eq!(target.pixel(2, 0), Some([255, 255, 255, 255]));
+        assert_eq!(target.pixel(3, 0), Some([255, 255, 255, 255]));
+        Ok(())
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_one_by_one_texture_and_translucent_tint_blend_once() -> DrawResult {
+        let image = crate::Image::new(1, 1, &[200, 100, 50, 128])?;
+        let mut target = crate::Offscreen::new(4, 4)?;
+        let texture = target.create_texture(&image)?;
+        let mut batch = TexturedBatch::default();
+        batch.draw_image(texture, Rect::new(0., 0., 4., 4.), [255; 4])?;
+        target.draw_composition(&crate::Composition {
+            clear: [0, 0, 0, 255],
+            camera: crate::Camera::default(),
+            layers: [crate::Layer::TexturedFlat(&batch)],
+        })?;
+        // One source-over blend per pixel, diagonal included: the
+        // quad's shared edge must not blend twice.
+        for y in 0..4 {
+            for x in 0..4 {
+                assert_close1(target.pixel(x, y).unwrap(), [100, 50, 25, 255]);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_nonfinite_uv_draws_nothing() -> DrawResult {
+        let image = soft_quad_image();
+        let mut target = crate::Offscreen::new(2, 2)?;
+        let texture = target.create_texture(&image)?;
+        let vertex = |position, uv| TexturedVertex::new(position, [255; 4], uv);
+        let mut batch = TexturedBatch::default();
+        batch.triangle(
+            texture,
+            [
+                vertex([0., 0., 0.], [0., 0.]),
+                vertex([2., 0., 0.], [f32::NAN, 0.]),
+                vertex([0., 2., 0.], [0., 1.]),
+            ],
+        )?;
+        target.draw_composition(&crate::Composition {
+            clear: [9, 16, 33, 255],
+            camera: crate::Camera::default(),
+            layers: [crate::Layer::TexturedFlat(&batch)],
+        })?;
+        assert_eq!(target.pixel(0, 0), Some([9, 16, 33, 255]));
+        Ok(())
+    }
+
+    #[cfg(feature = "soft")]
+    fn world_quad(z: f32, half: f32, tint: crate::Color) -> [TexturedVertex; 4] {
+        let vertex = |x: f32, y: f32, uv| TexturedVertex::new([x, y, z], tint, uv);
+        [
+            vertex(-half, -half, [0., 1.]),
+            vertex(half, -half, [1., 1.]),
+            vertex(half, half, [1., 0.]),
+            vertex(-half, half, [0., 0.]),
+        ]
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_world_textures_depth_test_like_world() -> DrawResult {
+        let red = crate::Image::new(1, 1, &[255, 0, 0, 255])?;
+        let green = crate::Image::new(1, 1, &[0, 255, 0, 255])?;
+        let mut target = crate::Offscreen::new(16, 16)?;
+        let red_texture = target.create_texture(&red)?;
+        let green_texture = target.create_texture(&green)?;
+        // Nearer quad (z 2, eye distance 4) drawn first, farther
+        // quad (z 0, eye distance 6) second. The far fragments fail
+        // strict LESS at the center, so green stays.
+        let mut near_first = TexturedBatch::default();
+        near_first.quad(green_texture, world_quad(2., 1., [255; 4]))?;
+        near_first.quad(red_texture, world_quad(0., 1., [255; 4]))?;
+        target.draw_composition(&crate::Composition {
+            clear: [9, 16, 33, 255],
+            camera: crate::Camera::default(),
+            layers: [crate::Layer::TexturedWorld(&near_first)],
+        })?;
+        assert_eq!(target.pixel(8, 8), Some([0, 255, 0, 255]));
+        // Reverse order: the near quad draws over the far one.
+        let mut far_first = TexturedBatch::default();
+        far_first.quad(red_texture, world_quad(0., 1., [255; 4]))?;
+        far_first.quad(green_texture, world_quad(2., 1., [255; 4]))?;
+        target.draw_composition(&crate::Composition {
+            clear: [9, 16, 33, 255],
+            camera: crate::Camera::default(),
+            layers: [crate::Layer::TexturedWorld(&far_first)],
+        })?;
+        assert_eq!(target.pixel(8, 8), Some([0, 255, 0, 255]));
+        assert_eq!(target.pixel(0, 0), Some([9, 16, 33, 255]));
+        Ok(())
+    }
+
+    #[cfg(all(feature = "soft", feature = "mesh3d"))]
+    #[test]
+    fn soft_textured_world_view_matches_the_camera_world_draw() -> DrawResult {
+        // The explicit view of the default camera must land the
+        // same pixels as the camera world layer over the same
+        // textured quad.
+        let image = crate::Image::new(1, 1, &[30, 200, 90, 255])?;
+        let mut target = crate::Offscreen::new(16, 16)?;
+        let texture = target.create_texture(&image)?;
+        let mut batch = TexturedBatch::default();
+        batch.quad(texture, world_quad(0., 1., [255; 4]))?;
+        let camera = crate::Camera::default();
+        target.draw_composition(&crate::Composition {
+            clear: [9, 16, 33, 255],
+            camera,
+            layers: [crate::Layer::TexturedWorld(&batch)],
+        })?;
+        let camera_pixels = target.pixels().to_vec();
+        let view = camera.view();
+        target.draw_composition(&crate::Composition {
+            clear: [9, 16, 33, 255],
+            camera,
+            layers: [crate::Layer::TexturedWorldView(&batch, &view)],
+        })?;
+        assert_eq!(target.pixels(), camera_pixels.as_slice());
+        assert_eq!(target.pixel(8, 8), Some([30, 200, 90, 255]));
+        Ok(())
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_world_uv_is_perspective_correct_on_a_tilted_quad() -> DrawResult {
+        // Eight gray rows, row r at byte r*36, one texel wide. The
+        // quad tilts away at the top: bottom edge at world y -2,
+        // z 2 (eye distance 4), top edge at y 2, z -2 (distance 8),
+        // on a 33 by 33 target with the default camera (distance 6).
+        // At row 12 the screen center ray meets the plane at world
+        // y about 0.83, so perspective-correct v is about 0.29 and
+        // the texel row mixes rows 1 and 2 near 66. Affine screen
+        // interpolation gives v about 0.17, mixing rows 0 and 1
+        // near 32. The two readings are one texel apart, so this
+        // pixel separates them.
+        let mut pixels = [0u8; 8 * 4];
+        for row in 0..8usize {
+            pixels[row * 4..row * 4 + 4].copy_from_slice(&[
+                (row * 36) as u8,
+                (row * 36) as u8,
+                (row * 36) as u8,
+                255,
+            ]);
+        }
+        let image = crate::Image::new(1, 8, &pixels)?;
+        let mut target = crate::Offscreen::new(33, 33)?;
+        let texture = target.create_texture(&image)?;
+        let vertex = |position: [f32; 3], uv| TexturedVertex::new(position, [255; 4], uv);
+        let corners = [
+            vertex([-2., -2., 2.], [0., 1.]),
+            vertex([2., -2., 2.], [1., 1.]),
+            vertex([2., 2., -2.], [1., 0.]),
+            vertex([-2., 2., -2.], [0., 0.]),
+        ];
+        let mut batch = TexturedBatch::default();
+        batch.quad(texture, corners)?;
+        target.draw_composition(&crate::Composition {
+            clear: [9, 16, 33, 255],
+            camera: crate::Camera::default(),
+            layers: [crate::Layer::TexturedWorld(&batch)],
+        })?;
+        let center = target.pixel(16, 12).unwrap();
+        assert_close1(center, [66, 66, 66, 255]);
+        Ok(())
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_texture_lifecycle_update_destroy_and_reuse() -> DrawResult {
+        let mut image = crate::Image::new(1, 1, &[255, 0, 0, 255])?;
+        let mut target = crate::Offscreen::new(1, 1)?;
+        let texture = target.create_texture(&image)?;
+        let mut batch = TexturedBatch::default();
+        batch.draw_image(texture, Rect::new(0., 0., 1., 1.), [255; 4])?;
+        fn scene<'a>(batch: &'a TexturedBatch) -> crate::Composition<'a, 1> {
+            crate::Composition {
+                clear: [0, 0, 0, 255],
+                camera: crate::Camera::default(),
+                layers: [crate::Layer::TexturedFlat(batch)],
+            }
+        }
+        target.draw_composition(&scene(&batch))?;
+        assert_eq!(target.pixel(0, 0), Some([255, 0, 0, 255]));
+        // An image edit alone does not reach the soft copy. The
+        // update call moves it, mirroring the GPU upload contract.
+        image.pixels_mut()[0] = 0;
+        target.draw_composition(&scene(&batch))?;
+        assert_eq!(target.pixel(0, 0), Some([255, 0, 0, 255]));
+        target.update_texture(texture, &image)?;
+        target.draw_composition(&scene(&batch))?;
+        assert_eq!(target.pixel(0, 0), Some([0, 0, 0, 255]));
+        // Updating from a different image is rejected.
+        let other = crate::Image::new(1, 1, &[0; 4])?;
+        assert_eq!(
+            target.update_texture(texture, &other),
+            Err(Error::InvalidImage)
+        );
+        // Destroy invalidates the handle before the next clear.
+        target.destroy_texture(texture)?;
+        assert_eq!(
+            target.draw_composition(&scene(&batch)),
+            Err(Error::InvalidTexture)
+        );
+        assert_eq!(target.pixel(0, 0), Some([0, 0, 0, 255]));
+        assert_eq!(target.destroy_texture(texture), Err(Error::InvalidTexture));
+        // A replacement may reuse the slot. The old handle stays
+        // invalid through its generation.
+        let renewed = target.create_texture(&other)?;
+        assert_ne!(renewed, texture);
+        assert_eq!(
+            target.update_texture(texture, &other),
+            Err(Error::InvalidTexture)
+        );
+        let mut renewed_batch = TexturedBatch::default();
+        renewed_batch.draw_image(renewed, Rect::new(0., 0., 1., 1.), [255; 4])?;
+        target.draw_composition(&scene(&renewed_batch))?;
+        assert_eq!(target.pixel(0, 0), Some([0, 0, 0, 255]));
+        Ok(())
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_textured_pixels_do_not_depend_on_thread_count() -> DrawResult {
+        let image = soft_quad_image();
+        let mut batch = TexturedBatch::default();
+        let mut first = crate::Offscreen::new(32, 32)?;
+        let texture = first.create_texture(&image)?;
+        batch.draw_image(texture, Rect::new(2., 2., 28., 28.), [200, 180, 160, 200])?;
+        let scene = crate::Composition {
+            clear: [9, 16, 33, 255],
+            camera: crate::Camera::default(),
+            layers: [crate::Layer::TexturedFlat(&batch)],
+        };
+        first.draw_composition(&scene)?;
+        let want = first.pixels().to_vec();
+        #[cfg(feature = "std")]
+        {
+            let mut threaded = crate::Offscreen::with_threads(32, 32, 4)?;
+            let threaded_texture = threaded.create_texture(&image)?;
+            // Same draw through this target's own handle.
+            let mut threaded_batch = TexturedBatch::default();
+            threaded_batch.draw_image(
+                threaded_texture,
+                Rect::new(2., 2., 28., 28.),
+                [200, 180, 160, 200],
+            )?;
+            threaded.draw_composition(&crate::Composition {
+                clear: [9, 16, 33, 255],
+                camera: crate::Camera::default(),
+                layers: [crate::Layer::TexturedFlat(&threaded_batch)],
+            })?;
+            assert_eq!(threaded.pixels(), want.as_slice());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_textured_draw_on_a_strided_surface_keeps_padding() -> DrawResult {
+        let image = crate::Image::new(1, 1, &[10, 20, 30, 255])?;
+        let mut state = crate::SoftState::new();
+        let texture = state.create_texture(&image)?;
+        let mut batch = TexturedBatch::default();
+        batch.draw_image(texture, Rect::new(0., 0., 2., 2.), [255; 4])?;
+        // Two visible pixels per row, stride 13 leaves five padding
+        // bytes per row. The slice starts mid-buffer.
+        let mut buffer = [0xAAu8; 64];
+        {
+            let mut surface =
+                crate::SurfaceMut::new_with_state(&mut state, &mut buffer[3..], 2, 2, 13)?;
+            surface.draw_composition(&crate::Composition {
+                clear: [0, 0, 0, 255],
+                camera: crate::Camera::default(),
+                layers: [crate::Layer::TexturedFlat(&batch)],
+            })?;
+        }
+        assert_eq!(&buffer[..3], &[0xAA; 3]);
+        assert_eq!(&buffer[3..11], &[10, 20, 30, 255, 10, 20, 30, 255]);
+        assert_eq!(&buffer[11..16], &[0xAA; 5]);
+        assert_eq!(&buffer[16..24], &[10, 20, 30, 255, 10, 20, 30, 255]);
+        Ok(())
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_textured_draws_convert_to_every_storage_format() -> DrawResult {
+        // One translucent texel over a transparent clear. The
+        // blend result is the same color in every format, stored
+        // premultiplied or straight and in RGBA or BGRA byte
+        // order. Straight storage keeps the source color exact,
+        // premultiplied storage scales it by alpha 128.
+        let image = crate::Image::new(1, 1, &[200, 100, 50, 128])?;
+        let cases: [(crate::PixelFormat, crate::Color); 4] = [
+            (crate::PixelFormat::Rgba8Premultiplied, [100, 50, 25, 128]),
+            (crate::PixelFormat::Bgra8Premultiplied, [25, 50, 100, 128]),
+            (crate::PixelFormat::Rgba8Straight, [200, 100, 50, 128]),
+            (crate::PixelFormat::Bgra8Straight, [50, 100, 200, 128]),
+        ];
+        for (format, want) in cases {
+            let mut target = crate::Offscreen::new_with_format(2, 2, format)?;
+            let texture = target.create_texture(&image)?;
+            let mut batch = TexturedBatch::default();
+            batch.draw_image(texture, Rect::new(0., 0., 2., 2.), [255; 4])?;
+            target.draw_composition(&crate::Composition {
+                clear: [0, 0, 0, 0],
+                camera: crate::Camera::default(),
+                layers: [crate::Layer::TexturedFlat(&batch)],
+            })?;
+            for y in 0..2 {
+                for x in 0..2 {
+                    let at = ((y * 2 + x) * 4) as usize;
+                    assert_close1(target.pixels()[at..at + 4].try_into().unwrap(), want);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_textured_world_and_surface_draw_in_bgra_straight() -> DrawResult {
+        // Opaque texels land byte-swapped in BGRA straight
+        // storage through both the world layer and a borrowed
+        // surface whose state issued the handle.
+        let image = crate::Image::new(1, 1, &[200, 100, 50, 255])?;
+        let mut state = crate::SoftState::new();
+        let texture = state.create_texture(&image)?;
+        let mut batch = TexturedBatch::default();
+        batch.quad(texture, world_quad(0., 1., [255; 4]))?;
+        let mut buffer = [0u8; 16 * 16 * 4];
+        {
+            let mut surface = crate::SurfaceMut::new_with_state_and_format(
+                &mut state,
+                &mut buffer,
+                16,
+                16,
+                16 * 4,
+                crate::PixelFormat::Bgra8Straight,
+            )?;
+            surface.draw_composition(&crate::Composition {
+                clear: [0, 0, 0, 0],
+                camera: crate::Camera::default(),
+                layers: [crate::Layer::TexturedWorld(&batch)],
+            })?;
+        }
+        let at = ((8 * 16 + 8) * 4) as usize;
+        assert_eq!(&buffer[at..at + 4], &[50, 100, 200, 255]);
+        Ok(())
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_empty_textured_layers_still_draw_nothing() -> DrawResult {
+        let mut target = crate::Offscreen::new(2, 2)?;
+        let batch = TexturedBatch::default();
+        target.draw_composition(&crate::Composition {
+            clear: [1, 2, 3, 255],
+            camera: crate::Camera::default(),
+            layers: [
+                crate::Layer::TexturedFlat(&batch),
+                crate::Layer::TexturedWorld(&batch),
+            ],
+        })?;
+        assert_eq!(target.pixel(0, 0), Some([1, 2, 3, 255]));
         Ok(())
     }
 

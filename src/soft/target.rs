@@ -20,7 +20,7 @@ use core::simd::prelude::*;
 /// straight f64 source in `[0, 1]` channels. This is the f64 blend
 /// the scalar gradient path uses, with the source supplied
 /// directly so world triangles can feed perspective-correct colors.
-fn blend_src_over(pixel: &mut [u8; 4], src: [f64; 4]) {
+pub(crate) fn blend_src_over(pixel: &mut [u8; 4], src: [f64; 4]) {
     let alpha = src[3].clamp(0., 1.);
     let rest = 1. - alpha;
     for (channel, &source) in src[..3].iter().enumerate() {
@@ -544,6 +544,13 @@ impl StripCtx<'_> {
             format: self.format,
             pending_clear: None,
             stride: self.stride,
+            // Textured layers draw on the calling thread only, so
+            // strips never resolve a handle. The empty store keeps
+            // that unreachable rather than silently valid.
+            #[cfg(all(feature = "soft", feature = "textures"))]
+            textures: &[],
+            #[cfg(all(feature = "soft", feature = "textures"))]
+            texture_session: 0,
             depth,
             // SAFETY: Strips only read the cache through
             // `cache_ref` while a job runs. Mutation happens on

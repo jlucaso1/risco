@@ -25,6 +25,12 @@
 //! the range ends goes back to the scalar f64 test, so ties
 //! resolve exactly as the scalar path resolves them.
 //!
+//! Textured triangles take the direct-eval path in `textured`:
+//! linear filtering with clamp to edge over straight texels, tint
+//! multiplied per fragment, flat UVs affine and world UVs and
+//! tints perspective-correct. They draw on the calling thread, so
+//! their pixels cannot depend on the strip count.
+//!
 //! One portable kernel serves every target. Lane width is 16, 8 or
 //! 4. On x86_64 with `std` the width follows runtime detection
 //! (AVX-512F, then AVX2) through `target_feature` instantiations of
@@ -45,6 +51,8 @@ mod plan;
 #[cfg(feature = "std")]
 pub(crate) mod pool;
 mod target;
+#[cfg(feature = "textures")]
+mod textured;
 
 #[cfg(feature = "std")]
 pub(crate) use pool::WorkerPool;
@@ -65,6 +73,8 @@ pub(crate) use target::{
     BACKDROP_DISPATCH_MIN_WORK, FLAT_DISPATCH_MIN_WORK, WORLD_DISPATCH_MIN_WORK,
     backdrop_work_estimate, flat_work_estimate, world_work_estimate,
 };
+#[cfg(feature = "textures")]
+pub(crate) use textured::{SoftTexture, resolve_texture};
 
 /// A stamp for cached world plans. Holds the exact f32 bits of the
 /// projection inputs so a changed camera or view rebuilds. Fixed

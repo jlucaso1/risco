@@ -319,6 +319,109 @@ fn textured_layer_over_a_transparent_destination() -> DrawResult {
     })
 }
 
+/// The same textured composition on the GPU and on the soft CPU
+/// target agrees within the readback tolerance: one step per
+/// channel on 8-bit formats, two RGB steps on a CPU device in an
+/// 8-bit swapchain, and format alpha quantization beyond that.
+/// The scene is two bilinear-upscaled quads (one translucent over
+/// the other) and one tilted textured world quad over both, so
+/// axis-aligned, blended and perspective-correct sampling all
+/// compare. Both quads share one continuous UV field across their
+/// diagonals, so a fill-rule difference on the shared edge moves
+/// a pixel by at most the tolerance instead of flipping texels.
+#[cfg(feature = "soft")]
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn textured_layers_match_soft_offscreen() -> DrawResult {
+    use super::{assert_readback_matches, readback_alpha_tolerance, readback_rgb_tolerance};
+    use crate::{Camera, Image, Layer, Offscreen, Rect, Texture, TexturedBatch, TexturedVertex};
+    fn build(texture: Texture) -> DrawResult<(TexturedBatch, TexturedBatch)> {
+        let mut flat = TexturedBatch::default();
+        flat.draw_image_region(
+            texture,
+            Rect::new(16., 16., 128., 96.),
+            [0., 0., 1., 1.],
+            [255; 4],
+        )?;
+        flat.draw_image_region(
+            texture,
+            Rect::new(80., 56., 128., 96.),
+            [0.25, 0.25, 0.75, 0.75],
+            [255, 255, 255, 128],
+        )?;
+        let vertex = |position, uv| TexturedVertex::new(position, [255; 4], uv);
+        let mut world = TexturedBatch::default();
+        world.quad(
+            texture,
+            [
+                vertex([-1.6, -1.4, 1.5], [0., 1.]),
+                vertex([1.6, -1.4, 1.5], [1., 1.]),
+                vertex([1.6, 1.4, -1.5], [1., 0.]),
+                vertex([-1.6, 1.4, -1.5], [0., 0.]),
+            ],
+        )?;
+        Ok((flat, world))
+    }
+    Connection::with_window(c"Textured soft differential", [320, 240], |window| {
+        let mut gpu = Gpu::open(window)?;
+        let mut pixels = [0u8; 4 * 4 * 4];
+        for y in 0..4u8 {
+            for x in 0..4u8 {
+                let at = ((y * 4 + x) * 4) as usize;
+                pixels[at] = x * 60;
+                pixels[at + 1] = y * 60;
+                pixels[at + 2] = (x + y) * 30;
+                pixels[at + 3] = 255;
+            }
+        }
+        let image = Image::new(4, 4, &pixels)?;
+        let gpu_texture = gpu.create_texture(&image)?;
+        let (flat, world) = build(gpu_texture)?;
+        let scene = comp(
+            [9, 16, 33, 255],
+            Camera::default(),
+            [Layer::TexturedFlat(&flat), Layer::TexturedWorld(&world)],
+        );
+        let gpu_pixels = render_frame(&mut gpu, window, &scene)?;
+        let repeat = render_frame(&mut gpu, window, &scene)?;
+        assert_eq!(
+            repeat, gpu_pixels,
+            "GPU repeat render must be byte-identical"
+        );
+        let [w, h] = window.size();
+        let mut cpu = Offscreen::new(w as u32, h as u32)?;
+        let cpu_texture = cpu.create_texture(&image)?;
+        let (flat, world) = build(cpu_texture)?;
+        let cpu_scene = comp(
+            [9, 16, 33, 255],
+            Camera::default(),
+            [Layer::TexturedFlat(&flat), Layer::TexturedWorld(&world)],
+        );
+        cpu.draw_composition(&cpu_scene)?;
+        let rgb_tolerance = readback_rgb_tolerance(&gpu);
+        let alpha_tolerance = readback_alpha_tolerance(&gpu, 43);
+        assert_readback_matches(&gpu_pixels, cpu.pixels(), w, rgb_tolerance, alpha_tolerance);
+        #[cfg(feature = "std")]
+        {
+            let mut threaded = Offscreen::with_threads(w as u32, h as u32, 4)?;
+            let threaded_texture = threaded.create_texture(&image)?;
+            let (flat, world) = build(threaded_texture)?;
+            let threaded_scene = comp(
+                [9, 16, 33, 255],
+                Camera::default(),
+                [Layer::TexturedFlat(&flat), Layer::TexturedWorld(&world)],
+            );
+            threaded.draw_composition(&threaded_scene)?;
+            assert_eq!(
+                threaded.pixels(),
+                cpu.pixels(),
+                "soft thread count changed the pixels"
+            );
+        }
+        Ok(())
+    })
+}
+
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn nested_gpus_keep_textures_on_their_own_gpu() -> DrawResult {

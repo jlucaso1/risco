@@ -20,6 +20,15 @@ use alloc::vec::Vec;
 #[cfg(feature = "soft")]
 pub struct SoftState {
     depth: Vec<f32>,
+    // CPU texture slots behind the handles this state issues.
+    // One owned pixel copy per live slot, so a handle stays valid
+    // after its source image drops, as a GPU slot does. Empty and
+    // session zero until the first create, so a state that never
+    // draws textured pays two words.
+    #[cfg(feature = "textures")]
+    textures: Vec<crate::soft::SoftTexture>,
+    #[cfg(feature = "textures")]
+    texture_session: u64,
     cache: core::cell::UnsafeCell<Vec<crate::soft::PlanCache>>,
     #[cfg(feature = "std")]
     scratch: core::cell::UnsafeCell<crate::soft::ScratchPlans>,
@@ -35,6 +44,10 @@ impl SoftState {
     pub fn new() -> Self {
         Self {
             depth: Vec::new(),
+            #[cfg(feature = "textures")]
+            textures: Vec::new(),
+            #[cfg(feature = "textures")]
+            texture_session: 0,
             cache: core::cell::UnsafeCell::new(Vec::new()),
             #[cfg(feature = "std")]
             scratch: core::cell::UnsafeCell::new(crate::soft::ScratchPlans {
@@ -75,6 +88,148 @@ impl SoftState {
     #[cfg(feature = "std")]
     pub fn threads(&self) -> usize {
         self.pool.as_ref().map_or(1, |pool| pool.threads())
+    }
+
+    /// Copy an image into a new CPU texture slot owned by this
+    /// state and return its handle. The slot keeps its own pixel
+    /// copy, so the handle stays valid after the image drops,
+    /// until [`SoftState::destroy_texture`] or until this state
+    /// drops. A handle from another state or renderer drawn
+    /// through a surface borrowing this state returns
+    /// [`Error::InvalidTexture`]. Requires the `soft` and
+    /// `textures` features. Creation allocates the pixel copy
+    /// once; steady draws allocate nothing.
+    #[cfg(feature = "textures")]
+    pub fn create_texture(&mut self, image: &crate::Image) -> DrawResult<crate::Texture> {
+        let pixels = crate::try_vec_from_slice(image.pixels())?;
+        self.install_texture(
+            image.id,
+            image.revision,
+            image.width(),
+            image.height(),
+            false,
+            pixels,
+        )
+    }
+
+    /// Copy a vector font's coverage atlas into a new CPU texture
+    /// slot. Sampling yields white RGB and glyph coverage in
+    /// alpha, as the GPU font texture does, at one byte per texel.
+    /// The slot has no image source, so
+    /// [`SoftState::update_texture`] rejects it with
+    /// [`Error::InvalidImage`]. Requires the `soft`, `textures`
+    /// and `vector-font` features.
+    #[cfg(all(
+        feature = "textures",
+        feature = "vector-font",
+        any(target_os = "linux", target_os = "windows")
+    ))]
+    pub fn create_font_texture(&mut self, font: &crate::VectorFont) -> DrawResult<crate::Texture> {
+        let coverage = font.coverage();
+        let pixels = crate::try_vec_from_slice(coverage.pixels())?;
+        self.install_texture(0, 0, coverage.width(), coverage.height(), true, pixels)
+    }
+
+    #[cfg(feature = "textures")]
+    fn install_texture(
+        &mut self,
+        image_id: u64,
+        revision: u64,
+        width: u32,
+        height: u32,
+        coverage: bool,
+        pixels: Vec<u8>,
+    ) -> DrawResult<crate::Texture> {
+        if self.texture_session == 0 {
+            self.texture_session = crate::texture::next_id()?;
+        }
+        let reuse = self
+            .textures
+            .iter()
+            .position(|slot| !slot.alive && slot.generation != u32::MAX);
+        let (index, generation) = match reuse {
+            Some(index) => (index, self.textures[index].generation + 1),
+            None => (self.textures.len(), 0),
+        };
+        // Build the handle before mutating the store, so a failed
+        // conversion installs no unreachable slot.
+        let texture = crate::Texture::new(
+            self.texture_session,
+            u32::try_from(index).map_err(|_| Error::CapacityOverflow)?,
+            generation,
+        );
+        let slot = crate::soft::SoftTexture {
+            generation,
+            alive: true,
+            image_id,
+            revision,
+            width,
+            height,
+            coverage,
+            pixels,
+        };
+        match reuse {
+            Some(slot_index) => self.textures[slot_index] = slot,
+            None => {
+                self.textures
+                    .try_reserve(1)
+                    .map_err(|_| Error::OutOfMemory)?;
+                self.textures.push(slot);
+            }
+        }
+        Ok(texture)
+    }
+
+    /// Refresh a slot from its source image after the image
+    /// changed. An unchanged revision copies nothing; edits the
+    /// image history still covers copy only their bounding
+    /// rectangle, and the whole image otherwise, mirroring the
+    /// GPU upload plan. The image must be the one the slot was
+    /// created from.
+    #[cfg(feature = "textures")]
+    pub fn update_texture(&mut self, texture: crate::Texture, image: &crate::Image) -> DrawResult {
+        let index = self.texture_index(texture)?;
+        let slot = &mut self.textures[index];
+        if slot.image_id != image.id {
+            return Err(Error::InvalidImage);
+        }
+        if slot.pixels.len() != image.pixels().len() {
+            return Err(Error::InvalidImage);
+        }
+        match image.upload_plan(slot.revision) {
+            crate::texture::UploadPlan::Unchanged => return Ok(()),
+            crate::texture::UploadPlan::Partial(rect) => {
+                let stride = image.width() as usize * 4;
+                let row_bytes = rect.width as usize * 4;
+                for row in 0..rect.height as usize {
+                    let start = (rect.y as usize + row) * stride + rect.x as usize * 4;
+                    slot.pixels[start..start + row_bytes]
+                        .copy_from_slice(&image.pixels()[start..start + row_bytes]);
+                }
+            }
+            crate::texture::UploadPlan::Full => slot.pixels.copy_from_slice(image.pixels()),
+        }
+        self.textures[index].revision = image.revision;
+        Ok(())
+    }
+
+    /// Free one slot. Later textures may reuse the slot; old
+    /// handles stay invalid through the generation counter.
+    #[cfg(feature = "textures")]
+    pub fn destroy_texture(&mut self, texture: crate::Texture) -> DrawResult {
+        let index = self.texture_index(texture)?;
+        let slot = &mut self.textures[index];
+        slot.alive = false;
+        slot.image_id = 0;
+        slot.revision = 0;
+        slot.pixels = Vec::new();
+        Ok(())
+    }
+
+    #[cfg(feature = "textures")]
+    fn texture_index(&self, texture: crate::Texture) -> DrawResult<usize> {
+        crate::soft::resolve_texture(&self.textures, self.texture_session, texture)?;
+        Ok(texture.slot as usize)
     }
 
     /// Drop retained streams when the drawing extent changes.
@@ -459,6 +614,45 @@ impl Offscreen {
         self.state.threads()
     }
 
+    /// Copy an image into a CPU texture slot owned by this target
+    /// and return its handle for textured layers. Requires the
+    /// `soft` and `textures` features. See
+    /// [`SoftState::create_texture`] for the slot rules.
+    #[cfg(all(feature = "soft", feature = "textures"))]
+    pub fn create_texture(&mut self, image: &crate::Image) -> DrawResult<crate::Texture> {
+        self.state.create_texture(image)
+    }
+
+    /// Copy a vector font coverage atlas into a CPU texture slot
+    /// owned by this target. Requires the `soft`, `textures` and
+    /// `vector-font` features. See
+    /// [`SoftState::create_font_texture`].
+    #[cfg(all(
+        feature = "soft",
+        feature = "textures",
+        feature = "vector-font",
+        any(target_os = "linux", target_os = "windows")
+    ))]
+    pub fn create_font_texture(&mut self, font: &crate::VectorFont) -> DrawResult<crate::Texture> {
+        self.state.create_font_texture(font)
+    }
+
+    /// Refresh a CPU texture slot from its source image. Requires
+    /// the `soft` and `textures` features. See
+    /// [`SoftState::update_texture`].
+    #[cfg(all(feature = "soft", feature = "textures"))]
+    pub fn update_texture(&mut self, texture: crate::Texture, image: &crate::Image) -> DrawResult {
+        self.state.update_texture(texture, image)
+    }
+
+    /// Free a CPU texture slot. Requires the `soft` and
+    /// `textures` features. See
+    /// [`SoftState::destroy_texture`].
+    #[cfg(all(feature = "soft", feature = "textures"))]
+    pub fn destroy_texture(&mut self, texture: crate::Texture) -> DrawResult {
+        self.state.destroy_texture(texture)
+    }
+
     /// Image width in pixels.
     pub fn width(&self) -> u32 {
         self.width
@@ -591,6 +785,10 @@ impl Offscreen {
             // checked_bytes bounded width * height * 4, so one row
             // of width * 4 bytes cannot overflow.
             stride: self.width as usize * 4,
+            #[cfg(all(feature = "soft", feature = "textures"))]
+            textures: &self.state.textures,
+            #[cfg(all(feature = "soft", feature = "textures"))]
+            texture_session: self.state.texture_session,
             #[cfg(feature = "soft")]
             depth: &mut self.state.depth,
             #[cfg(feature = "soft")]
@@ -686,8 +884,17 @@ impl Offscreen {
     /// depth test against a buffer cleared to 1, and a backdrop layer
     /// tests at the far-plane step without writing depth. An invalid
     /// camera or view returns [`Error::InvalidCamera`] before the
-    /// target is touched. Textured layers stay unsupported. A world
-    /// triangle with any vertex at or behind the camera plane draws
+    /// target is touched. With `soft` and `textures`, textured
+    /// layers draw too: handles come from
+    /// `Offscreen::create_texture` or
+    /// `Offscreen::create_font_texture` on this target, sampling
+    /// is linear filtering with clamp to edge like the Vulkan
+    /// sampler, flat UVs interpolate affinely and world UVs and
+    /// tints perspective-correct. A handle this target did not
+    /// issue returns `Error::InvalidTexture` before the target
+    /// is touched. Textured layers draw on the calling thread, so
+    /// their pixels do not depend on the strip thread count. A
+    /// world triangle with any vertex at or behind the camera plane draws
     /// nothing. See the README soft renderer section.
     pub fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
         #[cfg(feature = "soft")]
@@ -723,6 +930,12 @@ impl Offscreen {
 fn composition_needs_depth<const N: usize>(scene: &Composition<'_, N>) -> bool {
     scene.layers.iter().any(|layer| match layer {
         Layer::Flat(_) | Layer::Backdrop(_) | Layer::Empty => false,
+        #[cfg(feature = "textures")]
+        Layer::TexturedFlat(_) => false,
+        #[cfg(feature = "textures")]
+        Layer::TexturedWorld(batch) => !batch.vertices().is_empty(),
+        #[cfg(all(feature = "textures", feature = "mesh3d"))]
+        Layer::TexturedWorldView(batch, _) => !batch.vertices().is_empty(),
         #[cfg(feature = "mesh3d")]
         Layer::IndexedWorld(mesh, instances, _) => {
             !instances.is_empty() && !mesh.indices().is_empty()
@@ -894,6 +1107,14 @@ pub(crate) struct Target<'a> {
     // surfaces, whose owner can read the bytes at any time.
     pub(crate) pending_clear: Option<Color>,
     pub(crate) stride: usize,
+    // CPU texture store borrowed from the owning state, plus the
+    // session handles were issued under. Strip subtargets carry
+    // an empty store and a zero session: textured layers never
+    // dispatch to strips, so no strip job resolves a handle.
+    #[cfg(all(feature = "soft", feature = "textures"))]
+    pub(crate) textures: &'a [crate::soft::SoftTexture],
+    #[cfg(all(feature = "soft", feature = "textures"))]
+    pub(crate) texture_session: u64,
     #[cfg(feature = "soft")]
     pub(crate) depth: &'a mut [f32],
     #[cfg(feature = "soft")]
@@ -1075,6 +1296,45 @@ impl<'a> SurfaceMut<'a> {
         self.state.get().threads()
     }
 
+    /// Copy an image into a CPU texture slot in this surface
+    /// state and return its handle for textured layers. Requires
+    /// the `soft` and `textures` features. On a state borrowed
+    /// with [`SurfaceMut::new_with_state`] the slot persists
+    /// across surfaces. See [`SoftState::create_texture`].
+    #[cfg(all(feature = "soft", feature = "textures"))]
+    pub fn create_texture(&mut self, image: &crate::Image) -> DrawResult<crate::Texture> {
+        self.state.get_mut().create_texture(image)
+    }
+
+    /// Copy a vector font coverage atlas into a CPU texture slot
+    /// in this surface state. Requires the `soft`, `textures`
+    /// and `vector-font` features. See
+    /// [`SoftState::create_font_texture`].
+    #[cfg(all(
+        feature = "soft",
+        feature = "textures",
+        feature = "vector-font",
+        any(target_os = "linux", target_os = "windows")
+    ))]
+    pub fn create_font_texture(&mut self, font: &crate::VectorFont) -> DrawResult<crate::Texture> {
+        self.state.get_mut().create_font_texture(font)
+    }
+
+    /// Refresh a CPU texture slot from its source image. Requires
+    /// the `soft` and `textures` features. See
+    /// [`SoftState::update_texture`].
+    #[cfg(all(feature = "soft", feature = "textures"))]
+    pub fn update_texture(&mut self, texture: crate::Texture, image: &crate::Image) -> DrawResult {
+        self.state.get_mut().update_texture(texture, image)
+    }
+
+    /// Free a CPU texture slot. Requires the `soft` and
+    /// `textures` features. See [`SoftState::destroy_texture`].
+    #[cfg(all(feature = "soft", feature = "textures"))]
+    pub fn destroy_texture(&mut self, texture: crate::Texture) -> DrawResult {
+        self.state.get_mut().destroy_texture(texture)
+    }
+
     fn target(&mut self) -> Target<'_> {
         #[cfg(feature = "soft")]
         let state = self.state.get_mut();
@@ -1085,6 +1345,10 @@ impl<'a> SurfaceMut<'a> {
             format: self.format,
             pending_clear: None,
             stride: self.stride,
+            #[cfg(all(feature = "soft", feature = "textures"))]
+            textures: &state.textures,
+            #[cfg(all(feature = "soft", feature = "textures"))]
+            texture_session: state.texture_session,
             #[cfg(feature = "soft")]
             depth: &mut state.depth,
             #[cfg(feature = "soft")]
@@ -1156,7 +1420,9 @@ impl<'a> SurfaceMut<'a> {
     /// A nonempty world or textured layer returns
     /// [`Error::UnsupportedLayer`] without touching the surface.
     /// With the `soft` feature, world layers draw with depth into a
-    /// buffer this surface owns while it lives.
+    /// buffer this surface owns while it lives, and with `textures`
+    /// textured layers sample slots from this surface state
+    /// (`SurfaceMut::create_texture`).
     pub fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
         #[cfg(feature = "soft")]
         if composition_needs_depth(scene) {
@@ -1631,6 +1897,12 @@ impl Target<'_> {
                         view.validate().map_err(|_| Error::InvalidCamera)?;
                         depth_needed = true;
                     }
+                    #[cfg(all(feature = "textures", feature = "mesh3d"))]
+                    Layer::TexturedWorldView(batch, _) => {
+                        view.validate().map_err(|_| Error::InvalidCamera)?;
+                        self.validate_textures(batch)?;
+                        depth_needed = true;
+                    }
                     _ => return Err(Error::UnsupportedLayer),
                 }
                 #[cfg(not(feature = "soft"))]
@@ -1678,6 +1950,15 @@ impl Target<'_> {
                 #[cfg(feature = "textures")]
                 Layer::TexturedFlat(batch) | Layer::TexturedWorld(batch) => {
                     if !batch.vertices().is_empty() {
+                        #[cfg(feature = "soft")]
+                        {
+                            if matches!(layer, Layer::TexturedWorld(_)) {
+                                scene.camera.validate()?;
+                                depth_needed = true;
+                            }
+                            self.validate_textures(batch)?;
+                        }
+                        #[cfg(not(feature = "soft"))]
                         return Err(Error::UnsupportedLayer);
                     }
                 }
@@ -1758,6 +2039,18 @@ impl Target<'_> {
                         }
                     };
                     self.draw_indexed_world(mesh, instances, &proj);
+                }
+                #[cfg(all(feature = "soft", feature = "textures"))]
+                Layer::TexturedFlat(batch) => self.draw_textured_flat(batch),
+                #[cfg(all(feature = "soft", feature = "textures"))]
+                Layer::TexturedWorld(batch) => {
+                    let proj = crate::soft::Projection::Camera(scene.camera);
+                    self.draw_textured_world(batch, &proj);
+                }
+                #[cfg(all(feature = "soft", feature = "textures", feature = "mesh3d"))]
+                Layer::TexturedWorldView(batch, view) => {
+                    let proj = crate::soft::Projection::View(**view);
+                    self.draw_textured_world(batch, &proj);
                 }
                 _ => {}
             }
