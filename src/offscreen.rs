@@ -1298,7 +1298,7 @@ impl Target<'_> {
                 x: f64::from(x),
                 y: f64::from(y),
                 z: f64::from(z),
-                color: vertex.color.map(|c| f32::from(c) / 255.),
+                color: vertex.color.map(|c| BYTE_TO_F32[c as usize]),
             }
         };
         let nodes = [make_node(&tri[0]), make_node(&tri[1]), make_node(&tri[2])];
@@ -1353,10 +1353,10 @@ impl Target<'_> {
         let max_y = max_f64(max_f64(v0.y, v1.y), v2.y);
         let x_start = clamp_floor_u32(min_x, self.width);
         let x_end = clamp_ceil_u32(max_x, self.width);
-        let y_start = clamp_floor_u32(min_y, self.height);
-        let y_end = clamp_ceil_u32(max_y, self.height);
-        let y_start = y_start.max(self.strip_top);
-        let y_end = y_end.min(self.strip_bottom);
+        let y_start_raw = clamp_floor_u32(min_y, self.height);
+        let y_end_raw = clamp_ceil_u32(max_y, self.height);
+        let y_start = y_start_raw.max(self.strip_top);
+        let y_end = y_end_raw.min(self.strip_bottom);
         if x_start >= x_end || y_start >= y_end {
             return;
         }
@@ -1401,6 +1401,8 @@ impl Target<'_> {
             span_prod,
             x_start,
             x_end,
+            y_start_raw,
+            y_end_raw,
             uniform,
             uniform_color,
             row_spans: false,
@@ -1839,11 +1841,18 @@ pub(crate) fn src_from_weights(w: [f64; 3], area: f64, nodes: [&Node; 3]) -> [f6
 #[derive(Clone, Copy)]
 pub(crate) struct Span {
     pub(crate) tri: [Node; 3],
-    top_left: [bool; 3],
-    area: f64,
-    span_prod: f64,
+    pub(crate) top_left: [bool; 3],
+    pub(crate) area: f64,
+    pub(crate) span_prod: f64,
     pub(crate) x_start: u32,
     pub(crate) x_end: u32,
+    /// Raw clamped row bounds before the strip intersection
+    /// the scalar walk applies. The soft plan builder needs
+    /// the unclamped bounds it would compute itself.
+    #[allow(dead_code)]
+    pub(crate) y_start_raw: u32,
+    #[allow(dead_code)]
+    pub(crate) y_end_raw: u32,
     uniform: Option<Color>,
     pub(crate) uniform_color: Option<Color>,
     row_spans: bool,
@@ -1928,6 +1937,20 @@ const BYTE_TO_F64: [f64; 256] = {
     let mut i = 0;
     while i < 256 {
         table[i] = i as f64 / 255.0;
+        i += 1;
+    }
+    table
+};
+
+/// Byte fractions in f32, computed at compile time with the
+/// same correctly rounded division the node builder used per
+/// vertex, so node colors keep identical bits without twelve
+/// divisions per triangle.
+const BYTE_TO_F32: [f32; 256] = {
+    let mut table = [0.0; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = i as f32 / 255.0;
         i += 1;
     }
     table
@@ -3828,6 +3851,8 @@ mod tests {
             span_prod,
             x_start: b.x_start,
             x_end: b.x_end,
+            y_start_raw: b.y_start,
+            y_end_raw: b.y_end,
             uniform,
             uniform_color,
             row_spans: false,
@@ -3920,6 +3945,8 @@ mod tests {
             span_prod: (b.max_x - b.min_x + 1.) * (b.max_y - b.min_y + 1.),
             x_start,
             x_end,
+            y_start_raw: b.y_start,
+            y_end_raw: b.y_end,
             uniform,
             uniform_color,
             row_spans: false,

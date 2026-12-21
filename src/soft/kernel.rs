@@ -289,8 +289,8 @@ fn pack_opaque<const L: usize>(acc: [Simd<i32, L>; 3]) -> Simd<u32, L> {
 #[inline(always)]
 pub(crate) fn flat_tail_opaque<const L: usize>(
     dst: &mut [u8],
-    acc: [i32; 4],
-    step: [i32; 4],
+    acc: [i32; 3],
+    step: [i32; 3],
     keep_below: u32,
 ) {
     let lanes = Simd::<i32, L>::from_array(core::array::from_fn(|i| i as i32));
@@ -304,18 +304,22 @@ pub(crate) fn flat_tail_opaque<const L: usize>(
     store_packed(dst, keep.select(packed, load_packed(dst)));
 }
 
-/// Opaque flat row: full blocks stepped in registers, with the
-/// final block optionally masked to `tail_keep` lanes. `dst`
-/// holds `blocks` lane blocks; when `tail_keep < L` the last
-/// block keeps its loaded values at lanes at or after
-/// `tail_keep`, exactly as the full-block stores followed by
-/// [`flat_tail_opaque`] would leave them. One dispatch covers
-/// the whole interior span of a row.
+/// Opaque flat row: `full_blocks` full blocks stepped in
+/// registers, with one following block optionally masked to
+/// `tail_keep` lanes. `dst` holds `full_blocks` lane blocks
+/// plus the tail block when `tail_keep < L`; tail lanes at or
+/// after `tail_keep` keep their loaded values, exactly as the
+/// full-block stores followed by [`flat_tail_opaque`] would
+/// leave them. One dispatch covers the whole interior span of
+/// a row. Callers count `full_blocks` from the span they
+/// already sized, so the kernel does not re-derive it from
+/// `dst.len()` per row.
 #[inline(always)]
 pub(crate) fn flat_row_opaque<const L: usize>(
     dst: &mut [u8],
-    acc: [i32; 4],
-    step: [i32; 4],
+    acc: [i32; 3],
+    step: [i32; 3],
+    full_blocks: usize,
     tail_keep: u32,
 ) {
     debug_assert!(L.is_power_of_two());
@@ -336,9 +340,9 @@ pub(crate) fn flat_row_opaque<const L: usize>(
         step_v0[1] << step_shift,
         step_v0[2] << step_shift,
     ];
-    let blocks = dst.len() / (L * 4);
-    let tail = tail_keep < L as u32 && blocks > 0;
-    let full = if tail { blocks - 1 } else { blocks };
+    let tail = tail_keep < L as u32;
+    debug_assert_eq!(dst.len(), (full_blocks + usize::from(tail)) * L * 4);
+    let full = full_blocks;
     if cfg!(target_endian = "little") {
         // SAFETY: `full` counts whole blocks before the optional
         // tail block, all inside `dst`, and the pointer advances
@@ -942,7 +946,7 @@ pub(crate) fn flat_block_w16(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
 
 #[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
-unsafe fn flat_tail_opaque_avx2(dst: &mut [u8], acc: [i32; 4], step: [i32; 4], keep_below: u32) {
+unsafe fn flat_tail_opaque_avx2(dst: &mut [u8], acc: [i32; 3], step: [i32; 3], keep_below: u32) {
     flat_tail_opaque::<8>(dst, acc, step, keep_below)
 }
 
@@ -951,7 +955,7 @@ unsafe fn flat_tail_opaque_avx2(dst: &mut [u8], acc: [i32; 4], step: [i32; 4], k
     any(feature = "std", target_feature = "avx512f")
 ))]
 #[target_feature(enable = "avx512f")]
-unsafe fn flat_tail_opaque_avx512(dst: &mut [u8], acc: [i32; 4], step: [i32; 4], keep_below: u32) {
+unsafe fn flat_tail_opaque_avx512(dst: &mut [u8], acc: [i32; 3], step: [i32; 3], keep_below: u32) {
     flat_tail_opaque::<16>(dst, acc, step, keep_below)
 }
 
@@ -959,8 +963,8 @@ unsafe fn flat_tail_opaque_avx512(dst: &mut [u8], acc: [i32; 4], step: [i32; 4],
 #[inline(always)]
 pub(crate) fn flat_tail_opaque_for<const L: usize>(
     dst: &mut [u8],
-    acc: [i32; 4],
-    step: [i32; 4],
+    acc: [i32; 3],
+    step: [i32; 3],
     keep_below: u32,
 ) {
     if L >= 16 {
@@ -972,7 +976,8 @@ pub(crate) fn flat_tail_opaque_for<const L: usize>(
     }
 }
 
-pub(crate) fn flat_tail_opaque_w8(dst: &mut [u8], acc: [i32; 4], step: [i32; 4], keep_below: u32) {
+#[inline(always)]
+pub(crate) fn flat_tail_opaque_w8(dst: &mut [u8], acc: [i32; 3], step: [i32; 3], keep_below: u32) {
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     if detected_features() & 1 != 0 {
         // SAFETY: the cached AVX2 bit above just passed on this process.
@@ -988,7 +993,8 @@ pub(crate) fn flat_tail_opaque_w8(dst: &mut [u8], acc: [i32; 4], step: [i32; 4],
     flat_tail_opaque::<8>(dst, acc, step, keep_below)
 }
 
-pub(crate) fn flat_tail_opaque_w16(dst: &mut [u8], acc: [i32; 4], step: [i32; 4], keep_below: u32) {
+#[inline(always)]
+pub(crate) fn flat_tail_opaque_w16(dst: &mut [u8], acc: [i32; 3], step: [i32; 3], keep_below: u32) {
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     if detected_features() & 2 != 0 {
         // SAFETY: the cached AVX-512F bit above just passed on this process.
@@ -1010,8 +1016,14 @@ pub(crate) fn flat_tail_opaque_w16(dst: &mut [u8], acc: [i32; 4], step: [i32; 4]
 
 #[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
-unsafe fn flat_row_opaque_avx2(dst: &mut [u8], acc: [i32; 4], step: [i32; 4], tail_keep: u32) {
-    flat_row_opaque::<8>(dst, acc, step, tail_keep)
+unsafe fn flat_row_opaque_avx2(
+    dst: &mut [u8],
+    acc: [i32; 3],
+    step: [i32; 3],
+    full_blocks: usize,
+    tail_keep: u32,
+) {
+    flat_row_opaque::<8>(dst, acc, step, full_blocks, tail_keep)
 }
 
 #[cfg(all(
@@ -1019,8 +1031,14 @@ unsafe fn flat_row_opaque_avx2(dst: &mut [u8], acc: [i32; 4], step: [i32; 4], ta
     any(feature = "std", target_feature = "avx512f")
 ))]
 #[target_feature(enable = "avx512f")]
-unsafe fn flat_row_opaque_avx512(dst: &mut [u8], acc: [i32; 4], step: [i32; 4], tail_keep: u32) {
-    flat_row_opaque::<16>(dst, acc, step, tail_keep)
+unsafe fn flat_row_opaque_avx512(
+    dst: &mut [u8],
+    acc: [i32; 3],
+    step: [i32; 3],
+    full_blocks: usize,
+    tail_keep: u32,
+) {
+    flat_row_opaque::<16>(dst, acc, step, full_blocks, tail_keep)
 }
 
 /// Width-selected opaque row covering full blocks plus an
@@ -1028,40 +1046,55 @@ unsafe fn flat_row_opaque_avx512(dst: &mut [u8], acc: [i32; 4], step: [i32; 4], 
 #[inline(always)]
 pub(crate) fn flat_row_opaque_for<const L: usize>(
     dst: &mut [u8],
-    acc: [i32; 4],
-    step: [i32; 4],
+    acc: [i32; 3],
+    step: [i32; 3],
+    full_blocks: usize,
     tail_keep: u32,
 ) {
     if L >= 16 {
-        flat_row_opaque_w16(dst, acc, step, tail_keep)
+        flat_row_opaque_w16(dst, acc, step, full_blocks, tail_keep)
     } else if L >= 8 {
-        flat_row_opaque_w8(dst, acc, step, tail_keep)
+        flat_row_opaque_w8(dst, acc, step, full_blocks, tail_keep)
     } else {
-        flat_row_opaque::<4>(dst, acc, step, tail_keep)
+        flat_row_opaque::<4>(dst, acc, step, full_blocks, tail_keep)
     }
 }
 
-pub(crate) fn flat_row_opaque_w8(dst: &mut [u8], acc: [i32; 4], step: [i32; 4], tail_keep: u32) {
+#[inline(always)]
+pub(crate) fn flat_row_opaque_w8(
+    dst: &mut [u8],
+    acc: [i32; 3],
+    step: [i32; 3],
+    full_blocks: usize,
+    tail_keep: u32,
+) {
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     if detected_features() & 1 != 0 {
         // SAFETY: the cached AVX2 bit above just passed on this process.
-        unsafe { flat_row_opaque_avx2(dst, acc, step, tail_keep) };
+        unsafe { flat_row_opaque_avx2(dst, acc, step, full_blocks, tail_keep) };
         return;
     }
     #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
     {
         // SAFETY: the compiler enabled AVX2 for this target.
-        unsafe { flat_row_opaque_avx2(dst, acc, step, tail_keep) };
+        unsafe { flat_row_opaque_avx2(dst, acc, step, full_blocks, tail_keep) };
         return;
     }
-    flat_row_opaque::<8>(dst, acc, step, tail_keep)
+    flat_row_opaque::<8>(dst, acc, step, full_blocks, tail_keep)
 }
 
-pub(crate) fn flat_row_opaque_w16(dst: &mut [u8], acc: [i32; 4], step: [i32; 4], tail_keep: u32) {
+#[inline(always)]
+pub(crate) fn flat_row_opaque_w16(
+    dst: &mut [u8],
+    acc: [i32; 3],
+    step: [i32; 3],
+    full_blocks: usize,
+    tail_keep: u32,
+) {
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     if detected_features() & 2 != 0 {
         // SAFETY: the cached AVX-512F bit above just passed on this process.
-        unsafe { flat_row_opaque_avx512(dst, acc, step, tail_keep) };
+        unsafe { flat_row_opaque_avx512(dst, acc, step, full_blocks, tail_keep) };
         return;
     }
     #[cfg(all(
@@ -1071,10 +1104,10 @@ pub(crate) fn flat_row_opaque_w16(dst: &mut [u8], acc: [i32; 4], step: [i32; 4],
     ))]
     {
         // SAFETY: the compiler enabled AVX-512F for this target.
-        unsafe { flat_row_opaque_avx512(dst, acc, step, tail_keep) };
+        unsafe { flat_row_opaque_avx512(dst, acc, step, full_blocks, tail_keep) };
         return;
     }
-    flat_row_opaque::<16>(dst, acc, step, tail_keep)
+    flat_row_opaque::<16>(dst, acc, step, full_blocks, tail_keep)
 }
 
 pub(crate) fn world_block_w4(dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx) -> u32 {

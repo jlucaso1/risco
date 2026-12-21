@@ -40,6 +40,19 @@ impl BlendMode {
     }
 }
 
+/// `f64::round` as i64 without the libm call. The sign-aware
+/// half shift matches `round` (half away from zero) for every
+/// finite input, and the saturating cast matches at the
+/// extremes. Callers check finiteness first, so the NaN case
+/// never reaches the cast.
+fn round_i64(value: f64) -> i64 {
+    if value >= 0. {
+        (value + 0.5) as i64
+    } else {
+        (value - 0.5) as i64
+    }
+}
+
 /// Outcome of a plan constructor. `Skip` draws exactly what the
 /// scalar path draws for a culled or degenerate triangle (nothing).
 /// `Ineligible` keeps the whole triangle on the scalar path.
@@ -173,6 +186,68 @@ impl SlimTri {
             Build::Skip => return Build::Skip,
             Build::Ineligible => return Build::Ineligible,
         };
+        Self::from_geometry(geom, colors_in)
+    }
+
+    /// Build a plan from geometry the caller already computed
+    /// for the same ordered triangle. The scalar rasterizer
+    /// derives area, bounds, top-left flags and span product
+    /// for its span walk; feeding those here keeps both paths
+    /// on bit-identical geometry (the products and folds run
+    /// in the same operand order) without recomputing them.
+    /// `xs` and `ys` are winding-ordered, colors already match
+    /// that order, and the bounds are the raw clamped bounds
+    /// before any strip intersection. The sliver and
+    /// span-product guards run here exactly as in
+    /// `plan_geometry`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_new_ordered(
+        xs: [f64; 3],
+        ys: [f64; 3],
+        colors: [[f32; 4]; 3],
+        area: f64,
+        top_left: [bool; 3],
+        span_prod: f64,
+        x_start: u32,
+        x_end: u32,
+        y_start: u32,
+        y_end: u32,
+    ) -> Build<Self> {
+        if !xs.iter().chain(&ys).all(|v| v.is_finite())
+            || !colors
+                .iter()
+                .flatten()
+                .all(|c| c.is_finite() && (0. ..=1.).contains(c))
+        {
+            return Build::Skip;
+        }
+        if !span_prod.is_finite() {
+            return Build::Ineligible;
+        }
+        if area * 16_777_216. < span_prod {
+            return Build::Ineligible;
+        }
+        let step_w_x = [-(ys[2] - ys[1]), -(ys[0] - ys[2]), -(ys[1] - ys[0])];
+        let inv_step_w_x = step_w_x.map(|step| if step == 0. { 0. } else { 1. / step });
+        let geom = PlanGeometry {
+            xs,
+            ys,
+            order: [0, 1, 2],
+            area,
+            span_prod,
+            x_start,
+            x_end,
+            y_start,
+            y_end,
+            top_left,
+            step_w_x,
+            inv_step_w_x,
+            guard_eps: span_prod * (1. / 1_099_511_627_776.),
+        };
+        Self::from_geometry(geom, colors)
+    }
+
+    fn from_geometry(geom: PlanGeometry, colors_in: [[f32; 4]; 3]) -> Build<Self> {
         let PlanGeometry {
             xs,
             ys,
@@ -242,33 +317,53 @@ impl SlimTri {
         if x_end - x_start > 32_768 {
             return Build::Ineligible;
         }
-        let step_bound = 255. * 65_536.;
+        let step_bound = 255 * 65_536;
         let mut step_q = [0i32; 4];
         let mut step_q_y = [0i32; 4];
         for channel in 0..3 {
-            let value = (step_src_x[channel] * premultiply * 255. * 65_536.).round();
-            if !value.is_finite() || value.abs() > step_bound {
+            let raw = step_src_x[channel] * premultiply * 255. * 65_536.;
+            if !raw.is_finite() {
+                return Build::Ineligible;
+            }
+            let value = round_i64(raw);
+            if value > i64::from(step_bound) || value < -i64::from(step_bound) {
                 return Build::Ineligible;
             }
             step_q[channel] = value as i32;
-            let value_y = (step_src_y[channel] * premultiply * 255. * 65_536.).round();
-            if !value_y.is_finite() || value_y.abs() > step_bound {
+            let raw_y = step_src_y[channel] * premultiply * 255. * 65_536.;
+            if !raw_y.is_finite() {
+                return Build::Ineligible;
+            }
+            let value_y = round_i64(raw_y);
+            if value_y > i64::from(step_bound) || value_y < -i64::from(step_bound) {
                 return Build::Ineligible;
             }
             step_q_y[channel] = value_y as i32;
         }
         let alpha_step = match blend {
-            BlendMode::General => (step_src_x[3] * 16_777_216.).round(),
-            _ => 0.,
+            BlendMode::General => {
+                let raw = step_src_x[3] * 16_777_216.;
+                if !raw.is_finite() {
+                    return Build::Ineligible;
+                }
+                round_i64(raw)
+            }
+            _ => 0,
         };
-        if !alpha_step.is_finite() || alpha_step.abs() > 16_777_216. {
+        if !(-16_777_216..=16_777_216).contains(&alpha_step) {
             return Build::Ineligible;
         }
         let alpha_step_y = match blend {
-            BlendMode::General => (step_src_y[3] * 16_777_216.).round(),
-            _ => 0.,
+            BlendMode::General => {
+                let raw = step_src_y[3] * 16_777_216.;
+                if !raw.is_finite() {
+                    return Build::Ineligible;
+                }
+                round_i64(raw)
+            }
+            _ => 0,
         };
-        if !alpha_step_y.is_finite() || alpha_step_y.abs() > 16_777_216. {
+        if !(-16_777_216..=16_777_216).contains(&alpha_step_y) {
             return Build::Ineligible;
         }
         Build::Plan(Self {

@@ -45,6 +45,19 @@ fn round_i32(value: f64) -> i32 {
     }
 }
 
+/// `f64::round` as i64 without the libm call. The sign-aware
+/// half shift matches `round` (half away from zero) for every
+/// finite input, and the saturating cast matches for
+/// infinities and extremes. Callers feed resync and plan
+/// values whose magnitudes the guards already bound.
+fn round_i64(value: f64) -> i64 {
+    if value >= 0. {
+        (value + 0.5) as i64
+    } else {
+        (value - 0.5) as i64
+    }
+}
+
 /// One-pixel form of the kernel blend (`blend_core` at lane
 /// width one), with the same integer operations in the same
 /// order, so fringe bytes match the block kernel exactly. The
@@ -1992,7 +2005,18 @@ impl Target<'_> {
         let xs = [span.tri[0].x, span.tri[1].x, span.tri[2].x];
         let ys = [span.tri[0].y, span.tri[1].y, span.tri[2].y];
         let colors = [span.tri[0].color, span.tri[1].color, span.tri[2].color];
-        match super::SlimTri::try_new(xs, ys, colors, self.width, self.height) {
+        match super::SlimTri::try_new_ordered(
+            xs,
+            ys,
+            colors,
+            span.area,
+            span.top_left,
+            span.span_prod,
+            span.x_start,
+            span.x_end,
+            span.y_start_raw,
+            span.y_end_raw,
+        ) {
             super::Build::Plan(plan) => {
                 match self.kernel_width() {
                     8 => self.rasterize_soft_flat::<8>(&span.tri, &plan),
@@ -2115,11 +2139,10 @@ impl Target<'_> {
             let src = src_from_weights(anchor_w, area, [&tri[0], &tri[1], &tri[2]]);
             let rows_down = i64::from(y_lo - anchor_y);
             for c in 0..3 {
-                acc_row[c] = (src[c] * premultiply * 255. * 65_536.).round() as i64
+                acc_row[c] = round_i64(src[c] * premultiply * 255. * 65_536.)
                     + i64::from(step_q_y[c]) * rows_down;
             }
-            alpha_row =
-                (src[3] * 16_777_216.).round() as i64 + i64::from(alpha_step_q_y) * rows_down;
+            alpha_row = round_i64(src[3] * 16_777_216.) + i64::from(alpha_step_q_y) * rows_down;
         }
         if walk.ok {
             walk.resync(
@@ -2143,9 +2166,9 @@ impl Target<'_> {
                 if y != y_lo {
                     let src = src_from_weights(w0, area, [&tri[0], &tri[1], &tri[2]]);
                     for c in 0..3 {
-                        acc_row[c] = (src[c] * premultiply * 255. * 65_536.).round() as i64;
+                        acc_row[c] = round_i64(src[c] * premultiply * 255. * 65_536.);
                     }
-                    alpha_row = (src[3] * 16_777_216.).round() as i64;
+                    alpha_row = round_i64(src[3] * 16_777_216.);
                 }
                 if walk.ok {
                     walk.resync(
@@ -2199,9 +2222,9 @@ impl Target<'_> {
                 // compound past the one-step contract.
                 let src = src_from_weights(row_w0, area, [&tri[0], &tri[1], &tri[2]]);
                 for c in 0..3 {
-                    acc[c] = (src[c] * premultiply * 255. * 65_536.).round() as i64;
+                    acc[c] = round_i64(src[c] * premultiply * 255. * 65_536.);
                 }
-                alpha_acc = (src[3] * 16_777_216.).round() as i64;
+                alpha_acc = round_i64(src[3] * 16_777_216.);
             }
             for x in outer_first..first {
                 self.soft_fringe::<false>(
@@ -2240,9 +2263,9 @@ impl Target<'_> {
                 let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
                 let src = src_from_weights(w_at, area, [&tri[0], &tri[1], &tri[2]]);
                 for c in 0..3 {
-                    acc_at[c] = (src[c] * premultiply * 255. * 65_536.).round() as i64;
+                    acc_at[c] = round_i64(src[c] * premultiply * 255. * 65_536.);
                 }
-                alpha_at = (src[3] * 16_777_216.).round() as i64;
+                alpha_at = round_i64(src[3] * 16_777_216.);
             }
             while x < last {
                 if last - x < L as u32 {
@@ -2288,8 +2311,9 @@ impl Target<'_> {
                         let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
                         super::flat_row_opaque_for::<L>(
                             &mut self.pixels[base..base + (seg_blocks + 1) * L * 4],
-                            acc_block,
-                            step_q,
+                            [acc_block[0], acc_block[1], acc_block[2]],
+                            [step_q[0], step_q[1], step_q[2]],
+                            seg_blocks,
                             last - tail_x,
                         );
                         for c in 0..3 {
@@ -2302,8 +2326,9 @@ impl Target<'_> {
                         let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
                         super::flat_row_opaque_for::<L>(
                             &mut self.pixels[base..base + seg_blocks * L * 4],
-                            acc_block,
-                            step_q,
+                            [acc_block[0], acc_block[1], acc_block[2]],
+                            [step_q[0], step_q[1], step_q[2]],
+                            seg_blocks,
                             L as u32,
                         );
                         x = tail_x;
@@ -2316,9 +2341,9 @@ impl Target<'_> {
                         let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
                         let src = src_from_weights(w_at, area, [&tri[0], &tri[1], &tri[2]]);
                         for c in 0..3 {
-                            acc_at[c] = (src[c] * premultiply * 255. * 65_536.).round() as i64;
+                            acc_at[c] = round_i64(src[c] * premultiply * 255. * 65_536.);
                         }
-                        alpha_at = (src[3] * 16_777_216.).round() as i64;
+                        alpha_at = round_i64(src[3] * 16_777_216.);
                         resync_x = i64::from(x);
                     }
                     let mut acc_block = [0i32; 4];
@@ -2356,9 +2381,9 @@ impl Target<'_> {
                     let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
                     let src = src_from_weights(w_at, area, [&tri[0], &tri[1], &tri[2]]);
                     for c in 0..3 {
-                        acc_at[c] = (src[c] * premultiply * 255. * 65_536.).round() as i64;
+                        acc_at[c] = round_i64(src[c] * premultiply * 255. * 65_536.);
                     }
-                    alpha_at = (src[3] * 16_777_216.).round() as i64;
+                    alpha_at = round_i64(src[3] * 16_777_216.);
                 }
                 let mut acc_block = [0i32; 4];
                 for c in 0..3 {
@@ -2389,8 +2414,8 @@ impl Target<'_> {
                 if opaque {
                     super::flat_tail_opaque_for::<L>(
                         &mut self.pixels[base..base + L * 4],
-                        acc_block,
-                        step_q,
+                        [acc_block[0], acc_block[1], acc_block[2]],
+                        [step_q[0], step_q[1], step_q[2]],
                         last - x,
                     );
                 } else {
@@ -2517,10 +2542,10 @@ impl Target<'_> {
             let direct = src_from_weights(w_at, plan.area(), [&tri[0], &tri[1], &tri[2]]);
             let mut src = [0i32; 3];
             for c in 0..3 {
-                src[c] = ((direct[c] * plan.premultiply() * 255. * 65_536.).round() as i64)
+                src[c] = (round_i64(direct[c] * plan.premultiply() * 255. * 65_536.))
                     .clamp(-(255 << 16), 2 * (255 << 16)) as i32;
             }
-            let alpha_block = ((direct[3] * 16_777_216.).round() as i64).clamp(0, 1 << 24) as i32;
+            let alpha_block = (round_i64(direct[3] * 16_777_216.)).clamp(0, 1 << 24) as i32;
             (src, alpha_block)
         };
         let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
@@ -4830,7 +4855,7 @@ impl SpanWalk {
             if !slope_i.is_finite() || slope_i.abs() > 4096. {
                 ok = false;
             }
-            slope[i] = (slope_i * 4_294_967_296.).round() as i64;
+            slope[i] = round_i64(slope_i * 4_294_967_296.);
         }
         Self {
             cross: [0; 3],
@@ -4858,7 +4883,7 @@ impl SpanWalk {
                     self.ok = false;
                     return false;
                 }
-                self.cross[i] = (c * 4_294_967_296.).round() as i64;
+                self.cross[i] = round_i64(c * 4_294_967_296.);
             }
         }
         true
