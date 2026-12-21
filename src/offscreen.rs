@@ -696,9 +696,7 @@ impl Target<'_> {
             // Packed rows form one run; trailing bytes past the last
             // row stay untouched.
             let extent = row_bytes * self.height as usize;
-            for pixel in self.pixels[..extent].as_chunks_mut::<4>().0 {
-                pixel.copy_from_slice(&stored);
-            }
+            self.pixels[..extent].as_chunks_mut::<4>().0.fill(stored);
         } else {
             self.fill_stored_span(0, self.width as usize, 0, self.height as usize, stored);
         }
