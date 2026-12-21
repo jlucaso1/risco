@@ -685,7 +685,7 @@ This optional executable needs the system Vulkan loader. It samples memory befor
 
 ## Test
 
-[CI](.github/workflows/ci.yml) checks Ubuntu 26.04 and Windows with the minimum Rust version from `Cargo.toml`. Install `libwayland-dev` and `libvulkan-dev` for graphics builds, plus `libfreetype-dev` for `vector-font`. CPU-only builds need none of them. CI installs `fonts-dejavu-core`, and local font tests skip when no supported system font is present. Run the package check from a clean checkout.
+[CI](.github/workflows/ci.yml) checks Ubuntu 26.04 and Windows with the pinned nightly from [rust-toolchain.toml](rust-toolchain.toml) (`nightly-2026-11-13`). The pin replaces the numeric MSRV that `Cargo.toml` used to carry. Forge v0.2.3 bundles a backend plugin for this nightly on Linux and Windows, and the CI jobs install it through rustup with the `clippy` and `rustfmt` components. Build with that toolchain. Install `libwayland-dev` and `libvulkan-dev` for graphics builds, plus `libfreetype-dev` for `vector-font`. CPU-only builds need none of them. CI installs `fonts-dejavu-core`, and local font tests skip when no supported system font is present. Run the package check from a clean checkout.
 
 Run `./tools/shaders.sh --check` with `glslc` and `spirv-tools`. It diffs the sources and checked-in artifacts against `shaders.manifest`, so a swapped or stale binary fails. It validates a fresh compilation without comparing bytes, since glslc versions differ. This leaves the working tree unchanged.
 

@@ -298,7 +298,7 @@ impl Face {
         // The font is confined to one thread, and no other borrow of the
         // face is live while a scan runs.
         let status = unsafe { FT_Get_Kerning(self.raw, left, right, 0, &mut pair) };
-        (status == 0).then(|| pair.x as f32 / SUBPIXEL_SCALE)
+        (status == 0).then_some(pair.x as f32 / SUBPIXEL_SCALE)
     }
 
     pub(super) fn load_glyph(&self, ch: char, area_left: &mut usize) -> DrawResult<StagedGlyph> {

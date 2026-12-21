@@ -19,10 +19,12 @@ env:
   CARGO_TERM_COLOR: always
   # Forge's backend plugin links against one exact rustc, so both the
   # Forge release and its toolchain are pinned and part of every store
-  # cache key. The crate's MSRV is that same toolchain, so every job
-  # runs through Forge and no plain-Cargo job is needed.
+  # cache key. The pinned nightly replaces the crate MSRV. Forge
+  # v0.2.3 bundles a backend plugin for nightly-2026-11-13 (see the
+  # rustc_toolchains list in its release manifest) on Linux and
+  # Windows, and every job selects that toolchain through rustup.
   FORGE_VERSION: v0.2.3
-  FORGE_TOOLCHAIN: 1.100.1
+  FORGE_TOOLCHAIN: nightly-2026-11-13
 
 jobs:
   forge:
@@ -38,7 +40,7 @@ jobs:
       # Windows support in Forge is experimental and opt-in, on the
       # native Windows runner as well as when cross-compiling.
       FORGE_EXPERIMENTAL_WINDOWS: '1'
-      RUSTUP_TOOLCHAIN: '1.100.1'
+      RUSTUP_TOOLCHAIN: 'nightly-2026-11-13'
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v7
@@ -48,6 +50,8 @@ jobs:
         uses: ./.github/actions/install-forge
         with:
           apt-packages: libwayland-dev libvulkan-dev libfreetype-dev fonts-dejavu-core glslc spirv-tools
+      - name: Install the pinned nightly toolchain
+        run: rustup toolchain install nightly-2026-11-13 --profile minimal --component clippy --component rustfmt
       - name: Add portable check targets (Linux)
         if: runner.os == 'Linux'
         run: rustup target add wasm32-unknown-unknown thumbv7em-none-eabihf
@@ -98,7 +102,7 @@ jobs:
       run:
         shell: bash
     env:
-      RUSTUP_TOOLCHAIN: '1.100.1'
+      RUSTUP_TOOLCHAIN: 'nightly-2026-11-13'
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v7
@@ -109,6 +113,8 @@ jobs:
         uses: ./.github/actions/install-forge
         with:
           apt-packages: libwayland-dev libvulkan-dev libfreetype-dev fonts-dejavu-core valgrind jq
+      - name: Install the pinned nightly toolchain
+        run: rustup toolchain install nightly-2026-11-13 --profile minimal --component clippy --component rustfmt
       - name: Run deterministic budget gate
         id: budget
         run: |
