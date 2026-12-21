@@ -244,6 +244,7 @@ pub struct DynamicFont {
     cache: HashMap<(u32, u32), usize>,
     kern_cache: HashMap<(u32, u32, u32), f32>,
     fallback: Option<char>,
+    font_id: u64,
     pixel_size: u32,
     ascent: f32,
     line_height: f32,
@@ -275,6 +276,21 @@ pub struct DynamicFont {
 const MAX_FACES: usize = 16;
 const MAX_KERN_ENTRIES: usize = 8192;
 
+/// Process-wide font identity. Texture slots record the identity of
+/// the font their revision counter belongs to, so updating a slot
+/// from a different font never reads one font's journal against
+/// another's revision.
+static NEXT_FONT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn mint_font_id() -> DrawResult<u64> {
+    use std::sync::atomic::Ordering;
+    NEXT_FONT_ID
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .ok()
+        .filter(|&n| n != 0)
+        .ok_or(Error::CapacityOverflow)
+}
+
 impl DynamicFont {
     /// Open the primary face at `pixel_size` with the default budget
     /// (a 1024 by 1024 page, 4096 glyphs) and `fallback` as the
@@ -301,6 +317,7 @@ impl DynamicFont {
             return Err(Error::InvalidFont);
         }
         budget.validate()?;
+        let font_id = mint_font_id()?;
         let library = Library::init()?;
         let face = Face::new(&library, path)?;
         if !face.set_pixel_sizes(pixel_size) {
@@ -338,6 +355,7 @@ impl DynamicFont {
             cache: HashMap::new(),
             kern_cache: HashMap::new(),
             fallback,
+            font_id,
             pixel_size,
             ascent,
             line_height,
@@ -428,6 +446,10 @@ impl DynamicFont {
 
     pub(crate) fn atlas_revision(&self) -> u64 {
         self.revision
+    }
+
+    pub(crate) const fn font_id(&self) -> u64 {
+        self.font_id
     }
 
     pub(crate) fn atlas_upload_since(&self, since: u64) -> AtlasUpload {

@@ -18,6 +18,9 @@ struct SlotSpec {
     // start at 1, so updates against a font slot fail the id check.
     image_id: u64,
     revision: u64,
+    // Owning dynamic font identity, zero for image and fixed-font
+    // slots. A slot revision is meaningless against another font.
+    font_id: u64,
     format: u32,
     components: vk::ComponentMapping,
 }
@@ -35,6 +38,7 @@ pub(super) struct VkSlot {
     pub generation: u32,
     image_id: u64,
     revision: u64,
+    font_id: u64,
     width: u32,
     height: u32,
     alive: bool,
@@ -218,6 +222,7 @@ impl TextureStore {
             height,
             image_id,
             revision,
+            font_id,
             format,
             components,
         } = spec;
@@ -232,6 +237,7 @@ impl TextureStore {
             device,
             image_id,
             revision,
+            font_id,
             width,
             height,
             alive: true,
@@ -557,6 +563,7 @@ impl<const N: usize> super::Gpu<'_, N> {
                 height: image.height(),
                 image_id: image.id,
                 revision: image.revision,
+                font_id: 0,
                 format: vk::FORMAT_R8G8B8A8_UNORM,
                 components: vk::ComponentMapping::default(),
             },
@@ -569,7 +576,7 @@ impl<const N: usize> super::Gpu<'_, N> {
         &mut self,
         coverage: &crate::FontCoverage,
     ) -> DrawResult<Texture> {
-        self.create_coverage_texture(coverage.width(), coverage.height(), coverage.pixels(), 0)
+        self.create_coverage_texture(coverage.width(), coverage.height(), coverage.pixels(), 0, 0)
     }
 
     /// Upload a dynamic atlas page. The slot records the font
@@ -585,6 +592,7 @@ impl<const N: usize> super::Gpu<'_, N> {
             font.atlas_height(),
             font.atlas_pixels(),
             font.atlas_revision(),
+            font.font_id(),
         )
     }
 
@@ -595,6 +603,7 @@ impl<const N: usize> super::Gpu<'_, N> {
         height: u32,
         pixels: &[u8],
         revision: u64,
+        font_id: u64,
     ) -> DrawResult<Texture> {
         #[cfg(test)]
         if let Some(error) = self.fail_next.take() {
@@ -635,6 +644,7 @@ impl<const N: usize> super::Gpu<'_, N> {
                 height,
                 image_id: 0,
                 revision,
+                font_id,
                 format,
                 components,
             },
@@ -662,6 +672,9 @@ impl<const N: usize> super::Gpu<'_, N> {
             let slot = self.textures.slot(texture)?;
             if slot.image_id != 0 {
                 return Err(Error::InvalidTexture);
+            }
+            if slot.font_id != font.font_id() {
+                return Err(Error::InvalidFont);
             }
             if slot.width != font.atlas_width() || slot.height != font.atlas_height() {
                 return Err(Error::InvalidFont);

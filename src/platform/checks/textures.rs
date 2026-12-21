@@ -922,6 +922,15 @@ fn dynamic_font_texture_updates_only_new_glyphs() -> DrawResult {
             gpu.update_dynamic_font_texture(texture, &small),
             Err(crate::Error::InvalidFont)
         );
+        // A different font with the same page size still cannot
+        // update this texture: its revision journal is unrelated,
+        // even when the counters happen to agree.
+        let mut other_font = DynamicFont::load(&path, 32, Some('?'))?;
+        other_font.measure("Z")?;
+        assert_eq!(
+            gpu.update_dynamic_font_texture(texture, &other_font),
+            Err(crate::Error::InvalidFont)
+        );
         let plain = Image::new(1, 1, &[255; 4])?;
         let plain_texture = gpu.create_texture(&plain)?;
         assert_eq!(
