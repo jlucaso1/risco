@@ -2359,10 +2359,12 @@ impl Connection {
             self.dispatch_timed(Some(capped_wait(left)), self.wake_fd())?;
         }
     }
+}
 
+#[cfg(feature = "soft-present")]
+impl Connection {
     /// Whether the compositor advertised `wl_shm`. Checked by
     /// `with_cpu_window` before the body runs.
-    #[cfg(feature = "soft-present")]
     pub fn has_shm(&self) -> bool {
         !self.state.shm.get().is_null()
     }
@@ -2370,7 +2372,6 @@ impl Connection {
     /// Retire the outstanding frame callback so the queued
     /// redraw behind it can proceed. Used when a present is
     /// skipped: no commit remains to complete the callback.
-    #[cfg(feature = "soft-present")]
     fn retire_frame_callback(&self) {
         let callback = self.state.callback.replace(null_mut());
         if !callback.is_null() {
@@ -2389,7 +2390,6 @@ impl Connection {
     /// change landed during the wait and the frame must be
     /// skipped. Only one frame may be active at a time: a nested
     /// acquire fails with `InvalidWindow`.
-    #[cfg(feature = "soft-present")]
     fn cpu_acquire(
         &self,
         width: u32,
@@ -2410,7 +2410,6 @@ impl Connection {
     /// Attach, damage and commit one acquired buffer half, then
     /// flip the alternation. Consumes the active frame guard
     /// whether the commit succeeds or the connection is gone.
-    #[cfg(feature = "soft-present")]
     pub(super) fn cpu_commit(&self, acquire: &super::CpuBufferToken) -> DrawResult {
         self.state.cpu_frame_active.set(false);
         // SAFETY: Acquire installed the pool this index names and
@@ -2497,7 +2496,6 @@ impl Connection {
     /// copied presents, and likewise when a size change skips
     /// the frame. The returned token names the released buffer
     /// half the caller may fill.
-    #[cfg(feature = "soft-present")]
     pub(crate) fn cpu_begin(
         &self,
         width: u32,
@@ -2512,7 +2510,6 @@ impl Connection {
     /// Abandon the active frame without presenting it. The
     /// buffer stays released and unflipped, so the next acquire
     /// reuses the same half.
-    #[cfg(feature = "soft-present")]
     pub(crate) fn cpu_abandon(&self) {
         self.state.cpu_frame_active.set(false);
     }
@@ -2531,7 +2528,6 @@ impl Connection {
     /// frame without attaching it. `premultiplied` selects the
     /// input alpha form; the copy into the buffer half differs,
     /// nothing else does.
-    #[cfg(feature = "soft-present")]
     pub(super) fn present_frame(
         &self,
         pixels: &[u8],
@@ -2562,7 +2558,6 @@ impl Connection {
     /// the current slots (0, 1) and the retired slots (2, 3), so a
     /// release event still finds its slot whichever pool owns the
     /// buffer. Moving back restores the same pair on failure.
-    #[cfg(feature = "soft-present")]
     fn move_cpu_slots<const FROM: usize, const TO: usize>(&self) {
         for i in 0..2 {
             self.state.cpu_buffers[TO + i]
@@ -2571,7 +2566,6 @@ impl Connection {
         }
     }
 
-    #[cfg(feature = "soft-present")]
     fn cpu_acquire_inner(
         &self,
         width: u32,
@@ -2693,7 +2687,6 @@ impl Connection {
     /// prove release, since the compositor may still be reading.
     /// A close racing the wait ends it with Disconnected instead
     /// of blocking the window thread forever.
-    #[cfg(feature = "soft-present")]
     fn wait_cpu_released(&self, slots: &[usize]) -> DrawResult {
         while slots
             .iter()
@@ -2710,7 +2703,6 @@ impl Connection {
     /// Wait until both retired-pool buffers have released. A
     /// close racing the wait ends it with Disconnected and
     /// leaves the retired pool installed for Drop to release.
-    #[cfg(feature = "soft-present")]
     fn wait_retired_releases(&self) -> DrawResult {
         self.wait_cpu_released(&[2, 3])
     }
@@ -2718,7 +2710,6 @@ impl Connection {
     /// Destroy the retired pool when both of its buffers have
     /// already released. Non-blocking: an unreleased pool stays
     /// installed for the next resize or for Drop.
-    #[cfg(feature = "soft-present")]
     fn finish_retired_if_released(&self) {
         if self.state.cpu_released[2].get()
             && self.state.cpu_released[3].get()
@@ -2740,7 +2731,6 @@ impl Connection {
     /// `pool` holds proxies of this connection and a mapping of
     /// exactly twice `pool.len` bytes. No frame may be in flight
     /// on it.
-    #[cfg(feature = "soft-present")]
     unsafe fn destroy_cpu_pool(&self, pool: &CpuPool) {
         unsafe {
             for &buffer in &pool.buffers {
@@ -2770,7 +2760,6 @@ impl Connection {
     /// their doubled byte count fits the i32 pool size argument.
     /// The caller checked both through `present_len`. Slots 0
     /// and 1 are free.
-    #[cfg(feature = "soft-present")]
     unsafe fn make_cpu_pool(&self, width: u32, height: u32, format: u32) -> DrawResult<CpuPool> {
         unsafe {
             let len = (width as usize) * (height as usize) * 4;
@@ -2863,7 +2852,9 @@ impl Connection {
             })
         }
     }
+}
 
+impl Connection {
     pub fn poll(&self) -> DrawResult<Event> {
         #[link(name = "wayland-client")]
         unsafe extern "C" {
