@@ -14,5 +14,5 @@ src/platform/wayland/wake.rs 3 0
 src/platform/win32.rs 59 3
 src/soft/kernel.rs 49 14
 src/soft/pool.rs 4 2
-src/soft/target.rs 37 3
+src/soft/target.rs 39 3
 src/vector_font/ft.rs 14 1
