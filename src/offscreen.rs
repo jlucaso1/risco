@@ -1546,16 +1546,7 @@ impl Target<'_> {
         {
             return;
         }
-        let make_node = |vertex: &Vertex| {
-            let [x, y, z] = vertex.position;
-            Node {
-                x: f64::from(x),
-                y: f64::from(y),
-                z: f64::from(z),
-                color: vertex.color.map(|c| f32::from(c) / 255.),
-            }
-        };
-        let nodes = [make_node(&tri[0]), make_node(&tri[1]), make_node(&tri[2])];
+        let nodes = core::array::from_fn(|i| Node::from_vertex(&tri[i]));
         // The common case keeps every Z in range and rasterizes in
         // place. Only a triangle that crosses a plane pays for clipping,
         // and only against the planes it crosses. A clipped
@@ -2015,16 +2006,7 @@ impl Target<'_> {
 /// their top-left flags and doubled area, for exact per-pixel
 /// recomputation outside the rasterizer dispatch.
 pub(crate) fn ordered_nodes(tri: &[Vertex; 3]) -> ([Node; 3], [bool; 3], f64) {
-    let mut nodes = [Node::default(); 3];
-    for (node, vertex) in nodes.iter_mut().zip(tri.iter()) {
-        let [x, y, z] = vertex.position;
-        *node = Node {
-            x: f64::from(x),
-            y: f64::from(y),
-            z: f64::from(z),
-            color: vertex.color.map(|c| f32::from(c) / 255.),
-        };
-    }
+    let mut nodes = core::array::from_fn(|i| Node::from_vertex(&tri[i]));
     let area = edge(nodes[0], nodes[1], nodes[2].x, nodes[2].y);
     if area < 0. {
         nodes.swap(1, 2);
@@ -2183,6 +2165,20 @@ pub(crate) struct Node {
     pub(crate) y: f64,
     pub(crate) z: f64,
     pub(crate) color: [f32; 4],
+}
+
+impl Node {
+    /// Rasterizer node of one vertex, with straight f32 color channels.
+    #[inline]
+    fn from_vertex(vertex: &Vertex) -> Self {
+        let [x, y, z] = vertex.position;
+        Self {
+            x: f64::from(x),
+            y: f64::from(y),
+            z: f64::from(z),
+            color: vertex.color.map(|c| f32::from(c) / 255.),
+        }
+    }
 }
 
 // Bounds at the call sites are ordered and finite (0 and a u32 extent, or
