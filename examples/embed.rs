@@ -323,8 +323,10 @@ mod host {
     }
 
     // SAFETY: The dispatcher runs only while the boxed host lives
-    // on this thread, and the argument layouts match the events
-    // handled below, exactly as in the core backend.
+    // on this thread. The data pointer keeps the mutable
+    // provenance of the box it came from, no reference to the host
+    // is live across a dispatch, and the argument layouts match
+    // the events handled below, exactly as in the core backend.
     unsafe extern "C" fn dispatch(
         data: *const c_void,
         object: Ptr,
@@ -367,6 +369,10 @@ mod host {
                         host.compositor_version = version;
                     }
                 }
+            } else if object == host.wm && opcode == 0 {
+                // xdg_wm_base.ping. Answer pong with the same
+                // serial, opcode 3, as the core backend does.
+                wl_proxy_marshal_flags(host.wm, 3, null(), host.wm_version, 0, (*args).uint);
             } else if object == host.xdg && opcode == 0 {
                 host.configured = true;
                 wl_proxy_marshal_flags(host.xdg, 4, null(), host.wm_version, 0, (*args).uint);
@@ -387,9 +393,10 @@ mod host {
         0
     }
 
-    // SAFETY: The proxy belongs to this host connection on this thread.
-    unsafe fn watch(host: &Host, proxy: Ptr) {
-        let data = std::ptr::from_ref(host).cast::<c_void>();
+    // SAFETY: The proxy belongs to this host connection on this
+    // thread, and `host` keeps mutable provenance from the box.
+    unsafe fn watch(host: *mut Host, proxy: Ptr) {
+        let data = host.cast::<c_void>();
         // SAFETY: The caller contract covers the proxy and data.
         unsafe {
             wl_proxy_add_dispatcher(proxy, dispatch, data, null_mut());
@@ -439,11 +446,14 @@ mod host {
                 null_mut::<c_void>(),
             );
             host.registry = registry;
-            watch(&host, registry);
+            watch(&mut *host, registry);
             if wl_display_roundtrip(display) < 0 || host.compositor.is_null() || host.wm.is_null() {
                 wl_display_disconnect(display);
                 return Err(Error::MissingProtocol);
             }
+            // Ping arrives on the wm base itself, so it needs a
+            // dispatcher of its own from here on.
+            watch(&mut *host, host.wm);
             let surface = wl_proxy_marshal_flags(
                 host.compositor,
                 0,
@@ -453,7 +463,7 @@ mod host {
                 null_mut::<c_void>(),
             );
             host.surface = surface;
-            watch(&host, surface);
+            watch(&mut *host, surface);
             let xdg = wl_proxy_marshal_flags(
                 host.wm,
                 2,
@@ -464,11 +474,11 @@ mod host {
                 surface,
             );
             host.xdg = xdg;
-            watch(&host, xdg);
+            watch(&mut *host, xdg);
             let top =
                 wl_proxy_marshal_flags(xdg, 1, &TOP, host.wm_version, 0, null_mut::<c_void>());
             host.top = top;
-            watch(&host, top);
+            watch(&mut *host, top);
             wl_proxy_marshal_flags(
                 top,
                 2,
