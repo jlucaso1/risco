@@ -107,6 +107,12 @@ const CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// keep the rectangle scan.
 const SPAN_REJECT_MIN_WIDTH: u32 = 128;
 
+/// Far-plane step the backdrop depth test compares against. The
+/// tracked depth minimum only feeds that test, so balancing
+/// scans may stop once the minimum reaches this value: every
+/// later decision in the composition reads the same outcome.
+const BACKDROP_DEPTH: f32 = 65534. / 65535.;
+
 fn cache_entry_bytes(entry: &super::PlanCache) -> usize {
     entry.snapshot.len() * size_of::<Vertex>()
         + match &entry.kind {
@@ -2678,6 +2684,58 @@ impl Target<'_> {
             plan.xs()[0] - plan.xs()[2],
             plan.xs()[1] - plan.xs()[0],
         ];
+        // Carried attribute anchors in f64: inverse w, depth and
+        // colors over w at the row-start column, stepped down by
+        // the per-row gradients and re-evaluated from the edge
+        // weights every 256 rows from the triangle top. Horizontal
+        // resyncs step the anchor in f64 instead of re-evaluating
+        // the perspective weights, so a row pays one evaluation
+        // per 256 rows rather than one per row and one per 128
+        // pixels. The anchor drift between resyncs stays orders
+        // below the f32 kernel precision and the depth tie band,
+        // and the 256-row re-evaluation bounds it exactly as the
+        // stepped row weights bound theirs.
+        let grad_y = |values: [f64; 3]| (0..3).map(|i| values[i] * step_w_y[i] / area).sum::<f64>();
+        let step_iw_y64 = grad_y(raw.inv_w);
+        let step_zw_y64 = grad_y(raw.depth);
+        let cw_raw: [[f64; 4]; 3] =
+            core::array::from_fn(|i| core::array::from_fn(|c| raw.colors[i][c] * raw.inv_w[i]));
+        let mut step_cw_y64: [f64; 4] =
+            core::array::from_fn(|c| grad_y([cw_raw[0][c], cw_raw[1][c], cw_raw[2][c]]));
+        for channel in step_cw_y64[..3].iter_mut() {
+            *channel *= 255. * premultiply;
+        }
+        let step_iw_x64 = plan.step_iw_x();
+        let step_zw_x64 = plan.step_zw_x();
+        let mut step_cw_x64 = plan.step_cw_x();
+        for channel in step_cw_x64[..3].iter_mut() {
+            *channel *= 255. * premultiply;
+        }
+        let seed_anchor = |row_y: u32| -> (f64, [f64; 4], f64) {
+            let w = weights_at(
+                plan.xs(),
+                plan.ys(),
+                f64::from(plan.x_start()) + 0.5,
+                f64::from(row_y) + 0.5,
+            );
+            let (iw, cw, zw) = plan.eval_weights(w);
+            let mut scaled = cw;
+            for channel in scaled[..3].iter_mut() {
+                *channel *= 255. * premultiply;
+            }
+            (iw, scaled, zw)
+        };
+        let tri_top = plan.y_start();
+        let anchor_y = tri_top + ((y_lo - tri_top) / 256) * 256;
+        let (mut row_iw, mut row_cw, mut row_zw) = seed_anchor(anchor_y);
+        {
+            let rows_down = f64::from(y_lo - anchor_y);
+            row_iw += step_iw_y64 * rows_down;
+            row_zw += step_zw_y64 * rows_down;
+            for c in 0..4 {
+                row_cw[c] += step_cw_y64[c] * rows_down;
+            }
+        }
         let mut w0 = weights_at(
             plan.xs(),
             plan.ys(),
@@ -2701,23 +2759,34 @@ impl Target<'_> {
             for i in 0..3 {
                 w0[i] += step_w_y[i];
             }
-            let mut resync_x: i64 = i64::from(outer_first) - 128;
-            let mut acc_iw = 0f32;
-            let mut acc_zw = 0f64;
-            let mut acc_cw = [0f32; 4];
+            if y > y_lo {
+                if (y - tri_top) % 256 == 0 {
+                    (row_iw, row_cw, row_zw) = seed_anchor(y);
+                } else {
+                    row_iw += step_iw_y64;
+                    row_zw += step_zw_y64;
+                    for c in 0..4 {
+                        row_cw[c] += step_cw_y64[c];
+                    }
+                }
+            }
+            let mut anchor_x: i64 = i64::from(plan.x_start());
+            let mut acc_iw = row_iw;
+            let mut acc_zw = row_zw;
+            let mut acc_cw = row_cw;
             for x in outer_first..first {
                 self.world_fringe::<false>(
                     plan,
                     py,
                     y,
                     x,
-                    step_iw,
-                    step_zw,
-                    step_cw,
+                    step_iw_x64,
+                    step_zw_x64,
+                    step_cw_x64,
                     &mut acc_iw,
                     &mut acc_zw,
                     &mut acc_cw,
-                    &mut resync_x,
+                    &mut anchor_x,
                     row_w0,
                     plan.x_start(),
                     raw,
@@ -2729,27 +2798,23 @@ impl Target<'_> {
             }
             let mut x = first;
             while x < last {
-                if i64::from(x) - resync_x >= 128 {
-                    let dxw = f64::from(x - plan.x_start());
-                    let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
-                    let (iw, cw, zw) = plan.eval_weights(w_at);
-                    acc_iw = iw as f32;
-                    acc_zw = zw;
-                    for c in 0..3 {
-                        acc_cw[c] = (cw[c] * 255. * premultiply) as f32;
+                if i64::from(x) - anchor_x >= 128 {
+                    let d = (i64::from(x) - anchor_x) as f64;
+                    acc_iw += step_iw_x64 * d;
+                    acc_zw += step_zw_x64 * d;
+                    for c in 0..4 {
+                        acc_cw[c] += step_cw_x64[c] * d;
                     }
-                    acc_cw[3] = cw[3] as f32;
-                    resync_x = i64::from(x);
+                    anchor_x = i64::from(x);
                 }
                 if last - x < L as u32 {
                     break;
                 }
-                let dx = (x as i64 - resync_x) as f32;
-                let dx64 = (x as i64 - resync_x) as f64;
+                let dx64 = (i64::from(x) - anchor_x) as f64;
                 let ctx = super::WorldCtx {
-                    acc_iw: acc_iw + step_iw * dx,
+                    acc_iw: (acc_iw + step_iw_x64 * dx64) as f32,
                     step_iw,
-                    acc_cw: core::array::from_fn(|c| acc_cw[c] + step_cw[c] * dx),
+                    acc_cw: core::array::from_fn(|c| (acc_cw[c] + step_cw_x64[c] * dx64) as f32),
                     step_cw,
                     acc_zw: acc_zw + step_zw * dx64,
                     step_zw,
@@ -2771,10 +2836,13 @@ impl Target<'_> {
                         }
                     }
                 }
-                if self.track_depth_min {
+                if self.track_depth_min && self.depth_min > BACKDROP_DEPTH {
                     for &stored in &self.depth[depth_base..depth_base + L] {
                         if stored < self.depth_min {
                             self.depth_min = stored;
+                            if stored <= BACKDROP_DEPTH {
+                                break;
+                            }
                         }
                     }
                 }
@@ -2788,13 +2856,13 @@ impl Target<'_> {
                     py,
                     y,
                     lane_x,
-                    step_iw,
-                    step_zw,
-                    step_cw,
+                    step_iw_x64,
+                    step_zw_x64,
+                    step_cw_x64,
                     &mut acc_iw,
                     &mut acc_zw,
                     &mut acc_cw,
-                    &mut resync_x,
+                    &mut anchor_x,
                     row_w0,
                     plan.x_start(),
                     raw,
@@ -2810,13 +2878,13 @@ impl Target<'_> {
                     py,
                     y,
                     lane_x,
-                    step_iw,
-                    step_zw,
-                    step_cw,
+                    step_iw_x64,
+                    step_zw_x64,
+                    step_cw_x64,
                     &mut acc_iw,
                     &mut acc_zw,
                     &mut acc_cw,
-                    &mut resync_x,
+                    &mut anchor_x,
                     row_w0,
                     plan.x_start(),
                     raw,
@@ -2838,13 +2906,16 @@ impl Target<'_> {
         (0..3).all(|i| w[i] > 0. || (w[i] == 0. && top_left[i]))
     }
 
-    /// One world fringe or tail pixel on the f32 accumulator path
-    /// with the integer blend. Coverage, depth ties and color
-    /// guard-band lanes go back to the scalar f64 pixel, so the
-    /// stored bytes and depth match the reference exactly. With
-    /// `PROVEN` the pixel sits inside the proven interior span,
-    /// so the coverage retest is skipped; depth ties still take
-    /// the scalar pixel.
+    /// One world fringe or tail pixel on the carried f64 anchor
+    /// path with the integer blend. Coverage, depth ties and
+    /// color guard-band lanes go back to the scalar f64 pixel, so
+    /// the stored bytes and depth match the reference exactly.
+    /// With `PROVEN` the pixel sits inside the proven interior
+    /// span, so the coverage retest is skipped; depth ties still
+    /// take the scalar pixel. The accumulators hold the anchor
+    /// values at `anchor_x`: inverse w, depth, and colors over w
+    /// in byte units with the constant-alpha premultiply applied
+    /// (alpha lane in 0..1 units over w), stepped in f64.
     #[cfg(feature = "soft")]
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
@@ -2854,13 +2925,13 @@ impl Target<'_> {
         py: f64,
         y: u32,
         x: u32,
-        step_iw: f32,
+        step_iw: f64,
         step_zw: f64,
-        step_cw: [f32; 4],
-        acc_iw: &mut f32,
+        step_cw: [f64; 4],
+        acc_iw: &mut f64,
         acc_zw: &mut f64,
-        acc_cw: &mut [f32; 4],
-        resync_x: &mut i64,
+        acc_cw: &mut [f64; 4],
+        anchor_x: &mut i64,
         row_w0: [f64; 3],
         x_start: u32,
         raw: &super::WorldTriRaw,
@@ -2886,33 +2957,22 @@ impl Target<'_> {
                 }
             }
         }
-        if i64::from(x) - *resync_x >= 128 {
-            let dxw = f64::from(x - x_start);
-            let w_at = core::array::from_fn(|i| row_w0[i] + plan.step_w_x()[i] * dxw);
-            let (iw, cw, zw) = plan.eval_weights(w_at);
-            *acc_iw = iw as f32;
-            *acc_zw = zw;
-            // Same gradient contract as the kernel ctx: color
-            // lanes premultiplied for the constant alpha blend,
-            // alpha lane in 0..1 units over w.
-            let premultiply = if blend == super::BlendMode::ConstAlpha {
-                const_alpha_q as f64 / 16_777_216.
-            } else {
-                1.
-            };
-            for c in 0..3 {
-                acc_cw[c] = (cw[c] * 255. * premultiply) as f32;
+        if i64::from(x) - *anchor_x >= 128 {
+            let d = (i64::from(x) - *anchor_x) as f64;
+            *acc_iw += step_iw * d;
+            *acc_zw += step_zw * d;
+            for c in 0..4 {
+                acc_cw[c] += step_cw[c] * d;
             }
-            acc_cw[3] = cw[3] as f32;
-            *resync_x = i64::from(x);
+            *anchor_x = i64::from(x);
         }
-        let dx = (i64::from(x) - *resync_x) as f32;
+        let dx = (i64::from(x) - *anchor_x) as f64;
         let iw = *acc_iw + step_iw * dx;
         if !(iw.is_finite() && iw > 0.) {
             self.world_pixel(raw, &top_left, area, x, y);
             return;
         }
-        let depth64 = *acc_zw + step_zw * (i64::from(x) - *resync_x) as f64;
+        let depth64 = *acc_zw + step_zw * dx;
         let depth_index = (y - self.y_offset) as usize * self.width as usize + x as usize;
         let stored = self.depth[depth_index];
         let near_tie = (depth64 - f64::from(stored)).abs() <= 1e-5
@@ -2990,7 +3050,6 @@ impl Target<'_> {
     /// scalar path.
     #[cfg(feature = "soft")]
     pub(crate) fn draw_backdrop(&mut self, batch: &Batch) {
-        const BACKDROP_DEPTH: f32 = 65534. / 65535.;
         // `depth_min` tracks the smallest depth written since
         // the composition clear (1.0 while a pixel is unwritten),
         // so this decides the pass without scanning the buffer.
@@ -3014,7 +3073,6 @@ impl Target<'_> {
         // literal sits a hair below the f32 value and would let
         // the backdrop overwrite fragments stored exactly at the
         // threshold, breaking the strict tie behavior.
-        const BACKDROP_DEPTH: f32 = 65534. / 65535.;
         let flattened = tri.map(|mut vertex| {
             if vertex.position[2].is_finite() {
                 vertex.position[2] = 0.;
@@ -3126,7 +3184,6 @@ impl Target<'_> {
         x: u32,
         y: u32,
     ) {
-        const BACKDROP_DEPTH: f32 = 65534. / 65535.;
         let depth_index = (y - self.y_offset) as usize * self.width as usize + x as usize;
         if self.depth[depth_index] <= BACKDROP_DEPTH {
             return;
@@ -3152,7 +3209,6 @@ impl Target<'_> {
         area: f64,
         plan: &super::SlimTri,
     ) {
-        const BACKDROP_DEPTH: f32 = 65534. / 65535.;
         let tri = plan_nodes(plan);
         let plan_area = plan.area();
         let premultiply = plan.premultiply();
