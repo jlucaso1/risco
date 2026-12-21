@@ -94,8 +94,9 @@ fn store_packed<const L: usize>(dst: &mut [u8], packed: Simd<u32, L>) {
 /// channels are straight Q16 byte values, or premultiplied Q16
 /// values when `premultiplied` holds. `alpha_q` is the Q24 alpha
 /// fraction per lane (a splat for the constant modes). Returns the
-/// blended packed pixels, an always-empty fallback mask, and the
-/// packed destination for caller-side lane restoration.
+/// blended packed pixels and the packed destination for
+/// caller-side lane restoration. Color lanes never fall back (see
+/// the contract below), so no mask rides along.
 ///
 /// Color contract: near-identical to the direct f64 reference, at
 /// most one byte step per channel apart. Accumulators resync from
@@ -147,7 +148,7 @@ fn blend_core<
     dst: &[u8],
     src: [Simd<i32, L>; 3],
     alpha_q: Simd<i32, L>,
-) -> (Simd<u32, L>, Mask<i32, L>, Simd<u32, L>) {
+) -> (Simd<u32, L>, Simd<u32, L>) {
     // Callers pass a splat already proven inside [0, 1<<24] for the
     // constant modes, so only the per-lane general alpha clamps.
     let alpha = if CLAMP_ALPHA {
@@ -169,7 +170,6 @@ fn blend_core<
     // already in registers. Values are identical to the strided
     // byte loads they replace.
     let packed_dst = load_packed(dst);
-    let fallback = Mask::splat(false);
     let mut out = [Simd::<i32, L>::splat(0); 4];
     for channel in 0..3 {
         let dst_term = if OPAQUE {
@@ -213,7 +213,43 @@ fn blend_core<
         | (out[1].cast::<u32>() << 8)
         | (out[2].cast::<u32>() << 16)
         | (out[3].cast::<u32>() << 24);
-    (packed, fallback, packed_dst)
+    (packed, packed_dst)
+}
+
+/// Flat affine kernel over one lane block. With `TAIL` set,
+/// lanes below `keep_below` take the blended value and the rest
+/// keep the loaded destination. The caller draws any fringe
+/// pixels inside the block first, so the loaded destination
+/// already carries them. `dst` holds exactly `L` pixels and the
+/// caller proves the block lies inside the row. Returns zero:
+/// color lanes no longer fall back (see the blend contract on
+/// `blend_core`).
+#[inline(always)]
+fn flat_kernel_impl<const L: usize, const TAIL: bool>(
+    dst: &mut [u8],
+    ctx: &FlatCtx,
+    keep_below: u32,
+) -> u32 {
+    let lanes = Simd::<i32, L>::from_array(core::array::from_fn(|i| i as i32));
+    let src = core::array::from_fn(|c| Simd::splat(ctx.acc[c]) + Simd::splat(ctx.step[c]) * lanes);
+    let alpha_q = match ctx.blend {
+        BlendMode::Opaque => Simd::splat(1 << 24),
+        BlendMode::ConstAlpha => Simd::splat(ctx.const_alpha_q),
+        BlendMode::General => Simd::splat(ctx.alpha_acc) + Simd::splat(ctx.alpha_step) * lanes,
+    };
+    let (packed, packed_dst) = match ctx.blend {
+        BlendMode::Opaque => blend_core::<L, true, true, false>(dst, src, alpha_q),
+        BlendMode::ConstAlpha => blend_core::<L, true, false, false>(dst, src, alpha_q),
+        BlendMode::General => blend_core::<L, false, false, true>(dst, src, alpha_q),
+    };
+    if TAIL {
+        let keep: Mask<i32, L> =
+            Mask::from_array(core::array::from_fn(|i| (i as u32) < keep_below));
+        store_packed(dst, keep.select(packed, packed_dst));
+    } else {
+        store_packed(dst, packed);
+    }
+    0
 }
 
 /// Flat affine kernel over one full lane block. `dst` holds exactly
@@ -221,22 +257,7 @@ fn blend_core<
 /// the blend contract on `blend_core`).
 #[inline(always)]
 pub(crate) fn flat_kernel<const L: usize>(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
-    let lanes = Simd::<i32, L>::from_array(core::array::from_fn(|i| i as i32));
-    let src = core::array::from_fn(|c| Simd::splat(ctx.acc[c]) + Simd::splat(ctx.step[c]) * lanes);
-    let (packed, fallback, packed_dst) = match ctx.blend {
-        BlendMode::Opaque => blend_core::<L, true, true, false>(dst, src, Simd::splat(1 << 24)),
-        BlendMode::ConstAlpha => {
-            blend_core::<L, true, false, false>(dst, src, Simd::splat(ctx.const_alpha_q))
-        }
-        BlendMode::General => blend_core::<L, false, false, true>(
-            dst,
-            src,
-            Simd::splat(ctx.alpha_acc) + Simd::splat(ctx.alpha_step) * lanes,
-        ),
-    };
-    let _ = (fallback, packed_dst);
-    store_packed(dst, packed);
-    0
+    flat_kernel_impl::<L, false>(dst, ctx, L as u32)
 }
 
 /// Flat kernel over a tail block: lanes below `keep_below` take
@@ -251,22 +272,7 @@ pub(crate) fn flat_kernel_tail<const L: usize>(
     ctx: &FlatCtx,
     keep_below: u32,
 ) -> u32 {
-    let lanes = Simd::<i32, L>::from_array(core::array::from_fn(|i| i as i32));
-    let src = core::array::from_fn(|c| Simd::splat(ctx.acc[c]) + Simd::splat(ctx.step[c]) * lanes);
-    let (packed, _fallback, packed_dst) = match ctx.blend {
-        BlendMode::Opaque => blend_core::<L, true, true, false>(dst, src, Simd::splat(1 << 24)),
-        BlendMode::ConstAlpha => {
-            blend_core::<L, true, false, false>(dst, src, Simd::splat(ctx.const_alpha_q))
-        }
-        BlendMode::General => blend_core::<L, false, false, true>(
-            dst,
-            src,
-            Simd::splat(ctx.alpha_acc) + Simd::splat(ctx.alpha_step) * lanes,
-        ),
-    };
-    let keep: Mask<i32, L> = Mask::from_array(core::array::from_fn(|i| (i as u32) < keep_below));
-    store_packed(dst, keep.select(packed, packed_dst));
-    0
+    flat_kernel_impl::<L, true>(dst, ctx, keep_below)
 }
 
 /// Pack one opaque accumulator block exactly as the opaque arm of
@@ -387,6 +393,39 @@ pub(crate) fn flat_row_opaque<const L: usize>(
     }
 }
 
+/// Depth tie flags and pass mask for one lane block, shared by
+/// every world kernel so the tie band is defined once. A lane
+/// flags when its candidate sits within the tie band of the
+/// stored depth or of the range ends, when the clamp-and-compare
+/// in f32 lanes changes the candidate (the old band plus NaN
+/// candidates, which compare unequal against their clamp), or
+/// when the inverse-w sum is non-positive. Flagged lanes redo
+/// through the scalar f64 reference in the caller, which applies
+/// the exact range test itself. The band is a superset of the
+/// exact band (the two range-end terms widen to a plain
+/// threshold each), so an unflagged lane has its candidate inside
+/// [eps, 1 - eps] and the range test in `pass` is already decided.
+/// Range-end flags run as one clamp-and-compare in f32 lanes:
+/// testing the narrowed candidate directly lets LLVM rewrite the
+/// compares onto the f64 lanes it was cast from, and the resulting
+/// 64-bit masks then pay pack conversions to merge with the f32
+/// diff and inverse-w masks. Clamping through max/min keeps every
+/// mask in f32 lanes on AVX2. The scalar redo rejects a NaN depth
+/// on its range test exactly as the stored-value select did.
+#[inline(always)]
+fn depth_tie_pass<const L: usize>(
+    candidate: Simd<f32, L>,
+    stored: Simd<f32, L>,
+    iw: Simd<f32, L>,
+) -> (Mask<i32, L>, Mask<i32, L>) {
+    let eps = Simd::splat(1e-5f32);
+    let diff = candidate - stored;
+    let clamped = candidate.simd_max(eps).simd_min(Simd::splat(1. - 1e-5));
+    let tie = diff.abs().simd_le(eps) | clamped.simd_ne(candidate) | iw.simd_le(Simd::splat(0.));
+    let pass = candidate.simd_lt(stored);
+    (tie, pass)
+}
+
 /// World perspective kernel over one full lane block. Depth tests
 /// LESS strictly against the stored f32 depth and writes only
 /// passing lanes. The full-width store carries the loaded values
@@ -424,28 +463,7 @@ pub(crate) fn world_kernel<const L: usize, const TAIL: bool>(
     // one `Simd<f32, L>`, at any byte offset. The read does not
     // require alignment.
     let stored = unsafe { core::ptr::read_unaligned(depth.as_ptr().cast::<Simd<f32, L>>()) };
-    // The tie band below is a superset of the exact band (the two
-    // range-end terms widen to a plain threshold each), so an
-    // unflagged lane has its candidate inside [eps, 1 - eps] and
-    // the range test in `pass` is already decided. Flagged lanes
-    // keep the stored pixel and depth regardless of `pass`, and
-    // the scalar redo applies the exact range test itself.
-    let eps = Simd::splat(1e-5f32);
-    let diff = candidate - stored;
-    // Range-end flags as one clamp-and-compare in f32 lanes.
-    // Testing the narrowed candidate directly lets LLVM rewrite
-    // the compares onto the f64 lanes it was cast from, and the
-    // resulting 64-bit masks then pay pack conversions to merge
-    // with the f32 diff and inverse-w masks. Clamping through
-    // max/min keeps every mask in f32 lanes on AVX2. The flagged
-    // set is the old band (`candidate < eps || candidate >
-    // 1 - eps`) plus NaN candidates, which compare unequal
-    // against their clamp; flagged lanes redo through the scalar
-    // path either way, and it rejects a NaN depth on its range
-    // test exactly as the stored-value select did.
-    let clamped = candidate.simd_max(eps).simd_min(Simd::splat(1. - 1e-5));
-    let tie = diff.abs().simd_le(eps) | clamped.simd_ne(candidate) | iw.simd_le(Simd::splat(0.));
-    let pass = candidate.simd_lt(stored);
+    let (tie, pass) = depth_tie_pass(candidate, stored, iw);
     let (tie, pass) = if TAIL {
         let keep: Mask<i32, L> =
             Mask::from_array(core::array::from_fn(|i| (i as u32) < keep_below));
@@ -458,9 +476,7 @@ pub(crate) fn world_kernel<const L: usize, const TAIL: bool>(
     // No lane passes, so color and blend cannot change any pixel
     // and every store would rewrite the loaded values. Skip them
     // and report only the tie lanes, which the caller redoes over
-    // the untouched destination. The color fallback is always
-    // empty (see `blend_core`), so the tie bits are the full
-    // flagged set here.
+    // the untouched destination.
     if pass_bits == 0 {
         return tie_bits;
     }
@@ -498,7 +514,7 @@ pub(crate) fn world_kernel<const L: usize, const TAIL: bool>(
             (q, false, false)
         }
     };
-    let (blended, color_fallback, packed_dst) = match (premultiplied, opaque) {
+    let (blended, packed_dst) = match (premultiplied, opaque) {
         (true, true) => blend_core::<L, true, true, false>(dst, src, alpha_q),
         (true, false) => blend_core::<L, true, false, false>(dst, src, alpha_q),
         _ => blend_core::<L, false, false, true>(dst, src, alpha_q),
@@ -506,7 +522,7 @@ pub(crate) fn world_kernel<const L: usize, const TAIL: bool>(
     // Flagged lanes are recomputed by the caller over the
     // untouched destination, so they keep the original pixel
     // and depth here.
-    let flagged = tie | color_fallback;
+    let flagged = tie;
     let all_bits = if TAIL {
         (1u32 << keep_below) - 1
     } else if L >= 32 {
@@ -514,7 +530,7 @@ pub(crate) fn world_kernel<const L: usize, const TAIL: bool>(
     } else {
         (1u32 << L) - 1
     };
-    if !TAIL && pass_bits == all_bits && tie_bits == 0 && mask_bits(color_fallback) == 0 {
+    if !TAIL && pass_bits == all_bits && tie_bits == 0 {
         // Every lane passes unflagged, so the selects below would
         // all pick the blended pixel and the candidate depth. A
         // tail block keeps the selects: its lanes past
@@ -599,8 +615,6 @@ pub(crate) fn world_segment_opaque<const L: usize, const UNIFORM: bool>(
         }
     }
     let uniform_vec = Simd::<u32, L>::splat(uniform_packed);
-    let eps = Simd::splat(1e-5f32);
-    let hi = Simd::splat(1. - 1e-5);
     let zero = Simd::<f32, L>::splat(0.);
     let all_bits = if L >= 32 { u32::MAX } else { (1u32 << L) - 1 };
     // Index loop over raw block pointers: the zip-of-chunks
@@ -620,38 +634,17 @@ pub(crate) fn world_segment_opaque<const L: usize, const UNIFORM: bool>(
         // SAFETY: Same `L`-lane contract as the kernel depth load.
         let stored =
             unsafe { core::ptr::read_unaligned(depth_chunk.as_ptr().cast::<Simd<f32, L>>()) };
-        let diff = candidate - stored;
-        let clamped = candidate.simd_max(eps).simd_min(hi);
-        let tie = diff.abs().simd_le(eps) | clamped.simd_ne(candidate) | iw.simd_le(zero);
-        let pass = candidate.simd_lt(stored);
+        let (tie, pass) = depth_tie_pass(candidate, stored, iw);
         let pass_bits = mask_bits(pass);
         let tie_bits = mask_bits(tie);
         fallback.write(tie_bits);
         if pass_bits != 0 {
-            if UNIFORM {
-                if pass_bits == all_bits && tie_bits == 0 {
-                    store_packed(dst_chunk, uniform_vec);
-                    // SAFETY: Same `L`-lane contract as the load above.
-                    unsafe {
-                        core::ptr::write_unaligned(
-                            depth_chunk.as_mut_ptr().cast::<Simd<f32, L>>(),
-                            candidate,
-                        )
-                    };
-                } else {
-                    let flagged = Mask::<i32, L>::from_bitmask(u64::from(tie_bits));
-                    let packed_dst = load_packed(dst_chunk);
-                    let kept_pixel = flagged.select(packed_dst, uniform_vec);
-                    store_packed(dst_chunk, pass.select(kept_pixel, packed_dst));
-                    let kept_depth = pass.select(flagged.select(stored, candidate), stored);
-                    // SAFETY: Same `L`-lane contract as the load above.
-                    unsafe {
-                        core::ptr::write_unaligned(
-                            depth_chunk.as_mut_ptr().cast::<Simd<f32, L>>(),
-                            kept_depth,
-                        )
-                    };
-                }
+            // With `UNIFORM` the shared straight color interpolates
+            // to itself, so the packed splat replaces the per-lane
+            // division. The const branch folds away in each
+            // instantiation, leaving one store path.
+            let packed = if UNIFORM {
+                uniform_vec
             } else {
                 // One reciprocal feeds every channel, as in the
                 // per-block kernel.
@@ -667,30 +660,30 @@ pub(crate) fn world_segment_opaque<const L: usize, const UNIFORM: bool>(
                         (straight * Simd::splat(65_536.) + Simd::splat(0.5)).to_int_unchecked()
                     };
                 }
-                let packed = pack_opaque::<L>(src);
-                if pass_bits == all_bits && tie_bits == 0 {
-                    store_packed(dst_chunk, packed);
-                    // SAFETY: Same `L`-lane contract as the load above.
-                    unsafe {
-                        core::ptr::write_unaligned(
-                            depth_chunk.as_mut_ptr().cast::<Simd<f32, L>>(),
-                            candidate,
-                        )
-                    };
-                } else {
-                    let flagged = Mask::<i32, L>::from_bitmask(u64::from(tie_bits));
-                    let packed_dst = load_packed(dst_chunk);
-                    let kept_pixel = flagged.select(packed_dst, packed);
-                    store_packed(dst_chunk, pass.select(kept_pixel, packed_dst));
-                    let kept_depth = pass.select(flagged.select(stored, candidate), stored);
-                    // SAFETY: Same `L`-lane contract as the load above.
-                    unsafe {
-                        core::ptr::write_unaligned(
-                            depth_chunk.as_mut_ptr().cast::<Simd<f32, L>>(),
-                            kept_depth,
-                        )
-                    };
-                }
+                pack_opaque::<L>(src)
+            };
+            if pass_bits == all_bits && tie_bits == 0 {
+                store_packed(dst_chunk, packed);
+                // SAFETY: Same `L`-lane contract as the load above.
+                unsafe {
+                    core::ptr::write_unaligned(
+                        depth_chunk.as_mut_ptr().cast::<Simd<f32, L>>(),
+                        candidate,
+                    )
+                };
+            } else {
+                let flagged = Mask::<i32, L>::from_bitmask(u64::from(tie_bits));
+                let packed_dst = load_packed(dst_chunk);
+                let kept_pixel = flagged.select(packed_dst, packed);
+                store_packed(dst_chunk, pass.select(kept_pixel, packed_dst));
+                let kept_depth = pass.select(flagged.select(stored, candidate), stored);
+                // SAFETY: Same `L`-lane contract as the load above.
+                unsafe {
+                    core::ptr::write_unaligned(
+                        depth_chunk.as_mut_ptr().cast::<Simd<f32, L>>(),
+                        kept_depth,
+                    )
+                };
             }
         }
         iw += iw_step;
@@ -1341,11 +1334,7 @@ pub(crate) fn world_tail_opaque<const L: usize, const UNIFORM: bool>(
     // one `Simd<f32, L>`, at any byte offset. The read does not
     // require alignment.
     let stored = unsafe { core::ptr::read_unaligned(depth.as_ptr().cast::<Simd<f32, L>>()) };
-    let eps = Simd::splat(1e-5f32);
-    let diff = candidate - stored;
-    let clamped = candidate.simd_max(eps).simd_min(Simd::splat(1. - 1e-5));
-    let tie = diff.abs().simd_le(eps) | clamped.simd_ne(candidate) | iw.simd_le(Simd::splat(0.));
-    let pass = candidate.simd_lt(stored);
+    let (tie, pass) = depth_tie_pass(candidate, stored, iw);
     // Lane mask built in the vector mask domain: a bitmask-domain
     // mask would make the compiler pack and unpack the tie and
     // pass masks.
