@@ -2,6 +2,84 @@ use super::{Connection, Gpu};
 use crate::{DrawResult, Scene, Vertex};
 use std::cell::Cell;
 
+#[cfg(feature = "embed")]
+#[test]
+#[ignore = "requires Wayland and GPU readback"]
+fn borrowed_vulkan_renders_like_the_owner_and_leaves_it_alive() -> DrawResult {
+    Connection::with_window(c"Borrowed Vulkan", [320, 240], |window| {
+        let mut scene = Scene {
+            clear: [9, 16, 33, 255],
+            ..Default::default()
+        };
+        scene
+            .overlay
+            .rect(32., 24., 120., 80., [87, 248, 206, 255])?;
+        scene.overlay.retain();
+        // One lender surface, one guest at a time. A second live
+        // surface on the same window is refused by the WSI driver,
+        // so each guest drops before the next opens.
+        let mut expected = None;
+        {
+            use super::vulkan::lender;
+            let lender = lender(window)?;
+            let borrowed = lender.borrowed();
+            for _ in 0..3 {
+                let mut guest = Gpu::open_borrowed(window, &borrowed)?;
+                let pixels = guest.render_pixels(&scene.composition())?;
+                // Dropping the guest destroys only its own swapchain
+                // and pipelines. The next guest on the same borrowed
+                // handles renders the same pixels again.
+                drop(guest);
+                match &expected {
+                    None => expected = Some(pixels),
+                    Some(previous) => assert_eq!(*previous, pixels),
+                }
+            }
+        }
+        let pixels = expected.unwrap();
+        // Readback rows run bottom-up, so compare by effect: the
+        // rectangle must leave texels unlike the clear corner.
+        let corner = &pixels[..4];
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|texel| texel != corner),
+            "borrowed render drew the rectangle"
+        );
+        // A replacement external renderer over the same window
+        // starts damaged again, because its fresh swapchain has
+        // presented nothing.
+        use crate::{ExternalRenderer, ExternalWindow};
+        // SAFETY: The test connection owns these objects on this
+        // thread, and the window drops after both renderers.
+        let external = unsafe {
+            #[cfg(target_os = "linux")]
+            {
+                ExternalWindow::wayland(window.display, window.surface, window.size())?
+            }
+            #[cfg(target_os = "windows")]
+            {
+                ExternalWindow::win32(window.hinstance, window.hwnd, window.size())?
+            }
+        };
+        let mut first: ExternalRenderer<'_, 3> = ExternalRenderer::open(&external)?;
+        assert!(first.needs_present());
+        first.present(&scene.composition())?;
+        assert!(!first.needs_present());
+        drop(first);
+        let second: ExternalRenderer<'_, 3> = ExternalRenderer::open(&external)?;
+        assert!(
+            second.needs_present(),
+            "replacement renderer re-arms damage"
+        );
+        drop(second);
+        drop(external);
+        Ok(())
+    })
+}
+
 #[cfg(feature = "wake")]
 #[test]
 #[ignore = "requires an isolated window system"]
