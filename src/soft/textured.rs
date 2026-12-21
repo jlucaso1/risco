@@ -14,19 +14,43 @@
 //! space and clamps to the edge texels outside. Filtering runs on
 //! straight texel values, then the interpolated tint multiplies
 //! every channel, alpha included, and the product composites
-//! source-over the premultiplied destination exactly as a flat
-//! fragment does. Flat UVs interpolate affinely in screen space.
+//! source-over the destination in its storage format, converting
+//! at the store exactly as the scalar flat and world fragments
+//! do. Flat UVs interpolate affinely in screen space.
 //! World UVs and tints interpolate perspective-correct through
 //! inverse w, and depth interpolates affinely in NDC, matching the
 //! plain world path. A triangle with a non-finite position or UV
 //! draws nothing, and a world triangle with any vertex at or
 //! behind the camera plane draws nothing, as plain world does.
 
-use crate::offscreen::{Target, clamp_ceil_u32, clamp_floor_u32, edge_xy, top_left_xy, weights_at};
+use crate::offscreen::{
+    PixelFormat, Target, blend_over_stored_straight, clamp_ceil_u32, clamp_floor_u32, edge_xy,
+    top_left_xy, weights_at,
+};
 use crate::{DrawResult, Error, Texture, TexturedBatch, TexturedVertex};
 
 use super::target::blend_src_over;
 use alloc::vec::Vec;
+
+/// Source-over one straight textured fragment over a stored
+/// pixel, converting by the target storage format the way the
+/// scalar world pixel does. Premultiplied storage blends in
+/// logical RGBA order and converts back on store. Straight
+/// storage enters the blend unmodified, so a fully transparent
+/// fragment leaves its bytes alone.
+fn blend_textured(pixel: &mut [u8; 4], src: [f64; 4], format: PixelFormat) {
+    match format {
+        PixelFormat::Rgba8Premultiplied => blend_src_over(pixel, src),
+        PixelFormat::Bgra8Premultiplied => {
+            let mut logical = format.load_premultiplied(*pixel);
+            blend_src_over(&mut logical, src);
+            *pixel = format.store_premultiplied(logical);
+        }
+        PixelFormat::Rgba8Straight | PixelFormat::Bgra8Straight => {
+            blend_over_stored_straight(pixel, src, format.swap_rb());
+        }
+    }
+}
 
 /// One soft texture slot. `pixels` holds straight RGBA bytes, or
 /// one coverage byte per texel for a font slot, which samples as
@@ -308,7 +332,7 @@ impl Target<'_> {
                 let src = core::array::from_fn(|c| texel[c] * tint[c]);
                 let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
                 let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
-                blend_src_over(pixel, src);
+                blend_textured(pixel, src, self.format);
             }
         }
     }
@@ -443,7 +467,7 @@ impl Target<'_> {
                 }
                 let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
                 let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
-                blend_src_over(pixel, src);
+                blend_textured(pixel, src, self.format);
                 self.depth[depth_index] = depth32;
                 if depth32 < self.depth_min {
                     self.depth_min = depth32;

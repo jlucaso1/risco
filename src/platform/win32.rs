@@ -967,6 +967,8 @@ pub(super) struct Connection {
     #[allow(dead_code)]
     pub hinstance: Hinstance,
     pub hwnd: Hwnd,
+    #[cfg(feature = "embed")]
+    owned: bool,
     state: Box<State>,
     /// Cached presentation DIB for the soft route. Handles are
     /// null until the first present at a size. The mem DC keeps
@@ -1041,6 +1043,8 @@ impl Connection {
         }
         let this = Self {
             hinstance: instance,
+            #[cfg(feature = "embed")]
+            owned: true,
             #[cfg(feature = "soft-present")]
             dib_dc: std::cell::Cell::new(null_mut()),
             #[cfg(feature = "soft-present")]
@@ -1812,6 +1816,16 @@ impl Connection {
     }
 
     #[cfg(feature = "soft-present")]
+    pub(crate) fn cpu_begin_with_format(
+        &self,
+        _width: u32,
+        _height: u32,
+        _format: crate::PixelFormat,
+    ) -> DrawResult<Option<super::CpuBufferToken>> {
+        Ok(None)
+    }
+
+    #[cfg(feature = "soft-present")]
     pub(crate) fn cpu_commit(&self, _token: &super::CpuBufferToken) -> DrawResult {
         Ok(())
     }
@@ -1821,16 +1835,15 @@ impl Connection {
 
     /// Present one validated frame through a top-down DIB
     /// section blitted to the window. The section lives for this
-    /// call only. Rows copy with the red and blue channels
-    /// swapped into the DIB byte order, and `premultiplied`
-    /// selects the input alpha form.
+    /// call only. Rows copy converted into the DIB byte order,
+    /// and the input format selects how the copy reads them.
     #[cfg(feature = "soft-present")]
     pub(super) fn present_frame(
         &self,
         pixels: &[u8],
         width: u32,
         height: u32,
-        premultiplied: bool,
+        format: crate::PixelFormat,
     ) -> DrawResult {
         // SAFETY: The window thread owns the HWND. The cached
         // DIB section is recreated only on a size change, holds
@@ -1907,7 +1920,7 @@ impl Connection {
             GdiFlush();
             let map =
                 core::slice::from_raw_parts_mut(self.dib_bits.get().cast::<u8>(), pixels.len());
-            super::copy_present_pixels(map, pixels, premultiplied, true);
+            super::copy_present_pixels(map, pixels, format, true);
             let dc = GetDC(self.hwnd);
             if dc.is_null() {
                 return Err(Error::SurfaceCreation);
@@ -1973,8 +1986,63 @@ impl Connection {
     }
 }
 
+#[cfg(feature = "embed")]
+impl Connection {
+    /// A non-owning shell over a host window. Only the size and
+    /// damage cells are live state. Nothing here pumps messages,
+    /// changes DPI awareness or destroys the window, and drop
+    /// releases nothing.
+    pub(super) fn borrowed(hinstance: Hinstance, hwnd: Hwnd, size: [i32; 2]) -> Self {
+        let state = Box::new(State::default());
+        state.logical.set(size);
+        state.pixels.set(size);
+        state.dpi.set(96);
+        state.dirty.set(true);
+        Self {
+            hinstance,
+            hwnd,
+            owned: false,
+            state,
+            #[cfg(feature = "soft-present")]
+            dib_dc: std::cell::Cell::new(null_mut()),
+            #[cfg(feature = "soft-present")]
+            dib_bmp: std::cell::Cell::new(null_mut()),
+            #[cfg(feature = "soft-present")]
+            dib_old: std::cell::Cell::new(null_mut()),
+            #[cfg(feature = "soft-present")]
+            dib_bits: std::cell::Cell::new(null_mut()),
+            #[cfg(feature = "soft-present")]
+            dib_width: std::cell::Cell::new(0),
+            #[cfg(feature = "soft-present")]
+            dib_height: std::cell::Cell::new(0),
+        }
+    }
+
+    pub(super) fn set_external_size(&self, size: [i32; 2]) {
+        self.state.logical.set(size);
+        self.state.pixels.set(size);
+        self.state.dirty.set(true);
+    }
+
+    pub(super) fn mark_external_damage(&self) {
+        self.state.dirty.set(true);
+    }
+
+    pub(super) fn external_damaged(&self) -> bool {
+        self.state.dirty.get()
+    }
+
+    pub(super) fn clear_external_damage(&self) {
+        self.state.dirty.set(false);
+    }
+}
+
 impl Drop for Connection {
     fn drop(&mut self) {
+        #[cfg(feature = "embed")]
+        if !self.owned {
+            return;
+        }
         #[cfg(feature = "soft-present")]
         // SAFETY: No present is in flight while the connection
         // drops on the window thread.

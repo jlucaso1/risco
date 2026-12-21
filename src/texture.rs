@@ -807,6 +807,73 @@ mod tests {
 
     #[cfg(feature = "soft")]
     #[test]
+    fn soft_textured_draws_convert_to_every_storage_format() -> DrawResult {
+        // One translucent texel over a transparent clear. The
+        // blend result is the same color in every format, stored
+        // premultiplied or straight and in RGBA or BGRA byte
+        // order. Straight storage keeps the source color exact,
+        // premultiplied storage scales it by alpha 128.
+        let image = crate::Image::new(1, 1, &[200, 100, 50, 128])?;
+        let cases: [(crate::PixelFormat, crate::Color); 4] = [
+            (crate::PixelFormat::Rgba8Premultiplied, [100, 50, 25, 128]),
+            (crate::PixelFormat::Bgra8Premultiplied, [25, 50, 100, 128]),
+            (crate::PixelFormat::Rgba8Straight, [200, 100, 50, 128]),
+            (crate::PixelFormat::Bgra8Straight, [50, 100, 200, 128]),
+        ];
+        for (format, want) in cases {
+            let mut target = crate::Offscreen::new_with_format(2, 2, format)?;
+            let texture = target.create_texture(&image)?;
+            let mut batch = TexturedBatch::default();
+            batch.draw_image(texture, Rect::new(0., 0., 2., 2.), [255; 4])?;
+            target.draw_composition(&crate::Composition {
+                clear: [0, 0, 0, 0],
+                camera: crate::Camera::default(),
+                layers: [crate::Layer::TexturedFlat(&batch)],
+            })?;
+            for y in 0..2 {
+                for x in 0..2 {
+                    let at = ((y * 2 + x) * 4) as usize;
+                    assert_close1(target.pixels()[at..at + 4].try_into().unwrap(), want);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_textured_world_and_surface_draw_in_bgra_straight() -> DrawResult {
+        // Opaque texels land byte-swapped in BGRA straight
+        // storage through both the world layer and a borrowed
+        // surface whose state issued the handle.
+        let image = crate::Image::new(1, 1, &[200, 100, 50, 255])?;
+        let mut state = crate::SoftState::new();
+        let texture = state.create_texture(&image)?;
+        let mut batch = TexturedBatch::default();
+        batch.quad(texture, world_quad(0., 1., [255; 4]))?;
+        let mut buffer = [0u8; 16 * 16 * 4];
+        {
+            let mut surface = crate::SurfaceMut::new_with_state_and_format(
+                &mut state,
+                &mut buffer,
+                16,
+                16,
+                16 * 4,
+                crate::PixelFormat::Bgra8Straight,
+            )?;
+            surface.draw_composition(&crate::Composition {
+                clear: [0, 0, 0, 0],
+                camera: crate::Camera::default(),
+                layers: [crate::Layer::TexturedWorld(&batch)],
+            })?;
+        }
+        let at = ((8 * 16 + 8) * 4) as usize;
+        assert_eq!(&buffer[at..at + 4], &[50, 100, 200, 255]);
+        Ok(())
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
     fn soft_empty_textured_layers_still_draw_nothing() -> DrawResult {
         let mut target = crate::Offscreen::new(2, 2)?;
         let batch = TexturedBatch::default();

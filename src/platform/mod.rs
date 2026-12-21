@@ -1169,7 +1169,7 @@ impl Window<'_> {
     #[cfg(feature = "soft-present")]
     pub fn present_pixels(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
         checked_present_len(width, height, pixels.len())?;
-        self.0.present_frame(pixels, width, height, false)
+        self.present_with_format(pixels, width, height, crate::PixelFormat::Rgba8Straight)
     }
 
     /// Present one premultiplied RGBA8 frame, in red, green, blue,
@@ -1185,7 +1185,35 @@ impl Window<'_> {
     #[cfg(feature = "soft-present")]
     pub fn present_premultiplied(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
         checked_present_len(width, height, pixels.len())?;
-        self.0.present_frame(pixels, width, height, true)
+        self.present_with_format(
+            pixels,
+            width,
+            height,
+            crate::PixelFormat::Rgba8Premultiplied,
+        )
+    }
+
+    /// Present one packed frame in the byte layout and alpha
+    /// form named by `format`, converting inside the copy into
+    /// the native presentation layout. `pixels` must hold
+    /// exactly `width * height * 4` bytes. A caller holding a
+    /// BGRA frame, such as a Windows DIB copy or a Wayland
+    /// shared-memory image, and a caller holding straight-alpha
+    /// RGBA bytes present them here with no conversion copy of
+    /// their own first. Validation, the stale-frame skip and
+    /// the completion match [`Window::present_pixels`], and
+    /// the two older calls are this method at the RGBA
+    /// variants, byte for byte.
+    #[cfg(feature = "soft-present")]
+    pub fn present_with_format(
+        &self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        format: crate::PixelFormat,
+    ) -> DrawResult {
+        checked_present_len(width, height, pixels.len())?;
+        self.0.present_frame(pixels, width, height, format)
     }
 
     /// Begin a frame rendered directly into a presentation
@@ -1218,6 +1246,44 @@ impl Window<'_> {
             token,
         }))
     }
+
+    /// Begin a direct frame in one premultiplied byte layout.
+    /// `format` names the layout the caller will draw in, so
+    /// the caller passes the layout of the surface it builds
+    /// over [`CpuFrame::pixels`]: premultiplied RGBA8 for the
+    /// shared-memory format whose bytes run red, green, blue,
+    /// alpha, or premultiplied BGRA8 for the format whose
+    /// bytes run blue, green, red, alpha. Returns `None` when
+    /// the compositor or backend cannot offer that layout
+    /// directly, leaving the copied presents as the route.
+    /// Straight layouts return
+    /// [`Error::UnsupportedFormat`](crate::Error::UnsupportedFormat),
+    /// because a presentation buffer interprets its bytes as
+    /// premultiplied, so drawing straight bytes into it would
+    /// composite wrong. Dropping the frame without presenting
+    /// leaves the previous frame on screen and restores the
+    /// pool it replaced, so later presents keep working.
+    /// Everything else matches [`Window::begin_cpu_frame`].
+    #[cfg(feature = "soft-present")]
+    pub fn begin_cpu_frame_with_format(
+        &self,
+        width: u32,
+        height: u32,
+        format: crate::PixelFormat,
+    ) -> DrawResult<Option<CpuFrame<'_>>> {
+        present_len(width, height)?;
+        if format.premultiplied() {
+            Ok(self
+                .0
+                .cpu_begin_with_format(width, height, format)?
+                .map(|token| CpuFrame {
+                    window: self,
+                    token,
+                }))
+        } else {
+            Err(crate::Error::UnsupportedFormat)
+        }
+    }
 }
 
 /// One presentation buffer half acquired for direct rendering
@@ -1247,8 +1313,19 @@ pub(crate) struct CpuBufferToken {
 
 #[cfg(feature = "soft-present")]
 impl CpuFrame<'_> {
+    /// Premultiplied byte layout of the buffer half, as the
+    /// compositor offered it. Frames from
+    /// [`Window::begin_cpu_frame`] always report premultiplied
+    /// RGBA8. Frames from
+    /// [`Window::begin_cpu_frame_with_format`] report the
+    /// layout that method was asked for, which the backend
+    /// only grants when it can offer exactly that layout.
+    pub fn format(&self) -> crate::PixelFormat {
+        cpu_frame_format(self.token.format)
+    }
+
     /// The buffer half to fill, `width * height * 4` premultiplied
-    /// bytes in red, green, blue, alpha order, rows packed with
+    /// bytes in [`CpuFrame::format`] order, rows packed with
     /// no padding. Its previous contents are the frame from two
     /// presents ago and carry no meaning for a fresh frame.
     pub fn pixels(&mut self) -> &mut [u8] {
@@ -1316,20 +1393,44 @@ fn checked_present_len(width: u32, height: u32, len: usize) -> DrawResult {
     Ok(())
 }
 
-/// Copy one validated frame into a presentation buffer. A
-/// premultiplied input with no channel swap is a plain copy.
-/// With a swap, red and blue trade places one u32 word per
-/// pixel while green and alpha stay. A straight-alpha input is
-/// premultiplied per pixel first, which is the identity for
-/// opaque pixels, then stored swapped or not. `dst` and `src`
-/// hold whole pixels; the caller validated equal lengths, so
-/// any trailing partial pixel (which validation excludes) is
-/// left untouched.
+/// Premultiplied layout named by one acquired presentation
+/// token. Tokens carry the Wayland shared-memory format the
+/// pool was created with: the ABGR8888 value whose bytes run
+/// red, green, blue, alpha, or the ARGB8888 value zero whose
+/// bytes run blue, green, red, alpha. No other value reaches
+/// a token, because those are the only two layouts the
+/// direct routes acquire.
+#[cfg(feature = "soft-present")]
+pub(crate) fn cpu_frame_format(format: u32) -> crate::PixelFormat {
+    if format == 0x3432_4241 {
+        crate::PixelFormat::Rgba8Premultiplied
+    } else {
+        crate::PixelFormat::Bgra8Premultiplied
+    }
+}
+
+/// Copy one validated frame into a presentation buffer in the
+/// native layout. The destination always holds premultiplied
+/// bytes, red first when `swap_rb` is false and blue first
+/// when it is true. A premultiplied input whose channel order
+/// already matches the destination is a plain copy. A channel
+/// swap trades red and blue one u32 word per pixel while
+/// green and alpha stay. A straight-alpha input is read in
+/// its own channel order, premultiplied per pixel (the
+/// identity for opaque pixels), then stored in the native
+/// order. `dst` and `src` hold whole pixels; the caller
+/// validated equal lengths, so any trailing partial pixel
+/// (which validation excludes) is left untouched.
 #[cfg(feature = "soft-present")]
 #[inline(always)]
-pub(crate) fn copy_present_pixels(dst: &mut [u8], src: &[u8], premultiplied: bool, swap_rb: bool) {
-    if premultiplied {
-        if swap_rb {
+pub(crate) fn copy_present_pixels(
+    dst: &mut [u8],
+    src: &[u8],
+    format: crate::PixelFormat,
+    swap_rb: bool,
+) {
+    if format.premultiplied() {
+        if format.swap_rb() != swap_rb {
             for (out, input) in dst
                 .as_chunks_mut::<4>()
                 .0
@@ -1353,10 +1454,15 @@ pub(crate) fn copy_present_pixels(dst: &mut [u8], src: &[u8], premultiplied: boo
         .iter_mut()
         .zip(src.as_chunks::<4>().0)
     {
-        let pixel = if input[3] == 255 {
-            *input
+        let straight = if format.swap_rb() {
+            [input[2], input[1], input[0], input[3]]
         } else {
-            crate::premultiplied_bytes(*input)
+            *input
+        };
+        let pixel = if straight[3] == 255 {
+            straight
+        } else {
+            crate::premultiplied_bytes(straight)
         };
         let (red, blue) = if swap_rb { (2, 0) } else { (0, 2) };
         out.copy_from_slice(&[pixel[red], pixel[1], pixel[blue], pixel[3]]);
@@ -1494,6 +1600,296 @@ impl<const N: usize> Renderer<'_, N> {
         let result = self.gpu.render(frame);
         self.failed = result.is_err();
         result
+    }
+}
+
+/// A host window lent to a renderer. The host owns the window,
+/// its event loop and every native object behind it. Risco owns
+/// only the size and damage cells it keeps here, dispatches
+/// nothing, and destroys nothing the host owns. Build one with
+/// the `wayland` constructor on Linux or the `win32` one on
+/// Windows and hand it to [`ExternalRenderer::open`]. The `'a`
+/// borrow ties the
+/// window lifetime to the renderer, so the host objects must
+/// outlive every renderer built on them.
+#[cfg(feature = "embed")]
+pub struct ExternalWindow<'a> {
+    connection: Box<Connection>,
+    _borrow: PhantomData<&'a std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "embed")]
+impl<'a> ExternalWindow<'a> {
+    /// Wrap a host `wl_display` and `wl_surface` pair at a buffer
+    /// size in pixels. A null pointer or a nonpositive dimension
+    /// returns [`crate::Error::InvalidWindow`] and wraps nothing.
+    /// The display and surface must stay live, on this thread, for
+    /// as long as any renderer borrows them, and the surface must
+    /// not be destroyed or committed by another Vulkan surface
+    /// while the renderer lives.
+    ///
+    /// # Safety
+    /// The caller must guarantee both pointers are live Wayland
+    /// objects from one connection, usable on this thread, for the
+    /// whole `'a` borrow. Nothing in Risco dispatches on the
+    /// display or destroys either object.
+    #[cfg(target_os = "linux")]
+    pub unsafe fn wayland(
+        display: *mut c_void,
+        surface: *mut c_void,
+        size: [i32; 2],
+    ) -> DrawResult<Self> {
+        if display.is_null() || surface.is_null() || size[0] <= 0 || size[1] <= 0 {
+            return Err(crate::Error::InvalidWindow);
+        }
+        Ok(Self {
+            connection: Box::new(Connection::borrowed(display, surface, size)),
+            _borrow: PhantomData,
+        })
+    }
+
+    /// Wrap a host `HWND` and its module handle at a client size
+    /// in pixels. A null pointer or a nonpositive dimension
+    /// returns [`crate::Error::InvalidWindow`] and wraps nothing.
+    /// The window must stay live on this thread for as long as any
+    /// renderer borrows it.
+    ///
+    /// # Safety
+    /// The caller must guarantee `hwnd` is a live window on this
+    /// thread and `hinstance` its module handle, for the whole
+    /// `'a` borrow. Nothing in Risco pumps its messages, focuses
+    /// it or destroys it.
+    #[cfg(target_os = "windows")]
+    pub unsafe fn win32(
+        hinstance: *mut c_void,
+        hwnd: *mut c_void,
+        size: [i32; 2],
+    ) -> DrawResult<Self> {
+        if hinstance.is_null() || hwnd.is_null() || size[0] <= 0 || size[1] <= 0 {
+            return Err(crate::Error::InvalidWindow);
+        }
+        Ok(Self {
+            connection: Box::new(Connection::borrowed(hinstance, hwnd, size)),
+            _borrow: PhantomData,
+        })
+    }
+
+    /// Buffer size in pixels the renderer presents at.
+    pub fn size(&self) -> [i32; 2] {
+        self.connection.size()
+    }
+
+    /// Record a host resize or restore in buffer pixels and mark
+    /// the window damaged. A zero dimension is accepted, as for a
+    /// minimized window. The next present rebuilds the swapchain
+    /// at the new size, and presenting at a zero size fails
+    /// without ending the session.
+    pub fn resize(&self, size: [i32; 2]) {
+        self.connection.set_external_size(size);
+    }
+
+    /// Mark the window damaged without a size change. The next
+    /// present repaints the whole composition there.
+    pub fn damage(&self) {
+        self.connection.mark_external_damage();
+    }
+}
+
+/// Vulkan handles a host already owns, lent to a renderer. The
+/// host creates the instance, physical device, logical device
+/// and surface, and keeps owning them. Risco builds its
+/// swapchain and pipelines on them and destroys none of them.
+/// The `'a` borrow ties the handles to the renderer, so the
+/// host must drop the renderer before destroying any of them.
+#[cfg(feature = "embed")]
+#[derive(Clone, Copy, Debug)]
+pub struct BorrowedVulkan<'a> {
+    instance: *mut c_void,
+    physical: *mut c_void,
+    device: *mut c_void,
+    queue: *mut c_void,
+    queue_family: u32,
+    surface: *mut c_void,
+    _borrow: PhantomData<&'a std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "embed")]
+impl<'a> BorrowedVulkan<'a> {
+    /// Bundle host Vulkan handles. A null instance, physical
+    /// device, device or surface returns
+    /// [`crate::Error::InvalidWindow`] and bundles nothing. A null
+    /// `queue` is accepted and queue 0 of `queue_family` is taken
+    /// from the device instead.
+    ///
+    /// # Safety
+    /// The caller must guarantee the handles belong together. The
+    /// device must come from the physical device on the instance,
+    /// the surface must come from that instance, and
+    /// `queue_family` must name a queue of the device that
+    /// supports presenting the surface. The device must have
+    /// `VK_KHR_swapchain` enabled at creation. Enablement cannot
+    /// be queried from the handles, so no check here substitutes
+    /// for it. All handles must stay live, and the device must
+    /// not be lost or destroyed, for the whole `'a` borrow. The
+    /// host must also externally synchronize the borrowed device
+    /// while a renderer uses it. Renderer construction and
+    /// destruction wait for device idle, and presents submit and
+    /// present on the borrowed queue, so the host must serialize
+    /// its own submissions on every queue of the device against
+    /// those operations. Keeping the handles alive alone is not
+    /// sufficient.
+    pub unsafe fn new(
+        instance: *mut c_void,
+        physical: *mut c_void,
+        device: *mut c_void,
+        queue: *mut c_void,
+        queue_family: u32,
+        surface: *mut c_void,
+    ) -> DrawResult<Self> {
+        if instance.is_null() || physical.is_null() || device.is_null() || surface.is_null() {
+            return Err(crate::Error::InvalidWindow);
+        }
+        Ok(Self {
+            instance,
+            physical,
+            device,
+            queue,
+            queue_family,
+            surface,
+            _borrow: PhantomData,
+        })
+    }
+}
+
+/// Whether one host-driven present is due. A zero or negative
+/// dimension never presents, so a minimized host window rests
+/// until its restore resize instead of ending the session.
+#[cfg(feature = "embed")]
+fn embed_should_present(size: [i32; 2], damaged: bool) -> bool {
+    damaged && size[0] > 0 && size[1] > 0
+}
+
+/// A renderer over a host window and host loop. There is no loop
+/// here. The host calls [`present`](Self::present) when its own
+/// loop asks for a frame, and reports resizes and damage through
+/// [`resize`](Self::resize) and [`damage`](Self::damage).
+/// Presenting never focuses, raises or shows the window, so an
+/// embedded panel presents without stealing input from the host.
+/// Dropping it destroys the swapchain and pipelines before the
+/// host window or borrowed handles are released.
+#[cfg(feature = "embed")]
+pub struct ExternalRenderer<'a, const N: usize = 3> {
+    renderer: Renderer<'a, N>,
+    window: &'a ExternalWindow<'a>,
+}
+
+#[cfg(feature = "embed")]
+impl<'a, const N: usize> ExternalRenderer<'a, N> {
+    /// Open a renderer that creates its own Vulkan instance,
+    /// device and surface from the host window. Both handles
+    /// stay host property and outlive this renderer.
+    pub fn open(window: &'a ExternalWindow<'a>) -> DrawResult<Self> {
+        let renderer = Renderer {
+            gpu: Gpu::open(&window.connection)?,
+            failed: false,
+        };
+        // A fresh swapchain holds no frame yet, even when this
+        // window already presented through a dropped renderer.
+        window.connection.mark_external_damage();
+        Ok(Self { renderer, window })
+    }
+
+    /// Open a renderer on borrowed Vulkan handles instead of
+    /// creating instance, device and surface. The borrowed
+    /// surface must be the Vulkan face of the same host window,
+    /// and the host returns to owning every handle when this
+    /// drops. A device without swapchain support, a queue
+    /// family without graphics support or present support, or a
+    /// family index the physical device does not have returns
+    /// [`crate::Error::NoDevice`] and creates nothing.
+    pub fn open_borrowed(
+        window: &'a ExternalWindow<'a>,
+        vulkan: BorrowedVulkan<'a>,
+    ) -> DrawResult<Self> {
+        let renderer = Renderer {
+            gpu: Gpu::open_borrowed(&window.connection, &vulkan)?,
+            failed: false,
+        };
+        window.connection.mark_external_damage();
+        Ok(Self { renderer, window })
+    }
+
+    /// Backend name for this session.
+    pub fn name(&self) -> &CStr {
+        self.renderer.name()
+    }
+
+    /// Buffer size in pixels presentations target.
+    pub fn size(&self) -> [i32; 2] {
+        self.window.size()
+    }
+
+    /// Whether the host should ask for a frame now. True from
+    /// construction and after [`damage`](Self::damage) or
+    /// [`resize`](Self::resize), false after a successful
+    /// present, and false at a zero size however damaged.
+    pub fn needs_present(&self) -> bool {
+        embed_should_present(
+            self.window.size(),
+            self.window.connection.external_damaged(),
+        )
+    }
+
+    /// Mark the next frame due without a size change.
+    pub fn damage(&mut self) {
+        self.window.damage();
+    }
+
+    /// Record a host resize in buffer pixels. The next present
+    /// rebuilds the swapchain there. A zero dimension rests the
+    /// renderer until a nonzero resize.
+    pub fn resize(&mut self, size: [i32; 2]) {
+        self.window.resize(size);
+    }
+
+    /// Present one composition now, on this thread. Success
+    /// clears the damage mark. A zero size returns
+    /// [`crate::Error::InvalidWindow`] without presenting and
+    /// keeps the session usable after a restore resize. Any
+    /// other failure ends the session exactly as
+    /// [`Renderer::present`] does.
+    pub fn present(&mut self, frame: &crate::Composition<'_, N>) -> DrawResult {
+        let size = self.window.size();
+        if size[0] <= 0 || size[1] <= 0 {
+            return Err(crate::Error::InvalidWindow);
+        }
+        let result = self.renderer.present(frame);
+        if result.is_ok() {
+            self.window.connection.clear_external_damage();
+        }
+        result
+    }
+
+    /// Upload an image into a GPU texture owned by this renderer.
+    /// The handle follows the same rules as
+    /// [`Renderer::create_texture`].
+    #[cfg(feature = "textures")]
+    pub fn create_texture(&mut self, image: &crate::Image) -> DrawResult<crate::Texture> {
+        self.renderer.create_texture(image)
+    }
+
+    /// Re-upload an image whose revision changed. The rules
+    /// match [`Renderer::update_texture`].
+    #[cfg(feature = "textures")]
+    pub fn update_texture(&mut self, texture: crate::Texture, image: &crate::Image) -> DrawResult {
+        self.renderer.update_texture(texture, image)
+    }
+
+    /// Free a texture slot. The rules match
+    /// [`Renderer::destroy_texture`].
+    #[cfg(feature = "textures")]
+    pub fn destroy_texture(&mut self, texture: crate::Texture) -> DrawResult {
+        self.renderer.destroy_texture(texture)
     }
 }
 
@@ -1683,7 +2079,7 @@ mod tests {
         // through unchanged, alpha included.
         let src: [u8; 12] = [10, 20, 30, 255, 200, 100, 50, 128, 0, 0, 0, 0];
         let mut dst = [0u8; 12];
-        copy_present_pixels(&mut dst, &src, true, true);
+        copy_present_pixels(&mut dst, &src, crate::PixelFormat::Rgba8Premultiplied, true);
         assert_eq!(dst, [30, 20, 10, 255, 50, 100, 200, 128, 0, 0, 0, 0]);
         // Presenting premultiplied bytes lands on the same native
         // bytes as presenting the straight form: premultiplying
@@ -1692,7 +2088,12 @@ mod tests {
         let straight: crate::Color = [200, 100, 50, 128];
         let premultiplied = crate::premultiplied_bytes(straight);
         let mut via_premultiplied = [0u8; 4];
-        copy_present_pixels(&mut via_premultiplied, &premultiplied, true, true);
+        copy_present_pixels(
+            &mut via_premultiplied,
+            &premultiplied,
+            crate::PixelFormat::Rgba8Premultiplied,
+            true,
+        );
         assert_eq!(
             via_premultiplied,
             [
@@ -1707,19 +2108,86 @@ mod tests {
         // premultiplies first, opaque pixels pass through, and a
         // premultiplied input stored unswapped is a plain copy.
         let mut plain = [0u8; 12];
-        copy_present_pixels(&mut plain, &src, true, false);
+        copy_present_pixels(
+            &mut plain,
+            &src,
+            crate::PixelFormat::Rgba8Premultiplied,
+            false,
+        );
         assert_eq!(plain, src);
         let mut straight_plain = [0u8; 12];
-        copy_present_pixels(&mut straight_plain, &src, false, false);
+        copy_present_pixels(
+            &mut straight_plain,
+            &src,
+            crate::PixelFormat::Rgba8Straight,
+            false,
+        );
         assert_eq!(
             straight_plain,
             [10, 20, 30, 255, 100, 50, 25, 128, 0, 0, 0, 0]
         );
         let mut straight_swapped = [0u8; 12];
-        copy_present_pixels(&mut straight_swapped, &src, false, true);
+        copy_present_pixels(
+            &mut straight_swapped,
+            &src,
+            crate::PixelFormat::Rgba8Straight,
+            true,
+        );
         assert_eq!(
             straight_swapped,
             [30, 20, 10, 255, 25, 50, 100, 128, 0, 0, 0, 0]
+        );
+        // BGRA input in either alpha form lands on the same
+        // native premultiplied bytes as the RGBA input above:
+        // a BGRA premultiplied frame presents into a BGRA
+        // destination with no swap at all, and a straight BGRA
+        // pixel premultiplies from its unswapped color.
+        let mut bgra_plain = [0u8; 12];
+        copy_present_pixels(
+            &mut bgra_plain,
+            &[30, 20, 10, 255, 50, 100, 200, 128, 0, 0, 0, 0],
+            crate::PixelFormat::Bgra8Premultiplied,
+            true,
+        );
+        assert_eq!(bgra_plain, [30, 20, 10, 255, 50, 100, 200, 128, 0, 0, 0, 0]);
+        let mut bgra_swapped = [0u8; 4];
+        copy_present_pixels(
+            &mut bgra_swapped,
+            &[50, 100, 200, 128],
+            crate::PixelFormat::Bgra8Premultiplied,
+            false,
+        );
+        assert_eq!(bgra_swapped, [200, 100, 50, 128]);
+        let mut bgra_straight = [0u8; 12];
+        copy_present_pixels(
+            &mut bgra_straight,
+            &[30, 20, 10, 255, 50, 100, 200, 128, 0, 0, 0, 0],
+            crate::PixelFormat::Bgra8Straight,
+            false,
+        );
+        assert_eq!(
+            bgra_straight,
+            [10, 20, 30, 255, 100, 50, 25, 128, 0, 0, 0, 0]
+        );
+        let mut bgra_straight_native = [0u8; 4];
+        copy_present_pixels(
+            &mut bgra_straight_native,
+            &[50, 100, 200, 128],
+            crate::PixelFormat::Bgra8Straight,
+            true,
+        );
+        assert_eq!(bgra_straight_native, [25, 50, 100, 128]);
+        // Acquired direct frames report the layout their pool
+        // was created in: the ABGR8888 value reads red first,
+        // every other token value is the ARGB8888 pool whose
+        // bytes run blue first.
+        assert_eq!(
+            super::cpu_frame_format(0x3432_4241),
+            crate::PixelFormat::Rgba8Premultiplied
+        );
+        assert_eq!(
+            super::cpu_frame_format(0),
+            crate::PixelFormat::Bgra8Premultiplied
         );
     }
 
@@ -1979,6 +2447,98 @@ mod tests {
         assert_eq!(check_bound_pair([800, 600], [640, 480]), Err(invalid));
         assert_eq!(check_bound_pair([0, 600], [640, 0]), Ok(()));
         assert_eq!(check_bound_pair([-1, 0], [0, 0]), Err(invalid));
+    }
+
+    #[cfg(feature = "embed")]
+    #[test]
+    fn external_window_tracks_host_resize_and_damage_without_a_gpu() {
+        use super::{ExternalWindow, embed_should_present};
+        // The borrowed shell stores the pointers and reads nothing
+        // through them, and its drop releases nothing, so dangling
+        // addresses pin the size and damage state without a display.
+        let dangling = std::ptr::NonNull::<std::ffi::c_void>::dangling().as_ptr();
+        let window = unsafe {
+            #[cfg(target_os = "linux")]
+            {
+                assert!(matches!(
+                    ExternalWindow::wayland(std::ptr::null_mut(), dangling, [640, 360]),
+                    Err(Error::InvalidWindow)
+                ));
+                assert!(matches!(
+                    ExternalWindow::wayland(dangling, dangling, [0, 360]),
+                    Err(Error::InvalidWindow)
+                ));
+                ExternalWindow::wayland(dangling, dangling, [640, 360]).unwrap()
+            }
+            #[cfg(target_os = "windows")]
+            {
+                assert!(matches!(
+                    ExternalWindow::win32(std::ptr::null_mut(), dangling, [640, 360]),
+                    Err(Error::InvalidWindow)
+                ));
+                assert!(matches!(
+                    ExternalWindow::win32(dangling, dangling, [640, -1]),
+                    Err(Error::InvalidWindow)
+                ));
+                ExternalWindow::win32(dangling, dangling, [640, 360]).unwrap()
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            {
+                unreachable!()
+            }
+        };
+        for _ in 0..3 {
+            assert_eq!(window.size(), [640, 360]);
+            assert!(window.connection.external_damaged());
+            window.connection.clear_external_damage();
+            assert!(!window.connection.external_damaged());
+            window.damage();
+            assert!(window.connection.external_damaged());
+            assert!(embed_should_present(window.size(), true));
+        }
+        // Minimized rests, and the restore resize re-arms damage.
+        window.resize([0, 0]);
+        assert_eq!(window.size(), [0, 0]);
+        assert!(!embed_should_present(window.size(), true));
+        assert!(!embed_should_present(window.size(), false));
+        window.resize([320, 240]);
+        assert_eq!(window.size(), [320, 240]);
+        assert!(embed_should_present(window.size(), true));
+        assert!(!embed_should_present(window.size(), false));
+        assert!(!embed_should_present([-1, 240], true));
+        drop(window);
+    }
+
+    #[cfg(feature = "embed")]
+    #[test]
+    fn borrowed_vulkan_rejects_null_required_handles() {
+        use super::BorrowedVulkan;
+        // SAFETY: Null handles are rejected before any handle is
+        // read, and the accepted bundle is never used here.
+        let accepted = unsafe {
+            let null = std::ptr::null_mut();
+            let one = std::ptr::NonNull::<std::ffi::c_void>::dangling().as_ptr();
+            assert!(matches!(
+                BorrowedVulkan::new(null, one, one, one, 0, one),
+                Err(Error::InvalidWindow)
+            ));
+            assert!(matches!(
+                BorrowedVulkan::new(one, null, one, one, 0, one),
+                Err(Error::InvalidWindow)
+            ));
+            assert!(matches!(
+                BorrowedVulkan::new(one, one, null, one, 0, one),
+                Err(Error::InvalidWindow)
+            ));
+            assert!(matches!(
+                BorrowedVulkan::new(one, one, one, one, 0, null),
+                Err(Error::InvalidWindow)
+            ));
+            // A null queue alone is the documented derive case.
+            BorrowedVulkan::new(one, one, one, null, 7, one).unwrap()
+        };
+        assert_eq!(accepted.queue_family, 7);
+        assert!(accepted.queue.is_null());
     }
 
     #[test]

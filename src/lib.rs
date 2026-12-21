@@ -29,6 +29,8 @@ pub use platform::RedrawHandle;
     feature = "soft-present"
 ))]
 pub use platform::with_cpu_window;
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "embed"))]
+pub use platform::{BorrowedVulkan, ExternalRenderer, ExternalWindow};
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
 pub use platform::{
     Control, Decorations, Event, Frame, NativeHandle, Renderer, Window, WindowCapabilities,
@@ -65,7 +67,7 @@ mod float;
 mod offscreen;
 #[cfg(feature = "soft")]
 pub use offscreen::SoftState;
-pub use offscreen::{Offscreen, SurfaceMut};
+pub use offscreen::{Offscreen, PixelFormat, SurfaceMut};
 #[cfg(feature = "image")]
 mod image;
 #[cfg(feature = "soft")]

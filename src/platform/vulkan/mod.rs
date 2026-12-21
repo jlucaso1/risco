@@ -108,6 +108,47 @@ impl<'a, const N: usize> Gpu<'a, N> {
         Err(Error::NoDevice)
     }
 
+    /// Renderer over host-owned Vulkan handles on a host window. The
+    /// swapchain, pipelines and buffers stay owned here and drop
+    /// before the borrowed context releases nothing. The tail
+    /// repeats `open` so the owned path keeps its exact code.
+    #[cfg(feature = "embed")]
+    pub fn open_borrowed(
+        window: &'a Connection,
+        vulkan: &super::BorrowedVulkan<'_>,
+    ) -> Result<Self> {
+        let ctx = device::Context::borrowed(
+            vk::Instance(vulkan.instance),
+            vk::PhysicalDevice(vulkan.physical),
+            vk::Device(vulkan.device),
+            vk::Surface(vulkan.surface),
+            vulkan.queue_family,
+            vk::Queue(vulkan.queue),
+        )?;
+        #[cfg(feature = "textures")]
+        let textures = texture::TextureStore::new(&ctx)?;
+        let mut pipes = Pipelines::default();
+        let chain = Chain::new(
+            &ctx,
+            window.size(),
+            Default::default(),
+            &mut pipes,
+            &mut [],
+            #[cfg(feature = "textures")]
+            textures.set_layout(),
+        )?;
+        Ok(Self {
+            chain,
+            pipes,
+            #[cfg(feature = "textures")]
+            textures,
+            ctx,
+            window,
+            #[cfg(test)]
+            fail_next: None,
+        })
+    }
+
     pub fn renderer(&self) -> &CStr {
         self.ctx.name()
     }
@@ -203,6 +244,62 @@ impl<'a, const N: usize> Gpu<'a, N> {
         }
         Err(Error::OutOfDate)
     }
+}
+
+/// A lender context the way `open` builds one, for the
+/// borrowed-path check. The check hands its handles to guest
+/// renderers one at a time, which is the single-surface use a
+/// borrowing host makes.
+#[cfg(all(test, feature = "embed"))]
+pub(super) struct Lender(device::Context);
+
+#[cfg(all(test, feature = "embed"))]
+impl Lender {
+    pub(super) fn borrowed(&self) -> super::BorrowedVulkan<'_> {
+        super::BorrowedVulkan {
+            instance: self.0.instance.0,
+            physical: self.0.physical.0,
+            device: self.0.device.0,
+            queue: self.0.queue.0,
+            queue_family: self.0.family,
+            surface: self.0.surface.0,
+            _borrow: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(all(test, feature = "embed"))]
+pub(super) fn lender(window: &Connection) -> Result<Lender> {
+    #[cfg(target_os = "windows")]
+    let surface_ext = c"VK_KHR_win32_surface";
+    #[cfg(target_os = "linux")]
+    let surface_ext = c"VK_KHR_wayland_surface";
+    let mut ctx = device::Context::new([c"VK_KHR_surface", surface_ext])?;
+    #[cfg(target_os = "linux")]
+    let surface = {
+        let info = vk::WaylandSurfaceCreateInfo {
+            display: window.display,
+            surface: window.surface,
+            ..Default::default()
+        };
+        create(|out| unsafe { vk::create_wayland_surface(ctx.instance, &info, null(), out) })?
+    };
+    #[cfg(target_os = "windows")]
+    let surface = {
+        let info = vk::Win32SurfaceCreateInfo {
+            hinstance: window.hinstance,
+            hwnd: window.hwnd,
+            ..Default::default()
+        };
+        create(|out| unsafe { vk::create_win32_surface(ctx.instance, &info, null(), out) })?
+    };
+    ctx.surface = surface;
+    for physical in ctx.devices()? {
+        if ctx.connect(physical)? {
+            return Ok(Lender(ctx));
+        }
+    }
+    Err(Error::NoDevice)
 }
 
 fn choose_format(formats: &[vk::SurfaceFormat], software: bool) -> Result<u32> {
