@@ -141,6 +141,58 @@ fn plan_geometry(xs_in: [f64; 3], ys_in: [f64; 3], width: u32, height: u32) -> B
     })
 }
 
+/// Finite, in-range inputs for a flat plan. Both constructors
+/// reject the same way before any guard runs.
+fn flat_inputs_valid(xs: &[f64; 3], ys: &[f64; 3], colors: &[[f32; 4]; 3]) -> bool {
+    xs.iter().chain(ys).all(|v| v.is_finite())
+        && colors
+            .iter()
+            .flatten()
+            .all(|c| c.is_finite() && (0. ..=1.).contains(c))
+}
+
+/// Per-pixel source steps along one axis from the edge-weight
+/// steps of that axis. One loop for both axes so the operand
+/// order cannot drift between them.
+fn src_steps(step_w: [f64; 3], area: f64, colors: [[f32; 4]; 3]) -> [f64; 4] {
+    let mut step_src = [0f64; 4];
+    for (i, step) in step_w.iter().enumerate() {
+        let weight_step = step / area;
+        for channel in 0..4 {
+            step_src[channel] += weight_step * f64::from(colors[i][channel]);
+        }
+    }
+    step_src
+}
+
+/// One bounded fixed-point step, or `None` when the raw step is
+/// not finite or passes the bound.
+fn bounded_step_q(raw: f64, step_bound: i32) -> Option<i32> {
+    if !raw.is_finite() {
+        return None;
+    }
+    let value = round_i64(raw);
+    let bound = i64::from(step_bound);
+    (-bound..=bound).contains(&value).then_some(value as i32)
+}
+
+/// Q24 alpha step for the general blend, zero for the constant
+/// modes. `None` when the step is not finite or passes one full
+/// alpha range.
+fn blend_alpha_step(blend: BlendMode, step_src_alpha: f64) -> Option<i64> {
+    match blend {
+        BlendMode::General => {
+            let raw = step_src_alpha * 16_777_216.;
+            if !raw.is_finite() {
+                return None;
+            }
+            let value = round_i64(raw);
+            (-16_777_216..=16_777_216).contains(&value).then_some(value)
+        }
+        _ => Some(0),
+    }
+}
+
 /// One flat triangle as a slim plan. Fields stay private and the
 /// only constructor is [`SlimTri::try_new`], so every value of this
 /// type has passed the guards the affine kernel relies on. Area,
@@ -178,12 +230,7 @@ impl SlimTri {
         width: u32,
         height: u32,
     ) -> Build<Self> {
-        if !xs_in.iter().chain(&ys_in).all(|v| v.is_finite())
-            || !colors_in
-                .iter()
-                .flatten()
-                .all(|c| c.is_finite() && (0. ..=1.).contains(c))
-        {
+        if !flat_inputs_valid(&xs_in, &ys_in, &colors_in) {
             return Build::Skip;
         }
         let geom = match plan_geometry(xs_in, ys_in, width, height) {
@@ -216,12 +263,7 @@ impl SlimTri {
         y_start: u32,
         y_end: u32,
     ) -> Build<Self> {
-        if !xs.iter().chain(&ys).all(|v| v.is_finite())
-            || !colors
-                .iter()
-                .flatten()
-                .all(|c| c.is_finite() && (0. ..=1.).contains(c))
-        {
+        if !flat_inputs_valid(&xs, &ys, &colors) {
             return Build::Skip;
         }
         if !span_prod.is_finite() {
@@ -290,21 +332,9 @@ impl SlimTri {
             BlendMode::ConstAlpha => f64::from(const_alpha),
             BlendMode::General => 1.0,
         };
-        let mut step_src_x = [0f64; 4];
-        for (i, step) in step_w_x.iter().enumerate() {
-            let weight_step = step / area;
-            for channel in 0..4 {
-                step_src_x[channel] += weight_step * f64::from(colors[i][channel]);
-            }
-        }
+        let step_src_x = src_steps(step_w_x, area, colors);
         let step_w_y = [xs[2] - xs[1], xs[0] - xs[2], xs[1] - xs[0]];
-        let mut step_src_y = [0f64; 4];
-        for (i, step) in step_w_y.iter().enumerate() {
-            let weight_step = step / area;
-            for channel in 0..4 {
-                step_src_y[channel] += weight_step * f64::from(colors[i][channel]);
-            }
-        }
+        let step_src_y = src_steps(step_w_y, area, colors);
         // Bound each per-pixel fixed-point step to one full byte
         // range. The rasterizer multiplies steps by run lengths
         // in i64 and clamps the lane sums, and this bound keeps
@@ -322,51 +352,27 @@ impl SlimTri {
         let mut step_q = [0i32; 4];
         let mut step_q_y = [0i32; 4];
         for channel in 0..3 {
-            let raw = step_src_x[channel] * premultiply * 255. * 65_536.;
-            if !raw.is_finite() {
+            let Some(q) = bounded_step_q(
+                step_src_x[channel] * premultiply * 255. * 65_536.,
+                step_bound,
+            ) else {
                 return Build::Ineligible;
-            }
-            let value = round_i64(raw);
-            if value > i64::from(step_bound) || value < -i64::from(step_bound) {
+            };
+            step_q[channel] = q;
+            let Some(q_y) = bounded_step_q(
+                step_src_y[channel] * premultiply * 255. * 65_536.,
+                step_bound,
+            ) else {
                 return Build::Ineligible;
-            }
-            step_q[channel] = value as i32;
-            let raw_y = step_src_y[channel] * premultiply * 255. * 65_536.;
-            if !raw_y.is_finite() {
-                return Build::Ineligible;
-            }
-            let value_y = round_i64(raw_y);
-            if value_y > i64::from(step_bound) || value_y < -i64::from(step_bound) {
-                return Build::Ineligible;
-            }
-            step_q_y[channel] = value_y as i32;
+            };
+            step_q_y[channel] = q_y;
         }
-        let alpha_step = match blend {
-            BlendMode::General => {
-                let raw = step_src_x[3] * 16_777_216.;
-                if !raw.is_finite() {
-                    return Build::Ineligible;
-                }
-                round_i64(raw)
-            }
-            _ => 0,
-        };
-        if !(-16_777_216..=16_777_216).contains(&alpha_step) {
+        let Some(alpha_step) = blend_alpha_step(blend, step_src_x[3]) else {
             return Build::Ineligible;
-        }
-        let alpha_step_y = match blend {
-            BlendMode::General => {
-                let raw = step_src_y[3] * 16_777_216.;
-                if !raw.is_finite() {
-                    return Build::Ineligible;
-                }
-                round_i64(raw)
-            }
-            _ => 0,
         };
-        if !(-16_777_216..=16_777_216).contains(&alpha_step_y) {
+        let Some(alpha_step_y) = blend_alpha_step(blend, step_src_y[3]) else {
             return Build::Ineligible;
-        }
+        };
         Build::Plan(Self {
             xs,
             ys,
@@ -514,6 +520,34 @@ fn byte_color(value: f32) -> Option<u8> {
     ((f32::from(byte) / 255.).to_bits() == value.to_bits()).then_some(byte)
 }
 
+/// Reorder a raw world triangle's vertices by `order`. The plan
+/// constructor and the scalar normalization build the same
+/// winding-ordered form.
+fn reorder_world(raw: &WorldTriRaw, order: [usize; 3]) -> WorldTriRaw {
+    WorldTriRaw {
+        screen: [
+            raw.screen[order[0]],
+            raw.screen[order[1]],
+            raw.screen[order[2]],
+        ],
+        inv_w: [
+            raw.inv_w[order[0]],
+            raw.inv_w[order[1]],
+            raw.inv_w[order[2]],
+        ],
+        colors: [
+            raw.colors[order[0]],
+            raw.colors[order[1]],
+            raw.colors[order[2]],
+        ],
+        depth: [
+            raw.depth[order[0]],
+            raw.depth[order[1]],
+            raw.depth[order[2]],
+        ],
+    }
+}
+
 /// A world triangle as a slim plan with perspective-correct
 /// gradients. Same constructor-only invariant as [`SlimTri`].
 /// Area, top-left flags and the shared alpha are derived from
@@ -554,28 +588,6 @@ impl SlimWorldTri {
         if !finite {
             return Build::Skip;
         }
-        let ordered = |raw: &WorldTriRaw, order: [usize; 3]| WorldTriRaw {
-            screen: [
-                raw.screen[order[0]],
-                raw.screen[order[1]],
-                raw.screen[order[2]],
-            ],
-            inv_w: [
-                raw.inv_w[order[0]],
-                raw.inv_w[order[1]],
-                raw.inv_w[order[2]],
-            ],
-            colors: [
-                raw.colors[order[0]],
-                raw.colors[order[1]],
-                raw.colors[order[2]],
-            ],
-            depth: [
-                raw.depth[order[0]],
-                raw.depth[order[1]],
-                raw.depth[order[2]],
-            ],
-        };
         let xs_in = [
             raw_in.screen[0][0],
             raw_in.screen[1][0],
@@ -604,7 +616,7 @@ impl SlimWorldTri {
             guard_eps,
             ..
         } = geom;
-        let raw = ordered(raw_in, order);
+        let raw = reorder_world(raw_in, order);
         // Perspective interpolation is a convex combination with
         // positive weights inside the triangle, so a depth range
         // fully outside [0, 1] at the vertices covers nothing.
@@ -911,28 +923,7 @@ pub(crate) fn normalize_world(raw: &WorldTriRaw) -> (WorldTriRaw, [bool; 3], f64
     let (p, q, r) = (raw.screen[0], raw.screen[1], raw.screen[2]);
     let signed = edge_xy(p[0], p[1], q[0], q[1], r[0], r[1]);
     let order = if signed < 0. { [0, 2, 1] } else { [0, 1, 2] };
-    let raw = WorldTriRaw {
-        screen: [
-            raw.screen[order[0]],
-            raw.screen[order[1]],
-            raw.screen[order[2]],
-        ],
-        inv_w: [
-            raw.inv_w[order[0]],
-            raw.inv_w[order[1]],
-            raw.inv_w[order[2]],
-        ],
-        colors: [
-            raw.colors[order[0]],
-            raw.colors[order[1]],
-            raw.colors[order[2]],
-        ],
-        depth: [
-            raw.depth[order[0]],
-            raw.depth[order[1]],
-            raw.depth[order[2]],
-        ],
-    };
+    let raw = reorder_world(raw, order);
     let xs = [raw.screen[0][0], raw.screen[1][0], raw.screen[2][0]];
     let ys = [raw.screen[0][1], raw.screen[1][1], raw.screen[2][1]];
     let top_left = [
