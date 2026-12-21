@@ -563,6 +563,8 @@ struct State {
     shm_argb_advertised: Cell<bool>,
     #[cfg(feature = "soft-present")]
     cpu_frame_active: Cell<bool>,
+    #[cfg(feature = "soft-present")]
+    cpu_pool_switched: Cell<bool>,
     wm: Cell<Ptr>,
     compositor: Cell<Ptr>,
     compositor_version: Cell<u32>,
@@ -1681,6 +1683,18 @@ fn direct_shm_format(
     }
 }
 
+/// Whether abandoning the active frame must roll a pool
+/// replacement back. That is the case only when the acquire
+/// installed a replacement pool, retiring the previous one,
+/// and no commit has presented through the replacement yet.
+/// Rolling back restores the still-attached previous pool, so
+/// the next acquire never waits for releases that only a
+/// replacement commit could produce.
+#[cfg(feature = "soft-present")]
+fn cpu_abandon_rolls_back(switched: bool, retired_present: bool) -> bool {
+    switched && retired_present
+}
+
 /// Display socket candidates from a runtime directory.
 /// Only socket entries named `wayland-*` or `gamescope-*`
 /// qualify, and the `-ei` external-input suffix never does.
@@ -2444,6 +2458,7 @@ impl Connection {
     /// whether the commit succeeds or the connection is gone.
     pub(super) fn cpu_commit(&self, acquire: &super::CpuBufferToken) -> DrawResult {
         self.state.cpu_frame_active.set(false);
+        self.state.cpu_pool_switched.set(false);
         // SAFETY: Acquire installed the pool this index names and
         // the active guard kept every other pool operation out
         // while the caller filled the buffer, so the pool, its
@@ -2561,9 +2576,55 @@ impl Connection {
 
     /// Abandon the active frame without presenting it. The
     /// buffer stays released and unflipped, so the next acquire
-    /// reuses the same half.
+    /// reuses the same half. When the acquire replaced the
+    /// pool, abandoning rolls the replacement back instead.
+    /// The previous pool is still attached and its buffers
+    /// release only after a replacement commit, which will
+    /// never come for a dropped frame. Leaving it retired
+    /// would make the next acquire wait for those releases
+    /// before it can commit anything.
     pub(crate) fn cpu_abandon(&self) {
         self.state.cpu_frame_active.set(false);
+        if cpu_abandon_rolls_back(
+            self.state.cpu_pool_switched.get(),
+            self.cpu_retired.borrow().is_some(),
+        ) {
+            self.rollback_cpu_pool();
+        }
+    }
+
+    /// Restore the pool a replacement retired and destroy the
+    /// replacement. Runs only when no commit presented through
+    /// the replacement, so its buffers were never attached and
+    /// no frame is in flight on it. The restored pool keeps
+    /// the surface's last committed frame attached, exactly
+    /// as if the replacement acquire had not happened.
+    fn rollback_cpu_pool(&self) {
+        self.state.cpu_pool_switched.set(false);
+        if let Some(new_pool) = self.restore_retired_cpu_pool() {
+            // SAFETY: The replacement was installed by the
+            // acquire that the caller just abandoned (or that
+            // a size change skipped), and no commit attached
+            // either of its buffers. Destroying it follows the
+            // same protocol destructors and roundtrip as every
+            // other pool release, and the mapping was never
+            // read by the compositor.
+            unsafe { self.destroy_cpu_pool(&new_pool) };
+        }
+    }
+
+    /// Ownership half of the rollback: take the retired pool
+    /// back as the current pool, move its dispatcher
+    /// registrations back to the current slots, and hand the
+    /// replacement pool to the caller. Returns `None` when no
+    /// pool is retired. Splitting the restore from the destroy
+    /// lets tests pin the ownership cycle without a display.
+    fn restore_retired_cpu_pool(&self) -> Option<CpuPool> {
+        let old = self.cpu_retired.borrow_mut().take()?;
+        let new_pool = self.cpu_pool.borrow_mut().take();
+        self.move_cpu_slots::<2, 0>();
+        *self.cpu_pool.borrow_mut() = Some(old);
+        new_pool
     }
 
     /// Present one validated frame through a shared-memory
@@ -2649,6 +2710,7 @@ impl Connection {
             let stale = slot.as_ref().is_none_or(|pool| {
                 pool.width != width || pool.height != height || pool.format != format
             });
+            let mut switched = false;
             if stale {
                 let mut old = slot.take();
                 drop(slot);
@@ -2694,6 +2756,16 @@ impl Connection {
                     Ok(new_pool) => {
                         slot = self.cpu_pool.borrow_mut();
                         *slot = Some(new_pool);
+                        if retired_old {
+                            // No commit has presented through
+                            // the replacement yet. Dropping or
+                            // skipping this frame must restore
+                            // the retired pool, whose attached
+                            // buffers release only after such a
+                            // commit. The commit clears this.
+                            switched = true;
+                            self.state.cpu_pool_switched.set(true);
+                        }
                     }
                     Err(e) => {
                         if retired_old {
@@ -2718,7 +2790,17 @@ impl Connection {
             // no commit remains to complete it.
             if self.size() != [width as i32, height as i32] {
                 self.retire_frame_callback();
-                self.finish_retired_if_released();
+                if switched {
+                    // This acquire installed the replacement but
+                    // no commit will present through it. Roll
+                    // back like an abandoned frame instead of
+                    // stranding the still-attached old pool in
+                    // the retired slot.
+                    drop(slot);
+                    self.rollback_cpu_pool();
+                } else {
+                    self.finish_retired_if_released();
+                }
                 return Ok(None);
             }
             let acquire = super::CpuBufferToken {
@@ -3075,6 +3157,104 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[cfg(feature = "soft-present")]
+    #[test]
+    fn abandon_rolls_back_only_an_uncommitted_pool_replacement() {
+        // No replacement installed: abandoning keeps the pool.
+        assert!(!cpu_abandon_rolls_back(false, false));
+        assert!(!cpu_abandon_rolls_back(false, true));
+        // A replacement whose previous pool retired must roll
+        // back, or the next acquire waits for releases that
+        // only a replacement commit could produce.
+        assert!(cpu_abandon_rolls_back(true, true));
+        // A switched flag without a retired pool has nothing
+        // attached to restore.
+        assert!(!cpu_abandon_rolls_back(true, false));
+    }
+
+    #[cfg(feature = "soft-present")]
+    #[test]
+    fn abandoned_pool_replacement_restores_the_retired_pool_repeatedly() {
+        // The destroy half needs a live display, so this pins
+        // the ownership half: after a format-switching acquire
+        // installs a replacement pool and retires the attached
+        // one, restoring puts the attached pool back current,
+        // moves its registrations back to slots 0 and 1, and
+        // hands the replacement pool out. Fifty cycles prove
+        // the restore leaves no residue for the next acquire.
+        let connection = fake_connection();
+        let s = &connection.state;
+        let old_buffers = [fake(s, 8), fake(s, 16)];
+        let new_buffers = [fake(s, 24), fake(s, 32)];
+        let make_pool = |buffers: [Ptr; 2], format: u32| CpuPool {
+            pool: null_mut(),
+            buffers,
+            next: 0,
+            map: null_mut(),
+            len: 16,
+            width: 2,
+            height: 2,
+            format,
+        };
+        for _cycle in 0..50 {
+            *connection.cpu_pool.borrow_mut() = Some(make_pool(new_buffers, SHM_FORMAT_ARGB8888));
+            *connection.cpu_retired.borrow_mut() =
+                Some(make_pool(old_buffers, SHM_FORMAT_ABGR8888));
+            for (i, &buffer) in new_buffers.iter().enumerate() {
+                s.cpu_buffers[i].set(buffer);
+            }
+            for (i, &buffer) in old_buffers.iter().enumerate() {
+                s.cpu_buffers[2 + i].set(buffer);
+            }
+            for (i, released) in [true, true, false, true].iter().enumerate() {
+                s.cpu_released[i].set(*released);
+            }
+            s.cpu_pool_switched.set(true);
+            s.cpu_frame_active.set(true);
+            assert!(cpu_abandon_rolls_back(
+                s.cpu_pool_switched.get(),
+                connection.cpu_retired.borrow().is_some(),
+            ));
+            let new_pool = connection
+                .restore_retired_cpu_pool()
+                .expect("replacement pool");
+            assert_eq!(new_pool.format, SHM_FORMAT_ARGB8888);
+            assert_eq!(new_pool.buffers, new_buffers);
+            let (restored_format, restored_buffers) = {
+                let restored = connection.cpu_pool.borrow();
+                let restored = restored.as_ref().expect("restored pool");
+                (restored.format, restored.buffers)
+            };
+            assert_eq!(restored_format, SHM_FORMAT_ABGR8888);
+            assert_eq!(restored_buffers, old_buffers);
+            assert!(connection.cpu_retired.borrow().is_none());
+            assert_eq!(
+                [s.cpu_buffers[0].get(), s.cpu_buffers[1].get()],
+                old_buffers
+            );
+            assert!(s.cpu_buffers[2].get().is_null());
+            assert!(s.cpu_buffers[3].get().is_null());
+            assert_eq!(
+                [
+                    s.cpu_released[0].get(),
+                    s.cpu_released[1].get(),
+                    s.cpu_released[2].get(),
+                    s.cpu_released[3].get()
+                ],
+                [false, true, false, true]
+            );
+        }
+        // Abandoning without a switch never touches the pools.
+        *connection.cpu_retired.borrow_mut() = Some(make_pool(old_buffers, SHM_FORMAT_ABGR8888));
+        s.cpu_pool_switched.set(false);
+        s.cpu_frame_active.set(true);
+        connection.cpu_abandon();
+        assert!(!s.cpu_frame_active.get());
+        assert!(connection.cpu_retired.borrow().is_some());
+        // The null display was never connected, so Drop must not run.
+        std::mem::forget(connection);
     }
 
     fn int(value: i32) -> Argument {

@@ -1260,8 +1260,10 @@ impl Window<'_> {
     /// [`Error::UnsupportedFormat`](crate::Error::UnsupportedFormat),
     /// because a presentation buffer interprets its bytes as
     /// premultiplied, so drawing straight bytes into it would
-    /// composite wrong. Everything else matches
-    /// [`Window::begin_cpu_frame`].
+    /// composite wrong. Dropping the frame without presenting
+    /// leaves the previous frame on screen and restores the
+    /// pool it replaced, so later presents keep working.
+    /// Everything else matches [`Window::begin_cpu_frame`].
     #[cfg(feature = "soft-present")]
     pub fn begin_cpu_frame_with_format(
         &self,

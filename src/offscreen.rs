@@ -110,7 +110,12 @@ impl Default for SoftState {
 /// would add a decode and an encode per blended fragment,
 /// while the encoded blend below adds nothing to the existing
 /// premultiplied path. A caller that needs linear blending
-/// converts its input colors before drawing.
+/// has to decode the source and the destination to linear
+/// light, blend there, and encode the result back to sRGB
+/// bytes itself. Converting the input colors alone does not
+/// produce a correctly encoded result, because the stored
+/// bytes would still hold linear values in an sRGB format.
+/// Risco provides no stage for that conversion.
 ///
 /// The default, [`PixelFormat::Rgba8Premultiplied`], is the
 /// layout `Offscreen` and `SurfaceMut` have always stored, so
@@ -228,19 +233,17 @@ impl PixelFormat {
 /// Source-over one straight f64 source, in `[0, 1]` channels,
 /// over a straight-alpha stored pixel. The destination bytes
 /// enter the blend unmodified, so a transparent source returns
-/// the stored pixel byte for byte and an opaque source returns
-/// the source. A fully transparent result has no straight
-/// color and stores zeroes.
+/// the stored pixel byte for byte, including bytes whose alpha
+/// is zero, and an opaque source returns the source.
 #[inline(never)]
 pub(crate) fn blend_over_stored_straight(pixel: &mut [u8; 4], src: [f64; 4], swap_rb: bool) {
     let alpha = src[3].clamp(0., 1.);
+    if alpha == 0. {
+        return;
+    }
     let dst_alpha = f64::from(pixel[3]) / 255.;
     let rest = 1. - alpha;
     let out_alpha = alpha + dst_alpha * rest;
-    if out_alpha <= 0. {
-        *pixel = [0, 0, 0, 0];
-        return;
-    }
     let dst = [
         f64::from(pixel[if swap_rb { 2 } else { 0 }]) / 255.,
         f64::from(pixel[1]) / 255.,
@@ -4369,9 +4372,10 @@ mod tests {
                 "{format:?}"
             );
         }
-        // Alpha zero straight bytes carry no color, so a draw
-        // over them normalizes to zero. Premultiplied bytes
-        // pass through the transparent blend unchanged.
+        // A transparent source preserves the stored bytes byte
+        // for byte in every format, including straight bytes
+        // whose alpha is zero. A later nonzero source still
+        // blends over them by their premultiplied value.
         for format in [PixelFormat::Rgba8Straight, PixelFormat::Bgra8Straight] {
             let mut framebuffer = [9u8, 8, 7, 0];
             let mut clear = Batch::default();
@@ -4379,7 +4383,17 @@ mod tests {
             SurfaceMut::new_with_format(&mut framebuffer, 1, 1, 4, format)
                 .unwrap()
                 .draw_batch(&clear);
-            assert_eq!(framebuffer, [0, 0, 0, 0], "{format:?}");
+            assert_eq!(framebuffer, [9, 8, 7, 0], "{format:?}");
+            let mut src = Batch::default();
+            src.rect(0., 0., 1., 1., [200, 100, 50, 128]).unwrap();
+            SurfaceMut::new_with_format(&mut framebuffer, 1, 1, 4, format)
+                .unwrap()
+                .draw_batch(&src);
+            assert_eq!(
+                framebuffer,
+                format.store_straight([200, 100, 50, 128]),
+                "{format:?}"
+            );
         }
     }
 
