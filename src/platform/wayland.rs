@@ -558,7 +558,7 @@ struct State {
     #[cfg(feature = "soft-present")]
     cpu_released: [Cell<bool>; 4],
     #[cfg(feature = "soft-present")]
-    shm_abgr: Cell<bool>,
+    shm_format: Cell<u32>,
     #[cfg(feature = "soft-present")]
     cpu_frame_active: Cell<bool>,
     wm: Cell<Ptr>,
@@ -1436,8 +1436,8 @@ unsafe extern "C" fn event(
         if op == 0 && object == s.shm.get() {
             // wl_shm.format. The direct presentation route needs
             // the byte order that matches the rasterizer layout.
-            if (*args).uint == 0x3432_4241 {
-                s.shm_abgr.set(true);
+            if (*args).uint == SHM_FORMAT_ABGR8888 {
+                s.shm_format.set(SHM_FORMAT_ABGR8888);
             }
             return 0;
         }
@@ -2384,18 +2384,6 @@ impl Connection {
         self.state.dirty.set(true);
     }
 
-    /// Pool format for copied presents. Compositors that
-    /// advertise the rasterizer byte order get it, so the copy
-    /// degenerates to a plain copy. Others keep ARGB8888.
-    #[cfg(feature = "soft-present")]
-    fn cpu_format(&self) -> u32 {
-        if self.state.shm_abgr.get() {
-            SHM_FORMAT_ABGR8888
-        } else {
-            0
-        }
-    }
-
     /// Acquire the next presentation buffer half in `format`,
     /// waiting for its release event. Returns `None` when a size
     /// change landed during the wait and the frame must be
@@ -2515,7 +2503,7 @@ impl Connection {
         width: u32,
         height: u32,
     ) -> DrawResult<Option<super::CpuBufferToken>> {
-        if !self.state.shm_abgr.get() {
+        if self.state.shm_format.get() != SHM_FORMAT_ABGR8888 {
             return Ok(None);
         }
         self.cpu_acquire(width, height, SHM_FORMAT_ABGR8888)
@@ -2551,7 +2539,7 @@ impl Connection {
         height: u32,
         premultiplied: bool,
     ) -> DrawResult {
-        let format = self.cpu_format();
+        let format = self.state.shm_format.get();
         let Some(acquire) = self.cpu_acquire(width, height, format)? else {
             return Ok(());
         };
