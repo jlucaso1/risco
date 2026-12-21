@@ -1296,7 +1296,7 @@ impl Target<'_> {
                 x: f64::from(x),
                 y: f64::from(y),
                 z: f64::from(z),
-                color: vertex.color.map(|c| BYTE_TO_F32[c as usize]),
+                color: vertex.color.map(|c| f32::from(c) / 255.),
             }
         };
         let nodes = [make_node(&tri[0]), make_node(&tri[1]), make_node(&tri[2])];
@@ -1935,20 +1935,6 @@ const BYTE_TO_F64: [f64; 256] = {
     let mut i = 0;
     while i < 256 {
         table[i] = i as f64 / 255.0;
-        i += 1;
-    }
-    table
-};
-
-/// Byte fractions in f32, computed at compile time with the
-/// same correctly rounded division the node builder used per
-/// vertex, so node colors keep identical bits without twelve
-/// divisions per triangle.
-const BYTE_TO_F32: [f32; 256] = {
-    let mut table = [0.0; 256];
-    let mut i = 0;
-    while i < 256 {
-        table[i] = i as f32 / 255.0;
         i += 1;
     }
     table
