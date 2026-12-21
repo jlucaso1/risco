@@ -700,59 +700,161 @@ pub(crate) fn world_segment_opaque<const L: usize, const UNIFORM: bool>(
     }
 }
 
-#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
-#[target_feature(enable = "avx2")]
-unsafe fn flat_kernel_avx2(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
-    flat_kernel::<8>(dst, ctx)
+/// Generate one kernel family's AVX2 and AVX-512F wrappers plus
+/// its width 8 and 16 dispatchers. Every family dispatches the
+/// same way: the cached detection bit (or the compile-time target
+/// feature without `std`) picks the `target_feature` instantiation
+/// of the generic kernel, otherwise the generic kernel runs
+/// directly. The invocation names the four functions and spells
+/// out the generic calls once; the cfg and safety argument lives
+/// here only.
+macro_rules! dispatch {
+    (
+        w8: $w8:ident, w16: $w16:ident,
+        avx2: $avx2:ident, avx512: $avx512:ident,
+        ret: $ret:ty,
+        params: $params:tt,
+        body8: $body8:expr, body16: $body16:expr,
+        avx2call: $avx2call:expr, avx512call: $avx512call:expr,
+    ) => {
+        #[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
+        #[target_feature(enable = "avx2")]
+        unsafe fn $avx2 $params -> $ret {
+            $body8
+        }
+
+        #[cfg(all(
+            target_arch = "x86_64",
+            any(feature = "std", target_feature = "avx512f")
+        ))]
+        #[target_feature(enable = "avx512f")]
+        unsafe fn $avx512 $params -> $ret {
+            $body16
+        }
+
+        pub(crate) fn $w8 $params -> $ret {
+            #[cfg(all(target_arch = "x86_64", feature = "std"))]
+            if detected_features() & 1 != 0 {
+                // SAFETY: the cached AVX2 bit above just passed on this process.
+                return unsafe { $avx2call };
+            }
+            #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
+            {
+                // SAFETY: the compiler enabled AVX2 for this target, so the
+                // instructions in the AVX2 instantiation are valid here.
+                return unsafe { $avx2call };
+            }
+            $body8
+        }
+
+        pub(crate) fn $w16 $params -> $ret {
+            #[cfg(all(target_arch = "x86_64", feature = "std"))]
+            if detected_features() & 2 != 0 {
+                // SAFETY: the cached AVX-512F bit above just passed on this process.
+                return unsafe { $avx512call };
+            }
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(feature = "std"),
+                target_feature = "avx512f"
+            ))]
+            {
+                // SAFETY: the compiler enabled AVX-512F for this target.
+                return unsafe { $avx512call };
+            }
+            $body16
+        }
+    };
+    (
+        uniform: $u:ident,
+        w8: $w8:ident, w16: $w16:ident,
+        avx2: $avx2:ident, avx512: $avx512:ident,
+        ret: $ret:ty,
+        params: $params:tt,
+        body8: $body8:expr, body16: $body16:expr,
+        avx2call: $avx2call:expr, avx512call: $avx512call:expr,
+    ) => {
+        #[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
+        #[target_feature(enable = "avx2")]
+        unsafe fn $avx2<const $u: bool> $params -> $ret {
+            $body8
+        }
+
+        #[cfg(all(
+            target_arch = "x86_64",
+            any(feature = "std", target_feature = "avx512f")
+        ))]
+        #[target_feature(enable = "avx512f")]
+        unsafe fn $avx512<const $u: bool> $params -> $ret {
+            $body16
+        }
+
+        pub(crate) fn $w8<const $u: bool> $params -> $ret {
+            #[cfg(all(target_arch = "x86_64", feature = "std"))]
+            if detected_features() & 1 != 0 {
+                // SAFETY: the cached AVX2 bit above just passed on this process.
+                return unsafe { $avx2call };
+            }
+            #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
+            {
+                // SAFETY: the compiler enabled AVX2 for this target, so the
+                // instructions in the AVX2 instantiation are valid here.
+                return unsafe { $avx2call };
+            }
+            $body8
+        }
+
+        pub(crate) fn $w16<const $u: bool> $params -> $ret {
+            #[cfg(all(target_arch = "x86_64", feature = "std"))]
+            if detected_features() & 2 != 0 {
+                // SAFETY: the cached AVX-512F bit above just passed on this process.
+                return unsafe { $avx512call };
+            }
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(feature = "std"),
+                target_feature = "avx512f"
+            ))]
+            {
+                // SAFETY: the compiler enabled AVX-512F for this target.
+                return unsafe { $avx512call };
+            }
+            $body16
+        }
+    };
 }
 
-#[cfg(all(
-    target_arch = "x86_64",
-    any(feature = "std", target_feature = "avx512f")
-))]
-#[target_feature(enable = "avx512f")]
-unsafe fn flat_kernel_avx512(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
-    flat_kernel::<16>(dst, ctx)
+dispatch! {
+    w8: flat_block_w8, w16: flat_block_w16,
+    avx2: flat_kernel_avx2, avx512: flat_kernel_avx512,
+    ret: u32,
+    params: (dst: &mut [u8], ctx: &FlatCtx),
+    body8: flat_kernel::<8>(dst, ctx),
+    body16: flat_kernel::<16>(dst, ctx),
+    avx2call: flat_kernel_avx2(dst, ctx),
+    avx512call: flat_kernel_avx512(dst, ctx),
 }
 
-#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
-#[target_feature(enable = "avx2")]
-unsafe fn world_kernel_avx2(dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx) -> u32 {
-    world_kernel::<8, false>(dst, depth, ctx, 8)
+dispatch! {
+    w8: world_block_w8, w16: world_block_w16,
+    avx2: world_kernel_avx2, avx512: world_kernel_avx512,
+    ret: u32,
+    params: (dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx),
+    body8: world_kernel::<8, false>(dst, depth, ctx, 8),
+    body16: world_kernel::<16, false>(dst, depth, ctx, 16),
+    avx2call: world_kernel_avx2(dst, depth, ctx),
+    avx512call: world_kernel_avx512(dst, depth, ctx),
 }
 
-#[cfg(all(
-    target_arch = "x86_64",
-    any(feature = "std", target_feature = "avx512f")
-))]
-#[target_feature(enable = "avx512f")]
-unsafe fn world_kernel_avx512(dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx) -> u32 {
-    world_kernel::<16, false>(dst, depth, ctx, 16)
-}
-
-#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
-#[target_feature(enable = "avx2")]
-unsafe fn world_kernel_tail_avx2(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    ctx: &WorldCtx,
-    keep_below: u32,
-) -> u32 {
-    world_kernel::<8, true>(dst, depth, ctx, keep_below)
-}
-
-#[cfg(all(
-    target_arch = "x86_64",
-    any(feature = "std", target_feature = "avx512f")
-))]
-#[target_feature(enable = "avx512f")]
-unsafe fn world_kernel_tail_avx512(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    ctx: &WorldCtx,
-    keep_below: u32,
-) -> u32 {
-    world_kernel::<16, true>(dst, depth, ctx, keep_below)
+dispatch! {
+    w8: world_block_tail_w8, w16: world_block_tail_w16,
+    avx2: world_kernel_tail_avx2, avx512: world_kernel_tail_avx512,
+    ret: u32,
+    params: (dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx, keep_below: u32),
+    body8: world_kernel::<8, true>(dst, depth, ctx, keep_below),
+    body16: world_kernel::<16, true>(dst, depth, ctx, keep_below),
+    avx2call: world_kernel_tail_avx2(dst, depth, ctx, keep_below),
+    avx512call: world_kernel_tail_avx512(dst, depth, ctx, keep_below),
 }
 
 /// Runtime AVX2 and AVX-512F presence bits (bit 0 and bit 1),
@@ -839,34 +941,15 @@ pub(crate) fn flat_block_w4(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
     flat_kernel::<4>(dst, ctx)
 }
 
-pub(crate) fn flat_block_w8(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 1 != 0 {
-        // SAFETY: the cached AVX2 bit above just passed on this process.
-        return unsafe { flat_kernel_avx2(dst, ctx) };
-    }
-    #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
-    {
-        // SAFETY: the compiler enabled AVX2 for this target, so the
-        // instructions in the AVX2 instantiation are valid here.
-        return unsafe { flat_kernel_avx2(dst, ctx) };
-    }
-    flat_kernel::<8>(dst, ctx)
-}
-
-#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
-#[target_feature(enable = "avx2")]
-unsafe fn flat_kernel_tail_avx2(dst: &mut [u8], ctx: &FlatCtx, keep_below: u32) -> u32 {
-    flat_kernel_tail::<8>(dst, ctx, keep_below)
-}
-
-#[cfg(all(
-    target_arch = "x86_64",
-    any(feature = "std", target_feature = "avx512f")
-))]
-#[target_feature(enable = "avx512f")]
-unsafe fn flat_kernel_tail_avx512(dst: &mut [u8], ctx: &FlatCtx, keep_below: u32) -> u32 {
-    flat_kernel_tail::<16>(dst, ctx, keep_below)
+dispatch! {
+    w8: flat_block_tail_w8, w16: flat_block_tail_w16,
+    avx2: flat_kernel_tail_avx2, avx512: flat_kernel_tail_avx512,
+    ret: u32,
+    params: (dst: &mut [u8], ctx: &FlatCtx, keep_below: u32),
+    body8: flat_kernel_tail::<8>(dst, ctx, keep_below),
+    body16: flat_kernel_tail::<16>(dst, ctx, keep_below),
+    avx2call: flat_kernel_tail_avx2(dst, ctx, keep_below),
+    avx512call: flat_kernel_tail_avx512(dst, ctx, keep_below),
 }
 
 /// Width-selected masked flat tail block. The const comparisons
@@ -886,70 +969,15 @@ pub(crate) fn flat_block_tail_for<const L: usize>(
     }
 }
 
-pub(crate) fn flat_block_tail_w8(dst: &mut [u8], ctx: &FlatCtx, keep_below: u32) -> u32 {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 1 != 0 {
-        // SAFETY: the cached AVX2 bit above just passed on this process.
-        return unsafe { flat_kernel_tail_avx2(dst, ctx, keep_below) };
-    }
-    #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
-    {
-        // SAFETY: the compiler enabled AVX2 for this target, so the
-        // instructions in the AVX2 instantiation are valid here.
-        return unsafe { flat_kernel_tail_avx2(dst, ctx, keep_below) };
-    }
-    flat_kernel_tail::<8>(dst, ctx, keep_below)
-}
-
-pub(crate) fn flat_block_tail_w16(dst: &mut [u8], ctx: &FlatCtx, keep_below: u32) -> u32 {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 2 != 0 {
-        // SAFETY: the cached AVX-512F bit above just passed on this process.
-        return unsafe { flat_kernel_tail_avx512(dst, ctx, keep_below) };
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(feature = "std"),
-        target_feature = "avx512f"
-    ))]
-    {
-        // SAFETY: the compiler enabled AVX-512F for this target.
-        return unsafe { flat_kernel_tail_avx512(dst, ctx, keep_below) };
-    }
-    flat_kernel_tail::<16>(dst, ctx, keep_below)
-}
-
-pub(crate) fn flat_block_w16(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 2 != 0 {
-        // SAFETY: the cached AVX-512F bit above just passed on this process.
-        return unsafe { flat_kernel_avx512(dst, ctx) };
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(feature = "std"),
-        target_feature = "avx512f"
-    ))]
-    {
-        // SAFETY: the compiler enabled AVX-512F for this target.
-        return unsafe { flat_kernel_avx512(dst, ctx) };
-    }
-    flat_kernel::<16>(dst, ctx)
-}
-
-#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
-#[target_feature(enable = "avx2")]
-unsafe fn flat_tail_opaque_avx2(dst: &mut [u8], acc: [i32; 3], step: [i32; 3], keep_below: u32) {
-    flat_tail_opaque::<8>(dst, acc, step, keep_below)
-}
-
-#[cfg(all(
-    target_arch = "x86_64",
-    any(feature = "std", target_feature = "avx512f")
-))]
-#[target_feature(enable = "avx512f")]
-unsafe fn flat_tail_opaque_avx512(dst: &mut [u8], acc: [i32; 3], step: [i32; 3], keep_below: u32) {
-    flat_tail_opaque::<16>(dst, acc, step, keep_below)
+dispatch! {
+    w8: flat_tail_opaque_w8, w16: flat_tail_opaque_w16,
+    avx2: flat_tail_opaque_avx2, avx512: flat_tail_opaque_avx512,
+    ret: (),
+    params: (dst: &mut [u8], acc: [i32; 3], step: [i32; 3], keep_below: u32),
+    body8: flat_tail_opaque::<8>(dst, acc, step, keep_below),
+    body16: flat_tail_opaque::<16>(dst, acc, step, keep_below),
+    avx2call: flat_tail_opaque_avx2(dst, acc, step, keep_below),
+    avx512call: flat_tail_opaque_avx512(dst, acc, step, keep_below),
 }
 
 /// Width-selected opaque tail block.
@@ -969,69 +997,15 @@ pub(crate) fn flat_tail_opaque_for<const L: usize>(
     }
 }
 
-#[inline(always)]
-pub(crate) fn flat_tail_opaque_w8(dst: &mut [u8], acc: [i32; 3], step: [i32; 3], keep_below: u32) {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 1 != 0 {
-        // SAFETY: the cached AVX2 bit above just passed on this process.
-        unsafe { flat_tail_opaque_avx2(dst, acc, step, keep_below) };
-        return;
-    }
-    #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
-    {
-        // SAFETY: the compiler enabled AVX2 for this target.
-        unsafe { flat_tail_opaque_avx2(dst, acc, step, keep_below) };
-        return;
-    }
-    flat_tail_opaque::<8>(dst, acc, step, keep_below)
-}
-
-#[inline(always)]
-pub(crate) fn flat_tail_opaque_w16(dst: &mut [u8], acc: [i32; 3], step: [i32; 3], keep_below: u32) {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 2 != 0 {
-        // SAFETY: the cached AVX-512F bit above just passed on this process.
-        unsafe { flat_tail_opaque_avx512(dst, acc, step, keep_below) };
-        return;
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(feature = "std"),
-        target_feature = "avx512f"
-    ))]
-    {
-        // SAFETY: the compiler enabled AVX-512F for this target.
-        unsafe { flat_tail_opaque_avx512(dst, acc, step, keep_below) };
-        return;
-    }
-    flat_tail_opaque::<16>(dst, acc, step, keep_below)
-}
-
-#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
-#[target_feature(enable = "avx2")]
-unsafe fn flat_row_opaque_avx2(
-    dst: &mut [u8],
-    acc: [i32; 3],
-    step: [i32; 3],
-    full_blocks: usize,
-    tail_keep: u32,
-) {
-    flat_row_opaque::<8>(dst, acc, step, full_blocks, tail_keep)
-}
-
-#[cfg(all(
-    target_arch = "x86_64",
-    any(feature = "std", target_feature = "avx512f")
-))]
-#[target_feature(enable = "avx512f")]
-unsafe fn flat_row_opaque_avx512(
-    dst: &mut [u8],
-    acc: [i32; 3],
-    step: [i32; 3],
-    full_blocks: usize,
-    tail_keep: u32,
-) {
-    flat_row_opaque::<16>(dst, acc, step, full_blocks, tail_keep)
+dispatch! {
+    w8: flat_row_opaque_w8, w16: flat_row_opaque_w16,
+    avx2: flat_row_opaque_avx2, avx512: flat_row_opaque_avx512,
+    ret: (),
+    params: (dst: &mut [u8], acc: [i32; 3], step: [i32; 3], full_blocks: usize, tail_keep: u32),
+    body8: flat_row_opaque::<8>(dst, acc, step, full_blocks, tail_keep),
+    body16: flat_row_opaque::<16>(dst, acc, step, full_blocks, tail_keep),
+    avx2call: flat_row_opaque_avx2(dst, acc, step, full_blocks, tail_keep),
+    avx512call: flat_row_opaque_avx512(dst, acc, step, full_blocks, tail_keep),
 }
 
 /// Width-selected opaque row covering full blocks plus an
@@ -1053,90 +1027,8 @@ pub(crate) fn flat_row_opaque_for<const L: usize>(
     }
 }
 
-#[inline(always)]
-pub(crate) fn flat_row_opaque_w8(
-    dst: &mut [u8],
-    acc: [i32; 3],
-    step: [i32; 3],
-    full_blocks: usize,
-    tail_keep: u32,
-) {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 1 != 0 {
-        // SAFETY: the cached AVX2 bit above just passed on this process.
-        unsafe { flat_row_opaque_avx2(dst, acc, step, full_blocks, tail_keep) };
-        return;
-    }
-    #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
-    {
-        // SAFETY: the compiler enabled AVX2 for this target.
-        unsafe { flat_row_opaque_avx2(dst, acc, step, full_blocks, tail_keep) };
-        return;
-    }
-    flat_row_opaque::<8>(dst, acc, step, full_blocks, tail_keep)
-}
-
-#[inline(always)]
-pub(crate) fn flat_row_opaque_w16(
-    dst: &mut [u8],
-    acc: [i32; 3],
-    step: [i32; 3],
-    full_blocks: usize,
-    tail_keep: u32,
-) {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 2 != 0 {
-        // SAFETY: the cached AVX-512F bit above just passed on this process.
-        unsafe { flat_row_opaque_avx512(dst, acc, step, full_blocks, tail_keep) };
-        return;
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(feature = "std"),
-        target_feature = "avx512f"
-    ))]
-    {
-        // SAFETY: the compiler enabled AVX-512F for this target.
-        unsafe { flat_row_opaque_avx512(dst, acc, step, full_blocks, tail_keep) };
-        return;
-    }
-    flat_row_opaque::<16>(dst, acc, step, full_blocks, tail_keep)
-}
-
 pub(crate) fn world_block_w4(dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx) -> u32 {
     world_kernel::<4, false>(dst, depth, ctx, 4)
-}
-
-pub(crate) fn world_block_w8(dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx) -> u32 {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 1 != 0 {
-        // SAFETY: the cached AVX2 bit above just passed on this process.
-        return unsafe { world_kernel_avx2(dst, depth, ctx) };
-    }
-    #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
-    {
-        // SAFETY: the compiler enabled AVX2 for this target.
-        return unsafe { world_kernel_avx2(dst, depth, ctx) };
-    }
-    world_kernel::<8, false>(dst, depth, ctx, 8)
-}
-
-pub(crate) fn world_block_w16(dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx) -> u32 {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 2 != 0 {
-        // SAFETY: the cached AVX-512F bit above just passed on this process.
-        return unsafe { world_kernel_avx512(dst, depth, ctx) };
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(feature = "std"),
-        target_feature = "avx512f"
-    ))]
-    {
-        // SAFETY: the compiler enabled AVX-512F for this target.
-        return unsafe { world_kernel_avx512(dst, depth, ctx) };
-    }
-    world_kernel::<16, false>(dst, depth, ctx, 16)
 }
 
 /// Width-selected masked world tail block. The const comparisons
@@ -1157,73 +1049,16 @@ pub(crate) fn world_block_tail_for<const L: usize>(
     }
 }
 
-pub(crate) fn world_block_tail_w8(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    ctx: &WorldCtx,
-    keep_below: u32,
-) -> u32 {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 1 != 0 {
-        // SAFETY: the cached AVX2 bit above just passed on this process.
-        return unsafe { world_kernel_tail_avx2(dst, depth, ctx, keep_below) };
-    }
-    #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
-    {
-        // SAFETY: the compiler enabled AVX2 for this target.
-        return unsafe { world_kernel_tail_avx2(dst, depth, ctx, keep_below) };
-    }
-    world_kernel::<8, true>(dst, depth, ctx, keep_below)
-}
-
-pub(crate) fn world_block_tail_w16(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    ctx: &WorldCtx,
-    keep_below: u32,
-) -> u32 {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 2 != 0 {
-        // SAFETY: the cached AVX-512F bit above just passed on this process.
-        return unsafe { world_kernel_tail_avx512(dst, depth, ctx, keep_below) };
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(feature = "std"),
-        target_feature = "avx512f"
-    ))]
-    {
-        // SAFETY: the compiler enabled AVX-512F for this target.
-        return unsafe { world_kernel_tail_avx512(dst, depth, ctx, keep_below) };
-    }
-    world_kernel::<16, true>(dst, depth, ctx, keep_below)
-}
-
-#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
-#[target_feature(enable = "avx2")]
-unsafe fn world_segment_opaque_avx2<const UNIFORM: bool>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    seg: &WorldSegment,
-    uniform_packed: u32,
-    fallbacks: &mut [core::mem::MaybeUninit<u32>],
-) {
-    world_segment_opaque::<8, UNIFORM>(dst, depth, seg, uniform_packed, fallbacks)
-}
-
-#[cfg(all(
-    target_arch = "x86_64",
-    any(feature = "std", target_feature = "avx512f")
-))]
-#[target_feature(enable = "avx512f")]
-unsafe fn world_segment_opaque_avx512<const UNIFORM: bool>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    seg: &WorldSegment,
-    uniform_packed: u32,
-    fallbacks: &mut [core::mem::MaybeUninit<u32>],
-) {
-    world_segment_opaque::<16, UNIFORM>(dst, depth, seg, uniform_packed, fallbacks)
+dispatch! {
+    uniform: UNIFORM,
+    w8: world_segment_w8, w16: world_segment_w16,
+    avx2: world_segment_opaque_avx2, avx512: world_segment_opaque_avx512,
+    ret: (),
+    params: (dst: &mut [u8], depth: &mut [f32], seg: &WorldSegment, uniform_packed: u32, fallbacks: &mut [core::mem::MaybeUninit<u32>]),
+    body8: world_segment_opaque::<8, UNIFORM>(dst, depth, seg, uniform_packed, fallbacks),
+    body16: world_segment_opaque::<16, UNIFORM>(dst, depth, seg, uniform_packed, fallbacks),
+    avx2call: world_segment_opaque_avx2::<UNIFORM>(dst, depth, seg, uniform_packed, fallbacks),
+    avx512call: world_segment_opaque_avx512::<UNIFORM>(dst, depth, seg, uniform_packed, fallbacks),
 }
 
 /// Width-selected opaque world segment. One dispatch covers
@@ -1243,58 +1078,6 @@ pub(crate) fn world_segment_for<const L: usize, const UNIFORM: bool>(
     } else {
         world_segment_opaque::<4, UNIFORM>(dst, depth, seg, uniform_packed, fallbacks)
     }
-}
-
-pub(crate) fn world_segment_w8<const UNIFORM: bool>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    seg: &WorldSegment,
-    uniform_packed: u32,
-    fallbacks: &mut [core::mem::MaybeUninit<u32>],
-) {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 1 != 0 {
-        // SAFETY: the cached AVX2 bit above just passed on this process.
-        unsafe { world_segment_opaque_avx2::<UNIFORM>(dst, depth, seg, uniform_packed, fallbacks) };
-        return;
-    }
-    #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
-    {
-        // SAFETY: the compiler enabled AVX2 for this target.
-        unsafe { world_segment_opaque_avx2::<UNIFORM>(dst, depth, seg, uniform_packed, fallbacks) };
-        return;
-    }
-    world_segment_opaque::<8, UNIFORM>(dst, depth, seg, uniform_packed, fallbacks)
-}
-
-pub(crate) fn world_segment_w16<const UNIFORM: bool>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    seg: &WorldSegment,
-    uniform_packed: u32,
-    fallbacks: &mut [core::mem::MaybeUninit<u32>],
-) {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 2 != 0 {
-        // SAFETY: the cached AVX-512F bit above just passed on this process.
-        unsafe {
-            world_segment_opaque_avx512::<UNIFORM>(dst, depth, seg, uniform_packed, fallbacks)
-        };
-        return;
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(feature = "std"),
-        target_feature = "avx512f"
-    ))]
-    {
-        // SAFETY: the compiler enabled AVX-512F for this target.
-        unsafe {
-            world_segment_opaque_avx512::<UNIFORM>(dst, depth, seg, uniform_packed, fallbacks)
-        };
-        return;
-    }
-    world_segment_opaque::<16, UNIFORM>(dst, depth, seg, uniform_packed, fallbacks)
 }
 
 /// Opaque world tail block: one masked lane block for the
@@ -1374,31 +1157,16 @@ pub(crate) fn world_tail_opaque<const L: usize, const UNIFORM: bool>(
     tie_bits
 }
 
-#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
-#[target_feature(enable = "avx2")]
-unsafe fn world_tail_opaque_avx2<const UNIFORM: bool>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    seg: &WorldSegment,
-    uniform_packed: u32,
-    keep_below: u32,
-) -> u32 {
-    world_tail_opaque::<8, UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
-}
-
-#[cfg(all(
-    target_arch = "x86_64",
-    any(feature = "std", target_feature = "avx512f")
-))]
-#[target_feature(enable = "avx512f")]
-unsafe fn world_tail_opaque_avx512<const UNIFORM: bool>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    seg: &WorldSegment,
-    uniform_packed: u32,
-    keep_below: u32,
-) -> u32 {
-    world_tail_opaque::<16, UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
+dispatch! {
+    uniform: UNIFORM,
+    w8: world_tail_opaque_w8, w16: world_tail_opaque_w16,
+    avx2: world_tail_opaque_avx2, avx512: world_tail_opaque_avx512,
+    ret: u32,
+    params: (dst: &mut [u8], depth: &mut [f32], seg: &WorldSegment, uniform_packed: u32, keep_below: u32),
+    body8: world_tail_opaque::<8, UNIFORM>(dst, depth, seg, uniform_packed, keep_below),
+    body16: world_tail_opaque::<16, UNIFORM>(dst, depth, seg, uniform_packed, keep_below),
+    avx2call: world_tail_opaque_avx2::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below),
+    avx512call: world_tail_opaque_avx512::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below),
 }
 
 /// Width-selected opaque world tail block.
@@ -1417,57 +1185,6 @@ pub(crate) fn world_tail_opaque_for<const L: usize, const UNIFORM: bool>(
     } else {
         world_tail_opaque::<4, UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
     }
-}
-
-pub(crate) fn world_tail_opaque_w8<const UNIFORM: bool>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    seg: &WorldSegment,
-    uniform_packed: u32,
-    keep_below: u32,
-) -> u32 {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 1 != 0 {
-        // SAFETY: the cached AVX2 bit above just passed on this process.
-        return unsafe {
-            world_tail_opaque_avx2::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
-        };
-    }
-    #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
-    {
-        // SAFETY: the compiler enabled AVX2 for this target.
-        return unsafe {
-            world_tail_opaque_avx2::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
-        };
-    }
-    world_tail_opaque::<8, UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
-}
-
-pub(crate) fn world_tail_opaque_w16<const UNIFORM: bool>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    seg: &WorldSegment,
-    uniform_packed: u32,
-    keep_below: u32,
-) -> u32 {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 2 != 0 {
-        // SAFETY: the cached AVX-512F bit above just passed on this process.
-        return unsafe {
-            world_tail_opaque_avx512::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
-        };
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(feature = "std"),
-        target_feature = "avx512f"
-    ))]
-    {
-        // SAFETY: the compiler enabled AVX-512F for this target.
-        unsafe { world_tail_opaque_avx512::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below) };
-        return;
-    }
-    world_tail_opaque::<16, UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
 }
 
 /// Backdrop depth verdict for one lane block: `(any_pass,
@@ -1490,19 +1207,15 @@ fn backdrop_verdict<const L: usize>(depth: &[f32], limit_bits: u32) -> (bool, bo
     (pass_bits != 0, pass_bits != all_bits)
 }
 
-#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
-#[target_feature(enable = "avx2")]
-unsafe fn backdrop_verdict_avx2(depth: &[f32], limit_bits: u32) -> (bool, bool) {
-    backdrop_verdict::<8>(depth, limit_bits)
-}
-
-#[cfg(all(
-    target_arch = "x86_64",
-    any(feature = "std", target_feature = "avx512f")
-))]
-#[target_feature(enable = "avx512f")]
-unsafe fn backdrop_verdict_avx512(depth: &[f32], limit_bits: u32) -> (bool, bool) {
-    backdrop_verdict::<16>(depth, limit_bits)
+dispatch! {
+    w8: backdrop_verdict_w8, w16: backdrop_verdict_w16,
+    avx2: backdrop_verdict_avx2, avx512: backdrop_verdict_avx512,
+    ret: (bool, bool),
+    params: (depth: &[f32], limit_bits: u32),
+    body8: backdrop_verdict::<8>(depth, limit_bits),
+    body16: backdrop_verdict::<16>(depth, limit_bits),
+    avx2call: backdrop_verdict_avx2(depth, limit_bits),
+    avx512call: backdrop_verdict_avx512(depth, limit_bits),
 }
 
 /// Width-selected backdrop block verdict.
@@ -1515,38 +1228,6 @@ pub(crate) fn backdrop_verdict_for<const L: usize>(depth: &[f32], limit_bits: u3
     } else {
         backdrop_verdict::<4>(depth, limit_bits)
     }
-}
-
-pub(crate) fn backdrop_verdict_w8(depth: &[f32], limit_bits: u32) -> (bool, bool) {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 1 != 0 {
-        // SAFETY: the cached AVX2 bit above just passed on this process.
-        return unsafe { backdrop_verdict_avx2(depth, limit_bits) };
-    }
-    #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
-    {
-        // SAFETY: the compiler enabled AVX2 for this target.
-        return unsafe { backdrop_verdict_avx2(depth, limit_bits) };
-    }
-    backdrop_verdict::<8>(depth, limit_bits)
-}
-
-pub(crate) fn backdrop_verdict_w16(depth: &[f32], limit_bits: u32) -> (bool, bool) {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 2 != 0 {
-        // SAFETY: the cached AVX-512F bit above just passed on this process.
-        return unsafe { backdrop_verdict_avx512(depth, limit_bits) };
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(feature = "std"),
-        target_feature = "avx512f"
-    ))]
-    {
-        // SAFETY: the compiler enabled AVX-512F for this target.
-        return unsafe { backdrop_verdict_avx512(depth, limit_bits) };
-    }
-    backdrop_verdict::<16>(depth, limit_bits)
 }
 
 #[cfg(test)]
