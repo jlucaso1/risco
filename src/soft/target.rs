@@ -3886,6 +3886,7 @@ impl Target<'_> {
                     area,
                     blend,
                     const_alpha_q,
+                    uniform_packed,
                 );
             }
             let mut x = first;
@@ -3899,7 +3900,7 @@ impl Target<'_> {
                     }
                     anchor_x = i64::from(x);
                 }
-                if last - x < L as u32 {
+                if last - x < L as u32 && !(blend == super::BlendMode::Opaque && uniform_opaque) {
                     break;
                 }
                 let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
@@ -3911,13 +3912,25 @@ impl Target<'_> {
                     // above, so segment rounding stays orders
                     // below the half byte that could move a
                     // packed byte by more than one step (see
-                    // `world_segment_opaque`). The segment holds
-                    // at least one block because the loop head
-                    // already kept L lanes.
+                    // `world_segment_opaque`).
                     let dx64 = (i64::from(x) - anchor_x) as f64;
+                    let span_left = last - x;
                     let seg_blocks =
-                        ((512 / L as u32) as usize).min(((last - x) / L as u32) as usize);
-                    let seg_px = seg_blocks * L;
+                        ((512 / L as u32) as usize).min((span_left / L as u32) as usize);
+                    // With no full block left, a uniform span
+                    // takes the one-block opaque tail kernel
+                    // below instead of the outlined tail call.
+                    // Only the uniform case does: its color is
+                    // the exact packed splat, while the
+                    // non-uniform tail keeps the outlined path,
+                    // whose per-block f64 anchor color derivation
+                    // the tail kernel would move by one step on
+                    // some pixels. A tail that does not fit
+                    // inside the row keeps the scalar fringe
+                    // tail below.
+                    if seg_blocks == 0 && !(uniform_opaque && x + L as u32 <= self.width) {
+                        break;
+                    }
                     let acc_cw_seg: [f32; 3] = if uniform_opaque {
                         [0.; 3]
                     } else {
@@ -3931,6 +3944,40 @@ impl Target<'_> {
                         acc_zw: acc_zw + step_zw * dx64,
                         step_zw,
                     };
+                    if seg_blocks == 0 {
+                        // span_left is in 1..L here: the loop
+                        // head kept x < last and seg_blocks
+                        // counts whole blocks of the remainder.
+                        let fallback = super::world_tail_opaque_for::<L, true>(
+                            &mut self.pixels[base..base + L * 4],
+                            &mut self.depth[depth_base..depth_base + L],
+                            &segment,
+                            uniform_packed,
+                            span_left,
+                        );
+                        if fallback != 0 {
+                            for lane in 0..span_left {
+                                if (fallback >> lane) & 1 == 1 {
+                                    let lane_x = x + lane;
+                                    self.world_pixel(raw, &top_left, area, lane_x, y);
+                                }
+                            }
+                        }
+                        if self.track_depth_min && self.depth_min > BACKDROP_DEPTH {
+                            for &stored in &self.depth[depth_base..depth_base + span_left as usize]
+                            {
+                                if stored < self.depth_min {
+                                    self.depth_min = stored;
+                                    if stored <= BACKDROP_DEPTH {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        x = last;
+                        continue;
+                    }
+                    let seg_px = seg_blocks * L;
                     let mut fallbacks = [core::mem::MaybeUninit::<u32>::uninit(); 128];
                     macro_rules! segment_call {
                         ($uniform:literal) => {
@@ -4060,6 +4107,7 @@ impl Target<'_> {
                         area,
                         blend,
                         const_alpha_q,
+                        uniform_packed,
                     );
                 }
             }
@@ -4083,6 +4131,7 @@ impl Target<'_> {
                     area,
                     blend,
                     const_alpha_q,
+                    uniform_packed,
                 );
             }
         }
@@ -4209,6 +4258,7 @@ impl Target<'_> {
         area: f64,
         blend: super::BlendMode,
         const_alpha_q: i32,
+        uniform_packed: u32,
     ) {
         if !PROVEN {
             let px = f64::from(x) + 0.5;
@@ -4256,6 +4306,20 @@ impl Target<'_> {
             return;
         }
         let depth = depth64 as f32;
+        if uniform_packed != 0 {
+            // Opaque uniform fringe: the packed splat carries
+            // the exact scalar byte triple of the shared color,
+            // so the perspective color division and the integer
+            // blend cannot move the result. Nonzero is a safe
+            // sentinel because the opaque alpha byte is 0xFF.
+            let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
+            self.pixels[index..index + 4].copy_from_slice(&uniform_packed.to_le_bytes());
+            self.depth[depth_index] = depth;
+            if depth < self.depth_min {
+                self.depth_min = depth;
+            }
+            return;
+        }
         let inv_iw = 1. / iw;
         let mut src = [0i32; 3];
         for c in 0..3 {
@@ -4467,74 +4531,6 @@ impl Target<'_> {
         }
     }
 
-    /// Depth outcomes of one kernel block's lanes against the
-    /// backdrop threshold, as masked-bit predicates: pass when
-    /// some lane exceeds the limit, fail when some lane sits at
-    /// or below it. Stops as soon as both are proven. Lane order
-    /// cannot change the predicates, so the vector form decides
-    /// exactly what the scalar loop decides.
-    #[cfg(feature = "soft")]
-    fn backdrop_block_classify(&self, depths: &[f32], limit_bits: u32) -> (bool, bool) {
-        #[cfg(all(target_arch = "x86_64", feature = "std"))]
-        if depths.len() >= 8 && is_x86_feature_detected!("avx2") {
-            // SAFETY: the AVX2 check above just passed on this process.
-            return unsafe { self.backdrop_block_classify_avx2(depths, limit_bits) };
-        }
-        #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
-        if depths.len() >= 8 {
-            // SAFETY: the compiler enabled AVX2 for this target.
-            return unsafe { self.backdrop_block_classify_avx2(depths, limit_bits) };
-        }
-        let (mut seen_pass, mut seen_fail) = (false, false);
-        for &stored in depths {
-            let masked = stored.to_bits() & 0x7fff_ffff;
-            seen_fail |= masked <= limit_bits;
-            seen_pass |= masked > limit_bits;
-            if seen_pass && seen_fail {
-                break;
-            }
-        }
-        (seen_pass, seen_fail)
-    }
-
-    #[cfg(all(
-        feature = "soft",
-        target_arch = "x86_64",
-        any(feature = "std", target_feature = "avx2")
-    ))]
-    #[target_feature(enable = "avx2")]
-    #[allow(clippy::chunks_exact_to_as_chunks)]
-    unsafe fn backdrop_block_classify_avx2(&self, depths: &[f32], limit_bits: u32) -> (bool, bool) {
-        let sign_mask = Simd::<u32, 8>::splat(0x7fff_ffff);
-        let (mut seen_pass, mut seen_fail) = (false, false);
-        // SAFETY: f32 and u32 share size and alignment, and the
-        // slice is only read here.
-        let bits: &[u32] =
-            unsafe { core::slice::from_raw_parts(depths.as_ptr().cast::<u32>(), depths.len()) };
-        let mut chunks = bits.chunks_exact(8);
-        for chunk in &mut chunks {
-            let block = Simd::<u32, 8>::from_array(
-                chunk
-                    .try_into()
-                    .expect("chunks_exact(8) yields 8-lane chunks"),
-            ) & sign_mask;
-            seen_pass |= block.reduce_max() > limit_bits;
-            seen_fail |= block.reduce_min() <= limit_bits;
-            if seen_pass && seen_fail {
-                return (seen_pass, seen_fail);
-            }
-        }
-        for &stored in chunks.remainder() {
-            let masked = stored & 0x7fff_ffff;
-            seen_fail |= masked <= limit_bits;
-            seen_pass |= masked > limit_bits;
-            if seen_pass && seen_fail {
-                break;
-            }
-        }
-        (seen_pass, seen_fail)
-    }
-
     /// Backdrop triangle through its slim plan. Interior blocks
     /// classify by depth slice: all-fail blocks skip, all-pass
     /// blocks run the flat kernel, and partial blocks plus
@@ -4665,10 +4661,11 @@ impl Target<'_> {
                 }
                 let depth_base = (y - self.y_offset) as usize * self.width as usize + x as usize;
                 // Masked-bit classification (see depth_scan_*):
-                // stop as soon as both outcomes are proven, since
-                // partial blocks redraw lane by lane anyway.
+                // partial blocks redraw lane by lane anyway, so
+                // the verdict only separates all-pass, all-fail
+                // and partial blocks.
                 const BACKDROP_BITS: u32 = BACKDROP_DEPTH.to_bits() & 0x7fff_ffff;
-                let (seen_pass, seen_fail) = self.backdrop_block_classify(
+                let (seen_pass, seen_fail) = super::backdrop_verdict_for::<L>(
                     &self.depth[depth_base..depth_base + L],
                     BACKDROP_BITS,
                 );

@@ -534,12 +534,11 @@ pub(crate) fn world_kernel<const L: usize, const TAIL: bool>(
 /// of the first block (the same values the per-block kernel
 /// would read from its context there) and step by whole blocks,
 /// so no per-block context construction, dispatch, or constant
-/// reloads remain. Depth candidates are evaluated per block in
-/// f64 lanes from the segment anchor, exactly as the kernel
-/// evaluates them from its block context, so their rounding
-/// stays within a few f64 ulps of the scalar candidate
-/// regardless of segment length and far below the f32 tie
-/// band: flagged lanes and winners match. Inverse-w and color
+/// reloads remain. Depth candidates step per block in f64
+/// lanes from the segment anchor, so their rounding stays
+/// within a few f64 ulps of the scalar candidate regardless of
+/// segment length and far below the f32 tie band: flagged
+/// lanes and winners match. Inverse-w and color
 /// step in f32; their accumulated rounding over the segment
 /// (bounded by the caller's 512-pixel resync distance) stays
 /// orders below the half byte that could move a packed byte by
@@ -578,10 +577,15 @@ pub(crate) fn world_segment_opaque<const L: usize, const UNIFORM: bool>(
     let lanes64 = Simd::<f64, L>::from_array(core::array::from_fn(|i| i as f64));
     let mut iw = Simd::splat(acc_iw) + Simd::splat(step_iw) * lanes;
     let iw_step = Simd::splat(step_iw * L as f32);
-    let acc_splat = Simd::splat(acc_zw);
     let step_splat = Simd::splat(step_zw);
-    let mut lane_off = lanes64;
-    let lane_step = Simd::splat(L as f64);
+    // Depth candidates step in f64 lanes from the segment anchor
+    // instead of re-evaluating `acc + step * lane` per block: one
+    // add per block replaces the multiply, and the accumulated
+    // rounding (one f64 ulp per block over at most 512 pixels)
+    // stays orders below the f32 tie band, exactly as the
+    // caller's row anchors already step in f64.
+    let mut cand64 = Simd::splat(acc_zw) + step_splat * lanes64;
+    let cand_step = step_splat * Simd::splat(L as f64);
     let mut cur_cw = [Simd::<f32, L>::splat(0.); 3];
     let mut cw_step = [Simd::<f32, L>::splat(0.); 3];
     if !UNIFORM {
@@ -608,7 +612,7 @@ pub(crate) fn world_segment_opaque<const L: usize, const UNIFORM: bool>(
         // above keep both pointers inside their slices.
         let dst_chunk = unsafe { core::slice::from_raw_parts_mut(dst_ptr, L * 4) };
         let depth_chunk = unsafe { core::slice::from_raw_parts_mut(depth_ptr, L) };
-        let candidate: Simd<f32, L> = (acc_splat + step_splat * lane_off).cast::<f32>();
+        let candidate: Simd<f32, L> = cand64.cast::<f32>();
         // SAFETY: Same `L`-lane contract as the kernel depth load.
         let stored =
             unsafe { core::ptr::read_unaligned(depth_chunk.as_ptr().cast::<Simd<f32, L>>()) };
@@ -686,7 +690,7 @@ pub(crate) fn world_segment_opaque<const L: usize, const UNIFORM: bool>(
             }
         }
         iw += iw_step;
-        lane_off += lane_step;
+        cand64 += cand_step;
         if !UNIFORM {
             for c in 0..3 {
                 cur_cw[c] += cw_step[c];
@@ -1265,6 +1269,262 @@ pub(crate) fn world_segment_w16<const UNIFORM: bool>(
         return;
     }
     world_segment_opaque::<16, UNIFORM>(dst, depth, seg, uniform_packed, fallbacks)
+}
+
+/// Opaque world tail block: one masked lane block for the
+/// proven-interior remainder of a span, lanes at or after
+/// `keep_below` (callers pass `1..L`) never pass and never
+/// flag, so their loaded pixel and depth stay untouched. This
+/// is the segment counterpart for a single block, kept out of
+/// the segment loop so full blocks keep their instruction
+/// shape. Depth candidates evaluate directly from the segment
+/// anchor in f64 lanes, exactly as the per-block kernel does.
+/// Returns the tie mask; flagged lanes keep the stored pixel
+/// and depth here and redo through the scalar path in the
+/// caller. `dst` and `depth` hold exactly `L` lanes.
+#[inline(always)]
+pub(crate) fn world_tail_opaque<const L: usize, const UNIFORM: bool>(
+    dst: &mut [u8],
+    depth: &mut [f32],
+    seg: &WorldSegment,
+    uniform_packed: u32,
+    keep_below: u32,
+) -> u32 {
+    debug_assert!((1..L as u32).contains(&keep_below));
+    let &WorldSegment {
+        acc_iw,
+        step_iw,
+        acc_cw,
+        step_cw,
+        acc_zw,
+        step_zw,
+    } = seg;
+    let lanes = Simd::<f32, L>::from_array(core::array::from_fn(|i| i as f32));
+    let lanes64 = Simd::<f64, L>::from_array(core::array::from_fn(|i| i as f64));
+    let iw = Simd::splat(acc_iw) + Simd::splat(step_iw) * lanes;
+    let candidate: Simd<f32, L> =
+        (Simd::splat(acc_zw) + Simd::splat(step_zw) * lanes64).cast::<f32>();
+    // SAFETY: Callers pass exactly `L` depth lanes, the size of
+    // one `Simd<f32, L>`, at any byte offset. The read does not
+    // require alignment.
+    let stored = unsafe { core::ptr::read_unaligned(depth.as_ptr().cast::<Simd<f32, L>>()) };
+    let eps = Simd::splat(1e-5f32);
+    let diff = candidate - stored;
+    let clamped = candidate.simd_max(eps).simd_min(Simd::splat(1. - 1e-5));
+    let tie = diff.abs().simd_le(eps) | clamped.simd_ne(candidate) | iw.simd_le(Simd::splat(0.));
+    let pass = candidate.simd_lt(stored);
+    // Lane mask built in the vector mask domain: a bitmask-domain
+    // mask would make the compiler pack and unpack the tie and
+    // pass masks.
+    let keep_mask = Mask::<i32, L>::from_array(core::array::from_fn(|i| (i as u32) < keep_below));
+    let tie = tie & keep_mask;
+    let pass = pass & keep_mask;
+    let pass_bits = mask_bits(pass);
+    let tie_bits = mask_bits(tie);
+    if pass_bits == 0 {
+        return tie_bits;
+    }
+    let packed = if UNIFORM {
+        Simd::splat(uniform_packed)
+    } else {
+        let inv_iw = Simd::splat(1.) / iw;
+        let mut src = [Simd::<i32, L>::splat(0); 3];
+        for c in 0..3 {
+            let straight = (Simd::splat(acc_cw[c]) + Simd::splat(step_cw[c]) * lanes) * inv_iw;
+            let straight = straight
+                .simd_max(Simd::splat(0.))
+                .simd_min(Simd::splat(255.));
+            // SAFETY: the clamp bounds every lane to [0, 255], so
+            // the scaled value stays inside the i32 conversion
+            // range and the truncating cast is exact in range.
+            src[c] =
+                unsafe { (straight * Simd::splat(65_536.) + Simd::splat(0.5)).to_int_unchecked() };
+        }
+        pack_opaque::<L>(src)
+    };
+    let flagged = tie;
+    let packed_dst = load_packed(dst);
+    let kept_pixel = flagged.select(packed_dst, packed);
+    store_packed(dst, pass.select(kept_pixel, packed_dst));
+    let kept_depth = pass.select(flagged.select(stored, candidate), stored);
+    // SAFETY: Same `L`-lane contract as the stored load above.
+    unsafe { core::ptr::write_unaligned(depth.as_mut_ptr().cast::<Simd<f32, L>>(), kept_depth) };
+    tie_bits
+}
+
+#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+unsafe fn world_tail_opaque_avx2<const UNIFORM: bool>(
+    dst: &mut [u8],
+    depth: &mut [f32],
+    seg: &WorldSegment,
+    uniform_packed: u32,
+    keep_below: u32,
+) -> u32 {
+    world_tail_opaque::<8, UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(feature = "std", target_feature = "avx512f")
+))]
+#[target_feature(enable = "avx512f")]
+unsafe fn world_tail_opaque_avx512<const UNIFORM: bool>(
+    dst: &mut [u8],
+    depth: &mut [f32],
+    seg: &WorldSegment,
+    uniform_packed: u32,
+    keep_below: u32,
+) -> u32 {
+    world_tail_opaque::<16, UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
+}
+
+/// Width-selected opaque world tail block.
+#[inline(always)]
+pub(crate) fn world_tail_opaque_for<const L: usize, const UNIFORM: bool>(
+    dst: &mut [u8],
+    depth: &mut [f32],
+    seg: &WorldSegment,
+    uniform_packed: u32,
+    keep_below: u32,
+) -> u32 {
+    if L >= 16 {
+        world_tail_opaque_w16::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
+    } else if L >= 8 {
+        world_tail_opaque_w8::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
+    } else {
+        world_tail_opaque::<4, UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
+    }
+}
+
+pub(crate) fn world_tail_opaque_w8<const UNIFORM: bool>(
+    dst: &mut [u8],
+    depth: &mut [f32],
+    seg: &WorldSegment,
+    uniform_packed: u32,
+    keep_below: u32,
+) -> u32 {
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    if detected_features() & 1 != 0 {
+        // SAFETY: the cached AVX2 bit above just passed on this process.
+        return unsafe {
+            world_tail_opaque_avx2::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
+        };
+    }
+    #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
+    {
+        // SAFETY: the compiler enabled AVX2 for this target.
+        return unsafe {
+            world_tail_opaque_avx2::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
+        };
+    }
+    world_tail_opaque::<8, UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
+}
+
+pub(crate) fn world_tail_opaque_w16<const UNIFORM: bool>(
+    dst: &mut [u8],
+    depth: &mut [f32],
+    seg: &WorldSegment,
+    uniform_packed: u32,
+    keep_below: u32,
+) -> u32 {
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    if detected_features() & 2 != 0 {
+        // SAFETY: the cached AVX-512F bit above just passed on this process.
+        return unsafe {
+            world_tail_opaque_avx512::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
+        };
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(feature = "std"),
+        target_feature = "avx512f"
+    ))]
+    {
+        // SAFETY: the compiler enabled AVX-512F for this target.
+        unsafe { world_tail_opaque_avx512::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below) };
+        return;
+    }
+    world_tail_opaque::<16, UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
+}
+
+/// Backdrop depth verdict for one lane block: `(any_pass,
+/// any_fail)` where a lane passes when its sign-masked depth bits
+/// exceed `limit_bits`. `depth` holds exactly `L` lanes. This is
+/// the per-block form of the masked-bit classification the
+/// backdrop rasterizer applies over spans: all-pass blocks draw
+/// through the flat kernel, all-fail blocks skip, partial blocks
+/// redraw lane by lane, so the verdict only has to separate the
+/// three cases exactly as the per-lane loop did.
+#[inline(always)]
+fn backdrop_verdict<const L: usize>(depth: &[f32], limit_bits: u32) -> (bool, bool) {
+    // SAFETY: Callers pass exactly `L` depth lanes, the size of
+    // one `Simd<u32, L>`, at any byte offset. The read does not
+    // require alignment, and f32 lanes reinterpret as u32 bits.
+    let bits = unsafe { core::ptr::read_unaligned(depth.as_ptr().cast::<Simd<u32, L>>()) };
+    let masked = bits & Simd::splat(0x7fff_ffffu32);
+    let pass_bits = masked.simd_gt(Simd::splat(limit_bits)).to_bitmask() as u32;
+    let all_bits = if L >= 32 { u32::MAX } else { (1u32 << L) - 1 };
+    (pass_bits != 0, pass_bits != all_bits)
+}
+
+#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+unsafe fn backdrop_verdict_avx2(depth: &[f32], limit_bits: u32) -> (bool, bool) {
+    backdrop_verdict::<8>(depth, limit_bits)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(feature = "std", target_feature = "avx512f")
+))]
+#[target_feature(enable = "avx512f")]
+unsafe fn backdrop_verdict_avx512(depth: &[f32], limit_bits: u32) -> (bool, bool) {
+    backdrop_verdict::<16>(depth, limit_bits)
+}
+
+/// Width-selected backdrop block verdict.
+#[inline(always)]
+pub(crate) fn backdrop_verdict_for<const L: usize>(depth: &[f32], limit_bits: u32) -> (bool, bool) {
+    if L >= 16 {
+        backdrop_verdict_w16(depth, limit_bits)
+    } else if L >= 8 {
+        backdrop_verdict_w8(depth, limit_bits)
+    } else {
+        backdrop_verdict::<4>(depth, limit_bits)
+    }
+}
+
+pub(crate) fn backdrop_verdict_w8(depth: &[f32], limit_bits: u32) -> (bool, bool) {
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    if detected_features() & 1 != 0 {
+        // SAFETY: the cached AVX2 bit above just passed on this process.
+        return unsafe { backdrop_verdict_avx2(depth, limit_bits) };
+    }
+    #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
+    {
+        // SAFETY: the compiler enabled AVX2 for this target.
+        return unsafe { backdrop_verdict_avx2(depth, limit_bits) };
+    }
+    backdrop_verdict::<8>(depth, limit_bits)
+}
+
+pub(crate) fn backdrop_verdict_w16(depth: &[f32], limit_bits: u32) -> (bool, bool) {
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    if detected_features() & 2 != 0 {
+        // SAFETY: the cached AVX-512F bit above just passed on this process.
+        return unsafe { backdrop_verdict_avx512(depth, limit_bits) };
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(feature = "std"),
+        target_feature = "avx512f"
+    ))]
+    {
+        // SAFETY: the compiler enabled AVX-512F for this target.
+        return unsafe { backdrop_verdict_avx512(depth, limit_bits) };
+    }
+    backdrop_verdict::<16>(depth, limit_bits)
 }
 
 #[cfg(test)]
