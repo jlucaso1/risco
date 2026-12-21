@@ -564,6 +564,7 @@ struct State {
     #[cfg(feature = "input")]
     pointer: Cell<Ptr>,
     keyboard: Cell<Ptr>,
+    seat_version: Cell<u32>,
     xdg: Cell<Ptr>,
     top: Cell<Ptr>,
     callback: Cell<Ptr>,
@@ -959,6 +960,15 @@ unsafe fn bind_global(registry: Ptr, iface: &Interface, version: u32, name: u32)
     }
 }
 
+/// Version to bind an interface at. The advertised version wins
+/// unless the descriptor this build marshals with is older. Seat
+/// devices bind at the seat version through the same cap, so a
+/// compositor advertising a newer seat never sees version 1
+/// pointer or keyboard objects from this client.
+fn capped_bind_version(advertised: u32, descriptor_version: i32) -> u32 {
+    advertised.clamp(1, descriptor_version.max(1) as u32)
+}
+
 /// Binds pointer and keyboard objects for the reported seat capabilities.
 /// The keyboard binding and the Space and Escape key actions are common to
 /// both feature builds. Pointer binding and the focus loss handling for a removed
@@ -973,7 +983,17 @@ unsafe fn seat_capabilities(s: &State, object: Ptr, capabilities: u32) {
         {
             if capabilities & 1 != 0 {
                 if s.pointer.get().is_null() {
-                    bind_new(s, &s.pointer, object, 0, &wl_pointer_interface, 1, None);
+                    let version =
+                        capped_bind_version(s.seat_version.get(), wl_pointer_interface.version);
+                    bind_new(
+                        s,
+                        &s.pointer,
+                        object,
+                        0,
+                        &wl_pointer_interface,
+                        version,
+                        None,
+                    );
                     maybe_create_cursor_device(s);
                 }
             } else if !s.pointer.get().is_null() {
@@ -986,7 +1006,16 @@ unsafe fn seat_capabilities(s: &State, object: Ptr, capabilities: u32) {
             }
         }
         if capabilities & 2 != 0 && s.keyboard.get().is_null() {
-            bind_new(s, &s.keyboard, object, 1, &wl_keyboard_interface, 1, None);
+            let version = capped_bind_version(s.seat_version.get(), wl_keyboard_interface.version);
+            bind_new(
+                s,
+                &s.keyboard,
+                object,
+                1,
+                &wl_keyboard_interface,
+                version,
+                None,
+            );
         }
         #[cfg(feature = "input")]
         if capabilities & 2 == 0 && !s.keyboard.get().is_null() {
@@ -1430,7 +1459,6 @@ unsafe extern "C" fn event(
                 }
             } else if op == 0 {
                 let name = CStr::from_ptr((*args.add(1)).string);
-                #[cfg(feature = "input")]
                 let is_seat = name.to_bytes() == b"wl_seat";
                 #[cfg(feature = "input")]
                 let is_text_input_manager = name.to_bytes() == b"zwp_text_input_manager_v3";
@@ -1459,7 +1487,11 @@ unsafe extern "C" fn event(
                     #[cfg(feature = "soft-present")]
                     b"wl_shm" => (&s.shm, &wl_shm_interface, 1),
                     b"xdg_wm_base" => (&s.wm, &WM, advertised.clamp(1, 6)),
-                    b"wl_seat" => (&s.seat, &wl_seat_interface, 1),
+                    b"wl_seat" => (
+                        &s.seat,
+                        &wl_seat_interface,
+                        capped_bind_version(advertised, wl_seat_interface.version),
+                    ),
                     b"zxdg_decoration_manager_v1" => (
                         &s.decoration_manager,
                         &DECORATION_MANAGER,
@@ -1491,6 +1523,9 @@ unsafe extern "C" fn event(
                     #[cfg(feature = "input")]
                     if is_seat {
                         s.seat_name.set((*args).uint);
+                    }
+                    if is_seat {
+                        s.seat_version.set(bind_version);
                     }
                     if is_compositor {
                         s.compositor_version.set(bind_version);
@@ -2554,6 +2589,15 @@ impl Connection {
                 }
             }
             if pump && wl_display_roundtrip(self.display) < 0 {
+                return Err(Error::Disconnected);
+            }
+            // Fold in events the compositor already queued behind
+            // this commit (configure, focus enter, input, buffer
+            // releases) before the caller acts on the frame. The
+            // wait loop dispatches again before it blocks, so this
+            // only brings focus and input state current now, while
+            // the commit is fresh, instead of one redraw later.
+            if wl_display_dispatch_pending(self.display) < 0 || self.state.failed.get() {
                 return Err(Error::Disconnected);
             }
             pool.next = 1 - index;
@@ -4149,5 +4193,20 @@ mod tests {
         // by path, exercised by every windowed run. The
         // selection above is the new logic under test here.
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Seat and device binding follow the advertised version,
+    /// capped by the descriptor this build marshals with. An
+    /// unrecorded seat version (0) falls back to version 1, and
+    /// a bogus descriptor version never binds version 0.
+    #[test]
+    fn seat_bind_version_caps_at_the_descriptor() {
+        assert_eq!(capped_bind_version(9, 9), 9);
+        assert_eq!(capped_bind_version(9, 5), 5);
+        assert_eq!(capped_bind_version(3, 9), 3);
+        assert_eq!(capped_bind_version(0, 9), 1);
+        assert_eq!(capped_bind_version(9, 0), 1);
+        assert_eq!(capped_bind_version(9, -1), 1);
+        assert_eq!(capped_bind_version(1, 9), 1);
     }
 }
