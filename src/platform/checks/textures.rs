@@ -840,9 +840,9 @@ fn dynamic_font_texture_updates_only_new_glyphs() -> DrawResult {
         let texture = gpu.create_dynamic_font_texture(&font)?;
         let ink_rows = |pixels: &[u8], y0: usize, y1: usize| -> bool {
             let stride = w as usize * 4;
-            pixels.chunks_exact(4).enumerate().any(|(i, p)| {
+            pixels.chunks(4).enumerate().any(|(i, p)| {
                 let y = i * 4 / stride;
-                (y0..y1).contains(&y) && (p[0] > 16 || p[1] > 16 || p[2] > 16)
+                p.len() == 4 && (y0..y1).contains(&y) && (p[0] > 16 || p[1] > 16 || p[2] > 16)
             })
         };
         // First wave: Portuguese text rasterizes into the page and

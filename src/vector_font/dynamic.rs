@@ -521,7 +521,7 @@ impl DynamicFont {
     ) -> DrawResult<Size> {
         let size = self.shape_impl(text, origin)?;
         out.clear();
-        out.extend(self.scratch.drain(..));
+        out.append(&mut self.scratch);
         Ok(size)
     }
 
@@ -637,10 +637,11 @@ impl DynamicFont {
                 continue;
             }
             let idle = self.tick.saturating_sub(slot.last_used);
-            if self.budget.max_idle > 0 && idle > self.budget.max_idle {
-                if expired.is_none_or(|(seen, _)| slot.last_used < seen) {
-                    expired = Some((slot.last_used, id));
-                }
+            if self.budget.max_idle > 0
+                && idle > self.budget.max_idle
+                && expired.is_none_or(|(seen, _)| slot.last_used < seen)
+            {
+                expired = Some((slot.last_used, id));
             }
             if lru.is_none_or(|(seen, _)| slot.last_used < seen) {
                 lru = Some((slot.last_used, id));
@@ -1013,8 +1014,8 @@ impl DynamicFont {
                 // Combining mark: attach at the base pen, or drop
                 // when no face holds it. Marks are never drawn
                 // through the fallback character.
-                if let Some((slot_id, face, index)) = self.resolve_and_ensure(ch, None) {
-                    self.push_item(slot_id, face, index, ch, i, i, true, seq);
+                if let Some((slot_id, _, _)) = self.resolve_and_ensure(ch, None) {
+                    self.push_item(slot_id, ch, i, i, true, seq);
                 }
                 i += 1;
                 continue;
@@ -1048,8 +1049,6 @@ impl DynamicFont {
     fn push_item(
         &mut self,
         slot_id: usize,
-        face: u32,
-        index: u32,
         src: char,
         first: usize,
         last: usize,
@@ -1059,8 +1058,8 @@ impl DynamicFont {
         let slot = self.slots[slot_id].as_ref().expect("resolved slot");
         self.items.push(Item {
             slot: slot_id,
-            face,
-            index,
+            face: slot.face,
+            index: slot.index,
             glyph: slot.glyph,
             src,
             advance: slot.advance,
@@ -1084,10 +1083,10 @@ impl DynamicFont {
                 Some(fb) if fb != ch => self.resolve_and_ensure(fb, None),
                 _ => None,
             });
-        let Some((slot_id, face, index)) = resolved else {
+        let Some((slot_id, _, _)) = resolved else {
             return Err(Error::InvalidFont);
         };
-        self.push_item(slot_id, face, index, ch, first, last, false, *seq);
+        self.push_item(slot_id, ch, first, last, false, *seq);
         *seq += 1;
         if let Some(item) = self.items.last_mut() {
             item.src = ch;
@@ -1113,19 +1112,10 @@ impl DynamicFont {
                 continue;
             }
             let preferred = self.first_face(first);
-            let Some((slot_id, face, index)) = self.resolve_and_ensure(lig, preferred) else {
+            let Some((slot_id, _, _)) = self.resolve_and_ensure(lig, preferred) else {
                 continue;
             };
-            self.push_item(
-                slot_id,
-                face,
-                index,
-                first,
-                i,
-                i + text.len() - 1,
-                false,
-                *seq,
-            );
+            self.push_item(slot_id, first, i, i + text.len() - 1, false, *seq);
             *seq += 1;
             return Some(i + text.len());
         }
@@ -1143,17 +1133,18 @@ impl DynamicFont {
             && let Some((alef_idx, lig)) = lam_alef(&self.chars, i)
         {
             let preferred = self.first_face(ch);
-            if let Some((slot_id, face, index)) = self.resolve_and_ensure(lig, preferred) {
-                self.push_item(slot_id, face, index, ch, i, alef_idx, false, *seq);
+            if let Some((slot_id, _, _)) = self.resolve_and_ensure(lig, preferred) {
+                self.push_item(slot_id, ch, i, alef_idx, false, *seq);
                 *seq += 1;
                 // Marks between lam and alef attach to the
                 // ligature like marks after it would.
                 for m in (i + 1)..alef_idx {
                     let mc = self.chars[m];
-                    if is_extend(mc) && !is_zero_width(mc) {
-                        if let Some((mid, mface, mindex)) = self.resolve_and_ensure(mc, None) {
-                            self.push_item(mid, mface, mindex, mc, m, m, true, *seq);
-                        }
+                    if is_extend(mc)
+                        && !is_zero_width(mc)
+                        && let Some((mid, _, _)) = self.resolve_and_ensure(mc, None)
+                    {
+                        self.push_item(mid, mc, m, m, true, *seq);
                     }
                 }
                 return Ok(Some(alef_idx + 1));
@@ -1169,8 +1160,8 @@ impl DynamicFont {
             self.resolve_and_ensure(ch, preferred)
         };
         match resolved {
-            Some((slot_id, face, index)) => {
-                self.push_item(slot_id, face, index, ch, i, i, false, *seq);
+            Some((slot_id, _, _)) => {
+                self.push_item(slot_id, ch, i, i, false, *seq);
                 *seq += 1;
                 Ok(Some(i + 1))
             }

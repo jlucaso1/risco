@@ -743,7 +743,7 @@ enum Bidi {
     AL,
     EN,
     AN,
-    NSM,
+    Nonspacing,
     BN,
     ES,
     CS,
@@ -762,7 +762,7 @@ fn bidi_class(ch: char) -> Bidi {
     {
         return Bidi::BN;
     }
-    let digit = ('0'..='9').contains(&ch)
+    let digit = ch.is_ascii_digit()
         || in_ranges(
             cp,
             &[
@@ -810,10 +810,18 @@ fn bidi_class(ch: char) -> Bidi {
         };
     }
     if (0x0590..=0x05FF).contains(&cp) || (0xFB1D..=0xFB4F).contains(&cp) {
-        return if is_extend(ch) { Bidi::NSM } else { Bidi::R };
+        return if is_extend(ch) {
+            Bidi::Nonspacing
+        } else {
+            Bidi::R
+        };
     }
     if (0x07C0..=0x07FF).contains(&cp) {
-        return if is_extend(ch) { Bidi::NSM } else { Bidi::R };
+        return if is_extend(ch) {
+            Bidi::Nonspacing
+        } else {
+            Bidi::R
+        };
     }
     if (0x0600..=0x06FF).contains(&cp)
         || (0x0750..=0x077F).contains(&cp)
@@ -822,7 +830,7 @@ fn bidi_class(ch: char) -> Bidi {
         || (0xFE70..=0xFEFF).contains(&cp)
     {
         if is_extend(ch) {
-            return Bidi::NSM;
+            return Bidi::Nonspacing;
         }
         let letter = (0x0620..=0x064A).contains(&cp)
             || (0x066E..=0x06D3).contains(&cp)
@@ -842,7 +850,7 @@ fn bidi_class(ch: char) -> Bidi {
         _ => {}
     }
     if is_extend(ch) {
-        Bidi::NSM
+        Bidi::Nonspacing
     } else if in_ranges(cp, SPACING_MARK) || ch.is_alphabetic() {
         Bidi::L
     } else {
@@ -889,7 +897,7 @@ pub(crate) fn bidi_visual_into(
     };
     // W1: nonspacing marks take the preceding class.
     for i in 0..n {
-        if class[i] == Bidi::NSM {
+        if class[i] == Bidi::Nonspacing {
             class[i] = if i > 0 {
                 class[i - 1]
             } else if para == Bidi::L {
