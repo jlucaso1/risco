@@ -560,6 +560,8 @@ struct State {
     #[cfg(feature = "soft-present")]
     shm_format: Cell<u32>,
     #[cfg(feature = "soft-present")]
+    shm_argb_advertised: Cell<bool>,
+    #[cfg(feature = "soft-present")]
     cpu_frame_active: Cell<bool>,
     wm: Cell<Ptr>,
     compositor: Cell<Ptr>,
@@ -1434,10 +1436,14 @@ unsafe extern "C" fn event(
         }
         #[cfg(feature = "soft-present")]
         if op == 0 && object == s.shm.get() {
-            // wl_shm.format. The direct presentation route needs
-            // the byte order that matches the rasterizer layout.
+            // wl_shm.format. The direct presentation routes need
+            // the byte orders that match the premultiplied
+            // rasterizer layouts: ABGR8888 bytes run red first,
+            // ARGB8888 bytes run blue first.
             if (*args).uint == SHM_FORMAT_ABGR8888 {
                 s.shm_format.set(SHM_FORMAT_ABGR8888);
+            } else if (*args).uint == SHM_FORMAT_ARGB8888 {
+                s.shm_argb_advertised.set(true);
             }
             return 0;
         }
@@ -1648,6 +1654,32 @@ struct CpuPool {
 /// in this format needs no channel swap copy.
 #[cfg(feature = "soft-present")]
 const SHM_FORMAT_ABGR8888: u32 = 0x3432_4241;
+
+/// wl_shm format whose memory bytes run blue, green, red, alpha
+/// on a little-endian machine. A buffer in this format matches
+/// premultiplied BGRA8 storage, so drawing into it needs no
+/// channel swap copy either.
+#[cfg(feature = "soft-present")]
+const SHM_FORMAT_ARGB8888: u32 = 0;
+
+/// The wl_shm format a direct frame in `requested` premultiplied
+/// layout needs, when the compositor advertised that format.
+/// Straight layouts never qualify here. The caller in
+/// `platform::Window` rejects them earlier, and this guard keeps
+/// the backend from acquiring a buffer whose bytes the
+/// compositor would read as premultiplied.
+#[cfg(feature = "soft-present")]
+fn direct_shm_format(
+    requested: crate::PixelFormat,
+    abgr_advertised: bool,
+    argb_advertised: bool,
+) -> Option<u32> {
+    match requested {
+        crate::PixelFormat::Rgba8Premultiplied if abgr_advertised => Some(SHM_FORMAT_ABGR8888),
+        crate::PixelFormat::Bgra8Premultiplied if argb_advertised => Some(SHM_FORMAT_ARGB8888),
+        _ => None,
+    }
+}
 
 /// Display socket candidates from a runtime directory.
 /// Only socket entries named `wayland-*` or `gamescope-*`
@@ -2507,6 +2539,26 @@ impl Connection {
         self.cpu_acquire(width, height, SHM_FORMAT_ABGR8888)
     }
 
+    /// Begin a direct frame in the requested premultiplied
+    /// layout, when the compositor advertised the matching
+    /// shared-memory format. An existing pool in the other
+    /// layout is replaced by the acquire, as on a resize.
+    pub(crate) fn cpu_begin_with_format(
+        &self,
+        width: u32,
+        height: u32,
+        requested: crate::PixelFormat,
+    ) -> DrawResult<Option<super::CpuBufferToken>> {
+        let Some(format) = direct_shm_format(
+            requested,
+            self.state.shm_format.get() == SHM_FORMAT_ABGR8888,
+            self.state.shm_argb_advertised.get(),
+        ) else {
+            return Ok(None);
+        };
+        self.cpu_acquire(width, height, format)
+    }
+
     /// Abandon the active frame without presenting it. The
     /// buffer stays released and unflipped, so the next acquire
     /// reuses the same half.
@@ -2525,18 +2577,18 @@ impl Connection {
     /// its buffers release, because a compositor may still be
     /// reading them and unmapping underneath it would fault. A
     /// size or scale change that lands during a wait skips this
-    /// frame without attaching it. `premultiplied` selects the
-    /// input alpha form; the copy into the buffer half differs,
-    /// nothing else does.
+    /// frame without attaching it. The input format selects
+    /// how the copy reads the source bytes; the copy into the
+    /// buffer half differs, nothing else does.
     pub(super) fn present_frame(
         &self,
         pixels: &[u8],
         width: u32,
         height: u32,
-        premultiplied: bool,
+        format: crate::PixelFormat,
     ) -> DrawResult {
-        let format = self.state.shm_format.get();
-        let Some(acquire) = self.cpu_acquire(width, height, format)? else {
+        let wl_format = self.state.shm_format.get();
+        let Some(acquire) = self.cpu_acquire(width, height, wl_format)? else {
             return Ok(());
         };
         // SAFETY: Acquire handed out this pool region for the
@@ -2547,7 +2599,7 @@ impl Connection {
             super::copy_present_pixels(
                 region,
                 pixels,
-                premultiplied,
+                format,
                 acquire.format != SHM_FORMAT_ABGR8888,
             );
         }
@@ -2996,6 +3048,33 @@ mod tests {
 
     fn uint(value: u32) -> Argument {
         Argument { uint: value }
+    }
+
+    #[cfg(feature = "soft-present")]
+    #[test]
+    fn direct_shm_format_matches_the_advertised_premultiplied_layout() {
+        use crate::PixelFormat;
+        // Each premultiplied layout qualifies only with its own
+        // advertised format, and straight layouts never qualify
+        // for a buffer the compositor reads as premultiplied.
+        for (abgr, argb) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(
+                direct_shm_format(PixelFormat::Rgba8Premultiplied, abgr, argb),
+                abgr.then_some(SHM_FORMAT_ABGR8888)
+            );
+            assert_eq!(
+                direct_shm_format(PixelFormat::Bgra8Premultiplied, abgr, argb),
+                argb.then_some(SHM_FORMAT_ARGB8888)
+            );
+            assert_eq!(
+                direct_shm_format(PixelFormat::Rgba8Straight, abgr, argb),
+                None
+            );
+            assert_eq!(
+                direct_shm_format(PixelFormat::Bgra8Straight, abgr, argb),
+                None
+            );
+        }
     }
 
     fn int(value: i32) -> Argument {

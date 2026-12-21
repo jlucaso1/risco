@@ -1,9 +1,10 @@
 //! Rasterization onto the CPU target: span walking, fringe
 //! handling, retained streams and world drawing.
 
+use crate::PixelFormat;
 use crate::offscreen::{
-    Node, Span, Target, clamp_ceil_u32, clamp_floor_u32, covered_weights, ordered_nodes,
-    rect_span_z, src_from_weights, weights_at,
+    Node, Span, Target, blend_over_stored_straight, clamp_ceil_u32, clamp_floor_u32,
+    covered_weights, ordered_nodes, rect_span_z, src_from_weights, weights_at,
 };
 #[cfg(feature = "std")]
 use crate::offscreen::{batch_z_steps, tri_rows_overlap};
@@ -492,6 +493,7 @@ struct StripCtx<'x> {
     scratch_flat_base: *mut Option<super::FlatEntry>,
     width: u32,
     height: u32,
+    format: PixelFormat,
     stride: usize,
     mins: *mut f32,
     oks: *mut bool,
@@ -539,6 +541,7 @@ impl StripCtx<'_> {
             pixels,
             width: self.width,
             height: self.height,
+            format: self.format,
             pending_clear: None,
             stride: self.stride,
             depth,
@@ -1638,6 +1641,7 @@ impl Target<'_> {
             scratch_flat_base,
             width: self.width,
             height: self.height,
+            format: self.format,
             stride: self.stride,
             mins: pool.result_ptrs().0,
             oks: pool.result_ptrs().1,
@@ -1765,12 +1769,17 @@ impl Target<'_> {
     #[cfg(feature = "std")]
     #[cfg(not(test))]
     fn strips_enabled(&self) -> bool {
-        self.pool.is_some() && self.height >= 64
+        // Strip jobs replay premultiplied RGBA8 writers. Other
+        // formats stay on the calling thread.
+        self.format == PixelFormat::Rgba8Premultiplied && self.pool.is_some() && self.height >= 64
     }
 
     #[cfg(all(test, feature = "std"))]
     fn strips_enabled(&self) -> bool {
-        self.pool.is_some() && self.height >= 64 && !self.skip_simd
+        self.format == PixelFormat::Rgba8Premultiplied
+            && self.pool.is_some()
+            && self.height >= 64
+            && !self.skip_simd
     }
 
     #[cfg(feature = "std")]
@@ -2345,6 +2354,9 @@ impl Target<'_> {
     /// already drew passed their own plan proofs.
     #[cfg(feature = "soft")]
     pub(crate) fn try_rasterize_soft(&mut self, span: &Span) -> bool {
+        if self.format != PixelFormat::Rgba8Premultiplied {
+            return false;
+        }
         #[cfg(test)]
         if self.skip_simd {
             return false;
@@ -2930,6 +2942,9 @@ impl Target<'_> {
     /// once; replay allocates nothing.
     #[cfg(feature = "soft")]
     pub(crate) fn try_stream_flat(&mut self, batch: &Batch) -> bool {
+        if self.format != PixelFormat::Rgba8Premultiplied {
+            return false;
+        }
         #[cfg(test)]
         if self.skip_simd {
             return false;
@@ -3155,6 +3170,7 @@ impl Target<'_> {
         }
         if batch.retained()
             && !skip
+            && self.format == PixelFormat::Rgba8Premultiplied
             && let Some(index) = self.resolve_world_stream(batch, proj)
         {
             self.stream_world(index);
@@ -3901,6 +3917,17 @@ impl Target<'_> {
             return;
         }
         let cand_min = raw.depth.iter().copied().fold(f64::INFINITY, f64::min);
+        if self.format != PixelFormat::Rgba8Premultiplied {
+            // The plan and SIMD writers below store premultiplied
+            // RGBA8. Other formats keep the exact rectangle
+            // depth reject and the scalar world pixel.
+            if self.depth_rejects_all(x0, x1, y0, y1, cand_min) {
+                return;
+            }
+            let (raw, top_left, area) = super::normalize_world(&raw);
+            self.rasterize_world_scalar(&raw, &top_left, area);
+            return;
+        }
         if x1 - x0 >= SPAN_REJECT_MIN_WIDTH {
             match super::SlimWorldTri::try_new(&raw, self.width, self.height) {
                 super::Build::Plan(plan) => {
@@ -4012,7 +4039,17 @@ impl Target<'_> {
         }
         let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
         let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
-        blend_src_over(pixel, src);
+        match self.format {
+            PixelFormat::Rgba8Premultiplied => blend_src_over(pixel, src),
+            PixelFormat::Bgra8Premultiplied => {
+                let mut logical = self.format.load_premultiplied(*pixel);
+                blend_src_over(&mut logical, src);
+                *pixel = self.format.store_premultiplied(logical);
+            }
+            PixelFormat::Rgba8Straight | PixelFormat::Bgra8Straight => {
+                blend_over_stored_straight(pixel, src, self.format.swap_rb());
+            }
+        }
         self.depth[depth_index] = depth32;
         if depth32 < self.depth_min {
             self.depth_min = depth32;
@@ -4829,7 +4866,7 @@ impl Target<'_> {
         // through to the scalar loop below either way, so they
         // skip the plan construction entirely. The bounds above
         // are the same clamped bounds the plan would compute.
-        if !skip_simd && x_end - x_start >= 32 {
+        if !skip_simd && self.format == PixelFormat::Rgba8Premultiplied && x_end - x_start >= 32 {
             // Node colors already ride in 0..1 fractions.
             let colors = [nodes[0].color, nodes[1].color, nodes[2].color];
             if let super::Build::Plan(plan) =

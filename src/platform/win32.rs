@@ -1812,6 +1812,16 @@ impl Connection {
     }
 
     #[cfg(feature = "soft-present")]
+    pub(crate) fn cpu_begin_with_format(
+        &self,
+        _width: u32,
+        _height: u32,
+        _format: crate::PixelFormat,
+    ) -> DrawResult<Option<super::CpuBufferToken>> {
+        Ok(None)
+    }
+
+    #[cfg(feature = "soft-present")]
     pub(crate) fn cpu_commit(&self, _token: &super::CpuBufferToken) -> DrawResult {
         Ok(())
     }
@@ -1821,16 +1831,15 @@ impl Connection {
 
     /// Present one validated frame through a top-down DIB
     /// section blitted to the window. The section lives for this
-    /// call only. Rows copy with the red and blue channels
-    /// swapped into the DIB byte order, and `premultiplied`
-    /// selects the input alpha form.
+    /// call only. Rows copy converted into the DIB byte order,
+    /// and the input format selects how the copy reads them.
     #[cfg(feature = "soft-present")]
     pub(super) fn present_frame(
         &self,
         pixels: &[u8],
         width: u32,
         height: u32,
-        premultiplied: bool,
+        format: crate::PixelFormat,
     ) -> DrawResult {
         // SAFETY: The window thread owns the HWND. The cached
         // DIB section is recreated only on a size change, holds
@@ -1907,7 +1916,7 @@ impl Connection {
             GdiFlush();
             let map =
                 core::slice::from_raw_parts_mut(self.dib_bits.get().cast::<u8>(), pixels.len());
-            super::copy_present_pixels(map, pixels, premultiplied, true);
+            super::copy_present_pixels(map, pixels, format, true);
             let dc = GetDC(self.hwnd);
             if dc.is_null() {
                 return Err(Error::SurfaceCreation);
