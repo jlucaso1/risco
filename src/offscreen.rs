@@ -6,6 +6,94 @@ use crate::{
 };
 use alloc::vec::Vec;
 
+/// Reusable drawing state behind the CPU surfaces: the depth
+/// buffer, any retained plan streams, the strip-job scratch plans
+/// and the worker pool. [`Offscreen`] owns one together with its
+/// pixel buffer. Borrowed surfaces from [`SurfaceMut::new_with_state`]
+/// borrow one instead, so a caller whose pixel memory changes
+/// every frame, such as a window presentation buffer, keeps one
+/// state across frames instead of rebuilding depth, plans and
+/// threads per frame. Creating a state allocates nothing. The
+/// depth buffer and scratch capacities grow to the largest draw
+/// and then persist, and steady drawing allocates nothing after
+/// warmup.
+#[cfg(feature = "soft")]
+pub struct SoftState {
+    depth: Vec<f32>,
+    cache: core::cell::UnsafeCell<Vec<crate::soft::PlanCache>>,
+    #[cfg(feature = "std")]
+    scratch: core::cell::UnsafeCell<crate::soft::ScratchPlans>,
+    #[cfg(feature = "std")]
+    pool: Option<crate::soft::WorkerPool>,
+    extent: [u32; 2],
+}
+
+#[cfg(feature = "soft")]
+impl SoftState {
+    /// An empty state with no depth buffer, no retained streams
+    /// and no worker pool. Allocates nothing.
+    pub fn new() -> Self {
+        Self {
+            depth: Vec::new(),
+            cache: core::cell::UnsafeCell::new(Vec::new()),
+            #[cfg(feature = "std")]
+            scratch: core::cell::UnsafeCell::new(crate::soft::ScratchPlans {
+                world: Vec::new(),
+                flat: Vec::new(),
+                world_bands: Vec::new(),
+                world_band_entries: Vec::new(),
+                band_cursors: Vec::new(),
+                batch_steps: Vec::new(),
+                sim_depth: Vec::new(),
+            }),
+            #[cfg(feature = "std")]
+            pool: None,
+            extent: [0, 0],
+        }
+    }
+
+    /// Set how many row strips draws through borrowed surfaces
+    /// split across, counting the calling thread. The clamping,
+    /// spawn and allocation rules match [`Offscreen::set_threads`].
+    #[cfg(feature = "std")]
+    pub fn set_threads(&mut self, threads: usize) {
+        if threads <= 1 {
+            self.pool = None;
+        } else if self
+            .pool
+            .as_ref()
+            .is_none_or(|pool| pool.threads() != threads.min(crate::soft::pool::MAX_THREADS))
+        {
+            self.pool = Some(crate::soft::WorkerPool::new(threads));
+        }
+    }
+
+    /// Strip count draws through borrowed surfaces split across,
+    /// counting the calling thread. Always at least 1.
+    #[cfg(feature = "std")]
+    pub fn threads(&self) -> usize {
+        self.pool.as_ref().map_or(1, |pool| pool.threads())
+    }
+
+    /// Drop retained streams when the drawing extent changes.
+    /// Cached plans carry bounds for the old size, so they cannot
+    /// replay at the new one. Scratch capacities stay allocated
+    /// for reuse at any extent.
+    fn adopt_extent(&mut self, width: u32, height: u32) {
+        if self.extent != [width, height] {
+            let _ = core::mem::take(self.cache.get_mut());
+            self.extent = [width, height];
+        }
+    }
+}
+
+#[cfg(feature = "soft")]
+impl Default for SoftState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// A reusable RGBA8 image that draws flat batches on the CPU.
 ///
 /// Rows run from the top of the image. Each pixel is four bytes in red,
@@ -33,13 +121,7 @@ pub struct Offscreen {
     #[cfg(not(all(feature = "soft", feature = "std")))]
     pixels: Vec<u8>,
     #[cfg(feature = "soft")]
-    depth: Vec<f32>,
-    #[cfg(feature = "soft")]
-    cache: core::cell::UnsafeCell<Vec<crate::soft::PlanCache>>,
-    #[cfg(all(feature = "soft", feature = "std"))]
-    scratch: core::cell::UnsafeCell<crate::soft::ScratchPlans>,
-    #[cfg(all(feature = "soft", feature = "std"))]
-    pool: Option<crate::soft::WorkerPool>,
+    state: SoftState,
     // Deferred standalone clear color. With a pool present,
     // `clear` records the color here instead of filling, and the
     // next dispatched draw fills its own rows with it before
@@ -103,21 +185,10 @@ impl Offscreen {
             #[cfg(not(all(feature = "soft", feature = "std")))]
             pixels,
             #[cfg(feature = "soft")]
-            depth: Vec::new(),
-            #[cfg(feature = "soft")]
-            cache: core::cell::UnsafeCell::new(Vec::new()),
-            #[cfg(all(feature = "soft", feature = "std"))]
-            scratch: core::cell::UnsafeCell::new(crate::soft::ScratchPlans {
-                world: Vec::new(),
-                flat: Vec::new(),
-                world_bands: Vec::new(),
-                world_band_entries: Vec::new(),
-                band_cursors: Vec::new(),
-                batch_steps: Vec::new(),
-                sim_depth: Vec::new(),
-            }),
-            #[cfg(all(feature = "soft", feature = "std"))]
-            pool: None,
+            state: SoftState {
+                extent: [width, height],
+                ..SoftState::new()
+            },
             #[cfg(all(feature = "soft", feature = "std"))]
             pending_clear: core::cell::Cell::new(None),
         })
@@ -190,15 +261,7 @@ impl Offscreen {
     /// to spawn a worker.
     #[cfg(all(feature = "soft", feature = "std"))]
     pub fn set_threads(&mut self, threads: usize) {
-        if threads <= 1 {
-            self.pool = None;
-        } else if self
-            .pool
-            .as_ref()
-            .is_none_or(|pool| pool.threads() != threads.min(crate::soft::pool::MAX_THREADS))
-        {
-            self.pool = Some(crate::soft::WorkerPool::new(threads));
-        }
+        self.state.set_threads(threads);
     }
 
     /// Strip count later draws split across, counting the calling
@@ -206,7 +269,7 @@ impl Offscreen {
     /// features.
     #[cfg(all(feature = "soft", feature = "std"))]
     pub fn threads(&self) -> usize {
-        self.pool.as_ref().map_or(1, |pool| pool.threads())
+        self.state.threads()
     }
 
     /// Image width in pixels.
@@ -303,7 +366,8 @@ impl Offscreen {
             // Cached plans carry bounds for the old size. Dropping
             // the Vec frees their storage instead of holding it
             // until the next build.
-            let _ = core::mem::take(self.cache.get_mut());
+            let _ = core::mem::take(self.state.cache.get_mut());
+            self.state.extent = [width, height];
         }
         Ok(())
     }
@@ -326,13 +390,13 @@ impl Offscreen {
             // of width * 4 bytes cannot overflow.
             stride: self.width as usize * 4,
             #[cfg(feature = "soft")]
-            depth: &mut self.depth,
+            depth: &mut self.state.depth,
             #[cfg(feature = "soft")]
-            cache: &self.cache,
+            cache: &self.state.cache,
             #[cfg(all(feature = "soft", feature = "std"))]
-            scratch: &self.scratch,
+            scratch: &self.state.scratch,
             #[cfg(all(feature = "soft", feature = "std"))]
-            pool: self.pool.as_ref(),
+            pool: self.state.pool.as_ref(),
             #[cfg(feature = "soft")]
             simd_batch_ok: true,
             #[cfg(feature = "soft")]
@@ -352,7 +416,7 @@ impl Offscreen {
     /// Fill every pixel with one straight color, stored premultiplied.
     pub fn clear(&mut self, color: Color) {
         #[cfg(all(feature = "soft", feature = "std"))]
-        if self.pool.is_some() {
+        if self.state.pool.is_some() {
             // Defer the fill: the next dispatched draw fills its
             // own rows with this color before drawing, and
             // readers or serial draws materialize it first. A
@@ -426,7 +490,7 @@ impl Offscreen {
     pub fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
         #[cfg(feature = "soft")]
         if composition_needs_depth(scene) {
-            crate::soft::ensure_depth_buffer(&mut self.depth, self.width, self.height)?;
+            crate::soft::ensure_depth_buffer(&mut self.state.depth, self.width, self.height)?;
         }
         #[cfg(all(feature = "soft", feature = "std"))]
         {
@@ -581,13 +645,37 @@ pub struct SurfaceMut<'a> {
     pub(crate) height: u32,
     pub(crate) stride: usize,
     #[cfg(feature = "soft")]
-    depth: Vec<f32>,
-    #[cfg(feature = "soft")]
-    cache: core::cell::UnsafeCell<Vec<crate::soft::PlanCache>>,
-    #[cfg(all(feature = "soft", feature = "std"))]
-    scratch: core::cell::UnsafeCell<crate::soft::ScratchPlans>,
-    #[cfg(all(feature = "soft", feature = "std"))]
-    pool: Option<crate::soft::WorkerPool>,
+    state: SurfaceState<'a>,
+}
+
+/// Drawing state behind a borrowed surface. Surfaces built with
+/// [`SurfaceMut::new`] own their state. Surfaces built with
+/// [`SurfaceMut::new_with_state`] borrow a caller kept
+/// [`SoftState`], so the caller can move the surface from one
+/// pixel buffer to the next frame buffer without losing depth,
+/// retained streams, scratch or the worker pool.
+#[cfg(feature = "soft")]
+#[allow(clippy::large_enum_variant)]
+enum SurfaceState<'a> {
+    Owned(SoftState),
+    Borrowed(&'a mut SoftState),
+}
+
+#[cfg(feature = "soft")]
+impl SurfaceState<'_> {
+    fn get(&self) -> &SoftState {
+        match self {
+            Self::Owned(state) => state,
+            Self::Borrowed(state) => state,
+        }
+    }
+
+    fn get_mut(&mut self) -> &mut SoftState {
+        match self {
+            Self::Owned(state) => state,
+            Self::Borrowed(state) => state,
+        }
+    }
 }
 
 /// The borrowed destination both surfaces draw into. Construction
@@ -667,21 +755,37 @@ impl<'a> SurfaceMut<'a> {
             height,
             stride,
             #[cfg(feature = "soft")]
-            depth: Vec::new(),
-            #[cfg(feature = "soft")]
-            cache: core::cell::UnsafeCell::new(Vec::new()),
-            #[cfg(all(feature = "soft", feature = "std"))]
-            scratch: core::cell::UnsafeCell::new(crate::soft::ScratchPlans {
-                world: Vec::new(),
-                flat: Vec::new(),
-                world_bands: Vec::new(),
-                world_band_entries: Vec::new(),
-                band_cursors: Vec::new(),
-                batch_steps: Vec::new(),
-                sim_depth: Vec::new(),
-            }),
-            #[cfg(all(feature = "soft", feature = "std"))]
-            pool: None,
+            state: SurfaceState::Owned(SoftState::new()),
+        })
+    }
+
+    /// Wrap caller memory as a drawing surface that borrows a
+    /// caller kept [`SoftState`] instead of owning its drawing
+    /// state. The state keeps its depth buffer, retained streams,
+    /// scratch capacities and worker pool across surfaces, so a
+    /// caller presenting through a sequence of buffers draws
+    /// through a fresh surface each frame at no extra allocation
+    /// after warmup. The state must outlive the surface, and only
+    /// one surface may borrow it at a time. When the extent
+    /// differs from the extent the state last drew at, retained
+    /// streams are dropped, matching [`Offscreen::resize`].
+    /// Validation matches [`SurfaceMut::new`].
+    #[cfg(feature = "soft")]
+    pub fn new_with_state(
+        state: &'a mut SoftState,
+        pixels: &'a mut [u8],
+        width: u32,
+        height: u32,
+        stride: usize,
+    ) -> DrawResult<Self> {
+        checked_surface(pixels.len(), width, height, stride)?;
+        state.adopt_extent(width, height);
+        Ok(Self {
+            pixels,
+            width,
+            height,
+            stride,
+            state: SurfaceState::Borrowed(state),
         })
     }
 
@@ -710,15 +814,7 @@ impl<'a> SurfaceMut<'a> {
     /// a worker.
     #[cfg(all(feature = "soft", feature = "std"))]
     pub fn set_threads(&mut self, threads: usize) {
-        if threads <= 1 {
-            self.pool = None;
-        } else if self
-            .pool
-            .as_ref()
-            .is_none_or(|pool| pool.threads() != threads.min(crate::soft::pool::MAX_THREADS))
-        {
-            self.pool = Some(crate::soft::WorkerPool::new(threads));
-        }
+        self.state.get_mut().set_threads(threads);
     }
 
     /// Strip count later draws split across, counting the calling
@@ -726,10 +822,12 @@ impl<'a> SurfaceMut<'a> {
     /// features.
     #[cfg(all(feature = "soft", feature = "std"))]
     pub fn threads(&self) -> usize {
-        self.pool.as_ref().map_or(1, |pool| pool.threads())
+        self.state.get().threads()
     }
 
     fn target(&mut self) -> Target<'_> {
+        #[cfg(feature = "soft")]
+        let state = self.state.get_mut();
         Target {
             pixels: &mut *self.pixels,
             width: self.width,
@@ -737,13 +835,13 @@ impl<'a> SurfaceMut<'a> {
             pending_clear: None,
             stride: self.stride,
             #[cfg(feature = "soft")]
-            depth: &mut self.depth,
+            depth: &mut state.depth,
             #[cfg(feature = "soft")]
-            cache: &self.cache,
+            cache: &state.cache,
             #[cfg(all(feature = "soft", feature = "std"))]
-            scratch: &self.scratch,
+            scratch: &state.scratch,
             #[cfg(all(feature = "soft", feature = "std"))]
-            pool: self.pool.as_ref(),
+            pool: state.pool.as_ref(),
             #[cfg(feature = "soft")]
             simd_batch_ok: true,
             #[cfg(feature = "soft")]
@@ -804,7 +902,11 @@ impl<'a> SurfaceMut<'a> {
     pub fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
         #[cfg(feature = "soft")]
         if composition_needs_depth(scene) {
-            crate::soft::ensure_depth_buffer(&mut self.depth, self.width, self.height)?;
+            crate::soft::ensure_depth_buffer(
+                &mut self.state.get_mut().depth,
+                self.width,
+                self.height,
+            )?;
         }
         self.target().draw_composition(scene)
     }
@@ -6455,7 +6557,7 @@ mod tests {
     ) -> Vec<u8> {
         let mut offscreen = Offscreen::new(width, height).unwrap();
         if composition_needs_depth(scene) {
-            crate::soft::ensure_depth_buffer(&mut offscreen.depth, width, height).unwrap();
+            crate::soft::ensure_depth_buffer(&mut offscreen.state.depth, width, height).unwrap();
         }
         {
             let mut target = offscreen.target();

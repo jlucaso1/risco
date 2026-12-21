@@ -557,6 +557,10 @@ struct State {
     cpu_buffers: [Cell<Ptr>; 4],
     #[cfg(feature = "soft-present")]
     cpu_released: [Cell<bool>; 4],
+    #[cfg(feature = "soft-present")]
+    shm_abgr: Cell<bool>,
+    #[cfg(feature = "soft-present")]
+    cpu_frame_active: Cell<bool>,
     wm: Cell<Ptr>,
     compositor: Cell<Ptr>,
     compositor_version: Cell<u32>,
@@ -1428,6 +1432,15 @@ unsafe extern "C" fn event(
             return 0;
         }
         #[cfg(feature = "soft-present")]
+        if op == 0 && object == s.shm.get() {
+            // wl_shm.format. The direct presentation route needs
+            // the byte order that matches the rasterizer layout.
+            if (*args).uint == 0x3432_4241 {
+                s.shm_abgr.set(true);
+            }
+            return 0;
+        }
+        #[cfg(feature = "soft-present")]
         if op == 0
             && let Some(slot) = (0..4).find(|&i| object == s.cpu_buffers[i].get())
         {
@@ -1626,7 +1639,30 @@ struct CpuPool {
     len: usize,
     width: u32,
     height: u32,
+    format: u32,
 }
+
+/// One acquired presentation buffer half, between acquire and
+/// commit. The pointer aims into the current pool mapping at the
+/// buffer offset. It stays valid while the frame is active
+/// because the active guard refuses any other pool operation,
+/// and the window borrow behind the public frame handle refuses
+/// connection teardown, until commit or abandon consumes it.
+#[cfg(feature = "soft-present")]
+struct CpuAcquire {
+    index: usize,
+    ptr: *mut u8,
+    len: usize,
+    width: u32,
+    height: u32,
+    format: u32,
+}
+
+/// wl_shm format whose memory bytes run red, green, blue, alpha.
+/// That is the byte order the CPU rasterizer writes, so a buffer
+/// in this format needs no channel swap copy.
+#[cfg(feature = "soft-present")]
+const SHM_FORMAT_ABGR8888: u32 = 0x3432_4241;
 
 /// Display socket candidates from a runtime directory.
 /// Only socket entries named `wayland-*` or `gamescope-*`
@@ -2389,170 +2425,66 @@ impl Connection {
         self.present_frame(pixels, width, height, true)
     }
 
+    /// Pool format for copied presents. Compositors that
+    /// advertise the rasterizer byte order get it, so the copy
+    /// degenerates to a plain copy. Others keep ARGB8888.
     #[cfg(feature = "soft-present")]
-    fn present_frame(
-        &self,
-        pixels: &[u8],
-        width: u32,
-        height: u32,
-        premultiplied: bool,
-    ) -> DrawResult {
-        // SAFETY: The window thread owns this connection. The
-        // pools are only touched here and in Drop, which keeps
-        // each memfd mapping, its wl_shm_pool and its wl_buffers
-        // in step: a mapping lives exactly as long as its pool,
-        // buffers are only rewritten after their release event,
-        // and every proxy lives until its pool is retired and
-        // destroyed. Pixel bytes come from the caller validated
-        // by `Window::present_pixels` to match width and height
-        // within the native representable range.
+    fn cpu_format(&self) -> u32 {
+        if self.state.shm_abgr.get() {
+            SHM_FORMAT_ABGR8888
+        } else {
+            0
+        }
+    }
+
+    /// Acquire the next presentation buffer half in `format`,
+    /// waiting for its release event. Returns `None` when a size
+    /// change landed during the wait and the frame must be
+    /// skipped. Only one frame may be active at a time: a nested
+    /// acquire fails with `InvalidWindow`.
+    #[cfg(feature = "soft-present")]
+    fn cpu_acquire(&self, width: u32, height: u32, format: u32) -> DrawResult<Option<CpuAcquire>> {
+        if self.state.cpu_frame_active.get() {
+            return Err(Error::InvalidWindow);
+        }
+        self.state.cpu_frame_active.set(true);
+        let result = self.cpu_acquire_inner(width, height, format);
+        if !matches!(result, Ok(Some(_))) {
+            self.state.cpu_frame_active.set(false);
+        }
+        result
+    }
+
+    /// Attach, damage and commit one acquired buffer half, then
+    /// flip the alternation. Consumes the active frame guard
+    /// whether the commit succeeds or the connection is gone.
+    #[cfg(feature = "soft-present")]
+    fn cpu_commit_acquire(&self, acquire: &CpuAcquire) -> DrawResult {
+        self.state.cpu_frame_active.set(false);
+        // SAFETY: Acquire installed the pool this index names and
+        // the active guard kept every other pool operation out
+        // while the caller filled the buffer, so the pool, its
+        // mapping and its buffers are the ones acquire handed
+        // out. The caller filled exactly `acquire.len` bytes at
+        // `acquire.ptr` before this call.
         unsafe {
-            // A configure processed by an earlier wait may have
-            // changed the surface size since the caller rendered
-            // this frame. Decide before touching pool ownership:
-            // skipping after a replacement pool is installed
-            // would strand the still-attached pool in the retired
-            // slot, where the next resize waits for its release
-            // before any replacement commit can happen.
-            if self.size() != [width as i32, height as i32] {
-                self.retire_frame_callback();
-                return Ok(());
-            }
             let mut slot = self.cpu_pool.borrow_mut();
-            let stale = slot
-                .as_ref()
-                .is_none_or(|pool| pool.width != width || pool.height != height);
-            if stale {
-                let old = slot.take();
-                drop(slot);
-                // Finish the previously retired pool first. Its
-                // replacement committed frames ago, so its
-                // releases are no longer gated on a future commit.
-                let previous = self.cpu_retired.borrow_mut().take();
-                if let Some(previous) = previous {
-                    if let Err(error) = self.wait_retired_releases() {
-                        // Restore both owners so their raw
-                        // resources stay tracked for a later
-                        // retry or teardown instead of leaking
-                        // through this frame's locals.
-                        *self.cpu_retired.borrow_mut() = Some(previous);
-                        if let Some(old) = old {
-                            *self.cpu_pool.borrow_mut() = Some(old);
-                        }
-                        return Err(error);
-                    }
-                    // SAFETY: Both retired buffers have released.
-                    self.destroy_cpu_pool(&previous);
-                }
-                if self.size() != [width as i32, height as i32] {
-                    if let Some(old) = old {
-                        *self.cpu_pool.borrow_mut() = Some(old);
-                    }
-                    self.retire_frame_callback();
-                    return Ok(());
-                }
-                // Move the old pool registrations to the retired
-                // slots before the replacement overwrites the
-                // current ones, then create and install the
-                // replacement. This frame commits through the
-                // replacement below, which is what lets the
-                // compositor release the old buffers. They retire
-                // after that commit, never before it.
-                if let Some(old) = &old {
-                    for i in 0..2 {
-                        self.state.cpu_buffers[2 + i]
-                            .set(self.state.cpu_buffers[i].replace(null_mut()));
-                        self.state.cpu_released[2 + i].set(self.state.cpu_released[i].get());
-                    }
-                    *self.cpu_retired.borrow_mut() = Some(CpuPool {
-                        pool: old.pool,
-                        buffers: old.buffers,
-                        next: old.next,
-                        map: old.map,
-                        len: old.len,
-                        width: old.width,
-                        height: old.height,
-                    });
-                }
-                match self.make_cpu_pool(width, height, 0) {
-                    Ok(new_pool) => {
-                        slot = self.cpu_pool.borrow_mut();
-                        *slot = Some(new_pool);
-                    }
-                    Err(e) => {
-                        if let Some(old) = old {
-                            // Move the registrations back so the
-                            // restored pool stays tracked.
-                            for i in 0..2 {
-                                self.state.cpu_buffers[i]
-                                    .set(self.state.cpu_buffers[2 + i].replace(null_mut()));
-                                self.state.cpu_released[i]
-                                    .set(self.state.cpu_released[2 + i].get());
-                            }
-                            *self.cpu_retired.borrow_mut() = None;
-                            *self.cpu_pool.borrow_mut() = Some(old);
-                        }
-                        return Err(e);
-                    }
-                }
-            }
-            let pool = slot.as_mut().expect("pool just created");
-            let index = pool.next;
-            // Wait for this buffer release. A sync roundtrip does
-            // not prove it: the compositor may still be reading.
-            // A close racing the wait ends it with Disconnected
-            // instead of blocking the window thread forever.
-            while !self.state.cpu_released[index].get() {
-                self.dispatch()?;
-                if self.state.close.get() {
-                    return Err(Error::Disconnected);
-                }
-            }
-            // A resize or scale change processed during the wait
-            // invalidates this frame size. Skip the attach and
-            // let the redraw it raises present at the new size.
-            // Retire the outstanding frame callback first: it was
-            // requested before this present, and leaving it live
-            // would suppress the queued redraw forever because
-            // no commit remains to complete it.
-            if self.size() != [width as i32, height as i32] {
-                self.retire_frame_callback();
-                self.finish_retired_if_released();
-                return Ok(());
-            }
-            // Straight RGBA to premultiplied ARGB8888, the layout
-            // wl_shm formats require, in this buffer half.
-            // Premultiplied input skips the alpha conversion and
-            // swaps channels only.
-            let region = core::slice::from_raw_parts_mut(pool.map.add(index * pool.len), pool.len);
-            if premultiplied {
-                super::copy_bgra_from_premultiplied_rgba(region, pixels);
-            } else {
-                for (dst, src) in region
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(pixels.as_chunks::<4>().0)
-                {
-                    if src[3] == 255 {
-                        dst.copy_from_slice(&[src[2], src[1], src[0], 255]);
-                    } else {
-                        let converted = crate::premultiplied_bytes(*src);
-                        dst.copy_from_slice(&[
-                            converted[2],
-                            converted[1],
-                            converted[0],
-                            converted[3],
-                        ]);
-                    }
-                }
-            }
+            let pool = slot.as_mut().expect("pool installed by acquire");
+            let index = acquire.index;
             let version = wl_proxy_get_version(self.surface);
             self.state.cpu_released[index].set(false);
             marshal!(self.surface, 1, version, pool.buffers[index], 0, 0);
             if version >= 4 {
                 // damage_buffer takes buffer coordinates.
-                marshal!(self.surface, 9, version, 0, 0, width as i32, height as i32);
+                marshal!(
+                    self.surface,
+                    9,
+                    version,
+                    0,
+                    0,
+                    acquire.width as i32,
+                    acquire.height as i32
+                );
             } else {
                 // damage takes surface-local coordinates. Cover
                 // the whole logical surface, which the buffer
@@ -2604,6 +2536,260 @@ impl Connection {
             drop(slot);
             self.finish_retired_if_released();
             Ok(())
+        }
+    }
+
+    /// Abandon an acquired frame without presenting it. The
+    /// buffer stays released and unflipped, so the next acquire
+    /// reuses the same half.
+    #[cfg(feature = "soft-present")]
+    fn cpu_abandon_frame(&self) {
+        self.state.cpu_frame_active.set(false);
+    }
+
+    /// Begin a direct presentation frame in the rasterizer byte
+    /// order. Returns `None` when the compositor does not
+    /// advertise that format, so the caller falls back to the
+    /// copied presents, and likewise when a size change skips
+    /// the frame. The returned token names the released buffer
+    /// half the caller may fill.
+    #[cfg(feature = "soft-present")]
+    pub(crate) fn cpu_begin(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> DrawResult<Option<super::CpuBufferToken>> {
+        if !self.state.shm_abgr.get() {
+            return Ok(None);
+        }
+        let Some(acquire) = self.cpu_acquire(width, height, SHM_FORMAT_ABGR8888)? else {
+            return Ok(None);
+        };
+        Ok(Some(super::CpuBufferToken {
+            index: acquire.index,
+            ptr: acquire.ptr,
+            len: acquire.len,
+            width: acquire.width,
+            height: acquire.height,
+        }))
+    }
+
+    /// Commit one token from [`Connection::cpu_begin`].
+    #[cfg(feature = "soft-present")]
+    pub(crate) fn cpu_commit(&self, token: &super::CpuBufferToken) -> DrawResult {
+        self.cpu_commit_acquire(&CpuAcquire {
+            index: token.index,
+            ptr: token.ptr,
+            len: token.len,
+            width: token.width,
+            height: token.height,
+            format: SHM_FORMAT_ABGR8888,
+        })
+    }
+
+    /// Abandon one token from [`Connection::cpu_begin`] without
+    /// presenting it.
+    #[cfg(feature = "soft-present")]
+    pub(crate) fn cpu_abandon(&self, _token: &super::CpuBufferToken) {
+        self.cpu_abandon_frame();
+    }
+
+    #[cfg(feature = "soft-present")]
+    fn present_frame(
+        &self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        premultiplied: bool,
+    ) -> DrawResult {
+        let format = self.cpu_format();
+        let Some(acquire) = self.cpu_acquire(width, height, format)? else {
+            return Ok(());
+        };
+        // SAFETY: Acquire handed out this pool region for the
+        // caller validated `pixels` slice, which holds exactly
+        // `acquire.len` bytes at this size.
+        unsafe {
+            let region = core::slice::from_raw_parts_mut(acquire.ptr, acquire.len);
+            if premultiplied {
+                if acquire.format == SHM_FORMAT_ABGR8888 {
+                    region.copy_from_slice(pixels);
+                } else {
+                    super::copy_bgra_from_premultiplied_rgba(region, pixels);
+                }
+            } else {
+                for (dst, src) in region
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(pixels.as_chunks::<4>().0)
+                {
+                    if src[3] == 255 {
+                        if acquire.format == SHM_FORMAT_ABGR8888 {
+                            dst.copy_from_slice(&[src[0], src[1], src[2], 255]);
+                        } else {
+                            dst.copy_from_slice(&[src[2], src[1], src[0], 255]);
+                        }
+                    } else {
+                        let converted = crate::premultiplied_bytes(*src);
+                        if acquire.format == SHM_FORMAT_ABGR8888 {
+                            dst.copy_from_slice(&converted);
+                        } else {
+                            dst.copy_from_slice(&[
+                                converted[2],
+                                converted[1],
+                                converted[0],
+                                converted[3],
+                            ]);
+                        }
+                    }
+                }
+            }
+        }
+        self.cpu_commit_acquire(&acquire)
+    }
+
+    #[cfg(feature = "soft-present")]
+    fn cpu_acquire_inner(
+        &self,
+        width: u32,
+        height: u32,
+        format: u32,
+    ) -> DrawResult<Option<CpuAcquire>> {
+        // SAFETY: The window thread owns this connection. The
+        // pools are only touched here and in Drop, which keeps
+        // each memfd mapping, its wl_shm_pool and its wl_buffers
+        // in step: a mapping lives exactly as long as its pool,
+        // buffers are only rewritten after their release event,
+        // and every proxy lives until its pool is retired and
+        // destroyed. Pixel bytes come from the caller validated
+        // by `Window::present_pixels` to match width and height
+        // within the native representable range.
+        unsafe {
+            // A configure processed by an earlier wait may have
+            // changed the surface size since the caller rendered
+            // this frame. Decide before touching pool ownership:
+            // skipping after a replacement pool is installed
+            // would strand the still-attached pool in the retired
+            // slot, where the next resize waits for its release
+            // before any replacement commit can happen.
+            if self.size() != [width as i32, height as i32] {
+                self.retire_frame_callback();
+                return Ok(None);
+            }
+            let mut slot = self.cpu_pool.borrow_mut();
+            let stale = slot.as_ref().is_none_or(|pool| {
+                pool.width != width || pool.height != height || pool.format != format
+            });
+            if stale {
+                let old = slot.take();
+                drop(slot);
+                // Finish the previously retired pool first. Its
+                // replacement committed frames ago, so its
+                // releases are no longer gated on a future commit.
+                let previous = self.cpu_retired.borrow_mut().take();
+                if let Some(previous) = previous {
+                    if let Err(error) = self.wait_retired_releases() {
+                        // Restore both owners so their raw
+                        // resources stay tracked for a later
+                        // retry or teardown instead of leaking
+                        // through this frame's locals.
+                        *self.cpu_retired.borrow_mut() = Some(previous);
+                        if let Some(old) = old {
+                            *self.cpu_pool.borrow_mut() = Some(old);
+                        }
+                        return Err(error);
+                    }
+                    // SAFETY: Both retired buffers have released.
+                    self.destroy_cpu_pool(&previous);
+                }
+                if self.size() != [width as i32, height as i32] {
+                    if let Some(old) = old {
+                        *self.cpu_pool.borrow_mut() = Some(old);
+                    }
+                    self.retire_frame_callback();
+                    return Ok(None);
+                }
+                // Move the old pool registrations to the retired
+                // slots before the replacement overwrites the
+                // current ones, then create and install the
+                // replacement. This frame commits through the
+                // replacement below, which is what lets the
+                // compositor release the old buffers. They retire
+                // after that commit, never before it.
+                if let Some(old) = &old {
+                    for i in 0..2 {
+                        self.state.cpu_buffers[2 + i]
+                            .set(self.state.cpu_buffers[i].replace(null_mut()));
+                        self.state.cpu_released[2 + i].set(self.state.cpu_released[i].get());
+                    }
+                    *self.cpu_retired.borrow_mut() = Some(CpuPool {
+                        pool: old.pool,
+                        buffers: old.buffers,
+                        next: old.next,
+                        map: old.map,
+                        len: old.len,
+                        width: old.width,
+                        height: old.height,
+                        format: old.format,
+                    });
+                }
+                match self.make_cpu_pool(width, height, 0, format) {
+                    Ok(new_pool) => {
+                        slot = self.cpu_pool.borrow_mut();
+                        *slot = Some(new_pool);
+                    }
+                    Err(e) => {
+                        if let Some(old) = old {
+                            // Move the registrations back so the
+                            // restored pool stays tracked.
+                            for i in 0..2 {
+                                self.state.cpu_buffers[i]
+                                    .set(self.state.cpu_buffers[2 + i].replace(null_mut()));
+                                self.state.cpu_released[i]
+                                    .set(self.state.cpu_released[2 + i].get());
+                            }
+                            *self.cpu_retired.borrow_mut() = None;
+                            *self.cpu_pool.borrow_mut() = Some(old);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            let pool = slot.as_mut().expect("pool just created");
+            let index = pool.next;
+            // Wait for this buffer release. A sync roundtrip does
+            // not prove it: the compositor may still be reading.
+            // A close racing the wait ends it with Disconnected
+            // instead of blocking the window thread forever.
+            while !self.state.cpu_released[index].get() {
+                self.dispatch()?;
+                if self.state.close.get() {
+                    return Err(Error::Disconnected);
+                }
+            }
+            // A resize or scale change processed during the wait
+            // invalidates this frame size. Skip the attach and
+            // let the redraw it raises present at the new size.
+            // Retire the outstanding frame callback first: it was
+            // requested before this present, and leaving it live
+            // would suppress the queued redraw forever because
+            // no commit remains to complete it.
+            if self.size() != [width as i32, height as i32] {
+                self.retire_frame_callback();
+                self.finish_retired_if_released();
+                return Ok(None);
+            }
+            let acquire = CpuAcquire {
+                index,
+                ptr: pool.map.add(index * pool.len),
+                len: pool.len,
+                width,
+                height,
+                format,
+            };
+            drop(slot);
+            Ok(Some(acquire))
         }
     }
 
@@ -2677,7 +2863,13 @@ impl Connection {
     /// The caller checked both through `checked_present_len`.
     /// `base` is 0 or 2 and those slots are free.
     #[cfg(feature = "soft-present")]
-    unsafe fn make_cpu_pool(&self, width: u32, height: u32, base: usize) -> DrawResult<CpuPool> {
+    unsafe fn make_cpu_pool(
+        &self,
+        width: u32,
+        height: u32,
+        base: usize,
+        format: u32,
+    ) -> DrawResult<CpuPool> {
         unsafe {
             let len = (width as usize) * (height as usize) * 4;
             let shm = self.state.shm.get();
@@ -2732,7 +2924,7 @@ impl Connection {
                     width as i32,
                     height as i32,
                     (width * 4) as i32,
-                    0,
+                    format as i32,
                 );
                 if buffer.is_null() {
                     for &made in &buffers[..index] {
@@ -2764,6 +2956,7 @@ impl Connection {
                 len,
                 width,
                 height,
+                format,
             })
         }
     }

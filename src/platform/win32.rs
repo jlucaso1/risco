@@ -1816,6 +1816,27 @@ impl Connection {
         self.present_frame(pixels, width, height, true)
     }
 
+    /// Direct presentation has no Win32 route. The DIB section
+    /// blit owns its bytes for one call, so rendering into it
+    /// would need the section kept as a borrowed surface across
+    /// the blit. Callers fall back to the copied presents.
+    #[cfg(feature = "soft-present")]
+    pub(crate) fn cpu_begin(
+        &self,
+        _width: u32,
+        _height: u32,
+    ) -> DrawResult<Option<super::CpuBufferToken>> {
+        Ok(None)
+    }
+
+    #[cfg(feature = "soft-present")]
+    pub(crate) fn cpu_commit(&self, _token: &super::CpuBufferToken) -> DrawResult {
+        Ok(())
+    }
+
+    #[cfg(feature = "soft-present")]
+    pub(crate) fn cpu_abandon(&self, _token: &super::CpuBufferToken) {}
+
     #[cfg(feature = "soft-present")]
     fn present_frame(
         &self,

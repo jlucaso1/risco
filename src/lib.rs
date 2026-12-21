@@ -15,6 +15,12 @@ extern crate alloc;
 
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
 mod platform;
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    feature = "window",
+    feature = "soft-present"
+))]
+pub use platform::CpuFrame;
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "wake"))]
 pub use platform::RedrawHandle;
 #[cfg(all(
@@ -57,6 +63,8 @@ mod error;
 pub use error::Error;
 mod float;
 mod offscreen;
+#[cfg(feature = "soft")]
+pub use offscreen::SoftState;
 pub use offscreen::{Offscreen, SurfaceMut};
 #[cfg(feature = "image")]
 mod image;

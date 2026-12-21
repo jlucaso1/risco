@@ -9,7 +9,7 @@ use risco::{
     Composition, DrawResult, Event, INPUT_QUEUE_CAPACITY, InputEvent, Window, with_window,
 };
 #[cfg(all(feature = "soft", feature = "soft-present"))]
-use risco::{Offscreen, with_cpu_window};
+use risco::{Offscreen, SoftState, SurfaceMut, with_cpu_window};
 use session::{LAYERS, Painter, Session};
 use sim::Phase;
 use std::time::Instant;
@@ -52,16 +52,20 @@ fn run() -> DrawResult<()> {
     })
 }
 
-/// CPU presentation route. No Vulkan device is created. Each
-/// frame renders into an `Offscreen` with the soft renderer,
-/// split over row strips on the available cores (at most
-/// sixteen), and presents the stored premultiplied pixels to
-/// the window. Stats print every 300 frames so a terminal run
-/// reports fps and a frame hash.
+/// CPU presentation route. No Vulkan device is created. When
+/// the window system advertises a presentation buffer in the
+/// rasterizer byte order, each frame renders straight into that
+/// buffer through a borrowed surface over one kept drawing
+/// state, and presents it with no copy at all. Otherwise the
+/// fallback renders into an `Offscreen` and presents its stored
+/// premultiplied pixels through the copied route. Both routes
+/// split draws over row strips on the available cores (at most
+/// sixteen), and the output bytes are the same either way.
+/// Stats print every 300 frames so a terminal run reports fps
+/// and a frame hash.
 #[cfg(all(feature = "soft", feature = "soft-present"))]
 fn run_soft() -> DrawResult<()> {
     with_cpu_window(c"Sunward | Risco (soft)", [1152, 720], |window| {
-        let mut target = Offscreen::new(1152, 720)?;
         // Split soft draws over row strips on every available
         // core, capped at sixteen. Past the physical cores the
         // extra strips still measured faster on this scene
@@ -70,31 +74,71 @@ fn run_soft() -> DrawResult<()> {
         // slower, so sixteen is the measured-balanced cap. The
         // output bytes are the same as the single-thread path.
         #[cfg(feature = "std")]
-        target.set_threads(
-            std::thread::available_parallelism().map_or(1, |count| count.get().min(16)),
-        );
+        let threads = std::thread::available_parallelism().map_or(1, |count| count.get().min(16));
+        let mut state = SoftState::new();
+        #[cfg(feature = "std")]
+        state.set_threads(threads);
+        let mut target: Option<Offscreen> = None;
         let mut frames = 0u64;
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         let mut marked = Instant::now();
         play(window, |window, frame, size| {
             let (width, height) = (size[0].max(1.) as u32, size[1].max(1.) as u32);
-            if target.width() != width || target.height() != height {
-                target.resize(width, height)?;
-            }
-            target.draw_composition(frame)?;
-            // The offscreen stores premultiplied bytes already,
-            // so presenting needs no straight conversion pass.
-            window.present_premultiplied(target.pixels(), width, height)?;
-            frames += 1;
-            if frames % 300 == 0 {
-                // Hash only the reported frame. Hashing every
-                // frame would tax the presenter the stats are
-                // meant to measure.
-                hash = 0xcbf2_9ce4_8422_2325;
-                for &byte in target.pixels() {
-                    hash ^= u64::from(byte);
-                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            // Hash only the reported frame. Hashing every frame
+            // would tax the presenter the stats are meant to
+            // measure.
+            let reported = (frames + 1) % 300 == 0;
+            match window.begin_cpu_frame(width, height)? {
+                Some(mut cpu) => {
+                    {
+                        let stride = cpu.stride();
+                        let mut surface = SurfaceMut::new_with_state(
+                            &mut state,
+                            cpu.pixels(),
+                            width,
+                            height,
+                            stride,
+                        )?;
+                        surface.draw_composition(frame)?;
+                    }
+                    if reported {
+                        hash = 0xcbf2_9ce4_8422_2325;
+                        for &byte in cpu.pixels().iter() {
+                            hash ^= u64::from(byte);
+                            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                        }
+                    }
+                    cpu.present()?;
                 }
+                None => {
+                    let target = match target.as_mut() {
+                        Some(target) => target,
+                        None => {
+                            let mut created = Offscreen::new(width, height)?;
+                            #[cfg(feature = "std")]
+                            created.set_threads(threads);
+                            target.insert(created)
+                        }
+                    };
+                    if target.width() != width || target.height() != height {
+                        target.resize(width, height)?;
+                    }
+                    target.draw_composition(frame)?;
+                    // The offscreen stores premultiplied bytes
+                    // already, so presenting needs no straight
+                    // conversion pass.
+                    window.present_premultiplied(target.pixels(), width, height)?;
+                    if reported {
+                        hash = 0xcbf2_9ce4_8422_2325;
+                        for &byte in target.pixels() {
+                            hash ^= u64::from(byte);
+                            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                        }
+                    }
+                }
+            }
+            frames += 1;
+            if reported {
                 let secs = marked.elapsed().as_secs_f64();
                 eprintln!(
                     "sunward soft frames={frames} fps={:.1} fnv={hash:016x}",

@@ -1187,6 +1187,103 @@ impl Window<'_> {
         checked_present_len(width, height, pixels.len())?;
         self.0.present_premultiplied(pixels, width, height)
     }
+
+    /// Begin a frame rendered directly into a presentation
+    /// buffer. Returns the released buffer half to fill, or
+    /// `None` when this route is unavailable and the caller
+    /// should present a rendered frame through
+    /// [`Window::present_premultiplied`] instead. On Wayland the
+    /// route is available only when the compositor advertises
+    /// the shared-memory format whose bytes already run red,
+    /// green, blue, alpha, which is the layout the CPU
+    /// rasterizer writes. Filling the buffer and presenting it
+    /// needs no copy at all. Other backends return `None`.
+    ///
+    /// The returned frame waits for the chosen buffer release
+    /// exactly like a copied present does, so a compositor that
+    /// still holds both buffers makes this call wait, and a
+    /// close racing the wait fails it. While the frame is open
+    /// the window cannot begin another frame or present through
+    /// the copied routes. Dropping the frame without presenting
+    /// abandons it and leaves the previous frame on screen.
+    /// Size validation matches `present_premultiplied` for a
+    /// frame of this size. A size change that lands while
+    /// waiting returns `None`, and the redraw it queues drives
+    /// the next attempt.
+    #[cfg(feature = "soft-present")]
+    pub fn begin_cpu_frame(&self, width: u32, height: u32) -> DrawResult<Option<CpuFrame<'_>>> {
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(crate::Error::CapacityOverflow)?;
+        checked_present_len(width, height, len)?;
+        Ok(self.0.cpu_begin(width, height)?.map(|token| CpuFrame {
+            window: self,
+            token,
+        }))
+    }
+}
+
+/// One presentation buffer half acquired for direct rendering
+/// by [`Window::begin_cpu_frame`]. Fill [`CpuFrame::pixels`],
+/// then [`CpuFrame::present`] it. Dropping it without presenting
+/// abandons the frame.
+#[cfg(feature = "soft-present")]
+pub struct CpuFrame<'a> {
+    window: &'a Window<'a>,
+    token: CpuBufferToken,
+}
+
+/// Platform token for one acquired presentation buffer half.
+/// The pointer and length name the half inside the connection
+/// pool mapping. Valid only between acquire and commit or
+/// abandon, which the connection active guard enforces.
+#[cfg(feature = "soft-present")]
+pub(crate) struct CpuBufferToken {
+    pub(crate) index: usize,
+    pub(crate) ptr: *mut u8,
+    pub(crate) len: usize,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+#[cfg(feature = "soft-present")]
+impl CpuFrame<'_> {
+    /// The buffer half to fill, `width * height * 4` premultiplied
+    /// bytes in red, green, blue, alpha order, rows packed with
+    /// no padding. Its previous contents are the frame from two
+    /// presents ago and carry no meaning for a fresh frame.
+    pub fn pixels(&mut self) -> &mut [u8] {
+        // SAFETY: The token came from the connection acquire,
+        // which handed out exactly this region of the pool
+        // mapping, and the active guard keeps the pool installed
+        // until commit or abandon consumes the token. The window
+        // borrow behind this frame keeps the connection alive.
+        unsafe { core::slice::from_raw_parts_mut(self.token.ptr, self.token.len) }
+    }
+
+    /// Byte distance between row starts in [`CpuFrame::pixels`].
+    /// Rows run packed at this stride.
+    pub fn stride(&self) -> usize {
+        self.token.width as usize * 4
+    }
+
+    /// Attach and commit the filled buffer. Completion matches
+    /// the copied presents.
+    pub fn present(self) -> DrawResult {
+        let result = self.window.0.cpu_commit(&self.token);
+        // The commit consumed the token. Forgetting the frame
+        // keeps Drop from abandoning an already presented half.
+        core::mem::forget(self);
+        result
+    }
+}
+
+#[cfg(feature = "soft-present")]
+impl Drop for CpuFrame<'_> {
+    fn drop(&mut self) {
+        self.window.0.cpu_abandon(&self.token);
+    }
 }
 
 /// Validate one CPU-presented frame size before any native call.
