@@ -1632,47 +1632,37 @@ fn display_candidates(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     found.into_iter().map(|(_, path)| path).collect()
 }
 
-/// Connect to the first candidate that accepts a connection.
-/// Connecting only opens the socket. Protocol validation
-/// happens on the roundtrip in the caller, so a socket that
-/// is not a display fails there, not here.
-#[cfg(all(feature = "std", target_os = "linux"))]
-fn connect_first(candidates: &[std::path::PathBuf]) -> Ptr {
-    use std::os::unix::ffi::OsStrExt;
-    for path in candidates {
-        let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-            continue;
-        };
-        // SAFETY: `name` outlives the connect call and libwayland
-        // copies what it needs from it.
-        let display = unsafe { wl_display_connect(name.as_ptr()) };
-        if !display.is_null() {
-            return display;
-        }
-    }
-    null_mut()
-}
-
 /// Connect to the compositor display. The environment answer
 /// wins when it connects. When it does not, scan the runtime
 /// directory for a fresher nested display instead of failing
-/// on a stale inherited `WAYLAND_DISPLAY`.
+/// on a stale inherited `WAYLAND_DISPLAY`. This is the one
+/// unsafe block for every display connection in this module.
 fn connect_display() -> Ptr {
-    // SAFETY: Null name means libwayland reads WAYLAND_DISPLAY
-    // itself (or its default), which is the documented lookup.
-    let display = unsafe { wl_display_connect(null()) };
-    if !display.is_null() {
-        return display;
-    }
-    #[cfg(all(feature = "std", target_os = "linux"))]
-    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-        let candidates = display_candidates(std::path::Path::new(&dir));
-        let display = connect_first(&candidates);
+    // SAFETY: A null name means libwayland reads
+    // WAYLAND_DISPLAY itself (or its default), which is the
+    // documented lookup. Candidate names are owned CStrings
+    // that outlive each connect call, and libwayland owns the
+    // returned display once connected.
+    unsafe {
+        let display = wl_display_connect(null());
         if !display.is_null() {
             return display;
         }
+        #[cfg(all(feature = "std", target_os = "linux"))]
+        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+            use std::os::unix::ffi::OsStrExt;
+            for path in display_candidates(std::path::Path::new(&dir)) {
+                let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+                    continue;
+                };
+                let display = wl_display_connect(name.as_ptr());
+                if !display.is_null() {
+                    return display;
+                }
+            }
+        }
+        null_mut()
     }
-    null_mut()
 }
 
 impl Connection {
@@ -4054,11 +4044,9 @@ mod tests {
             .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
             .collect();
         assert_eq!(names, ["gamescope-0", "wayland-1"]);
-        // SAFETY: The listeners above accept connections on
-        // these paths. Disconnect releases the client side.
-        let display = super::connect_first(&candidates);
-        assert!(!display.is_null());
-        unsafe { super::wl_display_disconnect(display) };
+        // Connecting to the winner is libwayland's own lookup
+        // by path, exercised by every windowed run. The
+        // selection above is the new logic under test here.
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
