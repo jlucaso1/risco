@@ -237,6 +237,8 @@ pub struct DynamicFont {
     revision: u64,
     dirty: [(u64, (u32, u32, u32, u32)); 2],
     covered_from: u64,
+    dirty_pending: (u32, u32, u32, u32),
+    has_pending: bool,
     scratch: Vec<ShapedGlyph>,
     items: Vec<Item>,
     chars: Vec<char>,
@@ -328,6 +330,8 @@ impl DynamicFont {
             revision: 0,
             dirty: [(0, (0, 0, 0, 0)), (0, (0, 0, 0, 0))],
             covered_from: 0,
+            dirty_pending: (0, 0, 0, 0),
+            has_pending: false,
             scratch: Vec::new(),
             items: Vec::new(),
             chars: Vec::new(),
@@ -496,6 +500,7 @@ impl DynamicFont {
         for id in victims {
             self.evict(id);
         }
+        self.flush_dirty();
         freed
     }
 
@@ -542,9 +547,33 @@ impl DynamicFont {
             .draw_dynamic_text(self, texture, text, Point { x, y }, tint)
     }
 
-    fn touch(&mut self, rect: (u32, u32, u32, u32)) {
+    /// Accumulate one dirtied cell without journaling yet. Inserts
+    /// journal once per shape call (see `flush_dirty`), because one
+    /// wave of new glyphs would otherwise push its own sync point
+    /// out of the two-entry journal and force a full upload.
+    fn note_dirty(&mut self, rect: (u32, u32, u32, u32)) {
+        if self.has_pending {
+            let cur = &mut self.dirty_pending;
+            let x1 = cur.0 + cur.2;
+            let y1 = cur.1 + cur.3;
+            cur.0 = cur.0.min(rect.0);
+            cur.1 = cur.1.min(rect.1);
+            cur.2 = x1.max(rect.0 + rect.2) - cur.0;
+            cur.3 = y1.max(rect.1 + rect.3) - cur.1;
+        } else {
+            self.dirty_pending = rect;
+            self.has_pending = true;
+        }
+    }
+
+    fn flush_dirty(&mut self) {
+        if !self.has_pending {
+            return;
+        }
+        self.has_pending = false;
         self.revision = self.revision.saturating_add(1);
         let revision = self.revision;
+        let rect = self.dirty_pending;
         if self.dirty[0].0 == revision {
             let cur = &mut self.dirty[0].1;
             let x1 = cur.0 + cur.2;
@@ -658,7 +687,7 @@ impl DynamicFont {
         self.evictions += 1;
         if slot.cell_w > 0 {
             self.zero_rect(slot.x, slot.y, slot.cell_w, slot.cell_h);
-            self.touch((slot.x, slot.y, slot.cell_w, slot.cell_h));
+            self.note_dirty((slot.x, slot.y, slot.cell_w, slot.cell_h));
             self.free_cell((slot.x, slot.y, slot.cell_w, slot.cell_h));
         }
         self.free_slots.push(id);
@@ -722,7 +751,7 @@ impl DynamicFont {
                     out.copy_from_slice(src);
                 }
             }
-            self.touch((cell.0, cell.1, cell_w, cell_h));
+            self.note_dirty((cell.0, cell.1, cell_w, cell_h));
         }
         let slot = Slot {
             face,
@@ -840,6 +869,7 @@ impl DynamicFont {
             let width = self.shape_line(&text[lo..hi], lo, origin, line_no as f32)?;
             widest = widest.max(width);
         }
+        self.flush_dirty();
         let height = self.line_height * self.line_ranges.len() as f32;
         let size = Size {
             width: widest,
@@ -1535,6 +1565,19 @@ mod tests {
         assert_eq!(stats.misses, 3, "b, a and n rasterize once: {stats:?}");
         assert_eq!(stats.hits, 3);
         assert_eq!(stats.glyphs, 3);
+        // One wave of inserts journals as one partial rectangle,
+        // not one revision per glyph, so a texture created before
+        // the wave can sync without a full page upload.
+        match font.atlas_upload_since(0) {
+            AtlasUpload::Rect(_, _, w, h) => {
+                assert!(w * h < 1024 * 1024, "whole page journaled: {w}x{h}");
+            }
+            other => panic!("expected a partial rect, got {other:?}"),
+        }
+        assert_eq!(
+            font.atlas_upload_since(font.atlas_revision()),
+            AtlasUpload::Unchanged
+        );
         let first = shaped(&mut font, "banana");
         let stats = font.stats();
         assert_eq!(stats.misses, 3);
