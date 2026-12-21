@@ -3,13 +3,15 @@
 //! [`DynamicFont`] is the dynamic counterpart of
 //! [`VectorFont`](super::VectorFont). The fixed font packs a declared
 //! charset once and never changes. This font starts empty and inserts
-//! each glyph the first time shaped text needs it, evicting the least
-//! recently used glyphs (idle-expired glyphs first) when the page or
-//! the glyph budget fills. Glyphs used by the call in flight are
-//! never evicted, so one line whose working set exceeds the page
-//! fails with [`Error::InvalidFont`] instead of corrupting placements
-//! already emitted for that line. Shaping and drawing leave the
-//! caller's batch untouched on every error.
+//! each glyph the first time shaped text needs it, evicting glyphs
+//! older than the budget retention window when the page or the glyph
+//! budget fills. A glyph stays pinned while geometry emitted from
+//! earlier calls may still sample its cell, so one line whose
+//! working set exceeds the page fails with [`Error::InvalidFont`]
+//! instead of corrupting placements already emitted. Callers retire
+//! geometry (clear or rebuild the batch) or refresh the text within
+//! the window. Shaping and drawing leave the caller's batch
+//! untouched on every error.
 //!
 //! Shaping is a deliberate subset, sized to what a coverage atlas can
 //! show honestly without a shaping library:
@@ -68,10 +70,16 @@ pub struct FontBudget {
     pub atlas_height: u32,
     /// Most glyphs held at once, from 1 to 65536.
     pub max_glyphs: usize,
-    /// Glyphs unused for more than this many shape, measure and draw
-    /// calls (one tick per call) are evicted before fresher glyphs
-    /// when room is needed. Zero disables idle preference and evicts
-    /// by least recent use only.
+    /// Retention window in shape, measure and draw calls (one tick
+    /// per call). A glyph stays pinned against eviction while its
+    /// idle age is at most this many ticks, because geometry already
+    /// emitted still samples its atlas cell. Older glyphs are
+    /// eviction candidates, least recently used first. When room is
+    /// needed and every candidate is pinned, the call fails with
+    /// [`Error::InvalidFont`] instead of substituting another glyph,
+    /// so raise the budget or retire the geometry within the window.
+    /// Zero pins only the call in flight and asserts that no live
+    /// geometry references older glyphs.
     pub max_idle: u64,
 }
 
@@ -175,6 +183,15 @@ pub(crate) enum AtlasUpload {
     Full,
 }
 
+/// Why one rasterization attempt failed. Only `Unavailable` (the
+/// face cannot rasterize this glyph into the page) may fail over to
+/// the next candidate or the fallback character.
+enum EnsureFail {
+    Unavailable,
+    Exhausted,
+    Fatal(Error),
+}
+
 #[derive(Clone, Copy)]
 struct Slot {
     face: u32,
@@ -247,6 +264,7 @@ pub struct DynamicFont {
     cluster_of: Vec<usize>,
     forms: Vec<u8>,
     bidi_levels: Vec<u8>,
+    bidi_class: Vec<crate::layout::Bidi>,
     bidi_visual: Vec<usize>,
     visual_clusters: Vec<usize>,
     seen: Vec<bool>,
@@ -340,6 +358,7 @@ impl DynamicFont {
             cluster_of: Vec::new(),
             forms: Vec::new(),
             bidi_levels: Vec::new(),
+            bidi_class: Vec::new(),
             bidi_visual: Vec::new(),
             visual_clusters: Vec::new(),
             seen: Vec::new(),
@@ -443,7 +462,8 @@ impl DynamicFont {
     /// the face chain without rasterizing. Returns `None` until a
     /// shape, measure or draw call has needed the glyph.
     pub fn glyph_info(&self, ch: char) -> Option<DynGlyphInfo> {
-        for (face, index) in self.candidates(ch, None) {
+        let (candidates, count) = self.candidates(ch, None);
+        for &(face, index) in &candidates[..count] {
             if let Some(&slot_id) = self.cache.get(&(face, index)) {
                 let slot = self.slots[slot_id].as_ref()?;
                 return Some(DynGlyphInfo {
@@ -481,9 +501,6 @@ impl DynamicFont {
     /// want to release the page between scenes. Texture uploads see
     /// the freed rectangles as dirty.
     pub fn trim_idle(&mut self) -> usize {
-        if self.budget.max_idle == 0 {
-            return 0;
-        }
         let tick = self.tick;
         let max_idle = self.budget.max_idle;
         let victims: Vec<usize> = self
@@ -524,8 +541,8 @@ impl DynamicFont {
         text: &str,
         origin: Point,
     ) -> DrawResult<Size> {
-        let size = self.shape_impl(text, origin)?;
         out.clear();
+        let size = self.shape_impl(text, origin)?;
         out.append(&mut self.scratch);
         Ok(size)
     }
@@ -654,29 +671,26 @@ impl DynamicFont {
         }
     }
 
-    /// Pick one eviction victim: idle-expired glyphs first, then the
-    /// least recently used. Glyphs touched by the call in flight are
-    /// never candidates.
+    /// Pick one eviction victim: the least recently used glyph past
+    /// the retention window. Glyphs inside the window stay pinned,
+    /// because batches drawn earlier still sample their cells, and
+    /// glyphs touched by the call in flight are never candidates.
     fn victim(&self) -> Option<usize> {
-        let mut expired: Option<(u64, usize)> = None;
-        let mut lru: Option<(u64, usize)> = None;
+        let mut best: Option<(u64, usize)> = None;
         for (id, slot) in self.slots.iter().enumerate() {
             let Some(slot) = slot else { continue };
             if slot.last_used >= self.tick {
                 continue;
             }
             let idle = self.tick.saturating_sub(slot.last_used);
-            if self.budget.max_idle > 0
-                && idle > self.budget.max_idle
-                && expired.is_none_or(|(seen, _)| slot.last_used < seen)
-            {
-                expired = Some((slot.last_used, id));
+            if idle <= self.budget.max_idle {
+                continue;
             }
-            if lru.is_none_or(|(seen, _)| slot.last_used < seen) {
-                lru = Some((slot.last_used, id));
+            if best.is_none_or(|(seen, _)| slot.last_used < seen) {
+                best = Some((slot.last_used, id));
             }
         }
-        expired.or(lru).map(|(_, id)| id)
+        best.map(|(_, id)| id)
     }
 
     fn evict(&mut self, id: usize) {
@@ -693,7 +707,7 @@ impl DynamicFont {
         self.free_slots.push(id);
     }
 
-    fn ensure(&mut self, face: u32, index: u32, glyph: char) -> DrawResult<usize> {
+    fn ensure(&mut self, face: u32, index: u32, glyph: char) -> Result<usize, EnsureFail> {
         if let Some(&id) = self.cache.get(&(face, index)) {
             self.hits += 1;
             if let Some(slot) = &mut self.slots[id] {
@@ -703,12 +717,17 @@ impl DynamicFont {
         }
         self.misses += 1;
         let mut area_left = self.coverage.len();
-        let staged = self.faces[face as usize].load_glyph_index(
-            index,
-            glyph,
-            &mut area_left,
-            (self.budget.atlas_width, self.budget.atlas_height),
-        )?;
+        let staged = self.faces[face as usize]
+            .load_glyph_index(
+                index,
+                glyph,
+                &mut area_left,
+                (self.budget.atlas_width, self.budget.atlas_height),
+            )
+            .map_err(|error| match error {
+                Error::OutOfMemory => EnsureFail::Fatal(Error::OutOfMemory),
+                _ => EnsureFail::Unavailable,
+            })?;
         let (cell_w, cell_h) = if staged.width == 0 {
             (0, 0)
         } else {
@@ -719,7 +738,7 @@ impl DynamicFont {
         };
         while self.cache.len() >= self.budget.max_glyphs {
             let Some(id) = self.victim() else {
-                return Err(Error::InvalidFont);
+                return Err(EnsureFail::Exhausted);
             };
             self.evict(id);
         }
@@ -731,7 +750,7 @@ impl DynamicFont {
                     break cell;
                 }
                 let Some(id) = self.victim() else {
-                    return Err(Error::InvalidFont);
+                    return Err(EnsureFail::Exhausted);
                 };
                 self.evict(id);
             }
@@ -782,27 +801,31 @@ impl DynamicFont {
         Ok(id)
     }
 
-    /// Faces holding `ch`, preferred face first, then load order.
-    fn candidates(&self, ch: char, preferred: Option<u32>) -> Vec<(u32, u32)> {
-        let mut out = Vec::new();
+    /// Faces holding `ch`, preferred face first, then load order,
+    /// in a stack array sized by the face ceiling. No allocation.
+    fn candidates(&self, ch: char, preferred: Option<u32>) -> ([(u32, u32); MAX_FACES], usize) {
+        let mut out = [(0, 0); MAX_FACES];
+        let mut count = 0usize;
         if let Some(face) = preferred
             && (face as usize) < self.faces.len()
         {
             let index = self.faces[face as usize].char_index(ch);
             if index != 0 {
-                out.push((face, index));
+                out[count] = (face, index);
+                count += 1;
             }
         }
         for face in 0..self.faces.len() as u32 {
-            if Some(face) == preferred {
+            if Some(face) == preferred || count >= MAX_FACES {
                 continue;
             }
             let index = self.faces[face as usize].char_index(ch);
             if index != 0 {
-                out.push((face, index));
+                out[count] = (face, index);
+                count += 1;
             }
         }
-        out
+        (out, count)
     }
 
     fn first_face(&self, ch: char) -> Option<u32> {
@@ -813,17 +836,25 @@ impl DynamicFont {
     }
 
     /// First candidate whose rasterization succeeds, with its slot.
+    /// A face that cannot rasterize the glyph fails over to the next
+    /// candidate, but cache exhaustion and allocation failure
+    /// propagate: substituting the fallback character for a glyph
+    /// another face holds would silently corrupt the text.
     fn resolve_and_ensure(
         &mut self,
         ch: char,
         preferred: Option<u32>,
-    ) -> Option<(usize, u32, u32)> {
-        for (face, index) in self.candidates(ch, preferred) {
-            if let Ok(slot) = self.ensure(face, index, ch) {
-                return Some((slot, face, index));
+    ) -> DrawResult<Option<(usize, u32, u32)>> {
+        let (candidates, count) = self.candidates(ch, preferred);
+        for &(face, index) in &candidates[..count] {
+            match self.ensure(face, index, ch) {
+                Ok(slot) => return Ok(Some((slot, face, index))),
+                Err(EnsureFail::Unavailable) => continue,
+                Err(EnsureFail::Exhausted) => return Err(Error::InvalidFont),
+                Err(EnsureFail::Fatal(error)) => return Err(error),
             }
         }
-        None
+        Ok(None)
     }
 
     fn kern(&mut self, face: u32, left: u32, right: u32) -> DrawResult<f32> {
@@ -921,7 +952,12 @@ impl DynamicFont {
         compute_arabic_forms(&self.chars, &mut self.forms);
         self.items.clear();
         self.generate_items()?;
-        bidi_visual_into(&self.chars, &mut self.bidi_levels, &mut self.bidi_visual);
+        bidi_visual_into(
+            &self.chars,
+            &mut self.bidi_levels,
+            &mut self.bidi_visual,
+            &mut self.bidi_class,
+        );
         self.seen.clear();
         self.seen.resize(self.clusters.len(), false);
         self.visual_clusters.clear();
@@ -1044,13 +1080,13 @@ impl DynamicFont {
                 // Combining mark: attach at the base pen, or drop
                 // when no face holds it. Marks are never drawn
                 // through the fallback character.
-                if let Some((slot_id, _, _)) = self.resolve_and_ensure(ch, None) {
+                if let Some((slot_id, _, _)) = self.resolve_and_ensure(ch, None)? {
                     self.push_item(slot_id, ch, i, i, true, seq);
                 }
                 i += 1;
                 continue;
             }
-            if let Some(end) = self.latin_ligature(i, &mut seq) {
+            if let Some(end) = self.latin_ligature(i, &mut seq)? {
                 i = end;
                 continue;
             }
@@ -1107,12 +1143,13 @@ impl DynamicFont {
     /// Resolve `ch` through the chain (then the fallback character)
     /// and push one base item covering chars `first..=last`.
     fn push_resolved(&mut self, ch: char, first: usize, last: usize, seq: &mut u32) -> DrawResult {
-        let resolved = self
-            .resolve_and_ensure(ch, None)
-            .or_else(|| match self.fallback {
-                Some(fb) if fb != ch => self.resolve_and_ensure(fb, None),
-                _ => None,
-            });
+        let mut resolved = self.resolve_and_ensure(ch, None)?;
+        if resolved.is_none()
+            && let Some(fb) = self.fallback
+            && fb != ch
+        {
+            resolved = self.resolve_and_ensure(fb, None)?;
+        }
         let Some((slot_id, _, _)) = resolved else {
             return Err(Error::InvalidFont);
         };
@@ -1124,7 +1161,7 @@ impl DynamicFont {
         Ok(())
     }
 
-    fn latin_ligature(&mut self, i: usize, seq: &mut u32) -> Option<usize> {
+    fn latin_ligature(&mut self, i: usize, seq: &mut u32) -> DrawResult<Option<usize>> {
         const LIGATURES: &[(&[char], char)] = &[
             (&['f', 'f', 'i'], '\u{FB03}'),
             (&['f', 'f', 'l'], '\u{FB04}'),
@@ -1135,21 +1172,21 @@ impl DynamicFont {
         ];
         let first = self.chars[i];
         if first != 'f' && first != 's' {
-            return None;
+            return Ok(None);
         }
         for &(text, lig) in LIGATURES {
             if self.chars.get(i..i + text.len()) != Some(text) {
                 continue;
             }
             let preferred = self.first_face(first);
-            let Some((slot_id, _, _)) = self.resolve_and_ensure(lig, preferred) else {
+            let Some((slot_id, _, _)) = self.resolve_and_ensure(lig, preferred)? else {
                 continue;
             };
             self.push_item(slot_id, first, i, i + text.len() - 1, false, *seq);
             *seq += 1;
-            return Some(i + text.len());
+            return Ok(Some(i + text.len()));
         }
-        None
+        Ok(None)
     }
 
     fn arabic_item(&mut self, i: usize, seq: &mut u32) -> DrawResult<Option<usize>> {
@@ -1163,7 +1200,7 @@ impl DynamicFont {
             && let Some((alef_idx, lig)) = lam_alef(&self.chars, i)
         {
             let preferred = self.first_face(ch);
-            if let Some((slot_id, _, _)) = self.resolve_and_ensure(lig, preferred) {
+            if let Some((slot_id, _, _)) = self.resolve_and_ensure(lig, preferred)? {
                 self.push_item(slot_id, ch, i, alef_idx, false, *seq);
                 *seq += 1;
                 // Marks between lam and alef attach to the
@@ -1172,7 +1209,7 @@ impl DynamicFont {
                     let mc = self.chars[m];
                     if is_extend(mc)
                         && !is_zero_width(mc)
-                        && let Some((mid, _, _)) = self.resolve_and_ensure(mc, None)
+                        && let Some((mid, _, _)) = self.resolve_and_ensure(mc, None)?
                     {
                         self.push_item(mid, mc, m, m, true, *seq);
                     }
@@ -1183,12 +1220,14 @@ impl DynamicFont {
         let form = self.forms[i] as usize;
         let pf = forms[form.min(3)];
         let preferred = self.first_face(ch);
-        let resolved = if pf != '\0' {
-            self.resolve_and_ensure(pf, preferred)
-                .or_else(|| self.resolve_and_ensure(ch, preferred))
+        let mut resolved = if pf != '\0' {
+            self.resolve_and_ensure(pf, preferred)?
         } else {
-            self.resolve_and_ensure(ch, preferred)
+            None
         };
+        if resolved.is_none() {
+            resolved = self.resolve_and_ensure(ch, preferred)?;
+        }
         match resolved {
             Some((slot_id, _, _)) => {
                 self.push_item(slot_id, ch, i, i, false, *seq);
@@ -1624,10 +1663,127 @@ mod tests {
         let stats = font.stats();
         assert_eq!(stats.glyphs, 2);
         assert!(stats.evictions >= 1);
-        // Evicted glyphs rasterize again on demand.
+        // Inside the retention window the fresher glyph stays
+        // pinned: reshaping the evicted pair fails with exhaustion
+        // instead of silently substituting the fallback glyph, and
+        // the caller's buffer comes back empty.
+        let mut out = Vec::new();
+        assert_eq!(
+            font.shape_into(&mut out, "ab", Point { x: 0., y: 0. }),
+            Err(Error::InvalidFont)
+        );
+        assert!(out.is_empty());
+        // Once the window passes, the pinned glyph expires and the
+        // evicted glyph rasterizes again on demand.
+        font.measure("").unwrap();
+        font.measure("").unwrap();
         shaped(&mut font, "ab");
         assert!(font.glyph_info('b').is_some());
         assert!(font.stats().glyphs <= 2);
+    }
+
+    #[test]
+    fn pinned_glyphs_block_eviction_until_the_window_passes() {
+        let Some(path) = dejavu() else { return };
+        let budget = FontBudget {
+            atlas_width: 256,
+            atlas_height: 256,
+            max_glyphs: 1,
+            max_idle: 2,
+        };
+        let mut font = DynamicFont::with_budget(&path, 16, Some('?'), budget).unwrap();
+        shaped(&mut font, "A");
+        // A is pinned inside the window: V cannot replace its cell
+        // while earlier geometry may still sample it, and the
+        // failure is exhaustion, never a fallback glyph.
+        let mut out = Vec::new();
+        assert_eq!(
+            font.shape_into(&mut out, "V", Point { x: 0., y: 0. }),
+            Err(Error::InvalidFont)
+        );
+        assert!(out.is_empty());
+        assert!(font.glyph_info('A').is_some());
+        assert!(font.glyph_info('V').is_none());
+        let mut out = Vec::new();
+        assert_eq!(
+            font.shape_into(&mut out, "?A", Point { x: 0., y: 0. }),
+            Err(Error::InvalidFont),
+            "exhaustion must not degrade into ??"
+        );
+        assert!(out.is_empty());
+        // Expire the window with empty measures, then V evicts A.
+        for _ in 0..3 {
+            font.measure("").unwrap();
+        }
+        shaped(&mut font, "V");
+        assert!(font.glyph_info('V').is_some());
+        assert!(font.glyph_info('A').is_none());
+        assert!(font.stats().evictions >= 1);
+    }
+
+    #[test]
+    fn shape_into_clears_reused_output_on_error() {
+        let Some(path) = dejavu() else { return };
+        let mut font = DynamicFont::load(&path, 20, None).unwrap();
+        let mut out = Vec::new();
+        font.shape_into(&mut out, "A", Point { x: 0., y: 0. })
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            font.shape_into(&mut out, "\u{10FFFF}", Point { x: 0., y: 0. }),
+            Err(Error::InvalidFont)
+        );
+        assert!(out.is_empty(), "stale glyphs survive a failed shape");
+    }
+
+    #[test]
+    fn steady_shaping_allocates_nothing_after_warmup() {
+        let Some(mut font) = default_font() else {
+            return;
+        };
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            font.shape_into(&mut out, "banana", Point { x: 0., y: 0. })
+                .unwrap();
+        }
+        let capacities = [
+            out.capacity(),
+            font.scratch.capacity(),
+            font.items.capacity(),
+            font.chars.capacity(),
+            font.clusters.capacity(),
+            font.cluster_of.capacity(),
+            font.forms.capacity(),
+            font.bidi_levels.capacity(),
+            font.bidi_visual.capacity(),
+            font.bidi_class.capacity(),
+            font.visual_clusters.capacity(),
+            font.cache.capacity(),
+            font.kern_cache.capacity(),
+        ];
+        for _ in 0..16 {
+            font.shape_into(&mut out, "banana", Point { x: 0., y: 0. })
+                .unwrap();
+        }
+        assert_eq!(
+            capacities,
+            [
+                out.capacity(),
+                font.scratch.capacity(),
+                font.items.capacity(),
+                font.chars.capacity(),
+                font.clusters.capacity(),
+                font.cluster_of.capacity(),
+                font.forms.capacity(),
+                font.bidi_levels.capacity(),
+                font.bidi_visual.capacity(),
+                font.bidi_class.capacity(),
+                font.visual_clusters.capacity(),
+                font.cache.capacity(),
+                font.kern_cache.capacity(),
+            ],
+            "steady shaping grew a buffer"
+        );
     }
 
     #[test]
@@ -1724,11 +1880,14 @@ mod tests {
     #[test]
     fn allocator_keeps_cells_disjoint_under_churn() {
         let Some(path) = dejavu() else { return };
+        // A zero retention window pins only the call in flight,
+        // which is what an allocator churn exercise wants. Live
+        // geometry contracts are pinned in the eviction tests above.
         let budget = FontBudget {
             atlas_width: 128,
             atlas_height: 128,
             max_glyphs: 6,
-            max_idle: 2,
+            max_idle: 0,
         };
         let mut font = DynamicFont::with_budget(&path, 16, Some('?'), budget).unwrap();
         let texts = [

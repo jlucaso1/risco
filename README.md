@@ -422,7 +422,7 @@ Call `renderer.create_font_texture(&font)` once per renderer. The texture sample
 
 ### Draw shaped text on demand
 
-`DynamicFont::load(path, pixel_size, fallback)` needs no charset. It rasterizes each glyph the first time shaped text uses it into one bounded atlas page, and evicts least recently used glyphs when the page fills or the glyph count reaches the budget ceiling. Glyphs idle longer than the budget TTL draw calls go first. `FontBudget` sets the page size (1 to 4096 texels a side, at most 4096 by 4096), the glyph ceiling (at most 65536) and the TTL. `font.stats()` reports hits, misses and evictions. A line whose working set alone exceeds the page fails with `Error::InvalidFont` and leaves the batch intact, because glyphs emitted by the call in flight are never evicted.
+`DynamicFont::load(path, pixel_size, fallback)` needs no charset. It rasterizes each glyph the first time shaped text uses it into one bounded atlas page, and evicts glyphs older than the budget retention window when the page fills or the glyph count reaches the ceiling. A glyph stays pinned while its idle age is within the window, because geometry already emitted still samples its cell. `FontBudget` sets the page size (1 to 4096 texels a side, at most 4096 by 4096), the glyph ceiling (at most 65536) and the retention window in shape, measure and draw calls. `font.stats()` reports hits, misses and evictions. When every candidate is pinned, the call fails with `Error::InvalidFont` and leaves the batch intact instead of substituting another glyph, so retire geometry within the window or raise the budget.
 
 ```rust,no_run
 use risco::{DynamicFont, FontBudget, Texture, TexturedBatch};
