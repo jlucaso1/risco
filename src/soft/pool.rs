@@ -160,10 +160,8 @@ impl WorkerPool {
             match spawned {
                 Ok(handle) => pool.workers.push(handle),
                 Err(error) => {
-                    // A failed spawn panics. Stop and join the
-                    // workers already running so none of them
-                    // leak parked on a pool nobody owns, then
-                    // propagate the original panic.
+                    // Join workers already spawned so none leak
+                    // parked on an unowned pool, then propagate.
                     pool.shutdown_and_join();
                     std::panic::resume_unwind(error);
                 }
@@ -188,11 +186,9 @@ impl WorkerPool {
         self.threads
     }
 
-    /// Whether workers count as parked on the condition
-    /// variable: no job has completed yet, or the last completed
-    /// job finished more than [`PARKED_AFTER`] ago. The next job
-    /// then pays the futex wake latency on top of its work,
-    /// which is the cost the cold dispatch gates price in.
+    /// Whether workers count as parked: no job completed yet,
+    /// or the last one finished more than [`PARKED_AFTER`] ago.
+    /// Cold dispatch gates price the futex wake behind this.
     pub(crate) fn workers_parked(&self) -> bool {
         let state = self.shared.state.lock().unwrap();
         state
@@ -204,9 +200,8 @@ impl WorkerPool {
     /// worker id; strip zero is the calling thread. Read only
     /// after `run` returns.
     pub(crate) fn mins(&self) -> &[f32] {
-        // SAFETY: Interior mutability storage. Writes happen
-        // only through `result_ptrs` during a job, and reads
-        // happen after the job joins.
+        // SAFETY: Writes happen only through `result_ptrs`
+        // during a job and reads after the join.
         unsafe { &*self.mins.get() }
     }
 
@@ -222,15 +217,11 @@ impl WorkerPool {
     ///
     /// The caller must be the only publisher of jobs on this
     /// pool, must not read the buffers while a job runs, and
-    /// each worker may write only its own index. The dispatch
-    /// in `soft::target` upholds all three: one caller owns the
-    /// pool, strips write disjoint indices, and reads happen
-    /// after `run` returns.
+    /// each worker may write only its own index. Dispatch in
+    /// `soft::target` upholds all three.
     pub(crate) fn result_ptrs(&self) -> (*mut f32, *mut bool) {
-        // SAFETY: The buffers live in `UnsafeCell`, so obtaining
-        // writable pointers from a shared pool reference is the
-        // sanctioned interior-mutability path. The caller-side
-        // contract above is what keeps the writes race-free.
+        // SAFETY: The contract above keeps the writes race-free
+        // through this interior-mutability path.
         unsafe {
             (
                 (*self.mins.get()).as_mut_ptr(),
@@ -253,19 +244,14 @@ impl WorkerPool {
         chunks_per_thread: u32,
         min_chunk: u32,
     ) {
-        // Aim for roughly `chunks_per_thread` chunks per
-        // participant so a dense band settles on whoever frees
-        // up first, without turning small jobs into a stream of
-        // tiny grabs. BatchZ span jobs pass fewer, larger
-        // chunks: their per-chunk entry scans dominate at fine
-        // granularity while their work is uniform enough that
-        // coarse chunks still balance.
+        // Aim for roughly `chunks_per_thread` grabs per
+        // participant so dense bands settle on whoever frees
+        // up first. BatchZ passes coarser chunks because its
+        // per-chunk scans dominate at fine granularity.
         let chunk = ((y1 - y0) / (self.threads as u32 * chunks_per_thread)).clamp(min_chunk, 64);
-        // SAFETY: The previous job joined before this call, and
-        // workers write only their own slot during a job, so
-        // resetting every slot here cannot race. Slots start
-        // neutral so workers accumulate minima over their
-        // chunks with plain min and AND.
+        // SAFETY: The previous job joined and workers write
+        // only their own slot, so resetting cannot race. Slots
+        // start neutral for plain min and AND accumulation.
         unsafe {
             (*self.mins.get()).fill(f32::INFINITY);
             (*self.oks.get()).fill(true);
@@ -273,9 +259,8 @@ impl WorkerPool {
         let generation = {
             let mut state = self.shared.state.lock().unwrap();
             // Zero means no job published yet to a spinning
-            // worker, so the sequence skips it. A worker cannot
-            // lag a full cycle behind: every publish waits for
-            // the previous job's workers to report done first.
+            // worker, so the sequence skips it. No worker can
+            // lag a cycle: publish waits for the previous join.
             let next = state.generation.wrapping_add(1);
             state.generation = if next == 0 { 1 } else { next };
             state.job = Some(Job {
@@ -294,7 +279,6 @@ impl WorkerPool {
             self.shared.work.notify_all();
             generation
         };
-        // This thread grabs chunks while workers grab theirs.
         loop {
             let offset = self.shared.next.fetch_add(chunk as usize, Ordering::AcqRel);
             let Some((top, bottom)) = chunk_range(y0, y1, chunk, offset) else {
@@ -302,11 +286,9 @@ impl WorkerPool {
             };
             run(ctx, top, bottom, 0);
         }
-        // Spin briefly on the done count before parking. The
-        // condvar wait stays for a caller whose spin budget ran
-        // out while a worker held a long tail chunk; it
-        // rechecks the same count under the lock, so a missed
-        // wakeup only costs the spin, never correctness.
+        // Spin on the done count before parking. The condvar
+        // wait rechecks the same count under the lock, so a
+        // missed wakeup only costs the spin, never correctness.
         let _ = spin_until_budget(
             || self.shared.done_count.load(Ordering::Acquire) >= self.threads - 1,
             JOIN_SPIN_BUDGET,
@@ -332,12 +314,9 @@ impl Drop for WorkerPool {
 fn worker_loop(shared: Arc<Shared>, id: usize) {
     let mut seen = 0u64;
     loop {
-        // Spin briefly on the published generation before
-        // parking on the condition variable. A spinning worker
-        // still takes the mutex to copy the job, which keeps
-        // the job payload under its existing publication
-        // contract; the spin only skips the futex sleep and
-        // wake.
+        // Spin on the published generation before parking. The
+        // job payload still copies under the mutex, so the
+        // spin only skips the futex sleep and wake.
         let _ = spin_until_budget(
             || shared.generation.load(Ordering::Acquire) != seen,
             shared.spin_budget,
@@ -362,11 +341,9 @@ fn worker_loop(shared: Arc<Shared>, id: usize) {
             };
             (job.run)(job.ctx, top, bottom, id);
         }
-        // Count completion in the done count. Only the last
-        // worker takes the lock, to notify the caller in case
-        // it parked. The caller cannot publish the next job
-        // before this increment lands because its join waits
-        // for the full count, so no count here can be tardy.
+        // Only the last worker takes the lock, to notify a
+        // parked caller. Publish waits for the full count, so
+        // no increment here can be tardy.
         if shared.done_count.fetch_add(1, Ordering::AcqRel) == job.threads - 2 {
             let _state = shared.state.lock().unwrap();
             shared.done.notify_one();
@@ -422,11 +399,8 @@ mod tests {
         assert!(pool.workers_parked(), "idle pool must read parked");
     }
 
-    // Empty-job dispatch cost: publish, wake, grab exhausted
-    // chunks and join, with no strip work. This is the floor
-    // every real job pays on top of its raster work, and the
-    // number the spin front-end exists to cut. Ignored because
-    // it measures wall time on the current machine.
+    // Empty-job dispatch floor with no strip work. Ignored
+    // because it measures wall time on the current machine.
     #[test]
     #[ignore]
     fn pool_sync_bench() {
