@@ -73,6 +73,12 @@ struct Shared {
     // state stays the authority for the job payload and for
     // the parked completion path.
     mirror: AtomicU64,
+    // Per-worker spin budget for the next job, fixed at pool
+    // creation. Zero when the pool saturates the cores this
+    // process may run on, because spinning workers then only
+    // contend on the mirror cache line and burn package power
+    // while the caller runs serial work between jobs.
+    spin_budget: usize,
 }
 
 /// Spin budget for the lock-free wait front-end, in atomic-load
@@ -80,7 +86,11 @@ struct Shared {
 /// microseconds, so a short spin covers the usual gap; a caller
 /// that presents and then waits for the next frame exhausts the
 /// budget once and parks, which bounds the wasted work to this
-/// many loads per worker per frame.
+/// many loads per worker per frame. A pool whose thread count
+/// reaches the cores available to this process uses a zero
+/// budget instead, fixed once at creation in
+/// `WorkerPool::new`: there the spin only delays the publisher
+/// and the completing workers on the shared mirror word.
 const SPIN_BUDGET: usize = 2000;
 
 /// Spin budget for the caller joining a job, in atomic-load
@@ -109,10 +119,6 @@ const PARKED_AFTER: std::time::Duration = std::time::Duration::from_millis(1);
 /// Generation half of the packed mirror word.
 fn mirror_gen(mirror: u64) -> u64 {
     (mirror >> 32) as u32 as u64
-}
-
-fn spin_until(mut ready: impl FnMut() -> bool) -> bool {
-    spin_until_budget(&mut ready, SPIN_BUDGET)
 }
 
 fn spin_until_budget(mut ready: impl FnMut() -> bool, budget: usize) -> bool {
@@ -154,6 +160,10 @@ impl WorkerPool {
     /// the calling thread. Values above [`MAX_THREADS`] clamp.
     pub(crate) fn new(threads: usize) -> Self {
         let threads = threads.clamp(2, MAX_THREADS);
+        let spin_budget = match std::thread::available_parallelism() {
+            Ok(cores) if threads >= cores.get() => 0,
+            _ => SPIN_BUDGET,
+        };
         let shared = Arc::new(Shared {
             state: Mutex::new(PoolState {
                 generation: 0,
@@ -166,6 +176,7 @@ impl WorkerPool {
             done: Condvar::new(),
             next: AtomicUsize::new(0),
             mirror: AtomicU64::new(0),
+            spin_budget,
         });
         let mut pool = Self {
             shared,
@@ -377,7 +388,10 @@ fn worker_loop(shared: Arc<Shared>, id: usize) {
         // takes the mutex to copy the job, which keeps the job
         // payload under its existing publication contract; the
         // spin only skips the futex sleep and wake.
-        let _ = spin_until(|| mirror_gen(shared.mirror.load(Ordering::Acquire)) != seen);
+        let _ = spin_until_budget(
+            || mirror_gen(shared.mirror.load(Ordering::Acquire)) != seen,
+            shared.spin_budget,
+        );
         let job = {
             let mut state = shared.state.lock().unwrap();
             loop {
