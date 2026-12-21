@@ -35,10 +35,6 @@ fn shade(c: Color, t: f32) -> Color {
     mix(c, [36, 26, 68, 255], t)
 }
 
-fn sun_shade(c: Color, normal: [f32; 2]) -> Color {
-    shade(c, shade_amount(normal))
-}
-
 fn shadow_offset(distance: f32) -> [f32; 2] {
     [-distance * SUN_DIRECTION[0], -distance * SUN_DIRECTION[1]]
 }
@@ -92,7 +88,7 @@ fn frustum(
         face(
             b,
             [ring(p, r, a), ring(p, r, next), c, d],
-            sun_shade(color, [angle.cos(), angle.sin()]),
+            shade(color, shade_amount([angle.cos(), angle.sin()])),
         )?;
         if cap > 0. {
             tri(b, [top, d, c], color)?;
@@ -147,7 +143,7 @@ impl Rings {
     }
 }
 
-fn sky(batch: &mut Batch, [w, h]: [f32; 2], _yaw: f32, pitch: f32) -> DrawResult {
+fn sky(batch: &mut Batch, [w, h]: [f32; 2], pitch: f32) -> DrawResult {
     batch.clear();
     let horizon = (0.5 - pitch.tan()) * h;
     let gradient = |y, color| {
@@ -534,7 +530,7 @@ impl World {
         let cam = &session.camera;
         let key = [w, h, cam.yaw, cam.pitch];
         if self.sky_key != key {
-            sky(&mut self.sky, [w, h], cam.yaw, cam.pitch)?;
+            sky(&mut self.sky, [w, h], cam.pitch)?;
             sky_fx(&mut self.sky_fx, [w, h], cam.yaw, cam.pitch)?;
             self.sky_key = key;
         }

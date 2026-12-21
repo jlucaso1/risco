@@ -193,22 +193,18 @@ impl Game {
     #[allow(dead_code)]
     fn steer(g: &Game, target: [f32; 2]) -> [f32; 2] {
         let mut v = [target[0] - g.pos[0], target[1] - g.pos[1]];
-        for foe in g.foes {
-            let d = dist(g.pos, foe);
-            if d < 3.0 && d > 1e-6 {
-                let away = [(g.pos[0] - foe[0]) / d, (g.pos[1] - foe[1]) / d];
-                v[0] += away[0] * 4.5;
-                v[1] += away[1] * 4.5;
+        let mut flee = |point: [f32; 2], within: f32, weight: f32| {
+            let d = dist(g.pos, point);
+            if d < within && d > 1e-6 {
+                v[0] += (g.pos[0] - point[0]) / d * weight;
+                v[1] += (g.pos[1] - point[1]) / d * weight;
             }
+        };
+        for foe in g.foes {
+            flee(foe, 3.0, 4.5);
         }
         for (rock, radius) in ROCKS {
-            let d = dist(g.pos, rock);
-            let clear = radius + 1.6;
-            if d < clear && d > 1e-6 {
-                let away = [(g.pos[0] - rock[0]) / d, (g.pos[1] - rock[1]) / d];
-                v[0] += away[0] * 3.0;
-                v[1] += away[1] * 3.0;
-            }
+            flee(rock, radius + 1.6, 3.0);
         }
         normalized(v)
     }
