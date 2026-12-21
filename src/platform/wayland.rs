@@ -3277,20 +3277,6 @@ mod tests {
 
     #[cfg(feature = "input")]
     #[test]
-    fn pointer_enter_stores_the_cursor_serial() {
-        let s = State::default();
-        let (pointer, surface) = pointer_and_surface(&s);
-        assert_eq!(s.pointer_serial.get(), 0);
-        let enter = [uint(77), object(surface), fixed(1.), fixed(2.)];
-        // SAFETY: This mirrors wl_pointer.enter at version 1.
-        unsafe { send(&s, pointer, 0, &enter) };
-        assert_eq!(s.pointer_serial.get(), 77);
-        s.cursor_shape.set(super::CursorShape::Text);
-        assert_eq!(s.cursor_shape.get(), super::CursorShape::Text);
-    }
-
-    #[cfg(feature = "input")]
-    #[test]
     fn cursor_shape_wire_values_match_the_protocol() {
         use super::CursorShape;
         assert_eq!(wayland_cursor_shape(CursorShape::Default), Some(1));
@@ -4136,7 +4122,20 @@ mod tests {
 
     #[cfg(feature = "input")]
     #[test]
-    fn keyboard_press_stores_the_drag_serial() {
+    fn enter_and_press_store_their_serials() {
+        // wl_pointer.enter stores the cursor serial.
+        let s = State::default();
+        let (pointer, surface) = pointer_and_surface(&s);
+        assert_eq!(s.pointer_serial.get(), 0);
+        let enter = [uint(77), object(surface), fixed(1.), fixed(2.)];
+        // SAFETY: This mirrors wl_pointer.enter at version 1.
+        unsafe { send(&s, pointer, 0, &enter) };
+        assert_eq!(s.pointer_serial.get(), 77);
+        s.cursor_shape.set(super::CursorShape::Text);
+        assert_eq!(s.cursor_shape.get(), super::CursorShape::Text);
+
+        // wl_keyboard.key press stores the drag serial; a release
+        // does not replace it.
         let s = State::default();
         let keyboard = focused_keyboard(&s);
         assert_eq!(s.drag_serial.get(), 0);
@@ -4149,16 +4148,10 @@ mod tests {
         // SAFETY: This mirrors wl_keyboard.key release.
         unsafe { send(&s, keyboard, 3, &release) };
         assert_eq!(s.drag_serial.get(), 55, "releases do not replace it");
-    }
 
-    #[cfg(feature = "input")]
-    #[test]
-    fn pointer_press_stores_the_drag_serial() {
+        // wl_pointer.button press stores the drag serial the same way.
         let s = State::default();
-        let surface = fake(&s, 16);
-        let pointer = fake(&s, 8);
-        s.surface.set(surface);
-        s.pointer.set(pointer);
+        let (pointer, _surface) = pointer_and_surface(&s);
         s.input.borrow_mut().set_pointer_focused(true);
         assert_eq!(s.drag_serial.get(), 0);
         let press = [uint(77), uint(0), uint(0x110), uint(1)];
