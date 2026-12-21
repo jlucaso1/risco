@@ -6027,6 +6027,48 @@ mod tests {
         }
     }
 
+    /// Identical wide sloped pair across the 512-pixel segment
+    /// resync bound. The second triangle must lose everywhere,
+    /// including lanes past the bound where segmented stepping
+    /// restarts, and the SIMD frame stays within one step of
+    /// scalar. Stepped segment accumulators once risked
+    /// rounding a candidate past the stored depth there.
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_world_segment_tie_holds_across_the_resync_bound() {
+        let z = 0.0531f32;
+        let points = [
+            Vertex::new([-3., -2., 4. - z], [255, 0, 0, 255]),
+            Vertex::new([3., -2., -2. + z], [255, 0, 0, 255]),
+            Vertex::new([0., 2.5, -2. - z], [255, 0, 0, 255]),
+        ];
+        let mut batch = Batch::default();
+        batch.triangle(points).unwrap();
+        batch
+            .triangle(points.map(|v| Vertex::new(v.position, [0, 255, 0, 255])))
+            .unwrap();
+        let scene = Composition {
+            clear: [0, 0, 255, 255],
+            camera: Camera::default(),
+            layers: [Layer::World(&batch)],
+        };
+        let want = soft_world_pixels(&scene, 1024, 260, None, true);
+        for lanes in [4u8, 8, 16] {
+            let got = soft_world_pixels(&scene, 1024, 260, Some(lanes), false);
+            let green = got
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| **p == [0, 255, 0, 255])
+                .count();
+            assert_eq!(
+                green, 0,
+                "second triangle won past the bound, lanes {lanes}"
+            );
+            assert_within_one(&got, &want, &format!("segment tie lanes {lanes}"));
+        }
+    }
+
     /// Wide triangles take the covered-span reject proof and the
     /// depth-first kernel blocks. A fully occluded wide quad
     /// stays invisible, an identical wide sloped partner still
