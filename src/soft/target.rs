@@ -5553,34 +5553,28 @@ mod tests {
     }
 
     #[test]
-    fn retention_admission_pins_the_ceiling_flat() {
-        let entry = size_of::<Option<crate::soft::FlatEntry>>();
-        let per_tri = 3 * size_of::<Vertex>() + entry;
-        let under = CACHE_MAX_BYTES / per_tri;
-        let bytes = retention_bytes(3 * under, under, entry, 0);
-        assert_eq!(bytes, Some(under * per_tri));
-        assert!(retention_fits(bytes));
-        let over = under + 1;
-        let bytes = retention_bytes(3 * over, over, entry, 0);
-        assert_eq!(bytes, Some(over * per_tri));
-        assert!(!retention_fits(bytes));
-    }
-
-    #[test]
-    fn retention_admission_pins_the_ceiling_world_with_bands() {
-        let entry = size_of::<Option<crate::soft::WorldEntry>>();
-        let per_tri = 3 * size_of::<Vertex>() + entry + size_of::<u32>();
-        let under = CACHE_MAX_BYTES / per_tri;
-        let bytes = retention_bytes(3 * under, under, entry, under);
-        assert_eq!(bytes, Some(under * per_tri));
-        assert!(retention_fits(bytes));
-        let over = under + 1;
-        assert!(!retention_fits(retention_bytes(
-            3 * over,
-            over,
-            entry,
-            over
-        )));
+    fn retention_admission_pins_the_ceiling_flat_and_world() {
+        let flat_entry = size_of::<Option<crate::soft::FlatEntry>>();
+        let world_entry = size_of::<Option<crate::soft::WorldEntry>>();
+        let cases = [
+            (flat_entry, 3 * size_of::<Vertex>() + flat_entry, false),
+            (
+                world_entry,
+                3 * size_of::<Vertex>() + world_entry + size_of::<u32>(),
+                true,
+            ),
+        ];
+        for (entry, per_tri, with_bands) in cases {
+            let bands = |n: usize| if with_bands { n } else { 0 };
+            let under = CACHE_MAX_BYTES / per_tri;
+            let bytes = retention_bytes(3 * under, under, entry, bands(under));
+            assert_eq!(bytes, Some(under * per_tri), "entry={entry}");
+            assert!(retention_fits(bytes), "entry={entry}");
+            let over = under + 1;
+            let bytes = retention_bytes(3 * over, over, entry, bands(over));
+            assert_eq!(bytes, Some(over * per_tri), "entry={entry}");
+            assert!(!retention_fits(bytes), "entry={entry}");
+        }
     }
 
     #[test]

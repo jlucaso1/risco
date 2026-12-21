@@ -3152,6 +3152,28 @@ mod tests {
         offscreen
     }
 
+    // Draws the quad as one paired batch on the first target and
+    // as two separate single triangles on the second, in order.
+    fn paired_and_separate(
+        width: u32,
+        height: u32,
+        clear: Color,
+        quad: [Vertex; 4],
+    ) -> (Offscreen, Offscreen) {
+        let tris = [[quad[0], quad[1], quad[2]], [quad[0], quad[2], quad[3]]];
+        let mut paired = target(width, height, clear);
+        let mut batch = Batch::default();
+        batch.triangles(&tris).unwrap();
+        paired.draw_batch(&batch);
+        let mut generic = target(width, height, clear);
+        for tri in tris {
+            let mut single = Batch::default();
+            single.triangles(&[tri]).unwrap();
+            generic.draw_batch(&single);
+        }
+        (paired, generic)
+    }
+
     fn test_nodes(tri: &[(f32, f32); 3], colors: &[Color; 3]) -> [Node; 3] {
         core::array::from_fn(|i| {
             let (x, y) = tri[i];
@@ -5445,32 +5467,14 @@ mod tests {
         let c = vertex(4.5, 4., right);
         let d = vertex(-1e20, 4., left);
         let clear = [9, 16, 33, 255];
-        let mut paired = target(4, 4, clear);
-        let mut generic = target(4, 4, clear);
-        let mut batch = Batch::default();
-        batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
-        paired.draw_batch(&batch);
-        for tri in [[a, b, c], [a, c, d]] {
-            let mut single = Batch::default();
-            single.triangles(&[tri]).unwrap();
-            generic.draw_batch(&single);
-        }
+        let (paired, generic) = paired_and_separate(4, 4, clear, [a, b, c, d]);
         assert_eq!(generic.pixels(), paired.pixels());
         // Transposed case: the gradient runs along y at the same scale.
         let a = vertex(-1e20, -1e20, left);
         let b = vertex(4., -1e20, left);
         let c = vertex(4., 4.5, right);
         let d = vertex(-1e20, 4.5, right);
-        let mut paired = target(4, 4, clear);
-        let mut generic = target(4, 4, clear);
-        let mut batch = Batch::default();
-        batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
-        paired.draw_batch(&batch);
-        for tri in [[a, b, c], [a, c, d]] {
-            let mut single = Batch::default();
-            single.triangles(&[tri]).unwrap();
-            generic.draw_batch(&single);
-        }
+        let (paired, generic) = paired_and_separate(4, 4, clear, [a, b, c, d]);
         assert_eq!(generic.pixels(), paired.pixels());
     }
 
@@ -5487,16 +5491,7 @@ mod tests {
         let b = vertex(1., 0., black);
         let c = vertex(1., 3., white);
         let d = vertex(0., 3., white);
-        let mut paired = target(1, 3, [0, 0, 0, 0]);
-        let mut generic = target(1, 3, [0, 0, 0, 0]);
-        let mut batch = Batch::default();
-        batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
-        paired.draw_batch(&batch);
-        for tri in [[a, b, c], [a, c, d]] {
-            let mut single = Batch::default();
-            single.triangles(&[tri]).unwrap();
-            generic.draw_batch(&single);
-        }
+        let (paired, generic) = paired_and_separate(1, 3, [0, 0, 0, 0], [a, b, c, d]);
         assert_eq!(paired.pixel(0, 0), Some([42, 42, 42, 255]));
         assert_eq!(generic.pixels(), paired.pixels());
     }
@@ -5513,16 +5508,7 @@ mod tests {
         let b = vertex(3., 0., white);
         let c = vertex(3., 1., white);
         let d = vertex(0., 1., black);
-        let mut paired = target(3, 1, [0, 0, 0, 0]);
-        let mut generic = target(3, 1, [0, 0, 0, 0]);
-        let mut batch = Batch::default();
-        batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
-        paired.draw_batch(&batch);
-        for tri in [[a, b, c], [a, c, d]] {
-            let mut single = Batch::default();
-            single.triangles(&[tri]).unwrap();
-            generic.draw_batch(&single);
-        }
+        let (paired, generic) = paired_and_separate(3, 1, [0, 0, 0, 0], [a, b, c, d]);
         assert_eq!(generic.pixels(), paired.pixels());
     }
 
@@ -5537,16 +5523,7 @@ mod tests {
         let b = vertex(1024., 0., white);
         let c = vertex(1024., 2., white);
         let d = vertex(0., 2., black);
-        let mut paired = target(1024, 2, [0, 0, 0, 0]);
-        let mut generic = target(1024, 2, [0, 0, 0, 0]);
-        let mut batch = Batch::default();
-        batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
-        paired.draw_batch(&batch);
-        for tri in [[a, b, c], [a, c, d]] {
-            let mut single = Batch::default();
-            single.triangles(&[tri]).unwrap();
-            generic.draw_batch(&single);
-        }
+        let (paired, generic) = paired_and_separate(1024, 2, [0, 0, 0, 0], [a, b, c, d]);
         assert_eq!(generic.pixels(), paired.pixels());
     }
 
@@ -7372,11 +7349,20 @@ mod thread_tests {
     }
 
     #[test]
-    fn threaded_flat_matches_single_thread() {
-        let batch = deck_batch();
-        let single = render_flat(1, &batch);
-        for threads in [2usize, 3, 4, 8] {
-            assert_eq!(render_flat(threads, &batch), single, "threads={threads}");
+    fn threaded_flat_and_retained_match_single_thread() {
+        for retained in [false, true] {
+            let mut batch = deck_batch();
+            if retained {
+                batch.retain();
+            }
+            let single = render_flat(1, &batch);
+            for threads in [2usize, 3, 4, 8] {
+                assert_eq!(
+                    render_flat(threads, &batch),
+                    single,
+                    "threads={threads} retained={retained}"
+                );
+            }
         }
     }
 
@@ -7502,16 +7488,6 @@ mod thread_tests {
         }
         assert!(dispatched, "hot pool must dispatch a medium mixed batch");
         assert_eq!(pooled.pixels(), want.as_slice(), "hot dispatched draw");
-    }
-
-    #[test]
-    fn threaded_retained_flat_matches_single_thread() {
-        let mut batch = deck_batch();
-        batch.retain();
-        let single = render_flat(1, &batch);
-        for threads in [2usize, 4] {
-            assert_eq!(render_flat(threads, &batch), single, "threads={threads}");
-        }
     }
 
     #[test]

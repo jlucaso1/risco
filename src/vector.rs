@@ -897,10 +897,7 @@ mod tests {
         assert_rgb(target.pixel(11, 8), [128, 0, 127]);
         let apex = target.pixel(12, 8).unwrap();
         assert!(apex[0] <= 140, "apex blended twice: {apex:?}");
-    }
 
-    #[test]
-    fn near_reversal_join_blends_once() {
         // Direction change of about 157 degrees, past the miter limit.
         let mut batch = Batch::default();
         batch

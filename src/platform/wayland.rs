@@ -3064,6 +3064,24 @@ mod tests {
     }
 
     #[cfg(feature = "input")]
+    fn keyboard_and_surface(s: &State) -> (Ptr, Ptr) {
+        let keyboard = fake(s, 8);
+        let surface = fake(s, 16);
+        s.keyboard.set(keyboard);
+        s.surface.set(surface);
+        (keyboard, surface)
+    }
+
+    #[cfg(feature = "input")]
+    fn pointer_and_surface(s: &State) -> (Ptr, Ptr) {
+        let pointer = fake(s, 8);
+        let surface = fake(s, 16);
+        s.pointer.set(pointer);
+        s.surface.set(surface);
+        (pointer, surface)
+    }
+
+    #[cfg(feature = "input")]
     fn key(s: &State, keyboard: Ptr, code: u32, action: u32) {
         let args = [uint(0), uint(0), uint(code), uint(action)];
         // SAFETY: This mirrors the four uint arguments of wl_keyboard.key.
@@ -3208,10 +3226,7 @@ mod tests {
     fn held_escape_at_focus_never_closes_under_either_policy() {
         for enabled in [true, false] {
             let s = State::default();
-            let keyboard = fake(&s, 8);
-            let surface = fake(&s, 16);
-            s.keyboard.set(keyboard);
-            s.surface.set(surface);
+            let (keyboard, surface) = keyboard_and_surface(&s);
             s.input.borrow_mut().set_close_on_escape(enabled);
             let codes = [1_u32];
             keyboard_enter(&s, keyboard, surface, &codes);
@@ -3288,10 +3303,7 @@ mod tests {
     #[test]
     fn pointer_enter_stores_the_cursor_serial() {
         let s = State::default();
-        let pointer = fake(&s, 8);
-        let surface = fake(&s, 16);
-        s.pointer.set(pointer);
-        s.surface.set(surface);
+        let (pointer, surface) = pointer_and_surface(&s);
         assert_eq!(s.pointer_serial.get(), 0);
         let enter = [uint(77), object(surface), fixed(1.), fixed(2.)];
         // SAFETY: This mirrors wl_pointer.enter at version 1.
@@ -3416,10 +3428,7 @@ mod tests {
     #[test]
     fn keyboard_enter_seeds_held_keys_and_leave_releases_them_first() {
         let s = State::default();
-        let keyboard = fake(&s, 8);
-        let surface = fake(&s, 16);
-        s.keyboard.set(keyboard);
-        s.surface.set(surface);
+        let (keyboard, surface) = keyboard_and_surface(&s);
         let codes = [57_u32, 30];
         keyboard_enter(&s, keyboard, surface, &codes);
         assert!(s.input.borrow().keyboard_focused());
@@ -3458,10 +3467,7 @@ mod tests {
     #[test]
     fn keyboard_reenter_resyncs_the_consumer_visible_held_set() {
         let s = State::default();
-        let keyboard = fake(&s, 8);
-        let surface = fake(&s, 16);
-        s.keyboard.set(keyboard);
-        s.surface.set(surface);
+        let (keyboard, surface) = keyboard_and_surface(&s);
         s.input.borrow_mut().held_keys_mut().seed(&[42, 30]);
         let codes = [30_u32, 57];
         keyboard_enter(&s, keyboard, surface, &codes);
@@ -3485,10 +3491,7 @@ mod tests {
     #[test]
     fn pointer_sequence_coalesces_motion_and_leave_releases_buttons_first() {
         let s = State::default();
-        let pointer = fake(&s, 8);
-        let surface = fake(&s, 16);
-        s.pointer.set(pointer);
-        s.surface.set(surface);
+        let (pointer, surface) = pointer_and_surface(&s);
         let enter = [uint(0), object(surface), fixed(10.5), fixed(20.25)];
         // SAFETY: This mirrors wl_pointer.enter.
         unsafe { send(&s, pointer, 0, &enter) };
@@ -3536,10 +3539,7 @@ mod tests {
     #[test]
     fn pointer_events_outside_focus_or_on_other_surfaces_are_dropped() {
         let s = State::default();
-        let pointer = fake(&s, 8);
-        let surface = fake(&s, 16);
-        s.pointer.set(pointer);
-        s.surface.set(surface);
+        let (pointer, _surface) = pointer_and_surface(&s);
         let motion = [uint(0), fixed(1.), fixed(2.)];
         // SAFETY: This mirrors a wl_pointer.motion before any enter.
         unsafe { send(&s, pointer, 2, &motion) };
@@ -3646,10 +3646,7 @@ mod tests {
     #[test]
     fn keyboard_enter_with_more_held_keys_than_the_set_holds_queues_a_counted_reset() {
         let s = State::default();
-        let keyboard = fake(&s, 8);
-        let surface = fake(&s, 16);
-        s.keyboard.set(keyboard);
-        s.surface.set(surface);
+        let (keyboard, surface) = keyboard_and_surface(&s);
         let codes: Vec<u32> = (0..(INPUT_QUEUE_CAPACITY / 2 + 1) as u32).collect();
         keyboard_enter(&s, keyboard, surface, &codes);
         assert_eq!(queued(&s), [InputEvent::Reset, InputEvent::KeyboardEnter]);
@@ -3867,10 +3864,7 @@ mod tests {
     #[test]
     fn pointer_positions_and_scroll_follow_the_buffer_scale() {
         let s = scaled_state();
-        let pointer = fake(&s, 8);
-        let surface = fake(&s, 16);
-        s.pointer.set(pointer);
-        s.surface.set(surface);
+        let (pointer, surface) = pointer_and_surface(&s);
         assert_eq!(s.preferred_buffer_scale(2), Some(2));
         let enter = [uint(0), object(surface), fixed(10.5), fixed(20.25)];
         // SAFETY: This mirrors wl_pointer.enter.
@@ -3896,10 +3890,7 @@ mod tests {
     #[test]
     fn duplicate_button_releases_drop_and_precision_scroll_stays_fractional() {
         let s = scaled_state();
-        let pointer = fake(&s, 8);
-        let surface = fake(&s, 16);
-        s.pointer.set(pointer);
-        s.surface.set(surface);
+        let (pointer, surface) = pointer_and_surface(&s);
         assert_eq!(s.preferred_buffer_scale(2), Some(2));
         let enter = [uint(0), object(surface), fixed(10.), fixed(10.)];
         // SAFETY: This mirrors wl_pointer.enter.
@@ -3946,10 +3937,7 @@ mod tests {
     #[test]
     fn pointer_mapping_uses_the_viewport_ratio_at_fractional_scale() {
         let s = State::default();
-        let pointer = fake(&s, 8);
-        let surface = fake(&s, 16);
-        s.pointer.set(pointer);
-        s.surface.set(surface);
+        let (pointer, surface) = pointer_and_surface(&s);
         s.set_logical([201, 101]);
         s.fractional_active.set(true);
         assert!(s.preferred_fractional_scale(180));

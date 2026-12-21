@@ -1002,10 +1002,7 @@ mod tests {
         assert_eq!(y, 4.);
         assert_eq!(v[0].color, [1, 2, 3, 4]);
         RotationY::radians(0.).apply(&mut []);
-    }
 
-    #[test]
-    fn degrees_match_radians_for_a_quarter_turn() {
         let mut v = [Vertex::new([1., 4., 2.], [1, 2, 3, 4])];
         RotationY::degrees(90.).apply(&mut v);
         let [x, y, z] = v[0].position;
