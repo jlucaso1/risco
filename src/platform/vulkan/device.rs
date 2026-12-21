@@ -78,10 +78,16 @@ fn vulkan_cstr(bytes: &[u8]) -> &CStr {
 /// Non-generic retry loop behind [`enumerate`]. Returns the raw
 /// allocation, the count the call reported, and the capacity in
 /// elements. Allocation failure is out of memory, as a failed
-/// reservation was before.
+/// reservation was before. The `init` callback default-fills the
+/// fresh allocation before the fill call, because a fill call may
+/// leave parts of each element unwritten, a name tail past its
+/// NUL terminator or padding the driver never touches. Without
+/// it the returned Vec would claim initialized elements over
+/// uninitialized bytes.
 fn enumerate_raw(
     elem_size: usize,
     elem_align: usize,
+    init: &mut dyn FnMut(*mut u8, usize),
     call: &mut dyn FnMut(*mut u32, *mut u8) -> i32,
 ) -> Result<(*mut u8, usize, usize)> {
     for _ in 0..4 {
@@ -103,6 +109,7 @@ fn enumerate_raw(
         if ptr.is_null() {
             return Err(Error::OutOfMemory);
         }
+        init(ptr, count);
         let result = call(&mut n, ptr);
         if result == vk::INCOMPLETE {
             // SAFETY: `ptr` came from `alloc(layout)` above and is
@@ -131,16 +138,30 @@ pub(super) fn enumerate<T: Default + Copy>(
     let (ptr, count, cap) = enumerate_raw(
         core::mem::size_of::<T>(),
         core::mem::align_of::<T>(),
+        &mut |ptr, count| {
+            // SAFETY: `enumerate_raw` allocated `count` elements
+            // with the layout of `T` and hands the pointer over
+            // before any fill call, so writing one default per
+            // element stays inside the allocation.
+            unsafe {
+                for i in 0..count {
+                    (ptr.cast::<T>()).add(i).write(T::default());
+                }
+            }
+        },
         &mut |n, p| call(n, p.cast::<T>()),
     )?;
     if cap == 0 {
         return Ok(Vec::new());
     }
     // SAFETY: `enumerate_raw` allocated `cap` elements with the
-    // layout of `[T; cap]`, the call filled the first `count`, and
-    // every other path freed the allocation. The layout matches
-    // what dropping this Vec computes, element size being a
-    // multiple of the alignment.
+    // layout of `[T; cap]`, the init callback default-filled
+    // every element before the fill call, and the call then
+    // reported `count` of them. Parts a fill leaves unwritten
+    // hold the defaults, so every claimed element is fully
+    // initialized. Every other path freed the allocation. The
+    // layout matches what dropping this Vec computes, element
+    // size being a multiple of the alignment.
     Ok(unsafe { Vec::from_raw_parts(ptr.cast::<T>(), count, cap) })
 }
 
@@ -391,6 +412,79 @@ impl Drop for Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+    struct Pair {
+        bytes: [u8; 16],
+    }
+
+    #[test]
+    fn enumerate_defaults_unwritten_bytes() {
+        // The fill writes only a prefix and its NUL into each
+        // element. Everything past that must read back as the
+        // default, not whatever the allocation happened to hold.
+        let written = enumerate::<Pair>(|n, p| {
+            if p.is_null() {
+                unsafe { *n = 2 };
+                return vk::SUCCESS;
+            }
+            unsafe {
+                *n = 2;
+                for i in 0..2 {
+                    let elem = p.add(i);
+                    (*elem).bytes[0] = 65;
+                    (*elem).bytes[1] = 66;
+                    (*elem).bytes[2] = 0;
+                }
+            }
+            vk::SUCCESS
+        })
+        .unwrap();
+        let mut want = [0u8; 16];
+        want[0] = 65;
+        want[1] = 66;
+        assert_eq!(written, [Pair { bytes: want }, Pair { bytes: want }]);
+        // A fill that writes nothing at all leaves pure defaults.
+        let untouched = enumerate::<Pair>(|n, p| {
+            if p.is_null() {
+                unsafe { *n = 1 };
+            }
+            vk::SUCCESS
+        })
+        .unwrap();
+        assert_eq!(untouched, [Pair::default()]);
+    }
+
+    #[test]
+    fn enumerate_retries_after_incomplete_with_fresh_defaults() {
+        // The first fill scribbles over the allocation and reports
+        // INCOMPLETE. The retry must start from fresh defaults,
+        // not from the scribbled bytes of the abandoned attempt.
+        let attempts = std::cell::Cell::new(0usize);
+        let written = enumerate::<Pair>(|n, p| {
+            if p.is_null() {
+                unsafe { *n = 1 };
+                return vk::SUCCESS;
+            }
+            let attempt = attempts.get();
+            attempts.set(attempt + 1);
+            unsafe {
+                *n = 1;
+                if attempt == 0 {
+                    (*p).bytes = [0xff; 16];
+                    return vk::INCOMPLETE;
+                }
+                (*p).bytes[0] = 67;
+            }
+            vk::SUCCESS
+        })
+        .unwrap();
+        let mut want = [0u8; 16];
+        want[0] = 67;
+        assert_eq!(written, [Pair { bytes: want }]);
+        assert_eq!(attempts.get(), 2);
+    }
 
     #[test]
     fn vulkan_results_map_to_typed_errors() {
