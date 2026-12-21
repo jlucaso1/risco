@@ -1798,24 +1798,6 @@ impl Connection {
         Ok(self.pending())
     }
 
-    /// Present one validated straight RGBA8 frame through a
-    /// top-down DIB section blitted to the window. The section
-    /// lives for this call only. Rows copy with the red and blue
-    /// channels swapped into the DIB byte order.
-    #[cfg(feature = "soft-present")]
-    pub fn present_pixels(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
-        self.present_frame(pixels, width, height, false)
-    }
-
-    /// Present one premultiplied RGBA8 frame. Same DIB blit path
-    /// as [`Connection::present_pixels`]; only the copy into the
-    /// section differs, because the input needs no alpha
-    /// conversion.
-    #[cfg(feature = "soft-present")]
-    pub fn present_premultiplied(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
-        self.present_frame(pixels, width, height, true)
-    }
-
     /// Direct presentation has no Win32 route. The DIB section
     /// blit owns its bytes for one call, so rendering into it
     /// would need the section kept as a borrowed surface across
@@ -1837,8 +1819,13 @@ impl Connection {
     #[cfg(feature = "soft-present")]
     pub(crate) fn cpu_abandon(&self, _token: &super::CpuBufferToken) {}
 
+    /// Present one validated frame through a top-down DIB
+    /// section blitted to the window. The section lives for this
+    /// call only. Rows copy with the red and blue channels
+    /// swapped into the DIB byte order, and `premultiplied`
+    /// selects the input alpha form.
     #[cfg(feature = "soft-present")]
-    fn present_frame(
+    pub(super) fn present_frame(
         &self,
         pixels: &[u8],
         width: u32,
@@ -1920,28 +1907,7 @@ impl Connection {
             GdiFlush();
             let map =
                 core::slice::from_raw_parts_mut(self.dib_bits.get().cast::<u8>(), pixels.len());
-            if premultiplied {
-                super::copy_bgra_from_premultiplied_rgba(map, pixels);
-            } else {
-                for (dst, src) in map
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(pixels.as_chunks::<4>().0)
-                {
-                    if src[3] == 255 {
-                        dst.copy_from_slice(&[src[2], src[1], src[0], 255]);
-                    } else {
-                        let converted = crate::premultiplied_bytes(*src);
-                        dst.copy_from_slice(&[
-                            converted[2],
-                            converted[1],
-                            converted[0],
-                            converted[3],
-                        ]);
-                    }
-                }
-            }
+            super::copy_present_pixels(map, pixels, premultiplied, true);
             let dc = GetDC(self.hwnd);
             if dc.is_null() {
                 return Err(Error::SurfaceCreation);
