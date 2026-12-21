@@ -2662,16 +2662,7 @@ impl Connection {
             }
             let pool = slot.as_mut().expect("pool just created");
             let index = pool.next;
-            // Wait for this buffer release. A sync roundtrip does
-            // not prove it: the compositor may still be reading.
-            // A close racing the wait ends it with Disconnected
-            // instead of blocking the window thread forever.
-            while !self.state.cpu_released[index].get() {
-                self.dispatch()?;
-                if self.state.close.get() {
-                    return Err(Error::Disconnected);
-                }
-            }
+            self.wait_cpu_released(&[index])?;
             // A resize or scale change processed during the wait
             // invalidates this frame size. Skip the attach and
             // let the redraw it raises present at the new size.
@@ -2697,18 +2688,31 @@ impl Connection {
         }
     }
 
-    /// Wait until both retired-pool buffers have released. A
-    /// close racing the wait ends it with Disconnected and
-    /// leaves the retired pool installed for Drop to release.
+    /// Wait until every named buffer half has released,
+    /// dispatching events meanwhile. A sync roundtrip does not
+    /// prove release, since the compositor may still be reading.
+    /// A close racing the wait ends it with Disconnected instead
+    /// of blocking the window thread forever.
     #[cfg(feature = "soft-present")]
-    fn wait_retired_releases(&self) -> DrawResult {
-        while !(self.state.cpu_released[2].get() && self.state.cpu_released[3].get()) {
+    fn wait_cpu_released(&self, slots: &[usize]) -> DrawResult {
+        while slots
+            .iter()
+            .any(|&slot| !self.state.cpu_released[slot].get())
+        {
             self.dispatch()?;
             if self.state.close.get() {
                 return Err(Error::Disconnected);
             }
         }
         Ok(())
+    }
+
+    /// Wait until both retired-pool buffers have released. A
+    /// close racing the wait ends it with Disconnected and
+    /// leaves the retired pool installed for Drop to release.
+    #[cfg(feature = "soft-present")]
+    fn wait_retired_releases(&self) -> DrawResult {
+        self.wait_cpu_released(&[2, 3])
     }
 
     /// Destroy the retired pool when both of its buffers have
