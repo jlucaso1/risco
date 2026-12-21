@@ -640,6 +640,40 @@ The contract has four rules. Use the pointers only on the thread that runs the `
 cargo run --locked --release --features input,wake --example external
 ```
 
+## Embedding in a foreign window and loop
+
+Enable `embed` to lend Risco to a window and event loop the host already owns, such as a game engine editor view, a `winit` application, or a native shell that creates its own surface. The host keeps the window, the loop and every native object. Risco dispatches nothing, blocks on nothing, and destroys nothing the host owns. There is no loop and no thread in this mode. The host asks for frames and Risco presents them, so an idle embedded view rests instead of polling. Whoever does not enable `embed` compiles none of it.
+
+Wrap the window once, in buffer pixels, and keep it alive longer than the renderer. The mirrored fields match the `raw-window-handle` values field for field, so a host built on that crate maps them in one match with `.get()` on each `NonZeroPtr`, and no Risco dependency on the crate is needed.
+
+```rust,ignore
+use risco::{ExternalRenderer, ExternalWindow, Scene};
+
+let window = unsafe { ExternalWindow::wayland(display, surface, [640, 360])? };
+let mut renderer = ExternalRenderer::open(&window)?;
+let mut scene = Scene::default();
+// Per host turn: on configure or resize call renderer.resize(size),
+// on damage call renderer.damage(), then present only when the
+// host loop asks for a frame.
+if renderer.needs_present() {
+    renderer.present(&scene.composition())?;
+}
+drop(renderer);
+drop(window);
+```
+
+On Windows the constructor is `ExternalWindow::win32(hinstance, hwnd, size)`. Both constructors are `unsafe` because raw pointers cannot prove liveness in safe code. Each rejects a null pointer or a nonpositive dimension with `InvalidWindow` and wraps nothing. The contract is that the pointers stay live on the calling thread for the whole borrow, and the surface carries no other Vulkan surface while the renderer lives.
+
+Resizes and damage come from the host. `renderer.resize([w, h])` records buffer pixels and marks damage, and the next present rebuilds the swapchain at the new size. A zero dimension rests the window until its restore resize. Presenting at a zero size returns `InvalidWindow` without ending the session, so a restore resize resumes. `renderer.damage()` marks a repaint with no size change. `needs_present()` is true from construction and after damage or resize, false after a successful present, and false at a zero size. Presenting never focuses, raises or shows the window, so an embedded panel presents without stealing input from the host.
+
+A host that already owns Vulkan can lend its handles instead of letting Risco create instance, device and surface. Bundle them once with `unsafe BorrowedVulkan::new(instance, physical_device, device, queue, queue_family, surface)`, where a null queue is accepted and queue 0 of the family is taken from the device. `ExternalRenderer::open_borrowed(&window, borrowed)` builds Risco swapchain and pipelines on them and destroys none of them. A device without swapchain support, or a queue family that cannot present the surface, returns `NoDevice` and creates nothing. Drop the renderer before destroying any borrowed handle. The surface must be the Vulkan face of the same host window.
+
+[Embed](examples/embed.rs) is a minimal foreign host with its own Wayland loop, made from raw libwayland calls in the example. It presents after the first configure, rests through idle turns with no present, presents on host damage, presents after a host resize, then drops the renderer before the window and exits. The Win32 host in the same file does the same over its own message loop and is compile-checked by Windows CI, which never presents on Vulkan there.
+
+```sh
+cargo run --locked --release --features embed --example embed
+```
+
 ## Pointer and keyboard input
 
 Enable `input` for pointer motion, buttons, scrolling, physical keys and focus events. [Editor](examples/editor.rs) reads `frame.events` on each redraw. The manual loop calls `window.drain_input(&mut events)` until the queue is empty, and can drain remaining events after `Close`.

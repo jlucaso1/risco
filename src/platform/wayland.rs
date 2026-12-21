@@ -1624,6 +1624,8 @@ unsafe extern "C" fn event(
 pub(super) struct Connection {
     pub display: Ptr,
     pub surface: Ptr,
+    #[cfg(feature = "embed")]
+    owned: bool,
     state: State,
     #[cfg(feature = "soft-present")]
     cpu_pool: std::cell::RefCell<Option<CpuPool>>,
@@ -1781,6 +1783,8 @@ impl Connection {
             let mut this = Self {
                 display,
                 surface: null_mut(),
+                #[cfg(feature = "embed")]
+                owned: true,
                 state: State::default(),
                 #[cfg(feature = "soft-present")]
                 cpu_pool: std::cell::RefCell::new(None),
@@ -2896,8 +2900,51 @@ impl Connection {
     }
 }
 
+#[cfg(feature = "embed")]
+impl Connection {
+    /// A non-owning shell over a host display and surface. Only the
+    /// size and damage cells are live state. Nothing here dispatches,
+    /// connects or destroys, and drop releases nothing.
+    pub(super) fn borrowed(display: Ptr, surface: Ptr, size: [i32; 2]) -> Self {
+        let state = State::default();
+        state.set_logical(size);
+        state.dirty.set(true);
+        Self {
+            display,
+            surface,
+            owned: false,
+            state,
+            #[cfg(feature = "soft-present")]
+            cpu_pool: std::cell::RefCell::new(None),
+            #[cfg(feature = "soft-present")]
+            cpu_retired: std::cell::RefCell::new(None),
+        }
+    }
+
+    pub(super) fn set_external_size(&self, size: [i32; 2]) {
+        self.state.set_logical(size);
+        self.state.dirty.set(true);
+    }
+
+    pub(super) fn mark_external_damage(&self) {
+        self.state.dirty.set(true);
+    }
+
+    pub(super) fn external_damaged(&self) -> bool {
+        self.state.dirty.get()
+    }
+
+    pub(super) fn clear_external_damage(&self) {
+        self.state.dirty.set(false);
+    }
+}
+
 impl Drop for Connection {
     fn drop(&mut self) {
+        #[cfg(feature = "embed")]
+        if !self.owned {
+            return;
+        }
         let s = &self.state;
         #[cfg(feature = "soft-present")]
         for slot in [&self.cpu_retired, &self.cpu_pool] {
@@ -3040,6 +3087,8 @@ mod tests {
         Connection {
             display: null_mut(),
             surface: null_mut(),
+            #[cfg(feature = "embed")]
+            owned: true,
             state: State::default(),
             #[cfg(feature = "soft-present")]
             cpu_pool: std::cell::RefCell::new(None),

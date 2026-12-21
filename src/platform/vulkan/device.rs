@@ -183,6 +183,8 @@ pub(super) struct Context {
     pub properties2_enabled: bool,
     #[cfg(target_os = "linux")]
     shared_instance: bool,
+    #[cfg(feature = "embed")]
+    borrowed: bool,
 }
 
 impl Context {
@@ -370,8 +372,71 @@ impl Context {
     }
 }
 
+#[cfg(feature = "embed")]
+impl Context {
+    /// A context over instance, device and surface handles the host
+    /// owns. Validation reads extension and present support and
+    /// queries properties. Drop destroys none of the borrowed
+    /// handles.
+    // The probe example includes this file without a borrower.
+    #[allow(dead_code)]
+    pub(super) fn borrowed(
+        instance: vk::Instance,
+        physical: vk::PhysicalDevice,
+        device: vk::Device,
+        surface: vk::Surface,
+        family: u32,
+        queue: vk::Queue,
+    ) -> Result<Self> {
+        unsafe {
+            let extensions = enumerate(|n, p| {
+                vk::enumerate_device_extension_properties(physical, null(), n, p)
+            })?;
+            if !extensions
+                .iter()
+                .any(|ext| vulkan_cstr(&ext.extension_name) == c"VK_KHR_swapchain")
+            {
+                return Err(crate::Error::NoDevice);
+            }
+            let supported = create(|out| {
+                vk::get_physical_device_surface_support(physical, family, surface, out)
+            })?;
+            if supported == 0 {
+                return Err(crate::Error::NoDevice);
+            }
+            let queue = if vk::VkHandle::is_present(queue) {
+                queue
+            } else {
+                let mut found = vk::Queue::default();
+                vk::get_device_queue(device, family, 0, &mut found);
+                found
+            };
+            if !vk::VkHandle::is_present(queue) {
+                return Err(crate::Error::NoDevice);
+            }
+            let mut ctx = Self {
+                instance,
+                physical,
+                surface,
+                device,
+                family,
+                queue,
+                borrowed: true,
+                ..Self::default()
+            };
+            vk::get_physical_device_properties(physical, &mut ctx.properties);
+            vk::get_physical_device_memory_properties(physical, &mut ctx.memory);
+            Ok(ctx)
+        }
+    }
+}
+
 impl Drop for Context {
     fn drop(&mut self) {
+        #[cfg(feature = "embed")]
+        if self.borrowed {
+            return;
+        }
         unsafe {
             if !self.device.0.is_null() {
                 vk::destroy_device(self.device, null());

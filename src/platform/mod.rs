@@ -1497,6 +1497,286 @@ impl<const N: usize> Renderer<'_, N> {
     }
 }
 
+/// A host window lent to a renderer. The host owns the window,
+/// its event loop and every native object behind it. Risco owns
+/// only the size and damage cells it keeps here, dispatches
+/// nothing, and destroys nothing the host owns. Build one with
+/// the `wayland` constructor on Linux or the `win32` one on
+/// Windows and hand it to [`ExternalRenderer::open`]. The `'a`
+/// borrow ties the
+/// window lifetime to the renderer, so the host objects must
+/// outlive every renderer built on them.
+#[cfg(feature = "embed")]
+pub struct ExternalWindow<'a> {
+    connection: Box<Connection>,
+    _borrow: PhantomData<&'a std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "embed")]
+impl<'a> ExternalWindow<'a> {
+    /// Wrap a host `wl_display` and `wl_surface` pair at a buffer
+    /// size in pixels. A null pointer or a nonpositive dimension
+    /// returns [`crate::Error::InvalidWindow`] and wraps nothing.
+    /// The display and surface must stay live, on this thread, for
+    /// as long as any renderer borrows them, and the surface must
+    /// not be destroyed or committed by another Vulkan surface
+    /// while the renderer lives.
+    ///
+    /// # Safety
+    /// The caller must guarantee both pointers are live Wayland
+    /// objects from one connection, usable on this thread, for the
+    /// whole `'a` borrow. Nothing in Risco dispatches on the
+    /// display or destroys either object.
+    #[cfg(target_os = "linux")]
+    pub unsafe fn wayland(
+        display: *mut c_void,
+        surface: *mut c_void,
+        size: [i32; 2],
+    ) -> DrawResult<Self> {
+        if display.is_null() || surface.is_null() || size[0] <= 0 || size[1] <= 0 {
+            return Err(crate::Error::InvalidWindow);
+        }
+        Ok(Self {
+            connection: Box::new(Connection::borrowed(display, surface, size)),
+            _borrow: PhantomData,
+        })
+    }
+
+    /// Wrap a host `HWND` and its module handle at a client size
+    /// in pixels. A null pointer or a nonpositive dimension
+    /// returns [`crate::Error::InvalidWindow`] and wraps nothing.
+    /// The window must stay live on this thread for as long as any
+    /// renderer borrows it.
+    ///
+    /// # Safety
+    /// The caller must guarantee `hwnd` is a live window on this
+    /// thread and `hinstance` its module handle, for the whole
+    /// `'a` borrow. Nothing in Risco pumps its messages, focuses
+    /// it or destroys it.
+    #[cfg(target_os = "windows")]
+    pub unsafe fn win32(
+        hinstance: *mut c_void,
+        hwnd: *mut c_void,
+        size: [i32; 2],
+    ) -> DrawResult<Self> {
+        if hinstance.is_null() || hwnd.is_null() || size[0] <= 0 || size[1] <= 0 {
+            return Err(crate::Error::InvalidWindow);
+        }
+        Ok(Self {
+            connection: Box::new(Connection::borrowed(hinstance, hwnd, size)),
+            _borrow: PhantomData,
+        })
+    }
+
+    /// Buffer size in pixels the renderer presents at.
+    pub fn size(&self) -> [i32; 2] {
+        self.connection.size()
+    }
+
+    /// Record a host resize or restore in buffer pixels and mark
+    /// the window damaged. A zero dimension is accepted, as for a
+    /// minimized window. The next present rebuilds the swapchain
+    /// at the new size, and presenting at a zero size fails
+    /// without ending the session.
+    pub fn resize(&self, size: [i32; 2]) {
+        self.connection.set_external_size(size);
+    }
+
+    /// Mark the window damaged without a size change. The next
+    /// present repaints the whole composition there.
+    pub fn damage(&self) {
+        self.connection.mark_external_damage();
+    }
+}
+
+/// Vulkan handles a host already owns, lent to a renderer. The
+/// host creates the instance, physical device, logical device
+/// and surface, and keeps owning them. Risco builds its
+/// swapchain and pipelines on them and destroys none of them.
+/// The `'a` borrow ties the handles to the renderer, so the
+/// host must drop the renderer before destroying any of them.
+#[cfg(feature = "embed")]
+#[derive(Clone, Copy, Debug)]
+pub struct BorrowedVulkan<'a> {
+    instance: *mut c_void,
+    physical: *mut c_void,
+    device: *mut c_void,
+    queue: *mut c_void,
+    queue_family: u32,
+    surface: *mut c_void,
+    _borrow: PhantomData<&'a std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "embed")]
+impl<'a> BorrowedVulkan<'a> {
+    /// Bundle host Vulkan handles. A null instance, physical
+    /// device, device or surface returns
+    /// [`crate::Error::InvalidWindow`] and bundles nothing. A null
+    /// `queue` is accepted and queue 0 of `queue_family` is taken
+    /// from the device instead.
+    ///
+    /// # Safety
+    /// The caller must guarantee the handles belong together. The
+    /// device must come from the physical device on the instance,
+    /// the surface must come from that instance, and
+    /// `queue_family` must name a queue of the device that
+    /// supports presenting the surface. All handles must stay
+    /// live, and the device must not be lost or destroyed, for
+    /// the whole `'a` borrow.
+    pub unsafe fn new(
+        instance: *mut c_void,
+        physical: *mut c_void,
+        device: *mut c_void,
+        queue: *mut c_void,
+        queue_family: u32,
+        surface: *mut c_void,
+    ) -> DrawResult<Self> {
+        if instance.is_null() || physical.is_null() || device.is_null() || surface.is_null() {
+            return Err(crate::Error::InvalidWindow);
+        }
+        Ok(Self {
+            instance,
+            physical,
+            device,
+            queue,
+            queue_family,
+            surface,
+            _borrow: PhantomData,
+        })
+    }
+}
+
+/// Whether one host-driven present is due. A zero or negative
+/// dimension never presents, so a minimized host window rests
+/// until its restore resize instead of ending the session.
+#[cfg(feature = "embed")]
+fn embed_should_present(size: [i32; 2], damaged: bool) -> bool {
+    damaged && size[0] > 0 && size[1] > 0
+}
+
+/// A renderer over a host window and host loop. There is no loop
+/// here. The host calls [`present`](Self::present) when its own
+/// loop asks for a frame, and reports resizes and damage through
+/// [`resize`](Self::resize) and [`damage`](Self::damage).
+/// Presenting never focuses, raises or shows the window, so an
+/// embedded panel presents without stealing input from the host.
+/// Dropping it destroys the swapchain and pipelines before the
+/// host window or borrowed handles are released.
+#[cfg(feature = "embed")]
+pub struct ExternalRenderer<'a, const N: usize = 3> {
+    renderer: Renderer<'a, N>,
+    window: &'a ExternalWindow<'a>,
+}
+
+#[cfg(feature = "embed")]
+impl<'a, const N: usize> ExternalRenderer<'a, N> {
+    /// Open a renderer that creates its own Vulkan instance,
+    /// device and surface from the host window. Both handles
+    /// stay host property and outlive this renderer.
+    pub fn open(window: &'a ExternalWindow<'a>) -> DrawResult<Self> {
+        Ok(Self {
+            renderer: Renderer {
+                gpu: Gpu::open(&window.connection)?,
+                failed: false,
+            },
+            window,
+        })
+    }
+
+    /// Open a renderer on borrowed Vulkan handles instead of
+    /// creating instance, device and surface. The borrowed
+    /// surface must be the Vulkan face of the same host window,
+    /// and the host returns to owning every handle when this
+    /// drops. A device without swapchain support or a queue
+    /// family that cannot present the surface returns
+    /// [`crate::Error::NoDevice`] and creates nothing.
+    pub fn open_borrowed(
+        window: &'a ExternalWindow<'a>,
+        vulkan: BorrowedVulkan<'a>,
+    ) -> DrawResult<Self> {
+        Ok(Self {
+            renderer: Renderer {
+                gpu: Gpu::open_borrowed(&window.connection, &vulkan)?,
+                failed: false,
+            },
+            window,
+        })
+    }
+
+    /// Backend name for this session.
+    pub fn name(&self) -> &CStr {
+        self.renderer.name()
+    }
+
+    /// Buffer size in pixels presentations target.
+    pub fn size(&self) -> [i32; 2] {
+        self.window.size()
+    }
+
+    /// Whether the host should ask for a frame now. True from
+    /// construction and after [`damage`](Self::damage) or
+    /// [`resize`](Self::resize), false after a successful
+    /// present, and false at a zero size however damaged.
+    pub fn needs_present(&self) -> bool {
+        embed_should_present(
+            self.window.size(),
+            self.window.connection.external_damaged(),
+        )
+    }
+
+    /// Mark the next frame due without a size change.
+    pub fn damage(&mut self) {
+        self.window.damage();
+    }
+
+    /// Record a host resize in buffer pixels. The next present
+    /// rebuilds the swapchain there. A zero dimension rests the
+    /// renderer until a nonzero resize.
+    pub fn resize(&mut self, size: [i32; 2]) {
+        self.window.resize(size);
+    }
+
+    /// Present one composition now, on this thread. Success
+    /// clears the damage mark. A zero size returns
+    /// [`crate::Error::InvalidWindow`] without presenting and
+    /// keeps the session usable after a restore resize. Any
+    /// other failure ends the session exactly as
+    /// [`Renderer::present`] does.
+    pub fn present(&mut self, frame: &crate::Composition<'_, N>) -> DrawResult {
+        let size = self.window.size();
+        if size[0] <= 0 || size[1] <= 0 {
+            return Err(crate::Error::InvalidWindow);
+        }
+        let result = self.renderer.present(frame);
+        if result.is_ok() {
+            self.window.connection.clear_external_damage();
+        }
+        result
+    }
+
+    /// Upload an image into a GPU texture owned by this renderer.
+    /// The handle follows the same rules as
+    /// [`Renderer::create_texture`].
+    #[cfg(feature = "textures")]
+    pub fn create_texture(&mut self, image: &crate::Image) -> DrawResult<crate::Texture> {
+        self.renderer.create_texture(image)
+    }
+
+    /// Re-upload an image whose revision changed. The rules
+    /// match [`Renderer::update_texture`].
+    #[cfg(feature = "textures")]
+    pub fn update_texture(&mut self, texture: crate::Texture, image: &crate::Image) -> DrawResult {
+        self.renderer.update_texture(texture, image)
+    }
+
+    /// Free a texture slot. The rules match
+    /// [`Renderer::destroy_texture`].
+    #[cfg(feature = "textures")]
+    pub fn destroy_texture(&mut self, texture: crate::Texture) -> DrawResult {
+        self.renderer.destroy_texture(texture)
+    }
+}
+
 /// Open a window with `title` and logical `size`, decorated by
 /// the compositor and resizable. The scoped borrow keeps the
 /// platform dispatch state stable until the GPU drops. This is
@@ -1979,6 +2259,98 @@ mod tests {
         assert_eq!(check_bound_pair([800, 600], [640, 480]), Err(invalid));
         assert_eq!(check_bound_pair([0, 600], [640, 0]), Ok(()));
         assert_eq!(check_bound_pair([-1, 0], [0, 0]), Err(invalid));
+    }
+
+    #[cfg(feature = "embed")]
+    #[test]
+    fn external_window_tracks_host_resize_and_damage_without_a_gpu() {
+        use super::{ExternalWindow, embed_should_present};
+        // The borrowed shell stores the pointers and reads nothing
+        // through them, and its drop releases nothing, so dangling
+        // addresses pin the size and damage state without a display.
+        let dangling = std::ptr::NonNull::<std::ffi::c_void>::dangling().as_ptr();
+        let window = unsafe {
+            #[cfg(target_os = "linux")]
+            {
+                assert!(matches!(
+                    ExternalWindow::wayland(std::ptr::null_mut(), dangling, [640, 360]),
+                    Err(Error::InvalidWindow)
+                ));
+                assert!(matches!(
+                    ExternalWindow::wayland(dangling, dangling, [0, 360]),
+                    Err(Error::InvalidWindow)
+                ));
+                ExternalWindow::wayland(dangling, dangling, [640, 360]).unwrap()
+            }
+            #[cfg(target_os = "windows")]
+            {
+                assert!(matches!(
+                    ExternalWindow::win32(std::ptr::null_mut(), dangling, [640, 360]),
+                    Err(Error::InvalidWindow)
+                ));
+                assert!(matches!(
+                    ExternalWindow::win32(dangling, dangling, [640, -1]),
+                    Err(Error::InvalidWindow)
+                ));
+                ExternalWindow::win32(dangling, dangling, [640, 360]).unwrap()
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            {
+                unreachable!()
+            }
+        };
+        for _ in 0..3 {
+            assert_eq!(window.size(), [640, 360]);
+            assert!(window.connection.external_damaged());
+            window.connection.clear_external_damage();
+            assert!(!window.connection.external_damaged());
+            window.damage();
+            assert!(window.connection.external_damaged());
+            assert!(embed_should_present(window.size(), true));
+        }
+        // Minimized rests, and the restore resize re-arms damage.
+        window.resize([0, 0]);
+        assert_eq!(window.size(), [0, 0]);
+        assert!(!embed_should_present(window.size(), true));
+        assert!(!embed_should_present(window.size(), false));
+        window.resize([320, 240]);
+        assert_eq!(window.size(), [320, 240]);
+        assert!(embed_should_present(window.size(), true));
+        assert!(!embed_should_present(window.size(), false));
+        assert!(!embed_should_present([-1, 240], true));
+        drop(window);
+    }
+
+    #[cfg(feature = "embed")]
+    #[test]
+    fn borrowed_vulkan_rejects_null_required_handles() {
+        use super::BorrowedVulkan;
+        // SAFETY: Null handles are rejected before any handle is
+        // read, and the accepted bundle is never used here.
+        let accepted = unsafe {
+            let null = std::ptr::null_mut();
+            let one = std::ptr::NonNull::<std::ffi::c_void>::dangling().as_ptr();
+            assert!(matches!(
+                BorrowedVulkan::new(null, one, one, one, 0, one),
+                Err(Error::InvalidWindow)
+            ));
+            assert!(matches!(
+                BorrowedVulkan::new(one, null, one, one, 0, one),
+                Err(Error::InvalidWindow)
+            ));
+            assert!(matches!(
+                BorrowedVulkan::new(one, one, null, one, 0, one),
+                Err(Error::InvalidWindow)
+            ));
+            assert!(matches!(
+                BorrowedVulkan::new(one, one, one, one, 0, null),
+                Err(Error::InvalidWindow)
+            ));
+            // A null queue alone is the documented derive case.
+            BorrowedVulkan::new(one, one, one, null, 7, one).unwrap()
+        };
+        assert_eq!(accepted.queue_family, 7);
+        assert!(accepted.queue.is_null());
     }
 
     #[test]

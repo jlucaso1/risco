@@ -30,6 +30,7 @@ vector = []
 mesh3d = []
 soft = []
 soft-present = []
+embed = ["window"]
 
 [[example]]
 name = "prism"
@@ -52,6 +53,11 @@ required-features = ["window", "input"]
 name = "external"
 test = true
 required-features = ["window", "input", "wake"]
+
+[[example]]
+name = "embed"
+test = true
+required-features = ["window", "embed"]
 
 [[example]]
 name = "timeline"

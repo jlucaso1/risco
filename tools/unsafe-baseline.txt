@@ -1,13 +1,13 @@
 # file blocks decls
 src/lib.rs 2 1
 src/offscreen.rs 3 0
-src/platform/mod.rs 1 0
-src/platform/vulkan/device.rs 17 2
+src/platform/mod.rs 3 3
+src/platform/vulkan/device.rs 18 2
 src/platform/vulkan/evidence.rs 4 0
 src/platform/vulkan/frame.rs 31 1
 src/platform/vulkan/frame/scale.rs 3 4
 src/platform/vulkan/memory.rs 5 1
-src/platform/vulkan/mod.rs 10 0
+src/platform/vulkan/mod.rs 12 0
 src/platform/vulkan/pipeline.rs 6 0
 src/platform/vulkan/readback.rs 2 1
 src/platform/vulkan/texture.rs 8 0
