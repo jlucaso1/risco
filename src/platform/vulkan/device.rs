@@ -404,6 +404,18 @@ impl Context {
             if supported == 0 {
                 return Err(crate::Error::NoDevice);
             }
+            let families = enumerate(|n, p| {
+                vk::get_physical_device_queue_family_properties(physical, n, p);
+                vk::SUCCESS
+            })?;
+            let Some(family_props) = families.get(family as usize) else {
+                return Err(crate::Error::NoDevice);
+            };
+            if family_props.queue_flags & vk::QUEUE_GRAPHICS_BIT == 0
+                || family_props.queue_count == 0
+            {
+                return Err(crate::Error::NoDevice);
+            }
             let queue = if vk::VkHandle::is_present(queue) {
                 queue
             } else {

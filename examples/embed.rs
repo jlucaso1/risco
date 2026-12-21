@@ -373,7 +373,7 @@ mod host {
             } else if object == host.top {
                 match opcode {
                     0 => {
-                        let size = [(*args.add(1)).int, (*args.add(2)).int];
+                        let size = [(*args).int, (*args.add(1)).int];
                         if size[0] > 0 && size[1] > 0 && size != host.size {
                             host.size = size;
                             host.size_changed = true;
@@ -708,7 +708,7 @@ mod host {
                 0,
                 CLASS.as_ptr(),
                 wide_title().as_ptr(),
-                0x00cf_1000,
+                0x10cf_0000,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
                 640,

@@ -1620,9 +1620,11 @@ impl<'a> BorrowedVulkan<'a> {
     /// device must come from the physical device on the instance,
     /// the surface must come from that instance, and
     /// `queue_family` must name a queue of the device that
-    /// supports presenting the surface. All handles must stay
-    /// live, and the device must not be lost or destroyed, for
-    /// the whole `'a` borrow.
+    /// supports presenting the surface. The device must have
+    /// `VK_KHR_swapchain` enabled at creation. Enablement cannot
+    /// be queried from the handles, so no check here substitutes
+    /// for it. All handles must stay live, and the device must
+    /// not be lost or destroyed, for the whole `'a` borrow.
     pub unsafe fn new(
         instance: *mut c_void,
         physical: *mut c_void,
@@ -1674,33 +1676,34 @@ impl<'a, const N: usize> ExternalRenderer<'a, N> {
     /// device and surface from the host window. Both handles
     /// stay host property and outlive this renderer.
     pub fn open(window: &'a ExternalWindow<'a>) -> DrawResult<Self> {
-        Ok(Self {
-            renderer: Renderer {
-                gpu: Gpu::open(&window.connection)?,
-                failed: false,
-            },
-            window,
-        })
+        let renderer = Renderer {
+            gpu: Gpu::open(&window.connection)?,
+            failed: false,
+        };
+        // A fresh swapchain holds no frame yet, even when this
+        // window already presented through a dropped renderer.
+        window.connection.mark_external_damage();
+        Ok(Self { renderer, window })
     }
 
     /// Open a renderer on borrowed Vulkan handles instead of
     /// creating instance, device and surface. The borrowed
     /// surface must be the Vulkan face of the same host window,
     /// and the host returns to owning every handle when this
-    /// drops. A device without swapchain support or a queue
-    /// family that cannot present the surface returns
+    /// drops. A device without swapchain support, a queue
+    /// family without graphics support or present support, or a
+    /// family index the physical device does not have returns
     /// [`crate::Error::NoDevice`] and creates nothing.
     pub fn open_borrowed(
         window: &'a ExternalWindow<'a>,
         vulkan: BorrowedVulkan<'a>,
     ) -> DrawResult<Self> {
-        Ok(Self {
-            renderer: Renderer {
-                gpu: Gpu::open_borrowed(&window.connection, &vulkan)?,
-                failed: false,
-            },
-            window,
-        })
+        let renderer = Renderer {
+            gpu: Gpu::open_borrowed(&window.connection, &vulkan)?,
+            failed: false,
+        };
+        window.connection.mark_external_damage();
+        Ok(Self { renderer, window })
     }
 
     /// Backend name for this session.
