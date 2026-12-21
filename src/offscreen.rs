@@ -5489,34 +5489,24 @@ mod tests {
     }
 
     #[test]
-    fn horizontal_gradient_ambiguous_columns_match_the_general_blend() {
+    fn horizontal_gradient_matches_general_blend_at_any_width() {
         // Transposed tie case: pixel (0, 0) sits on an exact
         // half-byte affine value with interpolated alpha just
-        // under 1 in the general path.
+        // under 1 in the general path. The wide case also runs
+        // wider than one 512-column block, so every block must
+        // land at its own destination offset in the copied rows.
         let vertex = |x, y, color| Vertex::new([x, y, 0.], color);
         let black = [0, 0, 0, 255];
         let white = [255, 255, 255, 255];
-        let a = vertex(0., 0., black);
-        let b = vertex(3., 0., white);
-        let c = vertex(3., 1., white);
-        let d = vertex(0., 1., black);
-        let (paired, generic) = paired_and_separate(3, 1, [0, 0, 0, 0], [a, b, c, d]);
-        assert_eq!(generic.pixels(), paired.pixels());
-    }
-
-    #[test]
-    fn wide_horizontal_gradient_copies_each_block_to_its_own_columns() {
-        // Wider than one 512-column block: every block must land
-        // at its own destination offset in the copied rows.
-        let vertex = |x, y, color| Vertex::new([x, y, 0.], color);
-        let black = [0, 0, 0, 255];
-        let white = [255, 255, 255, 255];
-        let a = vertex(0., 0., black);
-        let b = vertex(1024., 0., white);
-        let c = vertex(1024., 2., white);
-        let d = vertex(0., 2., black);
-        let (paired, generic) = paired_and_separate(1024, 2, [0, 0, 0, 0], [a, b, c, d]);
-        assert_eq!(generic.pixels(), paired.pixels());
+        for (width, height) in [(3., 1.), (1024., 2.)] {
+            let a = vertex(0., 0., black);
+            let b = vertex(width, 0., white);
+            let c = vertex(width, height, white);
+            let d = vertex(0., height, black);
+            let (paired, generic) =
+                paired_and_separate(width as u32, height as u32, [0, 0, 0, 0], [a, b, c, d]);
+            assert_eq!(generic.pixels(), paired.pixels(), "width={width}");
+        }
     }
 
     #[test]
