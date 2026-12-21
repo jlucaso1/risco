@@ -2,7 +2,7 @@
 src/lib.rs 2 1
 src/offscreen.rs 3 0
 src/platform/mod.rs 1 0
-src/platform/vulkan/device.rs 11 2
+src/platform/vulkan/device.rs 17 2
 src/platform/vulkan/evidence.rs 4 0
 src/platform/vulkan/frame.rs 31 1
 src/platform/vulkan/frame/scale.rs 3 4
