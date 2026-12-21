@@ -51,6 +51,7 @@ struct PoolState {
     job: Option<Job>,
     workers_done: usize,
     shutdown: bool,
+    last_done: Option<std::time::Instant>,
 }
 
 struct Shared {
@@ -93,6 +94,17 @@ const SPIN_BUDGET: usize = 2000;
 /// serial phases between jobs, while the caller at the join
 /// has no other work to switch to.
 const JOIN_SPIN_BUDGET: usize = 200_000;
+
+/// Idle time after the last completed job past which workers are
+/// treated as parked on the condition variable. The worker spin
+/// budget above covers only tens of microseconds, so one
+/// millisecond of idle puts every worker past its spin with
+/// margin, while jobs that follow each other inside one frame
+/// (microseconds apart) stay on the spinning side. Dispatch
+/// gates read this through [`WorkerPool::workers_parked`]: a
+/// parked pool pays the full futex wake latency on the next job,
+/// which measured above the parallel saving for small scenes.
+const PARKED_AFTER: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// Generation half of the packed mirror word.
 fn mirror_gen(mirror: u64) -> u64 {
@@ -148,6 +160,7 @@ impl WorkerPool {
                 job: None,
                 workers_done: 0,
                 shutdown: false,
+                last_done: None,
             }),
             work: Condvar::new(),
             done: Condvar::new(),
@@ -195,6 +208,18 @@ impl WorkerPool {
     /// Total participants including the caller.
     pub(crate) fn threads(&self) -> usize {
         self.threads
+    }
+
+    /// Whether workers count as parked on the condition
+    /// variable: no job has completed yet, or the last completed
+    /// job finished more than [`PARKED_AFTER`] ago. The next job
+    /// then pays the futex wake latency on top of its work,
+    /// which is the cost the cold dispatch gates price in.
+    pub(crate) fn workers_parked(&self) -> bool {
+        let state = self.shared.state.lock().unwrap();
+        state
+            .last_done
+            .is_none_or(|done| done.elapsed() > PARKED_AFTER)
     }
 
     /// Per-strip depth minima written by the last job. Index by
@@ -334,6 +359,7 @@ impl WorkerPool {
         }
         debug_assert_eq!(state.job.map(|job| job.generation), Some(generation));
         state.job = None;
+        state.last_done = Some(std::time::Instant::now());
     }
 }
 
@@ -409,7 +435,7 @@ fn worker_loop(shared: Arc<Shared>, id: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{WorkerPool, chunk_range};
+    use super::{PARKED_AFTER, WorkerPool, chunk_range};
 
     #[test]
     fn chunks_partition_the_range() {
@@ -432,6 +458,27 @@ mod tests {
                 assert!(covered.iter().all(|&c| c), "gap len={len} chunk={chunk}");
             }
         }
+    }
+
+    #[test]
+    fn workers_parked_tracks_job_completion_and_idle() {
+        fn noop(_ctx: *mut core::ffi::c_void, _top: u32, _bottom: u32, _id: usize) {}
+        let pool = WorkerPool::new(2);
+        assert!(pool.workers_parked(), "fresh pool starts parked");
+        // Right after a completed job the workers still spin.
+        // Retry so a preemption past the idle threshold cannot
+        // flake the hot check.
+        let mut hot = false;
+        for _ in 0..10 {
+            pool.run(core::ptr::null_mut(), noop, 0, 64, 8, 8);
+            if !pool.workers_parked() {
+                hot = true;
+                break;
+            }
+        }
+        assert!(hot, "pool must read hot right after a job");
+        std::thread::sleep(PARKED_AFTER + std::time::Duration::from_millis(2));
+        assert!(pool.workers_parked(), "idle pool must read parked");
     }
 
     // Empty-job dispatch cost: publish, wake, grab exhausted

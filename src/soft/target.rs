@@ -144,6 +144,20 @@ pub(crate) const FLAT_DISPATCH_MIN_WORK: u64 = 600_000;
 #[cfg(feature = "std")]
 pub(crate) const FLAT_DISPATCH_MIXED_MIN_WORK: u64 = 150_000;
 
+/// Mixed-batch dispatch floor while the pool workers are parked
+/// past their spin budget. A cold publish then pays the full
+/// futex wake latency before any strip work starts, and that
+/// latency measured larger than the parallel saving below this
+/// floor: at eight threads with 16.7 ms between frames, a
+/// single-triangle deck at 300,000 estimated work drew slower
+/// dispatched (0.247 ms) than serial (0.205 ms), while at
+/// 416,000 the dispatch won (0.277 ms against 0.350 ms). The
+/// floor sits at the top of that crossover bracket. Jobs that
+/// follow a recent job keep the hot floor above, where the
+/// wake is already paid.
+#[cfg(feature = "std")]
+pub(crate) const FLAT_DISPATCH_MIXED_COLD_MIN_WORK: u64 = 400_000;
+
 /// Minimum world triangles before an indexed draw dispatches to
 /// the pool, on the same wake-cost argument. Indexed setup runs
 /// per triangle through the composed instance matrix, so the
@@ -1778,8 +1792,22 @@ impl Target<'_> {
         // serial span walk, while rect-only batches would pay
         // more in per-strip rescans than the split saves.
         let est = flat_work_estimate(batch, FLAT_DISPATCH_MIN_WORK);
+        // A parked pool pays the wake latency on this job, so a
+        // mixed batch under the cold floor draws inline on the
+        // calling thread instead of waking workers it would not
+        // repay. A pool that just finished a job still has its
+        // workers spinning, and the hot floor applies.
+        let mixed_min = if self
+            .pool
+            .expect("dispatch requires a pool")
+            .workers_parked()
+        {
+            FLAT_DISPATCH_MIXED_COLD_MIN_WORK
+        } else {
+            FLAT_DISPATCH_MIXED_MIN_WORK
+        };
         if est < FLAT_DISPATCH_MIN_WORK
-            && (est < FLAT_DISPATCH_MIXED_MIN_WORK
+            && (est < mixed_min
                 || flat_samples_all_rect_pairs::<IGNORE_Z>(batch, self.width, self.height))
         {
             return false;

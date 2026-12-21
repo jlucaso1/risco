@@ -7444,6 +7444,64 @@ mod thread_tests {
         assert_eq!(render(8), render(1));
     }
 
+    // A medium mixed batch (estimated work between the hot and
+    // cold dispatch floors) stays serial while the pool is
+    // parked and dispatches right after a completed job, with
+    // identical pixels either way.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    #[test]
+    fn cold_pool_keeps_medium_mixed_flat_serial_until_hot() {
+        let singles = |count: usize| {
+            let mut batch = Batch::default();
+            for i in 0..count {
+                let x = ((i % 20) * 40) as f32;
+                let y = ((i / 20) * 40) as f32;
+                batch
+                    .triangle([
+                        Vertex::new([x, y, 0.], [255, 0, 0, 255]),
+                        Vertex::new([x + 40., y, 0.], [0, 255, 0, 255]),
+                        Vertex::new([x, y + 40., 0.], [0, 0, 255, 255]),
+                    ])
+                    .unwrap();
+            }
+            batch
+        };
+        // 130 isolated triangles: 208,000 estimated work, past
+        // the hot mixed floor and under the cold one.
+        let medium = singles(130);
+        let clear: Color = [9, 16, 33, 255];
+        let mut serial = Offscreen::new(800, 520).unwrap();
+        serial.clear(clear);
+        serial.draw_batch(&medium);
+        let want = serial.pixels().to_vec();
+
+        let mut pooled = Offscreen::with_threads(800, 520, 8).unwrap();
+        assert!(
+            !pooled.target().dispatch_batch_z::<false>(&medium),
+            "parked pool must not dispatch a medium mixed batch"
+        );
+        pooled.clear(clear);
+        pooled.draw_batch(&medium);
+        assert_eq!(pooled.pixels(), want.as_slice(), "cold serial draw");
+        // A dispatching draw heats the pool; the medium batch
+        // then dispatches under the hot floor. Retry a bounded
+        // number of times so a preemption across the idle
+        // threshold cannot flake the check.
+        let big = singles(400);
+        let mut dispatched = false;
+        for _ in 0..10 {
+            pooled.clear(clear);
+            pooled.draw_batch(&big);
+            pooled.clear(clear);
+            if pooled.target().dispatch_batch_z::<false>(&medium) {
+                dispatched = true;
+                break;
+            }
+        }
+        assert!(dispatched, "hot pool must dispatch a medium mixed batch");
+        assert_eq!(pooled.pixels(), want.as_slice(), "hot dispatched draw");
+    }
+
     #[test]
     fn threaded_retained_flat_matches_single_thread() {
         let mut batch = deck_batch();
