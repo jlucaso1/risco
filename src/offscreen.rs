@@ -521,22 +521,16 @@ impl Offscreen {
 /// pixel write.
 #[cfg(feature = "soft")]
 fn composition_needs_depth<const N: usize>(scene: &Composition<'_, N>) -> bool {
-    for layer in &scene.layers {
-        match layer {
-            Layer::Flat(_) | Layer::Backdrop(_) | Layer::Empty => {}
-            Layer::World(batch) if !batch.vertices().is_empty() => return true,
-            #[cfg(feature = "mesh3d")]
-            Layer::WorldView(batch, _) if !batch.vertices().is_empty() => return true,
-            #[cfg(feature = "mesh3d")]
-            Layer::IndexedWorld(mesh, instances, _)
-                if !instances.is_empty() && !mesh.indices().is_empty() =>
-            {
-                return true;
-            }
-            _ => {}
+    scene.layers.iter().any(|layer| match layer {
+        Layer::Flat(_) | Layer::Backdrop(_) | Layer::Empty => false,
+        #[cfg(feature = "mesh3d")]
+        Layer::IndexedWorld(mesh, instances, _) => {
+            !instances.is_empty() && !mesh.indices().is_empty()
         }
-    }
-    false
+        _ => (*layer)
+            .batch()
+            .is_some_and(|batch| !batch.vertices().is_empty()),
+    })
 }
 
 /// Whether any layer of this composition will dispatch to the

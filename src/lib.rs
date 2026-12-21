@@ -886,7 +886,7 @@ pub enum Layer<'a> {
     IndexedWorld(&'a Mesh, &'a [Transform3D], Option<&'a Transform3D>),
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+#[cfg(any(feature = "window", feature = "soft"))]
 impl<'a> Layer<'a> {
     fn batch(self) -> Option<&'a Batch> {
         match self {
@@ -902,7 +902,10 @@ impl<'a> Layer<'a> {
             Self::IndexedWorld(_, _, _) => None,
         }
     }
+}
 
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+impl<'a> Layer<'a> {
     #[cfg(feature = "textures")]
     fn textured(self) -> Option<&'a TexturedBatch> {
         match self {

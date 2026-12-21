@@ -196,12 +196,7 @@ fn opaque(vertices: &[Vertex]) -> bool {
 /// verdict can never outlive the contents it describes. Anything
 /// without a stamp rescans, one byte per vertex.
 fn layer_opaque(layer: &Layer<'_>, cache: &mut Option<(NonZeroUsize, u32, u32, bool)>) -> bool {
-    let batch = match layer {
-        Layer::Flat(batch) | Layer::Backdrop(batch) | Layer::World(batch) => Some(batch),
-        #[cfg(feature = "mesh3d")]
-        Layer::WorldView(batch, _) => Some(batch),
-        _ => None,
-    };
+    let batch = (*layer).batch();
     if let Some(batch) = batch {
         if batch.vertices().is_empty() {
             *cache = None;
