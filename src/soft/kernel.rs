@@ -352,47 +352,42 @@ pub(crate) fn flat_row_opaque<const L: usize>(
     let tail = tail_keep < L as u32;
     debug_assert_eq!(dst.len(), (full_blocks + usize::from(tail)) * L * 4);
     let full = full_blocks;
-    if cfg!(target_endian = "little") {
-        // SAFETY: `full` counts whole blocks before the optional
-        // tail block, all inside `dst`, and the pointer advances
-        // by one block per write. Writes are unaligned, matching
-        // `store_packed`.
-        let mut ptr = dst.as_mut_ptr();
-        for _ in 0..full {
-            // SAFETY: per the loop invariant above, `ptr` holds
-            // `L` writable pixels.
+    // SAFETY: `full` counts whole blocks before the optional
+    // tail block, all inside `dst`, and the pointer advances by
+    // one block per write. Writes are unaligned, matching
+    // `store_packed`.
+    let mut ptr = dst.as_mut_ptr();
+    for _ in 0..full {
+        // SAFETY: per the loop invariant above, `ptr` holds `L`
+        // writable pixels.
+        let chunk = unsafe { core::slice::from_raw_parts_mut(ptr, L * 4) };
+        if cfg!(target_endian = "little") {
+            // SAFETY: same block contract as above; the chunk
+            // holds `L` writable pixels and the write is
+            // unaligned.
             unsafe {
-                ptr.cast::<Simd<u32, L>>()
+                chunk
+                    .as_mut_ptr()
+                    .cast::<Simd<u32, L>>()
                     .write_unaligned(pack_opaque::<L>(cur))
             };
-            ptr = unsafe { ptr.add(L * 4) };
-            cur[0] += step_v[0];
-            cur[1] += step_v[1];
-            cur[2] += step_v[2];
-        }
-        if tail {
-            // SAFETY: `ptr` now addresses the final block inside
-            // `dst`, which holds `L` readable and writable pixels.
-            let tail_dst = unsafe { core::slice::from_raw_parts_mut(ptr, L * 4) };
-            let packed = pack_opaque::<L>(cur);
-            let keep = lanes.simd_lt(Simd::splat(tail_keep as i32));
-            store_packed(tail_dst, keep.select(packed, load_packed(tail_dst)));
-        }
-    } else {
-        let mut chunks = dst.chunks_exact_mut(L * 4);
-        for _ in 0..full {
-            let chunk = chunks.next().expect("full blocks counted from dst length");
+        } else {
             store_packed(chunk, pack_opaque::<L>(cur));
-            cur[0] += step_v[0];
-            cur[1] += step_v[1];
-            cur[2] += step_v[2];
         }
-        if tail {
-            let chunk = chunks.next().expect("full blocks counted from dst length");
-            let packed = pack_opaque::<L>(cur);
-            let keep = lanes.simd_lt(Simd::splat(tail_keep as i32));
-            store_packed(chunk, keep.select(packed, load_packed(chunk)));
-        }
+        // SAFETY: the advance stays inside `dst` by the loop
+        // invariant above.
+        ptr = unsafe { ptr.add(L * 4) };
+        cur[0] += step_v[0];
+        cur[1] += step_v[1];
+        cur[2] += step_v[2];
+    }
+    if tail {
+        // SAFETY: `ptr` now addresses the final block inside
+        // `dst`, which holds `L` readable and writable pixels.
+        let chunk = unsafe { core::slice::from_raw_parts_mut(ptr, L * 4) };
+        let packed = pack_opaque::<L>(cur);
+        let keep = lanes.simd_lt(Simd::splat(tail_keep as i32));
+        store_packed(chunk, keep.select(packed, load_packed(chunk)));
     }
 }
 
