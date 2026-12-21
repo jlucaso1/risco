@@ -1481,7 +1481,7 @@ impl<const N: usize> Renderer<'_, N> {
     /// many evictions, the whole page uploads instead. The texture
     /// must come from `create_dynamic_font_texture` for a font with
     /// the same page size, or the call fails with
-    /// [`Error::InvalidTexture`] or [`Error::InvalidFont`].
+    /// `Error::InvalidTexture` or `Error::InvalidFont`.
     #[cfg(all(feature = "textures", feature = "vector-font"))]
     pub fn update_dynamic_font_texture(
         &mut self,
