@@ -70,10 +70,10 @@ pub(crate) enum Build<T> {
 }
 
 /// Shared ordered geometry for both plan constructors: winding
-/// normalization, sliver guard, bounds and edge steps. The edge
-/// steps and top-left flags are recomputed from `xs` and `ys` by
-/// the accessors that need them, so only the x steps the flat
-/// constructor folds into its fixed-point steps ride along here.
+/// normalization, sliver guard, bounds and edge steps. The flat
+/// plan stores its edge steps because the rasterizer asks for
+/// them every row. Top-left flags are recomputed from `xs` and
+/// `ys` by the accessors that need them.
 struct PlanGeometry {
     xs: [f64; 3],
     ys: [f64; 3],
@@ -85,6 +85,7 @@ struct PlanGeometry {
     y_start: u32,
     y_end: u32,
     step_w_x: [f64; 3],
+    inv_step_w_x: [f64; 3],
     guard_eps: f64,
 }
 
@@ -123,6 +124,7 @@ fn plan_geometry(xs_in: [f64; 3], ys_in: [f64; 3], width: u32, height: u32) -> B
         return Build::Skip;
     }
     let step_w_x = [-(ys[2] - ys[1]), -(ys[0] - ys[2]), -(ys[1] - ys[0])];
+    let inv_step_w_x = step_w_x.map(|step| if step == 0. { 0. } else { 1. / step });
     Build::Plan(PlanGeometry {
         xs,
         ys,
@@ -134,6 +136,7 @@ fn plan_geometry(xs_in: [f64; 3], ys_in: [f64; 3], width: u32, height: u32) -> B
         y_start,
         y_end,
         step_w_x,
+        inv_step_w_x,
         guard_eps: span_prod * (1. / 1_099_511_627_776.),
     })
 }
@@ -141,10 +144,11 @@ fn plan_geometry(xs_in: [f64; 3], ys_in: [f64; 3], width: u32, height: u32) -> B
 /// One flat triangle as a slim plan. Fields stay private and the
 /// only constructor is [`SlimTri::try_new`], so every value of this
 /// type has passed the guards the affine kernel relies on. Area,
-/// top-left flags, edge steps and the shared alpha are derived
-/// from the stored ordinates and colors by the accessors, bit for
-/// bit, so the plan carries only what derivation cannot recover:
-/// the fixed-point steps and the span guard.
+/// top-left flags and the shared alpha are derived from the
+/// stored ordinates and colors by the accessors, bit for bit, so
+/// the plan carries only what derivation cannot recover cheaply:
+/// the edge steps the rasterizer asks for every row, the
+/// fixed-point steps and the span guard.
 #[derive(Clone, Copy)]
 pub(crate) struct SlimTri {
     xs: [f64; 3],
@@ -155,6 +159,8 @@ pub(crate) struct SlimTri {
     x_end: u32,
     y_start: u32,
     y_end: u32,
+    step_w_x: [f64; 3],
+    inv_step_w_x: [f64; 3],
     step_q: [i32; 4],
     alpha_step_q: i32,
     step_q_y: [i32; 4],
@@ -225,6 +231,7 @@ impl SlimTri {
             return Build::Ineligible;
         }
         let step_w_x = [-(ys[2] - ys[1]), -(ys[0] - ys[2]), -(ys[1] - ys[0])];
+        let inv_step_w_x = step_w_x.map(|step| if step == 0. { 0. } else { 1. / step });
         let geom = PlanGeometry {
             xs,
             ys,
@@ -236,6 +243,7 @@ impl SlimTri {
             y_start,
             y_end,
             step_w_x,
+            inv_step_w_x,
             guard_eps: span_prod * (1. / 1_099_511_627_776.),
         };
         Self::from_geometry(geom, colors)
@@ -253,6 +261,7 @@ impl SlimTri {
             y_start,
             y_end,
             step_w_x,
+            inv_step_w_x,
             guard_eps,
         } = geom;
         let colors = [
@@ -367,6 +376,8 @@ impl SlimTri {
             x_end,
             y_start,
             y_end,
+            step_w_x,
+            inv_step_w_x,
             step_q,
             alpha_step_q: alpha_step as i32,
             step_q_y,
@@ -424,13 +435,11 @@ impl SlimTri {
     }
 
     pub(crate) fn step_w_x(&self) -> [f64; 3] {
-        let ys = self.ys;
-        [-(ys[2] - ys[1]), -(ys[0] - ys[2]), -(ys[1] - ys[0])]
+        self.step_w_x
     }
 
     pub(crate) fn inv_step_w_x(&self) -> [f64; 3] {
-        self.step_w_x()
-            .map(|step| if step == 0. { 0. } else { 1. / step })
+        self.inv_step_w_x
     }
 
     pub(crate) fn step_q(&self) -> [i32; 4] {
@@ -1008,7 +1017,7 @@ mod tests {
     fn world_plan_keeps_the_byte_color_size() {
         assert_eq!(core::mem::size_of::<SlimWorldTri>(), 184);
         assert_eq!(core::mem::size_of::<Option<crate::soft::WorldEntry>>(), 200);
-        assert_eq!(core::mem::size_of::<SlimTri>(), 168);
-        assert_eq!(core::mem::size_of::<Option<crate::soft::FlatEntry>>(), 168);
+        assert_eq!(core::mem::size_of::<SlimTri>(), 216);
+        assert_eq!(core::mem::size_of::<Option<crate::soft::FlatEntry>>(), 216);
     }
 }
