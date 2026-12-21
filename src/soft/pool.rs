@@ -1,20 +1,14 @@
 //! Persistent worker pool for strip-parallel rasterization.
 //!
-//! Workers are spawned once when the pool is created and park on
-//! a condition variable between jobs. A job is a strip runner
-//! function plus an opaque context pointer owned by the caller.
-//! The caller guarantees the context outlives the job: `run`
-//! returns only after every worker finished its chunks, and the
-//! calling thread grabs chunks itself while the spawned workers
-//! grab theirs. Chunks are disjoint row ranges from
-//! [`chunk_range`] handed out by an atomic counter, so workers
-//! write disjoint pixels and depths by construction and dense
-//! row bands cannot strand one worker with the whole horizon.
-//!
-//! No allocation happens per job after creation. The strip
-//! computation is arithmetic on the job bounds, and the result
-//! buffers (per-worker depth minima and guard flags) are reused
-//! across jobs.
+//! Workers spawn once at creation and park on a condition
+//! variable between jobs. A job is a runner function plus a
+//! caller-owned context pointer. `run` returns only after
+//! every worker finished, so the context outlives the job.
+//! Workers and the caller grab disjoint row chunks from an
+//! atomic counter. Dense row bands cannot strand one worker
+//! with the whole horizon, and no job allocates after creation
+//! because chunks are arithmetic on the job bounds and the
+//! result buffers are reused.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -62,53 +56,39 @@ struct Shared {
     // the mutex to copy the job. The mutex state stays the
     // authority for the job payload and the parked paths.
     generation: AtomicU64,
-    // Finished-worker count for the current generation. Each
-    // worker adds one on completion and the caller spins on it
-    // at the join before parking on the done condvar. Reset at
-    // publish, which can only happen after the previous join
-    // proved every increment landed.
+    // Finished-worker count for the current generation, spun on
+    // by the caller at the join. Reset at publish only, and the
+    // previous join proved every increment of the old count.
     done_count: AtomicUsize,
-    // Per-worker spin budget for the next job, fixed at pool
-    // creation. Zero when the pool saturates the cores this
-    // process may run on, because spinning workers then only
-    // contend on the generation cache line and burn package
-    // power while the caller runs serial work between jobs.
+    // Spin budget per worker fixed at creation. Zero when the
+    // pool saturates the available cores, since spinning then
+    // only contends on the generation word while the caller
+    // runs serial phases between jobs.
     spin_budget: usize,
 }
 
-/// Spin budget for the lock-free wait front-end, in atomic-load
-/// iterations. Jobs inside one frame follow each other within
-/// microseconds, so a short spin covers the usual gap; a caller
-/// that presents and then waits for the next frame exhausts the
-/// budget once and parks, which bounds the wasted work to this
-/// many loads per worker per frame. A pool whose thread count
-/// reaches the cores available to this process uses a zero
-/// budget instead, fixed once at creation in
-/// `WorkerPool::new`: there the spin only delays the publisher
-/// on the shared generation word.
+/// Worker spin budget in atomic-load iterations. Jobs inside
+/// one frame follow within microseconds, so a short spin
+/// covers the gap. A caller that presents and waits for the
+/// next frame exhausts it once, bounding waste to this many
+/// loads per worker per frame. Pools at core saturation use
+/// zero instead, fixed in `WorkerPool::new`.
 const SPIN_BUDGET: usize = 2000;
 
-/// Spin budget for the caller joining a job, in atomic-load
-/// iterations. The caller reaches the join when its own chunk
-/// grabs run out, which is usually while the slowest worker is
-/// still finishing its last chunk, so a short spin here would
-/// only trade places with the condvar wait below and pay its
-/// wake latency on top. A longer caller spin covers most of
-/// those tails outright. Workers keep the short budget above:
-/// spinning workers burn cores the caller could be using for
-/// serial phases between jobs, while the caller at the join
-/// has no other work to switch to.
+/// Caller spin budget at the join, in atomic-load iterations.
+/// The caller arrives while the slowest worker finishes its
+/// last chunk. A short spin would only add wake latency on
+/// top of the condvar wait, so this covers most tails
+/// outright. The caller has no other work at the join,
+/// unlike workers between jobs.
 const JOIN_SPIN_BUDGET: usize = 200_000;
 
-/// Idle time after the last completed job past which workers are
-/// treated as parked on the condition variable. The worker spin
-/// budget above covers only tens of microseconds, so one
-/// millisecond of idle puts every worker past its spin with
-/// margin, while jobs that follow each other inside one frame
-/// (microseconds apart) stay on the spinning side. Dispatch
-/// gates read this through [`WorkerPool::workers_parked`]: a
-/// parked pool pays the full futex wake latency on the next job,
-/// which measured above the parallel saving for small scenes.
+/// Idle time after the last completed job past which workers
+/// count as parked. The worker spin covers tens of
+/// microseconds, so one millisecond puts every worker past
+/// it while intra-frame gaps stay on the spinning side.
+/// Dispatch gates price the futex wake latency of a parked
+/// pool through [`WorkerPool::workers_parked`].
 const PARKED_AFTER: std::time::Duration = std::time::Duration::from_millis(1);
 
 fn spin_until_budget(mut ready: impl FnMut() -> bool, budget: usize) -> bool {
@@ -122,11 +102,8 @@ fn spin_until_budget(mut ready: impl FnMut() -> bool, budget: usize) -> bool {
 }
 
 /// Row range of the chunk starting `offset` rows into
-/// `[y0, y1)`, `chunk` rows at a time and clipped at `y1`.
-/// Returns `None` once the offset reaches the end, which is
-/// how grabbing workers learn the job is exhausted. Grabbing
-/// in offset order partitions the range with no overlap and
-/// no gap.
+/// `[y0, y1)`. Returns `None` past the end. Grabbing in
+/// offset order partitions the range with no overlap or gap.
 pub(crate) fn chunk_range(y0: u32, y1: u32, chunk: u32, offset: usize) -> Option<(u32, u32)> {
     let start = y0.checked_add(u32::try_from(offset).ok()?)?;
     if start >= y1 {
