@@ -118,6 +118,11 @@ path = "bench/soft.rs"
 required-features = ["soft", "mesh3d", "std"]
 
 [[example]]
+name = "sunward-soft-bench"
+path = "bench/sunward-soft.rs"
+required-features = ["soft", "mesh3d", "std", "text", "vector", "input"]
+
+[[example]]
 name = "vulkan"
 path = "bench/vulkan.rs"
 required-features = ["vulkan-probe"]
