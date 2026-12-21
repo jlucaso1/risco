@@ -259,7 +259,7 @@ impl Mesh {
             #[cfg(any(feature = "window", test))]
             id,
             #[cfg(feature = "window")]
-            opaque: vertices.iter().all(|v| v.color[3] == 255),
+            opaque: crate::vertices_opaque(vertices),
             vertices: owned_vertices,
             indices: owned_indices,
         })

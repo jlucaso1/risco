@@ -180,12 +180,6 @@ fn drawing_mesh<'a>(layer: &crate::Layer<'a>) -> Option<&'a crate::Mesh> {
     }
 }
 
-/// Every vertex alpha is 255. Interpolated fragment alpha is then
-/// exactly one, where source-over writes the source unchanged.
-fn opaque(vertices: &[Vertex]) -> bool {
-    vertices.iter().all(|v| v.color[3] == 255)
-}
-
 /// Whether the layer's draw is proven opaque. Textured draws stay
 /// unproven because texel alpha is unknown. A mixed batch falls
 /// back to the blending pipeline as a whole, preserving draw order
@@ -208,12 +202,12 @@ fn layer_opaque(layer: &Layer<'_>, cache: &mut Option<(NonZeroUsize, u32, u32, b
             {
                 return verdict;
             }
-            let verdict = opaque(batch.vertices());
+            let verdict = crate::vertices_opaque(batch.vertices());
             *cache = Some((key, version, len, verdict));
             return verdict;
         }
         *cache = None;
-        return opaque(batch.vertices());
+        return crate::vertices_opaque(batch.vertices());
     }
     match layer {
         #[cfg(feature = "mesh3d")]

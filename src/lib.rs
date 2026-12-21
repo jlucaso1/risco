@@ -177,6 +177,14 @@ pub(crate) fn color01(color: Color) -> [f64; 4] {
     core::array::from_fn(|i| f64::from(f32::from(color[i]) / 255.))
 }
 
+/// Every vertex alpha is 255. Interpolated fragment alpha is then
+/// exactly one, where source-over writes the source unchanged.
+#[cfg(feature = "window")]
+#[inline]
+pub(crate) fn vertices_opaque(vertices: &[Vertex]) -> bool {
+    vertices.iter().all(|vertex| vertex.color[3] == 255)
+}
+
 /// Premultiply one straight color into stored RGBA8 bytes.
 pub(crate) fn premultiplied_bytes(color: Color) -> Color {
     let alpha = u16::from(color[3]);
