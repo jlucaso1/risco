@@ -3256,12 +3256,7 @@ impl Target<'_> {
                 let rejected = if plan.x_end() - plan.x_start() >= SPAN_REJECT_MIN_WIDTH {
                     self.depth_rejects_all_span(plan)
                 } else {
-                    let cand_min = plan
-                        .raw()
-                        .depth
-                        .iter()
-                        .copied()
-                        .fold(f64::INFINITY, f64::min);
+                    let cand_min = plan.depths().iter().copied().fold(f64::INFINITY, f64::min);
                     self.depth_rejects_all(
                         plan.x_start(),
                         plan.x_end(),
@@ -3537,12 +3532,7 @@ impl Target<'_> {
         if y_lo >= y_hi {
             return true;
         }
-        let cand_min = plan
-            .raw()
-            .depth
-            .iter()
-            .copied()
-            .fold(f64::INFINITY, f64::min);
+        let cand_min = plan.depths().iter().copied().fold(f64::INFINITY, f64::min);
         let limit = (cand_min - 1e-5) as f32;
         let limit_bits = if limit <= 0. {
             0
@@ -5476,12 +5466,13 @@ mod tests {
 
     // The segment anchor and span-walk crossings are derived
     // from the stored geometry at draw time, so the plan keeps
-    // no per-triangle copy of either (96 bytes at 432 before).
+    // no per-triangle copy of either. The size also reflects
+    // the packed byte colors landed after this test was added.
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn world_plan_stores_no_derived_anchor_or_walk() {
-        assert_eq!(size_of::<crate::soft::SlimWorldTri>(), 336);
-        assert_eq!(size_of::<Option<crate::soft::WorldEntry>>(), 336);
+        assert_eq!(size_of::<crate::soft::SlimWorldTri>(), 248);
+        assert_eq!(size_of::<Option<crate::soft::WorldEntry>>(), 248);
     }
 
     // round_i64 differs from f64::round by one unit only when

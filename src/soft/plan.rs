@@ -482,6 +482,31 @@ pub(crate) struct WorldTriRaw {
     pub(crate) depth: [f64; 3],
 }
 
+/// Straight f64 fraction of each packed byte, widened from the
+/// f32 division the scalar path applies to packed bytes, so a
+/// stored byte reconstructs the original f64 bit for bit.
+const BYTE_FRACTION: [f64; 256] = {
+    let mut table = [0.0; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = (i as f32 / 255.) as f64;
+        i += 1;
+    }
+    table
+};
+
+fn byte_fraction(byte: u8) -> f64 {
+    BYTE_FRACTION[byte as usize]
+}
+
+/// The byte whose widened fraction is bit-identical to `value`.
+/// The rounded product only nominates a candidate; the bit
+/// comparison decides, so a miss keeps the triangle scalar.
+fn byte_color(value: f64) -> Option<u8> {
+    let byte = (value * 255. + 0.5) as u8;
+    (byte_fraction(byte).to_bits() == value.to_bits()).then_some(byte)
+}
+
 /// A world triangle as a slim plan with perspective-correct
 /// gradients. Same constructor-only invariant as [`SlimTri`].
 #[derive(Clone, Copy)]
@@ -489,7 +514,7 @@ pub(crate) struct SlimWorldTri {
     xs: [f64; 3],
     ys: [f64; 3],
     inv_w: [f64; 3],
-    colors: [[f64; 4]; 3],
+    colors: [[u8; 4]; 3],
     zw: [f64; 3],
     top_left: [bool; 3],
     area: f64,
@@ -587,6 +612,18 @@ impl SlimWorldTri {
         if depth_max < 0. || depth_min > 1. {
             return Build::Skip;
         }
+        // The plan stores packed bytes only. A color that is not
+        // bit-identical to a widened byte fraction stays on the
+        // scalar path rather than widening the stored form.
+        let mut stored_colors = [[0u8; 4]; 3];
+        for i in 0..3 {
+            for c in 0..4 {
+                match byte_color(raw.colors[i][c]) {
+                    Some(byte) => stored_colors[i][c] = byte,
+                    None => return Build::Ineligible,
+                }
+            }
+        }
         let cw: [[f64; 4]; 3] =
             core::array::from_fn(|i| core::array::from_fn(|c| raw.colors[i][c] * raw.inv_w[i]));
         let zw = raw.depth;
@@ -663,7 +700,7 @@ impl SlimWorldTri {
             xs,
             ys,
             inv_w: raw.inv_w,
-            colors: raw.colors,
+            colors: stored_colors,
             zw,
             top_left,
             area,
@@ -696,9 +733,17 @@ impl SlimWorldTri {
                 [self.xs[2], self.ys[2]],
             ],
             inv_w: self.inv_w,
-            colors: self.colors,
+            colors: core::array::from_fn(|i| {
+                core::array::from_fn(|c| byte_fraction(self.colors[i][c]))
+            }),
             depth: self.zw,
         }
+    }
+
+    /// Vertex depths without rebuilding the raw triangle, for
+    /// callers that only need the depth range.
+    pub(crate) fn depths(&self) -> [f64; 3] {
+        self.zw
     }
 
     pub(crate) fn xs(&self) -> [f64; 3] {
@@ -788,7 +833,7 @@ impl SlimWorldTri {
             iw += lambda * self.inv_w[i];
             zw += lambda * self.zw[i];
             for c in 0..4 {
-                cw[c] += lambda * (self.colors[i][c] * self.inv_w[i]);
+                cw[c] += lambda * (byte_fraction(self.colors[i][c]) * self.inv_w[i]);
             }
         }
         (iw, cw, zw)
@@ -892,4 +937,79 @@ pub(crate) fn normalize_world(raw: &WorldTriRaw) -> (WorldTriRaw, [bool; 3], f64
         top_left_xy(xs[0], ys[0], xs[1], ys[1]),
     ];
     (raw, top_left, signed.abs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw_with_colors(colors: [[f64; 4]; 3]) -> WorldTriRaw {
+        WorldTriRaw {
+            screen: [[10., 10.], [110., 10.], [10., 110.]],
+            inv_w: [0.5, 1., 2.],
+            colors,
+            depth: [0.2, 0.4, 0.6],
+        }
+    }
+
+    fn byte_colors(bytes: [[u8; 4]; 3]) -> [[f64; 4]; 3] {
+        core::array::from_fn(|i| core::array::from_fn(|c| byte_fraction(bytes[i][c])))
+    }
+
+    #[test]
+    fn byte_fraction_cycle_repeats_for_every_byte() {
+        for _ in 0..3 {
+            for byte in 0..=255u8 {
+                let value = byte_fraction(byte);
+                assert_eq!(byte_color(value), Some(byte));
+                assert_eq!(
+                    byte_fraction(byte_color(value).unwrap()).to_bits(),
+                    value.to_bits()
+                );
+            }
+        }
+        for value in [0.5, -0., 1. / 3., -0.25, 2.] {
+            assert_eq!(byte_color(value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn plan_round_trip_keeps_color_bits_over_repeated_cycles() {
+        let colors = byte_colors([[0, 128, 255, 255], [37, 200, 10, 90], [255, 3, 99, 160]]);
+        let mut raw = raw_with_colors(colors);
+        for _ in 0..3 {
+            let Build::Plan(plan) = SlimWorldTri::try_new(&raw, 128, 128) else {
+                panic!("byte colors must plan");
+            };
+            assert_eq!(plan.depths(), raw.depth);
+            let back = plan.raw();
+            for i in 0..3 {
+                for c in 0..4 {
+                    assert_eq!(
+                        back.colors[i][c].to_bits(),
+                        colors[i][c].to_bits(),
+                        "{i} {c}"
+                    );
+                }
+            }
+            raw = back;
+        }
+    }
+
+    #[test]
+    fn non_byte_color_stays_on_the_scalar_path() {
+        let mut colors = byte_colors([[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]]);
+        colors[1][0] = 0.5;
+        assert!(matches!(
+            SlimWorldTri::try_new(&raw_with_colors(colors), 128, 128),
+            Build::Ineligible
+        ));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn world_plan_keeps_the_byte_color_size() {
+        assert_eq!(core::mem::size_of::<SlimWorldTri>(), 248);
+        assert_eq!(core::mem::size_of::<Option<crate::soft::WorldEntry>>(), 248);
+    }
 }
