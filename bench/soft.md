@@ -15,7 +15,8 @@ taskset -c 2-3 ./target/release/examples/soft-bench mesh-retained 200 2
 ```
 
 The optional third argument sets the strip thread count (1 is the
-single-thread path). Hashes must match for every count.
+single-thread path). Hashes must match for every count, byte for
+byte.
 
 The binary warms up for 20 frames, resets the allocation counter,
 then times the requested frames. It prints total milliseconds per
@@ -26,15 +27,19 @@ the allocation calls and bytes counted after warmup. Compare
 draw-only numbers against a software Vulkan device timed by submit
 and fence wait, which carries no readback in its loop. Run each mode
 at least twice and alternate order when comparing builds. Check that
-hashes match between builds before comparing timings. A hash change
-against the scalar build is a correctness failure, not a tuning
-result. Scalar equality is not a soft-bench comparison. The bench
+hashes match between soft builds and across thread counts before
+comparing timings. A hash change between soft builds, or between
+thread counts of one build, is a correctness failure, not a tuning
+result. Do not compare a soft hash against the scalar renderer.
+Soft output can differ from scalar by one byte step per channel, so
+the hashes will differ without either build being wrong. The bench
 needs the `soft` feature, and a no-soft build of it cannot draw the
 world modes at all, since the scalar renderer rejects world layers.
 The scalar reference for every mode is the in-crate unit tests,
 which draw the same decks through the scalar path by disabling the
-SIMD dispatch and compare bytes directly. Compare soft-bench hashes
-across soft builds to catch regressions between soft revisions.
+SIMD dispatch and compare bytes within one step per channel.
+Compare soft-bench hashes across soft builds and thread counts to
+catch regressions between soft revisions.
 
 ## Modes
 
