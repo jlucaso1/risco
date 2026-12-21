@@ -615,6 +615,35 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "soft", feature = "mesh3d"))]
+    #[test]
+    fn soft_textured_world_view_matches_the_camera_world_draw() -> DrawResult {
+        // The explicit view of the default camera must land the
+        // same pixels as the camera world layer over the same
+        // textured quad.
+        let image = crate::Image::new(1, 1, &[30, 200, 90, 255])?;
+        let mut target = crate::Offscreen::new(16, 16)?;
+        let texture = target.create_texture(&image)?;
+        let mut batch = TexturedBatch::default();
+        batch.quad(texture, world_quad(0., 1., [255; 4]))?;
+        let camera = crate::Camera::default();
+        target.draw_composition(&crate::Composition {
+            clear: [9, 16, 33, 255],
+            camera,
+            layers: [crate::Layer::TexturedWorld(&batch)],
+        })?;
+        let camera_pixels = target.pixels().to_vec();
+        let view = camera.view();
+        target.draw_composition(&crate::Composition {
+            clear: [9, 16, 33, 255],
+            camera,
+            layers: [crate::Layer::TexturedWorldView(&batch, &view)],
+        })?;
+        assert_eq!(target.pixels(), camera_pixels.as_slice());
+        assert_eq!(target.pixel(8, 8), Some([30, 200, 90, 255]));
+        Ok(())
+    }
+
     #[cfg(feature = "soft")]
     #[test]
     fn soft_world_uv_is_perspective_correct_on_a_tilted_quad() -> DrawResult {
