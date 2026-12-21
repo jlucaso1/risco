@@ -24,12 +24,10 @@ pub(crate) type StripRun = fn(*mut core::ffi::c_void, u32, u32, usize);
 
 #[derive(Clone, Copy)]
 struct Job {
-    generation: u64,
     run: StripRun,
     ctx: *mut core::ffi::c_void,
     y0: u32,
     y1: u32,
-    threads: usize,
     chunk: u32,
 }
 
@@ -60,6 +58,9 @@ struct Shared {
     // by the caller at the join. Reset at publish only, and the
     // previous join proved every increment of the old count.
     done_count: AtomicUsize,
+    // Spawned worker count. Pool-invariant, so it lives here
+    // instead of in every job.
+    workers: usize,
     // Spin budget per worker fixed at creation. Zero when the
     // pool saturates the available cores, since spinning then
     // only contends on the generation word while the caller
@@ -143,6 +144,7 @@ impl WorkerPool {
             next: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
             done_count: AtomicUsize::new(0),
+            workers: threads - 1,
             spin_budget,
         });
         let mut pool = Self {
@@ -264,12 +266,10 @@ impl WorkerPool {
             let next = state.generation.wrapping_add(1);
             state.generation = if next == 0 { 1 } else { next };
             state.job = Some(Job {
-                generation: state.generation,
                 run,
                 ctx,
                 y0,
                 y1,
-                threads: self.threads,
                 chunk,
             });
             self.shared.next.store(0, Ordering::SeqCst);
@@ -299,7 +299,7 @@ impl WorkerPool {
         {
             state = self.shared.done.wait(state).unwrap();
         }
-        debug_assert_eq!(state.job.map(|job| job.generation), Some(generation));
+        debug_assert!(state.job.is_some());
         state.job = None;
         state.last_done = Some(std::time::Instant::now());
     }
@@ -321,19 +321,20 @@ fn worker_loop(shared: Arc<Shared>, id: usize) {
             || shared.generation.load(Ordering::Acquire) != seen,
             shared.spin_budget,
         );
-        let job = {
+        let (job, generation) = {
             let mut state = shared.state.lock().unwrap();
             loop {
                 if state.shutdown {
                     return;
                 }
                 if state.generation != seen {
-                    break state.job.expect("generation bump publishes a job");
+                    let job = state.job.expect("generation bump publishes a job");
+                    break (job, state.generation);
                 }
                 state = shared.work.wait(state).unwrap();
             }
         };
-        seen = job.generation;
+        seen = generation;
         loop {
             let offset = shared.next.fetch_add(job.chunk as usize, Ordering::AcqRel);
             let Some((top, bottom)) = chunk_range(job.y0, job.y1, job.chunk, offset) else {
@@ -344,7 +345,7 @@ fn worker_loop(shared: Arc<Shared>, id: usize) {
         // Only the last worker takes the lock, to notify a
         // parked caller. Publish waits for the full count, so
         // no increment here can be tardy.
-        if shared.done_count.fetch_add(1, Ordering::AcqRel) == job.threads - 2 {
+        if shared.done_count.fetch_add(1, Ordering::AcqRel) == shared.workers - 1 {
             let _state = shared.state.lock().unwrap();
             shared.done.notify_one();
         }
