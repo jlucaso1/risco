@@ -3334,11 +3334,7 @@ mod tests {
                 v(1024., 2., [255, 0, 0, 255]),
             ])
             .unwrap();
-        let want = soft_flat_pixels(&batch, 1024, 1024, clear, None, true);
-        for lanes in [4u8, 8, 16] {
-            let got = soft_flat_pixels(&batch, 1024, 1024, clear, Some(lanes), false);
-            assert_within_one(&got, &want, &format!("thin diagonal lanes {lanes}"));
-        }
+        assert_lanes_scalar(&batch, 1024, 1024, clear, "thin diagonal");
     }
 
     /// Regression for repeated translucent blending. Step
@@ -6174,6 +6170,18 @@ mod tests {
         offscreen.pixels().to_vec()
     }
 
+    // Lane overrides and the dispatched path vs the scalar reference.
+    #[cfg(feature = "soft")]
+    fn assert_lanes_scalar(batch: &Batch, width: u32, height: u32, clear: Color, context: &str) {
+        let want = soft_flat_pixels(batch, width, height, clear, None, true);
+        for lanes in [4u8, 8, 16] {
+            let got = soft_flat_pixels(batch, width, height, clear, Some(lanes), false);
+            assert_within_one(&got, &want, &format!("{context} lanes {lanes}"));
+        }
+        let got = soft_flat_pixels(batch, width, height, clear, None, false);
+        assert_within_one(&got, &want, &format!("{context} dispatched"));
+    }
+
     #[cfg(feature = "soft")]
     fn soft_deck(rng: &mut TestRng) -> Batch {
         let mut batch = Batch::default();
@@ -6226,13 +6234,7 @@ mod tests {
         for seed in [1u64, 7, 42, 0x5eed] {
             let mut rng = TestRng::new(seed);
             let batch = soft_deck(&mut rng);
-            let want = soft_flat_pixels(&batch, 64, 48, clear, None, true);
-            for lanes in [4u8, 8, 16] {
-                let got = soft_flat_pixels(&batch, 64, 48, clear, Some(lanes), false);
-                assert_within_one(&got, &want, &format!("seed {seed} lanes {lanes}"));
-            }
-            let got = soft_flat_pixels(&batch, 64, 48, clear, None, false);
-            assert_within_one(&got, &want, &format!("seed {seed} dispatched"));
+            assert_lanes_scalar(&batch, 64, 48, clear, &format!("seed {seed}"));
         }
     }
 
@@ -6273,13 +6275,7 @@ mod tests {
                 v(6., 44., [0, 0, 255, 255]),
             ])
             .unwrap();
-        let want = soft_flat_pixels(&batch, 64, 48, clear, None, true);
-        for lanes in [4u8, 8, 16] {
-            let got = soft_flat_pixels(&batch, 64, 48, clear, Some(lanes), false);
-            assert_within_one(&got, &want, &format!("tail lanes {lanes}"));
-        }
-        let got = soft_flat_pixels(&batch, 64, 48, clear, None, false);
-        assert_within_one(&got, &want, "tail dispatched");
+        assert_lanes_scalar(&batch, 64, 48, clear, "tail");
     }
 
     /// Saturated steep gradients: the opaque clamp moved from
@@ -6318,13 +6314,7 @@ mod tests {
         ] {
             batch.triangle(tri).unwrap();
         }
-        let want = soft_flat_pixels(&batch, 64, 48, clear, None, true);
-        for lanes in [4u8, 8, 16] {
-            let got = soft_flat_pixels(&batch, 64, 48, clear, Some(lanes), false);
-            assert_within_one(&got, &want, &format!("saturated lanes {lanes}"));
-        }
-        let got = soft_flat_pixels(&batch, 64, 48, clear, None, false);
-        assert_within_one(&got, &want, "saturated dispatched");
+        assert_lanes_scalar(&batch, 64, 48, clear, "saturated");
     }
 
     #[cfg(feature = "soft")]
