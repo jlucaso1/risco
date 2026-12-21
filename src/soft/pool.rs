@@ -290,12 +290,8 @@ impl WorkerPool {
         // neutral so workers accumulate minima over their
         // chunks with plain min and AND.
         unsafe {
-            for slot in (*self.mins.get()).iter_mut() {
-                *slot = f32::INFINITY;
-            }
-            for slot in (*self.oks.get()).iter_mut() {
-                *slot = true;
-            }
+            (*self.mins.get()).fill(f32::INFINITY);
+            (*self.oks.get()).fill(true);
         }
         let generation = {
             let mut state = self.shared.state.lock().unwrap();
