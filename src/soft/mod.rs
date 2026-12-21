@@ -37,8 +37,6 @@
 
 #[cfg(feature = "mesh3d")]
 use crate::Transform3D;
-#[cfg(all(not(feature = "std"), not(test)))]
-use crate::float::Float as _;
 use crate::{Camera, Color, Vertex};
 use alloc::vec::Vec;
 
@@ -59,10 +57,13 @@ pub(crate) use kernel::{
 pub(crate) use plan::{
     BlendMode, Build, SlimTri, SlimWorldTri, WorldTriRaw, eval_world_pixel, normalize_world,
 };
+#[cfg(all(feature = "std", feature = "mesh3d"))]
+pub(crate) use target::WORLD_DISPATCH_MIN_TRIS;
+pub(crate) use target::ensure_depth_buffer;
+#[cfg(feature = "std")]
 pub(crate) use target::{
-    BACKDROP_DISPATCH_MIN_WORK, FLAT_DISPATCH_MIN_WORK, WORLD_DISPATCH_MIN_TRIS,
-    WORLD_DISPATCH_MIN_WORK, backdrop_work_estimate, ensure_depth_buffer, flat_work_estimate,
-    world_work_estimate,
+    BACKDROP_DISPATCH_MIN_WORK, FLAT_DISPATCH_MIN_WORK, WORLD_DISPATCH_MIN_WORK,
+    backdrop_work_estimate, flat_work_estimate, world_work_estimate,
 };
 
 /// A stamp for cached world plans. Holds the exact f32 bits of the
@@ -270,8 +271,10 @@ pub(crate) fn project_with_matrix(
     })
 }
 
-/// Straight f64 color of one vertex, the same conversion the flat
-/// scalar path applies to packed bytes.
-pub(crate) fn color01(color: Color) -> [f64; 4] {
-    core::array::from_fn(|i| f64::from(f32::from(color[i]) / 255.))
+/// Straight f32 color of one vertex, the same conversion the flat
+/// scalar path applies to packed bytes. Consumers widen to f64
+/// where the scalar path evaluates in f64, which reconstructs
+/// the widened value bit for bit.
+pub(crate) fn color01(color: Color) -> [f32; 4] {
+    core::array::from_fn(|i| f32::from(color[i]) / 255.)
 }

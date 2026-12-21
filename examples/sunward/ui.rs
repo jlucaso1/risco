@@ -45,6 +45,10 @@ fn panel(b: &mut Batch, r: Rect, c: Color, u: f32) -> DrawResult {
     b.canvas().fill_rounded_rect(r, 9. * u, c)
 }
 
+fn panel_at(b: &mut Batch, x: f32, y: f32, w: f32, h: f32, c: Color, u: f32) -> DrawResult {
+    panel(b, Rect::new(x, y, w, h), c, u)
+}
+
 fn label(
     b: &mut Batch,
     font: BitmapFont<'_>,
@@ -171,7 +175,7 @@ impl Hud {
         b.clear();
         let r = button(size, phase);
         if phase == Phase::Playing {
-            panel(b, Rect::new(20. * u, 20. * u, 128. * u, 44. * u), GLASS, u)?;
+            panel_at(b, 20. * u, 20. * u, 128. * u, 44. * u, GLASS, u)?;
             for i in 0..3 {
                 let x = (34. + i as f32 * 35.) * u;
                 let c = if i < hearts { RED } else { [93, 76, 95, 255] };
@@ -189,12 +193,7 @@ impl Hud {
                     }
                 }
             }
-            panel(
-                b,
-                Rect::new(w - 182. * u, 20. * u, 108. * u, 44. * u),
-                GLASS,
-                u,
-            )?;
+            panel_at(b, w - 182. * u, 20. * u, 108. * u, 44. * u, GLASS, u)?;
             diamond(b, w - 162. * u, 42. * u, 12. * u, AQUA)?;
             label(
                 b,
@@ -211,12 +210,7 @@ impl Hud {
             for x in [w - 50. * u, w - 41. * u] {
                 b.rect(x, 34. * u, 5. * u, 16. * u, if hover { INK } else { WHITE })?;
             }
-            panel(
-                b,
-                Rect::new(20. * u, h - 79. * u, 162. * u, 59. * u),
-                GLASS,
-                u,
-            )?;
+            panel_at(b, 20. * u, h - 79. * u, 162. * u, 59. * u, GLASS, u)?;
             label(b, font, "DASH", 64. * u, h - 68. * u, 2. * u, WHITE)?;
             b.rect(35. * u, h - 41. * u, 132. * u, 5. * u, [94, 77, 101, 255])?;
             let center = Point {
@@ -226,12 +220,7 @@ impl Hud {
             b.canvas().fill_circle(center, 64. * u, GLASS)?;
             b.canvas().fill_circle(center, 57. * u, [60, 51, 79, 255])?;
             if count == 6 {
-                panel(
-                    b,
-                    Rect::new(w * 0.5 - 121. * u, 20. * u, 242. * u, 40. * u),
-                    GLASS,
-                    u,
-                )?;
+                panel_at(b, w * 0.5 - 121. * u, 20. * u, 242. * u, 40. * u, GLASS, u)?;
                 label(b, font, "RETURN TO THE GATE", w / 2., 32. * u, 2. * u, GOLD)?;
             }
         } else {

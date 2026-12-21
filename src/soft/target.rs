@@ -1,18 +1,18 @@
 //! Rasterization onto the CPU target: span walking, fringe
 //! handling, retained streams and world drawing.
 
-#[cfg(all(not(feature = "std"), not(test)))]
-use crate::float::Float as _;
 use crate::offscreen::{
-    Node, Span, Target, batch_z_steps, clamp_ceil_u32, clamp_floor_u32, covered_weights,
-    ordered_nodes, rect_span_z, src_from_weights, tri_rows_overlap, weights_at,
+    Node, Span, Target, clamp_ceil_u32, clamp_floor_u32, covered_weights, ordered_nodes,
+    rect_span_z, src_from_weights, weights_at,
 };
-use crate::{Batch, DrawResult, Error, Vertex, reserve_exact};
+#[cfg(feature = "std")]
+use crate::offscreen::{batch_z_steps, tri_rows_overlap};
+use crate::{BACKDROP_DEPTH, Batch, DrawResult, Error, Vertex, reserve_exact};
 
 use alloc::vec::Vec;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
 use core::simd::Simd;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
 use core::simd::prelude::*;
 
 /// Blend one premultiplied destination pixel source-over with a
@@ -122,12 +122,6 @@ const CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// keep the rectangle scan.
 const SPAN_REJECT_MIN_WIDTH: u32 = 128;
 
-/// Far-plane step the backdrop depth test compares against. The
-/// tracked depth minimum only feeds that test, so balancing
-/// scans may stop once the minimum reaches this value: every
-/// later decision in the composition reads the same outcome.
-const BACKDROP_DEPTH: f32 = 65534. / 65535.;
-
 /// Minimum flat work, in capped bounding-box pixels, before a
 /// batch dispatches to the pool. Below it the parked-worker wake
 /// costs more than the parallel saving. Each triangle contributes
@@ -164,7 +158,7 @@ pub(crate) const FLAT_DISPATCH_MIXED_COLD_MIN_WORK: u64 = 400_000;
 /// count estimates work without sampling projections. At 48 the
 /// Sunward crystal layer (60 triangles) measured faster
 /// dispatched at eight threads.
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", feature = "mesh3d"))]
 pub(crate) const WORLD_DISPATCH_MIN_TRIS: usize = 48;
 
 /// Minimum sampled projected bounding-box pixels before a world
@@ -2369,7 +2363,6 @@ impl Target<'_> {
             ys,
             colors,
             span.area,
-            span.top_left,
             span.span_prod,
             span.x_start,
             span.x_end,
@@ -5491,7 +5484,7 @@ fn project_raw_matrix(
     let mut screen = [[0.; 2]; 3];
     let mut inv_w = [0.; 3];
     let mut depth = [0.; 3];
-    let mut colors = [[0.; 4]; 3];
+    let mut colors = [[0f32; 4]; 3];
     for i in 0..3 {
         let projected = super::project_with_matrix(matrix, width, height, tri[i].position)?;
         screen[i] = projected.screen;
@@ -5518,8 +5511,8 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn world_plan_stores_no_derived_anchor_or_walk() {
-        assert_eq!(size_of::<crate::soft::SlimWorldTri>(), 200);
-        assert_eq!(size_of::<Option<crate::soft::WorldEntry>>(), 200);
+        assert_eq!(size_of::<crate::soft::SlimWorldTri>(), 184);
+        assert_eq!(size_of::<Option<crate::soft::WorldEntry>>(), 184);
     }
 
     // round_i64 differs from f64::round by one unit only when
@@ -5559,34 +5552,28 @@ mod tests {
     }
 
     #[test]
-    fn retention_admission_pins_the_ceiling_flat() {
-        let entry = size_of::<Option<crate::soft::FlatEntry>>();
-        let per_tri = 3 * size_of::<Vertex>() + entry;
-        let under = CACHE_MAX_BYTES / per_tri;
-        let bytes = retention_bytes(3 * under, under, entry, 0);
-        assert_eq!(bytes, Some(under * per_tri));
-        assert!(retention_fits(bytes));
-        let over = under + 1;
-        let bytes = retention_bytes(3 * over, over, entry, 0);
-        assert_eq!(bytes, Some(over * per_tri));
-        assert!(!retention_fits(bytes));
-    }
-
-    #[test]
-    fn retention_admission_pins_the_ceiling_world_with_bands() {
-        let entry = size_of::<Option<crate::soft::WorldEntry>>();
-        let per_tri = 3 * size_of::<Vertex>() + entry + size_of::<u32>();
-        let under = CACHE_MAX_BYTES / per_tri;
-        let bytes = retention_bytes(3 * under, under, entry, under);
-        assert_eq!(bytes, Some(under * per_tri));
-        assert!(retention_fits(bytes));
-        let over = under + 1;
-        assert!(!retention_fits(retention_bytes(
-            3 * over,
-            over,
-            entry,
-            over
-        )));
+    fn retention_admission_pins_the_ceiling_flat_and_world() {
+        let flat_entry = size_of::<Option<crate::soft::FlatEntry>>();
+        let world_entry = size_of::<Option<crate::soft::WorldEntry>>();
+        let cases = [
+            (flat_entry, 3 * size_of::<Vertex>() + flat_entry, false),
+            (
+                world_entry,
+                3 * size_of::<Vertex>() + world_entry + size_of::<u32>(),
+                true,
+            ),
+        ];
+        for (entry, per_tri, with_bands) in cases {
+            let bands = |n: usize| if with_bands { n } else { 0 };
+            let under = CACHE_MAX_BYTES / per_tri;
+            let bytes = retention_bytes(3 * under, under, entry, bands(under));
+            assert_eq!(bytes, Some(under * per_tri), "entry={entry}");
+            assert!(retention_fits(bytes), "entry={entry}");
+            let over = under + 1;
+            let bytes = retention_bytes(3 * over, over, entry, bands(over));
+            assert_eq!(bytes, Some(over * per_tri), "entry={entry}");
+            assert!(!retention_fits(bytes), "entry={entry}");
+        }
     }
 
     #[test]

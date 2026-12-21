@@ -1,10 +1,11 @@
 //! Float operations for the core drawing modules.
 //!
-//! The `std` feature forwards to the inherent `f32` and `f64`
-//! methods. Without it the crate builds for `core` only, where
-//! those methods do not exist, and the `no_std` implementations
-//! below take over. Rounding and `sqrt` are exact: their results
-//! match the inherent methods on every input. `sin_cos`, `acos`,
+//! Without the `std` feature the crate builds for `core` only,
+//! where the inherent float methods do not exist, and the `Float`
+//! implementations below take over. With `std` the core modules
+//! call the inherent methods directly and the trait is not compiled.
+//! Rounding and `sqrt` are exact: their results match the inherent
+//! methods on every input. `sin_cos`, `acos`,
 //! and `hypot` are polynomial approximations used only in `no_std`
 //! builds. They stay within a few ulp of the inherent methods.
 //! Angle reduction for `sin_cos` uses fixed-point pi/2 above
@@ -14,8 +15,8 @@
 
 /// Operations the core modules call on `f32` and `f64` values.
 #[allow(dead_code)]
+#[cfg(not(feature = "std"))]
 pub(crate) trait Float: Copy {
-    fn floor(self) -> Self;
     fn ceil(self) -> Self;
     fn round(self) -> Self;
     fn sqrt(self) -> Self;
@@ -24,121 +25,46 @@ pub(crate) trait Float: Copy {
     fn hypot(self, other: Self) -> Self;
 }
 
+#[cfg(not(feature = "std"))]
 impl Float for f32 {
-    #[cfg(feature = "std")]
-    fn floor(self) -> Self {
-        self.floor()
-    }
-    #[cfg(not(feature = "std"))]
-    fn floor(self) -> Self {
-        floor32_soft(self)
-    }
-    #[cfg(feature = "std")]
-    fn ceil(self) -> Self {
-        self.ceil()
-    }
-    #[cfg(not(feature = "std"))]
     fn ceil(self) -> Self {
         ceil32_soft(self)
     }
-    #[cfg(feature = "std")]
-    fn round(self) -> Self {
-        self.round()
-    }
-    #[cfg(not(feature = "std"))]
     fn round(self) -> Self {
         round32_soft(self)
     }
-    #[cfg(feature = "std")]
-    fn sqrt(self) -> Self {
-        self.sqrt()
-    }
-    #[cfg(not(feature = "std"))]
     fn sqrt(self) -> Self {
         sqrt32_soft(self)
     }
-    #[cfg(feature = "std")]
-    fn sin_cos(self) -> (Self, Self) {
-        let (sin, cos) = f64::from(self).sin_cos();
-        (sin as f32, cos as f32)
-    }
-    #[cfg(not(feature = "std"))]
     fn sin_cos(self) -> (Self, Self) {
         let (sin, cos) = sin_cos64_soft(f64::from(self));
         (sin as f32, cos as f32)
     }
-    #[cfg(feature = "std")]
-    fn acos(self) -> Self {
-        f64::from(self).acos() as f32
-    }
-    #[cfg(not(feature = "std"))]
     fn acos(self) -> Self {
         acos64_soft(f64::from(self)) as f32
     }
-    #[cfg(feature = "std")]
-    fn hypot(self, other: Self) -> Self {
-        f64::from(self).hypot(f64::from(other)) as f32
-    }
-    #[cfg(not(feature = "std"))]
     fn hypot(self, other: Self) -> Self {
         hypot64_soft(f64::from(self), f64::from(other)) as f32
     }
 }
 
+#[cfg(not(feature = "std"))]
 impl Float for f64 {
-    #[cfg(feature = "std")]
-    fn floor(self) -> Self {
-        self.floor()
-    }
-    #[cfg(not(feature = "std"))]
-    fn floor(self) -> Self {
-        floor64_soft(self)
-    }
-    #[cfg(feature = "std")]
-    fn ceil(self) -> Self {
-        self.ceil()
-    }
-    #[cfg(not(feature = "std"))]
     fn ceil(self) -> Self {
         ceil64_soft(self)
     }
-    #[cfg(feature = "std")]
-    fn round(self) -> Self {
-        self.round()
-    }
-    #[cfg(not(feature = "std"))]
     fn round(self) -> Self {
         round64_soft(self)
     }
-    #[cfg(feature = "std")]
-    fn sqrt(self) -> Self {
-        self.sqrt()
-    }
-    #[cfg(not(feature = "std"))]
     fn sqrt(self) -> Self {
         sqrt64_soft(self)
     }
-    #[cfg(feature = "std")]
-    fn sin_cos(self) -> (Self, Self) {
-        self.sin_cos()
-    }
-    #[cfg(not(feature = "std"))]
     fn sin_cos(self) -> (Self, Self) {
         sin_cos64_soft(self)
     }
-    #[cfg(feature = "std")]
-    fn acos(self) -> Self {
-        self.acos()
-    }
-    #[cfg(not(feature = "std"))]
     fn acos(self) -> Self {
         acos64_soft(self)
     }
-    #[cfg(feature = "std")]
-    fn hypot(self, other: Self) -> Self {
-        self.hypot(other)
-    }
-    #[cfg(not(feature = "std"))]
     fn hypot(self, other: Self) -> Self {
         hypot64_soft(self, other)
     }
@@ -149,19 +75,7 @@ impl Float for f64 {
 // truncating cast and its back-conversion are both exact.
 #[cfg(any(not(feature = "std"), test))]
 macro_rules! soft_rounding {
-    ($float:ty, $int:ty, $limit:expr, $floor:ident, $ceil:ident, $round:ident) => {
-        #[inline(never)]
-        fn $floor(x: $float) -> $float {
-            if !x.is_finite() || x == 0. || x.abs() >= $limit {
-                return x;
-            }
-            let truncated = x as $int as $float;
-            if x < 0. && truncated != x {
-                truncated - 1.
-            } else {
-                truncated
-            }
-        }
+    ($float:ty, $int:ty, $limit:expr, $ceil:ident, $round:ident) => {
         #[inline(never)]
         fn $ceil(x: $float) -> $float {
             if !x.is_finite() || x == 0. || x.abs() >= $limit {
@@ -195,23 +109,9 @@ macro_rules! soft_rounding {
 }
 
 #[cfg(any(not(feature = "std"), test))]
-soft_rounding!(
-    f32,
-    i32,
-    8_388_608.,
-    floor32_soft,
-    ceil32_soft,
-    round32_soft
-);
+soft_rounding!(f32, i32, 8_388_608., ceil32_soft, round32_soft);
 #[cfg(any(not(feature = "std"), test))]
-soft_rounding!(
-    f64,
-    i64,
-    4_503_599_627_370_496.,
-    floor64_soft,
-    ceil64_soft,
-    round64_soft
-);
+soft_rounding!(f64, i64, 4_503_599_627_370_496., ceil64_soft, round64_soft);
 
 /// Integer square root of a `u128`, floor of the exact root.
 #[cfg(any(not(feature = "std"), test))]
@@ -699,7 +599,6 @@ mod tests {
             // payloads differ across platforms, so NaN compares
             // as NaN here. Every non-NaN result must match bits.
             for (got, want) in [
-                (floor32_soft(x32), x32.floor()),
                 (ceil32_soft(x32), x32.ceil()),
                 (round32_soft(x32), x32.round()),
             ] {
@@ -710,7 +609,6 @@ mod tests {
             }
             let x64 = f64::from_bits(rng.next());
             for (got, want) in [
-                (floor64_soft(x64), x64.floor()),
                 (ceil64_soft(x64), x64.ceil()),
                 (round64_soft(x64), x64.round()),
             ] {
@@ -722,12 +620,10 @@ mod tests {
         }
         for x in [-0.5f32, 0.5, -1.5, 2.5, -0., 0., 8_388_607.5, -8_388_607.5] {
             assert_eq!(bits32(round32_soft(x)), bits32(x.round()), "{x:?}");
-            assert_eq!(bits32(floor32_soft(x)), bits32(x.floor()), "{x:?}");
             assert_eq!(bits32(ceil32_soft(x)), bits32(x.ceil()), "{x:?}");
         }
         for x in [-0.5f64, 0.5, -1.5, 2.5, -0., 0., 4_503_599_627_370_495.5] {
             assert_eq!(bits64(round64_soft(x)), bits64(x.round()), "{x:?}");
-            assert_eq!(bits64(floor64_soft(x)), bits64(x.floor()), "{x:?}");
             assert_eq!(bits64(ceil64_soft(x)), bits64(x.ceil()), "{x:?}");
         }
     }

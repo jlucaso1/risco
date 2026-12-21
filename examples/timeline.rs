@@ -464,24 +464,16 @@ impl Timeline {
             panel_h.max(0.),
             PANEL,
         )?;
+        let mut bar = |y: f32, h: f32| {
+            self.chrome
+                .rect(MARGIN, y, (lay.width - 2. * MARGIN).max(0.), h, BAR)
+        };
         if lay.header_h > 0. {
-            self.chrome.rect(
-                MARGIN,
-                MARGIN,
-                (lay.width - 2. * MARGIN).max(0.),
-                lay.header_h,
-                BAR,
-            )?;
+            bar(MARGIN, lay.header_h)?;
         }
         if lay.footer_h > 0. {
             let y = lay.height - MARGIN - lay.footer_h;
-            self.chrome.rect(
-                MARGIN,
-                y.max(0.),
-                (lay.width - 2. * MARGIN).max(0.),
-                lay.footer_h,
-                BAR,
-            )?;
+            bar(y.max(0.), lay.footer_h)?;
         }
         let grid_w = lay.cols as f32 * lay.pitch_x;
         let grid_h = lay.rows as f32 * lay.pitch_y;

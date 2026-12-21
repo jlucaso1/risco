@@ -170,6 +170,21 @@ pub(crate) fn straight_bytes(color: Color) -> Color {
     })
 }
 
+/// Straight f64 channels of one color, widened from the f32
+/// division by 255 the scalar paths apply to packed bytes, so a
+/// stored byte reconstructs bit for bit.
+pub(crate) fn color01(color: Color) -> [f64; 4] {
+    core::array::from_fn(|i| f64::from(f32::from(color[i]) / 255.))
+}
+
+/// Every vertex alpha is 255. Interpolated fragment alpha is then
+/// exactly one, where source-over writes the source unchanged.
+#[cfg(feature = "window")]
+#[inline]
+pub(crate) fn vertices_opaque(vertices: &[Vertex]) -> bool {
+    vertices.iter().all(|vertex| vertex.color[3] == 255)
+}
+
 /// Premultiply one straight color into stored RGBA8 bytes.
 pub(crate) fn premultiplied_bytes(color: Color) -> Color {
     let alpha = u16::from(color[3]);
@@ -765,6 +780,12 @@ pub(crate) const FAR: f64 = 64.;
 /// Half-height of the shared camera projection at unit distance.
 #[cfg(any(feature = "window", feature = "soft"))]
 pub(crate) const HALF_HEIGHT: f64 = 0.5;
+/// Backdrop depth test value shared by the Vulkan pipelines and
+/// the soft CPU renderer. One D16 step below the depth clear
+/// value, so it passes where nothing wrote depth and fails
+/// behind any world fragment closer than the far plane.
+#[cfg(any(feature = "window", feature = "soft"))]
+pub(crate) const BACKDROP_DEPTH: f32 = 65534. / 65535.;
 
 #[cfg(any(feature = "window", feature = "soft"))]
 fn half_width(width: u32, height: u32) -> f64 {
@@ -873,7 +894,7 @@ pub enum Layer<'a> {
     IndexedWorld(&'a Mesh, &'a [Transform3D], Option<&'a Transform3D>),
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+#[cfg(any(feature = "window", feature = "soft"))]
 impl<'a> Layer<'a> {
     fn batch(self) -> Option<&'a Batch> {
         match self {
@@ -889,7 +910,10 @@ impl<'a> Layer<'a> {
             Self::IndexedWorld(_, _, _) => None,
         }
     }
+}
 
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+impl<'a> Layer<'a> {
     #[cfg(feature = "textures")]
     fn textured(self) -> Option<&'a TexturedBatch> {
         match self {
@@ -989,10 +1013,7 @@ mod tests {
         assert_eq!(y, 4.);
         assert_eq!(v[0].color, [1, 2, 3, 4]);
         RotationY::radians(0.).apply(&mut []);
-    }
 
-    #[test]
-    fn degrees_match_radians_for_a_quarter_turn() {
         let mut v = [Vertex::new([1., 4., 2.], [1, 2, 3, 4])];
         RotationY::degrees(90.).apply(&mut v);
         let [x, y, z] = v[0].position;
@@ -1217,12 +1238,7 @@ mod tests {
                             f32::from_bits(rng.next() as u32),
                             f32::from_bits(rng.next() as u32),
                         ],
-                        [
-                            rng.next() as u8,
-                            rng.next() as u8,
-                            rng.next() as u8,
-                            rng.next() as u8,
-                        ],
+                        core::array::from_fn(|_| rng.next() as u8),
                     )
                 })
                 .collect();

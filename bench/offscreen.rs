@@ -285,68 +285,54 @@ fn mixed_batch() -> DrawResult<Batch> {
             [200, 40, 90, 128],
         )?;
     }
-    let vertex = |x, y, z, color| Vertex::new([x, y, z], color);
     // Hostile extents, a non-finite vertex, Z crossings and full Z misses.
-    batch.triangle([
-        vertex(-1e30, -1e30, 0., [0, 255, 0, 255]),
-        vertex(1e30, -1e30, 0., [0, 255, 0, 255]),
-        vertex(0., 1e30, 0., [0, 255, 0, 255]),
-    ])?;
-    batch.triangle([
-        vertex(f32::NAN, 0., 0., red),
-        vertex(64., 0., 0., red),
-        vertex(0., 48., 0., red),
-    ])?;
-    batch.triangle([
-        vertex(0., 0., 0., red),
-        vertex(64., 0., 2., red),
-        vertex(0., 48., 0., red),
-    ])?;
-    batch.triangle([
-        vertex(0., 0., 2., red),
-        vertex(64., 0., 2., red),
-        vertex(0., 48., 2., red),
-    ])?;
-    batch.triangle([
-        vertex(0., 0., -2., red),
-        vertex(64., 0., -2., red),
-        vertex(0., 48., -2., red),
-    ])?;
-    batch.triangle([
-        vertex(19., -7., 1.5, [26, 51, 18, 255]),
-        vertex(10., 24., -1.5, [26, 51, 18, 255]),
-        vertex(14.5, 8.5, 1.5, [26, 51, 18, 255]),
-    ])?;
+    for (points, color) in [
+        (
+            [[-1e30, -1e30, 0.], [1e30, -1e30, 0.], [0., 1e30, 0.]],
+            [0, 255, 0, 255],
+        ),
+        ([[f32::NAN, 0., 0.], [64., 0., 0.], [0., 48., 0.]], red),
+        ([[0., 0., 0.], [64., 0., 2.], [0., 48., 0.]], red),
+        ([[0., 0., 2.], [64., 0., 2.], [0., 48., 2.]], red),
+        ([[0., 0., -2.], [64., 0., -2.], [0., 48., -2.]], red),
+        (
+            [[19., -7., 1.5], [10., 24., -1.5], [14.5, 8.5, 1.5]],
+            [26, 51, 18, 255],
+        ),
+    ] {
+        batch.triangle(points.map(|p| Vertex::new(p, color)))?;
+    }
     Ok(batch)
 }
 
 fn run(mode: &str, iterations: usize) -> DrawResult<u64> {
     let mut hash = 0xcbf2_9ce4_8422_2325;
     let (base, direct) = parse_mode(mode);
-    if base == "resize" {
-        let draw = Draw::Batch(batch_from_rects(&spread_rects())?);
-        let mut target = Offscreen::new(SIZES[0].0, SIZES[0].1)?;
-        for &(width, height) in &SIZES {
-            target.resize(width, height)?;
-            draw_frame(&mut target, &draw, &mut hash);
-        }
-        alloc_meter::reset_cost();
-        for i in 0..iterations {
-            let (width, height) = SIZES[i % SIZES.len()];
-            target.resize(width, height)?;
-            draw_frame(&mut target, &draw, &mut hash);
-        }
-        return Ok(hash);
-    }
-    let draw = if base == "mixed" {
+    let resized = base == "resize";
+    let draw = if resized {
+        Draw::Batch(batch_from_rects(&spread_rects())?)
+    } else if base == "mixed" {
         Draw::Batch(mixed_batch()?)
     } else {
         workload(base, direct)?
     };
-    let (width, height) = target_size(base);
+    let (width, height) = if resized { SIZES[0] } else { target_size(base) };
     let mut target = Offscreen::new(width, height)?;
-    for _ in 0..(iterations / 20).max(1) {
-        draw_frame(&mut target, &draw, &mut hash);
+    let frame = |target: &mut Offscreen, index: usize, hash: &mut u64| -> DrawResult<()> {
+        if resized {
+            let (width, height) = SIZES[index % SIZES.len()];
+            target.resize(width, height)?;
+        }
+        draw_frame(target, &draw, hash);
+        Ok(())
+    };
+    let warmup = if resized {
+        SIZES.len()
+    } else {
+        (iterations / 20).max(1)
+    };
+    for index in 0..warmup {
+        frame(&mut target, index, &mut hash)?;
     }
     alloc_meter::reset_cost();
     let repeat = if base == "tiny" {
@@ -356,8 +342,8 @@ fn run(mode: &str, iterations: usize) -> DrawResult<u64> {
     } else {
         iterations
     };
-    for _ in 0..repeat {
-        draw_frame(&mut target, &draw, &mut hash);
+    for index in 0..repeat {
+        frame(&mut target, index, &mut hash)?;
     }
     Ok(hash)
 }

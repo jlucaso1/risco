@@ -54,14 +54,6 @@ impl App {
         self.left_control || self.right_control
     }
 
-    fn insert(&mut self, text: char) {
-        self.text.push(text);
-    }
-
-    fn backspace(&mut self) {
-        self.text.pop();
-    }
-
     fn shape_at(&self, position: [f32; 2], layout: &Layout) -> CursorShape {
         if inside(layout.button, position) {
             CursorShape::Pointer
@@ -124,9 +116,7 @@ fn main() -> DrawResult {
                     Event::Idle => {}
                     Event::Redraw { .. } => {
                         if let Ok(published) = consumed.try_recv() {
-                            for scalar in published.chars() {
-                                app.insert(scalar);
-                            }
+                            app.text.push_str(&published);
                         }
                         let size = window.size().map(|n| n as f32);
                         let scale = window.buffer_scale();
@@ -166,10 +156,14 @@ fn main() -> DrawResult {
                                             app.text = pasted;
                                         }
                                     }
-                                    Key::BACKSPACE if pressed => app.backspace(),
+                                    Key::BACKSPACE if pressed => {
+                                        app.text.pop();
+                                    }
                                     _ => {}
                                 },
-                                InputEvent::Text(scalar) => app.insert(scalar),
+                                InputEvent::Text(scalar) => {
+                                    app.text.push(scalar);
+                                }
                                 InputEvent::Reset => {
                                     app.left_control = false;
                                     app.right_control = false;
@@ -974,14 +968,12 @@ mod tests {
     #[test]
     fn typing_backspace_and_paste_replacement() {
         let mut app = App::default();
-        for scalar in "hé".chars() {
-            app.insert(scalar);
-        }
+        app.text.push_str("hé");
         assert_eq!(app.text, "hé");
-        app.backspace();
+        app.text.pop();
         assert_eq!(app.text, "h");
         app.text = "clip".to_owned();
-        app.backspace();
+        app.text.pop();
         assert_eq!(app.text, "cli");
     }
 

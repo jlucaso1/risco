@@ -28,28 +28,26 @@ fn octahedron() -> DrawResult<Mesh> {
 
 fn floor_grid() -> DrawResult<Batch> {
     let mut batch = Batch::default();
-    let strip = |batch: &mut Batch, a: [f32; 2], b: [f32; 2]| -> DrawResult {
-        let quad = |x: f32, z: f32| Vertex::new([x, -1.6, z], GRID);
-        batch.quad([
-            quad(a[0], a[1]),
-            quad(b[0], b[1]),
-            quad(b[0], b[1] + 0.04),
-            quad(a[0], a[1] + 0.04),
-        ])
-    };
-    let strip_z = |batch: &mut Batch, a: [f32; 2], b: [f32; 2]| -> DrawResult {
-        let quad = |x: f32, z: f32| Vertex::new([x, -1.6, z], [65, 110, 137, 255]);
-        batch.quad([
-            quad(a[0], a[1]),
-            quad(b[0], b[1]),
-            quad(b[0] + 0.04, b[1]),
-            quad(a[0] + 0.04, a[1]),
-        ])
-    };
+    let strip =
+        |batch: &mut Batch, a: [f32; 2], b: [f32; 2], color: Color, off: [f32; 2]| -> DrawResult {
+            let quad = |x: f32, z: f32| Vertex::new([x, -1.6, z], color);
+            batch.quad([
+                quad(a[0], a[1]),
+                quad(b[0], b[1]),
+                quad(b[0] + off[0], b[1] + off[1]),
+                quad(a[0] + off[0], a[1] + off[1]),
+            ])
+        };
     for i in -4..=4 {
         let at = i as f32 * 1.2;
-        strip(&mut batch, [-4.8, at], [4.8, at])?;
-        strip_z(&mut batch, [at, -4.8], [at, 4.8])?;
+        strip(&mut batch, [-4.8, at], [4.8, at], GRID, [0., 0.04])?;
+        strip(
+            &mut batch,
+            [at, -4.8],
+            [at, 4.8],
+            [65, 110, 137, 255],
+            [0.04, 0.],
+        )?;
     }
     batch.retain();
     Ok(batch)

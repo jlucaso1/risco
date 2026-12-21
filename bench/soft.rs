@@ -243,22 +243,23 @@ fn frame_hash(target: &Offscreen, hash: &mut u64) {
     profile::fnv1a_update(hash, target.pixels());
 }
 
-fn run_flat(mode: &str, batch: &Batch, frames: usize, threads: usize) -> DrawResult<u64> {
+fn run<F>(mode: &str, frames: usize, threads: usize, mut frame: F) -> DrawResult<u64>
+where
+    F: FnMut(&mut Offscreen, usize) -> DrawResult,
+{
     let mut target = Offscreen::new(800, 520)?;
     target.set_threads(threads);
     let mut hash = 0xcbf2_9ce4_8422_2325;
-    for _ in 0..20 {
-        target.clear(CLEAR);
-        target.draw_batch(batch);
+    for index in 0..20 {
+        frame(&mut target, index)?;
         frame_hash(&target, &mut hash);
     }
     alloc_meter::reset_cost();
     let start = Instant::now();
     let mut draw_time = std::time::Duration::ZERO;
-    for _ in 0..frames {
+    for index in 0..frames {
         let draw_start = Instant::now();
-        target.clear(CLEAR);
-        target.draw_batch(batch);
+        frame(&mut target, 20 + index)?;
         draw_time += draw_start.elapsed();
         frame_hash(&target, &mut hash);
     }
@@ -267,82 +268,12 @@ fn run_flat(mode: &str, batch: &Batch, frames: usize, threads: usize) -> DrawRes
     Ok(hash)
 }
 
-fn run_mesh(mode: &str, frames: usize, threads: usize) -> DrawResult<u64> {
-    let mesh = sphere_mesh()?;
-    let retained = mode == "mesh-retained";
-    let mut batch = Batch::default();
-    if retained {
-        batch.mesh_instance(&mesh, Transform3D::IDENTITY)?;
-        batch.retain();
+fn world(batch: &Batch) -> Composition<'_, 1> {
+    Composition {
+        clear: CLEAR,
+        camera: Camera::default(),
+        layers: [Layer::World(batch)],
     }
-    let mut target = Offscreen::new(800, 520)?;
-    target.set_threads(threads);
-    let mut hash = 0xcbf2_9ce4_8422_2325;
-    let draw = |target: &mut Offscreen, batch: &Batch| -> DrawResult {
-        target.draw_composition(&Composition {
-            clear: CLEAR,
-            camera: Camera::default(),
-            layers: [Layer::World(batch)],
-        })
-    };
-    for frame in 0..20 {
-        if !retained {
-            batch.clear();
-            let angle = frame as f32 * 0.02;
-            batch.mesh_instance(&mesh, Transform3D::rotation_y(angle))?;
-        }
-        draw(&mut target, &batch)?;
-        frame_hash(&target, &mut hash);
-    }
-    alloc_meter::reset_cost();
-    let start = Instant::now();
-    let mut draw_time = std::time::Duration::ZERO;
-    for frame in 0..frames {
-        let draw_start = Instant::now();
-        if !retained {
-            batch.clear();
-            let angle = (20 + frame) as f32 * 0.02;
-            batch.mesh_instance(&mesh, Transform3D::rotation_y(angle))?;
-        }
-        draw(&mut target, &batch)?;
-        draw_time += draw_start.elapsed();
-        frame_hash(&target, &mut hash);
-    }
-    let elapsed = start.elapsed();
-    report(mode, frames, elapsed, draw_time, hash, target.threads());
-    Ok(hash)
-}
-
-fn run_depth(frames: usize, threads: usize) -> DrawResult<u64> {
-    let mut batch = depth_batch()?;
-    batch.retain();
-    let mut target = Offscreen::new(800, 520)?;
-    target.set_threads(threads);
-    let mut hash = 0xcbf2_9ce4_8422_2325;
-    for _ in 0..20 {
-        target.draw_composition(&Composition {
-            clear: CLEAR,
-            camera: Camera::default(),
-            layers: [Layer::World(&batch)],
-        })?;
-        frame_hash(&target, &mut hash);
-    }
-    alloc_meter::reset_cost();
-    let start = Instant::now();
-    let mut draw_time = std::time::Duration::ZERO;
-    for _ in 0..frames {
-        let draw_start = Instant::now();
-        target.draw_composition(&Composition {
-            clear: CLEAR,
-            camera: Camera::default(),
-            layers: [Layer::World(&batch)],
-        })?;
-        draw_time += draw_start.elapsed();
-        frame_hash(&target, &mut hash);
-    }
-    let elapsed = start.elapsed();
-    report("depth", frames, elapsed, draw_time, hash, target.threads());
-    Ok(hash)
 }
 
 fn report(
@@ -384,17 +315,45 @@ fn main() -> DrawResult {
         _ => usage(),
     };
     match mode {
-        "ui" => run_flat(mode, &ui_batch()?, frames, threads)?,
-        "ui-retained" => {
-            let mut batch = ui_batch()?;
-            batch.retain();
-            run_flat(mode, &batch, frames, threads)?
+        "ui" | "ui-retained" | "flat" | "grad" | "fallback" => {
+            let mut batch = match mode {
+                "ui" | "ui-retained" => ui_batch()?,
+                "flat" => flat_batch()?,
+                "grad" => grad_batch()?,
+                _ => fallback_batch()?,
+            };
+            if mode == "ui-retained" {
+                batch.retain();
+            }
+            run(mode, frames, threads, |target, _| {
+                target.clear(CLEAR);
+                target.draw_batch(&batch);
+                Ok(())
+            })?;
         }
-        "flat" => run_flat(mode, &flat_batch()?, frames, threads)?,
-        "grad" => run_flat(mode, &grad_batch()?, frames, threads)?,
-        "mesh-dynamic" | "mesh-retained" => run_mesh(mode, frames, threads)?,
-        "depth" => run_depth(frames, threads)?,
-        "fallback" => run_flat(mode, &fallback_batch()?, frames, threads)?,
+        "mesh-dynamic" | "mesh-retained" => {
+            let mesh = sphere_mesh()?;
+            let retained = mode == "mesh-retained";
+            let mut batch = Batch::default();
+            if retained {
+                batch.mesh_instance(&mesh, Transform3D::IDENTITY)?;
+                batch.retain();
+            }
+            run(mode, frames, threads, |target, index| {
+                if !retained {
+                    batch.clear();
+                    batch.mesh_instance(&mesh, Transform3D::rotation_y(index as f32 * 0.02))?;
+                }
+                target.draw_composition(&world(&batch))
+            })?;
+        }
+        "depth" => {
+            let mut batch = depth_batch()?;
+            batch.retain();
+            run(mode, frames, threads, |target, _| {
+                target.draw_composition(&world(&batch))
+            })?;
+        }
         _ => unreachable!("mode checked in main"),
     };
     Ok(())

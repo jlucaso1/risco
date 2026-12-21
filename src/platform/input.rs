@@ -409,7 +409,7 @@ impl HeldCodes {
         let Some(index) = self.codes[..self.len].iter().position(|&held| held == code) else {
             return false;
         };
-        self.codes[index..self.len].rotate_left(1);
+        self.codes.copy_within(index + 1..self.len, index);
         self.len -= 1;
         true
     }
@@ -551,16 +551,21 @@ impl InputTracker {
     /// as pressed, as on repeat. The reset queues only when a new
     /// code cannot join a full held set.
     pub(crate) fn press_key_event(&mut self, code: u32) -> bool {
-        if self.held_keys.contains(code) || self.held_keys.press(code) {
-            self.queue(key_ctor(code, true))
-        } else {
-            self.queue_reset()
-        }
+        self.press_event(code, key_ctor, false)
     }
 
     pub(crate) fn press_button_event(&mut self, code: u32) -> bool {
-        if self.held_buttons.contains(code) || self.held_buttons.press(code) {
-            self.queue(button_ctor(code, true))
+        self.press_event(code, button_ctor, true)
+    }
+
+    fn press_event(&mut self, code: u32, ctor: fn(u32, bool) -> InputEvent, buttons: bool) -> bool {
+        let held = if buttons {
+            &mut self.held_buttons
+        } else {
+            &mut self.held_keys
+        };
+        if held.contains(code) || held.press(code) {
+            self.queue(ctor(code, true))
         } else {
             self.queue_reset()
         }

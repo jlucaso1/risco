@@ -374,10 +374,7 @@ mod tests {
             Image::from_vec(u32::MAX, u32::MAX, vec![0; 4]).err(),
             Some(Error::InvalidImage)
         );
-    }
 
-    #[test]
-    fn image_from_vec_accepts_excess_capacity() {
         // Excess capacity is released on adoption and the shrink may
         // reallocate, so only the pixels and dimensions are pinned,
         // never the pointer.

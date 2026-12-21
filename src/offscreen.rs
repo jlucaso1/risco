@@ -1,7 +1,7 @@
 #[cfg(all(not(feature = "std"), not(test)))]
 use crate::float::Float as _;
 use crate::{
-    Batch, Color, Composition, DrawResult, Error, Layer, Vertex, checked_rgba_bytes,
+    Batch, Color, Composition, DrawResult, Error, Layer, Vertex, checked_rgba_bytes, color01,
     premultiplied_bytes, reserve_exact, straight_bytes, try_vec_filled,
 };
 use alloc::vec::Vec;
@@ -521,22 +521,16 @@ impl Offscreen {
 /// pixel write.
 #[cfg(feature = "soft")]
 fn composition_needs_depth<const N: usize>(scene: &Composition<'_, N>) -> bool {
-    for layer in &scene.layers {
-        match layer {
-            Layer::Flat(_) | Layer::Backdrop(_) | Layer::Empty => {}
-            Layer::World(batch) if !batch.vertices().is_empty() => return true,
-            #[cfg(feature = "mesh3d")]
-            Layer::WorldView(batch, _) if !batch.vertices().is_empty() => return true,
-            #[cfg(feature = "mesh3d")]
-            Layer::IndexedWorld(mesh, instances, _)
-                if !instances.is_empty() && !mesh.indices().is_empty() =>
-            {
-                return true;
-            }
-            _ => {}
+    scene.layers.iter().any(|layer| match layer {
+        Layer::Flat(_) | Layer::Backdrop(_) | Layer::Empty => false,
+        #[cfg(feature = "mesh3d")]
+        Layer::IndexedWorld(mesh, instances, _) => {
+            !instances.is_empty() && !mesh.indices().is_empty()
         }
-    }
-    false
+        _ => (*layer)
+            .batch()
+            .is_some_and(|batch| !batch.vertices().is_empty()),
+    })
 }
 
 /// Whether any layer of this composition will dispatch to the
@@ -665,6 +659,7 @@ enum SurfaceState<'a> {
 
 #[cfg(feature = "soft")]
 impl SurfaceState<'_> {
+    #[cfg(feature = "std")]
     fn get(&self) -> &SoftState {
         match self {
             Self::Owned(state) => state,
@@ -1161,8 +1156,8 @@ impl Target<'_> {
         if y_start >= y_end {
             return;
         }
-        let from: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(left_color[i]) / 255.));
-        let to: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(right_color[i]) / 255.));
+        let from = color01(left_color);
+        let to = color01(right_color);
         let span = right - left;
         // Byte-scale affine coefficients per channel. Evaluating
         // base + t * slope with t from the reciprocal differs from
@@ -1266,8 +1261,8 @@ impl Target<'_> {
         let (x_start, x_end, y_start, y_end, top, bottom, top_color, bottom_color, _) = gradient;
         let y_start = y_start.max(self.strip_top);
         let y_end = y_end.min(self.strip_bottom);
-        let from: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(top_color[i]) / 255.));
-        let to: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(bottom_color[i]) / 255.));
+        let from = color01(top_color);
+        let to = color01(bottom_color);
         let span = bottom - top;
         let mut ambiguous = [0u32; 64];
         let mut ambiguous_count = 0usize;
@@ -1545,16 +1540,7 @@ impl Target<'_> {
         {
             return;
         }
-        let make_node = |vertex: &Vertex| {
-            let [x, y, z] = vertex.position;
-            Node {
-                x: f64::from(x),
-                y: f64::from(y),
-                z: f64::from(z),
-                color: vertex.color.map(|c| f32::from(c) / 255.),
-            }
-        };
-        let nodes = [make_node(&tri[0]), make_node(&tri[1]), make_node(&tri[2])];
+        let nodes = core::array::from_fn(|i| Node::from_vertex(&tri[i]));
         // The common case keeps every Z in range and rasterizes in
         // place. Only a triangle that crosses a plane pays for clipping,
         // and only against the planes it crosses. A clipped
@@ -1812,21 +1798,23 @@ impl Target<'_> {
             && span.tri[1].color[3] == span.tri[2].color[3]
         {
             if span.tri[0].color[3] == 1. {
-                self.rasterize_stepped_inner::<true, true>(span, y_start, y_end);
+                self.rasterize_stepped_inner(span, y_start, y_end, true, true);
             } else {
-                self.rasterize_stepped_inner::<true, false>(span, y_start, y_end);
+                self.rasterize_stepped_inner(span, y_start, y_end, true, false);
             }
         } else {
-            self.rasterize_stepped_inner::<false, false>(span, y_start, y_end);
+            self.rasterize_stepped_inner(span, y_start, y_end, false, false);
         }
     }
 
     #[inline(never)]
-    fn rasterize_stepped_inner<const CONSTANT_ALPHA: bool, const OPAQUE: bool>(
+    fn rasterize_stepped_inner(
         &mut self,
         span: &Span,
         y_start: u32,
         y_end: u32,
+        constant_alpha: bool,
+        opaque: bool,
     ) {
         let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
         let top_left = &span.top_left;
@@ -1864,12 +1852,12 @@ impl Target<'_> {
         // its alpha rounds to 255 from within 255 * 2^-26 of it,
         // so the band still decides every byte.
         let alpha = f64::from(v0.color[3]);
-        let premultiply = if CONSTANT_ALPHA { alpha } else { 1. };
+        let premultiply = if constant_alpha { alpha } else { 1. };
         let step_q = [
             (step_src[0] * premultiply * 255. * 65536.).round() as i64,
             (step_src[1] * premultiply * 255. * 65536.).round() as i64,
             (step_src[2] * premultiply * 255. * 65536.).round() as i64,
-            if CONSTANT_ALPHA {
+            if constant_alpha {
                 0
             } else {
                 (step_src[3] * 16777216.).round() as i64
@@ -1880,7 +1868,7 @@ impl Target<'_> {
                 (src[0] * premultiply * 255. * 65536.).round() as i64,
                 (src[1] * premultiply * 255. * 65536.).round() as i64,
                 (src[2] * premultiply * 255. * 65536.).round() as i64,
-                if CONSTANT_ALPHA {
+                if constant_alpha {
                     (alpha * 16777216.).round() as i64
                 } else {
                     (src[3] * 16777216.).round() as i64
@@ -1948,12 +1936,12 @@ impl Target<'_> {
                     let mut out = [0u8; 4];
                     let mut fallback = false;
                     for channel in 0..3 {
-                        let source = if CONSTANT_ALPHA {
+                        let source = if constant_alpha {
                             src_q[channel]
                         } else {
                             (src_q[channel] * alpha_q) >> 24
                         };
-                        let value = if OPAQUE {
+                        let value = if opaque {
                             source
                         } else {
                             source + ((i64::from(pixel[channel]) * rest_q) >> 8)
@@ -1964,7 +1952,7 @@ impl Target<'_> {
                         }
                         out[channel] = ((value + 32768) >> 16) as u8;
                     }
-                    if OPAQUE {
+                    if opaque {
                         out[3] = 255;
                     } else {
                         let dst_alpha = i64::from(pixel[3]);
@@ -2012,16 +2000,7 @@ impl Target<'_> {
 /// their top-left flags and doubled area, for exact per-pixel
 /// recomputation outside the rasterizer dispatch.
 pub(crate) fn ordered_nodes(tri: &[Vertex; 3]) -> ([Node; 3], [bool; 3], f64) {
-    let mut nodes = [Node::default(); 3];
-    for (node, vertex) in nodes.iter_mut().zip(tri.iter()) {
-        let [x, y, z] = vertex.position;
-        *node = Node {
-            x: f64::from(x),
-            y: f64::from(y),
-            z: f64::from(z),
-            color: vertex.color.map(|c| f32::from(c) / 255.),
-        };
-    }
+    let mut nodes = core::array::from_fn(|i| Node::from_vertex(&tri[i]));
     let area = edge(nodes[0], nodes[1], nodes[2].x, nodes[2].y);
     if area < 0. {
         nodes.swap(1, 2);
@@ -2180,6 +2159,20 @@ pub(crate) struct Node {
     pub(crate) y: f64,
     pub(crate) z: f64,
     pub(crate) color: [f32; 4],
+}
+
+impl Node {
+    /// Rasterizer node of one vertex, with straight f32 color channels.
+    #[inline]
+    fn from_vertex(vertex: &Vertex) -> Self {
+        let [x, y, z] = vertex.position;
+        Self {
+            x: f64::from(x),
+            y: f64::from(y),
+            z: f64::from(z),
+            color: vertex.color.map(|c| f32::from(c) / 255.),
+        }
+    }
 }
 
 // Bounds at the call sites are ordered and finite (0 and a u32 extent, or
@@ -3150,6 +3143,49 @@ mod tests {
         offscreen
     }
 
+    // Draws the quad as one paired batch on the first target and
+    // as two separate single triangles on the second, in order.
+    fn paired_and_separate(
+        width: u32,
+        height: u32,
+        clear: Color,
+        quad: [Vertex; 4],
+    ) -> (Offscreen, Offscreen) {
+        let tris = [[quad[0], quad[1], quad[2]], [quad[0], quad[2], quad[3]]];
+        let mut paired = target(width, height, clear);
+        let mut batch = Batch::default();
+        batch.triangles(&tris).unwrap();
+        paired.draw_batch(&batch);
+        let mut generic = target(width, height, clear);
+        for tri in tris {
+            let mut single = Batch::default();
+            single.triangles(&[tri]).unwrap();
+            generic.draw_batch(&single);
+        }
+        (paired, generic)
+    }
+
+    pub(super) fn world_scene<'a>(batch: &'a Batch, clear: Color) -> Composition<'a, 1> {
+        Composition {
+            clear,
+            camera: Camera::default(),
+            layers: [Layer::World(batch)],
+        }
+    }
+
+    #[cfg(feature = "soft")]
+    pub(super) fn world_backdrop_scene<'a>(
+        world: &'a Batch,
+        backdrop: &'a Batch,
+        clear: Color,
+    ) -> Composition<'a, 2> {
+        Composition {
+            clear,
+            camera: Camera::default(),
+            layers: [Layer::World(world), Layer::Backdrop(backdrop)],
+        }
+    }
+
     fn test_nodes(tri: &[(f32, f32); 3], colors: &[Color; 3]) -> [Node; 3] {
         core::array::from_fn(|i| {
             let (x, y) = tri[i];
@@ -3298,11 +3334,7 @@ mod tests {
                 v(1024., 2., [255, 0, 0, 255]),
             ])
             .unwrap();
-        let want = soft_flat_pixels(&batch, 1024, 1024, clear, None, true);
-        for lanes in [4u8, 8, 16] {
-            let got = soft_flat_pixels(&batch, 1024, 1024, clear, Some(lanes), false);
-            assert_within_one(&got, &want, &format!("thin diagonal lanes {lanes}"));
-        }
+        assert_lanes_scalar(&batch, 1024, 1024, clear, "thin diagonal");
     }
 
     /// Regression for repeated translucent blending. Step
@@ -3404,11 +3436,7 @@ mod tests {
         let draw = |threads: usize| {
             let mut target = Offscreen::with_threads(512, 384, threads).unwrap();
             target
-                .draw_composition(&Composition {
-                    clear: [9, 16, 33, 255],
-                    camera: Camera::default(),
-                    layers: [Layer::World(&batch)],
-                })
+                .draw_composition(&world_scene(&batch, [9, 16, 33, 255]))
                 .unwrap();
             target.pixels().to_vec()
         };
@@ -3467,11 +3495,7 @@ mod tests {
         let draw = |threads: usize| {
             let mut target = Offscreen::with_threads(512, 384, threads).unwrap();
             target
-                .draw_composition(&Composition {
-                    clear: [9, 16, 33, 255],
-                    camera: Camera::default(),
-                    layers: [Layer::World(&batch)],
-                })
+                .draw_composition(&world_scene(&batch, [9, 16, 33, 255]))
                 .unwrap();
             target.pixels().to_vec()
         };
@@ -3520,11 +3544,7 @@ mod tests {
         let draw = |threads: usize| {
             let mut target = Offscreen::with_threads(512, 384, threads).unwrap();
             target
-                .draw_composition(&Composition {
-                    clear: [9, 16, 33, 255],
-                    camera: Camera::default(),
-                    layers: [Layer::World(&batch)],
-                })
+                .draw_composition(&world_scene(&batch, [9, 16, 33, 255]))
                 .unwrap();
             target.pixels().to_vec()
         };
@@ -4830,11 +4850,7 @@ mod tests {
         // An empty world layer draws nothing.
         let empty = Batch::default();
         offscreen
-            .draw_composition(&Composition {
-                clear: [1, 2, 3, 255],
-                camera: Camera::default(),
-                layers: [Layer::World(&empty)],
-            })
+            .draw_composition(&world_scene(&empty, [1, 2, 3, 255]))
             .unwrap();
         assert_eq!(offscreen.pixel(0, 0), Some([1, 2, 3, 255]));
     }
@@ -5443,32 +5459,14 @@ mod tests {
         let c = vertex(4.5, 4., right);
         let d = vertex(-1e20, 4., left);
         let clear = [9, 16, 33, 255];
-        let mut paired = target(4, 4, clear);
-        let mut generic = target(4, 4, clear);
-        let mut batch = Batch::default();
-        batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
-        paired.draw_batch(&batch);
-        for tri in [[a, b, c], [a, c, d]] {
-            let mut single = Batch::default();
-            single.triangles(&[tri]).unwrap();
-            generic.draw_batch(&single);
-        }
+        let (paired, generic) = paired_and_separate(4, 4, clear, [a, b, c, d]);
         assert_eq!(generic.pixels(), paired.pixels());
         // Transposed case: the gradient runs along y at the same scale.
         let a = vertex(-1e20, -1e20, left);
         let b = vertex(4., -1e20, left);
         let c = vertex(4., 4.5, right);
         let d = vertex(-1e20, 4.5, right);
-        let mut paired = target(4, 4, clear);
-        let mut generic = target(4, 4, clear);
-        let mut batch = Batch::default();
-        batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
-        paired.draw_batch(&batch);
-        for tri in [[a, b, c], [a, c, d]] {
-            let mut single = Batch::default();
-            single.triangles(&[tri]).unwrap();
-            generic.draw_batch(&single);
-        }
+        let (paired, generic) = paired_and_separate(4, 4, clear, [a, b, c, d]);
         assert_eq!(generic.pixels(), paired.pixels());
     }
 
@@ -5485,67 +5483,30 @@ mod tests {
         let b = vertex(1., 0., black);
         let c = vertex(1., 3., white);
         let d = vertex(0., 3., white);
-        let mut paired = target(1, 3, [0, 0, 0, 0]);
-        let mut generic = target(1, 3, [0, 0, 0, 0]);
-        let mut batch = Batch::default();
-        batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
-        paired.draw_batch(&batch);
-        for tri in [[a, b, c], [a, c, d]] {
-            let mut single = Batch::default();
-            single.triangles(&[tri]).unwrap();
-            generic.draw_batch(&single);
-        }
+        let (paired, generic) = paired_and_separate(1, 3, [0, 0, 0, 0], [a, b, c, d]);
         assert_eq!(paired.pixel(0, 0), Some([42, 42, 42, 255]));
         assert_eq!(generic.pixels(), paired.pixels());
     }
 
     #[test]
-    fn horizontal_gradient_ambiguous_columns_match_the_general_blend() {
+    fn horizontal_gradient_matches_general_blend_at_any_width() {
         // Transposed tie case: pixel (0, 0) sits on an exact
         // half-byte affine value with interpolated alpha just
-        // under 1 in the general path.
+        // under 1 in the general path. The wide case also runs
+        // wider than one 512-column block, so every block must
+        // land at its own destination offset in the copied rows.
         let vertex = |x, y, color| Vertex::new([x, y, 0.], color);
         let black = [0, 0, 0, 255];
         let white = [255, 255, 255, 255];
-        let a = vertex(0., 0., black);
-        let b = vertex(3., 0., white);
-        let c = vertex(3., 1., white);
-        let d = vertex(0., 1., black);
-        let mut paired = target(3, 1, [0, 0, 0, 0]);
-        let mut generic = target(3, 1, [0, 0, 0, 0]);
-        let mut batch = Batch::default();
-        batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
-        paired.draw_batch(&batch);
-        for tri in [[a, b, c], [a, c, d]] {
-            let mut single = Batch::default();
-            single.triangles(&[tri]).unwrap();
-            generic.draw_batch(&single);
+        for (width, height) in [(3., 1.), (1024., 2.)] {
+            let a = vertex(0., 0., black);
+            let b = vertex(width, 0., white);
+            let c = vertex(width, height, white);
+            let d = vertex(0., height, black);
+            let (paired, generic) =
+                paired_and_separate(width as u32, height as u32, [0, 0, 0, 0], [a, b, c, d]);
+            assert_eq!(generic.pixels(), paired.pixels(), "width={width}");
         }
-        assert_eq!(generic.pixels(), paired.pixels());
-    }
-
-    #[test]
-    fn wide_horizontal_gradient_copies_each_block_to_its_own_columns() {
-        // Wider than one 512-column block: every block must land
-        // at its own destination offset in the copied rows.
-        let vertex = |x, y, color| Vertex::new([x, y, 0.], color);
-        let black = [0, 0, 0, 255];
-        let white = [255, 255, 255, 255];
-        let a = vertex(0., 0., black);
-        let b = vertex(1024., 0., white);
-        let c = vertex(1024., 2., white);
-        let d = vertex(0., 2., black);
-        let mut paired = target(1024, 2, [0, 0, 0, 0]);
-        let mut generic = target(1024, 2, [0, 0, 0, 0]);
-        let mut batch = Batch::default();
-        batch.triangles(&[[a, b, c], [a, c, d]]).unwrap();
-        paired.draw_batch(&batch);
-        for tri in [[a, b, c], [a, c, d]] {
-            let mut single = Batch::default();
-            single.triangles(&[tri]).unwrap();
-            generic.draw_batch(&single);
-        }
-        assert_eq!(generic.pixels(), paired.pixels());
     }
 
     #[test]
@@ -6017,11 +5978,7 @@ mod tests {
             .unwrap();
         let rejected = {
             let mut surface = SurfaceMut::new(&mut buffer[2..], width, height, stride).unwrap();
-            surface.draw_composition(&Composition {
-                clear: [255; 4],
-                camera: Camera::default(),
-                layers: [Layer::World(&world)],
-            })
+            surface.draw_composition(&world_scene(&world, [255; 4]))
         };
         #[cfg(feature = "soft")]
         {
@@ -6116,12 +6073,7 @@ mod tests {
                 .collect();
             let mut batch = Batch::default();
             for _ in 0..24 {
-                let color = [
-                    rng.next() as u8,
-                    rng.next() as u8,
-                    rng.next() as u8,
-                    rng.next() as u8,
-                ];
+                let color = core::array::from_fn(|_| rng.next() as u8);
                 let x = rng.int_in(-4, 14) as f32 + 0.25 * rng.below(4) as f32;
                 let y = rng.int_in(-4, 12) as f32 + 0.25 * rng.below(4) as f32;
                 if rng.below(2) == 0 {
@@ -6136,12 +6088,7 @@ mod tests {
                                 rng.int_in(-4, 16) as f32,
                                 rng.int_in(-2, 3) as f32,
                             ],
-                            [
-                                rng.next() as u8,
-                                rng.next() as u8,
-                                rng.next() as u8,
-                                rng.next() as u8,
-                            ],
+                            core::array::from_fn(|_| rng.next() as u8),
                         )
                     };
                     batch
@@ -6203,6 +6150,18 @@ mod tests {
         offscreen.pixels().to_vec()
     }
 
+    // Lane overrides and the dispatched path vs the scalar reference.
+    #[cfg(feature = "soft")]
+    fn assert_lanes_scalar(batch: &Batch, width: u32, height: u32, clear: Color, context: &str) {
+        let want = soft_flat_pixels(batch, width, height, clear, None, true);
+        for lanes in [4u8, 8, 16] {
+            let got = soft_flat_pixels(batch, width, height, clear, Some(lanes), false);
+            assert_within_one(&got, &want, &format!("{context} lanes {lanes}"));
+        }
+        let got = soft_flat_pixels(batch, width, height, clear, None, false);
+        assert_within_one(&got, &want, &format!("{context} dispatched"));
+    }
+
     #[cfg(feature = "soft")]
     fn soft_deck(rng: &mut TestRng) -> Batch {
         let mut batch = Batch::default();
@@ -6255,13 +6214,7 @@ mod tests {
         for seed in [1u64, 7, 42, 0x5eed] {
             let mut rng = TestRng::new(seed);
             let batch = soft_deck(&mut rng);
-            let want = soft_flat_pixels(&batch, 64, 48, clear, None, true);
-            for lanes in [4u8, 8, 16] {
-                let got = soft_flat_pixels(&batch, 64, 48, clear, Some(lanes), false);
-                assert_within_one(&got, &want, &format!("seed {seed} lanes {lanes}"));
-            }
-            let got = soft_flat_pixels(&batch, 64, 48, clear, None, false);
-            assert_within_one(&got, &want, &format!("seed {seed} dispatched"));
+            assert_lanes_scalar(&batch, 64, 48, clear, &format!("seed {seed}"));
         }
     }
 
@@ -6302,13 +6255,7 @@ mod tests {
                 v(6., 44., [0, 0, 255, 255]),
             ])
             .unwrap();
-        let want = soft_flat_pixels(&batch, 64, 48, clear, None, true);
-        for lanes in [4u8, 8, 16] {
-            let got = soft_flat_pixels(&batch, 64, 48, clear, Some(lanes), false);
-            assert_within_one(&got, &want, &format!("tail lanes {lanes}"));
-        }
-        let got = soft_flat_pixels(&batch, 64, 48, clear, None, false);
-        assert_within_one(&got, &want, "tail dispatched");
+        assert_lanes_scalar(&batch, 64, 48, clear, "tail");
     }
 
     /// Saturated steep gradients: the opaque clamp moved from
@@ -6347,13 +6294,7 @@ mod tests {
         ] {
             batch.triangle(tri).unwrap();
         }
-        let want = soft_flat_pixels(&batch, 64, 48, clear, None, true);
-        for lanes in [4u8, 8, 16] {
-            let got = soft_flat_pixels(&batch, 64, 48, clear, Some(lanes), false);
-            assert_within_one(&got, &want, &format!("saturated lanes {lanes}"));
-        }
-        let got = soft_flat_pixels(&batch, 64, 48, clear, None, false);
-        assert_within_one(&got, &want, "saturated dispatched");
+        assert_lanes_scalar(&batch, 64, 48, clear, "saturated");
     }
 
     #[cfg(feature = "soft")]
@@ -6454,6 +6395,20 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "soft")]
+    fn assert_cache_empty(offscreen: &mut Offscreen, context: &str) {
+        let target = offscreen.target();
+        // SAFETY: test reads the cache on the owning thread outside any strip job.
+        let cache = unsafe { &*target.cache.get() };
+        assert!(cache.is_empty(), "{context} entry retained");
+    }
+
+    #[cfg(feature = "soft")]
+    fn assert_second_draw_matches(offscreen: &Offscreen, first: &[u8], want: &[u8], context: &str) {
+        assert_eq!(offscreen.pixels(), first, "{context} second draw");
+        assert_within_one(offscreen.pixels(), want, &format!("{context} second draw"));
+    }
+
     /// A retained flat entry past the 64 MiB ceiling is refused
     /// before its snapshot copy. Both draws take the dynamic path
     /// and stay within one step of the scalar reference.
@@ -6483,21 +6438,10 @@ mod tests {
         offscreen.draw_batch(&batch);
         let first = offscreen.pixels().to_vec();
         assert_within_one(&first, &want, "oversized flat first draw");
-        {
-            let target = offscreen.target();
-            // SAFETY: test reads the cache on the owning thread
-            // outside any strip job.
-            let cache = unsafe { &*target.cache.get() };
-            assert!(cache.is_empty(), "oversized flat entry retained");
-        }
+        assert_cache_empty(&mut offscreen, "oversized flat");
         offscreen.clear(clear);
         offscreen.draw_batch(&batch);
-        assert_eq!(
-            offscreen.pixels(),
-            first.as_slice(),
-            "oversized flat second draw"
-        );
-        assert_within_one(offscreen.pixels(), &want, "oversized flat second draw");
+        assert_second_draw_matches(&offscreen, &first, &want, "oversized flat");
     }
 
     /// Same ceiling on the world stream. The exact size needs the
@@ -6523,30 +6467,15 @@ mod tests {
                 .unwrap();
         }
         batch.retain();
-        let scene = Composition {
-            clear,
-            camera: Camera::default(),
-            layers: [Layer::World(&batch)],
-        };
+        let scene = world_scene(&batch, clear);
         let want = soft_world_pixels(&scene, 64, 48, None, true);
         let mut offscreen = Offscreen::new(64, 48).unwrap();
         offscreen.draw_composition(&scene).unwrap();
         let first = offscreen.pixels().to_vec();
         assert_within_one(&first, &want, "oversized world first draw");
-        {
-            let target = offscreen.target();
-            // SAFETY: test reads the cache on the owning thread
-            // outside any strip job.
-            let cache = unsafe { &*target.cache.get() };
-            assert!(cache.is_empty(), "oversized world entry retained");
-        }
+        assert_cache_empty(&mut offscreen, "oversized world");
         offscreen.draw_composition(&scene).unwrap();
-        assert_eq!(
-            offscreen.pixels(),
-            first.as_slice(),
-            "oversized world second draw"
-        );
-        assert_within_one(offscreen.pixels(), &want, "oversized world second draw");
+        assert_second_draw_matches(&offscreen, &first, &want, "oversized world");
     }
 
     #[cfg(feature = "soft")]
@@ -6593,11 +6522,7 @@ mod tests {
                 batch.triangle(near).unwrap();
                 batch.triangle(far).unwrap();
             }
-            let scene = Composition {
-                clear: [0, 255, 0, 255],
-                camera: Camera::default(),
-                layers: [Layer::World(&batch)],
-            };
+            let scene = world_scene(&batch, [0, 255, 0, 255]);
             for skip in [true, false] {
                 let pixels = soft_world_pixels(&scene, 16, 16, None, skip);
                 let center = 8 * (16 * 4) + 8 * 4;
@@ -6628,11 +6553,7 @@ mod tests {
             [0, 255, 0, 255],
         ))
         .unwrap();
-        let scene = Composition {
-            clear: [0, 0, 255, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&tied)],
-        };
+        let scene = world_scene(&tied, [0, 0, 255, 255]);
         for skip in [true, false] {
             let pixels = soft_world_pixels(&scene, 16, 16, None, skip);
             let center = 8 * (16 * 4) + 8 * 4;
@@ -6656,11 +6577,7 @@ mod tests {
         };
         tied_up.triangle(flat_up([255, 0, 0, 255])).unwrap();
         tied_up.triangle(flat_up([0, 255, 0, 255])).unwrap();
-        let scene = Composition {
-            clear: [0, 0, 255, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&tied_up)],
-        };
+        let scene = world_scene(&tied_up, [0, 0, 255, 255]);
         for skip in [true, false] {
             let pixels = soft_world_pixels(&scene, 16, 16, None, skip);
             let center = 8 * (16 * 4) + 8 * 4;
@@ -6696,11 +6613,7 @@ mod tests {
                 Vertex::new([0., 2., -2.], [255, 0, 0, 255]),
             ])
             .unwrap();
-        let scene = Composition {
-            clear: [0, 255, 0, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&batch)],
-        };
+        let scene = world_scene(&batch, [0, 255, 0, 255]);
         for skip in [true, false] {
             let pixels = soft_world_pixels(&scene, 64, 48, None, skip);
             let at = 37 * (64 * 4) + 14 * 4;
@@ -6725,11 +6638,7 @@ mod tests {
         batch
             .triangle(points.map(|v| Vertex::new(v.position, [0, 255, 0, 255])))
             .unwrap();
-        let scene = Composition {
-            clear: [0, 0, 255, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&batch)],
-        };
+        let scene = world_scene(&batch, [0, 0, 255, 255]);
         for skip in [true, false] {
             let pixels = soft_world_pixels(&scene, 128, 96, None, skip);
             let green = pixels
@@ -6762,11 +6671,7 @@ mod tests {
         batch
             .triangle(points.map(|v| Vertex::new(v.position, [0, 255, 0, 255])))
             .unwrap();
-        let scene = Composition {
-            clear: [0, 0, 255, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&batch)],
-        };
+        let scene = world_scene(&batch, [0, 0, 255, 255]);
         let want = soft_world_pixels(&scene, 1024, 260, None, true);
         for lanes in [4u8, 8, 16] {
             let got = soft_world_pixels(&scene, 1024, 260, Some(lanes), false);
@@ -6826,11 +6731,7 @@ mod tests {
             .unwrap();
         scenes.push((tied, false));
         for (batch, full_cover) in &scenes {
-            let scene = Composition {
-                clear: [0, 0, 255, 255],
-                camera: Camera::default(),
-                layers: [Layer::World(batch)],
-            };
+            let scene = world_scene(batch, [0, 0, 255, 255]);
             for skip in [true, false] {
                 let pixels = soft_world_pixels(&scene, 400, 260, None, skip);
                 if *full_cover {
@@ -6892,11 +6793,7 @@ mod tests {
             kept.triangle(tri).unwrap();
         }
         kept.retain();
-        let scene = Composition {
-            clear: [0, 0, 255, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&kept)],
-        };
+        let scene = world_scene(&kept, [0, 0, 255, 255]);
         let scalar = soft_world_pixels(&scene, 400, 260, None, true);
         let simd = soft_world_pixels(&scene, 400, 260, None, false);
         let center = (130 * 400 + 200) * 4;
@@ -6942,11 +6839,7 @@ mod tests {
             });
             batch.triangle(tri).unwrap();
         }
-        let scene = Composition {
-            clear: [9, 16, 33, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&batch)],
-        };
+        let scene = world_scene(&batch, [9, 16, 33, 255]);
         let want = soft_world_pixels(&scene, 48, 36, None, true);
         for lanes in [4u8, 8, 16] {
             assert_eq!(
@@ -6997,11 +6890,7 @@ mod tests {
                 Vertex::new([3.8, 4.5, 1.5], [60, 90, 230, 200]),
             ])
             .unwrap();
-        let scene = Composition {
-            clear: [9, 16, 33, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&batch)],
-        };
+        let scene = world_scene(&batch, [9, 16, 33, 255]);
         let want = soft_world_pixels(&scene, 64, 48, None, true);
         for lanes in [4u8, 8, 16] {
             let got = soft_world_pixels(&scene, 64, 48, Some(lanes), false);
@@ -7036,11 +6925,7 @@ mod tests {
             .unwrap();
         let mut backdrop = Batch::default();
         backdrop.rect(0., 0., 16., 16., [0, 0, 255, 255]).unwrap();
-        let scene = Composition {
-            clear: [0, 255, 0, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&world), Layer::Backdrop(&backdrop)],
-        };
+        let scene = world_backdrop_scene(&world, &backdrop, [0, 255, 0, 255]);
         for skip in [true, false] {
             let pixels = soft_world_pixels(&scene, 16, 16, None, skip);
             let center = 4 * (16 * 4) + 8 * 4;
@@ -7071,11 +6956,7 @@ mod tests {
         assert_eq!(&want[center..center + 4], &[128, 0, 127, 255]);
         // A later backdrop-only composition must not test against
         // depth written by an earlier composition.
-        let scene = Composition {
-            clear: [0, 255, 0, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&world), Layer::Backdrop(&backdrop)],
-        };
+        let scene = world_backdrop_scene(&world, &backdrop, [0, 255, 0, 255]);
         let mut persistent = Offscreen::new(16, 16).unwrap();
         persistent.draw_composition(&scene).unwrap();
         persistent
@@ -7104,11 +6985,7 @@ mod tests {
             Vertex::new([0., 2., -57.938305], [255, 0, 0, 255]),
         ])
         .unwrap();
-        let scene = Composition {
-            clear: [0, 255, 0, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&far), Layer::Backdrop(&backdrop)],
-        };
+        let scene = world_backdrop_scene(&far, &backdrop, [0, 255, 0, 255]);
         for skip in [true, false] {
             let pixels = soft_world_pixels(&scene, 16, 16, None, skip);
             let center = 8 * (16 * 4) + 8 * 4;
@@ -7139,11 +7016,7 @@ mod tests {
                 Vertex::new([50., 90., 0.], [240, 180, 20, 255]),
             ])
             .unwrap();
-        let scene = Composition {
-            clear: [0, 255, 0, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&world), Layer::Backdrop(&backdrop)],
-        };
+        let scene = world_backdrop_scene(&world, &backdrop, [0, 255, 0, 255]);
         let want = soft_world_pixels(&scene, 96, 64, None, true);
         assert_eq!(soft_world_pixels(&scene, 96, 64, None, false), want);
     }
@@ -7191,11 +7064,7 @@ mod tests {
             ])
             .unwrap();
         batch.retain();
-        let scene = Composition {
-            clear: [9, 16, 33, 255],
-            camera: Camera::default(),
-            layers: [Layer::World(&batch)],
-        };
+        let scene = world_scene(&batch, [9, 16, 33, 255]);
         let want = soft_world_pixels(&scene, 32, 24, None, true);
         let mut offscreen = Offscreen::new(32, 24).unwrap();
         for _ in 0..2 {
@@ -7370,11 +7239,20 @@ mod thread_tests {
     }
 
     #[test]
-    fn threaded_flat_matches_single_thread() {
-        let batch = deck_batch();
-        let single = render_flat(1, &batch);
-        for threads in [2usize, 3, 4, 8] {
-            assert_eq!(render_flat(threads, &batch), single, "threads={threads}");
+    fn threaded_flat_and_retained_match_single_thread() {
+        for retained in [false, true] {
+            let mut batch = deck_batch();
+            if retained {
+                batch.retain();
+            }
+            let single = render_flat(1, &batch);
+            for threads in [2usize, 3, 4, 8] {
+                assert_eq!(
+                    render_flat(threads, &batch),
+                    single,
+                    "threads={threads} retained={retained}"
+                );
+            }
         }
     }
 
@@ -7503,16 +7381,6 @@ mod thread_tests {
     }
 
     #[test]
-    fn threaded_retained_flat_matches_single_thread() {
-        let mut batch = deck_batch();
-        batch.retain();
-        let single = render_flat(1, &batch);
-        for threads in [2usize, 4] {
-            assert_eq!(render_flat(threads, &batch), single, "threads={threads}");
-        }
-    }
-
-    #[test]
     fn threaded_world_and_backdrop_match_single_thread() {
         let world = world_batch();
         let mut retained_world = world_batch();
@@ -7576,11 +7444,7 @@ mod thread_tests {
             let mut target = Offscreen::with_threads(320, 240, threads).unwrap();
             for _ in 0..2 {
                 target
-                    .draw_composition(&Composition {
-                        clear: [9, 16, 33, 255],
-                        camera: Camera::default(),
-                        layers: [Layer::World(&batch)],
-                    })
+                    .draw_composition(&super::tests::world_scene(&batch, [9, 16, 33, 255]))
                     .unwrap();
             }
             target.pixels().to_vec()
@@ -7629,11 +7493,7 @@ mod thread_tests {
             let mut target = Offscreen::with_threads(320, 240, threads).unwrap();
             for _ in 0..2 {
                 target
-                    .draw_composition(&Composition {
-                        clear: [9, 16, 33, 255],
-                        camera: Camera::default(),
-                        layers: [Layer::World(&small_world)],
-                    })
+                    .draw_composition(&super::tests::world_scene(&small_world, [9, 16, 33, 255]))
                     .unwrap();
             }
             target.pixels().to_vec()

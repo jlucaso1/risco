@@ -558,7 +558,7 @@ struct State {
     #[cfg(feature = "soft-present")]
     cpu_released: [Cell<bool>; 4],
     #[cfg(feature = "soft-present")]
-    shm_abgr: Cell<bool>,
+    shm_format: Cell<u32>,
     #[cfg(feature = "soft-present")]
     cpu_frame_active: Cell<bool>,
     wm: Cell<Ptr>,
@@ -1305,13 +1305,14 @@ unsafe fn seat_global_removed(s: &State, name: u32) {
         s.seat_name.set(0);
         s.input.borrow_mut().lose_pointer();
         s.input.borrow_mut().lose_keyboard();
-        for slot in [&s.text_input, &s.cursor_device] {
-            let proxy = slot.replace(null_mut());
-            if !proxy.is_null() {
-                wl_proxy_destroy(proxy);
-            }
-        }
-        for slot in [&s.keyboard, &s.pointer, &s.seat] {
+        // Children first, then the devices and the seat itself.
+        for slot in [
+            &s.text_input,
+            &s.cursor_device,
+            &s.keyboard,
+            &s.pointer,
+            &s.seat,
+        ] {
             let proxy = slot.replace(null_mut());
             if !proxy.is_null() {
                 wl_proxy_destroy(proxy);
@@ -1435,8 +1436,8 @@ unsafe extern "C" fn event(
         if op == 0 && object == s.shm.get() {
             // wl_shm.format. The direct presentation route needs
             // the byte order that matches the rasterizer layout.
-            if (*args).uint == 0x3432_4241 {
-                s.shm_abgr.set(true);
+            if (*args).uint == SHM_FORMAT_ABGR8888 {
+                s.shm_format.set(SHM_FORMAT_ABGR8888);
             }
             return 0;
         }
@@ -1636,22 +1637,6 @@ struct CpuPool {
     buffers: [Ptr; 2],
     next: usize,
     map: *mut u8,
-    len: usize,
-    width: u32,
-    height: u32,
-    format: u32,
-}
-
-/// One acquired presentation buffer half, between acquire and
-/// commit. The pointer aims into the current pool mapping at the
-/// buffer offset. It stays valid while the frame is active
-/// because the active guard refuses any other pool operation,
-/// and the window borrow behind the public frame handle refuses
-/// connection teardown, until commit or abandon consumes it.
-#[cfg(feature = "soft-present")]
-struct CpuAcquire {
-    index: usize,
-    ptr: *mut u8,
     len: usize,
     width: u32,
     height: u32,
@@ -2374,10 +2359,12 @@ impl Connection {
             self.dispatch_timed(Some(capped_wait(left)), self.wake_fd())?;
         }
     }
+}
 
+#[cfg(feature = "soft-present")]
+impl Connection {
     /// Whether the compositor advertised `wl_shm`. Checked by
     /// `with_cpu_window` before the body runs.
-    #[cfg(feature = "soft-present")]
     pub fn has_shm(&self) -> bool {
         !self.state.shm.get().is_null()
     }
@@ -2385,7 +2372,6 @@ impl Connection {
     /// Retire the outstanding frame callback so the queued
     /// redraw behind it can proceed. Used when a present is
     /// skipped: no commit remains to complete the callback.
-    #[cfg(feature = "soft-present")]
     fn retire_frame_callback(&self) {
         let callback = self.state.callback.replace(null_mut());
         if !callback.is_null() {
@@ -2399,51 +2385,17 @@ impl Connection {
         self.state.dirty.set(true);
     }
 
-    /// Present one validated straight RGBA8 frame through a
-    /// shared-memory buffer. The pool holds two frames and the
-    /// presenter alternates between them, waiting for the chosen
-    /// buffer release event before rewriting it, so a compositor
-    /// that retains a buffer until its replacement arrives cannot
-    /// deadlock the window thread. On resize the replacement
-    /// pool is created and presented first. The old pool retires
-    /// into a holding slot and is destroyed only after both of
-    /// its buffers release, because a compositor may still be
-    /// reading them and unmapping underneath it would fault. A
-    /// size or scale change that lands during a wait skips this
-    /// frame without attaching it.
-    #[cfg(feature = "soft-present")]
-    pub fn present_pixels(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
-        self.present_frame(pixels, width, height, false)
-    }
-
-    /// Present one premultiplied RGBA8 frame. Same pool, damage
-    /// and commit path as [`Connection::present_pixels`]; only
-    /// the copy into the buffer half differs, because the input
-    /// needs no alpha conversion.
-    #[cfg(feature = "soft-present")]
-    pub fn present_premultiplied(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
-        self.present_frame(pixels, width, height, true)
-    }
-
-    /// Pool format for copied presents. Compositors that
-    /// advertise the rasterizer byte order get it, so the copy
-    /// degenerates to a plain copy. Others keep ARGB8888.
-    #[cfg(feature = "soft-present")]
-    fn cpu_format(&self) -> u32 {
-        if self.state.shm_abgr.get() {
-            SHM_FORMAT_ABGR8888
-        } else {
-            0
-        }
-    }
-
     /// Acquire the next presentation buffer half in `format`,
     /// waiting for its release event. Returns `None` when a size
     /// change landed during the wait and the frame must be
     /// skipped. Only one frame may be active at a time: a nested
     /// acquire fails with `InvalidWindow`.
-    #[cfg(feature = "soft-present")]
-    fn cpu_acquire(&self, width: u32, height: u32, format: u32) -> DrawResult<Option<CpuAcquire>> {
+    fn cpu_acquire(
+        &self,
+        width: u32,
+        height: u32,
+        format: u32,
+    ) -> DrawResult<Option<super::CpuBufferToken>> {
         if self.state.cpu_frame_active.get() {
             return Err(Error::InvalidWindow);
         }
@@ -2458,8 +2410,7 @@ impl Connection {
     /// Attach, damage and commit one acquired buffer half, then
     /// flip the alternation. Consumes the active frame guard
     /// whether the commit succeeds or the connection is gone.
-    #[cfg(feature = "soft-present")]
-    fn cpu_commit_acquire(&self, acquire: &CpuAcquire) -> DrawResult {
+    pub(super) fn cpu_commit(&self, acquire: &super::CpuBufferToken) -> DrawResult {
         self.state.cpu_frame_active.set(false);
         // SAFETY: Acquire installed the pool this index names and
         // the active guard kept every other pool operation out
@@ -2539,70 +2490,52 @@ impl Connection {
         }
     }
 
-    /// Abandon an acquired frame without presenting it. The
-    /// buffer stays released and unflipped, so the next acquire
-    /// reuses the same half.
-    #[cfg(feature = "soft-present")]
-    fn cpu_abandon_frame(&self) {
-        self.state.cpu_frame_active.set(false);
-    }
-
     /// Begin a direct presentation frame in the rasterizer byte
     /// order. Returns `None` when the compositor does not
     /// advertise that format, so the caller falls back to the
     /// copied presents, and likewise when a size change skips
     /// the frame. The returned token names the released buffer
     /// half the caller may fill.
-    #[cfg(feature = "soft-present")]
     pub(crate) fn cpu_begin(
         &self,
         width: u32,
         height: u32,
     ) -> DrawResult<Option<super::CpuBufferToken>> {
-        if !self.state.shm_abgr.get() {
+        if self.state.shm_format.get() != SHM_FORMAT_ABGR8888 {
             return Ok(None);
         }
-        let Some(acquire) = self.cpu_acquire(width, height, SHM_FORMAT_ABGR8888)? else {
-            return Ok(None);
-        };
-        Ok(Some(super::CpuBufferToken {
-            index: acquire.index,
-            ptr: acquire.ptr,
-            len: acquire.len,
-            width: acquire.width,
-            height: acquire.height,
-        }))
+        self.cpu_acquire(width, height, SHM_FORMAT_ABGR8888)
     }
 
-    /// Commit one token from [`Connection::cpu_begin`].
-    #[cfg(feature = "soft-present")]
-    pub(crate) fn cpu_commit(&self, token: &super::CpuBufferToken) -> DrawResult {
-        self.cpu_commit_acquire(&CpuAcquire {
-            index: token.index,
-            ptr: token.ptr,
-            len: token.len,
-            width: token.width,
-            height: token.height,
-            format: SHM_FORMAT_ABGR8888,
-        })
+    /// Abandon the active frame without presenting it. The
+    /// buffer stays released and unflipped, so the next acquire
+    /// reuses the same half.
+    pub(crate) fn cpu_abandon(&self) {
+        self.state.cpu_frame_active.set(false);
     }
 
-    /// Abandon one token from [`Connection::cpu_begin`] without
-    /// presenting it.
-    #[cfg(feature = "soft-present")]
-    pub(crate) fn cpu_abandon(&self, _token: &super::CpuBufferToken) {
-        self.cpu_abandon_frame();
-    }
-
-    #[cfg(feature = "soft-present")]
-    fn present_frame(
+    /// Present one validated frame through a shared-memory
+    /// buffer. The pool holds two frames and the presenter
+    /// alternates between them, waiting for the chosen buffer
+    /// release event before rewriting it, so a compositor that
+    /// retains a buffer until its replacement arrives cannot
+    /// deadlock the window thread. On resize the replacement
+    /// pool is created and presented first. The old pool retires
+    /// into a holding slot and is destroyed only after both of
+    /// its buffers release, because a compositor may still be
+    /// reading them and unmapping underneath it would fault. A
+    /// size or scale change that lands during a wait skips this
+    /// frame without attaching it. `premultiplied` selects the
+    /// input alpha form; the copy into the buffer half differs,
+    /// nothing else does.
+    pub(super) fn present_frame(
         &self,
         pixels: &[u8],
         width: u32,
         height: u32,
         premultiplied: bool,
     ) -> DrawResult {
-        let format = self.cpu_format();
+        let format = self.state.shm_format.get();
         let Some(acquire) = self.cpu_acquire(width, height, format)? else {
             return Ok(());
         };
@@ -2611,51 +2544,34 @@ impl Connection {
         // `acquire.len` bytes at this size.
         unsafe {
             let region = core::slice::from_raw_parts_mut(acquire.ptr, acquire.len);
-            if premultiplied {
-                if acquire.format == SHM_FORMAT_ABGR8888 {
-                    region.copy_from_slice(pixels);
-                } else {
-                    super::copy_bgra_from_premultiplied_rgba(region, pixels);
-                }
-            } else {
-                for (dst, src) in region
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(pixels.as_chunks::<4>().0)
-                {
-                    if src[3] == 255 {
-                        if acquire.format == SHM_FORMAT_ABGR8888 {
-                            dst.copy_from_slice(&[src[0], src[1], src[2], 255]);
-                        } else {
-                            dst.copy_from_slice(&[src[2], src[1], src[0], 255]);
-                        }
-                    } else {
-                        let converted = crate::premultiplied_bytes(*src);
-                        if acquire.format == SHM_FORMAT_ABGR8888 {
-                            dst.copy_from_slice(&converted);
-                        } else {
-                            dst.copy_from_slice(&[
-                                converted[2],
-                                converted[1],
-                                converted[0],
-                                converted[3],
-                            ]);
-                        }
-                    }
-                }
-            }
+            super::copy_present_pixels(
+                region,
+                pixels,
+                premultiplied,
+                acquire.format != SHM_FORMAT_ABGR8888,
+            );
         }
-        self.cpu_commit_acquire(&acquire)
+        self.cpu_commit(&acquire)
     }
 
-    #[cfg(feature = "soft-present")]
+    /// Move the two dispatcher registrations of one pool between
+    /// the current slots (0, 1) and the retired slots (2, 3), so a
+    /// release event still finds its slot whichever pool owns the
+    /// buffer. Moving back restores the same pair on failure.
+    fn move_cpu_slots<const FROM: usize, const TO: usize>(&self) {
+        for i in 0..2 {
+            self.state.cpu_buffers[TO + i]
+                .set(self.state.cpu_buffers[FROM + i].replace(null_mut()));
+            self.state.cpu_released[TO + i].set(self.state.cpu_released[FROM + i].get());
+        }
+    }
+
     fn cpu_acquire_inner(
         &self,
         width: u32,
         height: u32,
         format: u32,
-    ) -> DrawResult<Option<CpuAcquire>> {
+    ) -> DrawResult<Option<super::CpuBufferToken>> {
         // SAFETY: The window thread owns this connection. The
         // pools are only touched here and in Drop, which keeps
         // each memfd mapping, its wl_shm_pool and its wl_buffers
@@ -2682,7 +2598,7 @@ impl Connection {
                 pool.width != width || pool.height != height || pool.format != format
             });
             if stale {
-                let old = slot.take();
+                let mut old = slot.take();
                 drop(slot);
                 // Finish the previously retired pool first. Its
                 // replacement committed frames ago, so its
@@ -2717,40 +2633,22 @@ impl Connection {
                 // replacement below, which is what lets the
                 // compositor release the old buffers. They retire
                 // after that commit, never before it.
-                if let Some(old) = &old {
-                    for i in 0..2 {
-                        self.state.cpu_buffers[2 + i]
-                            .set(self.state.cpu_buffers[i].replace(null_mut()));
-                        self.state.cpu_released[2 + i].set(self.state.cpu_released[i].get());
-                    }
-                    *self.cpu_retired.borrow_mut() = Some(CpuPool {
-                        pool: old.pool,
-                        buffers: old.buffers,
-                        next: old.next,
-                        map: old.map,
-                        len: old.len,
-                        width: old.width,
-                        height: old.height,
-                        format: old.format,
-                    });
+                let retired_old = old.is_some();
+                if retired_old {
+                    self.move_cpu_slots::<0, 2>();
+                    *self.cpu_retired.borrow_mut() = old.take();
                 }
-                match self.make_cpu_pool(width, height, 0, format) {
+                match self.make_cpu_pool(width, height, format) {
                     Ok(new_pool) => {
                         slot = self.cpu_pool.borrow_mut();
                         *slot = Some(new_pool);
                     }
                     Err(e) => {
-                        if let Some(old) = old {
-                            // Move the registrations back so the
-                            // restored pool stays tracked.
-                            for i in 0..2 {
-                                self.state.cpu_buffers[i]
-                                    .set(self.state.cpu_buffers[2 + i].replace(null_mut()));
-                                self.state.cpu_released[i]
-                                    .set(self.state.cpu_released[2 + i].get());
-                            }
-                            *self.cpu_retired.borrow_mut() = None;
-                            *self.cpu_pool.borrow_mut() = Some(old);
+                        if retired_old {
+                            // Move the registrations and the pool
+                            // back so the restored pool stays tracked.
+                            self.move_cpu_slots::<2, 0>();
+                            *self.cpu_pool.borrow_mut() = self.cpu_retired.borrow_mut().take();
                         }
                         return Err(e);
                     }
@@ -2758,16 +2656,7 @@ impl Connection {
             }
             let pool = slot.as_mut().expect("pool just created");
             let index = pool.next;
-            // Wait for this buffer release. A sync roundtrip does
-            // not prove it: the compositor may still be reading.
-            // A close racing the wait ends it with Disconnected
-            // instead of blocking the window thread forever.
-            while !self.state.cpu_released[index].get() {
-                self.dispatch()?;
-                if self.state.close.get() {
-                    return Err(Error::Disconnected);
-                }
-            }
+            self.wait_cpu_released(&[index])?;
             // A resize or scale change processed during the wait
             // invalidates this frame size. Skip the attach and
             // let the redraw it raises present at the new size.
@@ -2780,7 +2669,7 @@ impl Connection {
                 self.finish_retired_if_released();
                 return Ok(None);
             }
-            let acquire = CpuAcquire {
+            let acquire = super::CpuBufferToken {
                 index,
                 ptr: pool.map.add(index * pool.len),
                 len: pool.len,
@@ -2793,12 +2682,16 @@ impl Connection {
         }
     }
 
-    /// Wait until both retired-pool buffers have released. A
-    /// close racing the wait ends it with Disconnected and
-    /// leaves the retired pool installed for Drop to release.
-    #[cfg(feature = "soft-present")]
-    fn wait_retired_releases(&self) -> DrawResult {
-        while !(self.state.cpu_released[2].get() && self.state.cpu_released[3].get()) {
+    /// Wait until every named buffer half has released,
+    /// dispatching events meanwhile. A sync roundtrip does not
+    /// prove release, since the compositor may still be reading.
+    /// A close racing the wait ends it with Disconnected instead
+    /// of blocking the window thread forever.
+    fn wait_cpu_released(&self, slots: &[usize]) -> DrawResult {
+        while slots
+            .iter()
+            .any(|&slot| !self.state.cpu_released[slot].get())
+        {
             self.dispatch()?;
             if self.state.close.get() {
                 return Err(Error::Disconnected);
@@ -2807,10 +2700,16 @@ impl Connection {
         Ok(())
     }
 
+    /// Wait until both retired-pool buffers have released. A
+    /// close racing the wait ends it with Disconnected and
+    /// leaves the retired pool installed for Drop to release.
+    fn wait_retired_releases(&self) -> DrawResult {
+        self.wait_cpu_released(&[2, 3])
+    }
+
     /// Destroy the retired pool when both of its buffers have
     /// already released. Non-blocking: an unreleased pool stays
     /// installed for the next resize or for Drop.
-    #[cfg(feature = "soft-present")]
     fn finish_retired_if_released(&self) {
         if self.state.cpu_released[2].get()
             && self.state.cpu_released[3].get()
@@ -2832,7 +2731,6 @@ impl Connection {
     /// `pool` holds proxies of this connection and a mapping of
     /// exactly twice `pool.len` bytes. No frame may be in flight
     /// on it.
-    #[cfg(feature = "soft-present")]
     unsafe fn destroy_cpu_pool(&self, pool: &CpuPool) {
         unsafe {
             for &buffer in &pool.buffers {
@@ -2854,24 +2752,18 @@ impl Connection {
     }
 
     /// Create the shared-memory pool for one frame size, with two
-    /// buffers in one mapping, registered in the dispatcher
-    /// slots starting at `base`.
+    /// buffers in one mapping, registered in the current
+    /// dispatcher slots.
     ///
     /// # Safety
     /// `width` and `height` are nonzero, positive in i32, and
     /// their doubled byte count fits the i32 pool size argument.
-    /// The caller checked both through `checked_present_len`.
-    /// `base` is 0 or 2 and those slots are free.
-    #[cfg(feature = "soft-present")]
-    unsafe fn make_cpu_pool(
-        &self,
-        width: u32,
-        height: u32,
-        base: usize,
-        format: u32,
-    ) -> DrawResult<CpuPool> {
+    /// The caller checked both through `present_len`. Slots 0
+    /// and 1 are free.
+    unsafe fn make_cpu_pool(&self, width: u32, height: u32, format: u32) -> DrawResult<CpuPool> {
         unsafe {
             let len = (width as usize) * (height as usize) * 4;
+            let total = len * 2;
             let shm = self.state.shm.get();
             if shm.is_null() {
                 return Err(Error::MissingProtocol);
@@ -2886,12 +2778,12 @@ impl Connection {
                 }
                 Err(Error::SurfaceCreation)
             };
-            if ftruncate(fd, (len * 2) as i64) != 0 {
+            if ftruncate(fd, total as i64) != 0 {
                 close(fd);
                 return fail(null_mut());
             }
             // PROT_READ | PROT_WRITE, MAP_SHARED.
-            let map = mmap(null_mut(), len * 2, 3, 1, fd, 0);
+            let map = mmap(null_mut(), total, 3, 1, fd, 0);
             if (map as usize) == usize::MAX {
                 close(fd);
                 return fail(null_mut());
@@ -2904,11 +2796,11 @@ impl Connection {
                 0,
                 null_mut::<c_void>(),
                 fd,
-                (len * 2) as i32,
+                total as i32,
             );
             close(fd);
             if pool.is_null() {
-                munmap(map, len * 2);
+                munmap(map, total);
                 return fail(null_mut());
             }
             let mut buffers = [null_mut::<c_void>(); 2];
@@ -2926,27 +2818,27 @@ impl Connection {
                     (width * 4) as i32,
                     format as i32,
                 );
-                if buffer.is_null() {
-                    for &made in &buffers[..index] {
-                        if !made.is_null() {
-                            self.state.cpu_buffers
-                                [base + buffers[..index].iter().position(|b| *b == made).unwrap()]
-                            .set(null_mut());
-                            wl_proxy_destroy(made);
-                        }
+                let registered = !buffer.is_null() && {
+                    self.state.watch(&self.state.cpu_buffers[index], *buffer);
+                    !self.state.failed.get()
+                };
+                if !registered {
+                    // A null buffer never reached its slot. A
+                    // watch failure left the new buffer registered
+                    // in it, and earlier buffers are live and
+                    // registered either way.
+                    if !buffer.is_null() {
+                        self.state.cpu_buffers[index].set(null_mut());
+                        wl_proxy_destroy(*buffer);
                     }
-                    munmap(map, len * 2);
+                    for (made_index, &made) in buffers[..index].iter().enumerate() {
+                        self.state.cpu_buffers[made_index].set(null_mut());
+                        wl_proxy_destroy(made);
+                    }
+                    munmap(map, total);
                     return fail(pool);
                 }
-                self.state
-                    .watch(&self.state.cpu_buffers[base + index], *buffer);
-                if self.state.failed.get() {
-                    self.state.cpu_buffers[base + index].set(null_mut());
-                    wl_proxy_destroy(*buffer);
-                    munmap(map, len * 2);
-                    return fail(pool);
-                }
-                self.state.cpu_released[base + index].set(true);
+                self.state.cpu_released[index].set(true);
             }
             Ok(CpuPool {
                 pool,
@@ -2960,7 +2852,9 @@ impl Connection {
             })
         }
     }
+}
 
+impl Connection {
     pub fn poll(&self) -> DrawResult<Event> {
         #[link(name = "wayland-client")]
         unsafe extern "C" {
@@ -3006,17 +2900,14 @@ impl Drop for Connection {
     fn drop(&mut self) {
         let s = &self.state;
         #[cfg(feature = "soft-present")]
-        if let Some(pool) = self.cpu_retired.borrow_mut().take() {
-            // SAFETY: No present is in flight while the connection
-            // drops on the window thread. Teardown destroys
-            // without waiting: the disconnect right below ends
-            // the compositor side either way.
-            unsafe { self.destroy_cpu_pool(&pool) };
-        }
-        #[cfg(feature = "soft-present")]
-        if let Some(pool) = self.cpu_pool.borrow_mut().take() {
-            // SAFETY: Same teardown contract as the retired pool.
-            unsafe { self.destroy_cpu_pool(&pool) };
+        for slot in [&self.cpu_retired, &self.cpu_pool] {
+            if let Some(pool) = slot.borrow_mut().take() {
+                // SAFETY: No present is in flight while the connection
+                // drops on the window thread. Teardown destroys
+                // without waiting: the disconnect right below ends
+                // the compositor side either way.
+                unsafe { self.destroy_cpu_pool(&pool) };
+            }
         }
         unsafe {
             for slot in &s.outputs.borrow().slots {
@@ -3134,6 +3025,36 @@ mod tests {
         s.keyboard.set(keyboard);
         s.input.borrow_mut().set_keyboard_focused(true);
         keyboard
+    }
+
+    #[cfg(feature = "input")]
+    fn keyboard_and_surface(s: &State) -> (Ptr, Ptr) {
+        let keyboard = fake(s, 8);
+        let surface = fake(s, 16);
+        s.keyboard.set(keyboard);
+        s.surface.set(surface);
+        (keyboard, surface)
+    }
+
+    fn fake_connection() -> Connection {
+        Connection {
+            display: null_mut(),
+            surface: null_mut(),
+            state: State::default(),
+            #[cfg(feature = "soft-present")]
+            cpu_pool: std::cell::RefCell::new(None),
+            #[cfg(feature = "soft-present")]
+            cpu_retired: std::cell::RefCell::new(None),
+        }
+    }
+
+    #[cfg(feature = "input")]
+    fn pointer_and_surface(s: &State) -> (Ptr, Ptr) {
+        let pointer = fake(s, 8);
+        let surface = fake(s, 16);
+        s.pointer.set(pointer);
+        s.surface.set(surface);
+        (pointer, surface)
     }
 
     #[cfg(feature = "input")]
@@ -3281,10 +3202,7 @@ mod tests {
     fn held_escape_at_focus_never_closes_under_either_policy() {
         for enabled in [true, false] {
             let s = State::default();
-            let keyboard = fake(&s, 8);
-            let surface = fake(&s, 16);
-            s.keyboard.set(keyboard);
-            s.surface.set(surface);
+            let (keyboard, surface) = keyboard_and_surface(&s);
             s.input.borrow_mut().set_close_on_escape(enabled);
             let codes = [1_u32];
             keyboard_enter(&s, keyboard, surface, &codes);
@@ -3359,23 +3277,6 @@ mod tests {
 
     #[cfg(feature = "input")]
     #[test]
-    fn pointer_enter_stores_the_cursor_serial() {
-        let s = State::default();
-        let pointer = fake(&s, 8);
-        let surface = fake(&s, 16);
-        s.pointer.set(pointer);
-        s.surface.set(surface);
-        assert_eq!(s.pointer_serial.get(), 0);
-        let enter = [uint(77), object(surface), fixed(1.), fixed(2.)];
-        // SAFETY: This mirrors wl_pointer.enter at version 1.
-        unsafe { send(&s, pointer, 0, &enter) };
-        assert_eq!(s.pointer_serial.get(), 77);
-        s.cursor_shape.set(super::CursorShape::Text);
-        assert_eq!(s.cursor_shape.get(), super::CursorShape::Text);
-    }
-
-    #[cfg(feature = "input")]
-    #[test]
     fn cursor_shape_wire_values_match_the_protocol() {
         use super::CursorShape;
         assert_eq!(wayland_cursor_shape(CursorShape::Default), Some(1));
@@ -3440,15 +3341,7 @@ mod tests {
         // Disabled: the pending redraw is delivered and Escape is
         // in its events, so the caller can cancel an action and
         // present the result in the same frame.
-        let connection = Connection {
-            display: null_mut(),
-            surface: null_mut(),
-            state: State::default(),
-            #[cfg(feature = "soft-present")]
-            cpu_pool: std::cell::RefCell::new(None),
-            #[cfg(feature = "soft-present")]
-            cpu_retired: std::cell::RefCell::new(None),
-        };
+        let connection = fake_connection();
         let s = &connection.state;
         s.set_logical([320, 240]);
         connection.set_close_on_escape(false);
@@ -3489,10 +3382,7 @@ mod tests {
     #[test]
     fn keyboard_enter_seeds_held_keys_and_leave_releases_them_first() {
         let s = State::default();
-        let keyboard = fake(&s, 8);
-        let surface = fake(&s, 16);
-        s.keyboard.set(keyboard);
-        s.surface.set(surface);
+        let (keyboard, surface) = keyboard_and_surface(&s);
         let codes = [57_u32, 30];
         keyboard_enter(&s, keyboard, surface, &codes);
         assert!(s.input.borrow().keyboard_focused());
@@ -3531,10 +3421,7 @@ mod tests {
     #[test]
     fn keyboard_reenter_resyncs_the_consumer_visible_held_set() {
         let s = State::default();
-        let keyboard = fake(&s, 8);
-        let surface = fake(&s, 16);
-        s.keyboard.set(keyboard);
-        s.surface.set(surface);
+        let (keyboard, surface) = keyboard_and_surface(&s);
         s.input.borrow_mut().held_keys_mut().seed(&[42, 30]);
         let codes = [30_u32, 57];
         keyboard_enter(&s, keyboard, surface, &codes);
@@ -3558,10 +3445,7 @@ mod tests {
     #[test]
     fn pointer_sequence_coalesces_motion_and_leave_releases_buttons_first() {
         let s = State::default();
-        let pointer = fake(&s, 8);
-        let surface = fake(&s, 16);
-        s.pointer.set(pointer);
-        s.surface.set(surface);
+        let (pointer, surface) = pointer_and_surface(&s);
         let enter = [uint(0), object(surface), fixed(10.5), fixed(20.25)];
         // SAFETY: This mirrors wl_pointer.enter.
         unsafe { send(&s, pointer, 0, &enter) };
@@ -3609,10 +3493,7 @@ mod tests {
     #[test]
     fn pointer_events_outside_focus_or_on_other_surfaces_are_dropped() {
         let s = State::default();
-        let pointer = fake(&s, 8);
-        let surface = fake(&s, 16);
-        s.pointer.set(pointer);
-        s.surface.set(surface);
+        let (pointer, _surface) = pointer_and_surface(&s);
         let motion = [uint(0), fixed(1.), fixed(2.)];
         // SAFETY: This mirrors a wl_pointer.motion before any enter.
         unsafe { send(&s, pointer, 2, &motion) };
@@ -3719,10 +3600,7 @@ mod tests {
     #[test]
     fn keyboard_enter_with_more_held_keys_than_the_set_holds_queues_a_counted_reset() {
         let s = State::default();
-        let keyboard = fake(&s, 8);
-        let surface = fake(&s, 16);
-        s.keyboard.set(keyboard);
-        s.surface.set(surface);
+        let (keyboard, surface) = keyboard_and_surface(&s);
         let codes: Vec<u32> = (0..(INPUT_QUEUE_CAPACITY / 2 + 1) as u32).collect();
         keyboard_enter(&s, keyboard, surface, &codes);
         assert_eq!(queued(&s), [InputEvent::Reset, InputEvent::KeyboardEnter]);
@@ -3735,15 +3613,7 @@ mod tests {
     #[cfg(feature = "input")]
     #[test]
     fn queued_input_waits_for_the_outstanding_frame_callback() {
-        let connection = Connection {
-            display: null_mut(),
-            surface: null_mut(),
-            state: State::default(),
-            #[cfg(feature = "soft-present")]
-            cpu_pool: std::cell::RefCell::new(None),
-            #[cfg(feature = "soft-present")]
-            cpu_retired: std::cell::RefCell::new(None),
-        };
+        let connection = fake_connection();
         let s = &connection.state;
         s.callback.set(fake(s, 8));
         s.input.borrow_mut().queue(InputEvent::Key {
@@ -3765,15 +3635,7 @@ mod tests {
         // pending at the same time, and an outstanding frame
         // callback holds the redraw, so expiry reports Idle and
         // leaves the dirty flag for the callback delivery.
-        let connection = Connection {
-            display: null_mut(),
-            surface: null_mut(),
-            state: State::default(),
-            #[cfg(feature = "soft-present")]
-            cpu_pool: std::cell::RefCell::new(None),
-            #[cfg(feature = "soft-present")]
-            cpu_retired: std::cell::RefCell::new(None),
-        };
+        let connection = fake_connection();
         let s = &connection.state;
         s.set_logical([320, 240]);
         s.dirty.set(true);
@@ -3917,15 +3779,7 @@ mod tests {
 
     #[test]
     fn connection_reports_logical_pixel_and_scale_sizes() {
-        let connection = Connection {
-            display: null_mut(),
-            surface: null_mut(),
-            state: State::default(),
-            #[cfg(feature = "soft-present")]
-            cpu_pool: std::cell::RefCell::new(None),
-            #[cfg(feature = "soft-present")]
-            cpu_retired: std::cell::RefCell::new(None),
-        };
+        let connection = fake_connection();
         let s = &connection.state;
         s.set_logical([200, 100]);
         assert_eq!(s.preferred_buffer_scale(2), Some(2));
@@ -3940,10 +3794,7 @@ mod tests {
     #[test]
     fn pointer_positions_and_scroll_follow_the_buffer_scale() {
         let s = scaled_state();
-        let pointer = fake(&s, 8);
-        let surface = fake(&s, 16);
-        s.pointer.set(pointer);
-        s.surface.set(surface);
+        let (pointer, surface) = pointer_and_surface(&s);
         assert_eq!(s.preferred_buffer_scale(2), Some(2));
         let enter = [uint(0), object(surface), fixed(10.5), fixed(20.25)];
         // SAFETY: This mirrors wl_pointer.enter.
@@ -3969,10 +3820,7 @@ mod tests {
     #[test]
     fn duplicate_button_releases_drop_and_precision_scroll_stays_fractional() {
         let s = scaled_state();
-        let pointer = fake(&s, 8);
-        let surface = fake(&s, 16);
-        s.pointer.set(pointer);
-        s.surface.set(surface);
+        let (pointer, surface) = pointer_and_surface(&s);
         assert_eq!(s.preferred_buffer_scale(2), Some(2));
         let enter = [uint(0), object(surface), fixed(10.), fixed(10.)];
         // SAFETY: This mirrors wl_pointer.enter.
@@ -4019,10 +3867,7 @@ mod tests {
     #[test]
     fn pointer_mapping_uses_the_viewport_ratio_at_fractional_scale() {
         let s = State::default();
-        let pointer = fake(&s, 8);
-        let surface = fake(&s, 16);
-        s.pointer.set(pointer);
-        s.surface.set(surface);
+        let (pointer, surface) = pointer_and_surface(&s);
         s.set_logical([201, 101]);
         s.fractional_active.set(true);
         assert!(s.preferred_fractional_scale(180));
@@ -4277,7 +4122,20 @@ mod tests {
 
     #[cfg(feature = "input")]
     #[test]
-    fn keyboard_press_stores_the_drag_serial() {
+    fn enter_and_press_store_their_serials() {
+        // wl_pointer.enter stores the cursor serial.
+        let s = State::default();
+        let (pointer, surface) = pointer_and_surface(&s);
+        assert_eq!(s.pointer_serial.get(), 0);
+        let enter = [uint(77), object(surface), fixed(1.), fixed(2.)];
+        // SAFETY: This mirrors wl_pointer.enter at version 1.
+        unsafe { send(&s, pointer, 0, &enter) };
+        assert_eq!(s.pointer_serial.get(), 77);
+        s.cursor_shape.set(super::CursorShape::Text);
+        assert_eq!(s.cursor_shape.get(), super::CursorShape::Text);
+
+        // wl_keyboard.key press stores the drag serial; a release
+        // does not replace it.
         let s = State::default();
         let keyboard = focused_keyboard(&s);
         assert_eq!(s.drag_serial.get(), 0);
@@ -4290,16 +4148,10 @@ mod tests {
         // SAFETY: This mirrors wl_keyboard.key release.
         unsafe { send(&s, keyboard, 3, &release) };
         assert_eq!(s.drag_serial.get(), 55, "releases do not replace it");
-    }
 
-    #[cfg(feature = "input")]
-    #[test]
-    fn pointer_press_stores_the_drag_serial() {
+        // wl_pointer.button press stores the drag serial the same way.
         let s = State::default();
-        let surface = fake(&s, 16);
-        let pointer = fake(&s, 8);
-        s.surface.set(surface);
-        s.pointer.set(pointer);
+        let (pointer, _surface) = pointer_and_surface(&s);
         s.input.borrow_mut().set_pointer_focused(true);
         assert_eq!(s.drag_serial.get(), 0);
         let press = [uint(77), uint(0), uint(0x110), uint(1)];

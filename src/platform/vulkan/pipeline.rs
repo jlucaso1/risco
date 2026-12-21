@@ -24,19 +24,11 @@ pub(super) fn screen([w, h]: [i32; 2]) -> Matrix {
 /// depth differs. The depth sits one D16 step below the clear
 /// value: it passes where nothing wrote depth and fails behind
 /// any world fragment closer than the far plane.
-pub(super) fn backdrop([w, h]: [i32; 2]) -> Matrix {
-    [
-        [2. / w as f32, 0., 0., 0.],
-        [0., 2. / h as f32, 0., 0.],
-        [0., 0., 0., 0.],
-        [-1., -1., 65_534. / 65_535., 1.],
-    ]
-}
-
-#[cfg(feature = "mesh3d")]
-#[inline]
-pub(super) fn multiply(a: &Matrix, b: &Matrix) -> Matrix {
-    crate::multiply_matrix(a, b)
+pub(super) fn backdrop(size: [i32; 2]) -> Matrix {
+    let mut matrix = screen(size);
+    matrix[2] = [0., 0., 0., 0.];
+    matrix[3][2] = crate::BACKDROP_DEPTH;
+    matrix
 }
 
 pub(super) fn perspective([w, h]: [i32; 2], camera: Camera) -> Matrix {

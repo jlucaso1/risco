@@ -180,12 +180,6 @@ fn drawing_mesh<'a>(layer: &crate::Layer<'a>) -> Option<&'a crate::Mesh> {
     }
 }
 
-/// Every vertex alpha is 255. Interpolated fragment alpha is then
-/// exactly one, where source-over writes the source unchanged.
-fn opaque(vertices: &[Vertex]) -> bool {
-    vertices.iter().all(|v| v.color[3] == 255)
-}
-
 /// Whether the layer's draw is proven opaque. Textured draws stay
 /// unproven because texel alpha is unknown. A mixed batch falls
 /// back to the blending pipeline as a whole, preserving draw order
@@ -196,12 +190,7 @@ fn opaque(vertices: &[Vertex]) -> bool {
 /// verdict can never outlive the contents it describes. Anything
 /// without a stamp rescans, one byte per vertex.
 fn layer_opaque(layer: &Layer<'_>, cache: &mut Option<(NonZeroUsize, u32, u32, bool)>) -> bool {
-    let batch = match layer {
-        Layer::Flat(batch) | Layer::Backdrop(batch) | Layer::World(batch) => Some(batch),
-        #[cfg(feature = "mesh3d")]
-        Layer::WorldView(batch, _) => Some(batch),
-        _ => None,
-    };
+    let batch = (*layer).batch();
     if let Some(batch) = batch {
         if batch.vertices().is_empty() {
             *cache = None;
@@ -213,12 +202,12 @@ fn layer_opaque(layer: &Layer<'_>, cache: &mut Option<(NonZeroUsize, u32, u32, b
             {
                 return verdict;
             }
-            let verdict = opaque(batch.vertices());
+            let verdict = crate::vertices_opaque(batch.vertices());
             *cache = Some((key, version, len, verdict));
             return verdict;
         }
         *cache = None;
-        return opaque(batch.vertices());
+        return crate::vertices_opaque(batch.vertices());
     }
     match layer {
         #[cfg(feature = "mesh3d")]
@@ -1068,7 +1057,8 @@ impl<const N: usize> Frame<N> {
                         }
                     };
                     for (j, instance) in instances.iter().enumerate() {
-                        dst[first + j].write(pipeline::multiply(&view_matrix, &instance.columns()));
+                        dst[first + j]
+                            .write(crate::multiply_matrix(&view_matrix, &instance.columns()));
                     }
                     first += instances.len();
                 }
@@ -1428,7 +1418,7 @@ impl<const N: usize> Frame<N> {
                         crate::platform::checks::opaque_draw(instances.len());
                     }
                     for instance in instances {
-                        let matrix = pipeline::multiply(&view_matrix, &instance.columns());
+                        let matrix = crate::multiply_matrix(&view_matrix, &instance.columns());
                         binder.custom(
                             if key.opaque[i] {
                                 pipes.world_opaque
@@ -1877,11 +1867,7 @@ mod tests {
     #[test]
     fn distant_third_edit_stays_in_journal_until_fourth() {
         use crate::platform::checks::take_upload;
-        let mut batch = retained_batch(4000, 50000);
-        let mut dst = blank_dst(12000);
-        let mut slot = Upload::default();
-        slot.write(&mut dst, 0, &batch);
-        take_upload();
+        let (mut batch, mut dst, mut slot) = synced_slot(4000, 50000);
         let floor = batch.upload.floor();
         paint(&mut batch, 0..6, 51000);
         paint(&mut batch, 6000..6006, 51001);
@@ -1903,11 +1889,7 @@ mod tests {
     #[test]
     fn alternating_two_ranges_never_evict() {
         use crate::platform::checks::take_upload;
-        let mut batch = retained_batch(4000, 52000);
-        let mut dst = blank_dst(12000);
-        let mut slot = Upload::default();
-        slot.write(&mut dst, 0, &batch);
-        take_upload();
+        let (mut batch, mut dst, mut slot) = synced_slot(4000, 52000);
         let floor = batch.upload.floor();
         for cycle in 0..10u32 {
             paint(&mut batch, 0..6, 53000 + cycle * 2);
@@ -1922,11 +1904,7 @@ mod tests {
     #[test]
     fn overlapping_ranges_merge_in_one_write() {
         use crate::platform::checks::take_upload;
-        let mut batch = retained_batch(100, 54000);
-        let mut dst = blank_dst(300);
-        let mut slot = Upload::default();
-        slot.write(&mut dst, 0, &batch);
-        take_upload();
+        let (mut batch, mut dst, mut slot) = synced_slot(100, 54000);
         paint(&mut batch, 0..10, 55000);
         paint(&mut batch, 5..15, 55001);
         paint(&mut batch, 12..20, 55002);
@@ -1938,11 +1916,7 @@ mod tests {
     #[test]
     fn lagging_slot_below_floor_copies_full_after_eviction() {
         use crate::platform::checks::take_upload;
-        let mut batch = retained_batch(4000, 56000);
-        let mut dst = blank_dst(12000);
-        let mut slot = Upload::default();
-        slot.write(&mut dst, 0, &batch);
-        take_upload();
+        let (mut batch, mut dst, mut slot) = synced_slot(4000, 56000);
         paint(&mut batch, 0..6, 57000);
         paint(&mut batch, 6000..6006, 57001);
         paint(&mut batch, 11994..12000, 57002);
@@ -2089,6 +2063,17 @@ mod tests {
         batch.triangles(&faces).unwrap();
         batch.retain();
         batch
+    }
+
+    // A retained batch, its blank destination and a slot that has
+    // already written the batch once, with the upload meter drained.
+    fn synced_slot(triangles: usize, seed: u32) -> (Batch, Vec<MaybeUninit<Vertex>>, Upload) {
+        let batch = retained_batch(triangles, seed);
+        let mut dst = blank_dst(3 * triangles);
+        let mut slot = Upload::default();
+        slot.write(&mut dst, 0, &batch);
+        crate::platform::checks::take_upload();
+        (batch, dst, slot)
     }
 
     // SAFETY: Every destination here comes from blank_dst, which initializes

@@ -49,10 +49,13 @@ pub(crate) struct WorldSegment {
     pub(crate) step_zw: f64,
 }
 
+/// All lane bits for a block of `L` lanes.
+fn lane_bits<const L: usize>() -> u32 {
+    if L >= 32 { u32::MAX } else { (1u32 << L) - 1 }
+}
+
 fn mask_bits<const L: usize>(mask: Mask<i32, L>) -> u32 {
-    let bits = mask.to_bitmask();
-    let valid = if L >= 32 { u32::MAX } else { (1u32 << L) - 1 };
-    (bits as u32) & valid
+    (mask.to_bitmask() as u32) & lane_bits::<L>()
 }
 
 fn load_packed<const L: usize>(dst: &[u8]) -> Simd<u32, L> {
@@ -94,8 +97,9 @@ fn store_packed<const L: usize>(dst: &mut [u8], packed: Simd<u32, L>) {
 /// channels are straight Q16 byte values, or premultiplied Q16
 /// values when `premultiplied` holds. `alpha_q` is the Q24 alpha
 /// fraction per lane (a splat for the constant modes). Returns the
-/// blended packed pixels, an always-empty fallback mask, and the
-/// packed destination for caller-side lane restoration.
+/// blended packed pixels and the packed destination for
+/// caller-side lane restoration. Color lanes never fall back (see
+/// the contract below), so no mask rides along.
 ///
 /// Color contract: near-identical to the direct f64 reference, at
 /// most one byte step per channel apart. Accumulators resync from
@@ -147,7 +151,7 @@ fn blend_core<
     dst: &[u8],
     src: [Simd<i32, L>; 3],
     alpha_q: Simd<i32, L>,
-) -> (Simd<u32, L>, Mask<i32, L>, Simd<u32, L>) {
+) -> (Simd<u32, L>, Simd<u32, L>) {
     // Callers pass a splat already proven inside [0, 1<<24] for the
     // constant modes, so only the per-lane general alpha clamps.
     let alpha = if CLAMP_ALPHA {
@@ -169,7 +173,6 @@ fn blend_core<
     // already in registers. Values are identical to the strided
     // byte loads they replace.
     let packed_dst = load_packed(dst);
-    let fallback = Mask::splat(false);
     let mut out = [Simd::<i32, L>::splat(0); 4];
     for channel in 0..3 {
         let dst_term = if OPAQUE {
@@ -213,7 +216,43 @@ fn blend_core<
         | (out[1].cast::<u32>() << 8)
         | (out[2].cast::<u32>() << 16)
         | (out[3].cast::<u32>() << 24);
-    (packed, fallback, packed_dst)
+    (packed, packed_dst)
+}
+
+/// Flat affine kernel over one lane block. With `TAIL` set,
+/// lanes below `keep_below` take the blended value and the rest
+/// keep the loaded destination. The caller draws any fringe
+/// pixels inside the block first, so the loaded destination
+/// already carries them. `dst` holds exactly `L` pixels and the
+/// caller proves the block lies inside the row. Returns zero:
+/// color lanes no longer fall back (see the blend contract on
+/// `blend_core`).
+#[inline(always)]
+fn flat_kernel_impl<const L: usize, const TAIL: bool>(
+    dst: &mut [u8],
+    ctx: &FlatCtx,
+    keep_below: u32,
+) -> u32 {
+    let lanes = Simd::<i32, L>::from_array(core::array::from_fn(|i| i as i32));
+    let src = core::array::from_fn(|c| Simd::splat(ctx.acc[c]) + Simd::splat(ctx.step[c]) * lanes);
+    let alpha_q = match ctx.blend {
+        BlendMode::Opaque => Simd::splat(1 << 24),
+        BlendMode::ConstAlpha => Simd::splat(ctx.const_alpha_q),
+        BlendMode::General => Simd::splat(ctx.alpha_acc) + Simd::splat(ctx.alpha_step) * lanes,
+    };
+    let (packed, packed_dst) = match ctx.blend {
+        BlendMode::Opaque => blend_core::<L, true, true, false>(dst, src, alpha_q),
+        BlendMode::ConstAlpha => blend_core::<L, true, false, false>(dst, src, alpha_q),
+        BlendMode::General => blend_core::<L, false, false, true>(dst, src, alpha_q),
+    };
+    if TAIL {
+        let keep: Mask<i32, L> =
+            Mask::from_array(core::array::from_fn(|i| (i as u32) < keep_below));
+        store_packed(dst, keep.select(packed, packed_dst));
+    } else {
+        store_packed(dst, packed);
+    }
+    0
 }
 
 /// Flat affine kernel over one full lane block. `dst` holds exactly
@@ -221,22 +260,7 @@ fn blend_core<
 /// the blend contract on `blend_core`).
 #[inline(always)]
 pub(crate) fn flat_kernel<const L: usize>(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
-    let lanes = Simd::<i32, L>::from_array(core::array::from_fn(|i| i as i32));
-    let src = core::array::from_fn(|c| Simd::splat(ctx.acc[c]) + Simd::splat(ctx.step[c]) * lanes);
-    let (packed, fallback, packed_dst) = match ctx.blend {
-        BlendMode::Opaque => blend_core::<L, true, true, false>(dst, src, Simd::splat(1 << 24)),
-        BlendMode::ConstAlpha => {
-            blend_core::<L, true, false, false>(dst, src, Simd::splat(ctx.const_alpha_q))
-        }
-        BlendMode::General => blend_core::<L, false, false, true>(
-            dst,
-            src,
-            Simd::splat(ctx.alpha_acc) + Simd::splat(ctx.alpha_step) * lanes,
-        ),
-    };
-    let _ = (fallback, packed_dst);
-    store_packed(dst, packed);
-    0
+    flat_kernel_impl::<L, false>(dst, ctx, L as u32)
 }
 
 /// Flat kernel over a tail block: lanes below `keep_below` take
@@ -251,22 +275,7 @@ pub(crate) fn flat_kernel_tail<const L: usize>(
     ctx: &FlatCtx,
     keep_below: u32,
 ) -> u32 {
-    let lanes = Simd::<i32, L>::from_array(core::array::from_fn(|i| i as i32));
-    let src = core::array::from_fn(|c| Simd::splat(ctx.acc[c]) + Simd::splat(ctx.step[c]) * lanes);
-    let (packed, _fallback, packed_dst) = match ctx.blend {
-        BlendMode::Opaque => blend_core::<L, true, true, false>(dst, src, Simd::splat(1 << 24)),
-        BlendMode::ConstAlpha => {
-            blend_core::<L, true, false, false>(dst, src, Simd::splat(ctx.const_alpha_q))
-        }
-        BlendMode::General => blend_core::<L, false, false, true>(
-            dst,
-            src,
-            Simd::splat(ctx.alpha_acc) + Simd::splat(ctx.alpha_step) * lanes,
-        ),
-    };
-    let keep: Mask<i32, L> = Mask::from_array(core::array::from_fn(|i| (i as u32) < keep_below));
-    store_packed(dst, keep.select(packed, packed_dst));
-    0
+    flat_kernel_impl::<L, true>(dst, ctx, keep_below)
 }
 
 /// Pack one opaque accumulator block exactly as the opaque arm of
@@ -343,48 +352,76 @@ pub(crate) fn flat_row_opaque<const L: usize>(
     let tail = tail_keep < L as u32;
     debug_assert_eq!(dst.len(), (full_blocks + usize::from(tail)) * L * 4);
     let full = full_blocks;
-    if cfg!(target_endian = "little") {
-        // SAFETY: `full` counts whole blocks before the optional
-        // tail block, all inside `dst`, and the pointer advances
-        // by one block per write. Writes are unaligned, matching
-        // `store_packed`.
-        let mut ptr = dst.as_mut_ptr();
-        for _ in 0..full {
-            // SAFETY: per the loop invariant above, `ptr` holds
-            // `L` writable pixels.
+    // SAFETY: `full` counts whole blocks before the optional
+    // tail block, all inside `dst`, and the pointer advances by
+    // one block per write. Writes are unaligned, matching
+    // `store_packed`.
+    let mut ptr = dst.as_mut_ptr();
+    for _ in 0..full {
+        // SAFETY: per the loop invariant above, `ptr` holds `L`
+        // writable pixels.
+        let chunk = unsafe { core::slice::from_raw_parts_mut(ptr, L * 4) };
+        if cfg!(target_endian = "little") {
+            // SAFETY: same block contract as above; the chunk
+            // holds `L` writable pixels and the write is
+            // unaligned.
             unsafe {
-                ptr.cast::<Simd<u32, L>>()
+                chunk
+                    .as_mut_ptr()
+                    .cast::<Simd<u32, L>>()
                     .write_unaligned(pack_opaque::<L>(cur))
             };
-            ptr = unsafe { ptr.add(L * 4) };
-            cur[0] += step_v[0];
-            cur[1] += step_v[1];
-            cur[2] += step_v[2];
-        }
-        if tail {
-            // SAFETY: `ptr` now addresses the final block inside
-            // `dst`, which holds `L` readable and writable pixels.
-            let tail_dst = unsafe { core::slice::from_raw_parts_mut(ptr, L * 4) };
-            let packed = pack_opaque::<L>(cur);
-            let keep = lanes.simd_lt(Simd::splat(tail_keep as i32));
-            store_packed(tail_dst, keep.select(packed, load_packed(tail_dst)));
-        }
-    } else {
-        let mut chunks = dst.chunks_exact_mut(L * 4);
-        for _ in 0..full {
-            let chunk = chunks.next().expect("full blocks counted from dst length");
+        } else {
             store_packed(chunk, pack_opaque::<L>(cur));
-            cur[0] += step_v[0];
-            cur[1] += step_v[1];
-            cur[2] += step_v[2];
         }
-        if tail {
-            let chunk = chunks.next().expect("full blocks counted from dst length");
-            let packed = pack_opaque::<L>(cur);
-            let keep = lanes.simd_lt(Simd::splat(tail_keep as i32));
-            store_packed(chunk, keep.select(packed, load_packed(chunk)));
-        }
+        // SAFETY: the advance stays inside `dst` by the loop
+        // invariant above.
+        ptr = unsafe { ptr.add(L * 4) };
+        cur[0] += step_v[0];
+        cur[1] += step_v[1];
+        cur[2] += step_v[2];
     }
+    if tail {
+        // SAFETY: `ptr` now addresses the final block inside
+        // `dst`, which holds `L` readable and writable pixels.
+        let chunk = unsafe { core::slice::from_raw_parts_mut(ptr, L * 4) };
+        let packed = pack_opaque::<L>(cur);
+        let keep = lanes.simd_lt(Simd::splat(tail_keep as i32));
+        store_packed(chunk, keep.select(packed, load_packed(chunk)));
+    }
+}
+
+/// Depth tie flags and pass mask for one lane block, shared by
+/// every world kernel so the tie band is defined once. A lane
+/// flags when its candidate sits within the tie band of the
+/// stored depth or of the range ends, when the clamp-and-compare
+/// in f32 lanes changes the candidate (the old band plus NaN
+/// candidates, which compare unequal against their clamp), or
+/// when the inverse-w sum is non-positive. Flagged lanes redo
+/// through the scalar f64 reference in the caller, which applies
+/// the exact range test itself. The band is a superset of the
+/// exact band (the two range-end terms widen to a plain
+/// threshold each), so an unflagged lane has its candidate inside
+/// [eps, 1 - eps] and the range test in `pass` is already decided.
+/// Range-end flags run as one clamp-and-compare in f32 lanes:
+/// testing the narrowed candidate directly lets LLVM rewrite the
+/// compares onto the f64 lanes it was cast from, and the resulting
+/// 64-bit masks then pay pack conversions to merge with the f32
+/// diff and inverse-w masks. Clamping through max/min keeps every
+/// mask in f32 lanes on AVX2. The scalar redo rejects a NaN depth
+/// on its range test exactly as the stored-value select did.
+#[inline(always)]
+fn depth_tie_pass<const L: usize>(
+    candidate: Simd<f32, L>,
+    stored: Simd<f32, L>,
+    iw: Simd<f32, L>,
+) -> (Mask<i32, L>, Mask<i32, L>) {
+    let eps = Simd::splat(1e-5f32);
+    let diff = candidate - stored;
+    let clamped = candidate.simd_max(eps).simd_min(Simd::splat(1. - 1e-5));
+    let tie = diff.abs().simd_le(eps) | clamped.simd_ne(candidate) | iw.simd_le(Simd::splat(0.));
+    let pass = candidate.simd_lt(stored);
+    (tie, pass)
 }
 
 /// World perspective kernel over one full lane block. Depth tests
@@ -401,14 +438,20 @@ pub(crate) fn flat_row_opaque<const L: usize>(
 /// never pass and never flag, so one masked block covers a tail
 /// shorter than a lane block and the loads and stores past
 /// `keep_below` rewrite the values they just read.
+///
+/// With `UNIFORM` set (opaque only), the shared straight color
+/// interpolates to itself at every lane, so the packed splat
+/// `uniform_packed` replaces the per-lane division and blend.
 #[inline(always)]
-pub(crate) fn world_kernel<const L: usize, const TAIL: bool>(
+pub(crate) fn world_kernel<const L: usize, const TAIL: bool, const UNIFORM: bool>(
     dst: &mut [u8],
     depth: &mut [f32],
     ctx: &WorldCtx,
+    uniform_packed: u32,
     keep_below: u32,
 ) -> u32 {
     debug_assert!(!TAIL || (1..=L as u32).contains(&keep_below));
+    debug_assert!(!UNIFORM || ctx.blend == BlendMode::Opaque);
     let lanes = Simd::<f32, L>::from_array(core::array::from_fn(|i| i as f32));
     let iw = Simd::splat(ctx.acc_iw) + Simd::splat(ctx.step_iw) * lanes;
     // Depth candidates are evaluated in f64 lanes and narrowed to
@@ -424,28 +467,7 @@ pub(crate) fn world_kernel<const L: usize, const TAIL: bool>(
     // one `Simd<f32, L>`, at any byte offset. The read does not
     // require alignment.
     let stored = unsafe { core::ptr::read_unaligned(depth.as_ptr().cast::<Simd<f32, L>>()) };
-    // The tie band below is a superset of the exact band (the two
-    // range-end terms widen to a plain threshold each), so an
-    // unflagged lane has its candidate inside [eps, 1 - eps] and
-    // the range test in `pass` is already decided. Flagged lanes
-    // keep the stored pixel and depth regardless of `pass`, and
-    // the scalar redo applies the exact range test itself.
-    let eps = Simd::splat(1e-5f32);
-    let diff = candidate - stored;
-    // Range-end flags as one clamp-and-compare in f32 lanes.
-    // Testing the narrowed candidate directly lets LLVM rewrite
-    // the compares onto the f64 lanes it was cast from, and the
-    // resulting 64-bit masks then pay pack conversions to merge
-    // with the f32 diff and inverse-w masks. Clamping through
-    // max/min keeps every mask in f32 lanes on AVX2. The flagged
-    // set is the old band (`candidate < eps || candidate >
-    // 1 - eps`) plus NaN candidates, which compare unequal
-    // against their clamp; flagged lanes redo through the scalar
-    // path either way, and it rejects a NaN depth on its range
-    // test exactly as the stored-value select did.
-    let clamped = candidate.simd_max(eps).simd_min(Simd::splat(1. - 1e-5));
-    let tie = diff.abs().simd_le(eps) | clamped.simd_ne(candidate) | iw.simd_le(Simd::splat(0.));
-    let pass = candidate.simd_lt(stored);
+    let (tie, pass) = depth_tie_pass(candidate, stored, iw);
     let (tie, pass) = if TAIL {
         let keep: Mask<i32, L> =
             Mask::from_array(core::array::from_fn(|i| (i as u32) < keep_below));
@@ -458,63 +480,65 @@ pub(crate) fn world_kernel<const L: usize, const TAIL: bool>(
     // No lane passes, so color and blend cannot change any pixel
     // and every store would rewrite the loaded values. Skip them
     // and report only the tie lanes, which the caller redoes over
-    // the untouched destination. The color fallback is always
-    // empty (see `blend_core`), so the tie bits are the full
-    // flagged set here.
+    // the untouched destination.
     if pass_bits == 0 {
         return tie_bits;
     }
-    // One reciprocal feeds every channel. The rounding difference
-    // against per-channel division is about 1e-7 relative, far
-    // inside the one-step color bound.
-    let inv_iw = Simd::splat(1.) / iw;
-    let mut src = [Simd::<i32, L>::splat(0); 3];
-    for c in 0..3 {
-        let straight = (Simd::splat(ctx.acc_cw[c]) + Simd::splat(ctx.step_cw[c]) * lanes) * inv_iw;
-        let straight = straight
-            .simd_max(Simd::splat(0.))
-            .simd_min(Simd::splat(255.));
-        // SAFETY: the clamp bounds every lane to [0, 255], so the
-        // scaled value stays inside the i32 conversion range and
-        // the truncating cast is exact in range.
-        src[c] = unsafe { (straight * Simd::splat(65_536.) + Simd::splat(0.5)).to_int_unchecked() };
-    }
-    // The rasterizer premultiplies the constant-alpha gradients
-    // and carries the alpha lane in 0..1 units over w, so only the
-    // general blend evaluates an alpha lane here.
-    let (alpha_q, premultiplied, opaque) = match ctx.blend {
-        BlendMode::Opaque => (Simd::splat(1 << 24), true, true),
-        BlendMode::ConstAlpha => (Simd::splat(ctx.const_alpha_q), true, false),
-        BlendMode::General => {
-            let alpha01 = ((Simd::splat(ctx.acc_cw[3]) + Simd::splat(ctx.step_cw[3]) * lanes)
-                * inv_iw)
+    let (blended, packed_dst) = if UNIFORM {
+        (Simd::splat(uniform_packed), load_packed(dst))
+    } else {
+        // One reciprocal feeds every channel. The rounding difference
+        // against per-channel division is about 1e-7 relative, far
+        // inside the one-step color bound.
+        let inv_iw = Simd::splat(1.) / iw;
+        let mut src = [Simd::<i32, L>::splat(0); 3];
+        for c in 0..3 {
+            let straight =
+                (Simd::splat(ctx.acc_cw[c]) + Simd::splat(ctx.step_cw[c]) * lanes) * inv_iw;
+            let straight = straight
                 .simd_max(Simd::splat(0.))
-                .simd_min(Simd::splat(1.));
-            // SAFETY: alpha01 is clamped to [0, 1] above, so the
-            // scaled value stays inside the i32 conversion range.
-            let q: Simd<i32, L> = unsafe {
-                (alpha01 * Simd::splat(16_777_216.) + Simd::splat(0.5)).to_int_unchecked()
-            };
-            (q, false, false)
+                .simd_min(Simd::splat(255.));
+            // SAFETY: the clamp bounds every lane to [0, 255], so the
+            // scaled value stays inside the i32 conversion range and
+            // the truncating cast is exact in range.
+            src[c] =
+                unsafe { (straight * Simd::splat(65_536.) + Simd::splat(0.5)).to_int_unchecked() };
         }
-    };
-    let (blended, color_fallback, packed_dst) = match (premultiplied, opaque) {
-        (true, true) => blend_core::<L, true, true, false>(dst, src, alpha_q),
-        (true, false) => blend_core::<L, true, false, false>(dst, src, alpha_q),
-        _ => blend_core::<L, false, false, true>(dst, src, alpha_q),
+        // The rasterizer premultiplies the constant-alpha gradients
+        // and carries the alpha lane in 0..1 units over w, so only the
+        // general blend evaluates an alpha lane here.
+        let (alpha_q, premultiplied, opaque) = match ctx.blend {
+            BlendMode::Opaque => (Simd::splat(1 << 24), true, true),
+            BlendMode::ConstAlpha => (Simd::splat(ctx.const_alpha_q), true, false),
+            BlendMode::General => {
+                let alpha01 = ((Simd::splat(ctx.acc_cw[3]) + Simd::splat(ctx.step_cw[3]) * lanes)
+                    * inv_iw)
+                    .simd_max(Simd::splat(0.))
+                    .simd_min(Simd::splat(1.));
+                // SAFETY: alpha01 is clamped to [0, 1] above, so the
+                // scaled value stays inside the i32 conversion range.
+                let q: Simd<i32, L> = unsafe {
+                    (alpha01 * Simd::splat(16_777_216.) + Simd::splat(0.5)).to_int_unchecked()
+                };
+                (q, false, false)
+            }
+        };
+        match (premultiplied, opaque) {
+            (true, true) => blend_core::<L, true, true, false>(dst, src, alpha_q),
+            (true, false) => blend_core::<L, true, false, false>(dst, src, alpha_q),
+            _ => blend_core::<L, false, false, true>(dst, src, alpha_q),
+        }
     };
     // Flagged lanes are recomputed by the caller over the
     // untouched destination, so they keep the original pixel
     // and depth here.
-    let flagged = tie | color_fallback;
+    let flagged = tie;
     let all_bits = if TAIL {
         (1u32 << keep_below) - 1
-    } else if L >= 32 {
-        u32::MAX
     } else {
-        (1u32 << L) - 1
+        lane_bits::<L>()
     };
-    if !TAIL && pass_bits == all_bits && tie_bits == 0 && mask_bits(color_fallback) == 0 {
+    if !TAIL && pass_bits == all_bits && tie_bits == 0 {
         // Every lane passes unflagged, so the selects below would
         // all pick the blended pixel and the candidate depth. A
         // tail block keeps the selects: its lanes past
@@ -599,10 +623,8 @@ pub(crate) fn world_segment_opaque<const L: usize, const UNIFORM: bool>(
         }
     }
     let uniform_vec = Simd::<u32, L>::splat(uniform_packed);
-    let eps = Simd::splat(1e-5f32);
-    let hi = Simd::splat(1. - 1e-5);
     let zero = Simd::<f32, L>::splat(0.);
-    let all_bits = if L >= 32 { u32::MAX } else { (1u32 << L) - 1 };
+    let all_bits = lane_bits::<L>();
     // Index loop over raw block pointers: the zip-of-chunks
     // iterator form kept its state machine in memory and cost
     // more scalar instructions per block than the blend itself
@@ -620,38 +642,17 @@ pub(crate) fn world_segment_opaque<const L: usize, const UNIFORM: bool>(
         // SAFETY: Same `L`-lane contract as the kernel depth load.
         let stored =
             unsafe { core::ptr::read_unaligned(depth_chunk.as_ptr().cast::<Simd<f32, L>>()) };
-        let diff = candidate - stored;
-        let clamped = candidate.simd_max(eps).simd_min(hi);
-        let tie = diff.abs().simd_le(eps) | clamped.simd_ne(candidate) | iw.simd_le(zero);
-        let pass = candidate.simd_lt(stored);
+        let (tie, pass) = depth_tie_pass(candidate, stored, iw);
         let pass_bits = mask_bits(pass);
         let tie_bits = mask_bits(tie);
         fallback.write(tie_bits);
         if pass_bits != 0 {
-            if UNIFORM {
-                if pass_bits == all_bits && tie_bits == 0 {
-                    store_packed(dst_chunk, uniform_vec);
-                    // SAFETY: Same `L`-lane contract as the load above.
-                    unsafe {
-                        core::ptr::write_unaligned(
-                            depth_chunk.as_mut_ptr().cast::<Simd<f32, L>>(),
-                            candidate,
-                        )
-                    };
-                } else {
-                    let flagged = Mask::<i32, L>::from_bitmask(u64::from(tie_bits));
-                    let packed_dst = load_packed(dst_chunk);
-                    let kept_pixel = flagged.select(packed_dst, uniform_vec);
-                    store_packed(dst_chunk, pass.select(kept_pixel, packed_dst));
-                    let kept_depth = pass.select(flagged.select(stored, candidate), stored);
-                    // SAFETY: Same `L`-lane contract as the load above.
-                    unsafe {
-                        core::ptr::write_unaligned(
-                            depth_chunk.as_mut_ptr().cast::<Simd<f32, L>>(),
-                            kept_depth,
-                        )
-                    };
-                }
+            // With `UNIFORM` the shared straight color interpolates
+            // to itself, so the packed splat replaces the per-lane
+            // division. The const branch folds away in each
+            // instantiation, leaving one store path.
+            let packed = if UNIFORM {
+                uniform_vec
             } else {
                 // One reciprocal feeds every channel, as in the
                 // per-block kernel.
@@ -667,30 +668,30 @@ pub(crate) fn world_segment_opaque<const L: usize, const UNIFORM: bool>(
                         (straight * Simd::splat(65_536.) + Simd::splat(0.5)).to_int_unchecked()
                     };
                 }
-                let packed = pack_opaque::<L>(src);
-                if pass_bits == all_bits && tie_bits == 0 {
-                    store_packed(dst_chunk, packed);
-                    // SAFETY: Same `L`-lane contract as the load above.
-                    unsafe {
-                        core::ptr::write_unaligned(
-                            depth_chunk.as_mut_ptr().cast::<Simd<f32, L>>(),
-                            candidate,
-                        )
-                    };
-                } else {
-                    let flagged = Mask::<i32, L>::from_bitmask(u64::from(tie_bits));
-                    let packed_dst = load_packed(dst_chunk);
-                    let kept_pixel = flagged.select(packed_dst, packed);
-                    store_packed(dst_chunk, pass.select(kept_pixel, packed_dst));
-                    let kept_depth = pass.select(flagged.select(stored, candidate), stored);
-                    // SAFETY: Same `L`-lane contract as the load above.
-                    unsafe {
-                        core::ptr::write_unaligned(
-                            depth_chunk.as_mut_ptr().cast::<Simd<f32, L>>(),
-                            kept_depth,
-                        )
-                    };
-                }
+                pack_opaque::<L>(src)
+            };
+            if pass_bits == all_bits && tie_bits == 0 {
+                store_packed(dst_chunk, packed);
+                // SAFETY: Same `L`-lane contract as the load above.
+                unsafe {
+                    core::ptr::write_unaligned(
+                        depth_chunk.as_mut_ptr().cast::<Simd<f32, L>>(),
+                        candidate,
+                    )
+                };
+            } else {
+                let flagged = Mask::<i32, L>::from_bitmask(u64::from(tie_bits));
+                let packed_dst = load_packed(dst_chunk);
+                let kept_pixel = flagged.select(packed_dst, packed);
+                store_packed(dst_chunk, pass.select(kept_pixel, packed_dst));
+                let kept_depth = pass.select(flagged.select(stored, candidate), stored);
+                // SAFETY: Same `L`-lane contract as the load above.
+                unsafe {
+                    core::ptr::write_unaligned(
+                        depth_chunk.as_mut_ptr().cast::<Simd<f32, L>>(),
+                        kept_depth,
+                    )
+                };
             }
         }
         iw += iw_step;
@@ -707,59 +708,213 @@ pub(crate) fn world_segment_opaque<const L: usize, const UNIFORM: bool>(
     }
 }
 
-#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
-#[target_feature(enable = "avx2")]
-unsafe fn flat_kernel_avx2(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
-    flat_kernel::<8>(dst, ctx)
+/// Generate one kernel family's AVX2 and AVX-512F wrappers, its
+/// width 8 and 16 dispatchers and its width selector. Every
+/// family dispatches the same way: the cached detection bit (or
+/// the compile-time target feature without `std`) picks the
+/// `target_feature` instantiation of the generic kernel,
+/// otherwise the generic kernel runs directly, and the selector
+/// routes on the const lane width. The invocation names the
+/// functions and spells out the generic calls once; the cfg,
+/// safety argument and routing live here only.
+macro_rules! dispatch {
+    (
+        w8: $w8:ident, w16: $w16:ident,
+        avx2: $avx2:ident, avx512: $avx512:ident,
+        forfn: $forfn:ident,
+        ret: $ret:ty,
+        params: $params:tt,
+        args: $args:tt,
+        body4: $body4:expr,
+        body8: $body8:expr, body16: $body16:expr,
+        avx2call: $avx2call:expr, avx512call: $avx512call:expr,
+    ) => {
+        #[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
+        #[target_feature(enable = "avx2")]
+        #[allow(unused_parens)]
+        unsafe fn $avx2 $params -> $ret {
+            $body8
+        }
+
+        #[cfg(all(
+            target_arch = "x86_64",
+            any(feature = "std", target_feature = "avx512f")
+        ))]
+        #[target_feature(enable = "avx512f")]
+        #[allow(unused_parens)]
+        unsafe fn $avx512 $params -> $ret {
+            $body16
+        }
+
+        #[allow(unused_parens)]
+        pub(crate) fn $w8 $params -> $ret {
+            #[cfg(all(target_arch = "x86_64", feature = "std"))]
+            if detected_features() & 1 != 0 {
+                // SAFETY: the cached AVX2 bit above just passed on this process.
+                return unsafe { $avx2call };
+            }
+            #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
+            {
+                // SAFETY: the compiler enabled AVX2 for this target, so the
+                // instructions in the AVX2 instantiation are valid here.
+                return unsafe { $avx2call };
+            }
+            $body8
+        }
+
+        #[allow(unused_parens)]
+        pub(crate) fn $w16 $params -> $ret {
+            #[cfg(all(target_arch = "x86_64", feature = "std"))]
+            if detected_features() & 2 != 0 {
+                // SAFETY: the cached AVX-512F bit above just passed on this process.
+                return unsafe { $avx512call };
+            }
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(feature = "std"),
+                target_feature = "avx512f"
+            ))]
+            {
+                // SAFETY: the compiler enabled AVX-512F for this target.
+                return unsafe { $avx512call };
+            }
+            $body16
+        }
+
+        /// Width-selected block. The const comparisons fold away
+        /// in each generic instantiation.
+        #[inline(always)]
+        #[allow(unused_parens)]
+        pub(crate) fn $forfn<const L: usize> $params -> $ret {
+            if L >= 16 {
+                $w16 $args
+            } else if L >= 8 {
+                $w8 $args
+            } else {
+                $body4
+            }
+        }
+    };
+    (
+        uniform: $u:ident,
+        w8: $w8:ident, w16: $w16:ident,
+        avx2: $avx2:ident, avx512: $avx512:ident,
+        forfn: $forfn:ident,
+        ret: $ret:ty,
+        params: $params:tt,
+        args: $args:tt,
+        body4: $body4:expr,
+        body8: $body8:expr, body16: $body16:expr,
+        avx2call: $avx2call:expr, avx512call: $avx512call:expr,
+    ) => {
+        #[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
+        #[target_feature(enable = "avx2")]
+        #[allow(unused_parens)]
+        unsafe fn $avx2<const $u: bool> $params -> $ret {
+            $body8
+        }
+
+        #[cfg(all(
+            target_arch = "x86_64",
+            any(feature = "std", target_feature = "avx512f")
+        ))]
+        #[target_feature(enable = "avx512f")]
+        #[allow(unused_parens)]
+        unsafe fn $avx512<const $u: bool> $params -> $ret {
+            $body16
+        }
+
+        #[allow(unused_parens)]
+        pub(crate) fn $w8<const $u: bool> $params -> $ret {
+            #[cfg(all(target_arch = "x86_64", feature = "std"))]
+            if detected_features() & 1 != 0 {
+                // SAFETY: the cached AVX2 bit above just passed on this process.
+                return unsafe { $avx2call };
+            }
+            #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
+            {
+                // SAFETY: the compiler enabled AVX2 for this target, so the
+                // instructions in the AVX2 instantiation are valid here.
+                return unsafe { $avx2call };
+            }
+            $body8
+        }
+
+        #[allow(unused_parens)]
+        pub(crate) fn $w16<const $u: bool> $params -> $ret {
+            #[cfg(all(target_arch = "x86_64", feature = "std"))]
+            if detected_features() & 2 != 0 {
+                // SAFETY: the cached AVX-512F bit above just passed on this process.
+                return unsafe { $avx512call };
+            }
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(feature = "std"),
+                target_feature = "avx512f"
+            ))]
+            {
+                // SAFETY: the compiler enabled AVX-512F for this target.
+                return unsafe { $avx512call };
+            }
+            $body16
+        }
+
+        /// Width-selected block. The const comparisons fold away
+        /// in each generic instantiation.
+        #[inline(always)]
+        #[allow(unused_parens)]
+        pub(crate) fn $forfn<const L: usize, const $u: bool> $params -> $ret {
+            if L >= 16 {
+                $w16::<$u> $args
+            } else if L >= 8 {
+                $w8::<$u> $args
+            } else {
+                $body4
+            }
+        }
+    };
 }
 
-#[cfg(all(
-    target_arch = "x86_64",
-    any(feature = "std", target_feature = "avx512f")
-))]
-#[target_feature(enable = "avx512f")]
-unsafe fn flat_kernel_avx512(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
-    flat_kernel::<16>(dst, ctx)
+dispatch! {
+    w8: flat_block_w8, w16: flat_block_w16,
+    avx2: flat_kernel_avx2, avx512: flat_kernel_avx512,
+    forfn: flat_block_for,
+    ret: u32,
+    params: (dst: &mut [u8], ctx: &FlatCtx),
+    args: (dst, ctx),
+    body4: flat_block_w4(dst, ctx),
+    body8: flat_kernel::<8>(dst, ctx),
+    body16: flat_kernel::<16>(dst, ctx),
+    avx2call: flat_kernel_avx2(dst, ctx),
+    avx512call: flat_kernel_avx512(dst, ctx),
 }
 
-#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
-#[target_feature(enable = "avx2")]
-unsafe fn world_kernel_avx2(dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx) -> u32 {
-    world_kernel::<8, false>(dst, depth, ctx, 8)
+dispatch! {
+    w8: world_block_w8, w16: world_block_w16,
+    avx2: world_kernel_avx2, avx512: world_kernel_avx512,
+    forfn: world_block_for,
+    ret: u32,
+    params: (dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx),
+    args: (dst, depth, ctx),
+    body4: world_block_w4(dst, depth, ctx),
+    body8: world_kernel::<8, false, false>(dst, depth, ctx, 0, 8),
+    body16: world_kernel::<16, false, false>(dst, depth, ctx, 0, 16),
+    avx2call: world_kernel_avx2(dst, depth, ctx),
+    avx512call: world_kernel_avx512(dst, depth, ctx),
 }
 
-#[cfg(all(
-    target_arch = "x86_64",
-    any(feature = "std", target_feature = "avx512f")
-))]
-#[target_feature(enable = "avx512f")]
-unsafe fn world_kernel_avx512(dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx) -> u32 {
-    world_kernel::<16, false>(dst, depth, ctx, 16)
-}
-
-#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
-#[target_feature(enable = "avx2")]
-unsafe fn world_kernel_tail_avx2(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    ctx: &WorldCtx,
-    keep_below: u32,
-) -> u32 {
-    world_kernel::<8, true>(dst, depth, ctx, keep_below)
-}
-
-#[cfg(all(
-    target_arch = "x86_64",
-    any(feature = "std", target_feature = "avx512f")
-))]
-#[target_feature(enable = "avx512f")]
-unsafe fn world_kernel_tail_avx512(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    ctx: &WorldCtx,
-    keep_below: u32,
-) -> u32 {
-    world_kernel::<16, true>(dst, depth, ctx, keep_below)
+dispatch! {
+    w8: world_block_tail_w8, w16: world_block_tail_w16,
+    avx2: world_kernel_tail_avx2, avx512: world_kernel_tail_avx512,
+    forfn: world_block_tail_for,
+    ret: u32,
+    params: (dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx, keep_below: u32),
+    args: (dst, depth, ctx, keep_below),
+    body4: world_kernel::<4, true, false>(dst, depth, ctx, 0, keep_below),
+    body8: world_kernel::<8, true, false>(dst, depth, ctx, 0, keep_below),
+    body16: world_kernel::<16, true, false>(dst, depth, ctx, 0, keep_below),
+    avx2call: world_kernel_tail_avx2(dst, depth, ctx, keep_below),
+    avx512call: world_kernel_tail_avx512(dst, depth, ctx, keep_below),
 }
 
 /// Runtime AVX2 and AVX-512F presence bits (bit 0 and bit 1),
@@ -814,494 +969,69 @@ pub(crate) fn pick_lanes() -> u8 {
     }
 }
 
-/// Width-selected flat block. The const comparisons fold away in
-/// each generic instantiation.
-#[inline(always)]
-pub(crate) fn flat_block_for<const L: usize>(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
-    if L >= 16 {
-        flat_block_w16(dst, ctx)
-    } else if L >= 8 {
-        flat_block_w8(dst, ctx)
-    } else {
-        flat_block_w4(dst, ctx)
-    }
-}
-
-#[inline(always)]
-pub(crate) fn world_block_for<const L: usize>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    ctx: &WorldCtx,
-) -> u32 {
-    if L >= 16 {
-        world_block_w16(dst, depth, ctx)
-    } else if L >= 8 {
-        world_block_w8(dst, depth, ctx)
-    } else {
-        world_block_w4(dst, depth, ctx)
-    }
-}
-
 pub(crate) fn flat_block_w4(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
     flat_kernel::<4>(dst, ctx)
 }
 
-pub(crate) fn flat_block_w8(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 1 != 0 {
-        // SAFETY: the cached AVX2 bit above just passed on this process.
-        return unsafe { flat_kernel_avx2(dst, ctx) };
-    }
-    #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
-    {
-        // SAFETY: the compiler enabled AVX2 for this target, so the
-        // instructions in the AVX2 instantiation are valid here.
-        return unsafe { flat_kernel_avx2(dst, ctx) };
-    }
-    flat_kernel::<8>(dst, ctx)
+dispatch! {
+    w8: flat_block_tail_w8, w16: flat_block_tail_w16,
+    avx2: flat_kernel_tail_avx2, avx512: flat_kernel_tail_avx512,
+    forfn: flat_block_tail_for,
+    ret: u32,
+    params: (dst: &mut [u8], ctx: &FlatCtx, keep_below: u32),
+    args: (dst, ctx, keep_below),
+    body4: flat_kernel_tail::<4>(dst, ctx, keep_below),
+    body8: flat_kernel_tail::<8>(dst, ctx, keep_below),
+    body16: flat_kernel_tail::<16>(dst, ctx, keep_below),
+    avx2call: flat_kernel_tail_avx2(dst, ctx, keep_below),
+    avx512call: flat_kernel_tail_avx512(dst, ctx, keep_below),
 }
 
-#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
-#[target_feature(enable = "avx2")]
-unsafe fn flat_kernel_tail_avx2(dst: &mut [u8], ctx: &FlatCtx, keep_below: u32) -> u32 {
-    flat_kernel_tail::<8>(dst, ctx, keep_below)
+dispatch! {
+    w8: flat_tail_opaque_w8, w16: flat_tail_opaque_w16,
+    avx2: flat_tail_opaque_avx2, avx512: flat_tail_opaque_avx512,
+    forfn: flat_tail_opaque_for,
+    ret: (),
+    params: (dst: &mut [u8], acc: [i32; 3], step: [i32; 3], keep_below: u32),
+    args: (dst, acc, step, keep_below),
+    body4: flat_tail_opaque::<4>(dst, acc, step, keep_below),
+    body8: flat_tail_opaque::<8>(dst, acc, step, keep_below),
+    body16: flat_tail_opaque::<16>(dst, acc, step, keep_below),
+    avx2call: flat_tail_opaque_avx2(dst, acc, step, keep_below),
+    avx512call: flat_tail_opaque_avx512(dst, acc, step, keep_below),
 }
 
-#[cfg(all(
-    target_arch = "x86_64",
-    any(feature = "std", target_feature = "avx512f")
-))]
-#[target_feature(enable = "avx512f")]
-unsafe fn flat_kernel_tail_avx512(dst: &mut [u8], ctx: &FlatCtx, keep_below: u32) -> u32 {
-    flat_kernel_tail::<16>(dst, ctx, keep_below)
-}
-
-/// Width-selected masked flat tail block. The const comparisons
-/// fold away in each generic instantiation.
-#[inline(always)]
-pub(crate) fn flat_block_tail_for<const L: usize>(
-    dst: &mut [u8],
-    ctx: &FlatCtx,
-    keep_below: u32,
-) -> u32 {
-    if L >= 16 {
-        flat_block_tail_w16(dst, ctx, keep_below)
-    } else if L >= 8 {
-        flat_block_tail_w8(dst, ctx, keep_below)
-    } else {
-        flat_kernel_tail::<4>(dst, ctx, keep_below)
-    }
-}
-
-pub(crate) fn flat_block_tail_w8(dst: &mut [u8], ctx: &FlatCtx, keep_below: u32) -> u32 {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 1 != 0 {
-        // SAFETY: the cached AVX2 bit above just passed on this process.
-        return unsafe { flat_kernel_tail_avx2(dst, ctx, keep_below) };
-    }
-    #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
-    {
-        // SAFETY: the compiler enabled AVX2 for this target, so the
-        // instructions in the AVX2 instantiation are valid here.
-        return unsafe { flat_kernel_tail_avx2(dst, ctx, keep_below) };
-    }
-    flat_kernel_tail::<8>(dst, ctx, keep_below)
-}
-
-pub(crate) fn flat_block_tail_w16(dst: &mut [u8], ctx: &FlatCtx, keep_below: u32) -> u32 {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 2 != 0 {
-        // SAFETY: the cached AVX-512F bit above just passed on this process.
-        return unsafe { flat_kernel_tail_avx512(dst, ctx, keep_below) };
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(feature = "std"),
-        target_feature = "avx512f"
-    ))]
-    {
-        // SAFETY: the compiler enabled AVX-512F for this target.
-        return unsafe { flat_kernel_tail_avx512(dst, ctx, keep_below) };
-    }
-    flat_kernel_tail::<16>(dst, ctx, keep_below)
-}
-
-pub(crate) fn flat_block_w16(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 2 != 0 {
-        // SAFETY: the cached AVX-512F bit above just passed on this process.
-        return unsafe { flat_kernel_avx512(dst, ctx) };
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(feature = "std"),
-        target_feature = "avx512f"
-    ))]
-    {
-        // SAFETY: the compiler enabled AVX-512F for this target.
-        return unsafe { flat_kernel_avx512(dst, ctx) };
-    }
-    flat_kernel::<16>(dst, ctx)
-}
-
-#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
-#[target_feature(enable = "avx2")]
-unsafe fn flat_tail_opaque_avx2(dst: &mut [u8], acc: [i32; 3], step: [i32; 3], keep_below: u32) {
-    flat_tail_opaque::<8>(dst, acc, step, keep_below)
-}
-
-#[cfg(all(
-    target_arch = "x86_64",
-    any(feature = "std", target_feature = "avx512f")
-))]
-#[target_feature(enable = "avx512f")]
-unsafe fn flat_tail_opaque_avx512(dst: &mut [u8], acc: [i32; 3], step: [i32; 3], keep_below: u32) {
-    flat_tail_opaque::<16>(dst, acc, step, keep_below)
-}
-
-/// Width-selected opaque tail block.
-#[inline(always)]
-pub(crate) fn flat_tail_opaque_for<const L: usize>(
-    dst: &mut [u8],
-    acc: [i32; 3],
-    step: [i32; 3],
-    keep_below: u32,
-) {
-    if L >= 16 {
-        flat_tail_opaque_w16(dst, acc, step, keep_below)
-    } else if L >= 8 {
-        flat_tail_opaque_w8(dst, acc, step, keep_below)
-    } else {
-        flat_tail_opaque::<4>(dst, acc, step, keep_below)
-    }
-}
-
-#[inline(always)]
-pub(crate) fn flat_tail_opaque_w8(dst: &mut [u8], acc: [i32; 3], step: [i32; 3], keep_below: u32) {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 1 != 0 {
-        // SAFETY: the cached AVX2 bit above just passed on this process.
-        unsafe { flat_tail_opaque_avx2(dst, acc, step, keep_below) };
-        return;
-    }
-    #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
-    {
-        // SAFETY: the compiler enabled AVX2 for this target.
-        unsafe { flat_tail_opaque_avx2(dst, acc, step, keep_below) };
-        return;
-    }
-    flat_tail_opaque::<8>(dst, acc, step, keep_below)
-}
-
-#[inline(always)]
-pub(crate) fn flat_tail_opaque_w16(dst: &mut [u8], acc: [i32; 3], step: [i32; 3], keep_below: u32) {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 2 != 0 {
-        // SAFETY: the cached AVX-512F bit above just passed on this process.
-        unsafe { flat_tail_opaque_avx512(dst, acc, step, keep_below) };
-        return;
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(feature = "std"),
-        target_feature = "avx512f"
-    ))]
-    {
-        // SAFETY: the compiler enabled AVX-512F for this target.
-        unsafe { flat_tail_opaque_avx512(dst, acc, step, keep_below) };
-        return;
-    }
-    flat_tail_opaque::<16>(dst, acc, step, keep_below)
-}
-
-#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
-#[target_feature(enable = "avx2")]
-unsafe fn flat_row_opaque_avx2(
-    dst: &mut [u8],
-    acc: [i32; 3],
-    step: [i32; 3],
-    full_blocks: usize,
-    tail_keep: u32,
-) {
-    flat_row_opaque::<8>(dst, acc, step, full_blocks, tail_keep)
-}
-
-#[cfg(all(
-    target_arch = "x86_64",
-    any(feature = "std", target_feature = "avx512f")
-))]
-#[target_feature(enable = "avx512f")]
-unsafe fn flat_row_opaque_avx512(
-    dst: &mut [u8],
-    acc: [i32; 3],
-    step: [i32; 3],
-    full_blocks: usize,
-    tail_keep: u32,
-) {
-    flat_row_opaque::<16>(dst, acc, step, full_blocks, tail_keep)
-}
-
-/// Width-selected opaque row covering full blocks plus an
-/// optional masked tail block in one dispatch.
-#[inline(always)]
-pub(crate) fn flat_row_opaque_for<const L: usize>(
-    dst: &mut [u8],
-    acc: [i32; 3],
-    step: [i32; 3],
-    full_blocks: usize,
-    tail_keep: u32,
-) {
-    if L >= 16 {
-        flat_row_opaque_w16(dst, acc, step, full_blocks, tail_keep)
-    } else if L >= 8 {
-        flat_row_opaque_w8(dst, acc, step, full_blocks, tail_keep)
-    } else {
-        flat_row_opaque::<4>(dst, acc, step, full_blocks, tail_keep)
-    }
-}
-
-#[inline(always)]
-pub(crate) fn flat_row_opaque_w8(
-    dst: &mut [u8],
-    acc: [i32; 3],
-    step: [i32; 3],
-    full_blocks: usize,
-    tail_keep: u32,
-) {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 1 != 0 {
-        // SAFETY: the cached AVX2 bit above just passed on this process.
-        unsafe { flat_row_opaque_avx2(dst, acc, step, full_blocks, tail_keep) };
-        return;
-    }
-    #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
-    {
-        // SAFETY: the compiler enabled AVX2 for this target.
-        unsafe { flat_row_opaque_avx2(dst, acc, step, full_blocks, tail_keep) };
-        return;
-    }
-    flat_row_opaque::<8>(dst, acc, step, full_blocks, tail_keep)
-}
-
-#[inline(always)]
-pub(crate) fn flat_row_opaque_w16(
-    dst: &mut [u8],
-    acc: [i32; 3],
-    step: [i32; 3],
-    full_blocks: usize,
-    tail_keep: u32,
-) {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 2 != 0 {
-        // SAFETY: the cached AVX-512F bit above just passed on this process.
-        unsafe { flat_row_opaque_avx512(dst, acc, step, full_blocks, tail_keep) };
-        return;
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(feature = "std"),
-        target_feature = "avx512f"
-    ))]
-    {
-        // SAFETY: the compiler enabled AVX-512F for this target.
-        unsafe { flat_row_opaque_avx512(dst, acc, step, full_blocks, tail_keep) };
-        return;
-    }
-    flat_row_opaque::<16>(dst, acc, step, full_blocks, tail_keep)
+dispatch! {
+    w8: flat_row_opaque_w8, w16: flat_row_opaque_w16,
+    avx2: flat_row_opaque_avx2, avx512: flat_row_opaque_avx512,
+    forfn: flat_row_opaque_for,
+    ret: (),
+    params: (dst: &mut [u8], acc: [i32; 3], step: [i32; 3], full_blocks: usize, tail_keep: u32),
+    args: (dst, acc, step, full_blocks, tail_keep),
+    body4: flat_row_opaque::<4>(dst, acc, step, full_blocks, tail_keep),
+    body8: flat_row_opaque::<8>(dst, acc, step, full_blocks, tail_keep),
+    body16: flat_row_opaque::<16>(dst, acc, step, full_blocks, tail_keep),
+    avx2call: flat_row_opaque_avx2(dst, acc, step, full_blocks, tail_keep),
+    avx512call: flat_row_opaque_avx512(dst, acc, step, full_blocks, tail_keep),
 }
 
 pub(crate) fn world_block_w4(dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx) -> u32 {
-    world_kernel::<4, false>(dst, depth, ctx, 4)
+    world_kernel::<4, false, false>(dst, depth, ctx, 0, 4)
 }
 
-pub(crate) fn world_block_w8(dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx) -> u32 {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 1 != 0 {
-        // SAFETY: the cached AVX2 bit above just passed on this process.
-        return unsafe { world_kernel_avx2(dst, depth, ctx) };
-    }
-    #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
-    {
-        // SAFETY: the compiler enabled AVX2 for this target.
-        return unsafe { world_kernel_avx2(dst, depth, ctx) };
-    }
-    world_kernel::<8, false>(dst, depth, ctx, 8)
-}
-
-pub(crate) fn world_block_w16(dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx) -> u32 {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 2 != 0 {
-        // SAFETY: the cached AVX-512F bit above just passed on this process.
-        return unsafe { world_kernel_avx512(dst, depth, ctx) };
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(feature = "std"),
-        target_feature = "avx512f"
-    ))]
-    {
-        // SAFETY: the compiler enabled AVX-512F for this target.
-        return unsafe { world_kernel_avx512(dst, depth, ctx) };
-    }
-    world_kernel::<16, false>(dst, depth, ctx, 16)
-}
-
-/// Width-selected masked world tail block. The const comparisons
-/// fold away in each generic instantiation.
-#[inline(always)]
-pub(crate) fn world_block_tail_for<const L: usize>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    ctx: &WorldCtx,
-    keep_below: u32,
-) -> u32 {
-    if L >= 16 {
-        world_block_tail_w16(dst, depth, ctx, keep_below)
-    } else if L >= 8 {
-        world_block_tail_w8(dst, depth, ctx, keep_below)
-    } else {
-        world_kernel::<4, true>(dst, depth, ctx, keep_below)
-    }
-}
-
-pub(crate) fn world_block_tail_w8(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    ctx: &WorldCtx,
-    keep_below: u32,
-) -> u32 {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 1 != 0 {
-        // SAFETY: the cached AVX2 bit above just passed on this process.
-        return unsafe { world_kernel_tail_avx2(dst, depth, ctx, keep_below) };
-    }
-    #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
-    {
-        // SAFETY: the compiler enabled AVX2 for this target.
-        return unsafe { world_kernel_tail_avx2(dst, depth, ctx, keep_below) };
-    }
-    world_kernel::<8, true>(dst, depth, ctx, keep_below)
-}
-
-pub(crate) fn world_block_tail_w16(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    ctx: &WorldCtx,
-    keep_below: u32,
-) -> u32 {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 2 != 0 {
-        // SAFETY: the cached AVX-512F bit above just passed on this process.
-        return unsafe { world_kernel_tail_avx512(dst, depth, ctx, keep_below) };
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(feature = "std"),
-        target_feature = "avx512f"
-    ))]
-    {
-        // SAFETY: the compiler enabled AVX-512F for this target.
-        return unsafe { world_kernel_tail_avx512(dst, depth, ctx, keep_below) };
-    }
-    world_kernel::<16, true>(dst, depth, ctx, keep_below)
-}
-
-#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
-#[target_feature(enable = "avx2")]
-unsafe fn world_segment_opaque_avx2<const UNIFORM: bool>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    seg: &WorldSegment,
-    uniform_packed: u32,
-    fallbacks: &mut [core::mem::MaybeUninit<u32>],
-) {
-    world_segment_opaque::<8, UNIFORM>(dst, depth, seg, uniform_packed, fallbacks)
-}
-
-#[cfg(all(
-    target_arch = "x86_64",
-    any(feature = "std", target_feature = "avx512f")
-))]
-#[target_feature(enable = "avx512f")]
-unsafe fn world_segment_opaque_avx512<const UNIFORM: bool>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    seg: &WorldSegment,
-    uniform_packed: u32,
-    fallbacks: &mut [core::mem::MaybeUninit<u32>],
-) {
-    world_segment_opaque::<16, UNIFORM>(dst, depth, seg, uniform_packed, fallbacks)
-}
-
-/// Width-selected opaque world segment. One dispatch covers
-/// every block up to the caller's accumulator resync.
-#[inline(always)]
-pub(crate) fn world_segment_for<const L: usize, const UNIFORM: bool>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    seg: &WorldSegment,
-    uniform_packed: u32,
-    fallbacks: &mut [core::mem::MaybeUninit<u32>],
-) {
-    if L >= 16 {
-        world_segment_w16::<UNIFORM>(dst, depth, seg, uniform_packed, fallbacks)
-    } else if L >= 8 {
-        world_segment_w8::<UNIFORM>(dst, depth, seg, uniform_packed, fallbacks)
-    } else {
-        world_segment_opaque::<4, UNIFORM>(dst, depth, seg, uniform_packed, fallbacks)
-    }
-}
-
-pub(crate) fn world_segment_w8<const UNIFORM: bool>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    seg: &WorldSegment,
-    uniform_packed: u32,
-    fallbacks: &mut [core::mem::MaybeUninit<u32>],
-) {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 1 != 0 {
-        // SAFETY: the cached AVX2 bit above just passed on this process.
-        unsafe { world_segment_opaque_avx2::<UNIFORM>(dst, depth, seg, uniform_packed, fallbacks) };
-        return;
-    }
-    #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
-    {
-        // SAFETY: the compiler enabled AVX2 for this target.
-        unsafe { world_segment_opaque_avx2::<UNIFORM>(dst, depth, seg, uniform_packed, fallbacks) };
-        return;
-    }
-    world_segment_opaque::<8, UNIFORM>(dst, depth, seg, uniform_packed, fallbacks)
-}
-
-pub(crate) fn world_segment_w16<const UNIFORM: bool>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    seg: &WorldSegment,
-    uniform_packed: u32,
-    fallbacks: &mut [core::mem::MaybeUninit<u32>],
-) {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 2 != 0 {
-        // SAFETY: the cached AVX-512F bit above just passed on this process.
-        unsafe {
-            world_segment_opaque_avx512::<UNIFORM>(dst, depth, seg, uniform_packed, fallbacks)
-        };
-        return;
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(feature = "std"),
-        target_feature = "avx512f"
-    ))]
-    {
-        // SAFETY: the compiler enabled AVX-512F for this target.
-        unsafe {
-            world_segment_opaque_avx512::<UNIFORM>(dst, depth, seg, uniform_packed, fallbacks)
-        };
-        return;
-    }
-    world_segment_opaque::<16, UNIFORM>(dst, depth, seg, uniform_packed, fallbacks)
+dispatch! {
+    uniform: UNIFORM,
+    w8: world_segment_w8, w16: world_segment_w16,
+    avx2: world_segment_opaque_avx2, avx512: world_segment_opaque_avx512,
+    forfn: world_segment_for,
+    ret: (),
+    params: (dst: &mut [u8], depth: &mut [f32], seg: &WorldSegment, uniform_packed: u32, fallbacks: &mut [core::mem::MaybeUninit<u32>]),
+    args: (dst, depth, seg, uniform_packed, fallbacks),
+    body4: world_segment_opaque::<4, UNIFORM>(dst, depth, seg, uniform_packed, fallbacks),
+    body8: world_segment_opaque::<8, UNIFORM>(dst, depth, seg, uniform_packed, fallbacks),
+    body16: world_segment_opaque::<16, UNIFORM>(dst, depth, seg, uniform_packed, fallbacks),
+    avx2call: world_segment_opaque_avx2::<UNIFORM>(dst, depth, seg, uniform_packed, fallbacks),
+    avx512call: world_segment_opaque_avx512::<UNIFORM>(dst, depth, seg, uniform_packed, fallbacks),
 }
 
 /// Opaque world tail block: one masked lane block for the
@@ -1310,11 +1040,13 @@ pub(crate) fn world_segment_w16<const UNIFORM: bool>(
 /// flag, so their loaded pixel and depth stay untouched. This
 /// is the segment counterpart for a single block, kept out of
 /// the segment loop so full blocks keep their instruction
-/// shape. Depth candidates evaluate directly from the segment
-/// anchor in f64 lanes, exactly as the per-block kernel does.
-/// Returns the tie mask; flagged lanes keep the stored pixel
-/// and depth here and redo through the scalar path in the
-/// caller. `dst` and `depth` hold exactly `L` lanes.
+/// shape. It is the per-block world kernel at the segment
+/// anchor with an opaque context, tail masking and the uniform
+/// shortcut, so depth candidates evaluate directly in f64
+/// lanes exactly as the segment loop steps them. Returns the
+/// tie mask; flagged lanes keep the stored pixel and depth
+/// here and redo through the scalar path in the caller. `dst`
+/// and `depth` hold exactly `L` lanes.
 #[inline(always)]
 pub(crate) fn world_tail_opaque<const L: usize, const UNIFORM: bool>(
     dst: &mut [u8],
@@ -1323,162 +1055,32 @@ pub(crate) fn world_tail_opaque<const L: usize, const UNIFORM: bool>(
     uniform_packed: u32,
     keep_below: u32,
 ) -> u32 {
-    debug_assert!((1..L as u32).contains(&keep_below));
-    let &WorldSegment {
-        acc_iw,
-        step_iw,
-        acc_cw,
-        step_cw,
-        acc_zw,
-        step_zw,
-    } = seg;
-    let lanes = Simd::<f32, L>::from_array(core::array::from_fn(|i| i as f32));
-    let lanes64 = Simd::<f64, L>::from_array(core::array::from_fn(|i| i as f64));
-    let iw = Simd::splat(acc_iw) + Simd::splat(step_iw) * lanes;
-    let candidate: Simd<f32, L> =
-        (Simd::splat(acc_zw) + Simd::splat(step_zw) * lanes64).cast::<f32>();
-    // SAFETY: Callers pass exactly `L` depth lanes, the size of
-    // one `Simd<f32, L>`, at any byte offset. The read does not
-    // require alignment.
-    let stored = unsafe { core::ptr::read_unaligned(depth.as_ptr().cast::<Simd<f32, L>>()) };
-    let eps = Simd::splat(1e-5f32);
-    let diff = candidate - stored;
-    let clamped = candidate.simd_max(eps).simd_min(Simd::splat(1. - 1e-5));
-    let tie = diff.abs().simd_le(eps) | clamped.simd_ne(candidate) | iw.simd_le(Simd::splat(0.));
-    let pass = candidate.simd_lt(stored);
-    // Lane mask built in the vector mask domain: a bitmask-domain
-    // mask would make the compiler pack and unpack the tie and
-    // pass masks.
-    let keep_mask = Mask::<i32, L>::from_array(core::array::from_fn(|i| (i as u32) < keep_below));
-    let tie = tie & keep_mask;
-    let pass = pass & keep_mask;
-    let pass_bits = mask_bits(pass);
-    let tie_bits = mask_bits(tie);
-    if pass_bits == 0 {
-        return tie_bits;
-    }
-    let packed = if UNIFORM {
-        Simd::splat(uniform_packed)
-    } else {
-        let inv_iw = Simd::splat(1.) / iw;
-        let mut src = [Simd::<i32, L>::splat(0); 3];
-        for c in 0..3 {
-            let straight = (Simd::splat(acc_cw[c]) + Simd::splat(step_cw[c]) * lanes) * inv_iw;
-            let straight = straight
-                .simd_max(Simd::splat(0.))
-                .simd_min(Simd::splat(255.));
-            // SAFETY: the clamp bounds every lane to [0, 255], so
-            // the scaled value stays inside the i32 conversion
-            // range and the truncating cast is exact in range.
-            src[c] =
-                unsafe { (straight * Simd::splat(65_536.) + Simd::splat(0.5)).to_int_unchecked() };
-        }
-        pack_opaque::<L>(src)
+    let ctx = WorldCtx {
+        acc_iw: seg.acc_iw,
+        step_iw: seg.step_iw,
+        acc_cw: [seg.acc_cw[0], seg.acc_cw[1], seg.acc_cw[2], 0.],
+        step_cw: [seg.step_cw[0], seg.step_cw[1], seg.step_cw[2], 0.],
+        acc_zw: seg.acc_zw,
+        step_zw: seg.step_zw,
+        blend: BlendMode::Opaque,
+        const_alpha_q: 1 << 24,
     };
-    let flagged = tie;
-    let packed_dst = load_packed(dst);
-    let kept_pixel = flagged.select(packed_dst, packed);
-    store_packed(dst, pass.select(kept_pixel, packed_dst));
-    let kept_depth = pass.select(flagged.select(stored, candidate), stored);
-    // SAFETY: Same `L`-lane contract as the stored load above.
-    unsafe { core::ptr::write_unaligned(depth.as_mut_ptr().cast::<Simd<f32, L>>(), kept_depth) };
-    tie_bits
+    world_kernel::<L, true, UNIFORM>(dst, depth, &ctx, uniform_packed, keep_below)
 }
 
-#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
-#[target_feature(enable = "avx2")]
-unsafe fn world_tail_opaque_avx2<const UNIFORM: bool>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    seg: &WorldSegment,
-    uniform_packed: u32,
-    keep_below: u32,
-) -> u32 {
-    world_tail_opaque::<8, UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
-}
-
-#[cfg(all(
-    target_arch = "x86_64",
-    any(feature = "std", target_feature = "avx512f")
-))]
-#[target_feature(enable = "avx512f")]
-unsafe fn world_tail_opaque_avx512<const UNIFORM: bool>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    seg: &WorldSegment,
-    uniform_packed: u32,
-    keep_below: u32,
-) -> u32 {
-    world_tail_opaque::<16, UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
-}
-
-/// Width-selected opaque world tail block.
-#[inline(always)]
-pub(crate) fn world_tail_opaque_for<const L: usize, const UNIFORM: bool>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    seg: &WorldSegment,
-    uniform_packed: u32,
-    keep_below: u32,
-) -> u32 {
-    if L >= 16 {
-        world_tail_opaque_w16::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
-    } else if L >= 8 {
-        world_tail_opaque_w8::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
-    } else {
-        world_tail_opaque::<4, UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
-    }
-}
-
-pub(crate) fn world_tail_opaque_w8<const UNIFORM: bool>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    seg: &WorldSegment,
-    uniform_packed: u32,
-    keep_below: u32,
-) -> u32 {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 1 != 0 {
-        // SAFETY: the cached AVX2 bit above just passed on this process.
-        return unsafe {
-            world_tail_opaque_avx2::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
-        };
-    }
-    #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
-    {
-        // SAFETY: the compiler enabled AVX2 for this target.
-        return unsafe {
-            world_tail_opaque_avx2::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
-        };
-    }
-    world_tail_opaque::<8, UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
-}
-
-pub(crate) fn world_tail_opaque_w16<const UNIFORM: bool>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    seg: &WorldSegment,
-    uniform_packed: u32,
-    keep_below: u32,
-) -> u32 {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 2 != 0 {
-        // SAFETY: the cached AVX-512F bit above just passed on this process.
-        return unsafe {
-            world_tail_opaque_avx512::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
-        };
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(feature = "std"),
-        target_feature = "avx512f"
-    ))]
-    {
-        // SAFETY: the compiler enabled AVX-512F for this target.
-        unsafe { world_tail_opaque_avx512::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below) };
-        return;
-    }
-    world_tail_opaque::<16, UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
+dispatch! {
+    uniform: UNIFORM,
+    w8: world_tail_opaque_w8, w16: world_tail_opaque_w16,
+    avx2: world_tail_opaque_avx2, avx512: world_tail_opaque_avx512,
+    forfn: world_tail_opaque_for,
+    ret: u32,
+    params: (dst: &mut [u8], depth: &mut [f32], seg: &WorldSegment, uniform_packed: u32, keep_below: u32),
+    args: (dst, depth, seg, uniform_packed, keep_below),
+    body4: world_tail_opaque::<4, UNIFORM>(dst, depth, seg, uniform_packed, keep_below),
+    body8: world_tail_opaque::<8, UNIFORM>(dst, depth, seg, uniform_packed, keep_below),
+    body16: world_tail_opaque::<16, UNIFORM>(dst, depth, seg, uniform_packed, keep_below),
+    avx2call: world_tail_opaque_avx2::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below),
+    avx512call: world_tail_opaque_avx512::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below),
 }
 
 /// Backdrop depth verdict for one lane block: `(any_pass,
@@ -1497,67 +1099,22 @@ fn backdrop_verdict<const L: usize>(depth: &[f32], limit_bits: u32) -> (bool, bo
     let bits = unsafe { core::ptr::read_unaligned(depth.as_ptr().cast::<Simd<u32, L>>()) };
     let masked = bits & Simd::splat(0x7fff_ffffu32);
     let pass_bits = masked.simd_gt(Simd::splat(limit_bits)).to_bitmask() as u32;
-    let all_bits = if L >= 32 { u32::MAX } else { (1u32 << L) - 1 };
+    let all_bits = lane_bits::<L>();
     (pass_bits != 0, pass_bits != all_bits)
 }
 
-#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
-#[target_feature(enable = "avx2")]
-unsafe fn backdrop_verdict_avx2(depth: &[f32], limit_bits: u32) -> (bool, bool) {
-    backdrop_verdict::<8>(depth, limit_bits)
-}
-
-#[cfg(all(
-    target_arch = "x86_64",
-    any(feature = "std", target_feature = "avx512f")
-))]
-#[target_feature(enable = "avx512f")]
-unsafe fn backdrop_verdict_avx512(depth: &[f32], limit_bits: u32) -> (bool, bool) {
-    backdrop_verdict::<16>(depth, limit_bits)
-}
-
-/// Width-selected backdrop block verdict.
-#[inline(always)]
-pub(crate) fn backdrop_verdict_for<const L: usize>(depth: &[f32], limit_bits: u32) -> (bool, bool) {
-    if L >= 16 {
-        backdrop_verdict_w16(depth, limit_bits)
-    } else if L >= 8 {
-        backdrop_verdict_w8(depth, limit_bits)
-    } else {
-        backdrop_verdict::<4>(depth, limit_bits)
-    }
-}
-
-pub(crate) fn backdrop_verdict_w8(depth: &[f32], limit_bits: u32) -> (bool, bool) {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 1 != 0 {
-        // SAFETY: the cached AVX2 bit above just passed on this process.
-        return unsafe { backdrop_verdict_avx2(depth, limit_bits) };
-    }
-    #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
-    {
-        // SAFETY: the compiler enabled AVX2 for this target.
-        return unsafe { backdrop_verdict_avx2(depth, limit_bits) };
-    }
-    backdrop_verdict::<8>(depth, limit_bits)
-}
-
-pub(crate) fn backdrop_verdict_w16(depth: &[f32], limit_bits: u32) -> (bool, bool) {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if detected_features() & 2 != 0 {
-        // SAFETY: the cached AVX-512F bit above just passed on this process.
-        return unsafe { backdrop_verdict_avx512(depth, limit_bits) };
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(feature = "std"),
-        target_feature = "avx512f"
-    ))]
-    {
-        // SAFETY: the compiler enabled AVX-512F for this target.
-        return unsafe { backdrop_verdict_avx512(depth, limit_bits) };
-    }
-    backdrop_verdict::<16>(depth, limit_bits)
+dispatch! {
+    w8: backdrop_verdict_w8, w16: backdrop_verdict_w16,
+    avx2: backdrop_verdict_avx2, avx512: backdrop_verdict_avx512,
+    forfn: backdrop_verdict_for,
+    ret: (bool, bool),
+    params: (depth: &[f32], limit_bits: u32),
+    args: (depth, limit_bits),
+    body4: backdrop_verdict::<4>(depth, limit_bits),
+    body8: backdrop_verdict::<8>(depth, limit_bits),
+    body16: backdrop_verdict::<16>(depth, limit_bits),
+    avx2call: backdrop_verdict_avx2(depth, limit_bits),
+    avx512call: backdrop_verdict_avx512(depth, limit_bits),
 }
 
 #[cfg(test)]
@@ -1579,7 +1136,7 @@ mod tests {
 
     fn run_tail<const L: usize>(keep: u32, depth: &mut [f32]) -> (alloc::vec::Vec<u8>, u32) {
         let mut dst = alloc::vec![7u8, 8, 9, 10].repeat(L);
-        let fallback = world_kernel::<L, true>(&mut dst, depth, &opaque_ctx(), keep);
+        let fallback = world_kernel::<L, true, false>(&mut dst, depth, &opaque_ctx(), 0, keep);
         (dst, fallback)
     }
 
