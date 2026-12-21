@@ -1151,10 +1151,12 @@ impl Window<'_> {
     /// alpha order, which is the layout
     /// [`Offscreen::write_straight`](crate::Offscreen::write_straight)
     /// produces. The bytes are converted to the native layout of
-    /// the window system during the copy. Presentation is
-    /// synchronous: the call returns after the compositor has
-    /// taken the buffer. A validation failure presents nothing
-    /// and leaves the previous frame on screen.
+    /// the window system during the copy. The call returns once
+    /// the frame is committed and handed to the window system;
+    /// the buffer is never rewritten until the system releases
+    /// it, which the next presentation waits for internally. A
+    /// validation failure presents nothing and leaves the
+    /// previous frame on screen.
     ///
     /// This is the presentation route for the `soft` CPU renderer.
     /// It needs no Vulkan device. Get the window from
@@ -1179,8 +1181,7 @@ impl Window<'_> {
     /// alpha conversion pass. The bytes presented are identical
     /// to presenting the straight-alpha form of the same pixels
     /// through [`Window::present_pixels`]. Validation, the
-    /// stale-frame skip and the synchronous completion match
-    /// `present_pixels`.
+    /// stale-frame skip and the completion match `present_pixels`.
     #[cfg(feature = "soft-present")]
     pub fn present_premultiplied(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
         checked_present_len(width, height, pixels.len())?;

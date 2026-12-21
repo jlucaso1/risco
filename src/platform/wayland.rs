@@ -2526,7 +2526,34 @@ impl Connection {
                 marshal!(self.surface, 2, version, 0, 0, logical_w, logical_h);
             }
             marshal!(self.surface, 6, version);
-            if wl_display_roundtrip(self.display) < 0 {
+            // Hand the commit to the compositor now, without a sync
+            // roundtrip. Nothing after a commit needs the roundtrip
+            // proven complete: the next presents rewrite this buffer
+            // only after its release event (the wait above), retired
+            // pools are destroyed only after both releases, and
+            // every other event this commit can raise (frame
+            // callback, configure, close, input) is dispatched by
+            // the normal wait/dispatch loop before the caller acts
+            // on it. Flushing keeps the commit from sitting in the
+            // client queue until that loop runs, so compositor-side
+            // pacing starts here instead of a dispatch later. A
+            // flush that would block falls back to the roundtrip,
+            // which pumps events while it flushes.
+            let mut pump = false;
+            loop {
+                if wl_display_flush(self.display) >= 0 {
+                    break;
+                }
+                match io::Error::last_os_error().kind() {
+                    ErrorKind::Interrupted => continue,
+                    ErrorKind::WouldBlock => {
+                        pump = true;
+                        break;
+                    }
+                    _ => return Err(Error::Disconnected),
+                }
+            }
+            if pump && wl_display_roundtrip(self.display) < 0 {
                 return Err(Error::Disconnected);
             }
             pool.next = 1 - index;
@@ -4064,6 +4091,40 @@ mod tests {
         // SAFETY: This mirrors wl_surface.leave for the same output.
         unsafe { send(&s, surface, 1, &args) };
         assert_eq!(s.pixels.get(), [400, 200]);
+    }
+
+    /// Presentation commits without a sync roundtrip, so the
+    /// buffer release event is the only gate that makes a buffer
+    /// safe to rewrite. It must release exactly the matching
+    /// slot and nothing else.
+    #[cfg(feature = "soft-present")]
+    #[test]
+    fn buffer_release_marks_only_the_matching_slot() {
+        let s = State::default();
+        let buffers: Vec<Ptr> = (0..4).map(|i| fake(&s, 64 + i * 8)).collect();
+        for (slot, buffer) in buffers.iter().enumerate() {
+            s.cpu_buffers[slot].set(*buffer);
+            s.cpu_released[slot].set(false);
+        }
+        let release: [Argument; 0] = [];
+        // SAFETY: wl_buffer.release carries no argument.
+        unsafe { send(&s, buffers[2], 0, &release) };
+        assert_eq!(
+            s.cpu_released
+                .iter()
+                .map(|slot| slot.get())
+                .collect::<Vec<_>>(),
+            [false, false, true, false]
+        );
+        // SAFETY: Same event on an unknown proxy releases nothing.
+        unsafe { send(&s, fake(&s, 200), 0, &release) };
+        assert_eq!(
+            s.cpu_released
+                .iter()
+                .map(|slot| slot.get())
+                .collect::<Vec<_>>(),
+            [false, false, true, false]
+        );
     }
 
     /// Nested compositors create fresh display sockets whose

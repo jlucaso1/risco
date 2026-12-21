@@ -199,7 +199,7 @@ The sunward example presents through the CPU renderer with `--soft`. It opens th
 cargo run --locked --features="soft soft-present input mesh3d text vector" --example sunward -- --soft
 ```
 
-Every 300 presented frames the soft route prints one stats line with the frame count, fps and an FNV-1a hash of the presented pixels. Check a soft run in `nvtop` or with MangoHud: the process should show no GPU load and no Vulkan overlay, unlike a plain sunward run. MangoHud does not appear on the `--soft` route at all, which is expected rather than a bug: MangoHud is a Vulkan layer overlay, and the soft route never initializes Vulkan. Building sunward without the `soft` feature excludes the CPU presentation route from the binary. On Wayland the route needs a compositor with `wl_shm` and presents synchronously (one roundtrip per frame). On Windows it blits through GDI.
+Every 300 presented frames the soft route prints one stats line with the frame count, fps and an FNV-1a hash of the presented pixels. Check a soft run in `nvtop` or with MangoHud: the process should show no GPU load and no Vulkan overlay, unlike a plain sunward run. MangoHud does not appear on the `--soft` route at all, which is expected rather than a bug: MangoHud is a Vulkan layer overlay, and the soft route never initializes Vulkan. Building sunward without the `soft` feature excludes the CPU presentation route from the binary. On Wayland the route needs a compositor with `wl_shm`. Each commit is flushed without a roundtrip, and a buffer is rewritten only after its `wl_buffer.release` event. On Windows it blits through GDI.
 
 ## Draw without a window
 
