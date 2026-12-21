@@ -315,11 +315,11 @@ pub(crate) fn flat_tail_opaque<const L: usize>(
 /// that reference by the blend contract. A lane whose inverse-w
 /// sum is non-positive also flags, as before.
 ///
-/// With `TAIL` set, lanes at or after `keep_below` (callers pass a
-/// value in `1..L`) never pass and never flag, so one masked
-/// block covers a proven-interior tail shorter than a lane block
-/// and the loads and stores past `keep_below` rewrite the values
-/// they just read.
+/// With `TAIL` set, lanes at or after `keep_below` (callers pass
+/// a value in `1..L`, the proven-interior remainder of a span)
+/// never pass and never flag, so one masked block covers a tail
+/// shorter than a lane block and the loads and stores past
+/// `keep_below` rewrite the values they just read.
 #[inline(always)]
 pub(crate) fn world_kernel<const L: usize, const TAIL: bool>(
     dst: &mut [u8],
@@ -327,6 +327,7 @@ pub(crate) fn world_kernel<const L: usize, const TAIL: bool>(
     ctx: &WorldCtx,
     keep_below: u32,
 ) -> u32 {
+    debug_assert!(!TAIL || (1..=L as u32).contains(&keep_below));
     let lanes = Simd::<f32, L>::from_array(core::array::from_fn(|i| i as f32));
     let iw = Simd::splat(ctx.acc_iw) + Simd::splat(ctx.step_iw) * lanes;
     // Depth candidates are evaluated in f64 lanes and narrowed to
@@ -904,4 +905,89 @@ pub(crate) fn world_block_tail_w16(
         return unsafe { world_kernel_tail_avx512(dst, depth, ctx, keep_below) };
     }
     world_kernel::<16, true>(dst, depth, ctx, keep_below)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opaque_ctx() -> WorldCtx {
+        WorldCtx {
+            acc_iw: 1.,
+            step_iw: 0.,
+            acc_cw: [128., 64., 32., 255.],
+            step_cw: [0.; 4],
+            acc_zw: 0.5,
+            step_zw: 0.,
+            blend: BlendMode::Opaque,
+            const_alpha_q: 1 << 24,
+        }
+    }
+
+    fn run_tail<const L: usize>(keep: u32, depth: &mut [f32]) -> (alloc::vec::Vec<u8>, u32) {
+        let mut dst = alloc::vec![7u8, 8, 9, 10].repeat(L);
+        let fallback = world_kernel::<L, true>(&mut dst, depth, &opaque_ctx(), keep);
+        (dst, fallback)
+    }
+
+    fn lane(dst: &[u8], i: usize) -> &[u8] {
+        &dst[i * 4..i * 4 + 4]
+    }
+
+    /// Masked tail block pins: lanes below `keep` take the
+    /// blended source and candidate depth, lanes at or after
+    /// `keep` keep the loaded pixel and depth, and tie flags
+    /// never leak past `keep`.
+    #[test]
+    fn world_tail_keep_one_and_keep_last_lane() {
+        // keep = 1: only lane 0 writes.
+        let mut depth = [1.0f32; 8];
+        let (dst, fallback) = run_tail::<8>(1, &mut depth);
+        assert_eq!(fallback, 0);
+        assert_eq!(lane(&dst, 0), &[128, 64, 32, 255]);
+        assert_eq!(depth[0], 0.5);
+        for (i, &stored) in depth.iter().enumerate().skip(1) {
+            assert_eq!(lane(&dst, i), &[7, 8, 9, 10], "lane {i}");
+            assert_eq!(stored, 1.0, "lane {i}");
+        }
+        // keep = L - 1: lanes 0..6 write, lane 7 keeps.
+        let mut depth = [1.0f32; 8];
+        let (dst, fallback) = run_tail::<8>(7, &mut depth);
+        assert_eq!(fallback, 0);
+        for (i, &stored) in depth.iter().enumerate().take(7) {
+            assert_eq!(lane(&dst, i), &[128, 64, 32, 255], "lane {i}");
+            assert_eq!(stored, 0.5, "lane {i}");
+        }
+        assert_eq!(lane(&dst, 7), &[7, 8, 9, 10]);
+        assert_eq!(depth[7], 1.0);
+        // Narrow width, same contract.
+        let mut depth = [1.0f32; 4];
+        let (dst, fallback) = run_tail::<4>(3, &mut depth);
+        assert_eq!(fallback, 0);
+        assert_eq!(lane(&dst, 3), &[7, 8, 9, 10]);
+        assert_eq!(depth[3], 1.0);
+    }
+
+    #[test]
+    fn world_tail_ties_flag_only_below_keep() {
+        // Stored depth equals the candidate everywhere: lanes
+        // below keep flag for the scalar redo and keep their
+        // pixels; the lane at keep stays unflagged and untouched.
+        let mut depth = [0.5f32; 8];
+        let (dst, fallback) = run_tail::<8>(7, &mut depth);
+        assert_eq!(fallback, 0b0111_1111);
+        for (i, &stored) in depth.iter().enumerate() {
+            assert_eq!(lane(&dst, i), &[7, 8, 9, 10], "lane {i}");
+            assert_eq!(stored, 0.5, "lane {i}");
+        }
+        // A tie past keep must not flag or write: lane 3 ties
+        // while lane 0 passes cleanly under keep = 1.
+        let mut depth = [1.0f32; 8];
+        depth[3] = 0.5;
+        let (dst, fallback) = run_tail::<8>(1, &mut depth);
+        assert_eq!(fallback, 0);
+        assert_eq!(lane(&dst, 0), &[128, 64, 32, 255]);
+        assert_eq!(lane(&dst, 3), &[7, 8, 9, 10]);
+        assert_eq!(depth[3], 0.5);
+    }
 }
