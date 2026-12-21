@@ -951,7 +951,7 @@ fn apply_world_entry_depth(
 ) {
     let (raw, top_left, area, x0, x1, y0, y1) = match entry {
         super::WorldEntry::Plan(plan) => (
-            *plan.raw(),
+            plan.raw(),
             plan.top_left(),
             plan.area(),
             plan.x_start().max(clip_x0),
@@ -1907,7 +1907,7 @@ impl Target<'_> {
                 }
                 for entry in scratch.world.iter_mut().skip(index + 1) {
                     if let Some(super::WorldEntry::Plan(plan)) = entry {
-                        *entry = Some(super::WorldEntry::Scalar(*plan.raw()));
+                        *entry = Some(super::WorldEntry::Scalar(plan.raw()));
                     }
                 }
                 break;
@@ -1919,7 +1919,7 @@ impl Target<'_> {
                 match entry {
                     Some(super::WorldEntry::Scalar(_)) => guard_tripped = true,
                     Some(super::WorldEntry::Plan(plan)) if guard_tripped => {
-                        *entry = Some(super::WorldEntry::Scalar(*plan.raw()));
+                        *entry = Some(super::WorldEntry::Scalar(plan.raw()));
                     }
                     _ => {}
                 }
@@ -3653,7 +3653,7 @@ impl Target<'_> {
                 _ => self.rasterize_world_simd::<4>(plan),
             }
         } else {
-            let (raw, top_left, area) = super::normalize_world(plan.raw());
+            let (raw, top_left, area) = super::normalize_world(&plan.raw());
             self.rasterize_world_scalar(&raw, &top_left, area);
         }
     }
@@ -3726,7 +3726,8 @@ impl Target<'_> {
 
     #[cfg(feature = "soft")]
     fn rasterize_world_simd<const L: usize>(&mut self, plan: &super::SlimWorldTri) {
-        let raw = plan.raw();
+        let raw_owned = plan.raw();
+        let raw = &raw_owned;
         let top_left = plan.top_left();
         let area = plan.area();
         let y_lo = plan.y_start().max(self.strip_top);

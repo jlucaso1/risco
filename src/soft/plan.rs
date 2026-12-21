@@ -489,7 +489,7 @@ pub(crate) struct SlimWorldTri {
     xs: [f64; 3],
     ys: [f64; 3],
     inv_w: [f64; 3],
-    cw: [[f64; 4]; 3],
+    colors: [[f64; 4]; 3],
     zw: [f64; 3],
     top_left: [bool; 3],
     area: f64,
@@ -498,8 +498,6 @@ pub(crate) struct SlimWorldTri {
     x_end: u32,
     y_start: u32,
     y_end: u32,
-    step_w_x: [f64; 3],
-    inv_step_w_x: [f64; 3],
     step_iw_x: f64,
     step_cw_x: [f64; 4],
     step_zw_x: f64,
@@ -528,7 +526,6 @@ pub(crate) struct SlimWorldTri {
     /// Shared straight color as framebuffer bytes when every
     /// vertex carries the same in-range color, else `None`.
     uniform_rgb: Option<[u8; 3]>,
-    raw: WorldTriRaw,
 }
 
 impl SlimWorldTri {
@@ -601,7 +598,7 @@ impl SlimWorldTri {
         if depth_max < 0. || depth_min > 1. {
             return Build::Skip;
         }
-        let cw =
+        let cw: [[f64; 4]; 3] =
             core::array::from_fn(|i| core::array::from_fn(|c| raw.colors[i][c] * raw.inv_w[i]));
         let zw = raw.depth;
         // One reciprocal feeds every gradient: the rounding
@@ -728,7 +725,7 @@ impl SlimWorldTri {
             xs,
             ys,
             inv_w: raw.inv_w,
-            cw,
+            colors: raw.colors,
             zw,
             top_left,
             area,
@@ -737,8 +734,6 @@ impl SlimWorldTri {
             x_end,
             y_start,
             y_end,
-            step_w_x,
-            inv_step_w_x,
             step_iw_x,
             step_cw_x,
             step_zw_x,
@@ -754,12 +749,24 @@ impl SlimWorldTri {
             blend,
             const_alpha,
             uniform_rgb,
-            raw,
         })
     }
 
-    pub(crate) fn raw(&self) -> &WorldTriRaw {
-        &self.raw
+    /// The ordered source triangle this plan was built from,
+    /// reassembled from the stored fields. Every field is the
+    /// value the constructor received after ordering, so the
+    /// result matches the original raw triangle exactly.
+    pub(crate) fn raw(&self) -> WorldTriRaw {
+        WorldTriRaw {
+            screen: [
+                [self.xs[0], self.ys[0]],
+                [self.xs[1], self.ys[1]],
+                [self.xs[2], self.ys[2]],
+            ],
+            inv_w: self.inv_w,
+            colors: self.colors,
+            depth: self.zw,
+        }
     }
 
     pub(crate) fn xs(&self) -> [f64; 3] {
@@ -798,12 +805,20 @@ impl SlimWorldTri {
         self.y_end
     }
 
+    /// Per-pixel edge-weight steps along x, derived from the
+    /// stored ordinates with the same expressions the geometry
+    /// pass used, so the values match bit for bit.
     pub(crate) fn step_w_x(&self) -> [f64; 3] {
-        self.step_w_x
+        [
+            -(self.ys[2] - self.ys[1]),
+            -(self.ys[0] - self.ys[2]),
+            -(self.ys[1] - self.ys[0]),
+        ]
     }
 
     pub(crate) fn inv_step_w_x(&self) -> [f64; 3] {
-        self.inv_step_w_x
+        self.step_w_x()
+            .map(|step| if step == 0. { 0. } else { 1. / step })
     }
 
     pub(crate) fn blend(&self) -> BlendMode {
@@ -841,7 +856,7 @@ impl SlimWorldTri {
             iw += lambda * self.inv_w[i];
             zw += lambda * self.zw[i];
             for c in 0..4 {
-                cw[c] += lambda * self.cw[i][c];
+                cw[c] += lambda * (self.colors[i][c] * self.inv_w[i]);
             }
         }
         (iw, cw, zw)
