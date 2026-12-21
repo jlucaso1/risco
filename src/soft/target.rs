@@ -1549,10 +1549,14 @@ impl Target<'_> {
         true
     }
 
-    /// Size the world scratch for `total` entries and clear it.
-    /// Only the calling thread touches the scratch here; no
-    /// strip job runs while it sizes. Capacity persists across
-    /// draws, so steady state allocates nothing.
+    /// Size the world scratch for `total` entries. Only the
+    /// calling thread touches the scratch here; no strip job
+    /// runs while it sizes. Capacity persists across draws, so
+    /// steady state allocates nothing. When the length already
+    /// matches, the slots keep their stale entries: both build
+    /// jobs overwrite every slot before any read, and entries
+    /// are plain-copy data with no drop, so reinitializing them
+    /// would only repaint bytes the build is about to replace.
     #[cfg(feature = "std")]
     fn scratch_world_size(&mut self, total: usize) -> bool {
         if u32::try_from(total).is_err() {
@@ -1561,6 +1565,9 @@ impl Target<'_> {
         // SAFETY: Only the calling thread touches the scratch
         // here; no strip job runs while it sizes.
         let scratch = unsafe { &mut *self.scratch.get() };
+        if scratch.world.len() == total {
+            return true;
+        }
         scratch.world.clear();
         if reserve_exact(&mut scratch.world, total).is_err() {
             return false;
