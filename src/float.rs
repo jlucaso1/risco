@@ -17,7 +17,6 @@
 #[allow(dead_code)]
 #[cfg(not(feature = "std"))]
 pub(crate) trait Float: Copy {
-    fn floor(self) -> Self;
     fn ceil(self) -> Self;
     fn round(self) -> Self;
     fn sqrt(self) -> Self;
@@ -28,9 +27,6 @@ pub(crate) trait Float: Copy {
 
 #[cfg(not(feature = "std"))]
 impl Float for f32 {
-    fn floor(self) -> Self {
-        floor32_soft(self)
-    }
     fn ceil(self) -> Self {
         ceil32_soft(self)
     }
@@ -54,9 +50,6 @@ impl Float for f32 {
 
 #[cfg(not(feature = "std"))]
 impl Float for f64 {
-    fn floor(self) -> Self {
-        floor64_soft(self)
-    }
     fn ceil(self) -> Self {
         ceil64_soft(self)
     }
@@ -82,19 +75,7 @@ impl Float for f64 {
 // truncating cast and its back-conversion are both exact.
 #[cfg(any(not(feature = "std"), test))]
 macro_rules! soft_rounding {
-    ($float:ty, $int:ty, $limit:expr, $floor:ident, $ceil:ident, $round:ident) => {
-        #[inline(never)]
-        fn $floor(x: $float) -> $float {
-            if !x.is_finite() || x == 0. || x.abs() >= $limit {
-                return x;
-            }
-            let truncated = x as $int as $float;
-            if x < 0. && truncated != x {
-                truncated - 1.
-            } else {
-                truncated
-            }
-        }
+    ($float:ty, $int:ty, $limit:expr, $ceil:ident, $round:ident) => {
         #[inline(never)]
         fn $ceil(x: $float) -> $float {
             if !x.is_finite() || x == 0. || x.abs() >= $limit {
@@ -128,23 +109,9 @@ macro_rules! soft_rounding {
 }
 
 #[cfg(any(not(feature = "std"), test))]
-soft_rounding!(
-    f32,
-    i32,
-    8_388_608.,
-    floor32_soft,
-    ceil32_soft,
-    round32_soft
-);
+soft_rounding!(f32, i32, 8_388_608., ceil32_soft, round32_soft);
 #[cfg(any(not(feature = "std"), test))]
-soft_rounding!(
-    f64,
-    i64,
-    4_503_599_627_370_496.,
-    floor64_soft,
-    ceil64_soft,
-    round64_soft
-);
+soft_rounding!(f64, i64, 4_503_599_627_370_496., ceil64_soft, round64_soft);
 
 /// Integer square root of a `u128`, floor of the exact root.
 #[cfg(any(not(feature = "std"), test))]
@@ -632,7 +599,6 @@ mod tests {
             // payloads differ across platforms, so NaN compares
             // as NaN here. Every non-NaN result must match bits.
             for (got, want) in [
-                (floor32_soft(x32), x32.floor()),
                 (ceil32_soft(x32), x32.ceil()),
                 (round32_soft(x32), x32.round()),
             ] {
@@ -643,7 +609,6 @@ mod tests {
             }
             let x64 = f64::from_bits(rng.next());
             for (got, want) in [
-                (floor64_soft(x64), x64.floor()),
                 (ceil64_soft(x64), x64.ceil()),
                 (round64_soft(x64), x64.round()),
             ] {
@@ -655,12 +620,10 @@ mod tests {
         }
         for x in [-0.5f32, 0.5, -1.5, 2.5, -0., 0., 8_388_607.5, -8_388_607.5] {
             assert_eq!(bits32(round32_soft(x)), bits32(x.round()), "{x:?}");
-            assert_eq!(bits32(floor32_soft(x)), bits32(x.floor()), "{x:?}");
             assert_eq!(bits32(ceil32_soft(x)), bits32(x.ceil()), "{x:?}");
         }
         for x in [-0.5f64, 0.5, -1.5, 2.5, -0., 0., 4_503_599_627_370_495.5] {
             assert_eq!(bits64(round64_soft(x)), bits64(x.round()), "{x:?}");
-            assert_eq!(bits64(floor64_soft(x)), bits64(x.floor()), "{x:?}");
             assert_eq!(bits64(ceil64_soft(x)), bits64(x.ceil()), "{x:?}");
         }
     }
