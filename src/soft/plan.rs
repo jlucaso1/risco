@@ -70,7 +70,10 @@ pub(crate) enum Build<T> {
 }
 
 /// Shared ordered geometry for both plan constructors: winding
-/// normalization, sliver guard, bounds and edge steps.
+/// normalization, sliver guard, bounds and edge steps. The edge
+/// steps and top-left flags are recomputed from `xs` and `ys` by
+/// the accessors that need them, so only the x steps the flat
+/// constructor folds into its fixed-point steps ride along here.
 struct PlanGeometry {
     xs: [f64; 3],
     ys: [f64; 3],
@@ -81,9 +84,7 @@ struct PlanGeometry {
     x_end: u32,
     y_start: u32,
     y_end: u32,
-    top_left: [bool; 3],
     step_w_x: [f64; 3],
-    inv_step_w_x: [f64; 3],
     guard_eps: f64,
 }
 
@@ -121,13 +122,7 @@ fn plan_geometry(xs_in: [f64; 3], ys_in: [f64; 3], width: u32, height: u32) -> B
     if x_start >= x_end || y_start >= y_end {
         return Build::Skip;
     }
-    let top_left = [
-        top_left_xy(xs[1], ys[1], xs[2], ys[2]),
-        top_left_xy(xs[2], ys[2], xs[0], ys[0]),
-        top_left_xy(xs[0], ys[0], xs[1], ys[1]),
-    ];
     let step_w_x = [-(ys[2] - ys[1]), -(ys[0] - ys[2]), -(ys[1] - ys[0])];
-    let inv_step_w_x = step_w_x.map(|step| if step == 0. { 0. } else { 1. / step });
     Build::Plan(PlanGeometry {
         xs,
         ys,
@@ -138,36 +133,33 @@ fn plan_geometry(xs_in: [f64; 3], ys_in: [f64; 3], width: u32, height: u32) -> B
         x_end,
         y_start,
         y_end,
-        top_left,
         step_w_x,
-        inv_step_w_x,
         guard_eps: span_prod * (1. / 1_099_511_627_776.),
     })
 }
 
 /// One flat triangle as a slim plan. Fields stay private and the
 /// only constructor is [`SlimTri::try_new`], so every value of this
-/// type has passed the guards the affine kernel relies on.
+/// type has passed the guards the affine kernel relies on. Area,
+/// top-left flags, edge steps and the shared alpha are derived
+/// from the stored ordinates and colors by the accessors, bit for
+/// bit, so the plan carries only what derivation cannot recover:
+/// the fixed-point steps and the span guard.
 #[derive(Clone, Copy)]
 pub(crate) struct SlimTri {
     xs: [f64; 3],
     ys: [f64; 3],
     colors: [[f32; 4]; 3],
-    top_left: [bool; 3],
-    area: f64,
     guard_eps: f64,
     x_start: u32,
     x_end: u32,
     y_start: u32,
     y_end: u32,
-    step_w_x: [f64; 3],
-    inv_step_w_x: [f64; 3],
     step_q: [i32; 4],
     alpha_step_q: i32,
     step_q_y: [i32; 4],
     alpha_step_q_y: i32,
     blend: BlendMode,
-    const_alpha: f32,
 }
 
 impl SlimTri {
@@ -198,22 +190,20 @@ impl SlimTri {
 
     /// Build a plan from geometry the caller already computed
     /// for the same ordered triangle. The scalar rasterizer
-    /// derives area, bounds, top-left flags and span product
-    /// for its span walk; feeding those here keeps both paths
-    /// on bit-identical geometry (the products and folds run
-    /// in the same operand order) without recomputing them.
-    /// `xs` and `ys` are winding-ordered, colors already match
-    /// that order, and the bounds are the raw clamped bounds
-    /// before any strip intersection. The sliver and
-    /// span-product guards run here exactly as in
-    /// `plan_geometry`.
+    /// derives area, bounds and span product for its span walk;
+    /// feeding those here keeps both paths on bit-identical
+    /// geometry (the products and folds run in the same operand
+    /// order) without recomputing them. `xs` and `ys` are
+    /// winding-ordered, colors already match that order, and
+    /// the bounds are the raw clamped bounds before any strip
+    /// intersection. The sliver and span-product guards run
+    /// here exactly as in `plan_geometry`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_new_ordered(
         xs: [f64; 3],
         ys: [f64; 3],
         colors: [[f32; 4]; 3],
         area: f64,
-        top_left: [bool; 3],
         span_prod: f64,
         x_start: u32,
         x_end: u32,
@@ -235,7 +225,6 @@ impl SlimTri {
             return Build::Ineligible;
         }
         let step_w_x = [-(ys[2] - ys[1]), -(ys[0] - ys[2]), -(ys[1] - ys[0])];
-        let inv_step_w_x = step_w_x.map(|step| if step == 0. { 0. } else { 1. / step });
         let geom = PlanGeometry {
             xs,
             ys,
@@ -246,9 +235,7 @@ impl SlimTri {
             x_end,
             y_start,
             y_end,
-            top_left,
             step_w_x,
-            inv_step_w_x,
             guard_eps: span_prod * (1. / 1_099_511_627_776.),
         };
         Self::from_geometry(geom, colors)
@@ -265,9 +252,7 @@ impl SlimTri {
             x_end,
             y_start,
             y_end,
-            top_left,
             step_w_x,
-            inv_step_w_x,
             guard_eps,
         } = geom;
         let colors = [
@@ -377,21 +362,16 @@ impl SlimTri {
             xs,
             ys,
             colors,
-            top_left,
-            area,
             guard_eps,
             x_start,
             x_end,
             y_start,
             y_end,
-            step_w_x,
-            inv_step_w_x,
             step_q,
             alpha_step_q: alpha_step as i32,
             step_q_y,
             alpha_step_q_y: alpha_step_y as i32,
             blend,
-            const_alpha,
         })
     }
 
@@ -408,11 +388,19 @@ impl SlimTri {
     }
 
     pub(crate) fn top_left(&self) -> [bool; 3] {
-        self.top_left
+        let (xs, ys) = (self.xs, self.ys);
+        [
+            top_left_xy(xs[1], ys[1], xs[2], ys[2]),
+            top_left_xy(xs[2], ys[2], xs[0], ys[0]),
+            top_left_xy(xs[0], ys[0], xs[1], ys[1]),
+        ]
     }
 
     pub(crate) fn area(&self) -> f64 {
-        self.area
+        edge_xy(
+            self.xs[0], self.ys[0], self.xs[1], self.ys[1], self.xs[2], self.ys[2],
+        )
+        .abs()
     }
 
     pub(crate) fn guard_eps(&self) -> f64 {
@@ -436,11 +424,13 @@ impl SlimTri {
     }
 
     pub(crate) fn step_w_x(&self) -> [f64; 3] {
-        self.step_w_x
+        let ys = self.ys;
+        [-(ys[2] - ys[1]), -(ys[0] - ys[2]), -(ys[1] - ys[0])]
     }
 
     pub(crate) fn inv_step_w_x(&self) -> [f64; 3] {
-        self.inv_step_w_x
+        self.step_w_x()
+            .map(|step| if step == 0. { 0. } else { 1. / step })
     }
 
     pub(crate) fn step_q(&self) -> [i32; 4] {
@@ -464,14 +454,14 @@ impl SlimTri {
     }
 
     pub(crate) fn const_alpha_q(&self) -> i32 {
-        self.blend.const_alpha_q(self.const_alpha)
+        self.blend.const_alpha_q(self.colors[0][3])
     }
 
     /// Premultiply factor for accumulator resyncs, matching the
     /// scalar stepped path.
     pub(crate) fn premultiply(&self) -> f64 {
         match self.blend {
-            BlendMode::ConstAlpha => f64::from(self.const_alpha),
+            BlendMode::ConstAlpha => f64::from(self.colors[0][3]),
             _ => 1.,
         }
     }
@@ -516,6 +506,10 @@ fn byte_color(value: f64) -> Option<u8> {
 
 /// A world triangle as a slim plan with perspective-correct
 /// gradients. Same constructor-only invariant as [`SlimTri`].
+/// Area, top-left flags and the shared alpha are derived from
+/// the stored ordinates and color bytes by the accessors, bit
+/// for bit. A shared color is read back from the stored bytes
+/// the same way, so no uniform copy rides along.
 #[derive(Clone, Copy)]
 pub(crate) struct SlimWorldTri {
     xs: [f64; 3],
@@ -523,8 +517,6 @@ pub(crate) struct SlimWorldTri {
     inv_w: [f64; 3],
     colors: [[u8; 4]; 3],
     zw: [f64; 3],
-    top_left: [bool; 3],
-    area: f64,
     guard_eps: f64,
     x_start: u32,
     x_end: u32,
@@ -541,10 +533,6 @@ pub(crate) struct SlimWorldTri {
     step_zw_y: f64,
     step_cw_y: [f64; 4],
     blend: BlendMode,
-    const_alpha: f32,
-    /// Shared straight color as framebuffer bytes when every
-    /// vertex carries the same in-range color, else `None`.
-    uniform_rgb: Option<[u8; 3]>,
 }
 
 impl SlimWorldTri {
@@ -602,7 +590,6 @@ impl SlimWorldTri {
             x_end,
             y_start,
             y_end,
-            top_left,
             step_w_x,
             guard_eps,
             ..
@@ -668,21 +655,6 @@ impl SlimWorldTri {
             raw.colors[2][3] as f32,
         ];
         let (blend, const_alpha) = BlendMode::classify(alphas);
-        // A shared straight color interpolates to itself at
-        // every pixel, so its perspective division cancels. The
-        // recovery rounds to the byte the scalar blend writes:
-        // for an in-range channel the scalar writes
-        // trunc(clamp(c) * 255 + 0.5), which is this round.
-        let uniform_rgb = if raw.colors[0] == raw.colors[1] && raw.colors[1] == raw.colors[2] {
-            let channels = raw.colors[0];
-            if channels[..3].iter().all(|c| (0. ..=1.).contains(c)) {
-                Some(core::array::from_fn(|c| (channels[c] * 255.).round() as u8))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
         // Per-row steps, computed once here with the
         // rasterizer's own expressions and operand order and
         // premultiply scaling, so stepping an anchor down from
@@ -706,8 +678,6 @@ impl SlimWorldTri {
             inv_w: raw.inv_w,
             colors: stored_colors,
             zw,
-            top_left,
-            area,
             guard_eps,
             x_start,
             x_end,
@@ -717,8 +687,6 @@ impl SlimWorldTri {
             step_zw_y,
             step_cw_y,
             blend,
-            const_alpha,
-            uniform_rgb,
         })
     }
 
@@ -756,11 +724,19 @@ impl SlimWorldTri {
     }
 
     pub(crate) fn top_left(&self) -> [bool; 3] {
-        self.top_left
+        let (xs, ys) = (self.xs, self.ys);
+        [
+            top_left_xy(xs[1], ys[1], xs[2], ys[2]),
+            top_left_xy(xs[2], ys[2], xs[0], ys[0]),
+            top_left_xy(xs[0], ys[0], xs[1], ys[1]),
+        ]
     }
 
     pub(crate) fn area(&self) -> f64 {
-        self.area
+        edge_xy(
+            self.xs[0], self.ys[0], self.xs[1], self.ys[1], self.xs[2], self.ys[2],
+        )
+        .abs()
     }
 
     pub(crate) fn guard_eps(&self) -> f64 {
@@ -804,17 +780,29 @@ impl SlimWorldTri {
     }
 
     pub(crate) fn const_alpha_q(&self) -> i32 {
-        self.blend.const_alpha_q(self.const_alpha)
+        // The constructor classified the alpha of the widened
+        // byte fraction, and widening that byte back gives the
+        // same f32 bits, so the shared alpha needs no stored copy.
+        self.blend
+            .const_alpha_q(byte_fraction(self.colors[0][3]) as f32)
     }
 
     /// Packed framebuffer pixel for an opaque triangle whose
     /// vertices share one straight color, else `None`. The pack
     /// matches `load_packed` byte order (red in the low byte).
+    /// A shared color interpolates to itself at every pixel, so
+    /// its perspective division cancels. The stored bytes are
+    /// the scalar blend's rounded bytes: the constructor only
+    /// admits colors bit-identical to a widened byte fraction,
+    /// and that fraction times 255 rounds back to its byte.
     pub(crate) fn uniform_opaque_packed(&self) -> Option<u32> {
-        if self.blend != BlendMode::Opaque {
+        if self.blend != BlendMode::Opaque
+            || self.colors[0] != self.colors[1]
+            || self.colors[1] != self.colors[2]
+        {
             return None;
         }
-        let rgb = self.uniform_rgb?;
+        let rgb = self.colors[0];
         Some(u32::from(rgb[0]) | (u32::from(rgb[1]) << 8) | (u32::from(rgb[2]) << 16) | 0xFF00_0000)
     }
 
@@ -829,8 +817,9 @@ impl SlimWorldTri {
         let mut iw = 0.;
         let mut cw = [0.; 4];
         let mut zw = 0.;
+        let area = self.area();
         for i in 0..3 {
-            let lambda = w[i] / self.area;
+            let lambda = w[i] / area;
             iw += lambda * self.inv_w[i];
             zw += lambda * self.zw[i];
             for c in 0..4 {
@@ -846,7 +835,7 @@ impl SlimWorldTri {
     /// only repeat what `xs`/`ys`/`inv_w`/`colors`/`zw` imply.
     pub(crate) fn steps_x(&self) -> (f64, [f64; 4], f64) {
         let step_w_x = self.step_w_x();
-        let inv_area = 1. / self.area;
+        let inv_area = 1. / self.area();
         let iw = grad_x(self.inv_w, step_w_x, inv_area);
         let zw = grad_x(self.zw, step_w_x, inv_area);
         let cw = core::array::from_fn(|c| {
@@ -1017,7 +1006,9 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn world_plan_keeps_the_byte_color_size() {
-        assert_eq!(core::mem::size_of::<SlimWorldTri>(), 200);
+        assert_eq!(core::mem::size_of::<SlimWorldTri>(), 184);
         assert_eq!(core::mem::size_of::<Option<crate::soft::WorldEntry>>(), 200);
+        assert_eq!(core::mem::size_of::<SlimTri>(), 168);
+        assert_eq!(core::mem::size_of::<Option<crate::soft::FlatEntry>>(), 168);
     }
 }

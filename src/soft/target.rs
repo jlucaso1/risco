@@ -2363,7 +2363,6 @@ impl Target<'_> {
             ys,
             colors,
             span.area,
-            span.top_left,
             span.span_prod,
             span.x_start,
             span.x_end,
@@ -5512,7 +5511,7 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn world_plan_stores_no_derived_anchor_or_walk() {
-        assert_eq!(size_of::<crate::soft::SlimWorldTri>(), 200);
+        assert_eq!(size_of::<crate::soft::SlimWorldTri>(), 184);
         assert_eq!(size_of::<Option<crate::soft::WorldEntry>>(), 200);
     }
 
