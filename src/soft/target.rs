@@ -4032,8 +4032,8 @@ impl Target<'_> {
             Some(packed) => (packed, true),
             None => (0, false),
         };
-        let step_iw = plan.step_iw_x() as f32;
-        let step_zw = plan.step_zw_x();
+        let (step_iw_x64, step_cw_x_raw, step_zw) = plan.steps_x();
+        let step_iw = step_iw_x64 as f32;
         // Color steps ride in byte units over w. The constant
         // alpha blend premultiplies here, once per triangle, and
         // the alpha lane stays in 0..1 units over w so the kernel
@@ -4045,9 +4045,9 @@ impl Target<'_> {
         };
         let step_cw: [f32; 4] = core::array::from_fn(|c| {
             if c == 3 {
-                plan.step_cw_x()[3] as f32
+                step_cw_x_raw[3] as f32
             } else {
-                (plan.step_cw_x()[c] * 255. * premultiply) as f32
+                (step_cw_x_raw[c] * 255. * premultiply) as f32
             }
         });
         let step_w_y = [
@@ -4071,9 +4071,8 @@ impl Target<'_> {
         let step_iw_y64 = plan.step_iw_y();
         let step_zw_y64 = plan.step_zw_y();
         let step_cw_y64: [f64; 4] = plan.step_cw_y();
-        let step_iw_x64 = plan.step_iw_x();
-        let step_zw_x64 = plan.step_zw_x();
-        let mut step_cw_x64 = plan.step_cw_x();
+        let step_zw_x64 = step_zw;
+        let mut step_cw_x64 = step_cw_x_raw;
         for channel in step_cw_x64[..3].iter_mut() {
             *channel *= 255. * premultiply;
         }
@@ -5471,8 +5470,8 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn world_plan_stores_no_derived_anchor_or_walk() {
-        assert_eq!(size_of::<crate::soft::SlimWorldTri>(), 248);
-        assert_eq!(size_of::<Option<crate::soft::WorldEntry>>(), 248);
+        assert_eq!(size_of::<crate::soft::SlimWorldTri>(), 200);
+        assert_eq!(size_of::<Option<crate::soft::WorldEntry>>(), 200);
     }
 
     // round_i64 differs from f64::round by one unit only when

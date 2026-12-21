@@ -53,6 +53,13 @@ fn round_i64(value: f64) -> i64 {
     }
 }
 
+/// Per-pixel x gradient of one attribute. One expression shared
+/// by the constructor check and [`SlimWorldTri::steps_x`] so the
+/// derived value matches the validated one bit for bit.
+fn grad_x(values: [f64; 3], step_w_x: [f64; 3], inv_area: f64) -> f64 {
+    (0..3).map(|i| values[i] * step_w_x[i]).sum::<f64>() * inv_area
+}
+
 /// Outcome of a plan constructor. `Skip` draws exactly what the
 /// scalar path draws for a culled or degenerate triangle (nothing).
 /// `Ineligible` keeps the whole triangle on the scalar path.
@@ -523,9 +530,6 @@ pub(crate) struct SlimWorldTri {
     x_end: u32,
     y_start: u32,
     y_end: u32,
-    step_iw_x: f64,
-    step_cw_x: [f64; 4],
-    step_zw_x: f64,
     /// Per-row attribute steps, premultiplied exactly as the
     /// rasterizer scales them. The attribute anchor at a
     /// segment's 256-row anchor and the span-walk slope and
@@ -632,11 +636,11 @@ impl SlimWorldTri {
         // relative, far inside the color bound and the depth tie
         // band the kernel already absorbs.
         let inv_area = 1. / area;
-        let gradient =
-            |values: [f64; 3]| (0..3).map(|i| values[i] * step_w_x[i]).sum::<f64>() * inv_area;
-        let step_iw_x = gradient(raw.inv_w);
-        let step_zw_x = gradient(zw);
-        let step_cw_x = core::array::from_fn(|c| gradient(core::array::from_fn(|i| cw[i][c])));
+        let step_iw_x = grad_x(raw.inv_w, step_w_x, inv_area);
+        let step_zw_x = grad_x(zw, step_w_x, inv_area);
+        let step_cw_x: [f64; 4] = core::array::from_fn(|c| {
+            grad_x(core::array::from_fn(|i| cw[i][c]), step_w_x, inv_area)
+        });
         let iw_max = raw.inv_w.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let iw_min = raw.inv_w.iter().copied().fold(f64::INFINITY, f64::min);
         // Perspective color steps lose precision when inverse-w
@@ -709,9 +713,6 @@ impl SlimWorldTri {
             x_end,
             y_start,
             y_end,
-            step_iw_x,
-            step_cw_x,
-            step_zw_x,
             step_iw_y,
             step_zw_y,
             step_cw_y,
@@ -839,16 +840,23 @@ impl SlimWorldTri {
         (iw, cw, zw)
     }
 
-    pub(crate) fn step_iw_x(&self) -> f64 {
-        self.step_iw_x
-    }
-
-    pub(crate) fn step_cw_x(&self) -> [f64; 4] {
-        self.step_cw_x
-    }
-
-    pub(crate) fn step_zw_x(&self) -> f64 {
-        self.step_zw_x
+    /// Per-pixel x steps of inverse w, color over w and depth,
+    /// derived from the stored vertices. The constructor already
+    /// validated these exact values, so storing them again would
+    /// only repeat what `xs`/`ys`/`inv_w`/`colors`/`zw` imply.
+    pub(crate) fn steps_x(&self) -> (f64, [f64; 4], f64) {
+        let step_w_x = self.step_w_x();
+        let inv_area = 1. / self.area;
+        let iw = grad_x(self.inv_w, step_w_x, inv_area);
+        let zw = grad_x(self.zw, step_w_x, inv_area);
+        let cw = core::array::from_fn(|c| {
+            grad_x(
+                core::array::from_fn(|i| byte_fraction(self.colors[i][c]) * self.inv_w[i]),
+                step_w_x,
+                inv_area,
+            )
+        });
+        (iw, cw, zw)
     }
 
     pub(crate) fn step_iw_y(&self) -> f64 {
@@ -1009,7 +1017,7 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn world_plan_keeps_the_byte_color_size() {
-        assert_eq!(core::mem::size_of::<SlimWorldTri>(), 248);
-        assert_eq!(core::mem::size_of::<Option<crate::soft::WorldEntry>>(), 248);
+        assert_eq!(core::mem::size_of::<SlimWorldTri>(), 200);
+        assert_eq!(core::mem::size_of::<Option<crate::soft::WorldEntry>>(), 200);
     }
 }
