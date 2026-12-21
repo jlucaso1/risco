@@ -1593,43 +1593,85 @@ struct CpuPool {
     height: u32,
 }
 
-/// Display socket candidates from a runtime directory,
-/// newest first. Nested compositors create their listening
-/// socket most recently, so the freshest `wayland-*` or
-/// `gamescope-*` socket is the one a stale inherited
-/// `WAYLAND_DISPLAY` most likely missed. The `-ei` suffix is
-/// gamescope's external-input socket, not a display, and
-/// regular files never qualify.
+/// Display socket candidates from a runtime directory.
+/// Only socket entries named `wayland-*` or `gamescope-*`
+/// qualify, and the `-ei` external-input suffix never does.
+/// Ordering is part of the fallback contract, not just
+/// determinism. The environment answer already failed by
+/// the time this scan runs, so a live outer socket must not
+/// win over a nested one. The first `gamescope-*` socket
+/// found wins over the first `wayland-*` socket, which
+/// prefers the nested display in exactly that case, and
+/// the caller's own session compositor is the only
+/// candidate left when no nested display exists.
 #[cfg(all(feature = "std", target_os = "linux"))]
-fn display_candidates(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    use std::os::unix::fs::FileTypeExt;
-    let mut found: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
+fn display_candidates(dir: &std::path::Path) -> Vec<String> {
+    use std::ffi::c_void;
+    use std::os::unix::ffi::OsStrExt;
+    // Reading the runtime directory through std::fs pulled
+    // the whole read_dir and path machinery into every
+    // window binary (about 23 KB on the panel example) for
+    // one connect-time scan. The libc calls below are the
+    // same traversal without that surface. Dirent layout is
+    // the glibc and musl struct dirent on Linux: inode,
+    // offset, record length, type, then the name. Names are
+    // collected as plain strings, with no PathBuf joins, for
+    // the same size reason.
+    #[repr(C)]
+    struct Dirent {
+        d_ino: u64,
+        d_off: i64,
+        d_reclen: u16,
+        d_type: u8,
+        d_name: [u8; 256],
+    }
+    unsafe extern "C" {
+        fn opendir(name: *const c_char) -> *mut c_void;
+        fn readdir(dir: *mut c_void) -> *mut Dirent;
+        fn closedir(dir: *mut c_void) -> i32;
+    }
+    const DT_SOCK: u8 = 12;
+    const DT_UNKNOWN: u8 = 0;
+    let Ok(cdir) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
         return Vec::new();
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let is_candidate = (name.starts_with("wayland-") || name.starts_with("gamescope-"))
-            && !name.ends_with("-ei");
-        if !is_candidate {
-            continue;
+    let mut gamescope: Option<String> = None;
+    let mut wayland: Option<String> = None;
+    // SAFETY: `cdir` outlives the opendir call. Each readdir
+    // result stays valid until the next readdir or closedir
+    // on the same stream, and names are copied into owned
+    // strings before advancing. DT_UNKNOWN entries are kept
+    // by name only, since some filesystems do not report
+    // types through readdir. Connecting to a path that turns
+    // out not to be a socket simply fails in connect_display.
+    unsafe {
+        let stream = opendir(cdir.as_ptr());
+        if stream.is_null() {
+            return Vec::new();
         }
-        let Ok(metadata) = entry.metadata() else {
-            continue;
-        };
-        if !metadata.file_type().is_socket() {
-            continue;
+        loop {
+            let entry = readdir(stream);
+            if entry.is_null() {
+                break;
+            }
+            if (*entry).d_type != DT_SOCK && (*entry).d_type != DT_UNKNOWN {
+                continue;
+            }
+            let name = std::ffi::CStr::from_ptr((*entry).d_name.as_ptr().cast());
+            let Ok(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with("gamescope-") && !name.ends_with("-ei") {
+                if gamescope.is_none() {
+                    gamescope = Some(name.to_owned());
+                }
+            } else if name.starts_with("wayland-") && wayland.is_none() {
+                wayland = Some(name.to_owned());
+            }
         }
-        let modified = metadata
-            .modified()
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        found.push((modified, entry.path()));
+        closedir(stream);
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    found.into_iter().map(|(_, path)| path).collect()
+    [gamescope, wayland].into_iter().flatten().collect()
 }
 
 /// Connect to the compositor display. The environment answer
@@ -1651,8 +1693,11 @@ fn connect_display() -> Ptr {
         #[cfg(all(feature = "std", target_os = "linux"))]
         if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
             use std::os::unix::ffi::OsStrExt;
-            for path in display_candidates(std::path::Path::new(&dir)) {
-                let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            for candidate in display_candidates(std::path::Path::new(&dir)) {
+                let mut full = dir.as_os_str().as_bytes().to_vec();
+                full.push(b'/');
+                full.extend_from_slice(candidate.as_bytes());
+                let Ok(name) = std::ffi::CString::new(full) else {
                     continue;
                 };
                 let display = wl_display_connect(name.as_ptr());
@@ -4039,11 +4084,10 @@ mod tests {
         let _ei = UnixListener::bind(dir.join("gamescope-0-ei")).unwrap();
         std::fs::write(dir.join("wayland-bogus"), []).unwrap();
         let candidates = super::display_candidates(&dir);
-        let names: Vec<String> = candidates
-            .iter()
-            .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(names, ["gamescope-0", "wayland-1"]);
+        assert_eq!(
+            candidates,
+            vec!["gamescope-0".to_owned(), "wayland-1".to_owned()]
+        );
         // Connecting to the winner is libwayland's own lookup
         // by path, exercised by every windowed run. The
         // selection above is the new logic under test here.
