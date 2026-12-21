@@ -284,9 +284,12 @@ static NEXT_FONT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 fn mint_font_id() -> DrawResult<u64> {
     use std::sync::atomic::Ordering;
-    NEXT_FONT_ID
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .ok()
+    // fetch_add always lands, unlike a single-attempt compare
+    // exchange, which reports spurious failure under contention
+    // when many fonts load at once (parallel tests do exactly that).
+    let previous = NEXT_FONT_ID.fetch_add(1, Ordering::Relaxed);
+    previous
+        .checked_add(1)
         .filter(|&n| n != 0)
         .ok_or(Error::CapacityOverflow)
 }
