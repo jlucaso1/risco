@@ -772,6 +772,19 @@ mod tests {
     }
 
     #[test]
+    fn many_motions_coalesce_to_the_last_position_every_cycle() {
+        for _ in 0..3 {
+            let mut queue = InputQueue::default();
+            for i in 0..1000 {
+                assert!(queue.push(motion(i as f32)));
+            }
+            assert_eq!(queue.dropped(), 0);
+            assert_eq!(queue.pop(), Some(motion(999.)));
+            assert_eq!(queue.pop(), None);
+        }
+    }
+
+    #[test]
     fn full_queue_drops_motion_and_scroll_before_keys() {
         let mut queue = InputQueue::default();
         assert!(queue.push(motion(1.)));

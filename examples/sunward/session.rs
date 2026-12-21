@@ -44,6 +44,43 @@ impl Orbit {
     }
 }
 
+/// Everything `Painter::render` reads from the session and the
+/// frame size. The play loop compares a fresh capture against the
+/// key of the frame on screen and presents only when they differ,
+/// so pointer motion that changes nothing the painter reads costs
+/// a wake and a comparison instead of a render and a present. The
+/// pointer position enters only through the button hover it
+/// produces, which is the one place the HUD changes color under
+/// the pointer. While playing the loop presents every redraw
+/// regardless, because the simulation advances on its own clock.
+#[derive(Debug, PartialEq)]
+pub struct VisualKey {
+    size: [f32; 2],
+    game: Game,
+    yaw: f32,
+    pitch: f32,
+    distance: f32,
+    hover: bool,
+    pickup: Option<([f32; 2], f32)>,
+    stride: f32,
+}
+
+impl Session {
+    #[allow(dead_code)]
+    pub fn visual_key(&self, size: [f32; 2]) -> VisualKey {
+        VisualKey {
+            size,
+            game: self.game,
+            yaw: self.camera.yaw,
+            pitch: self.camera.pitch,
+            distance: self.camera.distance,
+            hover: ui::over_button(size, self.game.phase, self.controls.pointer),
+            pickup: self.pickup,
+            stride: self.stride,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Controls {
     pub keys: [bool; 6],

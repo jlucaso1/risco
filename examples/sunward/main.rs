@@ -10,7 +10,7 @@ use risco::{
 };
 #[cfg(all(feature = "soft", feature = "soft-present"))]
 use risco::{Offscreen, SoftState, SurfaceMut, with_cpu_window};
-use session::{LAYERS, Painter, Session};
+use session::{LAYERS, Painter, Session, VisualKey};
 use sim::Phase;
 use std::time::Instant;
 
@@ -25,6 +25,7 @@ where
     let mut painter = Painter::new()?;
     let mut events = [InputEvent::Reset; INPUT_QUEUE_CAPACITY];
     let mut last = Instant::now();
+    let mut presented: Option<VisualKey> = None;
     while let Event::Redraw { size, .. } = window.wait()? {
         let size = size.map(|d| d as f32);
         let now = Instant::now();
@@ -37,11 +38,22 @@ where
         if was_playing {
             session.advance(dt);
         }
-        let frame = painter.render(&session, size)?;
-        if session.game.phase == Phase::Playing {
-            window.request_frame()?;
+        // Pointer motion wakes the loop on every batch, paused or
+        // not. Present only when the capture differs from the frame
+        // on screen, or while playing, where the simulation moves
+        // on its own and the frame callback paces the loop. A
+        // skipped redraw requests nothing, so the next wait blocks
+        // until input, a resize or another wake.
+        let key = session.visual_key(size);
+        let playing = session.game.phase == Phase::Playing;
+        if playing || presented.as_ref() != Some(&key) {
+            let frame = painter.render(&session, size)?;
+            if playing {
+                window.request_frame()?;
+            }
+            present(window, &frame, size)?;
+            presented = Some(key);
         }
-        present(window, &frame, size)?;
     }
     Ok(())
 }
@@ -226,6 +238,104 @@ mod tests {
         s.toggle();
         s.advance(200.);
         assert!(s.game.time < 0.101);
+    }
+
+    fn paused() -> Session {
+        let mut s = Session::new();
+        s.toggle();
+        s.toggle();
+        s
+    }
+
+    #[test]
+    fn paused_motion_away_from_the_button_needs_no_frame() {
+        let mut s = paused();
+        s.input(enter([100., 100.]), SIZE);
+        let shown = s.visual_key(SIZE);
+        for batch in 0..5 {
+            for i in 0..20 {
+                let x = 120. + (batch * 20 + i) as f32 * 2.;
+                s.input(motion([x, 100.]), SIZE);
+            }
+            assert_eq!(s.visual_key(SIZE), shown, "batch {batch}");
+        }
+    }
+
+    #[test]
+    fn paused_motion_over_the_button_needs_a_frame() {
+        let mut s = paused();
+        s.input(enter([100., 100.]), SIZE);
+        let shown = s.visual_key(SIZE);
+        s.input(motion([576., 595.]), SIZE);
+        let hovered = s.visual_key(SIZE);
+        assert_ne!(hovered, shown);
+        // Moving inside the button keeps the same hover color.
+        for position in [[550., 590.], [600., 600.], [500., 580.]] {
+            s.input(motion(position), SIZE);
+            assert_eq!(s.visual_key(SIZE), hovered, "{position:?}");
+        }
+        s.input(motion([100., 100.]), SIZE);
+        assert_eq!(s.visual_key(SIZE), shown);
+        s.input(InputEvent::PointerLeave, SIZE);
+        assert_eq!(s.visual_key(SIZE), shown);
+        // Leaving while over the button restores the plain color.
+        s.input(enter([576., 595.]), SIZE);
+        assert_eq!(s.visual_key(SIZE), hovered);
+        s.input(InputEvent::PointerLeave, SIZE);
+        assert_eq!(s.visual_key(SIZE), shown);
+    }
+
+    #[test]
+    fn paused_wheel_needs_no_frame_but_resume_and_resize_do() {
+        let mut s = paused();
+        s.input(enter([100., 100.]), SIZE);
+        let shown = s.visual_key(SIZE);
+        s.input(axis(PointerAxis::VERTICAL, 5.), SIZE);
+        assert_eq!(s.visual_key(SIZE), shown);
+        assert_ne!(s.visual_key([800., 600.]), shown);
+        s.input(key(Key::P, true), SIZE);
+        assert_eq!(s.game.phase, Phase::Playing);
+        assert_ne!(s.visual_key(SIZE), shown);
+    }
+
+    #[test]
+    fn playing_drag_look_and_advance_need_frames() {
+        let mut s = Session::new();
+        s.toggle();
+        s.input(enter([576., 360.]), SIZE);
+        s.input(button(PointerButton::RIGHT, true), SIZE);
+        let mut last = s.visual_key(SIZE);
+        for i in 0..10 {
+            let x = 576. + (i % 2) as f32 * 40. + 40.;
+            s.input(motion([x, 360.]), SIZE);
+            let key = s.visual_key(SIZE);
+            assert_ne!(key, last, "drag motion {i}");
+            last = key;
+        }
+        for cycle in 0..5 {
+            s.advance(1. / 60.);
+            let key = s.visual_key(SIZE);
+            assert_ne!(key, last, "advance cycle {cycle}");
+            last = key;
+        }
+    }
+
+    #[test]
+    fn one_batch_of_motions_decides_on_the_last_position() {
+        let mut s = paused();
+        s.input(enter([100., 100.]), SIZE);
+        let shown = s.visual_key(SIZE);
+        // Crossing the button and ending outside it nets to the
+        // frame already on screen, however many motions the batch
+        // carried.
+        for i in 0..1000 {
+            s.input(motion([i as f32 * 1.152, 595.]), SIZE);
+        }
+        assert_eq!(s.visual_key(SIZE), shown);
+        for i in 0..1000 {
+            s.input(motion([i as f32 * 0.576, 595.]), SIZE);
+        }
+        assert_ne!(s.visual_key(SIZE), shown);
     }
 
     #[test]
