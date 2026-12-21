@@ -86,7 +86,6 @@ struct PlanGeometry {
     y_end: u32,
     step_w_x: [f64; 3],
     inv_step_w_x: [f64; 3],
-    guard_eps: f64,
 }
 
 fn plan_geometry(xs_in: [f64; 3], ys_in: [f64; 3], width: u32, height: u32) -> Build<PlanGeometry> {
@@ -137,7 +136,6 @@ fn plan_geometry(xs_in: [f64; 3], ys_in: [f64; 3], width: u32, height: u32) -> B
         y_end,
         step_w_x,
         inv_step_w_x,
-        guard_eps: span_prod * (1. / 1_099_511_627_776.),
     })
 }
 
@@ -286,7 +284,6 @@ impl SlimTri {
             y_end,
             step_w_x,
             inv_step_w_x,
-            guard_eps: span_prod * (1. / 1_099_511_627_776.),
         };
         Self::from_geometry(geom, colors)
     }
@@ -304,8 +301,8 @@ impl SlimTri {
             y_end,
             step_w_x,
             inv_step_w_x,
-            guard_eps,
         } = geom;
+        let guard_eps = span_prod * (1. / 1_099_511_627_776.);
         let colors = [
             colors_in[order[0]],
             colors_in[order[1]],
@@ -495,21 +492,11 @@ pub(crate) struct WorldTriRaw {
     pub(crate) depth: [f64; 3],
 }
 
-/// Straight f64 fraction of each packed byte, widened from the
+/// Straight f64 fraction of a packed byte, widened from the
 /// f32 division the scalar path applies to packed bytes, so a
 /// stored byte reconstructs the original f64 bit for bit.
-const BYTE_FRACTION: [f64; 256] = {
-    let mut table = [0.0; 256];
-    let mut i = 0;
-    while i < 256 {
-        table[i] = (i as f32 / 255.) as f64;
-        i += 1;
-    }
-    table
-};
-
 fn byte_fraction(byte: u8) -> f64 {
-    BYTE_FRACTION[byte as usize]
+    f64::from(f32::from(byte) / 255.)
 }
 
 /// The byte whose f32 fraction is bit-identical to `value`.
@@ -608,14 +595,15 @@ impl SlimWorldTri {
             ys,
             order,
             area,
+            span_prod,
             x_start,
             x_end,
             y_start,
             y_end,
             step_w_x,
-            guard_eps,
             ..
         } = geom;
+        let guard_eps = span_prod * (1. / 1_099_511_627_776.);
         let raw = reorder_world(raw_in, order);
         // Perspective interpolation is a convex combination with
         // positive weights inside the triangle, so a depth range
