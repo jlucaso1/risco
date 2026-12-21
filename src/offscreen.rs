@@ -96,14 +96,178 @@ impl Default for SoftState {
     }
 }
 
+/// Byte layout and alpha form of one 8-bit pixel in CPU storage
+/// and in packed frames handed to presentation.
+///
+/// Every variant carries sRGB-encoded bytes. Blending runs in
+/// that encoded space, as it always has in Risco: the Vulkan
+/// swapchain declares `SRGB_NONLINEAR` and textures are UNORM
+/// with no decode stage, so encoded-space blending keeps CPU
+/// and GPU results on the same values. Blending in linear
+/// light was rejected for this surface. It would change every
+/// translucent result (a half blend of black and white encodes
+/// to 128 in gamma space and to about 188 in linear light) and
+/// would add a decode and an encode per blended fragment,
+/// while the encoded blend below adds nothing to the existing
+/// premultiplied path. A caller that needs linear blending
+/// has to decode the source and the destination to linear
+/// light, blend there, and encode the result back to sRGB
+/// bytes itself. Converting the input colors alone does not
+/// produce a correctly encoded result, because the stored
+/// bytes would still hold linear values in an sRGB format.
+/// Risco provides no stage for that conversion.
+///
+/// The default, [`PixelFormat::Rgba8Premultiplied`], is the
+/// layout `Offscreen` and `SurfaceMut` have always stored, so
+/// existing callers and hashes are unchanged. The BGRA
+/// variants match the native little-endian byte order of
+/// Windows DIB sections and of the Wayland `argb8888`
+/// shared-memory format, so a caller can draw straight into
+/// such a buffer instead of converting a copy first. The
+/// straight variants store color channels unscaled by alpha;
+/// blending reads the straight destination, composites in
+/// premultiplied space, and stores the straight result, so a
+/// fully transparent source over a stored pixel leaves that
+/// pixel's bytes unchanged and a fully opaque source lands
+/// exactly.
+///
+/// Storage in any non-default variant takes the scalar
+/// rasterizer path. The `soft` SIMD kernels, strip dispatch
+/// and retained plan replay write premultiplied RGBA8 and
+/// stay exclusive to the default variant, so callers that
+/// never name a format pay nothing for this enum beyond its
+/// size. Vertex and clear colors stay straight RGBA in every
+/// variant; the format describes storage only.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub enum PixelFormat {
+    /// Red, green, blue, alpha bytes with color channels
+    /// already scaled by alpha. The historic storage layout.
+    #[default]
+    Rgba8Premultiplied,
+    /// Blue, green, red, alpha bytes, premultiplied.
+    Bgra8Premultiplied,
+    /// Red, green, blue, alpha bytes with color channels not
+    /// scaled by alpha.
+    Rgba8Straight,
+    /// Blue, green, red, alpha bytes, straight alpha.
+    Bgra8Straight,
+}
+
+impl PixelFormat {
+    /// Whether the red and blue byte positions are exchanged
+    /// relative to [`Color`] order.
+    pub const fn swap_rb(self) -> bool {
+        matches!(self, Self::Bgra8Premultiplied | Self::Bgra8Straight)
+    }
+
+    /// Whether color channels are scaled by alpha, as in
+    /// premultiplied storage, rather than stored straight.
+    pub const fn premultiplied(self) -> bool {
+        matches!(self, Self::Rgba8Premultiplied | Self::Bgra8Premultiplied)
+    }
+
+    #[inline]
+    fn swapped(self, color: Color) -> Color {
+        if self.swap_rb() {
+            [color[2], color[1], color[0], color[3]]
+        } else {
+            color
+        }
+    }
+
+    /// Stored bytes for one logical premultiplied RGBA pixel.
+    #[inline]
+    pub(crate) fn store_premultiplied(self, premult: Color) -> Color {
+        let logical = if self.premultiplied() {
+            premult
+        } else {
+            straight_bytes(premult)
+        };
+        self.swapped(logical)
+    }
+
+    /// Logical premultiplied RGBA pixel recovered from stored
+    /// bytes. Straight storage premultiplies with rounding, so
+    /// the recovered premultiplied value can differ from the
+    /// value that was stored by one step at low alpha.
+    #[inline]
+    pub(crate) fn load_premultiplied(self, stored: Color) -> Color {
+        let logical = self.swapped(stored);
+        if self.premultiplied() {
+            logical
+        } else {
+            premultiplied_bytes(logical)
+        }
+    }
+
+    /// Stored bytes for one straight RGBA color, as clear and
+    /// fill colors arrive. Alpha zero stores `[0, 0, 0, 0]` in
+    /// every variant, matching premultiplied storage, where
+    /// scaling by zero already yields zeroes.
+    #[inline]
+    pub(crate) fn store_straight(self, straight: Color) -> Color {
+        if straight[3] == 0 {
+            return [0, 0, 0, 0];
+        }
+        let logical = if self.premultiplied() {
+            premultiplied_bytes(straight)
+        } else {
+            straight
+        };
+        self.swapped(logical)
+    }
+
+    /// Straight RGBA color recovered from stored bytes.
+    #[inline]
+    pub(crate) fn load_straight(self, stored: Color) -> Color {
+        let logical = self.swapped(stored);
+        if self.premultiplied() {
+            straight_bytes(logical)
+        } else {
+            logical
+        }
+    }
+}
+
+/// Source-over one straight f64 source, in `[0, 1]` channels,
+/// over a straight-alpha stored pixel. The destination bytes
+/// enter the blend unmodified, so a transparent source returns
+/// the stored pixel byte for byte, including bytes whose alpha
+/// is zero, and an opaque source returns the source.
+#[inline(never)]
+pub(crate) fn blend_over_stored_straight(pixel: &mut [u8; 4], src: [f64; 4], swap_rb: bool) {
+    let alpha = src[3].clamp(0., 1.);
+    if alpha == 0. {
+        return;
+    }
+    let dst_alpha = f64::from(pixel[3]) / 255.;
+    let rest = 1. - alpha;
+    let out_alpha = alpha + dst_alpha * rest;
+    let dst = [
+        f64::from(pixel[if swap_rb { 2 } else { 0 }]) / 255.,
+        f64::from(pixel[1]) / 255.,
+        f64::from(pixel[if swap_rb { 0 } else { 2 }]) / 255.,
+    ];
+    let mut out = [0u8; 4];
+    for channel in 0..3 {
+        let premult = src[channel].clamp(0., 1.) * alpha + dst[channel] * dst_alpha * rest;
+        let straight = (premult / out_alpha).clamp(0., 1.);
+        out[if swap_rb { 2 - channel } else { channel }] = (straight * 255. + 0.5) as u8;
+    }
+    out[3] = (out_alpha.clamp(0., 1.) * 255. + 0.5) as u8;
+    *pixel = out;
+}
+
 /// A reusable RGBA8 image that draws flat batches on the CPU.
 ///
 /// Rows run from the top of the image. Each pixel is four bytes in red,
 /// green, blue, alpha order. Input colors are straight RGBA, as
-/// [`Color`] defines. Storage is premultiplied so layered drawing
-/// composites correctly over translucent pixels, and the exported
-/// bytes from [`Offscreen::pixels`] and [`Offscreen::pixel`] are those
-/// premultiplied bytes. The width and height stay fixed until
+/// [`Color`] defines. Default storage is premultiplied so layered
+/// drawing composites correctly over translucent pixels, and the
+/// exported bytes from [`Offscreen::pixels`] and
+/// [`Offscreen::pixel`] are the stored bytes. The width, height
+/// and format stay fixed until
 /// [`Offscreen::resize`] succeeds, and drawing allocates nothing
 /// after warmup. With the `soft` feature, a retained stream
 /// allocates its snapshot and plans on its first build and a
@@ -118,6 +282,7 @@ impl Default for SoftState {
 pub struct Offscreen {
     width: u32,
     height: u32,
+    format: PixelFormat,
     #[cfg(all(feature = "soft", feature = "std"))]
     pixels: core::cell::UnsafeCell<Vec<u8>>,
     #[cfg(not(all(feature = "soft", feature = "std")))]
@@ -178,10 +343,28 @@ impl Offscreen {
     /// [`Error::InvalidSize`]. Sizes whose byte count overflows return
     /// [`Error::CapacityOverflow`] before any allocation is attempted.
     pub fn new(width: u32, height: u32) -> DrawResult<Self> {
+        Self::new_inner(width, height, PixelFormat::Rgba8Premultiplied)
+    }
+
+    /// Create a zero filled target storing bytes in `format`.
+    /// Validation, allocation and zero filling match
+    /// [`Offscreen::new`]; zero bytes read the same in every
+    /// format. Non-default formats draw through the scalar
+    /// path described on [`PixelFormat`], and
+    /// [`Offscreen::pixels`] and [`Offscreen::pixel`] return
+    /// the stored bytes, while [`Offscreen::write_straight`]
+    /// keeps returning straight RGBA bytes in every format.
+    pub fn new_with_format(width: u32, height: u32, format: PixelFormat) -> DrawResult<Self> {
+        Self::new_inner(width, height, format)
+    }
+
+    #[inline(never)]
+    fn new_inner(width: u32, height: u32, format: PixelFormat) -> DrawResult<Self> {
         let pixels = try_vec_filled(checked_bytes(width, height)?, 0)?;
         Ok(Self {
             width,
             height,
+            format,
             #[cfg(all(feature = "soft", feature = "std"))]
             pixels: core::cell::UnsafeCell::new(pixels),
             #[cfg(not(all(feature = "soft", feature = "std")))]
@@ -234,7 +417,9 @@ impl Offscreen {
             // times four, so filling it whole matches the packed
             // serial clear.
             let buf = unsafe { &mut *self.pixels.get() };
-            buf.as_chunks_mut::<4>().0.fill(premultiplied_bytes(color));
+            buf.as_chunks_mut::<4>()
+                .0
+                .fill(self.format.store_straight(color));
         }
     }
 
@@ -284,17 +469,27 @@ impl Offscreen {
         self.height
     }
 
-    /// The stored premultiplied RGBA8 bytes, top row first. Color
-    /// channels carry the alpha scale, so opaque pixels match the
-    /// straight input and translucent pixels read back darker than
-    /// the straight color that produced them.
+    /// Byte layout and alpha form of the stored pixels, as
+    /// chosen at construction. Resizing keeps it.
+    pub fn format(&self) -> PixelFormat {
+        self.format
+    }
+
+    /// The stored bytes in [`Offscreen::format`], top row
+    /// first. In the default premultiplied RGBA8 format color
+    /// channels carry the alpha scale, so opaque pixels match
+    /// the straight input and translucent pixels read back
+    /// darker than the straight color that produced them.
+    /// Other formats return their own byte order and alpha
+    /// form; use [`Offscreen::write_straight`] for straight
+    /// RGBA bytes from any format.
     pub fn pixels(&self) -> &[u8] {
         self.materialize_pending();
         self.buf()
     }
 
-    /// One stored premultiplied pixel by coordinates with the origin
-    /// at the top left.
+    /// One stored pixel by coordinates with the origin at the
+    /// top left, in [`Offscreen::format`] byte order.
     pub fn pixel(&self, x: u32, y: u32) -> Option<Color> {
         if x >= self.width || y >= self.height {
             return None;
@@ -308,19 +503,23 @@ impl Offscreen {
         Some([pixel[0], pixel[1], pixel[2], pixel[3]])
     }
 
-    /// Convert the stored premultiplied bytes to straight bytes in a
-    /// caller supplied buffer. This allocates nothing and writes
+    /// Convert the stored bytes to straight RGBA bytes in a
+    /// caller supplied buffer, whatever [`Offscreen::format`]
+    /// the target stores. This allocates nothing and writes
     /// nothing on failure. The buffer length must equal
     /// [`Offscreen::pixels`] length, or the call returns
     /// [`Error::InvalidSize`].
     ///
-    /// Each color channel divides by alpha with rounding, so opaque
-    /// pixels come back exact. Translucent pixels recover the straight
-    /// color within the premultiplied rounding step, which grows as
-    /// alpha shrinks. Alpha zero becomes `[0, 0, 0, 0]`. The result is
-    /// the byte form that `Image::new` accepts under the image
-    /// feature, so an offscreen result can move into a GPU texture
-    /// through a buffer the caller owns.
+    /// From premultiplied storage each color channel divides
+    /// by alpha with rounding, so opaque pixels come back
+    /// exact. Translucent pixels recover the straight color
+    /// within the premultiplied rounding step, which grows as
+    /// alpha shrinks. Alpha zero becomes `[0, 0, 0, 0]`. From
+    /// straight storage the stored color comes back unchanged
+    /// apart from channel order. The result is the byte form
+    /// that `Image::new` accepts under the image feature, so
+    /// an offscreen result can move into a GPU texture through
+    /// a buffer the caller owns.
     pub fn write_straight(&self, out: &mut [u8]) -> DrawResult {
         self.materialize_pending();
         let buf = self.buf();
@@ -333,7 +532,7 @@ impl Offscreen {
             .iter_mut()
             .zip(buf.as_chunks::<4>().0)
         {
-            dst.copy_from_slice(&straight_bytes(*src));
+            dst.copy_from_slice(&self.format.load_straight(*src));
         }
         Ok(())
     }
@@ -387,6 +586,7 @@ impl Offscreen {
             pixels,
             width: self.width,
             height: self.height,
+            format: self.format,
             pending_clear,
             // checked_bytes bounded width * height * 4, so one row
             // of width * 4 bytes cannot overflow.
@@ -618,8 +818,9 @@ fn composition_parallel_ahead<const N: usize>(
 /// caller keeps control of the memory and its
 /// lifetime; dropping the surface hands the bytes back.
 ///
-/// Rows run from the top of the image. Each pixel is four bytes in
-/// red, green, blue, alpha order, stored premultiplied exactly as
+/// Rows run from the top of the image. Each pixel is four bytes
+/// in the order and alpha form of the surface format, which
+/// [`SurfaceMut::new`] sets to premultiplied RGBA8 exactly as
 /// [`Offscreen`] stores them, and `stride` is the byte distance
 /// between the starts of consecutive rows. The stride may exceed
 /// the visible row, may be odd, and the slice may start at any byte
@@ -630,15 +831,16 @@ fn composition_parallel_ahead<const N: usize>(
 /// and no padding is required after the last row.
 ///
 /// The existing contents are the destination: translucent drawing
-/// blends source-over against the premultiplied bytes already
-/// there, so the surface does not need to be zeroed first. Bytes
-/// that are not premultiplied RGBA8, such as straight-alpha or BGRA
-/// data, are not converted; compositing over them gives the result
-/// of reading them as premultiplied RGBA8.
+/// blends source-over against the bytes already there, read in
+/// the surface format, so the surface does not need to be zeroed
+/// first. A caller whose memory holds BGRA or straight-alpha
+/// data names that format at construction and drawing converts
+/// at the store, with no intermediate copy.
 pub struct SurfaceMut<'a> {
     pub(crate) pixels: &'a mut [u8],
     pub(crate) width: u32,
     pub(crate) height: u32,
+    format: PixelFormat,
     pub(crate) stride: usize,
     #[cfg(feature = "soft")]
     state: SurfaceState<'a>,
@@ -685,6 +887,7 @@ pub(crate) struct Target<'a> {
     pub(crate) pixels: &'a mut [u8],
     pub(crate) width: u32,
     pub(crate) height: u32,
+    pub(crate) format: PixelFormat,
     // Deferred clear color taken from `Offscreen`. Dispatched
     // draws fill their rows with it before drawing; serial
     // draws materialize it first. Always `None` for borrowed
@@ -745,11 +948,34 @@ impl<'a> SurfaceMut<'a> {
     /// `usize` returns [`Error::CapacityOverflow`]. Validation is
     /// constant time and allocates nothing.
     pub fn new(pixels: &'a mut [u8], width: u32, height: u32, stride: usize) -> DrawResult<Self> {
+        Self::new_with_format(
+            pixels,
+            width,
+            height,
+            stride,
+            PixelFormat::Rgba8Premultiplied,
+        )
+    }
+
+    /// Wrap caller memory in the given byte layout and alpha
+    /// form, preserving its bytes. Validation matches
+    /// [`SurfaceMut::new`]. The existing bytes are read as
+    /// `format` pixels from the first draw on, and every store
+    /// converts to `format` in place.
+    #[inline(never)]
+    pub fn new_with_format(
+        pixels: &'a mut [u8],
+        width: u32,
+        height: u32,
+        stride: usize,
+        format: PixelFormat,
+    ) -> DrawResult<Self> {
         checked_surface(pixels.len(), width, height, stride)?;
         Ok(Self {
             pixels,
             width,
             height,
+            format,
             stride,
             #[cfg(feature = "soft")]
             state: SurfaceState::Owned(SoftState::new()),
@@ -775,12 +1001,39 @@ impl<'a> SurfaceMut<'a> {
         height: u32,
         stride: usize,
     ) -> DrawResult<Self> {
+        Self::new_with_state_and_format(
+            state,
+            pixels,
+            width,
+            height,
+            stride,
+            PixelFormat::Rgba8Premultiplied,
+        )
+    }
+
+    /// Wrap caller memory as a borrowed-state drawing surface
+    /// in the given byte layout, as [`SurfaceMut::new_with_format`]
+    /// does without borrowing state. Validation and extent
+    /// handling match [`SurfaceMut::new_with_state`]. A frame
+    /// presented through a sequence of buffers, such as a
+    /// Wayland shared-memory pool whose format names the
+    /// layout, names that layout on every surface it builds.
+    #[cfg(feature = "soft")]
+    pub fn new_with_state_and_format(
+        state: &'a mut SoftState,
+        pixels: &'a mut [u8],
+        width: u32,
+        height: u32,
+        stride: usize,
+        format: PixelFormat,
+    ) -> DrawResult<Self> {
         checked_surface(pixels.len(), width, height, stride)?;
         state.adopt_extent(width, height);
         Ok(Self {
             pixels,
             width,
             height,
+            format,
             stride,
             state: SurfaceState::Borrowed(state),
         })
@@ -829,6 +1082,7 @@ impl<'a> SurfaceMut<'a> {
             pixels: &mut *self.pixels,
             width: self.width,
             height: self.height,
+            format: self.format,
             pending_clear: None,
             stride: self.stride,
             #[cfg(feature = "soft")]
@@ -870,8 +1124,14 @@ impl<'a> SurfaceMut<'a> {
         self.stride
     }
 
-    /// Fill every visible pixel with one straight color, stored
-    /// premultiplied. Padding and trailing bytes stay untouched.
+    /// Byte layout and alpha form the surface was built with.
+    pub fn format(&self) -> PixelFormat {
+        self.format
+    }
+
+    /// Fill every visible pixel with one straight color,
+    /// converted to the surface format. Padding and trailing
+    /// bytes stay untouched.
     pub fn clear(&mut self, color: Color) {
         self.target().clear(color);
     }
@@ -884,8 +1144,9 @@ impl<'a> SurfaceMut<'a> {
     }
 
     /// Draw one batch with the flat semantics
-    /// [`Offscreen::draw_batch`] describes, blending against the
-    /// premultiplied bytes already in the borrowed memory.
+    /// [`Offscreen::draw_batch`] describes, blending against
+    /// the bytes already in the borrowed memory read in the
+    /// surface format.
     pub fn draw_batch(&mut self, batch: &Batch) {
         self.target().draw_batch_z::<false>(batch);
     }
@@ -925,7 +1186,7 @@ impl Target<'_> {
     /// Fill every pixel serially, without dispatch. Strip
     /// subtargets and deferred-clear materialization share it.
     pub(crate) fn clear_serial(&mut self, color: Color) {
-        let stored = premultiplied_bytes(color);
+        let stored = self.format.store_straight(color);
         let row_bytes = self.width as usize * 4;
         if self.stride == row_bytes && self.y_offset == 0 && self.strip_bottom == self.height {
             // Packed rows form one run; trailing bytes past the last
@@ -959,7 +1220,13 @@ impl Target<'_> {
             return;
         }
         let [red, green, blue] = rgb;
-        self.fill_stored_span(x_start, x_end, y_start, y_end, [red, green, blue, 255]);
+        self.fill_stored_span(
+            x_start,
+            x_end,
+            y_start,
+            y_end,
+            self.format.store_straight([red, green, blue, 255]),
+        );
     }
 
     fn fill_stored_span(
@@ -1029,6 +1296,12 @@ impl Target<'_> {
         first: &[Vertex; 3],
         second: &[Vertex; 3],
     ) -> bool {
+        // The rect fills write premultiplied RGBA8 directly.
+        // Other formats draw both triangles through the
+        // converting scalar scan instead.
+        if self.format != PixelFormat::Rgba8Premultiplied {
+            return false;
+        }
         let Some((x_start, x_end, y_start, y_end, color, solid)) =
             rect_span_z::<IGNORE_Z>(first, second, self.width, self.height)
         else {
@@ -1307,14 +1580,14 @@ impl Target<'_> {
     /// Blend one pixel through the general path arithmetic over
     /// its current destination bytes, using whichever of the two
     /// ordered triangles covers its center.
+    #[inline(never)]
     fn blend_generic_pixel(&mut self, x: u32, y: u32, tris: &[([Node; 3], [bool; 3], f64); 2]) {
         let px = f64::from(x) + 0.5;
         let py = f64::from(y) + 0.5;
         for (nodes, top_left, area) in tris {
             if let Some(w) = covered_weights(&nodes[0], &nodes[1], &nodes[2], top_left, px, py) {
                 let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
-                let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
-                blend_gradient_pixel(pixel, w, *area, [&nodes[0], &nodes[1], &nodes[2]]);
+                self.blend_gradient_at(index, w, *area, [&nodes[0], &nodes[1], &nodes[2]]);
                 break;
             }
         }
@@ -1646,6 +1919,14 @@ impl Target<'_> {
             uniform_color,
             row_spans: false,
         };
+        // Non-default formats convert at the store inside the
+        // scalar scan. The thin, stepped and soft paths below
+        // write premultiplied RGBA8 directly and stay exclusive
+        // to the default format.
+        if self.format != PixelFormat::Rgba8Premultiplied {
+            self.scan_rows(&span, y_start, y_end);
+            return;
+        }
         // Span setup is roughly constant per row while the per-pixel
         // scan grows with row width, so narrow triangles keep the
         // scan below. The threshold is a cost gate, not a coverage one.
@@ -1690,6 +1971,9 @@ impl Target<'_> {
     #[inline]
     fn scan_rows(&mut self, span: &Span, y_start: u32, y_end: u32) {
         let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
+        let uniform_stored = span
+            .uniform
+            .map(|color| self.format.store_premultiplied(color));
         let mut py = f64::from(y_start) + 0.5;
         for y in y_start..y_end {
             let mut px = f64::from(span.x_start) + 0.5;
@@ -1700,7 +1984,7 @@ impl Target<'_> {
                     continue;
                 };
                 let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
-                if let Some(color) = span.uniform {
+                if let Some(color) = uniform_stored {
                     self.pixels[index..index + 4].copy_from_slice(&color);
                     continue;
                 }
@@ -1716,8 +2000,25 @@ impl Target<'_> {
 
     #[inline]
     fn blend_uniform_color_at(&mut self, index: usize, fg: Color) {
+        if self.format == PixelFormat::Rgba8Premultiplied {
+            let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
+            blend_over_stored(pixel, fg);
+        } else {
+            self.blend_uniform_color_converted(index, fg);
+        }
+    }
+
+    #[inline(never)]
+    fn blend_uniform_color_converted(&mut self, index: usize, fg: Color) {
         let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
-        blend_over_stored(pixel, fg);
+        match self.format {
+            PixelFormat::Bgra8Premultiplied => {
+                let mut logical = self.format.load_premultiplied(*pixel);
+                blend_over_stored(&mut logical, fg);
+                *pixel = self.format.store_premultiplied(logical);
+            }
+            _ => blend_over_stored_straight(pixel, color01(fg), self.format.swap_rb()),
+        }
     }
 
     #[inline]
@@ -1728,8 +2029,34 @@ impl Target<'_> {
         area: f64,
         nodes: [&Node; 3],
     ) {
+        if self.format == PixelFormat::Rgba8Premultiplied {
+            let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
+            blend_gradient_pixel(pixel, weights, area, nodes);
+        } else {
+            self.blend_gradient_converted(index, weights, area, nodes);
+        }
+    }
+
+    #[inline(never)]
+    fn blend_gradient_converted(
+        &mut self,
+        index: usize,
+        weights: [f64; 3],
+        area: f64,
+        nodes: [&Node; 3],
+    ) {
         let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
-        blend_gradient_pixel(pixel, weights, area, nodes);
+        match self.format {
+            PixelFormat::Bgra8Premultiplied => {
+                let mut logical = self.format.load_premultiplied(*pixel);
+                blend_gradient_pixel(&mut logical, weights, area, nodes);
+                *pixel = self.format.store_premultiplied(logical);
+            }
+            _ => {
+                let src = src_from_weights(weights, area, nodes);
+                blend_over_stored_straight(pixel, src, self.format.swap_rb());
+            }
+        }
     }
 
     #[inline(never)]
@@ -3903,6 +4230,334 @@ mod tests {
         let mut opaque = target(2, 2, [9, 16, 33, 255]);
         opaque.draw_batch(&clear_color);
         assert_eq!(opaque.pixel(0, 0), Some([9, 16, 33, 255]));
+    }
+
+    const ALL_FORMATS: [PixelFormat; 4] = [
+        PixelFormat::Rgba8Premultiplied,
+        PixelFormat::Bgra8Premultiplied,
+        PixelFormat::Rgba8Straight,
+        PixelFormat::Bgra8Straight,
+    ];
+
+    #[test]
+    fn pixel_format_conversions_pin_alpha_boundaries() {
+        for format in ALL_FORMATS {
+            // Alpha zero stores no color in any variant.
+            assert_eq!(format.store_straight([200, 100, 50, 0]), [0, 0, 0, 0]);
+            // Opaque colors roundtrip exactly through both forms.
+            let opaque: Color = [200, 100, 50, 255];
+            assert_eq!(format.load_straight(format.store_straight(opaque)), opaque);
+            assert_eq!(
+                format.load_premultiplied(format.store_straight(opaque)),
+                opaque
+            );
+            assert_eq!(
+                format.load_straight(format.store_premultiplied(opaque)),
+                opaque
+            );
+        }
+        // Translucent storage premultiplies or swaps exactly as
+        // the variant names say.
+        assert_eq!(
+            PixelFormat::Rgba8Premultiplied.store_straight([200, 100, 50, 128]),
+            [100, 50, 25, 128]
+        );
+        assert_eq!(
+            PixelFormat::Bgra8Premultiplied.store_straight([200, 100, 50, 128]),
+            [25, 50, 100, 128]
+        );
+        assert_eq!(
+            PixelFormat::Rgba8Straight.store_straight([200, 100, 50, 128]),
+            [200, 100, 50, 128]
+        );
+        assert_eq!(
+            PixelFormat::Bgra8Straight.store_straight([200, 100, 50, 128]),
+            [50, 100, 200, 128]
+        );
+        assert_eq!(
+            PixelFormat::Bgra8Premultiplied.load_premultiplied([25, 50, 100, 128]),
+            [100, 50, 25, 128]
+        );
+        assert_eq!(
+            PixelFormat::Rgba8Straight.load_premultiplied([200, 100, 50, 128]),
+            [100, 50, 25, 128]
+        );
+        // Straight formats recover their stored color exactly.
+        // Premultiplied storage recovers within its rounding
+        // step, pinned here at its known values.
+        for format in [PixelFormat::Rgba8Straight, PixelFormat::Bgra8Straight] {
+            assert_eq!(
+                format.load_straight(format.store_straight([200, 100, 50, 128])),
+                [200, 100, 50, 128]
+            );
+        }
+        assert_eq!(
+            PixelFormat::Rgba8Premultiplied.load_straight([100, 50, 25, 128]),
+            [199, 100, 50, 128]
+        );
+    }
+
+    #[test]
+    fn surface_formats_blend_against_stored_bytes() {
+        // Half red over straight green at half alpha. Premultiplied
+        // storage keeps [128, 64, 0, 192]. Straight storage keeps
+        // the unscaled result [170, 85, 0, 192], because the same
+        // premultiplied channels divide back by the risen alpha.
+        // BGRA variants store the same pixels red and blue swapped.
+        let cases: [(PixelFormat, Color); 4] = [
+            (PixelFormat::Rgba8Premultiplied, [128, 64, 0, 192]),
+            (PixelFormat::Bgra8Premultiplied, [0, 64, 128, 192]),
+            (PixelFormat::Rgba8Straight, [170, 85, 0, 192]),
+            (PixelFormat::Bgra8Straight, [0, 85, 170, 192]),
+        ];
+        for (format, want) in cases {
+            let stride = 2 * 4 + 3;
+            let mut framebuffer = vec![0xABu8; stride + 4];
+            let dst = format.store_straight([0, 255, 0, 128]);
+            framebuffer[0..4].copy_from_slice(&dst);
+            framebuffer[4..8].copy_from_slice(&[9, 9, 9, 9]);
+            let mut batch = Batch::default();
+            batch.rect(0., 0., 1., 1., [255, 0, 0, 128]).unwrap();
+            {
+                let mut surface =
+                    SurfaceMut::new_with_format(&mut framebuffer, 2, 1, stride, format).unwrap();
+                assert_eq!(surface.format(), format);
+                surface.draw_batch(&batch);
+            }
+            assert_eq!(&framebuffer[0..4], &want, "{format:?}");
+            assert_eq!(&framebuffer[4..8], &[9, 9, 9, 9], "{format:?}");
+            assert!(
+                framebuffer[8..].iter().all(|byte| *byte == 0xAB),
+                "{format:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn transparent_and_opaque_sources_hit_format_boundaries() {
+        for format in ALL_FORMATS {
+            // A transparent source leaves a valid stored pixel
+            // byte for byte, in every format.
+            let dst = format.store_straight([30, 40, 90, 128]);
+            let mut framebuffer = dst.to_vec();
+            let mut clear = Batch::default();
+            clear.rect(0., 0., 1., 1., [250, 10, 20, 0]).unwrap();
+            SurfaceMut::new_with_format(&mut framebuffer, 1, 1, 4, format)
+                .unwrap()
+                .draw_batch(&clear);
+            assert_eq!(framebuffer.as_slice(), dst.as_slice(), "{format:?}");
+            // Over a fully transparent destination, any source
+            // lands as its own stored form.
+            let mut framebuffer = vec![0u8; 4];
+            let mut src = Batch::default();
+            src.rect(0., 0., 1., 1., [200, 100, 50, 128]).unwrap();
+            SurfaceMut::new_with_format(&mut framebuffer, 1, 1, 4, format)
+                .unwrap()
+                .draw_batch(&src);
+            assert_eq!(
+                framebuffer.as_slice(),
+                format.store_straight([200, 100, 50, 128]).as_slice(),
+                "{format:?}"
+            );
+            // An opaque source replaces the destination exactly.
+            let mut framebuffer = dst.to_vec();
+            let mut opaque = Batch::default();
+            opaque.rect(0., 0., 1., 1., [200, 100, 50, 255]).unwrap();
+            SurfaceMut::new_with_format(&mut framebuffer, 1, 1, 4, format)
+                .unwrap()
+                .draw_batch(&opaque);
+            assert_eq!(
+                framebuffer.as_slice(),
+                format.store_straight([200, 100, 50, 255]).as_slice(),
+                "{format:?}"
+            );
+        }
+        // A transparent source preserves the stored bytes byte
+        // for byte in every format, including straight bytes
+        // whose alpha is zero. A later nonzero source still
+        // blends over them by their premultiplied value.
+        for format in [PixelFormat::Rgba8Straight, PixelFormat::Bgra8Straight] {
+            let mut framebuffer = [9u8, 8, 7, 0];
+            let mut clear = Batch::default();
+            clear.rect(0., 0., 1., 1., [250, 10, 20, 0]).unwrap();
+            SurfaceMut::new_with_format(&mut framebuffer, 1, 1, 4, format)
+                .unwrap()
+                .draw_batch(&clear);
+            assert_eq!(framebuffer, [9, 8, 7, 0], "{format:?}");
+            let mut src = Batch::default();
+            src.rect(0., 0., 1., 1., [200, 100, 50, 128]).unwrap();
+            SurfaceMut::new_with_format(&mut framebuffer, 1, 1, 4, format)
+                .unwrap()
+                .draw_batch(&src);
+            assert_eq!(
+                framebuffer,
+                format.store_straight([200, 100, 50, 128]),
+                "{format:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn offscreen_formats_match_the_default_hash_on_opaque_destinations() {
+        fn fnv(bytes: &[u8]) -> u64 {
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            for &byte in bytes {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            hash
+        }
+        let mut batch = Batch::default();
+        batch.rect(0., 0., 32., 24., [200, 30, 90, 128]).unwrap();
+        batch.rect(8., 4., 20., 16., [10, 220, 60, 200]).unwrap();
+        batch.rect(4., 12., 12., 8., [240, 200, 20, 255]).unwrap();
+        batch.rect(20., 16., 10., 6., [0, 0, 255, 0]).unwrap();
+        let mut expected = Offscreen::new(32, 24).unwrap();
+        expected.clear([9, 16, 33, 255]);
+        expected.draw_batch(&batch);
+        let expected_hash = fnv(expected.pixels());
+        for format in ALL_FORMATS {
+            let mut target = Offscreen::new_with_format(32, 24, format).unwrap();
+            assert_eq!(target.format(), format);
+            target.clear([9, 16, 33, 255]);
+            target.draw_batch(&batch);
+            // Every destination stayed opaque, so recovering
+            // premultiplied RGBA from any format is exact and
+            // the hash matches the default path bit for bit.
+            let recovered: Vec<u8> = target
+                .pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|pixel| format.load_premultiplied(*pixel))
+                .collect();
+            assert_eq!(fnv(&recovered), expected_hash, "{format:?}");
+            if format.swap_rb() {
+                assert_ne!(target.pixels(), expected.pixels(), "{format:?}");
+            }
+            // Straight export agrees from every format.
+            let mut straight = vec![0u8; expected.pixels().len()];
+            target.write_straight(&mut straight).unwrap();
+            let mut expected_straight = vec![0u8; expected.pixels().len()];
+            expected.write_straight(&mut expected_straight).unwrap();
+            assert_eq!(straight, expected_straight, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn repeated_translucent_draws_match_a_scalar_reference_per_format() {
+        // The reference evolves from the stored bytes alone, the
+        // way a compositor-side reader sees them: premultiplied
+        // formats blend their premultiplied channels, straight
+        // formats blend unscaled and divide back by the risen
+        // alpha. Fifty layers at low alpha would drift far past
+        // one step if either form read the other.
+        let sources: [Color; 4] = [
+            [255, 0, 0, 128],
+            [0, 0, 255, 77],
+            [0, 255, 0, 200],
+            [100, 150, 200, 33],
+        ];
+        for format in ALL_FORMATS {
+            let mut framebuffer = format.store_straight([10, 20, 30, 40]).to_vec();
+            let mut logical: Color = format.load_straight(framebuffer[0..4].try_into().unwrap());
+            let mut premult: Color =
+                format.load_premultiplied(framebuffer[0..4].try_into().unwrap());
+            for step in 0..50 {
+                let src = sources[step % sources.len()];
+                let mut batch = Batch::default();
+                batch.rect(0., 0., 1., 1., src).unwrap();
+                SurfaceMut::new_with_format(&mut framebuffer, 1, 1, 4, format)
+                    .unwrap()
+                    .draw_batch(&batch);
+                let alpha = u32::from(src[3]);
+                let rest = 255 - alpha;
+                if format.premultiplied() {
+                    for channel in 0..3 {
+                        premult[channel] = ((u32::from(src[channel]) * alpha
+                            + u32::from(premult[channel]) * rest
+                            + 127)
+                            / 255) as u8;
+                    }
+                    premult[3] = ((alpha * 255 + u32::from(premult[3]) * rest + 127) / 255) as u8;
+                } else {
+                    let sa = f64::from(src[3]) / 255.;
+                    let da = f64::from(logical[3]) / 255.;
+                    let out_alpha = sa + da * (1. - sa);
+                    for channel in 0..3 {
+                        let value = (f64::from(src[channel]) / 255. * sa
+                            + f64::from(logical[channel]) / 255. * da * (1. - sa))
+                            / out_alpha;
+                        logical[channel] = (value.clamp(0., 1.) * 255. + 0.5) as u8;
+                    }
+                    logical[3] = (out_alpha * 255. + 0.5) as u8;
+                }
+                let want = if format.premultiplied() {
+                    format.store_premultiplied(premult)
+                } else {
+                    format.store_straight(logical)
+                };
+                assert_eq!(
+                    framebuffer.as_slice(),
+                    want.as_slice(),
+                    "{format:?} step {step}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn surface_format_clear_and_fill_leave_padding_untouched() {
+        let stride = 3 * 4 + 2;
+        let len = stride + 3 * 4 + 5;
+        for format in ALL_FORMATS {
+            let mut framebuffer = vec![0xEEu8; len];
+            let mut surface =
+                SurfaceMut::new_with_format(&mut framebuffer, 3, 2, stride, format).unwrap();
+            surface.clear([200, 100, 50, 128]);
+            surface.fill_rgb_rect(1, 0, 1, 2, [10, 20, 30]);
+            let clear_stored = format.store_straight([200, 100, 50, 128]);
+            let fill_stored = format.store_straight([10, 20, 30, 255]);
+            for row in 0..2 {
+                let base = row * stride;
+                for x in 0..3 {
+                    let want = if x == 1 { fill_stored } else { clear_stored };
+                    assert_eq!(
+                        &framebuffer[base + x * 4..base + x * 4 + 4],
+                        &want,
+                        "{format:?} at ({x}, {row})"
+                    );
+                }
+                assert_eq!(&framebuffer[base + 12..base + stride], &[0xEE, 0xEE]);
+            }
+            assert!(framebuffer[stride + 12..].iter().all(|byte| *byte == 0xEE));
+        }
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_world_layers_store_in_the_surface_format() {
+        let mut world = Batch::default();
+        world
+            .triangle([
+                Vertex::new([-10., -10., 0.], [200, 100, 50, 255]),
+                Vertex::new([10., -10., 0.], [200, 100, 50, 255]),
+                Vertex::new([0., 10., 0.], [200, 100, 50, 255]),
+            ])
+            .unwrap();
+        let scene = world_scene(&world, [9, 16, 33, 255]);
+        let mut plain = Offscreen::new(8, 8).unwrap();
+        plain.draw_composition(&scene).unwrap();
+        assert_eq!(plain.pixel(4, 4), Some([200, 100, 50, 255]));
+        for format in ALL_FORMATS {
+            let mut target = Offscreen::new_with_format(8, 8, format).unwrap();
+            target.draw_composition(&scene).unwrap();
+            assert_eq!(
+                target.pixel(4, 4),
+                Some(format.store_straight([200, 100, 50, 255])),
+                "{format:?}"
+            );
+        }
     }
 
     #[test]

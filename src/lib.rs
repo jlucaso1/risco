@@ -65,7 +65,7 @@ mod float;
 mod offscreen;
 #[cfg(feature = "soft")]
 pub use offscreen::SoftState;
-pub use offscreen::{Offscreen, SurfaceMut};
+pub use offscreen::{Offscreen, PixelFormat, SurfaceMut};
 #[cfg(feature = "image")]
 mod image;
 #[cfg(feature = "soft")]
