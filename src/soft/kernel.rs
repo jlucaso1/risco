@@ -911,7 +911,7 @@ pub(crate) fn pick_lanes() -> u8 {
 
 /// Width-selected flat block. The const comparisons fold away in
 /// each generic instantiation.
-#[inline(always)]
+#[inline]
 pub(crate) fn flat_block_for<const L: usize>(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
     if L >= 16 {
         flat_block_w16(dst, ctx)
@@ -922,7 +922,7 @@ pub(crate) fn flat_block_for<const L: usize>(dst: &mut [u8], ctx: &FlatCtx) -> u
     }
 }
 
-#[inline(always)]
+#[inline]
 pub(crate) fn world_block_for<const L: usize>(
     dst: &mut [u8],
     depth: &mut [f32],
@@ -954,7 +954,7 @@ dispatch! {
 
 /// Width-selected masked flat tail block. The const comparisons
 /// fold away in each generic instantiation.
-#[inline(always)]
+#[inline]
 pub(crate) fn flat_block_tail_for<const L: usize>(
     dst: &mut [u8],
     ctx: &FlatCtx,
@@ -981,7 +981,7 @@ dispatch! {
 }
 
 /// Width-selected opaque tail block.
-#[inline(always)]
+#[inline]
 pub(crate) fn flat_tail_opaque_for<const L: usize>(
     dst: &mut [u8],
     acc: [i32; 3],
@@ -1010,7 +1010,7 @@ dispatch! {
 
 /// Width-selected opaque row covering full blocks plus an
 /// optional masked tail block in one dispatch.
-#[inline(always)]
+#[inline]
 pub(crate) fn flat_row_opaque_for<const L: usize>(
     dst: &mut [u8],
     acc: [i32; 3],
@@ -1033,7 +1033,7 @@ pub(crate) fn world_block_w4(dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx) 
 
 /// Width-selected masked world tail block. The const comparisons
 /// fold away in each generic instantiation.
-#[inline(always)]
+#[inline]
 pub(crate) fn world_block_tail_for<const L: usize>(
     dst: &mut [u8],
     depth: &mut [f32],
@@ -1063,7 +1063,7 @@ dispatch! {
 
 /// Width-selected opaque world segment. One dispatch covers
 /// every block up to the caller's accumulator resync.
-#[inline(always)]
+#[inline]
 pub(crate) fn world_segment_for<const L: usize, const UNIFORM: bool>(
     dst: &mut [u8],
     depth: &mut [f32],
@@ -1170,7 +1170,7 @@ dispatch! {
 }
 
 /// Width-selected opaque world tail block.
-#[inline(always)]
+#[inline]
 pub(crate) fn world_tail_opaque_for<const L: usize, const UNIFORM: bool>(
     dst: &mut [u8],
     depth: &mut [f32],
@@ -1219,7 +1219,7 @@ dispatch! {
 }
 
 /// Width-selected backdrop block verdict.
-#[inline(always)]
+#[inline]
 pub(crate) fn backdrop_verdict_for<const L: usize>(depth: &[f32], limit_bits: u32) -> (bool, bool) {
     if L >= 16 {
         backdrop_verdict_w16(depth, limit_bits)
