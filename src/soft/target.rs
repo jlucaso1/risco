@@ -163,12 +163,26 @@ fn scaled_work(sample_sum: f64, samples: u64, count: u64) -> u64 {
     (sample_sum * count as f64 / samples as f64).round() as u64
 }
 
-/// Capped bounding-box work of a flat batch for the dispatch
-/// gate, estimated from evenly spaced samples.
+/// Whether the samples taken so far already prove the scaled
+/// estimate reaches `min_work`: remaining samples add
+/// non-negative area, so the final scaled value is at least
+/// `sample_sum * count / planned`. Lets the gates stop sampling
+/// once the dispatch decision is positive. Callers compare the
+/// returned estimate against the same threshold, so returning
+/// `min_work` on this path preserves every decision.
 #[cfg(feature = "std")]
-pub(crate) fn flat_work_estimate(batch: &Batch) -> u64 {
+fn estimate_reached(sample_sum: f64, planned: f64, count: usize, min_work: u64) -> bool {
+    sample_sum * count as f64 / planned >= min_work as f64
+}
+
+/// Capped bounding-box work of a flat batch for the dispatch
+/// gate, estimated from evenly spaced samples. Stops sampling
+/// once the estimate provably reaches `min_work`.
+#[cfg(feature = "std")]
+pub(crate) fn flat_work_estimate(batch: &Batch, min_work: u64) -> u64 {
     let triangles = batch.vertices().as_chunks::<3>().0;
     let stride = estimate_stride(triangles.len());
+    let planned = triangles.len().div_ceil(stride) as f64;
     let mut sample_sum = 0f64;
     let mut samples = 0u64;
     let mut index = 0;
@@ -192,19 +206,24 @@ pub(crate) fn flat_work_estimate(batch: &Batch) -> u64 {
         sample_sum += (f64::from(width) * f64::from(height)).min(4096.);
         samples += 1;
         index += stride;
+        if estimate_reached(sample_sum, planned, triangles.len(), min_work) {
+            return min_work;
+        }
     }
     scaled_work(sample_sum, samples, triangles.len() as u64)
 }
 
 /// Sampled projected bounding-box work of a world batch for the
 /// dispatch gate. Behind-camera samples project to nothing and
-/// contribute no area.
+/// contribute no area. Stops sampling once the estimate provably
+/// reaches `min_work`.
 #[cfg(feature = "std")]
 pub(crate) fn world_work_estimate(
     batch: &Batch,
     proj: &super::Projection,
     width: u32,
     height: u32,
+    min_work: u64,
 ) -> u64 {
     let triangles = batch.vertices().as_chunks::<3>().0;
     if triangles.is_empty() || width == 0 || height == 0 {
@@ -212,6 +231,7 @@ pub(crate) fn world_work_estimate(
     }
     let matrix = super::projection_matrix(proj, width, height);
     let stride = estimate_stride(triangles.len());
+    let planned = triangles.len().div_ceil(stride) as f64;
     let mut sample_sum = 0f64;
     let mut samples = 0u64;
     let mut index = 0;
@@ -231,6 +251,9 @@ pub(crate) fn world_work_estimate(
         }
         samples += 1;
         index += stride;
+        if estimate_reached(sample_sum, planned, triangles.len(), min_work) {
+            return min_work;
+        }
     }
     scaled_work(sample_sum, samples, triangles.len() as u64)
 }
@@ -552,8 +575,13 @@ fn strip_run_world_stream(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id
         return;
     };
     // SAFETY: Same read-only cache contract as the subtarget
-    // cache field and `scratch_world`. The slices stay borrowed
-    // for the call while the pool blocks the publisher.
+    // cache field and `scratch_world`. No `&mut` cache lives
+    // during the run: mutation happens only on the calling
+    // thread in the resolve_* paths before dispatch, and
+    // `pool.run` blocks the publisher until every worker
+    // reports done, so the slices borrowed here cannot alias a
+    // mutation. `ctx.finish` writes only the per-worker
+    // depth-minimum and guard-flag slots, never the cache.
     let cache: &Vec<super::PlanCache> = unsafe { &*(*ctx.cache).get() };
     let (plans, bands, band_entries): (&[Option<super::WorldEntry>], &[u32], &[u32]) =
         match &cache[index].kind {
@@ -737,7 +765,11 @@ fn build_world_bands(plans: &[Option<super::WorldEntry>], height: u32) -> (Vec<u
         return (Vec::new(), Vec::new());
     }
     band_entries.resize(total, 0);
-    let mut cursors: Vec<u32> = bands[..bands_count].to_vec();
+    let mut cursors = Vec::new();
+    if reserve_exact(&mut cursors, bands_count).is_err() {
+        return (Vec::new(), Vec::new());
+    }
+    cursors.extend_from_slice(&bands[..bands_count]);
     for (index, entry) in plans.iter().enumerate() {
         let Some(entry) = entry else {
             continue;
@@ -1059,7 +1091,7 @@ impl Target<'_> {
         // more than the draw saves when the covered area is tiny.
         // The estimate caps each triangle's bounding box so wide
         // spans on the fast rect path cannot dominate it.
-        if flat_work_estimate(batch) < FLAT_DISPATCH_MIN_WORK {
+        if flat_work_estimate(batch, FLAT_DISPATCH_MIN_WORK) < FLAT_DISPATCH_MIN_WORK {
             return false;
         }
         self.simd_batch_ok = true;
@@ -1089,7 +1121,14 @@ impl Target<'_> {
         // Sampled projected area estimates serial work: a handful
         // of huge triangles costs as much as a dense small batch,
         // and both stay off the pool only below the threshold.
-        if world_work_estimate(batch, proj, self.width, self.height) < WORLD_DISPATCH_MIN_WORK {
+        if world_work_estimate(
+            batch,
+            proj,
+            self.width,
+            self.height,
+            WORLD_DISPATCH_MIN_WORK,
+        ) < WORLD_DISPATCH_MIN_WORK
+        {
             return false;
         }
         if batch.retained() && self.resolve_world_stream(batch, proj).is_some() {
@@ -1164,7 +1203,7 @@ impl Target<'_> {
         if !self.strips_enabled() || batch.vertices().is_empty() {
             return false;
         }
-        if flat_work_estimate(batch) < FLAT_DISPATCH_MIN_WORK {
+        if flat_work_estimate(batch, FLAT_DISPATCH_MIN_WORK) < FLAT_DISPATCH_MIN_WORK {
             return false;
         }
         self.run_strips(StripJob::Backdrop { batch }, strip_run_backdrop);
@@ -3167,53 +3206,23 @@ impl Target<'_> {
             // as the interior blocks above build theirs.
             let mut tail_done = false;
             if x < last && x + L as u32 <= self.width {
-                if i64::from(x) - anchor_x >= 128 {
-                    let d = (i64::from(x) - anchor_x) as f64;
-                    acc_iw += step_iw_x64 * d;
-                    acc_zw += step_zw_x64 * d;
-                    for c in 0..4 {
-                        acc_cw[c] += step_cw_x64[c] * d;
-                    }
-                    anchor_x = i64::from(x);
-                }
-                let dx64 = (i64::from(x) - anchor_x) as f64;
-                let ctx = super::WorldCtx {
-                    acc_iw: (acc_iw + step_iw_x64 * dx64) as f32,
-                    step_iw,
-                    acc_cw: core::array::from_fn(|c| (acc_cw[c] + step_cw_x64[c] * dx64) as f32),
-                    step_cw,
-                    acc_zw: acc_zw + step_zw * dx64,
-                    step_zw,
+                self.world_tail_block::<L>(
+                    y,
+                    x,
+                    last,
+                    step_iw_x64,
+                    step_zw_x64,
+                    step_cw_x64,
+                    &mut acc_iw,
+                    &mut acc_zw,
+                    &mut acc_cw,
+                    &mut anchor_x,
                     blend,
                     const_alpha_q,
-                };
-                let keep = last - x;
-                let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
-                let depth_base = (y - self.y_offset) as usize * self.width as usize + x as usize;
-                let fallback = super::world_block_tail_for::<L>(
-                    &mut self.pixels[base..base + L * 4],
-                    &mut self.depth[depth_base..depth_base + L],
-                    &ctx,
-                    keep,
+                    raw,
+                    top_left,
+                    area,
                 );
-                if fallback != 0 {
-                    for lane in 0..keep {
-                        if (fallback >> lane) & 1 == 1 {
-                            let lane_x = x + lane;
-                            self.world_pixel(raw, &top_left, area, lane_x, y);
-                        }
-                    }
-                }
-                if self.track_depth_min && self.depth_min > BACKDROP_DEPTH {
-                    for &stored in &self.depth[depth_base..depth_base + keep as usize] {
-                        if stored < self.depth_min {
-                            self.depth_min = stored;
-                            if stored <= BACKDROP_DEPTH {
-                                break;
-                            }
-                        }
-                    }
-                }
                 tail_done = true;
             }
             if !tail_done {
@@ -3261,6 +3270,85 @@ impl Target<'_> {
                     blend,
                     const_alpha_q,
                 );
+            }
+        }
+    }
+
+    /// One masked tail kernel block for the proven-interior
+    /// remainder of a row span. Outlined out of
+    /// `rasterize_world_simd` so the block loop keeps the
+    /// register allocation it had before the tail existed.
+    /// `keep` is the remainder: the caller stops the block loop
+    /// only when fewer than L lanes remain (or none ran because
+    /// the whole span is shorter than one block), and requires
+    /// x < last, so 1 <= keep < L.
+    #[cfg(feature = "soft")]
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn world_tail_block<const L: usize>(
+        &mut self,
+        y: u32,
+        x: u32,
+        last: u32,
+        step_iw: f64,
+        step_zw: f64,
+        step_cw: [f64; 4],
+        acc_iw: &mut f64,
+        acc_zw: &mut f64,
+        acc_cw: &mut [f64; 4],
+        anchor_x: &mut i64,
+        blend: super::BlendMode,
+        const_alpha_q: i32,
+        raw: &super::WorldTriRaw,
+        top_left: [bool; 3],
+        area: f64,
+    ) {
+        if i64::from(x) - *anchor_x >= 128 {
+            let d = (i64::from(x) - *anchor_x) as f64;
+            *acc_iw += step_iw * d;
+            *acc_zw += step_zw * d;
+            for c in 0..4 {
+                acc_cw[c] += step_cw[c] * d;
+            }
+            *anchor_x = i64::from(x);
+        }
+        let dx64 = (i64::from(x) - *anchor_x) as f64;
+        let ctx = super::WorldCtx {
+            acc_iw: (*acc_iw + step_iw * dx64) as f32,
+            step_iw: step_iw as f32,
+            acc_cw: core::array::from_fn(|c| (acc_cw[c] + step_cw[c] * dx64) as f32),
+            step_cw: core::array::from_fn(|c| step_cw[c] as f32),
+            acc_zw: *acc_zw + step_zw * dx64,
+            step_zw,
+            blend,
+            const_alpha_q,
+        };
+        let keep = last - x;
+        debug_assert!(keep < L as u32);
+        let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
+        let depth_base = (y - self.y_offset) as usize * self.width as usize + x as usize;
+        let fallback = super::world_block_tail_for::<L>(
+            &mut self.pixels[base..base + L * 4],
+            &mut self.depth[depth_base..depth_base + L],
+            &ctx,
+            keep,
+        );
+        if fallback != 0 {
+            for lane in 0..keep {
+                if (fallback >> lane) & 1 == 1 {
+                    let lane_x = x + lane;
+                    self.world_pixel(raw, &top_left, area, lane_x, y);
+                }
+            }
+        }
+        if self.track_depth_min && self.depth_min > BACKDROP_DEPTH {
+            for &stored in &self.depth[depth_base..depth_base + keep as usize] {
+                if stored < self.depth_min {
+                    self.depth_min = stored;
+                    if stored <= BACKDROP_DEPTH {
+                        break;
+                    }
+                }
             }
         }
     }

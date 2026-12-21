@@ -365,14 +365,21 @@ fn composition_parallel_ahead<const N: usize>(
     for layer in &scene.layers {
         match layer {
             Layer::Flat(batch) | Layer::Backdrop(batch) => {
-                if crate::soft::flat_work_estimate(batch) >= crate::soft::FLAT_DISPATCH_MIN_WORK {
+                if crate::soft::flat_work_estimate(batch, crate::soft::FLAT_DISPATCH_MIN_WORK)
+                    >= crate::soft::FLAT_DISPATCH_MIN_WORK
+                {
                     return true;
                 }
             }
             Layer::World(batch) => {
                 let proj = crate::soft::Projection::Camera(scene.camera);
-                if crate::soft::world_work_estimate(batch, &proj, width, height)
-                    >= crate::soft::WORLD_DISPATCH_MIN_WORK
+                if crate::soft::world_work_estimate(
+                    batch,
+                    &proj,
+                    width,
+                    height,
+                    crate::soft::WORLD_DISPATCH_MIN_WORK,
+                ) >= crate::soft::WORLD_DISPATCH_MIN_WORK
                 {
                     return true;
                 }
@@ -380,8 +387,13 @@ fn composition_parallel_ahead<const N: usize>(
             #[cfg(feature = "mesh3d")]
             Layer::WorldView(batch, view) => {
                 let proj = crate::soft::Projection::View(**view);
-                if crate::soft::world_work_estimate(batch, &proj, width, height)
-                    >= crate::soft::WORLD_DISPATCH_MIN_WORK
+                if crate::soft::world_work_estimate(
+                    batch,
+                    &proj,
+                    width,
+                    height,
+                    crate::soft::WORLD_DISPATCH_MIN_WORK,
+                ) >= crate::soft::WORLD_DISPATCH_MIN_WORK
                 {
                     return true;
                 }
@@ -1094,12 +1106,10 @@ impl Target<'_> {
                 .any(|layer| matches!(layer, Layer::Backdrop(_)));
         }
         #[cfg(all(feature = "soft", feature = "std"))]
-        let cleared = depth_needed
-            && self.dispatch_clear(
-                scene.clear,
-                true,
-                composition_parallel_ahead(scene, self.width, self.height),
-            );
+        let parallel_ahead =
+            self.pool.is_some() && composition_parallel_ahead(scene, self.width, self.height);
+        #[cfg(all(feature = "soft", feature = "std"))]
+        let cleared = depth_needed && self.dispatch_clear(scene.clear, true, parallel_ahead);
         #[cfg(not(all(feature = "soft", feature = "std")))]
         let cleared = false;
         if !cleared {
@@ -6190,6 +6200,72 @@ mod tests {
         }
     }
 
+    /// World tail spans at every lane width, including spans
+    /// clipped by the right and bottom target edges where the
+    /// masked tail block no longer fits and the scalar fringe
+    /// owns the remainder. The width sweep shifts each triangle
+    /// in subpixel steps so interior spans end at many different
+    /// remainders modulo the lane width.
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_world_tails_match_scalar_at_target_edges() {
+        let mut batch = Batch::default();
+        for shift in 0..8 {
+            let dx = shift as f32 * 0.11;
+            let dy = shift as f32 * 0.07;
+            let color = [40 + shift as u8 * 25, 200 - shift as u8 * 18, 90, 230];
+            batch
+                .triangle([
+                    Vertex::new([-1.6 + dx, -1.2 + dy, 1.0], color),
+                    Vertex::new([1.9 + dx, -0.9 + dy, 1.0], color),
+                    Vertex::new([0.2 + dx, 1.4 + dy, 1.0], color),
+                ])
+                .unwrap();
+        }
+        // Spills past the right edge: interior spans end at the
+        // target width, so a tail block starting near the edge
+        // exceeds the row and the scalar fringe must draw it.
+        batch
+            .triangle([
+                Vertex::new([0.5, -0.4, 0.5], [255, 120, 40, 255]),
+                Vertex::new([5.0, -0.2, 0.5], [255, 120, 40, 255]),
+                Vertex::new([5.0, 0.9, 0.5], [210, 90, 60, 255]),
+            ])
+            .unwrap();
+        // Spills past the bottom edge with a slanted right side.
+        batch
+            .triangle([
+                Vertex::new([-0.5, 0.2, 1.5], [60, 90, 230, 200]),
+                Vertex::new([3.5, 0.6, 1.5], [60, 90, 230, 200]),
+                Vertex::new([3.8, 4.5, 1.5], [60, 90, 230, 200]),
+            ])
+            .unwrap();
+        let scene = Composition {
+            clear: [9, 16, 33, 255],
+            camera: Camera::default(),
+            layers: [Layer::World(&batch)],
+        };
+        let want = soft_world_pixels(&scene, 64, 48, None, true);
+        for lanes in [4u8, 8, 16] {
+            let got = soft_world_pixels(&scene, 64, 48, Some(lanes), false);
+            assert_within_one(&got, &want, "world tails");
+            // The right-edge column must match the scalar
+            // coverage exactly: a tail drawn by the wrong path
+            // leaves the clear color or a stale depth there, both
+            // far outside the one-step band.
+            for y in 0..48u32 {
+                let at = (y * 64 * 4 + 63 * 4) as usize;
+                assert!(
+                    got[at].abs_diff(want[at]) <= 1
+                        && got[at + 1].abs_diff(want[at + 1]) <= 1
+                        && got[at + 2].abs_diff(want[at + 2]) <= 1
+                        && got[at + 3].abs_diff(want[at + 3]) <= 1,
+                    "lanes {lanes} right edge row {y}"
+                );
+            }
+        }
+    }
+
     #[cfg(feature = "soft")]
     #[test]
     fn soft_backdrop_fills_only_uncovered_pixels() {
@@ -6586,6 +6662,117 @@ mod thread_tests {
                     "threads={threads} retained={retained}"
                 );
             }
+        }
+    }
+
+    /// Retained world streams replay through the row-band index
+    /// at thread counts above one. Tall overlapping translucent
+    /// triangles cross many 16-row bands, so a band visit order
+    /// or boundary error changes bytes against the serial
+    /// replay, which walks the plain plan list.
+    #[test]
+    fn threaded_retained_world_bands_match_serial_order() {
+        let mut batch = Batch::default();
+        for i in 0..40u32 {
+            let x = -2.5 + (i % 10) as f32 * 0.55;
+            let y0 = -3.0 + (i / 10) as f32 * 0.35;
+            let color = [
+                (37 * i % 256) as u8,
+                (91 * i % 256) as u8,
+                (53 * i % 256) as u8,
+                [90, 160, 230, 255][(i % 4) as usize],
+            ];
+            batch
+                .triangle([
+                    Vertex::new([x, y0, 1.0 + (i % 3) as f32 * 0.4], color),
+                    Vertex::new([x + 0.7, y0 + 0.4, 1.0 + (i % 3) as f32 * 0.4], color),
+                    Vertex::new([x + 0.2, y0 + 6.0, 1.0 + (i % 3) as f32 * 0.4], color),
+                ])
+                .unwrap();
+        }
+        batch.retain();
+        let render = |threads: usize| -> Vec<u8> {
+            let mut target = Offscreen::with_threads(320, 240, threads).unwrap();
+            for _ in 0..2 {
+                target
+                    .draw_composition(&Composition {
+                        clear: [9, 16, 33, 255],
+                        camera: Camera::default(),
+                        layers: [Layer::World(&batch)],
+                    })
+                    .unwrap();
+            }
+            target.pixels().to_vec()
+        };
+        let single = render(1);
+        for threads in [2usize, 4, 8] {
+            assert_eq!(render(threads), single, "threads={threads}");
+        }
+    }
+
+    /// Batches below the dispatch gates stay on the calling
+    /// thread at every pool size and must produce byte-identical
+    /// output to the single-thread path, for flat and world
+    /// layers alike. A large flat batch above the gate rides the
+    /// strips and must match too.
+    #[test]
+    fn gated_small_batches_match_single_thread() {
+        let mut small_flat = Batch::default();
+        small_flat
+            .triangle([
+                Vertex::new([20., 30., 0.], [255, 0, 0, 255]),
+                Vertex::new([90., 40., 0.], [0, 255, 0, 255]),
+                Vertex::new([40., 110., 0.], [0, 0, 255, 255]),
+            ])
+            .unwrap();
+        let flat_pixels = |threads: usize| -> Vec<u8> {
+            let mut target = Offscreen::with_threads(320, 240, threads).unwrap();
+            target.clear([9, 16, 33, 255]);
+            target.draw_batch(&small_flat);
+            target.pixels().to_vec()
+        };
+        let single_flat = flat_pixels(1);
+        for threads in [2usize, 8] {
+            assert_eq!(flat_pixels(threads), single_flat, "threads={threads}");
+        }
+        let mut small_world = Batch::default();
+        small_world
+            .triangle([
+                Vertex::new([-0.4, -0.3, 1.], [255, 80, 40, 255]),
+                Vertex::new([0.5, -0.2, 1.], [40, 255, 80, 255]),
+                Vertex::new([0.0, 0.4, 1.], [80, 40, 255, 255]),
+            ])
+            .unwrap();
+        small_world.retain();
+        let world_pixels = |threads: usize| -> Vec<u8> {
+            let mut target = Offscreen::with_threads(320, 240, threads).unwrap();
+            for _ in 0..2 {
+                target
+                    .draw_composition(&Composition {
+                        clear: [9, 16, 33, 255],
+                        camera: Camera::default(),
+                        layers: [Layer::World(&small_world)],
+                    })
+                    .unwrap();
+            }
+            target.pixels().to_vec()
+        };
+        let single_world = world_pixels(1);
+        for threads in [2usize, 8] {
+            assert_eq!(world_pixels(threads), single_world, "threads={threads}");
+        }
+        // The full deck batch matches as well, whichever side of
+        // the gate its sampled estimate lands on.
+        let big = deck_batch();
+        let big_pixels = |threads: usize| -> Vec<u8> {
+            let mut target = Offscreen::with_threads(320, 240, threads).unwrap();
+            target.clear([9, 16, 33, 255]);
+            target.draw_batch(&big);
+            target.pixels().to_vec()
+        };
+        let single_big = big_pixels(1);
+        for threads in [2usize, 8] {
+            assert_eq!(big_pixels(threads), single_big, "threads={threads}");
         }
     }
 
