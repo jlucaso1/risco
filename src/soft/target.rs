@@ -685,6 +685,42 @@ fn strip_run_backdrop(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: us
     ctx.finish(id, top, bottom, &sub);
 }
 
+/// Rectangle depth reject over a full-frame depth slice,
+/// mirroring [`Target::depth_rejects_all`] without strip
+/// clamping. Build-time classification only. Returns false
+/// (never rejects) when the slice cannot cover the bounds, so
+/// callers fall back to the scalar entry, the safe direction
+/// for the guard policy below.
+#[cfg(feature = "std")]
+fn depth_rejects_rect(
+    depth: &[f32],
+    width: u32,
+    x0: u32,
+    x1: u32,
+    y0: u32,
+    y1: u32,
+    cand_min: f64,
+) -> bool {
+    let limit = (cand_min - 1e-5) as f32;
+    let mut stored_max = 0f32;
+    for y in y0..y1 {
+        let base = y as usize * width as usize;
+        let Some(row) = depth.get(base + x0 as usize..base + x1 as usize) else {
+            return false;
+        };
+        for chunk in row.chunks(16) {
+            let chunk_max = chunk.iter().copied().fold(0f32, f32::max);
+            if chunk_max >= limit {
+                return false;
+            }
+            if chunk_max > stored_max {
+                stored_max = chunk_max;
+            }
+        }
+    }
+    cand_min > f64::from(stored_max) + 1e-5
+}
+
 /// Classify one projected world triangle into a scratch entry.
 /// Matches the retained stream builder: the per-triangle plan
 /// proof gates kernel use, an ineligible triangle keeps its own
@@ -698,12 +734,43 @@ fn world_entry_for(
     raw: Option<super::WorldTriRaw>,
     width: u32,
     height: u32,
+    #[cfg(feature = "std")] depth: &[f32],
 ) -> Option<super::WorldEntry> {
     let raw = raw?;
+    // Mirror the serial culling decisions in
+    // draw_world_triangle_raw, which returns before tripping
+    // simd_batch_ok for culled or depth-rejected triangles.
+    // A scratch Scalar entry for such a triangle would trip
+    // the build guard and downgrade later plans that the
+    // serial path keeps on SIMD, so thread count would change
+    // pixels. Bounds culling needs no depth state. The depth
+    // reject below runs against the batch-start buffer, which
+    // is an upper bound for every later serial state (stored
+    // depth only decreases within a batch), so a reject here
+    // is also a reject serially at this triangle's turn.
+    let ys = [raw.screen[0][1], raw.screen[1][1], raw.screen[2][1]];
+    let y0 = clamp_floor_u32(ys.iter().copied().fold(f64::INFINITY, f64::min), height);
+    let y1 = clamp_ceil_u32(ys.iter().copied().fold(f64::NEG_INFINITY, f64::max), height);
+    if y1 == 0 || y0 >= height {
+        return None;
+    }
     match super::SlimWorldTri::try_new(&raw, width, height) {
         super::Build::Plan(plan) => Some(super::WorldEntry::Plan(plan)),
         super::Build::Skip => None,
-        super::Build::Ineligible => Some(super::WorldEntry::Scalar(raw)),
+        super::Build::Ineligible => {
+            #[cfg(feature = "std")]
+            {
+                let xs = [raw.screen[0][0], raw.screen[1][0], raw.screen[2][0]];
+                let x0 = clamp_floor_u32(xs.iter().copied().fold(f64::INFINITY, f64::min), width);
+                let x1 =
+                    clamp_ceil_u32(xs.iter().copied().fold(f64::NEG_INFINITY, f64::max), width);
+                let cand_min = raw.depth.iter().copied().fold(f64::INFINITY, f64::min);
+                if depth_rejects_rect(depth, width, x0, x1, y0, y1, cand_min) {
+                    return None;
+                }
+            }
+            Some(super::WorldEntry::Scalar(raw))
+        }
     }
 }
 
@@ -803,11 +870,16 @@ fn strip_run_build_world(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id:
     let triangles = batch.vertices().as_chunks::<3>().0;
     let entries = ctx.scratch_world_ptr();
     let matrix = super::projection_matrix(proj, ctx.width, ctx.height);
+    // SAFETY: The depth buffer is read-only during the build
+    // job. The publisher blocks until every worker reports
+    // done, and no raster job runs concurrently.
+    let depth = unsafe { core::slice::from_raw_parts(ctx.depth_base, ctx.depth_len) };
     for index in top..bottom {
         let entry = world_entry_for(
             project_raw_matrix(&matrix, &triangles[index as usize], ctx.width, ctx.height),
             ctx.width,
             ctx.height,
+            depth,
         );
         // SAFETY: The pool partitioned [0, total) into disjoint
         // ranges, the caller sized the vec to total before
@@ -833,6 +905,9 @@ fn strip_run_build_indexed(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, i
     let triangles = mesh.indices().as_chunks::<3>().0;
     let per_instance = triangles.len();
     let entries = ctx.scratch_world_ptr();
+    // SAFETY: Same read-only depth contract as the batch
+    // build runner.
+    let depth = unsafe { core::slice::from_raw_parts(ctx.depth_base, ctx.depth_len) };
     let mut index = top as usize;
     let end = bottom as usize;
     while index < end {
@@ -847,6 +922,7 @@ fn strip_run_build_indexed(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, i
                 project_raw_matrix(&composed, &tri, ctx.width, ctx.height),
                 ctx.width,
                 ctx.height,
+                depth,
             );
             // SAFETY: Same disjoint-range contract as the batch
             // build runner.
@@ -2516,7 +2592,11 @@ impl Target<'_> {
             }
             let mut chunks = chunks.remainder().chunks_exact(8);
             for chunk in &mut chunks {
-                let block = Simd::from_array(chunk.try_into().unwrap()) & sign_mask;
+                let block = Simd::from_array(
+                    chunk
+                        .try_into()
+                        .expect("chunks_exact(8) yields 8-lane chunks"),
+                ) & sign_mask;
                 acc = acc.simd_max(block);
             }
             if acc.reduce_max() >= limit_bits {
@@ -2731,7 +2811,11 @@ impl Target<'_> {
         }
         let mut chunks = chunks.remainder().chunks_exact(8);
         for chunk in &mut chunks {
-            let block = Simd::from_array(chunk.try_into().unwrap()) & sign_mask;
+            let block = Simd::from_array(
+                chunk
+                    .try_into()
+                    .expect("chunks_exact(8) yields 8-lane chunks"),
+            ) & sign_mask;
             acc = acc.simd_max(block);
         }
         if acc.reduce_max() >= limit_bits {
@@ -2836,7 +2920,11 @@ impl Target<'_> {
             let mut chunks = bits.chunks_exact(8);
             let mut since_check = 0u32;
             for chunk in &mut chunks {
-                let block = Simd::from_array(chunk.try_into().unwrap()) & sign_mask;
+                let block = Simd::from_array(
+                    chunk
+                        .try_into()
+                        .expect("chunks_exact(8) yields 8-lane chunks"),
+                ) & sign_mask;
                 acc_min = acc_min.simd_min(block);
                 acc_max = acc_max.simd_max(block);
                 since_check += 1;

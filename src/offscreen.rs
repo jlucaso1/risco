@@ -2917,6 +2917,82 @@ mod tests {
         }
     }
 
+    /// A plan-ineligible sliver that the serial path culls or
+    /// depth-rejects before tripping its fallback guard must
+    /// not downgrade later plans in scratch builds. The sliver
+    /// here projects fully off the right edge with a tiny
+    /// projected area, so plan classification alone marks it
+    /// ineligible while serial rendering returns from the
+    /// narrow depth reject without touching the guard. Output
+    /// must not depend on the worker count.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    #[test]
+    fn soft_world_culled_sliver_does_not_trip_the_scratch_guard() {
+        fn sphere_mesh() -> crate::Mesh {
+            const RINGS: usize = 24;
+            const SEGS: usize = 36;
+            let mut vertices = Vec::with_capacity((RINGS + 1) * SEGS);
+            for ring in 0..=RINGS {
+                let phi = std::f64::consts::PI * ring as f64 / RINGS as f64;
+                let (sin_phi, cos_phi) = phi.sin_cos();
+                for seg in 0..SEGS {
+                    let theta = 2. * std::f64::consts::PI * seg as f64 / SEGS as f64;
+                    let (sin_theta, cos_theta) = theta.sin_cos();
+                    let color = [
+                        (128. + 120. * sin_theta) as u8,
+                        (128. + 120. * cos_phi) as u8,
+                        (128. + 120. * cos_theta) as u8,
+                        255,
+                    ];
+                    vertices.push(Vertex::new(
+                        [
+                            (2.2 * sin_phi * cos_theta) as f32,
+                            (2.2 * cos_phi) as f32,
+                            (2.2 * sin_phi * sin_theta) as f32,
+                        ],
+                        color,
+                    ));
+                }
+            }
+            let mut indices = Vec::with_capacity(RINGS * SEGS * 6);
+            for ring in 0..RINGS {
+                for seg in 0..SEGS {
+                    let a = (ring * SEGS + seg) as u32;
+                    let b = (ring * SEGS + (seg + 1) % SEGS) as u32;
+                    let c = ((ring + 1) * SEGS + seg) as u32;
+                    let d = ((ring + 1) * SEGS + seg) as u32;
+                    indices.extend_from_slice(&[a, c, b, b, c, d]);
+                }
+            }
+            crate::Mesh::new(&vertices, &indices).unwrap()
+        }
+        let mut batch = Batch::default();
+        batch
+            .triangle([
+                Vertex::new([100., -1., 0.], [255, 0, 0, 255]),
+                Vertex::new([102., 1., 0.], [255, 0, 0, 255]),
+                Vertex::new([102., 1.0000001, 0.], [255, 0, 0, 255]),
+            ])
+            .unwrap();
+        batch
+            .mesh_instance(&sphere_mesh(), crate::Transform3D::IDENTITY)
+            .unwrap();
+        let draw = |threads: usize| {
+            let mut target = Offscreen::with_threads(512, 384, threads).unwrap();
+            target
+                .draw_composition(&Composition {
+                    clear: [9, 16, 33, 255],
+                    camera: Camera::default(),
+                    layers: [Layer::World(&batch)],
+                })
+                .unwrap();
+            target.pixels().to_vec()
+        };
+        let one = draw(1);
+        assert_eq!(draw(4), one, "threads=4 diverged from serial");
+        assert_eq!(draw(8), one, "threads=8 diverged from serial");
+    }
+
     /// Row accumulator state is anchored at the triangle top,
     /// so strips starting mid-triangle step the same state the
     /// serial path carries. Output bytes must not depend on
