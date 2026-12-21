@@ -143,6 +143,14 @@ pub(crate) struct ScratchPlans {
     pub(crate) world_bands: Vec<u32>,
     pub(crate) world_band_entries: Vec<u32>,
     pub(crate) band_cursors: Vec<u32>,
+    /// Simulated turn-time depth scratch for the band pass:
+    /// one scalar rect at a time, or one full frame when the
+    /// localized evaluation switches to the full simulation.
+    /// Capacity is sized to one frame on first use and persists
+    /// across draws, so the guard re-evaluation stays
+    /// allocation-free after warmup. Only touched when a build
+    /// contains an ineligible entry.
+    pub(crate) sim_depth: Vec<f32>,
 }
 
 /// One projected vertex: screen position in pixels, inverse clip
