@@ -404,12 +404,23 @@ pub(crate) fn world_kernel<const L: usize, const TAIL: bool>(
     // could round up past the reference depth and let an identical
     // later fragment through the tie fallback.
     let lanes64 = Simd::<f64, L>::from_array(core::array::from_fn(|i| i as f64));
-    let candidate: Simd<f32, L> =
-        (Simd::splat(ctx.acc_zw) + Simd::splat(ctx.step_zw) * lanes64).cast::<f32>();
     // SAFETY: Callers pass exactly `L` depth lanes, the size of
     // one `Simd<f32, L>`, at any byte offset. The read does not
     // require alignment.
     let stored = unsafe { core::ptr::read_unaligned(depth.as_ptr().cast::<Simd<f32, L>>()) };
+    // Whole-block reject: the candidate is affine over the block,
+    // so its f64 minimum sits at a block endpoint. When that
+    // minimum clears the stored block maximum by more than the
+    // tie margin, every lane fails the exact scalar test (range
+    // discard included) and no lane needs the tie redo, so the
+    // candidate, color and stores are skipped entirely. Any
+    // inconclusive block falls through to the exact test below.
+    let cand_end = ctx.acc_zw + ctx.step_zw * f64::from(L as u32 - 1);
+    if ctx.acc_zw.min(cand_end) > f64::from(stored.reduce_max()) + 1e-5 {
+        return 0;
+    }
+    let candidate: Simd<f32, L> =
+        (Simd::splat(ctx.acc_zw) + Simd::splat(ctx.step_zw) * lanes64).cast::<f32>();
     // The tie band below is a superset of the exact band (the two
     // range-end terms widen to a plain threshold each), so an
     // unflagged lane has its candidate inside [eps, 1 - eps] and
@@ -593,15 +604,37 @@ pub(crate) fn world_segment_opaque<const L: usize, const UNIFORM: bool>(
     // exact extents.
     let mut dst_ptr = dst.as_mut_ptr();
     let mut depth_ptr = depth.as_mut_ptr();
+    // Scalar depth at the current block's first lane, stepped
+    // with the block. The whole-block reject below reads the
+    // same endpoints the vector candidate would (see
+    // `world_kernel`), so it needs no vector candidate lanes.
+    let mut block_zw = acc_zw;
+    let block_zw_step = step_zw * L as f64;
     for fallback in fallbacks.iter_mut() {
         // SAFETY: One fallback slot per block and the extents
         // above keep both pointers inside their slices.
         let dst_chunk = unsafe { core::slice::from_raw_parts_mut(dst_ptr, L * 4) };
         let depth_chunk = unsafe { core::slice::from_raw_parts_mut(depth_ptr, L) };
-        let candidate: Simd<f32, L> = (acc_splat + step_splat * lane_off).cast::<f32>();
         // SAFETY: Same `L`-lane contract as the kernel depth load.
         let stored =
             unsafe { core::ptr::read_unaligned(depth_chunk.as_ptr().cast::<Simd<f32, L>>()) };
+        let cand_end = block_zw + step_zw * f64::from(L as u32 - 1);
+        if block_zw.min(cand_end) > f64::from(stored.reduce_max()) + 1e-5 {
+            fallback.write(0);
+            iw += iw_step;
+            lane_off += lane_step;
+            if !UNIFORM {
+                for c in 0..3 {
+                    cur_cw[c] += cw_step[c];
+                }
+            }
+            block_zw += block_zw_step;
+            // SAFETY: Same per-block advance as the loop tail.
+            dst_ptr = unsafe { dst_ptr.add(L * 4) };
+            depth_ptr = unsafe { depth_ptr.add(L) };
+            continue;
+        }
+        let candidate: Simd<f32, L> = (acc_splat + step_splat * lane_off).cast::<f32>();
         let diff = candidate - stored;
         let clamped = candidate.simd_max(eps).simd_min(hi);
         let tie = diff.abs().simd_le(eps) | clamped.simd_ne(candidate) | iw.simd_le(zero);
@@ -682,6 +715,7 @@ pub(crate) fn world_segment_opaque<const L: usize, const UNIFORM: bool>(
                 cur_cw[c] += cw_step[c];
             }
         }
+        block_zw += block_zw_step;
         // SAFETY: Advances stay inside the slices by the same
         // per-block contract as the chunk slices above.
         dst_ptr = unsafe { dst_ptr.add(L * 4) };
