@@ -1293,6 +1293,103 @@ fn two_bit_alpha_matches_per_step_quantization() -> DrawResult {
     })
 }
 
+/// A world, backdrop and flat composition reads back from the GPU
+/// byte-identically on every repeat across swapchain images. With
+/// the soft renderer the same composition also matches the CPU
+/// target within one channel step (two on a CPU device in an
+/// 8-bit swapchain, as in the clipped-triangle differential),
+/// and the soft target at four threads matches the
+/// single-thread target byte for byte. Three opaque world
+/// triangles at distinct depths overlap in the center, where the
+/// nearest depth wins on both paths. The scene stays sparse on
+/// purpose: with hundreds of overlapping edges, a pixel center
+/// lands on an edge whose fill rule differs between the hardware
+/// rasterizer and the CPU scan converter, and the winning color
+/// flips by more than one step there.
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn world_backdrop_and_flat_match_offscreen() -> DrawResult {
+    #[cfg(feature = "soft")]
+    use crate::Offscreen;
+    use crate::{Batch, Camera, Layer, Vertex};
+    Connection::with_window(c"World differential", [320, 240], |window| {
+        let mut gpu = Gpu::open(window)?;
+        let mut world = Batch::default();
+        world.triangle([
+            Vertex::new([-2., -2., -0.5], [200, 30, 60, 255]),
+            Vertex::new([2., -2., -0.5], [200, 30, 60, 255]),
+            Vertex::new([0., 2., -0.5], [200, 30, 60, 255]),
+        ])?;
+        world.triangle([
+            Vertex::new([-1.2, -1.2, 0.25], [30, 200, 90, 255]),
+            Vertex::new([1.2, -1.2, 0.25], [30, 200, 90, 255]),
+            Vertex::new([0., 1.4, 0.25], [30, 200, 90, 255]),
+        ])?;
+        world.triangle([
+            Vertex::new([-0.5, -0.6, 1.], [60, 90, 230, 255]),
+            Vertex::new([0.7, -0.6, 1.], [60, 90, 230, 255]),
+            Vertex::new([0.1, 0.8, 1.], [60, 90, 230, 255]),
+        ])?;
+        let mut backdrop = Batch::default();
+        backdrop.rect(0., 0., 320., 240., [36, 48, 96, 255])?;
+        backdrop.rect(200., 20., 100., 90., [120, 80, 40, 255])?;
+        let mut flat = Batch::default();
+        flat.rect(20., 150., 120., 60., [255, 200, 40, 128])?;
+        flat.triangle([
+            Vertex::new([220., 150., 0.], [240, 60, 90, 170]),
+            Vertex::new([300., 150., 0.], [240, 60, 90, 170]),
+            Vertex::new([260., 220., 0.], [240, 60, 90, 170]),
+        ])?;
+        flat.rect(280., 200., 32., 32., [10, 220, 160, 255])?;
+        let composition = comp(
+            [9, 16, 33, 255],
+            Camera::default(),
+            [
+                Layer::World(&world),
+                Layer::Backdrop(&backdrop),
+                Layer::Flat(&flat),
+            ],
+        );
+        let mut first = None;
+        for _ in 0..6 {
+            let pixels = render_frame(&mut gpu, window, &composition)?;
+            match &first {
+                None => first = Some(pixels),
+                Some(expected) => assert_eq!(
+                    pixels, *expected,
+                    "GPU repeat render must be byte-identical"
+                ),
+            }
+        }
+        #[cfg(feature = "soft")]
+        {
+            let gpu_pixels = first.unwrap();
+            let [w, h] = window.size();
+            let mut cpu = Offscreen::new(w as u32, h as u32)?;
+            cpu.draw_composition(&composition)?;
+            assert_eq!(gpu_pixels.len(), cpu.pixels().len());
+            let alpha_tolerance = if gpu.two_bit_alpha() { 43 } else { 1 };
+            let rgb_tolerance = if gpu.memory_evidence().device_type == 4 && !gpu.two_bit_alpha() {
+                2
+            } else {
+                1
+            };
+            assert_readback_matches(&gpu_pixels, cpu.pixels(), w, rgb_tolerance, alpha_tolerance);
+            #[cfg(feature = "std")]
+            {
+                let mut threaded = Offscreen::with_threads(w as u32, h as u32, 4)?;
+                threaded.draw_composition(&composition)?;
+                assert_eq!(
+                    threaded.pixels(),
+                    cpu.pixels(),
+                    "soft thread count changed the pixels"
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
 #[cfg(feature = "mesh3d")]
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
