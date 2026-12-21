@@ -5,7 +5,7 @@ This benchmark measures two CPU paths into an `Offscreen` target. The batch mode
 ## Run
 
 ```sh
-forge build --locked --release --no-default-features --example offscreen-bench
+cargo build --locked --release --no-default-features --example offscreen-bench
 taskset -c 2 perf stat -e task-clock,cpu_core/instructions/u,cpu_core/cycles/u -- ./target/release/examples/offscreen-bench many 200
 taskset -c 2 perf stat -e task-clock,cpu_core/instructions/u,cpu_core/cycles/u -- ./target/release/examples/offscreen-bench many-direct 200
 ```

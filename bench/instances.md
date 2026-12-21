@@ -14,7 +14,7 @@ same arguments.
 ## Run
 
 ```sh
-forge run --locked --release --features mesh3d --example instances -- --count 1024
+cargo run --locked --release --features mesh3d --example instances -- --count 1024
 ```
 
 Pass `--count` with 1, 4, 16, 48, 256, 1024 or 4096. The default is 256. The optional `--warmup` accepts 0 to 600 frames and defaults to 20. The measured `--frames` accepts 1 to 3600 and defaults to 120. Invalid arguments exit with code 2.
@@ -153,7 +153,7 @@ uses the same `gamescope` defaults as `tools/graphics.sh`:
 ```sh
 (
   set -eu
-  forge build --locked --release --features mesh3d --example instances
+  cargo build --locked --release --features mesh3d --example instances
   mkdir -p target
   runtime=$(mktemp -d /tmp/risco-instances.XXXXXXXX)
   trap 'rm -rf -- "$runtime"' EXIT

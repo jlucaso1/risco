@@ -11,7 +11,7 @@ readme = "README.md"
 repository = "https://github.com/jlucaso1/risco"
 keywords = ["graphics", "wayland", "windows", "vulkan"]
 categories = ["graphics", "rendering"]
-include = ["/src/**", "/examples/**", "/bench/**", "/tools/**", "/README.md", "/LICENSE"]
+include = ["/src/**", "/examples/**", "/bench/**", "/tools/**", "/README.md", "/LICENSE", "/rust-toolchain.toml"]
 
 [features]
 default = ["window"]
@@ -28,6 +28,8 @@ textures = ["image", "window"]
 vector-font = ["textures"]
 vector = []
 mesh3d = []
+soft = []
+soft-present = []
 
 [[example]]
 name = "prism"
@@ -109,6 +111,16 @@ required-features = ["window", "vector-font"]
 [[example]]
 name = "vector"
 required-features = ["vector"]
+
+[[example]]
+name = "soft-bench"
+path = "bench/soft.rs"
+required-features = ["soft", "mesh3d", "std"]
+
+[[example]]
+name = "sunward-soft-bench"
+path = "bench/sunward-soft.rs"
+required-features = ["soft", "mesh3d", "std", "text", "vector", "input"]
 
 [[example]]
 name = "vulkan"

@@ -1,12 +1,12 @@
 # Budget gate
 
-Every pull request is measured against `main` in the same CI job, with the same Forge release and toolchain. A regression past the budget in [tools/budgets.json](../tools/budgets.json) fails the Budgets check. The only ways past a failure are to fix the regression or to update the budget in the same pull request with a written justification of what the cost buys. Silence is not an option.
+Every pull request is measured against `main` in the same CI job, with the same pinned nightly toolchain. A regression past the budget in [tools/budgets.json](../tools/budgets.json) fails the Budgets check. The only ways past a failure are to fix the regression or to update the budget in the same pull request with a written justification of what the cost buys. Silence is not an option.
 
 The gate blocks only on deterministic metrics. Each workload runs twice per side and the script exits with an error if the two runs differ in any value. Wall time, frames per second and resident memory never gate, because a shared runner cannot reproduce them. The manual timing protocols in [offscreen.md](offscreen.md), [scale.md](scale.md) and the README GPU checks still govern investigations. The gate makes sure those investigations happen when the numbers move.
 
 ## Run it locally
 
-Linux only. The script needs Forge, `jq`, `valgrind`, `readelf` and Git.
+Linux only. The script needs Cargo on the pinned nightly, `jq`, `valgrind`, `readelf` and Git.
 
 ```sh
 ./tools/budget-check.sh --base main
@@ -67,7 +67,7 @@ Known limits. Scenes outside the measured decks, such as editor, timeline and Su
 
 ## How CI reports it
 
-The Budgets job runs in parallel with the Forge job. It does not restore the Forge store, and the gate builds with plain Cargo on the pinned toolchain instead of Forge. A restored store unit entering only one side of the pair moved sizes and instruction counts on identical code and failed the gate on a tooling-only change, and Forge backend compiles still diverged between sides on CI runners even with `--no-store`. Fresh plain Cargo compiles on the same runner keep the pair comparable. The report appears in the job summary on the Checks tab and as a workflow artifact. No pull request comment is posted.
+The Budgets job runs in parallel with the CI job. Both sides compile fresh with plain Cargo on the pinned nightly, so the pair stays comparable. Until 2026-12-20 the project built through Forge, and a restored Forge store unit entering only one side of the pair used to move sizes and instruction counts on identical code. Forge backend compiles also diverged between sides on CI runners even with `--no-store`. That history is why the gate compiles fresh on both sides instead of restoring any build cache. The report appears in the job summary on the Checks tab and as a workflow artifact. No pull request comment is posted.
 
 On a push to `main`, the Budget history job appends the merge measurement to `bench/budget-history.jsonl`, regenerates `bench/budget-history.md` and `bench/budget-badge.json`, and commits all three with a `[skip ci]` message. The README badge reads the JSON file. When the drift from the first recorded entry for an architecture passes the `drift` limits in the budget file, the job updates a single bot-owned `Budget drift detected` issue and creates it if needed. When every metric is back within the limits, the job closes that issue with a comment citing the latest history entry. If drift passes the limits again, the job reopens the same issue instead of creating a second one. A rerun with an unchanged drift table adds no comment. Drift never blocks a pull request retroactively. It exists to catch many small accepted increases that add up.
 

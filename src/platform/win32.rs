@@ -412,6 +412,57 @@ impl Signal {
     }
 }
 
+#[cfg(feature = "soft-present")]
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn GetDC(hwnd: Hwnd) -> *mut std::ffi::c_void;
+    fn ReleaseDC(hwnd: Hwnd, dc: *mut std::ffi::c_void) -> i32;
+    fn CreateCompatibleDC(dc: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn DeleteDC(dc: *mut std::ffi::c_void) -> i32;
+    fn CreateDIBSection(
+        dc: *mut std::ffi::c_void,
+        info: *const BitmapInfo,
+        usage: u32,
+        bits: *mut *mut std::ffi::c_void,
+        section: *mut std::ffi::c_void,
+        offset: u32,
+    ) -> *mut std::ffi::c_void;
+    fn SelectObject(dc: *mut std::ffi::c_void, obj: *mut std::ffi::c_void)
+    -> *mut std::ffi::c_void;
+    fn DeleteObject(obj: *mut std::ffi::c_void) -> i32;
+    fn BitBlt(
+        dst: *mut std::ffi::c_void,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        src: *mut std::ffi::c_void,
+        src_x: i32,
+        src_y: i32,
+        rop: u32,
+    ) -> i32;
+    fn GdiFlush() -> i32;
+}
+
+/// BITMAPINFOHEADER plus the one color entry a 32-bit BI_RGB
+/// section needs in its header block.
+#[cfg(feature = "soft-present")]
+#[repr(C)]
+struct BitmapInfo {
+    size: u32,
+    width: i32,
+    height: i32,
+    planes: u16,
+    bit_count: u16,
+    compression: u32,
+    size_image: u32,
+    x_pels_per_meter: i32,
+    y_pels_per_meter: i32,
+    colors_used: u32,
+    colors_important: u32,
+    colors: [u32; 1],
+}
+
 #[link(name = "dwmapi")]
 unsafe extern "system" {
     fn DwmFlush() -> i32;
@@ -917,6 +968,22 @@ pub(super) struct Connection {
     pub hinstance: Hinstance,
     pub hwnd: Hwnd,
     state: Box<State>,
+    /// Cached presentation DIB for the soft route. Handles are
+    /// null until the first present at a size. The mem DC keeps
+    /// the DIB selected between frames, with the original object
+    /// stored for restore at teardown.
+    #[cfg(feature = "soft-present")]
+    dib_dc: std::cell::Cell<*mut std::ffi::c_void>,
+    #[cfg(feature = "soft-present")]
+    dib_bmp: std::cell::Cell<*mut std::ffi::c_void>,
+    #[cfg(feature = "soft-present")]
+    dib_old: std::cell::Cell<*mut std::ffi::c_void>,
+    #[cfg(feature = "soft-present")]
+    dib_bits: std::cell::Cell<*mut std::ffi::c_void>,
+    #[cfg(feature = "soft-present")]
+    dib_width: std::cell::Cell<u32>,
+    #[cfg(feature = "soft-present")]
+    dib_height: std::cell::Cell<u32>,
 }
 
 impl Connection {
@@ -974,6 +1041,18 @@ impl Connection {
         }
         let this = Self {
             hinstance: instance,
+            #[cfg(feature = "soft-present")]
+            dib_dc: std::cell::Cell::new(null_mut()),
+            #[cfg(feature = "soft-present")]
+            dib_bmp: std::cell::Cell::new(null_mut()),
+            #[cfg(feature = "soft-present")]
+            dib_old: std::cell::Cell::new(null_mut()),
+            #[cfg(feature = "soft-present")]
+            dib_bits: std::cell::Cell::new(null_mut()),
+            #[cfg(feature = "soft-present")]
+            dib_width: std::cell::Cell::new(0),
+            #[cfg(feature = "soft-present")]
+            dib_height: std::cell::Cell::new(0),
             hwnd,
             state,
         };
@@ -1719,6 +1798,203 @@ impl Connection {
         Ok(self.pending())
     }
 
+    /// Present one validated straight RGBA8 frame through a
+    /// top-down DIB section blitted to the window. The section
+    /// lives for this call only. Rows copy with the red and blue
+    /// channels swapped into the DIB byte order.
+    #[cfg(feature = "soft-present")]
+    pub fn present_pixels(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
+        self.present_frame(pixels, width, height, false)
+    }
+
+    /// Present one premultiplied RGBA8 frame. Same DIB blit path
+    /// as [`Connection::present_pixels`]; only the copy into the
+    /// section differs, because the input needs no alpha
+    /// conversion.
+    #[cfg(feature = "soft-present")]
+    pub fn present_premultiplied(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
+        self.present_frame(pixels, width, height, true)
+    }
+
+    /// Direct presentation has no Win32 route. The DIB section
+    /// blit owns its bytes for one call, so rendering into it
+    /// would need the section kept as a borrowed surface across
+    /// the blit. Callers fall back to the copied presents.
+    #[cfg(feature = "soft-present")]
+    pub(crate) fn cpu_begin(
+        &self,
+        _width: u32,
+        _height: u32,
+    ) -> DrawResult<Option<super::CpuBufferToken>> {
+        Ok(None)
+    }
+
+    #[cfg(feature = "soft-present")]
+    pub(crate) fn cpu_commit(&self, _token: &super::CpuBufferToken) -> DrawResult {
+        Ok(())
+    }
+
+    #[cfg(feature = "soft-present")]
+    pub(crate) fn cpu_abandon(&self, _token: &super::CpuBufferToken) {}
+
+    #[cfg(feature = "soft-present")]
+    fn present_frame(
+        &self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        premultiplied: bool,
+    ) -> DrawResult {
+        // SAFETY: The window thread owns the HWND. The cached
+        // DIB section is recreated only on a size change, holds
+        // exactly width*height*4 bytes for the validated caller
+        // length, and is released at connection teardown. The
+        // blit reads only the section the call selected. Pixel
+        // conversion matches the Wayland route byte for byte:
+        // premultiplied channels in BGRA byte order. The window
+        // itself is opaque, so translucent pixels blend against
+        // black here instead of against the desktop as they do
+        // under a Wayland compositor.
+        unsafe {
+            // Same stale-frame skip as the Wayland route: a
+            // resize or fullscreen toggle since the caller
+            // rendered changes the pixel size, and presenting
+            // the old extent would blit a partial frame. The
+            // queued redraw presents again at the new size.
+            let [pixel_w, pixel_h] = self.state.pixels.get();
+            if pixel_w != width as i32 || pixel_h != height as i32 {
+                return Ok(());
+            }
+            if self.dib_width.get() != width || self.dib_height.get() != height {
+                self.destroy_dib_unchecked();
+                let dc = GetDC(self.hwnd);
+                if dc.is_null() {
+                    return Err(Error::SurfaceCreation);
+                }
+                let mem_dc = CreateCompatibleDC(dc);
+                if mem_dc.is_null() {
+                    ReleaseDC(self.hwnd, dc);
+                    return Err(Error::SurfaceCreation);
+                }
+                let info = BitmapInfo {
+                    size: 40,
+                    width: width as i32,
+                    height: -(height as i32),
+                    planes: 1,
+                    bit_count: 32,
+                    compression: 0,
+                    size_image: pixels.len() as u32,
+                    x_pels_per_meter: 0,
+                    y_pels_per_meter: 0,
+                    colors_used: 0,
+                    colors_important: 0,
+                    colors: [0],
+                };
+                let mut bits: *mut std::ffi::c_void = null_mut();
+                // DIB_RGB_COLORS.
+                let bmp = CreateDIBSection(mem_dc, &info, 0, &mut bits, null_mut(), 0);
+                if bmp.is_null() || bits.is_null() {
+                    DeleteDC(mem_dc);
+                    ReleaseDC(self.hwnd, dc);
+                    return Err(Error::SurfaceCreation);
+                }
+                let old = SelectObject(mem_dc, bmp);
+                if old.is_null() {
+                    DeleteObject(bmp);
+                    DeleteDC(mem_dc);
+                    ReleaseDC(self.hwnd, dc);
+                    return Err(Error::SurfaceCreation);
+                }
+                self.dib_dc.set(mem_dc);
+                self.dib_bmp.set(bmp);
+                self.dib_old.set(old);
+                self.dib_bits.set(bits);
+                self.dib_width.set(width);
+                self.dib_height.set(height);
+                ReleaseDC(self.hwnd, dc);
+            }
+            // A batched BitBlt from the previous frame may not
+            // have executed yet. Flush before touching the bits
+            // so the earlier presentation cannot land over this
+            // frame's pixels.
+            GdiFlush();
+            let map =
+                core::slice::from_raw_parts_mut(self.dib_bits.get().cast::<u8>(), pixels.len());
+            if premultiplied {
+                super::copy_bgra_from_premultiplied_rgba(map, pixels);
+            } else {
+                for (dst, src) in map
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(pixels.as_chunks::<4>().0)
+                {
+                    if src[3] == 255 {
+                        dst.copy_from_slice(&[src[2], src[1], src[0], 255]);
+                    } else {
+                        let converted = crate::premultiplied_bytes(*src);
+                        dst.copy_from_slice(&[
+                            converted[2],
+                            converted[1],
+                            converted[0],
+                            converted[3],
+                        ]);
+                    }
+                }
+            }
+            let dc = GetDC(self.hwnd);
+            if dc.is_null() {
+                return Err(Error::SurfaceCreation);
+            }
+            // SRCCOPY.
+            let ok = BitBlt(
+                dc,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                self.dib_dc.get(),
+                0,
+                0,
+                0x00CC_0020,
+            );
+            // Complete the blit before returning so the frame
+            // is on screen when the caller proceeds.
+            GdiFlush();
+            ReleaseDC(self.hwnd, dc);
+            if ok == 0 {
+                return Err(Error::SurfaceCreation);
+            }
+            Ok(())
+        }
+    }
+
+    /// Release the cached presentation DIB, restoring the memory
+    /// DC's original object first.
+    ///
+    /// # Safety
+    /// Called only on the window thread while this connection
+    /// owns the handles.
+    #[cfg(feature = "soft-present")]
+    unsafe fn destroy_dib_unchecked(&self) {
+        unsafe {
+            if self.dib_bmp.get().is_null() {
+                return;
+            }
+            if !self.dib_old.get().is_null() {
+                SelectObject(self.dib_dc.get(), self.dib_old.get());
+            }
+            DeleteObject(self.dib_bmp.get());
+            DeleteDC(self.dib_dc.get());
+            self.dib_dc.set(null_mut());
+            self.dib_bmp.set(null_mut());
+            self.dib_old.set(null_mut());
+            self.dib_bits.set(null_mut());
+            self.dib_width.set(0);
+            self.dib_height.set(0);
+        }
+    }
+
     pub fn request_frame(&self) -> DrawResult {
         if !self.state.frame_pending.get() {
             self.state.frame_pending.set(true);
@@ -1733,6 +2009,12 @@ impl Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        #[cfg(feature = "soft-present")]
+        // SAFETY: No present is in flight while the connection
+        // drops on the window thread.
+        unsafe {
+            self.destroy_dib_unchecked()
+        };
         // Take the handle first so destruction happens exactly once,
         // here, after the renderer has dropped in with_window.
         let hwnd = std::mem::replace(&mut self.hwnd, null_mut());

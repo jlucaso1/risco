@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cargo=${CARGO:-forge}
+cargo=${CARGO:-cargo}
 
 # Portability gate for the core drawing modules. The library is
 # checked for both targets with no `std` feature, and a minimal

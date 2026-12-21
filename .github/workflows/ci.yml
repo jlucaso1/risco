@@ -17,17 +17,16 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Forge's backend plugin links against one exact rustc, so both the
-  # Forge release and its toolchain are pinned and part of every store
-  # cache key. The pinned nightly replaces the crate MSRV. Forge
-  # v0.2.3 bundles a backend plugin for nightly-2026-11-13 (see the
-  # rustc_toolchains list in its release manifest) on Linux and
-  # Windows, and every job selects that toolchain through rustup.
-  FORGE_VERSION: v0.2.3
-  FORGE_TOOLCHAIN: nightly-2026-11-13
+  # The pinned nightly replaces the crate MSRV. Every job selects
+  # that toolchain through rustup and builds with plain cargo.
+  # The project built through Forge until 2026-12-20, when its
+  # backend codegen measured far slower than LLVM on AVX2 paths
+  # (see the dated note in the README Test section). No build
+  # cache is restored between runs. The crate is dependency-free,
+  # so a cold cargo build is the honest baseline.
 
 jobs:
-  forge:
+  ci:
     strategy:
       fail-fast: false
       matrix:
@@ -37,63 +36,31 @@ jobs:
       run:
         shell: bash
     env:
-      # Windows support in Forge is experimental and opt-in, on the
-      # native Windows runner as well as when cross-compiling.
-      FORGE_EXPERIMENTAL_WINDOWS: '1'
       RUSTUP_TOOLCHAIN: 'nightly-2026-11-13'
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install Forge
-        uses: ./.github/actions/install-forge
-        with:
-          apt-packages: libwayland-dev libvulkan-dev libfreetype-dev fonts-dejavu-core glslc spirv-tools
+      - name: Install native libraries (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libwayland-dev libvulkan-dev libfreetype-dev fonts-dejavu-core glslc spirv-tools
       - name: Install the pinned nightly toolchain
         run: rustup toolchain install nightly-2026-11-13 --profile minimal --component clippy --component rustfmt
       - name: Add portable check targets (Linux)
         if: runner.os == 'Linux'
         run: rustup target add wasm32-unknown-unknown thumbv7em-none-eabihf
-      # The store is content-addressed and only reusable with the same
-      # Forge release, toolchain, platform and dependency set, so all
-      # of those are in the key; restore-keys fall back to the closest
-      # older store and miss only the units that changed. Every run
-      # restores, but only pushes to main save: store manifests are
-      # unsigned, so a store written by pull-request code must never be
-      # restored by a later run.
-      - name: Restore the Forge store
-        id: forge-store
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/.forge/store
-          key: forge-store-${{ env.FORGE_VERSION }}-${{ env.FORGE_TOOLCHAIN }}-${{ matrix.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'tools/ci.sh', '.github/workflows/ci.yml') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            forge-store-${{ env.FORGE_VERSION }}-${{ env.FORGE_TOOLCHAIN }}-${{ matrix.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'tools/ci.sh', '.github/workflows/ci.yml') }}-
-            forge-store-${{ env.FORGE_VERSION }}-${{ env.FORGE_TOOLCHAIN }}-${{ matrix.os }}-${{ runner.arch }}-
-      - name: Run checks through Forge
-        run: CARGO=forge RISCO_FAST_TESTS=1 ./tools/ci.sh
-      - name: Trim the Forge store
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: forge store gc --max-size 1G
-      - name: Save the Forge store
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@v6
-        with:
-          path: ~/.forge/store
-          key: ${{ steps.forge-store.outputs.cache-primary-key }}
+      - name: Run checks with cargo
+        run: ./tools/ci.sh
 
   # Deterministic budget gate. Runs on Linux only, where Callgrind
   # instruction counts and the native loaders the scale benchmark
   # needs are available. The token stays read-only: this job builds
   # pull request code. Base and candidate are built and measured in
-  # this job, so every verdict is paired on one runner. The gate
-  # step builds with plain Cargo on the pinned toolchain instead of
-  # Forge: a restored store unit entering only one side of the pair
-  # moved sizes and instruction counts on identical code, and Forge
-  # backend compiles still diverged between sides on CI runners
-  # even with --no-store. The report goes to the job summary and an
-  # artifact, not to PR comments.
+  # this job with plain cargo on the pinned nightly, so every
+  # verdict is paired on one runner with fresh compiles on both
+  # sides. The report goes to the job summary and an artifact, not
+  # to PR comments.
   budgets:
     name: Budgets
     runs-on: ubuntu-26.04
@@ -109,10 +76,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Install Forge
-        uses: ./.github/actions/install-forge
-        with:
-          apt-packages: libwayland-dev libvulkan-dev libfreetype-dev fonts-dejavu-core valgrind jq
+      - name: Install native libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libwayland-dev libvulkan-dev libfreetype-dev fonts-dejavu-core valgrind jq
       - name: Install the pinned nightly toolchain
         run: rustup toolchain install nightly-2026-11-13 --profile minimal --component clippy --component rustfmt
       - name: Run deterministic budget gate
@@ -124,11 +89,6 @@ jobs:
           # even when main advances after the event was created
           # and the payload base sha goes stale.
           base=$(git rev-parse HEAD^1)
-          if [[ -x $HOME/.cargo/bin/cargo ]]; then
-            export CARGO=$HOME/.cargo/bin/cargo
-          else
-            export CARGO=cargo
-          fi
           ./tools/budget-check.sh --base "$base"
       - name: Write report to job summary
         if: always()

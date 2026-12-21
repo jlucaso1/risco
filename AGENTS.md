@@ -20,16 +20,16 @@ Risco is a Linux-first Rust drawing library for games and applications. Prioriti
 
 ## Verification
 
-Use Forge from the repository root. For changes to the core or renderers, run the following checks.
+Use Cargo from the repository root. For changes to the core or renderers, run the following checks.
 
 ```sh
-forge fmt --check
-forge clippy --locked --all-targets --no-default-features -- -D warnings
-forge clippy --locked --all-targets -- -D warnings
-forge clippy --locked --all-targets --all-features -- -D warnings
-forge test --locked --release --all-targets --no-default-features
-forge test --locked --release --all-targets
-forge test --locked --release --all-targets --all-features
+cargo fmt --check
+cargo clippy --locked --all-targets --no-default-features -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --release --all-targets --no-default-features
+cargo test --locked --release --all-targets
+cargo test --locked --release --all-targets --all-features
 ```
 
 - For rendering changes, run the [GPU checks](README.md#gpu-checks) through [tools/graphics.sh](tools/graphics.sh). Ordinary tests skip them. After changing GLSL, run [tools/shaders.sh](tools/shaders.sh) and include the matching SPIR-V.

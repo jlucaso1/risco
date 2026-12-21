@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cargo=${CARGO:-forge}
+cargo=${CARGO:-cargo}
 metadata=$("$cargo" metadata --locked --no-deps --format-version 1)
 # cargo metadata resolves the real target directory, so a custom
 # CARGO_TARGET_DIR moves every build output with the build. Both
@@ -15,26 +15,12 @@ without() {
         --args "$@" <<<"$metadata" | tr -d '\r'
 }
 
-# RISCO_FAST_TESTS=1 runs the test binaries through `forge test --fast`
-# (one process per test, in parallel) instead of the libtest harness.
-# --no-fail-fast keeps the whole selection running after a failure, as
-# the harness does across binaries, and no retries are configured, so a
-# flake still fails the job. Doc tests and --no-run compile passes stay
-# on the plain command: --fast does not run doctests, and a compile-only
-# pass has nothing to parallelize.
+# Tests run on plain cargo. The forge --fast runner left with the
+# Forge backend on 2026-12-20 (see the dated note in the README Test
+# section). Keeping an env-gated forge path after the switch would
+# be dead weight in CI, which no longer installs forge.
 test() {
-    if [[ ${RISCO_FAST_TESTS:-} == 1 ]]; then
-        local arg
-        for arg in "$@"; do
-            if [[ $arg == --doc || $arg == --no-run ]]; then
-                "$cargo" test "$@"
-                return
-            fi
-        done
-        "$cargo" test --fast --no-fail-fast --timeout 300 "$@"
-    else
-        "$cargo" test "$@"
-    fi
+    "$cargo" test "$@"
 }
 
 if [[ ${RUNNER_OS:-$(uname -s)} == Windows* || ${OSTYPE:-} == msys* ]]; then

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cargo=${CARGO:-forge}
+cargo=${CARGO:-cargo}
 
 read -r name version edition cpu < <(
     "$cargo" metadata --locked --no-deps --format-version 1 |

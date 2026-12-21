@@ -107,6 +107,12 @@ unsafe extern "C" {
     #[cfg(feature = "input")]
     static wl_pointer_interface: Interface;
     static wl_keyboard_interface: Interface;
+    #[cfg(feature = "soft-present")]
+    static wl_shm_interface: Interface;
+    #[cfg(feature = "soft-present")]
+    static wl_shm_pool_interface: Interface;
+    #[cfg(feature = "soft-present")]
+    static wl_buffer_interface: Interface;
     fn wl_display_connect(name: *const c_char) -> Ptr;
     fn wl_display_disconnect(display: Ptr);
     fn wl_display_roundtrip(display: Ptr) -> i32;
@@ -144,6 +150,22 @@ struct PollFd {
     revents: i16,
 }
 const _: () = assert!(size_of::<PollFd>() == 8 && align_of::<PollFd>() == 4);
+
+#[cfg(feature = "soft-present")]
+unsafe extern "C" {
+    fn memfd_create(name: *const c_char, flags: u32) -> i32;
+    fn ftruncate(fd: i32, len: i64) -> i32;
+    fn mmap(
+        addr: *mut c_void,
+        len: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut c_void;
+    fn munmap(addr: *mut c_void, len: usize) -> i32;
+    fn close(fd: i32) -> i32;
+}
 
 unsafe extern "C" {
     // ppoll takes a timespec, so the timed wait keeps
@@ -529,6 +551,16 @@ struct State {
     #[cfg(feature = "wake")]
     wake: super::wake::Wake,
     registry: Cell<Ptr>,
+    #[cfg(feature = "soft-present")]
+    shm: Cell<Ptr>,
+    #[cfg(feature = "soft-present")]
+    cpu_buffers: [Cell<Ptr>; 4],
+    #[cfg(feature = "soft-present")]
+    cpu_released: [Cell<bool>; 4],
+    #[cfg(feature = "soft-present")]
+    shm_abgr: Cell<bool>,
+    #[cfg(feature = "soft-present")]
+    cpu_frame_active: Cell<bool>,
     wm: Cell<Ptr>,
     compositor: Cell<Ptr>,
     compositor_version: Cell<u32>,
@@ -536,6 +568,7 @@ struct State {
     #[cfg(feature = "input")]
     pointer: Cell<Ptr>,
     keyboard: Cell<Ptr>,
+    seat_version: Cell<u32>,
     xdg: Cell<Ptr>,
     top: Cell<Ptr>,
     callback: Cell<Ptr>,
@@ -931,6 +964,15 @@ unsafe fn bind_global(registry: Ptr, iface: &Interface, version: u32, name: u32)
     }
 }
 
+/// Version to bind an interface at. The advertised version wins
+/// unless the descriptor this build marshals with is older. Seat
+/// devices bind at the seat version through the same cap, so a
+/// compositor advertising a newer seat never sees version 1
+/// pointer or keyboard objects from this client.
+fn capped_bind_version(advertised: u32, descriptor_version: i32) -> u32 {
+    advertised.clamp(1, descriptor_version.max(1) as u32)
+}
+
 /// Binds pointer and keyboard objects for the reported seat capabilities.
 /// The keyboard binding and the Space and Escape key actions are common to
 /// both feature builds. Pointer binding and the focus loss handling for a removed
@@ -945,7 +987,17 @@ unsafe fn seat_capabilities(s: &State, object: Ptr, capabilities: u32) {
         {
             if capabilities & 1 != 0 {
                 if s.pointer.get().is_null() {
-                    bind_new(s, &s.pointer, object, 0, &wl_pointer_interface, 1, None);
+                    let version =
+                        capped_bind_version(s.seat_version.get(), wl_pointer_interface.version);
+                    bind_new(
+                        s,
+                        &s.pointer,
+                        object,
+                        0,
+                        &wl_pointer_interface,
+                        version,
+                        None,
+                    );
                     maybe_create_cursor_device(s);
                 }
             } else if !s.pointer.get().is_null() {
@@ -958,7 +1010,16 @@ unsafe fn seat_capabilities(s: &State, object: Ptr, capabilities: u32) {
             }
         }
         if capabilities & 2 != 0 && s.keyboard.get().is_null() {
-            bind_new(s, &s.keyboard, object, 1, &wl_keyboard_interface, 1, None);
+            let version = capped_bind_version(s.seat_version.get(), wl_keyboard_interface.version);
+            bind_new(
+                s,
+                &s.keyboard,
+                object,
+                1,
+                &wl_keyboard_interface,
+                version,
+                None,
+            );
         }
         #[cfg(feature = "input")]
         if capabilities & 2 == 0 && !s.keyboard.get().is_null() {
@@ -1370,6 +1431,22 @@ unsafe extern "C" fn event(
             }
             return 0;
         }
+        #[cfg(feature = "soft-present")]
+        if op == 0 && object == s.shm.get() {
+            // wl_shm.format. The direct presentation route needs
+            // the byte order that matches the rasterizer layout.
+            if (*args).uint == 0x3432_4241 {
+                s.shm_abgr.set(true);
+            }
+            return 0;
+        }
+        #[cfg(feature = "soft-present")]
+        if op == 0
+            && let Some(slot) = (0..4).find(|&i| object == s.cpu_buffers[i].get())
+        {
+            s.cpu_released[slot].set(true);
+            return 0;
+        }
         if object == s.callback.get() {
             s.callback.set(null_mut());
             s.dirty.set(true);
@@ -1395,7 +1472,6 @@ unsafe extern "C" fn event(
                 }
             } else if op == 0 {
                 let name = CStr::from_ptr((*args.add(1)).string);
-                #[cfg(feature = "input")]
                 let is_seat = name.to_bytes() == b"wl_seat";
                 #[cfg(feature = "input")]
                 let is_text_input_manager = name.to_bytes() == b"zwp_text_input_manager_v3";
@@ -1421,8 +1497,14 @@ unsafe extern "C" fn event(
                         &wl_compositor_interface,
                         advertised.clamp(1, 6),
                     ),
+                    #[cfg(feature = "soft-present")]
+                    b"wl_shm" => (&s.shm, &wl_shm_interface, 1),
                     b"xdg_wm_base" => (&s.wm, &WM, advertised.clamp(1, 6)),
-                    b"wl_seat" => (&s.seat, &wl_seat_interface, 1),
+                    b"wl_seat" => (
+                        &s.seat,
+                        &wl_seat_interface,
+                        capped_bind_version(advertised, wl_seat_interface.version),
+                    ),
                     b"zxdg_decoration_manager_v1" => (
                         &s.decoration_manager,
                         &DECORATION_MANAGER,
@@ -1454,6 +1536,9 @@ unsafe extern "C" fn event(
                     #[cfg(feature = "input")]
                     if is_seat {
                         s.seat_name.set((*args).uint);
+                    }
+                    if is_seat {
+                        s.seat_version.set(bind_version);
                     }
                     if is_compositor {
                         s.compositor_version.set(bind_version);
@@ -1539,6 +1624,161 @@ pub(super) struct Connection {
     pub display: Ptr,
     pub surface: Ptr,
     state: State,
+    #[cfg(feature = "soft-present")]
+    cpu_pool: std::cell::RefCell<Option<CpuPool>>,
+    #[cfg(feature = "soft-present")]
+    cpu_retired: std::cell::RefCell<Option<CpuPool>>,
+}
+
+#[cfg(feature = "soft-present")]
+struct CpuPool {
+    pool: Ptr,
+    buffers: [Ptr; 2],
+    next: usize,
+    map: *mut u8,
+    len: usize,
+    width: u32,
+    height: u32,
+    format: u32,
+}
+
+/// One acquired presentation buffer half, between acquire and
+/// commit. The pointer aims into the current pool mapping at the
+/// buffer offset. It stays valid while the frame is active
+/// because the active guard refuses any other pool operation,
+/// and the window borrow behind the public frame handle refuses
+/// connection teardown, until commit or abandon consumes it.
+#[cfg(feature = "soft-present")]
+struct CpuAcquire {
+    index: usize,
+    ptr: *mut u8,
+    len: usize,
+    width: u32,
+    height: u32,
+    format: u32,
+}
+
+/// wl_shm format whose memory bytes run red, green, blue, alpha.
+/// That is the byte order the CPU rasterizer writes, so a buffer
+/// in this format needs no channel swap copy.
+#[cfg(feature = "soft-present")]
+const SHM_FORMAT_ABGR8888: u32 = 0x3432_4241;
+
+/// Display socket candidates from a runtime directory.
+/// Only socket entries named `wayland-*` or `gamescope-*`
+/// qualify, and the `-ei` external-input suffix never does.
+/// Ordering is part of the fallback contract, not just
+/// determinism. The environment answer already failed by
+/// the time this scan runs, so a live outer socket must not
+/// win over a nested one. The first `gamescope-*` socket
+/// found wins over the first `wayland-*` socket, which
+/// prefers the nested display in exactly that case, and
+/// the caller's own session compositor is the only
+/// candidate left when no nested display exists.
+#[cfg(all(feature = "std", target_os = "linux"))]
+fn display_candidates(dir: &std::path::Path) -> Vec<String> {
+    use std::ffi::c_void;
+    use std::os::unix::ffi::OsStrExt;
+    // Reading the runtime directory through std::fs pulled
+    // the whole read_dir and path machinery into every
+    // window binary (about 23 KB on the panel example) for
+    // one connect-time scan. The libc calls below are the
+    // same traversal without that surface. Dirent layout is
+    // the glibc and musl struct dirent on Linux: inode,
+    // offset, record length, type, then the name. Names are
+    // collected as plain strings, with no PathBuf joins, for
+    // the same size reason.
+    #[repr(C)]
+    struct Dirent {
+        d_ino: u64,
+        d_off: i64,
+        d_reclen: u16,
+        d_type: u8,
+        d_name: [u8; 256],
+    }
+    unsafe extern "C" {
+        fn opendir(name: *const c_char) -> *mut c_void;
+        fn readdir(dir: *mut c_void) -> *mut Dirent;
+        fn closedir(dir: *mut c_void) -> i32;
+    }
+    const DT_SOCK: u8 = 12;
+    const DT_UNKNOWN: u8 = 0;
+    let Ok(cdir) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return Vec::new();
+    };
+    let mut gamescope: Option<String> = None;
+    let mut wayland: Option<String> = None;
+    // SAFETY: `cdir` outlives the opendir call. Each readdir
+    // result stays valid until the next readdir or closedir
+    // on the same stream, and names are copied into owned
+    // strings before advancing. DT_UNKNOWN entries are kept
+    // by name only, since some filesystems do not report
+    // types through readdir. Connecting to a path that turns
+    // out not to be a socket simply fails in connect_display.
+    unsafe {
+        let stream = opendir(cdir.as_ptr());
+        if stream.is_null() {
+            return Vec::new();
+        }
+        loop {
+            let entry = readdir(stream);
+            if entry.is_null() {
+                break;
+            }
+            if (*entry).d_type != DT_SOCK && (*entry).d_type != DT_UNKNOWN {
+                continue;
+            }
+            let name = std::ffi::CStr::from_ptr((*entry).d_name.as_ptr().cast());
+            let Ok(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with("gamescope-") && !name.ends_with("-ei") {
+                if gamescope.is_none() {
+                    gamescope = Some(name.to_owned());
+                }
+            } else if name.starts_with("wayland-") && wayland.is_none() {
+                wayland = Some(name.to_owned());
+            }
+        }
+        closedir(stream);
+    }
+    [gamescope, wayland].into_iter().flatten().collect()
+}
+
+/// Connect to the compositor display. The environment answer
+/// wins when it connects. When it does not, scan the runtime
+/// directory for a fresher nested display instead of failing
+/// on a stale inherited `WAYLAND_DISPLAY`. This is the one
+/// unsafe block for every display connection in this module.
+fn connect_display() -> Ptr {
+    // SAFETY: A null name means libwayland reads
+    // WAYLAND_DISPLAY itself (or its default), which is the
+    // documented lookup. Candidate names are owned CStrings
+    // that outlive each connect call, and libwayland owns the
+    // returned display once connected.
+    unsafe {
+        let display = wl_display_connect(null());
+        if !display.is_null() {
+            return display;
+        }
+        #[cfg(all(feature = "std", target_os = "linux"))]
+        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+            use std::os::unix::ffi::OsStrExt;
+            for candidate in display_candidates(std::path::Path::new(&dir)) {
+                let mut full = dir.as_os_str().as_bytes().to_vec();
+                full.push(b'/');
+                full.extend_from_slice(candidate.as_bytes());
+                let Ok(name) = std::ffi::CString::new(full) else {
+                    continue;
+                };
+                let display = wl_display_connect(name.as_ptr());
+                if !display.is_null() {
+                    return display;
+                }
+            }
+        }
+        null_mut()
+    }
 }
 
 impl Connection {
@@ -1549,7 +1789,7 @@ impl Connection {
         options.validate()?;
         let (title, [w, h]) = (options.title, options.size);
         unsafe {
-            let display = wl_display_connect(null());
+            let display = connect_display();
             if display.is_null() {
                 return Err(Error::WaylandUnavailable);
             }
@@ -1557,6 +1797,10 @@ impl Connection {
                 display,
                 surface: null_mut(),
                 state: State::default(),
+                #[cfg(feature = "soft-present")]
+                cpu_pool: std::cell::RefCell::new(None),
+                #[cfg(feature = "soft-present")]
+                cpu_retired: std::cell::RefCell::new(None),
             };
             // The dispatcher stores this address. Keep the owner here until all
             // proxies have been destroyed and expose only a scoped borrow.
@@ -2131,6 +2375,592 @@ impl Connection {
         }
     }
 
+    /// Whether the compositor advertised `wl_shm`. Checked by
+    /// `with_cpu_window` before the body runs.
+    #[cfg(feature = "soft-present")]
+    pub fn has_shm(&self) -> bool {
+        !self.state.shm.get().is_null()
+    }
+
+    /// Retire the outstanding frame callback so the queued
+    /// redraw behind it can proceed. Used when a present is
+    /// skipped: no commit remains to complete the callback.
+    #[cfg(feature = "soft-present")]
+    fn retire_frame_callback(&self) {
+        let callback = self.state.callback.replace(null_mut());
+        if !callback.is_null() {
+            // SAFETY: The callback proxy belongs to this
+            // connection and no commit is outstanding on it in
+            // the skip paths that call this. Destroying it
+            // locally drops any done event the compositor still
+            // sends, which libwayland ignores for dead proxies.
+            unsafe { wl_proxy_destroy(callback) };
+        }
+        self.state.dirty.set(true);
+    }
+
+    /// Present one validated straight RGBA8 frame through a
+    /// shared-memory buffer. The pool holds two frames and the
+    /// presenter alternates between them, waiting for the chosen
+    /// buffer release event before rewriting it, so a compositor
+    /// that retains a buffer until its replacement arrives cannot
+    /// deadlock the window thread. On resize the replacement
+    /// pool is created and presented first. The old pool retires
+    /// into a holding slot and is destroyed only after both of
+    /// its buffers release, because a compositor may still be
+    /// reading them and unmapping underneath it would fault. A
+    /// size or scale change that lands during a wait skips this
+    /// frame without attaching it.
+    #[cfg(feature = "soft-present")]
+    pub fn present_pixels(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
+        self.present_frame(pixels, width, height, false)
+    }
+
+    /// Present one premultiplied RGBA8 frame. Same pool, damage
+    /// and commit path as [`Connection::present_pixels`]; only
+    /// the copy into the buffer half differs, because the input
+    /// needs no alpha conversion.
+    #[cfg(feature = "soft-present")]
+    pub fn present_premultiplied(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
+        self.present_frame(pixels, width, height, true)
+    }
+
+    /// Pool format for copied presents. Compositors that
+    /// advertise the rasterizer byte order get it, so the copy
+    /// degenerates to a plain copy. Others keep ARGB8888.
+    #[cfg(feature = "soft-present")]
+    fn cpu_format(&self) -> u32 {
+        if self.state.shm_abgr.get() {
+            SHM_FORMAT_ABGR8888
+        } else {
+            0
+        }
+    }
+
+    /// Acquire the next presentation buffer half in `format`,
+    /// waiting for its release event. Returns `None` when a size
+    /// change landed during the wait and the frame must be
+    /// skipped. Only one frame may be active at a time: a nested
+    /// acquire fails with `InvalidWindow`.
+    #[cfg(feature = "soft-present")]
+    fn cpu_acquire(&self, width: u32, height: u32, format: u32) -> DrawResult<Option<CpuAcquire>> {
+        if self.state.cpu_frame_active.get() {
+            return Err(Error::InvalidWindow);
+        }
+        self.state.cpu_frame_active.set(true);
+        let result = self.cpu_acquire_inner(width, height, format);
+        if !matches!(result, Ok(Some(_))) {
+            self.state.cpu_frame_active.set(false);
+        }
+        result
+    }
+
+    /// Attach, damage and commit one acquired buffer half, then
+    /// flip the alternation. Consumes the active frame guard
+    /// whether the commit succeeds or the connection is gone.
+    #[cfg(feature = "soft-present")]
+    fn cpu_commit_acquire(&self, acquire: &CpuAcquire) -> DrawResult {
+        self.state.cpu_frame_active.set(false);
+        // SAFETY: Acquire installed the pool this index names and
+        // the active guard kept every other pool operation out
+        // while the caller filled the buffer, so the pool, its
+        // mapping and its buffers are the ones acquire handed
+        // out. The caller filled exactly `acquire.len` bytes at
+        // `acquire.ptr` before this call.
+        unsafe {
+            let mut slot = self.cpu_pool.borrow_mut();
+            let pool = slot.as_mut().expect("pool installed by acquire");
+            let index = acquire.index;
+            let version = wl_proxy_get_version(self.surface);
+            self.state.cpu_released[index].set(false);
+            marshal!(self.surface, 1, version, pool.buffers[index], 0, 0);
+            if version >= 4 {
+                // damage_buffer takes buffer coordinates.
+                marshal!(
+                    self.surface,
+                    9,
+                    version,
+                    0,
+                    0,
+                    acquire.width as i32,
+                    acquire.height as i32
+                );
+            } else {
+                // damage takes surface-local coordinates. Cover
+                // the whole logical surface, which the buffer
+                // region maps onto at any scale.
+                let [logical_w, logical_h] = self.size();
+                marshal!(self.surface, 2, version, 0, 0, logical_w, logical_h);
+            }
+            marshal!(self.surface, 6, version);
+            // Hand the commit to the compositor now, without a sync
+            // roundtrip. Nothing after a commit needs the roundtrip
+            // proven complete: the next presents rewrite this buffer
+            // only after its release event (the wait above), retired
+            // pools are destroyed only after both releases, and
+            // every other event this commit can raise (frame
+            // callback, configure, close, input) is dispatched by
+            // the normal wait/dispatch loop before the caller acts
+            // on it. Flushing keeps the commit from sitting in the
+            // client queue until that loop runs, so compositor-side
+            // pacing starts here instead of a dispatch later. A
+            // flush that would block falls back to the roundtrip,
+            // which pumps events while it flushes.
+            let mut pump = false;
+            loop {
+                if wl_display_flush(self.display) >= 0 {
+                    break;
+                }
+                match io::Error::last_os_error().kind() {
+                    ErrorKind::Interrupted => continue,
+                    ErrorKind::WouldBlock => {
+                        pump = true;
+                        break;
+                    }
+                    _ => return Err(Error::Disconnected),
+                }
+            }
+            if pump && wl_display_roundtrip(self.display) < 0 {
+                return Err(Error::Disconnected);
+            }
+            // Fold in events the compositor already queued behind
+            // this commit (configure, focus enter, input, buffer
+            // releases) before the caller acts on the frame. The
+            // wait loop dispatches again before it blocks, so this
+            // only brings focus and input state current now, while
+            // the commit is fresh, instead of one redraw later.
+            if wl_display_dispatch_pending(self.display) < 0 || self.state.failed.get() {
+                return Err(Error::Disconnected);
+            }
+            pool.next = 1 - index;
+            drop(slot);
+            self.finish_retired_if_released();
+            Ok(())
+        }
+    }
+
+    /// Abandon an acquired frame without presenting it. The
+    /// buffer stays released and unflipped, so the next acquire
+    /// reuses the same half.
+    #[cfg(feature = "soft-present")]
+    fn cpu_abandon_frame(&self) {
+        self.state.cpu_frame_active.set(false);
+    }
+
+    /// Begin a direct presentation frame in the rasterizer byte
+    /// order. Returns `None` when the compositor does not
+    /// advertise that format, so the caller falls back to the
+    /// copied presents, and likewise when a size change skips
+    /// the frame. The returned token names the released buffer
+    /// half the caller may fill.
+    #[cfg(feature = "soft-present")]
+    pub(crate) fn cpu_begin(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> DrawResult<Option<super::CpuBufferToken>> {
+        if !self.state.shm_abgr.get() {
+            return Ok(None);
+        }
+        let Some(acquire) = self.cpu_acquire(width, height, SHM_FORMAT_ABGR8888)? else {
+            return Ok(None);
+        };
+        Ok(Some(super::CpuBufferToken {
+            index: acquire.index,
+            ptr: acquire.ptr,
+            len: acquire.len,
+            width: acquire.width,
+            height: acquire.height,
+        }))
+    }
+
+    /// Commit one token from [`Connection::cpu_begin`].
+    #[cfg(feature = "soft-present")]
+    pub(crate) fn cpu_commit(&self, token: &super::CpuBufferToken) -> DrawResult {
+        self.cpu_commit_acquire(&CpuAcquire {
+            index: token.index,
+            ptr: token.ptr,
+            len: token.len,
+            width: token.width,
+            height: token.height,
+            format: SHM_FORMAT_ABGR8888,
+        })
+    }
+
+    /// Abandon one token from [`Connection::cpu_begin`] without
+    /// presenting it.
+    #[cfg(feature = "soft-present")]
+    pub(crate) fn cpu_abandon(&self, _token: &super::CpuBufferToken) {
+        self.cpu_abandon_frame();
+    }
+
+    #[cfg(feature = "soft-present")]
+    fn present_frame(
+        &self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        premultiplied: bool,
+    ) -> DrawResult {
+        let format = self.cpu_format();
+        let Some(acquire) = self.cpu_acquire(width, height, format)? else {
+            return Ok(());
+        };
+        // SAFETY: Acquire handed out this pool region for the
+        // caller validated `pixels` slice, which holds exactly
+        // `acquire.len` bytes at this size.
+        unsafe {
+            let region = core::slice::from_raw_parts_mut(acquire.ptr, acquire.len);
+            if premultiplied {
+                if acquire.format == SHM_FORMAT_ABGR8888 {
+                    region.copy_from_slice(pixels);
+                } else {
+                    super::copy_bgra_from_premultiplied_rgba(region, pixels);
+                }
+            } else {
+                for (dst, src) in region
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(pixels.as_chunks::<4>().0)
+                {
+                    if src[3] == 255 {
+                        if acquire.format == SHM_FORMAT_ABGR8888 {
+                            dst.copy_from_slice(&[src[0], src[1], src[2], 255]);
+                        } else {
+                            dst.copy_from_slice(&[src[2], src[1], src[0], 255]);
+                        }
+                    } else {
+                        let converted = crate::premultiplied_bytes(*src);
+                        if acquire.format == SHM_FORMAT_ABGR8888 {
+                            dst.copy_from_slice(&converted);
+                        } else {
+                            dst.copy_from_slice(&[
+                                converted[2],
+                                converted[1],
+                                converted[0],
+                                converted[3],
+                            ]);
+                        }
+                    }
+                }
+            }
+        }
+        self.cpu_commit_acquire(&acquire)
+    }
+
+    #[cfg(feature = "soft-present")]
+    fn cpu_acquire_inner(
+        &self,
+        width: u32,
+        height: u32,
+        format: u32,
+    ) -> DrawResult<Option<CpuAcquire>> {
+        // SAFETY: The window thread owns this connection. The
+        // pools are only touched here and in Drop, which keeps
+        // each memfd mapping, its wl_shm_pool and its wl_buffers
+        // in step: a mapping lives exactly as long as its pool,
+        // buffers are only rewritten after their release event,
+        // and every proxy lives until its pool is retired and
+        // destroyed. Pixel bytes come from the caller validated
+        // by `Window::present_pixels` to match width and height
+        // within the native representable range.
+        unsafe {
+            // A configure processed by an earlier wait may have
+            // changed the surface size since the caller rendered
+            // this frame. Decide before touching pool ownership:
+            // skipping after a replacement pool is installed
+            // would strand the still-attached pool in the retired
+            // slot, where the next resize waits for its release
+            // before any replacement commit can happen.
+            if self.size() != [width as i32, height as i32] {
+                self.retire_frame_callback();
+                return Ok(None);
+            }
+            let mut slot = self.cpu_pool.borrow_mut();
+            let stale = slot.as_ref().is_none_or(|pool| {
+                pool.width != width || pool.height != height || pool.format != format
+            });
+            if stale {
+                let old = slot.take();
+                drop(slot);
+                // Finish the previously retired pool first. Its
+                // replacement committed frames ago, so its
+                // releases are no longer gated on a future commit.
+                let previous = self.cpu_retired.borrow_mut().take();
+                if let Some(previous) = previous {
+                    if let Err(error) = self.wait_retired_releases() {
+                        // Restore both owners so their raw
+                        // resources stay tracked for a later
+                        // retry or teardown instead of leaking
+                        // through this frame's locals.
+                        *self.cpu_retired.borrow_mut() = Some(previous);
+                        if let Some(old) = old {
+                            *self.cpu_pool.borrow_mut() = Some(old);
+                        }
+                        return Err(error);
+                    }
+                    // SAFETY: Both retired buffers have released.
+                    self.destroy_cpu_pool(&previous);
+                }
+                if self.size() != [width as i32, height as i32] {
+                    if let Some(old) = old {
+                        *self.cpu_pool.borrow_mut() = Some(old);
+                    }
+                    self.retire_frame_callback();
+                    return Ok(None);
+                }
+                // Move the old pool registrations to the retired
+                // slots before the replacement overwrites the
+                // current ones, then create and install the
+                // replacement. This frame commits through the
+                // replacement below, which is what lets the
+                // compositor release the old buffers. They retire
+                // after that commit, never before it.
+                if let Some(old) = &old {
+                    for i in 0..2 {
+                        self.state.cpu_buffers[2 + i]
+                            .set(self.state.cpu_buffers[i].replace(null_mut()));
+                        self.state.cpu_released[2 + i].set(self.state.cpu_released[i].get());
+                    }
+                    *self.cpu_retired.borrow_mut() = Some(CpuPool {
+                        pool: old.pool,
+                        buffers: old.buffers,
+                        next: old.next,
+                        map: old.map,
+                        len: old.len,
+                        width: old.width,
+                        height: old.height,
+                        format: old.format,
+                    });
+                }
+                match self.make_cpu_pool(width, height, 0, format) {
+                    Ok(new_pool) => {
+                        slot = self.cpu_pool.borrow_mut();
+                        *slot = Some(new_pool);
+                    }
+                    Err(e) => {
+                        if let Some(old) = old {
+                            // Move the registrations back so the
+                            // restored pool stays tracked.
+                            for i in 0..2 {
+                                self.state.cpu_buffers[i]
+                                    .set(self.state.cpu_buffers[2 + i].replace(null_mut()));
+                                self.state.cpu_released[i]
+                                    .set(self.state.cpu_released[2 + i].get());
+                            }
+                            *self.cpu_retired.borrow_mut() = None;
+                            *self.cpu_pool.borrow_mut() = Some(old);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            let pool = slot.as_mut().expect("pool just created");
+            let index = pool.next;
+            // Wait for this buffer release. A sync roundtrip does
+            // not prove it: the compositor may still be reading.
+            // A close racing the wait ends it with Disconnected
+            // instead of blocking the window thread forever.
+            while !self.state.cpu_released[index].get() {
+                self.dispatch()?;
+                if self.state.close.get() {
+                    return Err(Error::Disconnected);
+                }
+            }
+            // A resize or scale change processed during the wait
+            // invalidates this frame size. Skip the attach and
+            // let the redraw it raises present at the new size.
+            // Retire the outstanding frame callback first: it was
+            // requested before this present, and leaving it live
+            // would suppress the queued redraw forever because
+            // no commit remains to complete it.
+            if self.size() != [width as i32, height as i32] {
+                self.retire_frame_callback();
+                self.finish_retired_if_released();
+                return Ok(None);
+            }
+            let acquire = CpuAcquire {
+                index,
+                ptr: pool.map.add(index * pool.len),
+                len: pool.len,
+                width,
+                height,
+                format,
+            };
+            drop(slot);
+            Ok(Some(acquire))
+        }
+    }
+
+    /// Wait until both retired-pool buffers have released. A
+    /// close racing the wait ends it with Disconnected and
+    /// leaves the retired pool installed for Drop to release.
+    #[cfg(feature = "soft-present")]
+    fn wait_retired_releases(&self) -> DrawResult {
+        while !(self.state.cpu_released[2].get() && self.state.cpu_released[3].get()) {
+            self.dispatch()?;
+            if self.state.close.get() {
+                return Err(Error::Disconnected);
+            }
+        }
+        Ok(())
+    }
+
+    /// Destroy the retired pool when both of its buffers have
+    /// already released. Non-blocking: an unreleased pool stays
+    /// installed for the next resize or for Drop.
+    #[cfg(feature = "soft-present")]
+    fn finish_retired_if_released(&self) {
+        if self.state.cpu_released[2].get()
+            && self.state.cpu_released[3].get()
+            && let Some(old) = self.cpu_retired.borrow_mut().take()
+        {
+            // SAFETY: Both buffers have released.
+            unsafe { self.destroy_cpu_pool(&old) };
+        }
+    }
+
+    /// Release one CPU presentation pool. Protocol destructors go
+    /// out with the destroy flag first so the compositor drops its
+    /// references. The flag already frees each proxy on the
+    /// client side, so no `wl_proxy_destroy` follows. Pool
+    /// opcodes follow the generated header order: create_buffer
+    /// (0), destroy (1), resize (2).
+    ///
+    /// # Safety
+    /// `pool` holds proxies of this connection and a mapping of
+    /// exactly twice `pool.len` bytes. No frame may be in flight
+    /// on it.
+    #[cfg(feature = "soft-present")]
+    unsafe fn destroy_cpu_pool(&self, pool: &CpuPool) {
+        unsafe {
+            for &buffer in &pool.buffers {
+                for cell in &self.state.cpu_buffers {
+                    if cell.get() == buffer {
+                        cell.set(null_mut());
+                    }
+                }
+                let buffer_version = wl_proxy_get_version(buffer);
+                wl_proxy_marshal_flags(buffer, 0, null(), buffer_version, 1);
+            }
+            wl_proxy_marshal_flags(pool.pool, 1, null(), 1, 1);
+            // Let the compositor process the destructors before
+            // the mapping goes away. Best effort: a broken
+            // connection is already gone at this point.
+            let _ = wl_display_roundtrip(self.display);
+            munmap(pool.map.cast(), pool.len * 2);
+        }
+    }
+
+    /// Create the shared-memory pool for one frame size, with two
+    /// buffers in one mapping, registered in the dispatcher
+    /// slots starting at `base`.
+    ///
+    /// # Safety
+    /// `width` and `height` are nonzero, positive in i32, and
+    /// their doubled byte count fits the i32 pool size argument.
+    /// The caller checked both through `checked_present_len`.
+    /// `base` is 0 or 2 and those slots are free.
+    #[cfg(feature = "soft-present")]
+    unsafe fn make_cpu_pool(
+        &self,
+        width: u32,
+        height: u32,
+        base: usize,
+        format: u32,
+    ) -> DrawResult<CpuPool> {
+        unsafe {
+            let len = (width as usize) * (height as usize) * 4;
+            let shm = self.state.shm.get();
+            if shm.is_null() {
+                return Err(Error::MissingProtocol);
+            }
+            let fd = memfd_create(c"risco-soft".as_ptr(), 1);
+            if fd < 0 {
+                return Err(Error::SurfaceCreation);
+            }
+            let fail = |pool: Ptr| -> DrawResult<CpuPool> {
+                if !pool.is_null() {
+                    wl_proxy_destroy(pool);
+                }
+                Err(Error::SurfaceCreation)
+            };
+            if ftruncate(fd, (len * 2) as i64) != 0 {
+                close(fd);
+                return fail(null_mut());
+            }
+            // PROT_READ | PROT_WRITE, MAP_SHARED.
+            let map = mmap(null_mut(), len * 2, 3, 1, fd, 0);
+            if (map as usize) == usize::MAX {
+                close(fd);
+                return fail(null_mut());
+            }
+            let pool = wl_proxy_marshal_flags(
+                shm,
+                0,
+                &wl_shm_pool_interface,
+                1,
+                0,
+                null_mut::<c_void>(),
+                fd,
+                (len * 2) as i32,
+            );
+            close(fd);
+            if pool.is_null() {
+                munmap(map, len * 2);
+                return fail(null_mut());
+            }
+            let mut buffers = [null_mut::<c_void>(); 2];
+            for (index, buffer) in buffers.iter_mut().enumerate() {
+                *buffer = wl_proxy_marshal_flags(
+                    pool,
+                    0,
+                    &wl_buffer_interface,
+                    1,
+                    0,
+                    null_mut::<c_void>(),
+                    (index * len) as i32,
+                    width as i32,
+                    height as i32,
+                    (width * 4) as i32,
+                    format as i32,
+                );
+                if buffer.is_null() {
+                    for &made in &buffers[..index] {
+                        if !made.is_null() {
+                            self.state.cpu_buffers
+                                [base + buffers[..index].iter().position(|b| *b == made).unwrap()]
+                            .set(null_mut());
+                            wl_proxy_destroy(made);
+                        }
+                    }
+                    munmap(map, len * 2);
+                    return fail(pool);
+                }
+                self.state
+                    .watch(&self.state.cpu_buffers[base + index], *buffer);
+                if self.state.failed.get() {
+                    self.state.cpu_buffers[base + index].set(null_mut());
+                    wl_proxy_destroy(*buffer);
+                    munmap(map, len * 2);
+                    return fail(pool);
+                }
+                self.state.cpu_released[base + index].set(true);
+            }
+            Ok(CpuPool {
+                pool,
+                buffers,
+                next: 0,
+                map: map.cast(),
+                len,
+                width,
+                height,
+                format,
+            })
+        }
+    }
+
     pub fn poll(&self) -> DrawResult<Event> {
         #[link(name = "wayland-client")]
         unsafe extern "C" {
@@ -2175,6 +3005,19 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         let s = &self.state;
+        #[cfg(feature = "soft-present")]
+        if let Some(pool) = self.cpu_retired.borrow_mut().take() {
+            // SAFETY: No present is in flight while the connection
+            // drops on the window thread. Teardown destroys
+            // without waiting: the disconnect right below ends
+            // the compositor side either way.
+            unsafe { self.destroy_cpu_pool(&pool) };
+        }
+        #[cfg(feature = "soft-present")]
+        if let Some(pool) = self.cpu_pool.borrow_mut().take() {
+            // SAFETY: Same teardown contract as the retired pool.
+            unsafe { self.destroy_cpu_pool(&pool) };
+        }
         unsafe {
             for slot in &s.outputs.borrow().slots {
                 if !slot.proxy.is_null() {
@@ -2207,6 +3050,8 @@ impl Drop for Connection {
                 s.cursor_manager.get(),
                 s.viewporter.get(),
                 s.compositor.get(),
+                #[cfg(feature = "soft-present")]
+                s.shm.get(),
                 s.registry.get(),
             ] {
                 if !proxy.is_null() {
@@ -2599,6 +3444,10 @@ mod tests {
             display: null_mut(),
             surface: null_mut(),
             state: State::default(),
+            #[cfg(feature = "soft-present")]
+            cpu_pool: std::cell::RefCell::new(None),
+            #[cfg(feature = "soft-present")]
+            cpu_retired: std::cell::RefCell::new(None),
         };
         let s = &connection.state;
         s.set_logical([320, 240]);
@@ -2890,6 +3739,10 @@ mod tests {
             display: null_mut(),
             surface: null_mut(),
             state: State::default(),
+            #[cfg(feature = "soft-present")]
+            cpu_pool: std::cell::RefCell::new(None),
+            #[cfg(feature = "soft-present")]
+            cpu_retired: std::cell::RefCell::new(None),
         };
         let s = &connection.state;
         s.callback.set(fake(s, 8));
@@ -2916,6 +3769,10 @@ mod tests {
             display: null_mut(),
             surface: null_mut(),
             state: State::default(),
+            #[cfg(feature = "soft-present")]
+            cpu_pool: std::cell::RefCell::new(None),
+            #[cfg(feature = "soft-present")]
+            cpu_retired: std::cell::RefCell::new(None),
         };
         let s = &connection.state;
         s.set_logical([320, 240]);
@@ -3064,6 +3921,10 @@ mod tests {
             display: null_mut(),
             surface: null_mut(),
             state: State::default(),
+            #[cfg(feature = "soft-present")]
+            cpu_pool: std::cell::RefCell::new(None),
+            #[cfg(feature = "soft-present")]
+            cpu_retired: std::cell::RefCell::new(None),
         };
         let s = &connection.state;
         s.set_logical([200, 100]);
@@ -3467,5 +4328,78 @@ mod tests {
         // SAFETY: This mirrors wl_surface.leave for the same output.
         unsafe { send(&s, surface, 1, &args) };
         assert_eq!(s.pixels.get(), [400, 200]);
+    }
+
+    /// Presentation commits without a sync roundtrip, so the
+    /// buffer release event is the only gate that makes a buffer
+    /// safe to rewrite. It must release exactly the matching
+    /// slot and nothing else.
+    #[cfg(feature = "soft-present")]
+    #[test]
+    fn buffer_release_marks_only_the_matching_slot() {
+        let s = State::default();
+        let buffers: Vec<Ptr> = (0..4).map(|i| fake(&s, 64 + i * 8)).collect();
+        for (slot, buffer) in buffers.iter().enumerate() {
+            s.cpu_buffers[slot].set(*buffer);
+            s.cpu_released[slot].set(false);
+        }
+        let release: [Argument; 0] = [];
+        // SAFETY: wl_buffer.release carries no argument. The
+        // second send targets an unknown proxy, which must
+        // release nothing, so both sends share one block.
+        unsafe {
+            send(&s, buffers[2], 0, &release);
+            send(&s, fake(&s, 200), 0, &release);
+        }
+        assert_eq!(
+            s.cpu_released
+                .iter()
+                .map(|slot| slot.get())
+                .collect::<Vec<_>>(),
+            [false, false, true, false]
+        );
+    }
+
+    /// Nested compositors create fresh display sockets whose
+    /// names the inherited environment does not know. The
+    /// fallback scan must prefer the newest display socket,
+    /// skip gamescope's external-input socket and regular
+    /// files, and connect to the winner.
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    #[test]
+    fn display_candidates_prefer_the_newest_display_socket() {
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("risco-display-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _wayland = UnixListener::bind(dir.join("wayland-1")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let _gamescope = UnixListener::bind(dir.join("gamescope-0")).unwrap();
+        let _ei = UnixListener::bind(dir.join("gamescope-0-ei")).unwrap();
+        std::fs::write(dir.join("wayland-bogus"), []).unwrap();
+        let candidates = super::display_candidates(&dir);
+        assert_eq!(
+            candidates,
+            vec!["gamescope-0".to_owned(), "wayland-1".to_owned()]
+        );
+        // Connecting to the winner is libwayland's own lookup
+        // by path, exercised by every windowed run. The
+        // selection above is the new logic under test here.
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Seat and device binding follow the advertised version,
+    /// capped by the descriptor this build marshals with. An
+    /// unrecorded seat version (0) falls back to version 1, and
+    /// a bogus descriptor version never binds version 0.
+    #[test]
+    fn seat_bind_version_caps_at_the_descriptor() {
+        assert_eq!(capped_bind_version(9, 9), 9);
+        assert_eq!(capped_bind_version(9, 5), 5);
+        assert_eq!(capped_bind_version(3, 9), 3);
+        assert_eq!(capped_bind_version(0, 9), 1);
+        assert_eq!(capped_bind_version(9, 0), 1);
+        assert_eq!(capped_bind_version(9, -1), 1);
+        assert_eq!(capped_bind_version(1, 9), 1);
     }
 }

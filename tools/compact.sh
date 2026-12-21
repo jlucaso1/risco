@@ -12,10 +12,10 @@ mkdir -p "$out"
 stage=$(mktemp -d "$out/.compact.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 
-forge metadata --locked --no-deps --format-version 1 |
+cargo metadata --locked --no-deps --format-version 1 |
     jq -er -L tools 'include "features"; .packages[] | examples | @tsv' |
 while IFS=$'\t' read -r example features; do
-    forge +nightly-2026-11-13 rustc --locked --release --no-llvm-fallback \
+    cargo +nightly-2026-11-13 rustc --locked --release \
         --target "$target" --no-default-features --features "$features" --example "$example" \
         -Zbuild-std=std,panic_unwind,panic_abort \
         -Zbuild-std-features=backtrace,panic-unwind,backtrace-trace-only \

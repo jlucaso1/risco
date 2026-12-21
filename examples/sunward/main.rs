@@ -5,40 +5,176 @@ mod session;
 mod sim;
 mod ui;
 
-use risco::{DrawResult, Event, INPUT_QUEUE_CAPACITY, InputEvent, with_window};
-use session::{LAYERS, Painter, Session};
+use risco::{
+    Composition, DrawResult, Event, INPUT_QUEUE_CAPACITY, InputEvent, Window, with_window,
+};
+#[cfg(all(feature = "soft", feature = "soft-present"))]
+use risco::{Offscreen, SoftState, SurfaceMut, with_cpu_window};
+use session::{LAYERS, Painter, Session, VisualKey};
 use sim::Phase;
 use std::time::Instant;
 
-fn run() -> DrawResult<()> {
-    with_window::<LAYERS, _>(c"Sunward | Risco", [1152, 720], |window, renderer| {
-        let mut session = Session::new();
-        let mut painter = Painter::new()?;
-        let mut events = [InputEvent::Reset; INPUT_QUEUE_CAPACITY];
-        let mut last = Instant::now();
-        while let Event::Redraw { size, .. } = window.wait()? {
-            let size = size.map(|d| d as f32);
-            let now = Instant::now();
-            let dt = now.duration_since(last).as_secs_f64();
-            last = now;
-            let was_playing = session.game.phase == Phase::Playing;
-            for &event in window.drain_input(&mut events) {
-                session.input(event, size);
-            }
-            if was_playing {
-                session.advance(dt);
-            }
+/// Shared play loop for both presentation routes. The presenter
+/// is generic so each route monomorphizes its own copy and the
+/// scene and input code exists once.
+fn play<P>(window: &mut Window<'_>, mut present: P) -> DrawResult<()>
+where
+    P: FnMut(&mut Window<'_>, &Composition<'_, LAYERS>, [f32; 2]) -> DrawResult<()>,
+{
+    let mut session = Session::new();
+    let mut painter = Painter::new()?;
+    let mut events = [InputEvent::Reset; INPUT_QUEUE_CAPACITY];
+    let mut last = Instant::now();
+    let mut presented: Option<VisualKey> = None;
+    while let Event::Redraw { size, .. } = window.wait()? {
+        let size = size.map(|d| d as f32);
+        let now = Instant::now();
+        let dt = now.duration_since(last).as_secs_f64();
+        last = now;
+        let was_playing = session.game.phase == Phase::Playing;
+        for &event in window.drain_input(&mut events) {
+            session.input(event, size);
+        }
+        if was_playing {
+            session.advance(dt);
+        }
+        // Pointer motion wakes the loop on every batch, paused or
+        // not. Present only when the capture differs from the frame
+        // on screen, or while playing, where the simulation moves
+        // on its own and the frame callback paces the loop. A
+        // skipped redraw requests nothing, so the next wait blocks
+        // until input, a resize or another wake.
+        let key = session.visual_key(size);
+        let playing = session.game.phase == Phase::Playing;
+        if playing || presented.as_ref() != Some(&key) {
             let frame = painter.render(&session, size)?;
-            if session.game.phase == Phase::Playing {
+            if playing {
                 window.request_frame()?;
             }
-            renderer.present(&frame)?;
+            present(window, &frame, size)?;
+            presented = Some(key);
         }
-        Ok(())
+    }
+    Ok(())
+}
+
+fn run() -> DrawResult<()> {
+    with_window::<LAYERS, _>(c"Sunward | Risco", [1152, 720], |window, renderer| {
+        play(window, |_window, frame, _size| renderer.present(frame))
+    })
+}
+
+/// CPU presentation route. No Vulkan device is created. When
+/// the window system advertises a presentation buffer in the
+/// rasterizer byte order, each frame renders straight into that
+/// buffer through a borrowed surface over one kept drawing
+/// state, and presents it with no copy at all. Otherwise the
+/// fallback renders into an `Offscreen` and presents its stored
+/// premultiplied pixels through the copied route. Both routes
+/// split draws over row strips on the available cores (at most
+/// sixteen), and the output bytes are the same either way.
+/// Stats print every 300 frames so a terminal run reports fps
+/// and a frame hash.
+#[cfg(all(feature = "soft", feature = "soft-present"))]
+fn run_soft() -> DrawResult<()> {
+    with_cpu_window(c"Sunward | Risco (soft)", [1152, 720], |window| {
+        // Split soft draws over row strips on every available
+        // core, capped at sixteen. Past the physical cores the
+        // extra strips still measured faster on this scene
+        // (dynamic chunks settle dense bands on whoever frees
+        // up first), while the full logical count measured
+        // slower, so sixteen is the measured-balanced cap. The
+        // output bytes are the same as the single-thread path.
+        #[cfg(feature = "std")]
+        let threads = std::thread::available_parallelism().map_or(1, |count| count.get().min(16));
+        let mut state = SoftState::new();
+        #[cfg(feature = "std")]
+        state.set_threads(threads);
+        let mut target: Option<Offscreen> = None;
+        let mut frames = 0u64;
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut marked = Instant::now();
+        play(window, |window, frame, size| {
+            let (width, height) = (size[0].max(1.) as u32, size[1].max(1.) as u32);
+            // Hash only the reported frame. Hashing every frame
+            // would tax the presenter the stats are meant to
+            // measure.
+            let reported = (frames + 1) % 300 == 0;
+            match window.begin_cpu_frame(width, height)? {
+                Some(mut cpu) => {
+                    {
+                        let stride = cpu.stride();
+                        let mut surface = SurfaceMut::new_with_state(
+                            &mut state,
+                            cpu.pixels(),
+                            width,
+                            height,
+                            stride,
+                        )?;
+                        surface.draw_composition(frame)?;
+                    }
+                    if reported {
+                        hash = 0xcbf2_9ce4_8422_2325;
+                        for &byte in cpu.pixels().iter() {
+                            hash ^= u64::from(byte);
+                            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                        }
+                    }
+                    cpu.present()?;
+                }
+                None => {
+                    let target = match target.as_mut() {
+                        Some(target) => target,
+                        None => {
+                            let mut created = Offscreen::new(width, height)?;
+                            #[cfg(feature = "std")]
+                            created.set_threads(threads);
+                            target.insert(created)
+                        }
+                    };
+                    if target.width() != width || target.height() != height {
+                        target.resize(width, height)?;
+                    }
+                    target.draw_composition(frame)?;
+                    // The offscreen stores premultiplied bytes
+                    // already, so presenting needs no straight
+                    // conversion pass.
+                    window.present_premultiplied(target.pixels(), width, height)?;
+                    if reported {
+                        hash = 0xcbf2_9ce4_8422_2325;
+                        for &byte in target.pixels() {
+                            hash ^= u64::from(byte);
+                            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                        }
+                    }
+                }
+            }
+            frames += 1;
+            if reported {
+                let secs = marked.elapsed().as_secs_f64();
+                eprintln!(
+                    "sunward soft frames={frames} fps={:.1} fnv={hash:016x}",
+                    300. / secs
+                );
+                marked = Instant::now();
+            }
+            Ok(())
+        })
     })
 }
 
 fn main() -> DrawResult {
+    if std::env::args().any(|arg| arg == "--soft") {
+        #[cfg(all(feature = "soft", feature = "soft-present"))]
+        return run_soft();
+        #[cfg(not(all(feature = "soft", feature = "soft-present")))]
+        {
+            eprintln!(
+                "--soft needs the soft and soft-present features (build with --features soft,soft-present)"
+            );
+            std::process::exit(2);
+        }
+    }
     run()
 }
 
@@ -102,6 +238,104 @@ mod tests {
         s.toggle();
         s.advance(200.);
         assert!(s.game.time < 0.101);
+    }
+
+    fn paused() -> Session {
+        let mut s = Session::new();
+        s.toggle();
+        s.toggle();
+        s
+    }
+
+    #[test]
+    fn paused_motion_away_from_the_button_needs_no_frame() {
+        let mut s = paused();
+        s.input(enter([100., 100.]), SIZE);
+        let shown = s.visual_key(SIZE);
+        for batch in 0..5 {
+            for i in 0..20 {
+                let x = 120. + (batch * 20 + i) as f32 * 2.;
+                s.input(motion([x, 100.]), SIZE);
+            }
+            assert_eq!(s.visual_key(SIZE), shown, "batch {batch}");
+        }
+    }
+
+    #[test]
+    fn paused_motion_over_the_button_needs_a_frame() {
+        let mut s = paused();
+        s.input(enter([100., 100.]), SIZE);
+        let shown = s.visual_key(SIZE);
+        s.input(motion([576., 595.]), SIZE);
+        let hovered = s.visual_key(SIZE);
+        assert_ne!(hovered, shown);
+        // Moving inside the button keeps the same hover color.
+        for position in [[550., 590.], [600., 600.], [500., 580.]] {
+            s.input(motion(position), SIZE);
+            assert_eq!(s.visual_key(SIZE), hovered, "{position:?}");
+        }
+        s.input(motion([100., 100.]), SIZE);
+        assert_eq!(s.visual_key(SIZE), shown);
+        s.input(InputEvent::PointerLeave, SIZE);
+        assert_eq!(s.visual_key(SIZE), shown);
+        // Leaving while over the button restores the plain color.
+        s.input(enter([576., 595.]), SIZE);
+        assert_eq!(s.visual_key(SIZE), hovered);
+        s.input(InputEvent::PointerLeave, SIZE);
+        assert_eq!(s.visual_key(SIZE), shown);
+    }
+
+    #[test]
+    fn paused_wheel_needs_no_frame_but_resume_and_resize_do() {
+        let mut s = paused();
+        s.input(enter([100., 100.]), SIZE);
+        let shown = s.visual_key(SIZE);
+        s.input(axis(PointerAxis::VERTICAL, 5.), SIZE);
+        assert_eq!(s.visual_key(SIZE), shown);
+        assert_ne!(s.visual_key([800., 600.]), shown);
+        s.input(key(Key::P, true), SIZE);
+        assert_eq!(s.game.phase, Phase::Playing);
+        assert_ne!(s.visual_key(SIZE), shown);
+    }
+
+    #[test]
+    fn playing_drag_look_and_advance_need_frames() {
+        let mut s = Session::new();
+        s.toggle();
+        s.input(enter([576., 360.]), SIZE);
+        s.input(button(PointerButton::RIGHT, true), SIZE);
+        let mut last = s.visual_key(SIZE);
+        for i in 0..10 {
+            let x = 576. + (i % 2) as f32 * 40. + 40.;
+            s.input(motion([x, 360.]), SIZE);
+            let key = s.visual_key(SIZE);
+            assert_ne!(key, last, "drag motion {i}");
+            last = key;
+        }
+        for cycle in 0..5 {
+            s.advance(1. / 60.);
+            let key = s.visual_key(SIZE);
+            assert_ne!(key, last, "advance cycle {cycle}");
+            last = key;
+        }
+    }
+
+    #[test]
+    fn one_batch_of_motions_decides_on_the_last_position() {
+        let mut s = paused();
+        s.input(enter([100., 100.]), SIZE);
+        let shown = s.visual_key(SIZE);
+        // Crossing the button and ending outside it nets to the
+        // frame already on screen, however many motions the batch
+        // carried.
+        for i in 0..1000 {
+            s.input(motion([i as f32 * 1.152, 595.]), SIZE);
+        }
+        assert_eq!(s.visual_key(SIZE), shown);
+        for i in 0..1000 {
+            s.input(motion([i as f32 * 0.576, 595.]), SIZE);
+        }
+        assert_ne!(s.visual_key(SIZE), shown);
     }
 
     #[test]
@@ -172,6 +406,39 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_frame_renders_the_scene() -> DrawResult {
+        // The composition the GPU presents also draws through the
+        // soft CPU renderer, world layers and backdrop included.
+        // Two renders of the same session match byte for byte.
+        let mut painter = Painter::new()?;
+        let session = Session::new();
+        let mut target = risco::Offscreen::new(SIZE[0] as u32, SIZE[1] as u32)?;
+        for _ in 0..2 {
+            let frame = painter.render(&session, SIZE)?;
+            target.draw_composition(&frame)?;
+            if target.pixel(0, 0).is_none() {
+                return Err(risco::Error::InvalidSize);
+            }
+        }
+        let first = target.pixels().to_vec();
+        let frame = painter.render(&session, SIZE)?;
+        target.draw_composition(&frame)?;
+        assert_eq!(target.pixels(), first.as_slice());
+        assert_eq!(target.pixel(0, 0).map(|p| p[3]), Some(255));
+        assert!(
+            target
+                .pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p != &[246, 165, 122, 255]),
+            "soft frame is only the clear color"
+        );
         Ok(())
     }
 }

@@ -148,10 +148,6 @@ pub(crate) use vulkan::RetainedUpload;
 #[cfg(target_os = "windows")]
 use win32::Connection;
 
-const NEAR: f64 = 1.;
-const FAR: f64 = 64.;
-const HALF_HEIGHT: f64 = 0.5;
-
 /// Title and initial size checks shared by both window backends.
 /// An empty dimension, an overlong title, or a title that is not
 /// valid UTF-8 fails before any native connection is attempted.
@@ -577,10 +573,6 @@ fn pixel_dimension(logical: i32, numerator: u64, denominator: u64) -> i32 {
     let rounded =
         (logical as i128 * numerator as i128 + (denominator / 2) as i128) / denominator as i128;
     i32::try_from(rounded).map_or(0, |pixels| pixels.max(1))
-}
-
-fn half_width(w: i32, h: i32) -> f64 {
-    HALF_HEIGHT * w as f64 / h as f64
 }
 
 /// Longest single native wait, in milliseconds. Both backends cap one
@@ -1153,6 +1145,193 @@ impl Window<'_> {
     pub fn request_frame(&mut self) -> DrawResult {
         self.0.request_frame()
     }
+
+    /// Present one straight-alpha RGBA8 frame. `pixels` must hold
+    /// exactly `width * height * 4` bytes in red, green, blue,
+    /// alpha order, which is the layout
+    /// [`Offscreen::write_straight`](crate::Offscreen::write_straight)
+    /// produces. The bytes are converted to the native layout of
+    /// the window system during the copy. The call returns once
+    /// the frame is committed and handed to the window system;
+    /// the buffer is never rewritten until the system releases
+    /// it, which the next presentation waits for internally. A
+    /// validation failure presents nothing and leaves the
+    /// previous frame on screen.
+    ///
+    /// This is the presentation route for the `soft` CPU renderer.
+    /// It needs no Vulkan device. Get the window from
+    /// [`with_cpu_window`].
+    ///
+    /// If the window size changed since the caller rendered
+    /// this frame, the call returns `Ok(())` without attaching
+    /// a buffer. The resize queues a redraw, and the caller
+    /// presents again at the new size on that redraw.
+    #[cfg(feature = "soft-present")]
+    pub fn present_pixels(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
+        checked_present_len(width, height, pixels.len())?;
+        self.0.present_pixels(pixels, width, height)
+    }
+
+    /// Present one premultiplied RGBA8 frame, in red, green, blue,
+    /// alpha byte order with the color channels already scaled by
+    /// alpha. This is the layout
+    /// [`Offscreen::pixels`](crate::Offscreen::pixels) and
+    /// `SurfaceMut` store, so a CPU-rendered frame presents with
+    /// only the channel-order copy into the native layout and no
+    /// alpha conversion pass. The bytes presented are identical
+    /// to presenting the straight-alpha form of the same pixels
+    /// through [`Window::present_pixels`]. Validation, the
+    /// stale-frame skip and the completion match `present_pixels`.
+    #[cfg(feature = "soft-present")]
+    pub fn present_premultiplied(&self, pixels: &[u8], width: u32, height: u32) -> DrawResult {
+        checked_present_len(width, height, pixels.len())?;
+        self.0.present_premultiplied(pixels, width, height)
+    }
+
+    /// Begin a frame rendered directly into a presentation
+    /// buffer. Returns the released buffer half to fill, or
+    /// `None` when this route is unavailable and the caller
+    /// should present a rendered frame through
+    /// [`Window::present_premultiplied`] instead. On Wayland the
+    /// route is available only when the compositor advertises
+    /// the shared-memory format whose bytes already run red,
+    /// green, blue, alpha, which is the layout the CPU
+    /// rasterizer writes. Filling the buffer and presenting it
+    /// needs no copy at all. Other backends return `None`.
+    ///
+    /// The returned frame waits for the chosen buffer release
+    /// exactly like a copied present does, so a compositor that
+    /// still holds both buffers makes this call wait, and a
+    /// close racing the wait fails it. While the frame is open
+    /// the window cannot begin another frame or present through
+    /// the copied routes. Dropping the frame without presenting
+    /// abandons it and leaves the previous frame on screen.
+    /// Size validation matches `present_premultiplied` for a
+    /// frame of this size. A size change that lands while
+    /// waiting returns `None`, and the redraw it queues drives
+    /// the next attempt.
+    #[cfg(feature = "soft-present")]
+    pub fn begin_cpu_frame(&self, width: u32, height: u32) -> DrawResult<Option<CpuFrame<'_>>> {
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(crate::Error::CapacityOverflow)?;
+        checked_present_len(width, height, len)?;
+        Ok(self.0.cpu_begin(width, height)?.map(|token| CpuFrame {
+            window: self,
+            token,
+        }))
+    }
+}
+
+/// One presentation buffer half acquired for direct rendering
+/// by [`Window::begin_cpu_frame`]. Fill [`CpuFrame::pixels`],
+/// then [`CpuFrame::present`] it. Dropping it without presenting
+/// abandons the frame.
+#[cfg(feature = "soft-present")]
+pub struct CpuFrame<'a> {
+    window: &'a Window<'a>,
+    token: CpuBufferToken,
+}
+
+/// Platform token for one acquired presentation buffer half.
+/// The pointer and length name the half inside the connection
+/// pool mapping. Valid only between acquire and commit or
+/// abandon, which the connection active guard enforces.
+#[cfg(feature = "soft-present")]
+#[allow(dead_code)]
+pub(crate) struct CpuBufferToken {
+    pub(crate) index: usize,
+    pub(crate) ptr: *mut u8,
+    pub(crate) len: usize,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+#[cfg(feature = "soft-present")]
+impl CpuFrame<'_> {
+    /// The buffer half to fill, `width * height * 4` premultiplied
+    /// bytes in red, green, blue, alpha order, rows packed with
+    /// no padding. Its previous contents are the frame from two
+    /// presents ago and carry no meaning for a fresh frame.
+    pub fn pixels(&mut self) -> &mut [u8] {
+        // SAFETY: The token came from the connection acquire,
+        // which handed out exactly this region of the pool
+        // mapping, and the active guard keeps the pool installed
+        // until commit or abandon consumes the token. The window
+        // borrow behind this frame keeps the connection alive.
+        unsafe { core::slice::from_raw_parts_mut(self.token.ptr, self.token.len) }
+    }
+
+    /// Byte distance between row starts in [`CpuFrame::pixels`].
+    /// Rows run packed at this stride.
+    pub fn stride(&self) -> usize {
+        self.token.width as usize * 4
+    }
+
+    /// Attach and commit the filled buffer. Completion matches
+    /// the copied presents.
+    pub fn present(self) -> DrawResult {
+        let result = self.window.0.cpu_commit(&self.token);
+        // The commit consumed the token. Forgetting the frame
+        // keeps Drop from abandoning an already presented half.
+        core::mem::forget(self);
+        result
+    }
+}
+
+#[cfg(feature = "soft-present")]
+impl Drop for CpuFrame<'_> {
+    fn drop(&mut self) {
+        self.window.0.cpu_abandon(&self.token);
+    }
+}
+
+/// Validate one CPU-presented frame size before any native call.
+/// Both native backends take signed dimensions (the Wayland pool
+/// also takes a signed byte size, doubled for its two buffers),
+/// so anything past those ranges is rejected here instead of
+/// narrowing inside a native call.
+#[cfg(feature = "soft-present")]
+fn checked_present_len(width: u32, height: u32, len: usize) -> DrawResult {
+    if width == 0 || height == 0 {
+        return Err(crate::Error::InvalidSize);
+    }
+    if width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return Err(crate::Error::CapacityOverflow);
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(crate::Error::CapacityOverflow)?;
+    if expected > (i32::MAX / 2) as usize {
+        return Err(crate::Error::CapacityOverflow);
+    }
+    if len != expected {
+        return Err(crate::Error::InvalidSize);
+    }
+    Ok(())
+}
+
+/// Copy premultiplied RGBA8 pixels into premultiplied BGRA byte
+/// order, the layout both CPU presentation backends store. The
+/// swap runs one pixel per u32 word: red and blue trade places,
+/// green and alpha stay. `dst` and `src` hold whole pixels; the
+/// caller validated equal lengths, so any trailing partial pixel
+/// (which validation excludes) is left untouched.
+#[cfg(feature = "soft-present")]
+pub(crate) fn copy_bgra_from_premultiplied_rgba(dst: &mut [u8], src: &[u8]) {
+    for (out, input) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0)
+    {
+        let pixel = u32::from_le_bytes(*input);
+        let swapped =
+            ((pixel & 0x00FF_00FF) << 16) | ((pixel >> 16) & 0x00FF_00FF) | (pixel & 0xFF00_FF00);
+        out.copy_from_slice(&swapped.to_le_bytes());
+    }
 }
 
 /// GPU renderer bound to one window session. Get one from the
@@ -1318,6 +1497,28 @@ pub fn with_window_options<const N: usize, T>(
     })
 }
 
+/// Open a window for CPU presentation with `title` and logical
+/// `size`, decorated and resizable like [`with_window`], but never
+/// create a Vulkan device. The body presents frames with
+/// [`Window::present_pixels`] instead of a [`Renderer`]. Input,
+/// wait and frame-request semantics match `with_window`. On
+/// Wayland a compositor without `wl_shm` fails the open with
+/// [`crate::Error::MissingProtocol`] before the body runs.
+#[cfg(feature = "soft-present")]
+pub fn with_cpu_window<T>(
+    title: &CStr,
+    size: [u16; 2],
+    body: impl FnOnce(&mut Window<'_>) -> DrawResult<T>,
+) -> DrawResult<T> {
+    Connection::with_window_options(&WindowOptions::new(title, size), |connection| {
+        #[cfg(target_os = "linux")]
+        if !connection.has_shm() {
+            return Err(crate::Error::MissingProtocol);
+        }
+        body(&mut Window(connection))
+    })
+}
+
 fn should_present(control: Control, presented_once: bool) -> bool {
     match control {
         Control::Skip => !presented_once,
@@ -1412,6 +1613,67 @@ mod tests {
     };
     use crate::Error;
     use std::time::{Duration, Instant};
+
+    #[cfg(feature = "soft-present")]
+    #[test]
+    fn cpu_present_sizes_reject_unrepresentable_frames() {
+        use super::checked_present_len;
+        assert_eq!(checked_present_len(4, 3, 48), Ok(()));
+        assert_eq!(checked_present_len(0, 3, 0), Err(crate::Error::InvalidSize));
+        assert_eq!(checked_present_len(4, 0, 0), Err(crate::Error::InvalidSize));
+        assert_eq!(
+            checked_present_len(4, 3, 47),
+            Err(crate::Error::InvalidSize)
+        );
+        // Past the signed native range, and past the doubled
+        // pool size the Wayland backend passes as i32.
+        assert_eq!(
+            checked_present_len(i32::MAX as u32 + 1, 1, 4),
+            Err(crate::Error::CapacityOverflow)
+        );
+        assert_eq!(
+            checked_present_len(1, i32::MAX as u32 + 1, 4),
+            Err(crate::Error::CapacityOverflow)
+        );
+        assert_eq!(
+            checked_present_len(30000, 30000, 3_600_000_000),
+            Err(crate::Error::CapacityOverflow)
+        );
+        assert_eq!(
+            checked_present_len(u32::MAX, u32::MAX, 0),
+            Err(crate::Error::CapacityOverflow)
+        );
+    }
+
+    #[cfg(feature = "soft-present")]
+    #[test]
+    fn premultiplied_copy_swaps_channels_only() {
+        use super::copy_bgra_from_premultiplied_rgba;
+        // Opaque, translucent and transparent pixels: the copy
+        // swaps red and blue and carries every byte value
+        // through unchanged, alpha included.
+        let src: [u8; 12] = [10, 20, 30, 255, 200, 100, 50, 128, 0, 0, 0, 0];
+        let mut dst = [0u8; 12];
+        copy_bgra_from_premultiplied_rgba(&mut dst, &src);
+        assert_eq!(dst, [30, 20, 10, 255, 50, 100, 200, 128, 0, 0, 0, 0]);
+        // Presenting premultiplied bytes lands on the same native
+        // bytes as presenting the straight form: premultiplying
+        // the straight pixel first, then swapping, is the whole
+        // straight conversion.
+        let straight: crate::Color = [200, 100, 50, 128];
+        let premultiplied = crate::premultiplied_bytes(straight);
+        let mut via_premultiplied = [0u8; 4];
+        copy_bgra_from_premultiplied_rgba(&mut via_premultiplied, &premultiplied);
+        assert_eq!(
+            via_premultiplied,
+            [
+                premultiplied[2],
+                premultiplied[1],
+                premultiplied[0],
+                premultiplied[3]
+            ]
+        );
+    }
 
     #[test]
     fn skip_presents_only_until_the_first_frame() {

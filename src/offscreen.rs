@@ -6,6 +6,96 @@ use crate::{
 };
 use alloc::vec::Vec;
 
+/// Reusable drawing state behind the CPU surfaces: the depth
+/// buffer, any retained plan streams, the strip-job scratch plans
+/// and the worker pool. [`Offscreen`] owns one together with its
+/// pixel buffer. Borrowed surfaces from [`SurfaceMut::new_with_state`]
+/// borrow one instead, so a caller whose pixel memory changes
+/// every frame, such as a window presentation buffer, keeps one
+/// state across frames instead of rebuilding depth, plans and
+/// threads per frame. Creating a state allocates nothing. The
+/// depth buffer and scratch capacities grow to the largest draw
+/// and then persist, and steady drawing allocates nothing after
+/// warmup.
+#[cfg(feature = "soft")]
+pub struct SoftState {
+    depth: Vec<f32>,
+    cache: core::cell::UnsafeCell<Vec<crate::soft::PlanCache>>,
+    #[cfg(feature = "std")]
+    scratch: core::cell::UnsafeCell<crate::soft::ScratchPlans>,
+    #[cfg(feature = "std")]
+    pool: Option<crate::soft::WorkerPool>,
+    extent: [u32; 2],
+}
+
+#[cfg(feature = "soft")]
+impl SoftState {
+    /// An empty state with no depth buffer, no retained streams
+    /// and no worker pool. Allocates nothing.
+    pub fn new() -> Self {
+        Self {
+            depth: Vec::new(),
+            cache: core::cell::UnsafeCell::new(Vec::new()),
+            #[cfg(feature = "std")]
+            scratch: core::cell::UnsafeCell::new(crate::soft::ScratchPlans {
+                world_segments: Vec::new(),
+                world_total: 0,
+                world_segment_count: 0,
+                flat: Vec::new(),
+                world_bands: Vec::new(),
+                world_band_entries: Vec::new(),
+                band_cursors: Vec::new(),
+                batch_steps: Vec::new(),
+                sim_depth: Vec::new(),
+            }),
+            #[cfg(feature = "std")]
+            pool: None,
+            extent: [0, 0],
+        }
+    }
+
+    /// Set how many row strips draws through borrowed surfaces
+    /// split across, counting the calling thread. The clamping,
+    /// spawn and allocation rules match [`Offscreen::set_threads`].
+    #[cfg(feature = "std")]
+    pub fn set_threads(&mut self, threads: usize) {
+        if threads <= 1 {
+            self.pool = None;
+        } else if self
+            .pool
+            .as_ref()
+            .is_none_or(|pool| pool.threads() != threads.min(crate::soft::pool::MAX_THREADS))
+        {
+            self.pool = Some(crate::soft::WorkerPool::new(threads));
+        }
+    }
+
+    /// Strip count draws through borrowed surfaces split across,
+    /// counting the calling thread. Always at least 1.
+    #[cfg(feature = "std")]
+    pub fn threads(&self) -> usize {
+        self.pool.as_ref().map_or(1, |pool| pool.threads())
+    }
+
+    /// Drop retained streams when the drawing extent changes.
+    /// Cached plans carry bounds for the old size, so they cannot
+    /// replay at the new one. Scratch capacities stay allocated
+    /// for reuse at any extent.
+    fn adopt_extent(&mut self, width: u32, height: u32) {
+        if self.extent != [width, height] {
+            let _ = core::mem::take(self.cache.get_mut());
+            self.extent = [width, height];
+        }
+    }
+}
+
+#[cfg(feature = "soft")]
+impl Default for SoftState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// A reusable RGBA8 image that draws flat batches on the CPU.
 ///
 /// Rows run from the top of the image. Each pixel is four bytes in red,
@@ -14,13 +104,40 @@ use alloc::vec::Vec;
 /// composites correctly over translucent pixels, and the exported
 /// bytes from [`Offscreen::pixels`] and [`Offscreen::pixel`] are those
 /// premultiplied bytes. The width and height stay fixed until
-/// [`Offscreen::resize`] succeeds, and drawing never allocates.
+/// [`Offscreen::resize`] succeeds, and drawing allocates nothing
+/// after warmup. With the `soft` feature, a retained stream
+/// allocates its snapshot and plans on its first build and a
+/// world composition allocates its depth buffer on its first
+/// use. Both are then reused. With the `soft` and `std`
+/// features the pixel buffer sits behind an interior cell for
+/// the deferred clear, so an `Offscreen` cannot be shared by
+/// reference across threads there. Moving one to another
+/// thread still works.
 /// Callers that already own compatible memory draw into it in
 /// place through [`SurfaceMut`] instead of copying each frame.
 pub struct Offscreen {
     width: u32,
     height: u32,
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pixels: core::cell::UnsafeCell<Vec<u8>>,
+    #[cfg(not(all(feature = "soft", feature = "std")))]
     pixels: Vec<u8>,
+    #[cfg(feature = "soft")]
+    state: SoftState,
+    // Deferred standalone clear color. With a pool present,
+    // `clear` records the color here instead of filling, and the
+    // next dispatched draw fills its own rows with it before
+    // drawing, so the frame pays one dispatch instead of a
+    // serial fill plus a cold wake. Readers and serial draws
+    // materialize it first. The cell keeps `Offscreen` from
+    // being shared across threads, which the materialization
+    // through the buffer cell relies on.
+    // A panic inside a draw that took the color drops it. The
+    // frame is already partial in that case, matching how
+    // other draw panics leave the target, and the next clear
+    // or resize resets the state.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pending_clear: core::cell::Cell<Option<Color>>,
 }
 
 fn checked_bytes(width: u32, height: u32) -> DrawResult<usize> {
@@ -65,8 +182,96 @@ impl Offscreen {
         Ok(Self {
             width,
             height,
+            #[cfg(all(feature = "soft", feature = "std"))]
+            pixels: core::cell::UnsafeCell::new(pixels),
+            #[cfg(not(all(feature = "soft", feature = "std")))]
             pixels,
+            #[cfg(feature = "soft")]
+            state: SoftState {
+                extent: [width, height],
+                ..SoftState::new()
+            },
+            #[cfg(all(feature = "soft", feature = "std"))]
+            pending_clear: core::cell::Cell::new(None),
         })
+    }
+
+    #[cfg(all(feature = "soft", feature = "std"))]
+    fn buf(&self) -> &Vec<u8> {
+        // SAFETY: Reads through the cell happen only after
+        // `materialize_pending`, and `Offscreen` is not Sync, so
+        // no other thread can read or materialize concurrently.
+        // Writes happen through `buf_mut` under `&mut self` or
+        // during materialization, which the pending contract
+        // keeps disjoint from outstanding slices: pending is
+        // set only under `&mut self`, so no slice returned
+        // earlier can still be live when it materializes.
+        unsafe { &*self.pixels.get() }
+    }
+
+    #[cfg(not(all(feature = "soft", feature = "std")))]
+    fn buf(&self) -> &Vec<u8> {
+        &self.pixels
+    }
+
+    #[cfg(all(feature = "soft", feature = "std"))]
+    fn buf_mut(&mut self) -> &mut Vec<u8> {
+        self.pixels.get_mut()
+    }
+
+    #[cfg(not(all(feature = "soft", feature = "std")))]
+    fn buf_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.pixels
+    }
+
+    /// Apply a deferred clear serially. Runs on every reader so
+    /// a pending color is never observable as stale pixels.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    fn materialize_pending(&self) {
+        if let Some(color) = self.pending_clear.take() {
+            // SAFETY: Same disjointness contract as `buf`. The
+            // owned buffer length is exactly width times height
+            // times four, so filling it whole matches the packed
+            // serial clear.
+            let buf = unsafe { &mut *self.pixels.get() };
+            buf.as_chunks_mut::<4>().0.fill(premultiplied_bytes(color));
+        }
+    }
+
+    #[cfg(not(all(feature = "soft", feature = "std")))]
+    fn materialize_pending(&self) {}
+
+    /// Create a target that draws batches across `threads` raster
+    /// strips. Requires the `soft` and `std` features. Thread
+    /// counts of 0 or 1 keep the single-thread path. Counts above
+    /// the pool ceiling clamp to it. The result bytes are identical
+    /// for every thread count. See [`Offscreen::set_threads`].
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pub fn with_threads(width: u32, height: u32, threads: usize) -> DrawResult<Self> {
+        let mut target = Self::new(width, height)?;
+        target.set_threads(threads);
+        Ok(target)
+    }
+
+    /// Set how many row strips later draws split across, counting
+    /// the calling thread. Requires the `soft` and `std` features.
+    /// `0` and `1` select the single-thread path and drop any
+    /// pool. Values above the pool ceiling clamp. Changing the
+    /// count spawns or drops worker threads once; steady draws on
+    /// an existing pool allocate nothing. Output bytes do not
+    /// depend on the count. Panics if the operating system refuses
+    /// to spawn a worker.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pub fn set_threads(&mut self, threads: usize) {
+        self.state.set_threads(threads);
+    }
+
+    /// Strip count later draws split across, counting the calling
+    /// thread. Always at least 1. Requires the `soft` and `std`
+    /// features.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pub fn threads(&self) -> usize {
+        self.state.threads()
     }
 
     /// Image width in pixels.
@@ -84,7 +289,8 @@ impl Offscreen {
     /// straight input and translucent pixels read back darker than
     /// the straight color that produced them.
     pub fn pixels(&self) -> &[u8] {
-        &self.pixels
+        self.materialize_pending();
+        self.buf()
     }
 
     /// One stored premultiplied pixel by coordinates with the origin
@@ -93,11 +299,12 @@ impl Offscreen {
         if x >= self.width || y >= self.height {
             return None;
         }
+        self.materialize_pending();
         let index = (y as usize)
             .checked_mul(self.width as usize)?
             .checked_add(x as usize)?
             .checked_mul(4)?;
-        let pixel = self.pixels.get(index..index + 4)?;
+        let pixel = self.buf().get(index..index + 4)?;
         Some([pixel[0], pixel[1], pixel[2], pixel[3]])
     }
 
@@ -115,14 +322,16 @@ impl Offscreen {
     /// feature, so an offscreen result can move into a GPU texture
     /// through a buffer the caller owns.
     pub fn write_straight(&self, out: &mut [u8]) -> DrawResult {
-        if out.len() != self.pixels.len() {
+        self.materialize_pending();
+        let buf = self.buf();
+        if out.len() != buf.len() {
             return Err(Error::InvalidSize);
         }
         for (dst, src) in out
             .as_chunks_mut::<4>()
             .0
             .iter_mut()
-            .zip(self.pixels.as_chunks::<4>().0)
+            .zip(buf.as_chunks::<4>().0)
         {
             dst.copy_from_slice(&straight_bytes(*src));
         }
@@ -135,30 +344,88 @@ impl Offscreen {
     /// the previous size and pixels stay in place.
     pub fn resize(&mut self, width: u32, height: u32) -> DrawResult {
         let bytes = checked_bytes(width, height)?;
-        if bytes > self.pixels.capacity() {
-            let additional = bytes - self.pixels.len();
-            reserve_exact(&mut self.pixels, additional)?;
+        {
+            let buf = self.buf_mut();
+            if bytes > buf.capacity() {
+                let additional = bytes - buf.len();
+                reserve_exact(buf, additional)?;
+            }
         }
-        self.pixels.clear();
-        self.pixels.resize(bytes, 0);
+        #[cfg(all(feature = "soft", feature = "std"))]
+        {
+            // Resize zero-fills below, which supersedes any
+            // deferred clear color. Taken only after the
+            // reserve succeeded, so a failed resize keeps it.
+            let _ = self.pending_clear.take();
+        }
+        let buf = self.buf_mut();
+        buf.clear();
+        buf.resize(bytes, 0);
         self.width = width;
         self.height = height;
+        #[cfg(feature = "soft")]
+        {
+            // Cached plans carry bounds for the old size. Dropping
+            // the Vec frees their storage instead of holding it
+            // until the next build.
+            let _ = core::mem::take(self.state.cache.get_mut());
+            self.state.extent = [width, height];
+        }
         Ok(())
     }
 
     fn target(&mut self) -> Target<'_> {
+        #[cfg(all(feature = "soft", feature = "std"))]
+        let pending_clear = self.pending_clear.take();
+        #[cfg(not(all(feature = "soft", feature = "std")))]
+        let pending_clear = None;
+        #[cfg(all(feature = "soft", feature = "std"))]
+        let pixels = self.pixels.get_mut();
+        #[cfg(not(all(feature = "soft", feature = "std")))]
+        let pixels = &mut self.pixels;
         Target {
-            pixels: &mut self.pixels,
+            pixels,
             width: self.width,
             height: self.height,
+            pending_clear,
             // checked_bytes bounded width * height * 4, so one row
             // of width * 4 bytes cannot overflow.
             stride: self.width as usize * 4,
+            #[cfg(feature = "soft")]
+            depth: &mut self.state.depth,
+            #[cfg(feature = "soft")]
+            cache: &self.state.cache,
+            #[cfg(all(feature = "soft", feature = "std"))]
+            scratch: &self.state.scratch,
+            #[cfg(all(feature = "soft", feature = "std"))]
+            pool: self.state.pool.as_ref(),
+            #[cfg(feature = "soft")]
+            simd_batch_ok: true,
+            #[cfg(feature = "soft")]
+            depth_min: 1.,
+            #[cfg(feature = "soft")]
+            track_depth_min: true,
+            y_offset: 0,
+            strip_top: 0,
+            strip_bottom: self.height,
+            #[cfg(all(test, feature = "soft"))]
+            lanes_override: None,
+            #[cfg(all(test, feature = "soft"))]
+            skip_simd: false,
         }
     }
 
     /// Fill every pixel with one straight color, stored premultiplied.
     pub fn clear(&mut self, color: Color) {
+        #[cfg(all(feature = "soft", feature = "std"))]
+        if self.state.pool.is_some() {
+            // Defer the fill: the next dispatched draw fills its
+            // own rows with this color before drawing, and
+            // readers or serial draws materialize it first. A
+            // second clear simply replaces the deferred color.
+            self.pending_clear.set(Some(color));
+            return;
+        }
         self.target().clear(color);
     }
 
@@ -213,9 +480,136 @@ impl Offscreen {
     /// A world or textured layer with vertices returns
     /// [`Error::UnsupportedLayer`] without touching the target. The
     /// CPU path skips empty world layers.
+    ///
+    /// With the `soft` feature, world, view and indexed world layers
+    /// draw with perspective-correct color, affine NDC depth and a strict LESS
+    /// depth test against a buffer cleared to 1, and a backdrop layer
+    /// tests at the far-plane step without writing depth. An invalid
+    /// camera or view returns [`Error::InvalidCamera`] before the
+    /// target is touched. Textured layers stay unsupported. A world
+    /// triangle with any vertex at or behind the camera plane draws
+    /// nothing. See the README soft renderer section.
     pub fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
-        self.target().draw_composition(&scene.layers, scene.clear)
+        #[cfg(feature = "soft")]
+        if composition_needs_depth(scene) {
+            crate::soft::ensure_depth_buffer(&mut self.state.depth, self.width, self.height)?;
+        }
+        #[cfg(all(feature = "soft", feature = "std"))]
+        {
+            // A validation error must leave a deferred clear
+            // pending and the pixels untouched, so hand the
+            // color back when the draw refuses.
+            let (result, pending) = {
+                let mut target = self.target();
+                let result = target.draw_composition(scene);
+                (result, target.pending_clear)
+            };
+            if result.is_err() {
+                self.pending_clear.set(pending);
+            }
+            result
+        }
+        #[cfg(not(all(feature = "soft", feature = "std")))]
+        self.target().draw_composition(scene)
     }
+}
+
+/// Whether any layer needs the depth buffer. Mirrors the layer
+/// scan in `Target::draw_composition` without validating, so the
+/// public wrappers size the buffer before lending a slice target.
+/// Validation still runs inside the draw and still precedes any
+/// pixel write.
+#[cfg(feature = "soft")]
+fn composition_needs_depth<const N: usize>(scene: &Composition<'_, N>) -> bool {
+    for layer in &scene.layers {
+        match layer {
+            Layer::Flat(_) | Layer::Backdrop(_) | Layer::Empty => {}
+            Layer::World(batch) if !batch.vertices().is_empty() => return true,
+            #[cfg(feature = "mesh3d")]
+            Layer::WorldView(batch, _) if !batch.vertices().is_empty() => return true,
+            #[cfg(feature = "mesh3d")]
+            Layer::IndexedWorld(mesh, instances, _)
+                if !instances.is_empty() && !mesh.indices().is_empty() =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether any layer of this composition will dispatch to the
+/// pool, reusing the same work estimates as the dispatch gates.
+/// The composition clear rides the wake those draws already pay:
+/// dispatching it beside them is nearly free, while a clear
+/// before only serial draws pays a wake of its own.
+#[cfg(all(feature = "soft", feature = "std"))]
+fn composition_parallel_ahead<const N: usize>(
+    scene: &Composition<'_, N>,
+    width: u32,
+    height: u32,
+) -> bool {
+    for layer in &scene.layers {
+        match layer {
+            Layer::Flat(batch) => {
+                if crate::soft::flat_work_estimate(batch, crate::soft::FLAT_DISPATCH_MIN_WORK)
+                    >= crate::soft::FLAT_DISPATCH_MIN_WORK
+                {
+                    return true;
+                }
+            }
+            Layer::Backdrop(batch) => {
+                if crate::soft::backdrop_work_estimate(
+                    batch,
+                    width,
+                    height,
+                    crate::soft::BACKDROP_DISPATCH_MIN_WORK,
+                ) >= crate::soft::BACKDROP_DISPATCH_MIN_WORK
+                {
+                    return true;
+                }
+            }
+            Layer::World(batch) => {
+                let proj = crate::soft::Projection::Camera(scene.camera);
+                if crate::soft::world_work_estimate(
+                    batch,
+                    &proj,
+                    width,
+                    height,
+                    crate::soft::WORLD_DISPATCH_MIN_WORK,
+                ) >= crate::soft::WORLD_DISPATCH_MIN_WORK
+                {
+                    return true;
+                }
+            }
+            #[cfg(feature = "mesh3d")]
+            Layer::WorldView(batch, view) => {
+                let proj = crate::soft::Projection::View(**view);
+                if crate::soft::world_work_estimate(
+                    batch,
+                    &proj,
+                    width,
+                    height,
+                    crate::soft::WORLD_DISPATCH_MIN_WORK,
+                ) >= crate::soft::WORLD_DISPATCH_MIN_WORK
+                {
+                    return true;
+                }
+            }
+            #[cfg(feature = "mesh3d")]
+            Layer::IndexedWorld(mesh, instances, _) => {
+                let total = instances
+                    .len()
+                    .saturating_mul(mesh.indices().as_chunks::<3>().0.len());
+                if total >= crate::soft::WORLD_DISPATCH_MIN_TRIS {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// A borrowed RGBA8 surface that draws flat batches on the CPU into
@@ -224,7 +618,10 @@ impl Offscreen {
 /// This is the [`Offscreen`] drawing surface without the owned
 /// buffer: wrap a framebuffer, a texture staging area or a subarea
 /// of a larger image and draw in place, with no per-frame copy and
-/// no allocation. The caller keeps control of the memory and its
+/// no allocation after warmup. With the `soft` feature the
+/// surface allocates a depth buffer and any retained stream
+/// snapshot on first use and keeps them while it lives. The
+/// caller keeps control of the memory and its
 /// lifetime; dropping the surface hands the bytes back.
 ///
 /// Rows run from the top of the image. Each pixel is four bytes in
@@ -245,7 +642,42 @@ impl Offscreen {
 /// data, are not converted; compositing over them gives the result
 /// of reading them as premultiplied RGBA8.
 pub struct SurfaceMut<'a> {
-    target: Target<'a>,
+    pub(crate) pixels: &'a mut [u8],
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) stride: usize,
+    #[cfg(feature = "soft")]
+    state: SurfaceState<'a>,
+}
+
+/// Drawing state behind a borrowed surface. Surfaces built with
+/// [`SurfaceMut::new`] own their state. Surfaces built with
+/// [`SurfaceMut::new_with_state`] borrow a caller kept
+/// [`SoftState`], so the caller can move the surface from one
+/// pixel buffer to the next frame buffer without losing depth,
+/// retained streams, scratch or the worker pool.
+#[cfg(feature = "soft")]
+#[allow(clippy::large_enum_variant)]
+enum SurfaceState<'a> {
+    Owned(SoftState),
+    Borrowed(&'a mut SoftState),
+}
+
+#[cfg(feature = "soft")]
+impl SurfaceState<'_> {
+    fn get(&self) -> &SoftState {
+        match self {
+            Self::Owned(state) => state,
+            Self::Borrowed(state) => state,
+        }
+    }
+
+    fn get_mut(&mut self) -> &mut SoftState {
+        match self {
+            Self::Owned(state) => state,
+            Self::Borrowed(state) => state,
+        }
+    }
 }
 
 /// The borrowed destination both surfaces draw into. Construction
@@ -254,11 +686,37 @@ pub struct SurfaceMut<'a> {
 /// positive dimensions. Every address the rasterizer forms is
 /// `y * stride + x * 4` for a clamped `x < width` and
 /// `y < height`, which that extent covers.
-struct Target<'a> {
-    pixels: &'a mut [u8],
-    width: u32,
-    height: u32,
-    stride: usize,
+pub(crate) struct Target<'a> {
+    pub(crate) pixels: &'a mut [u8],
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    // Deferred clear color taken from `Offscreen`. Dispatched
+    // draws fill their rows with it before drawing; serial
+    // draws materialize it first. Always `None` for borrowed
+    // surfaces, whose owner can read the bytes at any time.
+    pub(crate) pending_clear: Option<Color>,
+    pub(crate) stride: usize,
+    #[cfg(feature = "soft")]
+    pub(crate) depth: &'a mut [f32],
+    #[cfg(feature = "soft")]
+    pub(crate) cache: &'a core::cell::UnsafeCell<Vec<crate::soft::PlanCache>>,
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pub(crate) scratch: &'a core::cell::UnsafeCell<crate::soft::ScratchPlans>,
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pub(crate) pool: Option<&'a crate::soft::WorkerPool>,
+    #[cfg(feature = "soft")]
+    pub(crate) simd_batch_ok: bool,
+    #[cfg(feature = "soft")]
+    pub(crate) depth_min: f32,
+    #[cfg(feature = "soft")]
+    pub(crate) track_depth_min: bool,
+    pub(crate) y_offset: u32,
+    pub(crate) strip_top: u32,
+    pub(crate) strip_bottom: u32,
+    #[cfg(all(test, feature = "soft"))]
+    pub(crate) lanes_override: Option<u8>,
+    #[cfg(all(test, feature = "soft"))]
+    pub(crate) skip_simd: bool,
 }
 
 fn checked_surface(pixels_len: usize, width: u32, height: u32, stride: usize) -> DrawResult {
@@ -294,76 +752,207 @@ impl<'a> SurfaceMut<'a> {
     pub fn new(pixels: &'a mut [u8], width: u32, height: u32, stride: usize) -> DrawResult<Self> {
         checked_surface(pixels.len(), width, height, stride)?;
         Ok(Self {
-            target: Target {
-                pixels,
-                width,
-                height,
-                stride,
-            },
+            pixels,
+            width,
+            height,
+            stride,
+            #[cfg(feature = "soft")]
+            state: SurfaceState::Owned(SoftState::new()),
         })
+    }
+
+    /// Wrap caller memory as a drawing surface that borrows a
+    /// caller kept [`SoftState`] instead of owning its drawing
+    /// state. The state keeps its depth buffer, retained streams,
+    /// scratch capacities and worker pool across surfaces, so a
+    /// caller presenting through a sequence of buffers draws
+    /// through a fresh surface each frame at no extra allocation
+    /// after warmup. The state must outlive the surface, and only
+    /// one surface may borrow it at a time. When the extent
+    /// differs from the extent the state last drew at, retained
+    /// streams are dropped, matching [`Offscreen::resize`].
+    /// Validation matches [`SurfaceMut::new`].
+    #[cfg(feature = "soft")]
+    pub fn new_with_state(
+        state: &'a mut SoftState,
+        pixels: &'a mut [u8],
+        width: u32,
+        height: u32,
+        stride: usize,
+    ) -> DrawResult<Self> {
+        checked_surface(pixels.len(), width, height, stride)?;
+        state.adopt_extent(width, height);
+        Ok(Self {
+            pixels,
+            width,
+            height,
+            stride,
+            state: SurfaceState::Borrowed(state),
+        })
+    }
+
+    /// Wrap caller memory as a drawing surface that draws batches
+    /// across `threads` raster strips. Requires the `soft` and
+    /// `std` features. Thread counts of 0 or 1 keep the
+    /// single-thread path. See [`Offscreen::set_threads`] for the
+    /// clamping and identity rules.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pub fn with_threads(
+        pixels: &'a mut [u8],
+        width: u32,
+        height: u32,
+        stride: usize,
+        threads: usize,
+    ) -> DrawResult<Self> {
+        let mut surface = Self::new(pixels, width, height, stride)?;
+        surface.set_threads(threads);
+        Ok(surface)
+    }
+
+    /// Set how many row strips later draws split across, counting
+    /// the calling thread. Requires the `soft` and `std` features.
+    /// `0` and `1` drop any pool. Output bytes do not depend on
+    /// the count. Panics if the operating system refuses to spawn
+    /// a worker.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pub fn set_threads(&mut self, threads: usize) {
+        self.state.get_mut().set_threads(threads);
+    }
+
+    /// Strip count later draws split across, counting the calling
+    /// thread. Always at least 1. Requires the `soft` and `std`
+    /// features.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pub fn threads(&self) -> usize {
+        self.state.get().threads()
+    }
+
+    fn target(&mut self) -> Target<'_> {
+        #[cfg(feature = "soft")]
+        let state = self.state.get_mut();
+        Target {
+            pixels: &mut *self.pixels,
+            width: self.width,
+            height: self.height,
+            pending_clear: None,
+            stride: self.stride,
+            #[cfg(feature = "soft")]
+            depth: &mut state.depth,
+            #[cfg(feature = "soft")]
+            cache: &state.cache,
+            #[cfg(all(feature = "soft", feature = "std"))]
+            scratch: &state.scratch,
+            #[cfg(all(feature = "soft", feature = "std"))]
+            pool: state.pool.as_ref(),
+            #[cfg(feature = "soft")]
+            simd_batch_ok: true,
+            #[cfg(feature = "soft")]
+            depth_min: 1.,
+            #[cfg(feature = "soft")]
+            track_depth_min: true,
+            y_offset: 0,
+            strip_top: 0,
+            strip_bottom: self.height,
+            #[cfg(all(test, feature = "soft"))]
+            lanes_override: None,
+            #[cfg(all(test, feature = "soft"))]
+            skip_simd: false,
+        }
     }
 
     /// Image width in pixels.
     pub fn width(&self) -> u32 {
-        self.target.width
+        self.width
     }
 
     /// Image height in pixels.
     pub fn height(&self) -> u32 {
-        self.target.height
+        self.height
     }
 
     /// Byte distance between the starts of consecutive rows.
     pub fn stride(&self) -> usize {
-        self.target.stride
+        self.stride
     }
 
     /// Fill every visible pixel with one straight color, stored
     /// premultiplied. Padding and trailing bytes stay untouched.
     pub fn clear(&mut self, color: Color) {
-        self.target.clear(color);
+        self.target().clear(color);
     }
 
     /// Fill an axis-aligned integer rectangle with one opaque RGB
     /// color, with the clipping [`Offscreen::fill_rgb_rect`]
     /// describes. This call allocates nothing.
     pub fn fill_rgb_rect(&mut self, x: i32, y: i32, width: u32, height: u32, rgb: [u8; 3]) {
-        self.target.fill_rgb_rect(x, y, width, height, rgb);
+        self.target().fill_rgb_rect(x, y, width, height, rgb);
     }
 
     /// Draw one batch with the flat semantics
     /// [`Offscreen::draw_batch`] describes, blending against the
     /// premultiplied bytes already in the borrowed memory.
     pub fn draw_batch(&mut self, batch: &Batch) {
-        self.target.draw_batch_z::<false>(batch);
+        self.target().draw_batch_z::<false>(batch);
     }
 
     /// Clear to the composition color, then draw each flat layer in
     /// array order, as [`Offscreen::draw_composition`] describes.
     /// A nonempty world or textured layer returns
     /// [`Error::UnsupportedLayer`] without touching the surface.
+    /// With the `soft` feature, world layers draw with depth into a
+    /// buffer this surface owns while it lives.
     pub fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
-        self.target.draw_composition(&scene.layers, scene.clear)
+        #[cfg(feature = "soft")]
+        if composition_needs_depth(scene) {
+            crate::soft::ensure_depth_buffer(
+                &mut self.state.get_mut().depth,
+                self.width,
+                self.height,
+            )?;
+        }
+        self.target().draw_composition(scene)
     }
 }
 
 impl Target<'_> {
-    fn clear(&mut self, color: Color) {
+    pub(crate) fn clear(&mut self, color: Color) {
+        // The fill below covers every pixel, so a deferred
+        // color taken into this target is overwritten, never
+        // applied.
+        self.pending_clear = None;
+        #[cfg(all(feature = "soft", feature = "std"))]
+        if self.dispatch_clear(color, false, false) {
+            return;
+        }
+        self.clear_serial(color);
+    }
+
+    /// Fill every pixel serially, without dispatch. Strip
+    /// subtargets and deferred-clear materialization share it.
+    pub(crate) fn clear_serial(&mut self, color: Color) {
         let stored = premultiplied_bytes(color);
         let row_bytes = self.width as usize * 4;
-        if self.stride == row_bytes {
+        if self.stride == row_bytes && self.y_offset == 0 && self.strip_bottom == self.height {
             // Packed rows form one run; trailing bytes past the last
             // row stay untouched.
             let extent = row_bytes * self.height as usize;
-            for pixel in self.pixels[..extent].as_chunks_mut::<4>().0 {
-                pixel.copy_from_slice(&stored);
-            }
+            self.pixels[..extent].as_chunks_mut::<4>().0.fill(stored);
         } else {
             self.fill_stored_span(0, self.width as usize, 0, self.height as usize, stored);
         }
     }
 
+    /// Apply a deferred clear serially before a draw that does
+    /// not dispatch. Dispatched draws consume the color in
+    /// their strips instead.
+    fn materialize_pending(&mut self) {
+        if let Some(color) = self.pending_clear.take() {
+            self.clear_serial(color);
+        }
+    }
+
     fn fill_rgb_rect(&mut self, x: i32, y: i32, width: u32, height: u32, rgb: [u8; 3]) {
+        self.materialize_pending();
         let end = |origin: i32, size: u32, limit: u32| {
             (i64::from(origin) + i64::from(size)).clamp(0, i64::from(limit)) as usize
         };
@@ -386,11 +975,13 @@ impl Target<'_> {
         y_end: usize,
         stored: Color,
     ) {
+        let y_start = y_start.max(self.strip_top as usize);
+        let y_end = y_end.min(self.strip_bottom as usize);
         if x_start >= x_end || y_start >= y_end {
             return;
         }
         for row in y_start..y_end {
-            let start = row * self.stride + x_start * 4;
+            let start = (row - self.y_offset as usize) * self.stride + x_start * 4;
             let end = start + (x_end - x_start) * 4;
             self.pixels[start..end].as_chunks_mut::<4>().0.fill(stored);
         }
@@ -399,60 +990,27 @@ impl Target<'_> {
     // A backdrop batch ignores vertex Z, matching the GPU matrix
     // that places every fragment at the far plane. The const flag
     // keeps the flat path free of the extra check.
-    fn draw_batch_z<const IGNORE_Z: bool>(&mut self, batch: &Batch) {
+    pub(crate) fn draw_batch_z<const IGNORE_Z: bool>(&mut self, batch: &Batch) {
+        #[cfg(all(feature = "soft", feature = "std"))]
+        if self.dispatch_batch_z::<IGNORE_Z>(batch) {
+            return;
+        }
+        self.materialize_pending();
+        #[cfg(feature = "soft")]
+        {
+            self.simd_batch_ok = true;
+            if self.try_stream_flat(batch) {
+                return;
+            }
+        }
+        self.draw_batch_z_loop::<IGNORE_Z>(batch);
+    }
+
+    pub(crate) fn draw_batch_z_loop<const IGNORE_Z: bool>(&mut self, batch: &Batch) {
         let triangles = batch.vertices().as_chunks::<3>().0;
         let mut index = 0;
         while index + 1 < triangles.len() {
-            let mut consumed = false;
-            if let Some((x_start, x_end, y_start, y_end, color, solid)) = rect_span_z::<IGNORE_Z>(
-                &triangles[index],
-                &triangles[index + 1],
-                self.width,
-                self.height,
-            ) {
-                if x_start < x_end && y_start < y_end {
-                    if solid {
-                        match color[3] {
-                            255 => {
-                                self.fill_stored_span(
-                                    x_start as usize,
-                                    x_end as usize,
-                                    y_start as usize,
-                                    y_end as usize,
-                                    color,
-                                );
-                            }
-                            0 => {}
-                            _alpha => {
-                                for row in y_start..y_end {
-                                    let start = row as usize * self.stride + x_start as usize * 4;
-                                    let end = start + (x_end - x_start) as usize * 4;
-                                    for pixel in self.pixels[start..end].as_chunks_mut::<4>().0 {
-                                        blend_over_stored(pixel, color);
-                                    }
-                                }
-                            }
-                        }
-                        consumed = true;
-                    } else if let Some(gradient) = rect_gradient_span_z(
-                        &triangles[index],
-                        &triangles[index + 1],
-                        self.width,
-                        self.height,
-                        IGNORE_Z,
-                    ) {
-                        self.fill_gradient_rect_span(
-                            gradient,
-                            &triangles[index],
-                            &triangles[index + 1],
-                        );
-                        consumed = true;
-                    }
-                } else {
-                    consumed = true;
-                }
-            }
-            if consumed {
+            if self.rect_pair_step::<IGNORE_Z>(&triangles[index], &triangles[index + 1]) {
                 index += 2;
             } else {
                 self.draw_triangle_z::<IGNORE_Z>(&triangles[index]);
@@ -461,6 +1019,114 @@ impl Target<'_> {
         }
         if index < triangles.len() {
             self.draw_triangle_z::<IGNORE_Z>(&triangles[index]);
+        }
+    }
+
+    /// Rect-pair fill for one loop step over `first` and `second`.
+    /// Returns true when the pair was consumed as a rect (the
+    /// caller advances two triangles), matching the consumption
+    /// decision [`batch_z_steps`] simulates: an empty rect span, a
+    /// solid rect, or a gradient rect consumes; anything else
+    /// leaves both triangles to the single-triangle path.
+    #[inline(always)]
+    fn rect_pair_step<const IGNORE_Z: bool>(
+        &mut self,
+        first: &[Vertex; 3],
+        second: &[Vertex; 3],
+    ) -> bool {
+        let Some((x_start, x_end, y_start, y_end, color, solid)) =
+            rect_span_z::<IGNORE_Z>(first, second, self.width, self.height)
+        else {
+            return false;
+        };
+        if x_start >= x_end || y_start >= y_end {
+            return true;
+        }
+        if solid {
+            match color[3] {
+                255 => {
+                    self.fill_stored_span(
+                        x_start as usize,
+                        x_end as usize,
+                        y_start as usize,
+                        y_end as usize,
+                        color,
+                    );
+                }
+                0 => {}
+                _alpha => {
+                    for row in y_start.max(self.strip_top)..y_end.min(self.strip_bottom) {
+                        let start =
+                            (row - self.y_offset) as usize * self.stride + x_start as usize * 4;
+                        let end = start + (x_end - x_start) as usize * 4;
+                        for pixel in self.pixels[start..end].as_chunks_mut::<4>().0 {
+                            blend_over_stored(pixel, color);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        if let Some(gradient) =
+            rect_gradient_span_z(first, second, self.width, self.height, IGNORE_Z)
+        {
+            self.fill_gradient_rect_span(gradient, first, second);
+            return true;
+        }
+        false
+    }
+
+    /// Strip replay of [`Self::draw_batch_z_loop`] over the
+    /// simulated steps from [`batch_z_steps`]. A step advances to
+    /// the next step's index, so the rect-pair consumption matches
+    /// the serial loop exactly for every strip split. Steps whose
+    /// triangles cannot touch this strip's rows are skipped
+    /// without the rect geometry or triangle setup the serial
+    /// loop pays per chunk visit.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    pub(crate) fn draw_batch_z_steps<const IGNORE_Z: bool>(
+        &mut self,
+        batch: &Batch,
+        steps: &[u32],
+    ) {
+        let triangles = batch.vertices().as_chunks::<3>().0;
+        for (step, &head) in steps.iter().enumerate() {
+            let index = head as usize;
+            let Some(first) = triangles.get(index) else {
+                continue;
+            };
+            let next = steps
+                .get(step + 1)
+                .copied()
+                .map_or(triangles.len(), |n| n as usize);
+            let second = if next == index + 2 {
+                triangles.get(index + 1)
+            } else {
+                None
+            };
+            let overlaps = |tri: &[Vertex; 3]| {
+                tri_rows_overlap(
+                    [tri[0].position[1], tri[1].position[1], tri[2].position[1]],
+                    self.strip_top,
+                    self.strip_bottom,
+                    self.height,
+                )
+            };
+            if !overlaps(first) && !second.is_some_and(overlaps) {
+                continue;
+            }
+            match second {
+                Some(second) => {
+                    // The simulation consumed this pair, so the
+                    // step must consume here too. The single-draw
+                    // fallback only fires if a future edit breaks
+                    // that agreement.
+                    if !self.rect_pair_step::<IGNORE_Z>(first, second) {
+                        self.draw_triangle_z::<IGNORE_Z>(first);
+                    }
+                }
+                None => self.draw_triangle_z::<IGNORE_Z>(first),
+            }
         }
     }
 
@@ -490,6 +1156,11 @@ impl Target<'_> {
             return;
         }
         let (x_start, x_end, y_start, y_end, left, right, left_color, right_color, _) = gradient;
+        let y_start = y_start.max(self.strip_top);
+        let y_end = y_end.min(self.strip_bottom);
+        if y_start >= y_end {
+            return;
+        }
         let from: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(left_color[i]) / 255.));
         let to: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(right_color[i]) / 255.));
         let span = right - left;
@@ -505,7 +1176,7 @@ impl Target<'_> {
             (to[1] - from[1]) * 255.,
             (to[2] - from[2]) * 255.,
         ];
-        let row_start = y_start as usize * self.stride + x_start as usize * 4;
+        let row_start = (y_start - self.y_offset) as usize * self.stride + x_start as usize * 4;
         let tris = [ordered_nodes(first), ordered_nodes(second)];
         let mut ambiguous = [0u32; 512];
         let mut saved = [[0u8; 4]; 512];
@@ -551,7 +1222,8 @@ impl Target<'_> {
                 *pixel = color;
             }
             for row in y_start + 1..y_end {
-                let dst_base = row as usize * self.stride + block_start as usize * 4;
+                let dst_base =
+                    (row - self.y_offset) as usize * self.stride + block_start as usize * 4;
                 if ambiguous_count == 0 {
                     self.pixels
                         .copy_within(block_row_start..block_row_end, dst_base);
@@ -592,6 +1264,8 @@ impl Target<'_> {
         second: &[Vertex; 3],
     ) {
         let (x_start, x_end, y_start, y_end, top, bottom, top_color, bottom_color, _) = gradient;
+        let y_start = y_start.max(self.strip_top);
+        let y_end = y_end.min(self.strip_bottom);
         let from: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(top_color[i]) / 255.));
         let to: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(bottom_color[i]) / 255.));
         let span = bottom - top;
@@ -643,7 +1317,7 @@ impl Target<'_> {
         let py = f64::from(y) + 0.5;
         for (nodes, top_left, area) in tris {
             if let Some(w) = covered_weights(&nodes[0], &nodes[1], &nodes[2], top_left, px, py) {
-                let index = y as usize * self.stride + x as usize * 4;
+                let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
                 let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
                 blend_gradient_pixel(pixel, w, *area, [&nodes[0], &nodes[1], &nodes[2]]);
                 break;
@@ -671,17 +1345,41 @@ impl Target<'_> {
         }
     }
 
-    fn draw_composition(&mut self, layers: &[Layer<'_>], clear: Color) -> DrawResult {
+    fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
+        let layers = &scene.layers;
+        // The depth slice arrives sized by the public wrappers
+        // (or test helpers) through `ensure_depth_buffer` before
+        // this target exists.
+        #[cfg(feature = "soft")]
+        let mut depth_needed = false;
         for layer in layers {
             #[cfg(feature = "mesh3d")]
-            if let Some((_, nonempty)) = (*layer).explicit_view()
+            if let Some((view, nonempty)) = (*layer).explicit_view()
                 && nonempty
             {
-                return Err(Error::UnsupportedLayer);
+                #[cfg(feature = "soft")]
+                match layer {
+                    Layer::WorldView(..) => {
+                        view.validate().map_err(|_| Error::InvalidCamera)?;
+                        depth_needed = true;
+                    }
+                    _ => return Err(Error::UnsupportedLayer),
+                }
+                #[cfg(not(feature = "soft"))]
+                {
+                    let _ = view;
+                    return Err(Error::UnsupportedLayer);
+                }
             }
             match layer {
                 Layer::Flat(_) | Layer::Backdrop(_) | Layer::Empty => {}
                 Layer::World(batch) if batch.vertices().is_empty() => {}
+                #[cfg(feature = "soft")]
+                Layer::World(_) => {
+                    scene.camera.validate()?;
+                    depth_needed = true;
+                }
+                #[cfg(not(feature = "soft"))]
                 Layer::World(_) => return Err(Error::UnsupportedLayer),
                 #[cfg(feature = "mesh3d")]
                 Layer::WorldView(..) => {}
@@ -689,7 +1387,26 @@ impl Target<'_> {
                 Layer::IndexedWorld(mesh, instances, _)
                     if instances.is_empty() || mesh.indices().is_empty() => {}
                 #[cfg(feature = "mesh3d")]
-                Layer::IndexedWorld(_, _, _) => return Err(Error::UnsupportedLayer),
+                Layer::IndexedWorld(_, _instances, view) => {
+                    #[cfg(feature = "soft")]
+                    {
+                        match view {
+                            Some(view) => {
+                                view.validate().map_err(|_| Error::InvalidCamera)?;
+                            }
+                            None => scene.camera.validate()?,
+                        }
+                        for instance in *_instances {
+                            instance.validate()?;
+                        }
+                        depth_needed = true;
+                    }
+                    #[cfg(not(feature = "soft"))]
+                    {
+                        let _ = view;
+                        return Err(Error::UnsupportedLayer);
+                    }
+                }
                 #[cfg(feature = "textures")]
                 Layer::TexturedFlat(batch) | Layer::TexturedWorld(batch) => {
                     if !batch.vertices().is_empty() {
@@ -700,18 +1417,87 @@ impl Target<'_> {
                 Layer::TexturedWorldView(..) => {}
             }
         }
-        self.clear(clear);
+        #[cfg(feature = "soft")]
+        {
+            // Depth minima only feed the backdrop fast path. A
+            // composition without a backdrop layer never reads
+            // it, so the per-block scans stay off there.
+            self.track_depth_min = layers
+                .iter()
+                .any(|layer| matches!(layer, Layer::Backdrop(_)));
+        }
+        // The composition clear below fills every pixel before
+        // any layer draws, so a deferred color is overwritten.
+        // Validation returned above, so error paths keep it.
+        self.pending_clear = None;
+        #[cfg(all(feature = "soft", feature = "std"))]
+        let parallel_ahead =
+            self.pool.is_some() && composition_parallel_ahead(scene, self.width, self.height);
+        #[cfg(all(feature = "soft", feature = "std"))]
+        let cleared = depth_needed && self.dispatch_clear(scene.clear, true, parallel_ahead);
+        #[cfg(not(all(feature = "soft", feature = "std")))]
+        let cleared = false;
+        if !cleared {
+            self.clear(scene.clear);
+            #[cfg(feature = "soft")]
+            if depth_needed {
+                self.depth.fill(1.);
+                self.depth_min = 1.;
+            }
+        }
+        #[cfg(all(feature = "soft", feature = "std"))]
+        if cleared {
+            self.depth_min = 1.;
+        }
         for layer in layers {
             match layer {
                 Layer::Flat(batch) => self.draw_batch_z::<false>(batch),
-                Layer::Backdrop(batch) => self.draw_batch_z::<true>(batch),
+                Layer::Backdrop(batch) => {
+                    #[cfg(feature = "soft")]
+                    {
+                        // Without a world layer this composition did
+                        // not clear the depth buffer, so stale values
+                        // from an earlier composition must not test.
+                        // The cleared buffer is all far plane, which
+                        // the backdrop passes everywhere.
+                        if depth_needed {
+                            self.draw_backdrop(batch);
+                        } else {
+                            self.draw_batch_z::<true>(batch);
+                        }
+                    }
+                    #[cfg(not(feature = "soft"))]
+                    self.draw_batch_z::<true>(batch);
+                }
+                #[cfg(feature = "soft")]
+                Layer::World(batch) => {
+                    let proj = crate::soft::Projection::Camera(scene.camera);
+                    self.draw_world_batch(batch, &proj);
+                }
+                #[cfg(all(feature = "soft", feature = "mesh3d"))]
+                Layer::WorldView(batch, view) => {
+                    let proj = crate::soft::Projection::View(**view);
+                    self.draw_world_batch(batch, &proj);
+                }
+                #[cfg(all(feature = "soft", feature = "mesh3d"))]
+                Layer::IndexedWorld(mesh, instances, view) => {
+                    let owned;
+                    let proj = match view {
+                        Some(view) => crate::soft::Projection::View(**view),
+                        None => {
+                            owned = scene.camera.view();
+                            crate::soft::Projection::View(owned)
+                        }
+                    };
+                    self.draw_indexed_world(mesh, instances, &proj);
+                }
                 _ => {}
             }
         }
         Ok(())
     }
 
-    fn draw_triangle_z<const IGNORE_Z: bool>(&mut self, tri: &[Vertex; 3]) {
+    pub(crate) fn draw_triangle_z<const IGNORE_Z: bool>(&mut self, tri: &[Vertex; 3]) {
         // Flattening Z up front reuses the whole clip and coverage
         // path; only backdrop triangles pay the copy.
         let flattened;
@@ -820,8 +1606,10 @@ impl Target<'_> {
         let max_y = max_f64(max_f64(v0.y, v1.y), v2.y);
         let x_start = clamp_floor_u32(min_x, self.width);
         let x_end = clamp_ceil_u32(max_x, self.width);
-        let y_start = clamp_floor_u32(min_y, self.height);
-        let y_end = clamp_ceil_u32(max_y, self.height);
+        let y_start_raw = clamp_floor_u32(min_y, self.height);
+        let y_end_raw = clamp_ceil_u32(max_y, self.height);
+        let y_start = y_start_raw.max(self.strip_top);
+        let y_end = y_end_raw.min(self.strip_bottom);
         if x_start >= x_end || y_start >= y_end {
             return;
         }
@@ -866,6 +1654,8 @@ impl Target<'_> {
             span_prod,
             x_start,
             x_end,
+            y_start_raw,
+            y_end_raw,
             uniform,
             uniform_color,
             row_spans: false,
@@ -875,6 +1665,10 @@ impl Target<'_> {
         // scan below. The threshold is a cost gate, not a coverage one.
         if uniform.is_some() && x_end - x_start >= 8 {
             self.rasterize_thin(&span, y_start, y_end);
+            return;
+        }
+        #[cfg(feature = "soft")]
+        if self.try_rasterize_soft(&span) {
             return;
         }
         // Edge-slope row intervals skip bounding-box pixels outside the
@@ -919,7 +1713,7 @@ impl Target<'_> {
                 let Some(weights) = covered else {
                     continue;
                 };
-                let index = y as usize * self.stride + x as usize * 4;
+                let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
                 if let Some(color) = span.uniform {
                     self.pixels[index..index + 4].copy_from_slice(&color);
                     continue;
@@ -941,7 +1735,13 @@ impl Target<'_> {
     }
 
     #[inline]
-    fn blend_gradient_at(&mut self, index: usize, weights: [f64; 3], area: f64, nodes: [&Node; 3]) {
+    pub(crate) fn blend_gradient_at(
+        &mut self,
+        index: usize,
+        weights: [f64; 3],
+        area: f64,
+        nodes: [&Node; 3],
+    ) {
         let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
         blend_gradient_pixel(pixel, weights, area, nodes);
     }
@@ -972,8 +1772,8 @@ impl Target<'_> {
                 RowSpan::Span(start, end) => (start, end),
             };
             if let Some(color) = span.uniform {
-                let row_start = y as usize * self.stride + start as usize * 4;
-                let row_end = y as usize * self.stride + end as usize * 4;
+                let row_start = (y - self.y_offset) as usize * self.stride + start as usize * 4;
+                let row_end = (y - self.y_offset) as usize * self.stride + end as usize * 4;
                 self.pixels[row_start..row_end]
                     .as_chunks_mut::<4>()
                     .0
@@ -982,7 +1782,7 @@ impl Target<'_> {
             }
             if let Some(fg) = span.uniform_color {
                 for x in start..end {
-                    let index = y as usize * self.stride + x as usize * 4;
+                    let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
                     self.blend_uniform_color_at(index, fg);
                 }
                 continue;
@@ -990,7 +1790,7 @@ impl Target<'_> {
             for x in start..end {
                 let px = f64::from(x) + 0.5;
                 if let Some(weights) = covered_weights(v0, v1, v2, &span.top_left, px, py) {
-                    let index = y as usize * self.stride + x as usize * 4;
+                    let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
                     self.blend_gradient_at(index, weights, span.area, [v0, v1, v2]);
                 }
             }
@@ -1122,7 +1922,7 @@ impl Target<'_> {
             let (mut w, src) = direct_at(v0, v1, v2, px0, py, area);
             let mut src_q = to_q(src);
             let mut steps = 0u32;
-            let row_base = y as usize * self.stride;
+            let row_base = (y - self.y_offset) as usize * self.stride;
             for x in row_start..row_end {
                 if steps >= 128
                     || (!spanned
@@ -1211,7 +2011,7 @@ impl Target<'_> {
 /// Nodes of one vertex triangle in rasterize winding order with
 /// their top-left flags and doubled area, for exact per-pixel
 /// recomputation outside the rasterizer dispatch.
-fn ordered_nodes(tri: &[Vertex; 3]) -> ([Node; 3], [bool; 3], f64) {
+pub(crate) fn ordered_nodes(tri: &[Vertex; 3]) -> ([Node; 3], [bool; 3], f64) {
     let mut nodes = [Node::default(); 3];
     for (node, vertex) in nodes.iter_mut().zip(tri.iter()) {
         let [x, y, z] = vertex.position;
@@ -1236,7 +2036,14 @@ fn ordered_nodes(tri: &[Vertex; 3]) -> ([Node; 3], [bool; 3], f64) {
 }
 
 #[inline(never)]
-fn direct_at(v0: &Node, v1: &Node, v2: &Node, px: f64, py: f64, area: f64) -> ([f64; 3], [f64; 4]) {
+pub(crate) fn direct_at(
+    v0: &Node,
+    v1: &Node,
+    v2: &Node,
+    px: f64,
+    py: f64,
+    area: f64,
+) -> ([f64; 3], [f64; 4]) {
     let w = [
         edge(*v1, *v2, px, py),
         edge(*v2, *v0, px, py),
@@ -1246,7 +2053,12 @@ fn direct_at(v0: &Node, v1: &Node, v2: &Node, px: f64, py: f64, area: f64) -> ([
 }
 
 #[inline]
-fn blend_gradient_pixel(pixel: &mut [u8; 4], weights: [f64; 3], area: f64, nodes: [&Node; 3]) {
+pub(crate) fn blend_gradient_pixel(
+    pixel: &mut [u8; 4],
+    weights: [f64; 3],
+    area: f64,
+    nodes: [&Node; 3],
+) {
     let src = src_from_weights(weights, area, nodes);
     let alpha = src[3];
     let rest = 1. - alpha;
@@ -1264,7 +2076,7 @@ fn blend_gradient_pixel(pixel: &mut [u8; 4], weights: [f64; 3], area: f64, nodes
 }
 
 #[inline]
-fn src_from_weights(w: [f64; 3], area: f64, nodes: [&Node; 3]) -> [f64; 4] {
+pub(crate) fn src_from_weights(w: [f64; 3], area: f64, nodes: [&Node; 3]) -> [f64; 4] {
     let weights = [w[0] / area, w[1] / area, w[2] / area];
     let mut src = [0.; 4];
     for (weight, node) in weights.iter().zip(nodes) {
@@ -1280,15 +2092,22 @@ fn src_from_weights(w: [f64; 3], area: f64, nodes: [&Node; 3]) -> [f64; 4] {
 /// shortcut, `row_spans` turns on corrected row intervals inside
 /// the stepped fill, and `span_prod` feeds the waste estimates.
 #[derive(Clone, Copy)]
-struct Span {
-    tri: [Node; 3],
-    top_left: [bool; 3],
-    area: f64,
-    span_prod: f64,
-    x_start: u32,
-    x_end: u32,
+pub(crate) struct Span {
+    pub(crate) tri: [Node; 3],
+    pub(crate) top_left: [bool; 3],
+    pub(crate) area: f64,
+    pub(crate) span_prod: f64,
+    pub(crate) x_start: u32,
+    pub(crate) x_end: u32,
+    /// Raw clamped row bounds before the strip intersection
+    /// the scalar walk applies. The soft plan builder needs
+    /// the unclamped bounds it would compute itself.
+    #[allow(dead_code)]
+    pub(crate) y_start_raw: u32,
+    #[allow(dead_code)]
+    pub(crate) y_end_raw: u32,
     uniform: Option<Color>,
-    uniform_color: Option<Color>,
+    pub(crate) uniform_color: Option<Color>,
     row_spans: bool,
 }
 
@@ -1356,11 +2175,11 @@ enum RowSpan {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Node {
-    x: f64,
-    y: f64,
-    z: f64,
-    color: [f32; 4],
+pub(crate) struct Node {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) z: f64,
+    pub(crate) color: [f32; 4],
 }
 
 // Bounds at the call sites are ordered and finite (0 and a u32 extent, or
@@ -1462,7 +2281,7 @@ fn ceil_f64(value: f64) -> f64 {
 /// values clamp to zero either way, so truncation matches floor
 /// after the clamp.
 #[inline]
-fn clamp_floor_u32(value: f64, max: u32) -> u32 {
+pub(crate) fn clamp_floor_u32(value: f64, max: u32) -> u32 {
     if value <= 0. {
         0
     } else if value >= f64::from(max) {
@@ -1474,7 +2293,7 @@ fn clamp_floor_u32(value: f64, max: u32) -> u32 {
 
 /// `ceil(value)` clamped to `0..=max` as an index.
 #[inline]
-fn clamp_ceil_u32(value: f64, max: u32) -> u32 {
+pub(crate) fn clamp_ceil_u32(value: f64, max: u32) -> u32 {
     if value <= 0. {
         0
     } else if value >= f64::from(max) {
@@ -1723,7 +2542,7 @@ fn covered(v0: &Node, v1: &Node, v2: &Node, top_left: &[bool; 3], px: f64, py: f
 /// Evaluates the same edge functions in the same order as a direct
 /// per-pixel computation, so coverage and ties match exactly.
 #[inline]
-fn covered_weights(
+pub(crate) fn covered_weights(
     v0: &Node,
     v1: &Node,
     v2: &Node,
@@ -1999,11 +2818,39 @@ fn rect_corners(
     Some((left, right, top, bottom, classified))
 }
 
+/// Conservative row-overlap test for a flat or backdrop
+/// triangle from its screen-space vertex Y values. Runners
+/// that visit every entry per chunk skip the triangles a chunk
+/// cannot touch instead of paying their full setup per visit.
+/// Non-finite coordinates never skip: the draw paths own the
+/// exact handling of those.
+#[cfg(all(feature = "soft", feature = "std"))]
+pub(crate) fn tri_rows_overlap(ys: [f32; 3], top: u32, bottom: u32, height: u32) -> bool {
+    if !ys.iter().all(|y| y.is_finite()) {
+        return true;
+    }
+    let lo = clamp_floor_u32(
+        ys.iter()
+            .copied()
+            .map(f64::from)
+            .fold(f64::INFINITY, f64::min),
+        height,
+    );
+    let hi = clamp_ceil_u32(
+        ys.iter()
+            .copied()
+            .map(f64::from)
+            .fold(f64::NEG_INFINITY, f64::max),
+        height,
+    );
+    lo < bottom && hi > top
+}
+
 /// The solid span of a rect pair. An empty span keeps the first
 /// corner color, matching the culled-pair return the geometry
 /// checks produced before the color scan.
 #[inline]
-fn rect_span_z<const IGNORE_Z: bool>(
+pub(crate) fn rect_span_z<const IGNORE_Z: bool>(
     first: &[Vertex; 3],
     second: &[Vertex; 3],
     width: u32,
@@ -2112,6 +2959,68 @@ fn rect_gradient_span_z(
     }
 }
 
+/// Whether one `draw_batch_z_loop` step over `first` and `second`
+/// consumes both triangles as a rect pair, without filling
+/// anything. Mirrors the decision in `Target::rect_pair_step`:
+/// an empty rect span, a solid rect, or a gradient rect consumes.
+#[cfg(all(feature = "soft", feature = "std"))]
+#[inline]
+fn rect_pair_consumed<const IGNORE_Z: bool>(
+    first: &[Vertex; 3],
+    second: &[Vertex; 3],
+    width: u32,
+    height: u32,
+) -> bool {
+    let Some((x_start, x_end, y_start, y_end, _color, solid)) =
+        rect_span_z::<IGNORE_Z>(first, second, width, height)
+    else {
+        return false;
+    };
+    if x_start >= x_end || y_start >= y_end || solid {
+        return true;
+    }
+    rect_gradient_span_z(first, second, width, height, IGNORE_Z).is_some()
+}
+
+/// Simulate the `draw_batch_z_loop` consumption of one batch into
+/// `steps`: the triangle index each step starts at, in order.
+/// The final odd triangle, when the loop draws it singly after
+/// the pair loop, is its own step. Returns false on capacity
+/// failure and leaves `steps` cleared, so the caller falls back
+/// to the scanning loop. Capacity persists in the caller's
+/// buffer across draws.
+#[cfg(all(feature = "soft", feature = "std"))]
+pub(crate) fn batch_z_steps<const IGNORE_Z: bool>(
+    batch: &Batch,
+    width: u32,
+    height: u32,
+    steps: &mut Vec<u32>,
+) -> bool {
+    let triangles = batch.vertices().as_chunks::<3>().0;
+    steps.clear();
+    if crate::reserve_exact(steps, triangles.len()).is_err() {
+        return false;
+    }
+    let mut index = 0;
+    while index + 1 < triangles.len() {
+        steps.push(index as u32);
+        index += if rect_pair_consumed::<IGNORE_Z>(
+            &triangles[index],
+            &triangles[index + 1],
+            width,
+            height,
+        ) {
+            2
+        } else {
+            1
+        };
+    }
+    if index < triangles.len() {
+        steps.push(index as u32);
+    }
+    true
+}
+
 /// The shared color when every vertex has the same fully opaque color
 /// and the triangle is fat enough that filling it directly returns the
 /// same bytes as blending. Eligibility needs
@@ -2154,8 +3063,31 @@ fn uniform_color(
 }
 
 #[inline]
+pub(crate) fn edge_xy(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 {
+    (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+}
+
+#[inline]
+pub(crate) fn top_left_xy(ax: f64, ay: f64, bx: f64, by: f64) -> bool {
+    let dy = by - ay;
+    dy < 0. || (dy == 0. && bx > ax)
+}
+
+/// Raw edge weights at a point, in winding order. Only the soft
+/// rasterizer calls this. The scalar path keeps its own fused
+/// `covered_weights` check, which short-circuits outside pixels.
+#[cfg(feature = "soft")]
+pub(crate) fn weights_at(xs: [f64; 3], ys: [f64; 3], px: f64, py: f64) -> [f64; 3] {
+    [
+        edge_xy(xs[1], ys[1], xs[2], ys[2], px, py),
+        edge_xy(xs[2], ys[2], xs[0], ys[0], px, py),
+        edge_xy(xs[0], ys[0], xs[1], ys[1], px, py),
+    ]
+}
+
+#[inline]
 fn edge(a: Node, b: Node, px: f64, py: f64) -> f64 {
-    (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x)
+    edge_xy(a.x, a.y, b.x, b.y, px, py)
 }
 
 /// In the positive winding used by the rasterizer, top and left edges
@@ -2163,8 +3095,7 @@ fn edge(a: Node, b: Node, px: f64, py: f64) -> f64 {
 /// excludes them, which keeps shared edges drawn exactly once.
 #[inline]
 fn is_top_left(a: Node, b: Node) -> bool {
-    let dy = b.y - a.y;
-    dy < 0. || (dy == 0. && b.x > a.x)
+    top_left_xy(a.x, a.y, b.x, b.y)
 }
 
 fn clip_z(input: &[Node], plane: f64, above: bool, out: &mut [Node; 8]) -> usize {
@@ -2320,7 +3251,318 @@ mod tests {
         expected[index + 3] = (blended * 255. + 0.5) as u8;
     }
 
-    fn assert_draw_matches(
+    /// Soft color contract check: every byte within one step of
+    /// the direct reference (see blend_core). Coverage flips and
+    /// depth-order changes move a byte by far more than one, so
+    /// this still pins coverage, ordering and ties exactly.
+    fn assert_within_one(got: &[u8], want: &[u8], context: &str) {
+        assert_eq!(got.len(), want.len(), "{context}");
+        for (index, (g, w)) in got.iter().zip(want).enumerate() {
+            assert!(
+                g.abs_diff(*w) <= 1,
+                "{context}: byte {index} got {g} want {w}"
+            );
+        }
+    }
+
+    /// Negative control for the helper above. A two-step delta
+    /// in any channel must fail, so the scenes guarded by this
+    /// helper cannot pass vacuously if the check ever weakens.
+    #[test]
+    #[should_panic(expected = "negative control")]
+    fn assert_within_one_rejects_a_two_step_delta() {
+        assert_within_one(&[12, 20, 30, 255], &[10, 20, 30, 255], "negative control");
+    }
+
+    #[test]
+    fn assert_within_one_accepts_a_one_step_delta() {
+        assert_within_one(&[11, 19, 31, 254], &[10, 20, 30, 255], "positive control");
+    }
+
+    /// Regression for the fixed-point row seed. The bounding
+    /// box corner of a thin diagonal triangle lies far outside
+    /// the triangle, so the extrapolated seed source can
+    /// exceed i32 range. Seeding through a saturating i32 cast
+    /// rendered the far edge pure red against the scalar
+    /// renderer's midpoint color.
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_flat_thin_diagonal_seed_stays_within_one() {
+        let clear = [9, 16, 33, 255];
+        let v = |x, y, color| Vertex::new([x, y, 0.], color);
+        let mut batch = Batch::default();
+        batch
+            .triangle([
+                v(0., 1024., [0, 0, 0, 255]),
+                v(1024., 0., [0, 0, 0, 255]),
+                v(1024., 2., [255, 0, 0, 255]),
+            ])
+            .unwrap();
+        let want = soft_flat_pixels(&batch, 1024, 1024, clear, None, true);
+        for lanes in [4u8, 8, 16] {
+            let got = soft_flat_pixels(&batch, 1024, 1024, clear, Some(lanes), false);
+            assert_within_one(&got, &want, &format!("thin diagonal lanes {lanes}"));
+        }
+    }
+
+    /// Regression for repeated translucent blending. Step
+    /// rounding accumulated from a stepped row seed compounds
+    /// across source-over draws and broke the one-step bound
+    /// at wide widths and low alpha (soft read red 0 where
+    /// scalar read 2 after two draws at alpha 1). Translucent
+    /// rows now seed and resync from direct evaluation.
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_flat_repeated_translucent_draws_stay_within_one() {
+        let v = |x, y, color| Vertex::new([x, y, 0.], color);
+        let mut batch = Batch::default();
+        batch
+            .triangle([
+                v(0., 0., [0, 0, 0, 1]),
+                v(30000., 0., [255, 255, 255, 1]),
+                v(30000., 2., [255, 255, 255, 1]),
+            ])
+            .unwrap();
+        let draw = |lanes: u8, skip: bool| {
+            let mut offscreen = Offscreen::new(30000, 2).unwrap();
+            offscreen.clear([0, 0, 0, 0]);
+            {
+                let mut target = offscreen.target();
+                target.lanes_override = Some(lanes);
+                target.skip_simd = skip;
+                target.draw_batch_z::<false>(&batch);
+                target.draw_batch_z::<false>(&batch);
+            }
+            offscreen.pixels().to_vec()
+        };
+        let want = draw(8, true);
+        for lanes in [4u8, 8, 16] {
+            assert_within_one(&draw(lanes, false), &want, &format!("trans lanes {lanes}"));
+        }
+    }
+
+    /// A plan-ineligible sliver that the serial path culls or
+    /// depth-rejects before tripping its fallback guard must
+    /// not downgrade later plans in scratch builds. The sliver
+    /// here projects fully off the right edge with a tiny
+    /// projected area, so plan classification alone marks it
+    /// ineligible while serial rendering returns from the
+    /// narrow depth reject without touching the guard. Output
+    /// must not depend on the worker count.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    #[test]
+    fn soft_world_culled_sliver_does_not_trip_the_scratch_guard() {
+        fn sphere_mesh() -> crate::Mesh {
+            const RINGS: usize = 24;
+            const SEGS: usize = 36;
+            let mut vertices = Vec::with_capacity((RINGS + 1) * SEGS);
+            for ring in 0..=RINGS {
+                let phi = std::f64::consts::PI * ring as f64 / RINGS as f64;
+                let (sin_phi, cos_phi) = phi.sin_cos();
+                for seg in 0..SEGS {
+                    let theta = 2. * std::f64::consts::PI * seg as f64 / SEGS as f64;
+                    let (sin_theta, cos_theta) = theta.sin_cos();
+                    let color = [
+                        (128. + 120. * sin_theta) as u8,
+                        (128. + 120. * cos_phi) as u8,
+                        (128. + 120. * cos_theta) as u8,
+                        255,
+                    ];
+                    vertices.push(Vertex::new(
+                        [
+                            (2.2 * sin_phi * cos_theta) as f32,
+                            (2.2 * cos_phi) as f32,
+                            (2.2 * sin_phi * sin_theta) as f32,
+                        ],
+                        color,
+                    ));
+                }
+            }
+            let mut indices = Vec::with_capacity(RINGS * SEGS * 6);
+            for ring in 0..RINGS {
+                for seg in 0..SEGS {
+                    let a = (ring * SEGS + seg) as u32;
+                    let b = (ring * SEGS + (seg + 1) % SEGS) as u32;
+                    let c = ((ring + 1) * SEGS + seg) as u32;
+                    let d = ((ring + 1) * SEGS + seg) as u32;
+                    indices.extend_from_slice(&[a, c, b, b, c, d]);
+                }
+            }
+            crate::Mesh::new(&vertices, &indices).unwrap()
+        }
+        let mut batch = Batch::default();
+        batch
+            .triangle([
+                Vertex::new([100., -1., 0.], [255, 0, 0, 255]),
+                Vertex::new([102., 1., 0.], [255, 0, 0, 255]),
+                Vertex::new([102., 1.0000001, 0.], [255, 0, 0, 255]),
+            ])
+            .unwrap();
+        batch
+            .mesh_instance(&sphere_mesh(), crate::Transform3D::IDENTITY)
+            .unwrap();
+        let draw = |threads: usize| {
+            let mut target = Offscreen::with_threads(512, 384, threads).unwrap();
+            target
+                .draw_composition(&Composition {
+                    clear: [9, 16, 33, 255],
+                    camera: Camera::default(),
+                    layers: [Layer::World(&batch)],
+                })
+                .unwrap();
+            target.pixels().to_vec()
+        };
+        let one = draw(1);
+        assert_eq!(draw(4), one, "threads=4 diverged from serial");
+        assert_eq!(draw(8), one, "threads=8 diverged from serial");
+    }
+
+    /// A plan-ineligible sliver that an earlier triangle in the
+    /// same batch depth-rejects must not trip the scratch guard:
+    /// serial rendering rejects it at its turn, after the
+    /// occluder has written depth, and keeps later plans on the
+    /// kernel. Scratch builds classify against the depth at
+    /// batch start, which has no occluder yet, so the band pass
+    /// re-evaluates the sliver against the simulated depth at
+    /// its turn before downgrading anything. Output bytes must
+    /// not depend on the worker count.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    #[test]
+    fn soft_world_same_batch_occluded_sliver_does_not_trip_the_scratch_guard() {
+        let mut batch = Batch::default();
+        let quad_color: Color = [180, 40, 40, 255];
+        let bl = Vertex::new([-3., -2.25, 2.5], quad_color);
+        let br = Vertex::new([3., -2.25, 2.5], quad_color);
+        let tr = Vertex::new([3., 2.25, 2.5], quad_color);
+        let tl = Vertex::new([-3., 2.25, 2.5], quad_color);
+        batch.triangle([bl, br, tr]).unwrap();
+        batch.triangle([bl, tr, tl]).unwrap();
+        // Thin diagonal sliver behind the occluder, one f32 ulp
+        // thick at the far corner, so the plan sliver guard
+        // rejects it while its bounding rect stays on screen.
+        batch
+            .triangle([
+                Vertex::new([-2., -2., 0.], [0, 255, 0, 255]),
+                Vertex::new([2., 2., 0.], [0, 255, 0, 255]),
+                Vertex::new([2., 2.0000002, 0.], [0, 255, 0, 255]),
+            ])
+            .unwrap();
+        // Visible gradients in front of the occluder. Their
+        // kernel bytes differ from the scalar bytes somewhere,
+        // so a spurious guard trip shows up as a byte diff.
+        batch
+            .triangle([
+                Vertex::new([-1.6, -1.3, 3.2], [255, 30, 20, 255]),
+                Vertex::new([1.9, -1.0, 3.2], [30, 255, 120, 255]),
+                Vertex::new([0.3, 1.7, 3.2], [40, 90, 255, 190]),
+            ])
+            .unwrap();
+        batch
+            .triangle([
+                Vertex::new([-1.9, 1.5, 3.6], [240, 200, 30, 255]),
+                Vertex::new([0.2, 1.9, 3.6], [30, 220, 240, 255]),
+                Vertex::new([2.0, 0.4, 3.6], [200, 60, 220, 220]),
+            ])
+            .unwrap();
+        let draw = |threads: usize| {
+            let mut target = Offscreen::with_threads(512, 384, threads).unwrap();
+            target
+                .draw_composition(&Composition {
+                    clear: [9, 16, 33, 255],
+                    camera: Camera::default(),
+                    layers: [Layer::World(&batch)],
+                })
+                .unwrap();
+            target.pixels().to_vec()
+        };
+        let one = draw(1);
+        assert_eq!(draw(4), one, "threads=4 diverged from serial");
+        assert_eq!(draw(8), one, "threads=8 diverged from serial");
+    }
+
+    /// The visible counterpart of the same-batch occluder case:
+    /// a plan-ineligible sliver in front of the occluder draws
+    /// and trips the serial guard, so later gradients replay
+    /// scalar at every thread count. The simulated turn-time
+    /// depth must not drop it.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    #[test]
+    fn soft_world_visible_sliver_still_trips_the_scratch_guard() {
+        let mut batch = Batch::default();
+        let quad_color: Color = [180, 40, 40, 255];
+        let bl = Vertex::new([-3., -2.25, 2.5], quad_color);
+        let br = Vertex::new([3., -2.25, 2.5], quad_color);
+        let tr = Vertex::new([3., 2.25, 2.5], quad_color);
+        let tl = Vertex::new([-3., 2.25, 2.5], quad_color);
+        batch.triangle([bl, br, tr]).unwrap();
+        batch.triangle([bl, tr, tl]).unwrap();
+        batch
+            .triangle([
+                Vertex::new([-2., -2., 3.], [0, 255, 0, 255]),
+                Vertex::new([2., 2., 3.], [0, 255, 0, 255]),
+                Vertex::new([2., 2.0000002, 3.], [0, 255, 0, 255]),
+            ])
+            .unwrap();
+        batch
+            .triangle([
+                Vertex::new([-1.6, -1.3, 3.2], [255, 30, 20, 255]),
+                Vertex::new([1.9, -1.0, 3.2], [30, 255, 120, 255]),
+                Vertex::new([0.3, 1.7, 3.2], [40, 90, 255, 190]),
+            ])
+            .unwrap();
+        batch
+            .triangle([
+                Vertex::new([-1.9, 1.5, 3.6], [240, 200, 30, 255]),
+                Vertex::new([0.2, 1.9, 3.6], [30, 220, 240, 255]),
+                Vertex::new([2.0, 0.4, 3.6], [200, 60, 220, 220]),
+            ])
+            .unwrap();
+        let draw = |threads: usize| {
+            let mut target = Offscreen::with_threads(512, 384, threads).unwrap();
+            target
+                .draw_composition(&Composition {
+                    clear: [9, 16, 33, 255],
+                    camera: Camera::default(),
+                    layers: [Layer::World(&batch)],
+                })
+                .unwrap();
+            target.pixels().to_vec()
+        };
+        let one = draw(1);
+        assert_eq!(draw(4), one, "threads=4 diverged from serial");
+        assert_eq!(draw(8), one, "threads=8 diverged from serial");
+    }
+
+    /// Row accumulator state is anchored at the triangle top,
+    /// so strips starting mid-triangle step the same state the
+    /// serial path carries. Output bytes must not depend on
+    /// the worker count.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    #[test]
+    fn soft_flat_output_does_not_depend_on_thread_count() {
+        let clear = [9, 16, 33, 255];
+        let v = |x, y, color| Vertex::new([x, y, 0.], color);
+        let mut batch = Batch::default();
+        batch
+            .triangle([
+                v(0., 0., [60, 107, 206, 255]),
+                v(512., 50., [213, 48, 207, 255]),
+                v(100., 384., [226, 217, 100, 255]),
+            ])
+            .unwrap();
+        let draw = |threads: usize| {
+            let mut target = Offscreen::new(512, 384).unwrap();
+            target.set_threads(threads);
+            target.clear(clear);
+            target.draw_batch(&batch);
+            target.pixels().to_vec()
+        };
+        let one = draw(1);
+        assert_eq!(draw(4), one);
+        assert_eq!(draw(8), one);
+    }
+
+    fn assert_draw_within_one(
         width: u32,
         height: u32,
         tri: [(f32, f32); 3],
@@ -2337,7 +3579,7 @@ mod tests {
             .unwrap();
         let mut offscreen = target(width, height, clear);
         offscreen.draw_batch(&batch);
-        assert_eq!(offscreen.pixels(), expected, "{tri:?} {colors:?}");
+        assert_within_one(offscreen.pixels(), expected, &format!("{tri:?} {colors:?}"));
     }
 
     fn reference_blend(dst: Color, src: Color) -> Color {
@@ -2822,7 +4064,7 @@ mod tests {
                 }
             }
         }
-        assert_draw_matches(width, height, tri, colors, CLEAR, &expected);
+        assert_draw_within_one(width, height, tri, colors, CLEAR, &expected);
     }
 
     fn thin_forced(width: u32, height: u32, tri: &[(f32, f32); 3], colors: &[Color; 3]) -> bool {
@@ -2848,6 +4090,8 @@ mod tests {
             span_prod,
             x_start: b.x_start,
             x_end: b.x_end,
+            y_start_raw: b.y_start,
+            y_end_raw: b.y_end,
             uniform,
             uniform_color,
             row_spans: false,
@@ -2909,7 +4153,7 @@ mod tests {
                 }
             }
         }
-        assert_draw_matches(width, height, tri, colors, CLEAR, &expected);
+        assert_draw_within_one(width, height, tri, colors, CLEAR, &expected);
     }
 
     fn assert_thin_matches_scan(
@@ -2940,6 +4184,8 @@ mod tests {
             span_prod: (b.max_x - b.min_x + 1.) * (b.max_y - b.min_y + 1.),
             x_start,
             x_end,
+            y_start_raw: b.y_start,
+            y_end_raw: b.y_end,
             uniform,
             uniform_color,
             row_spans: false,
@@ -2950,10 +4196,10 @@ mod tests {
             thin.target().rasterize_thin(&span, y_start, y_end);
             scan.target().scan_rows(&span, y_start, y_end);
         }
-        assert_eq!(
+        assert_within_one(
             thin.pixels(),
             scan.pixels(),
-            "{tri:?} {colors:?} {uniform:?} {uniform_color:?}"
+            &format!("{tri:?} {colors:?} {uniform:?} {uniform_color:?}"),
         );
     }
 
@@ -3343,7 +4589,7 @@ mod tests {
             (clipped, [17, 231, 99, 128]),
         ] {
             let mut offscreen = Offscreen::new(48, 32).unwrap();
-            for pixel in offscreen.pixels.as_chunks_mut::<4>().0 {
+            for pixel in offscreen.buf_mut().as_chunks_mut::<4>().0 {
                 *pixel = core::array::from_fn(|_| rng.next() as u8);
             }
             let before = offscreen.pixels().to_vec();
@@ -3561,14 +4807,26 @@ mod tests {
             .triangle([Vertex::new([0., 0., 0.], [255; 4]); 3])
             .unwrap();
         let mut offscreen = target(2, 2, [7, 8, 9, 255]);
+        #[cfg(not(feature = "soft"))]
         let before = offscreen.pixels().to_vec();
         let rejected = offscreen.draw_composition(&Composition {
             clear: [255; 4],
             camera: Camera::default(),
             layers: [Layer::Flat(&flat), Layer::World(&world)],
         });
-        assert_eq!(rejected, Err(Error::UnsupportedLayer));
-        assert_eq!(offscreen.pixels(), before.as_slice());
+        #[cfg(feature = "soft")]
+        {
+            // The soft renderer draws world layers. This triangle
+            // is degenerate at the screen center, so only the
+            // clear lands.
+            assert_eq!(rejected, Ok(()));
+            assert!(offscreen.pixels().iter().all(|&b| b == 255));
+        }
+        #[cfg(not(feature = "soft"))]
+        {
+            assert_eq!(rejected, Err(Error::UnsupportedLayer));
+            assert_eq!(offscreen.pixels(), before.as_slice());
+        }
         // An empty world layer draws nothing.
         let empty = Batch::default();
         offscreen
@@ -4680,7 +5938,7 @@ mod tests {
             {
                 let mut surface =
                     SurfaceMut::new(&mut buffer[prefix..], width, height, stride).unwrap();
-                draw_frozen_scene(&mut surface.target);
+                draw_frozen_scene(&mut surface.target());
             }
             assert_eq!(
                 visible_rows(&buffer, prefix, stride, width, height),
@@ -4751,6 +6009,7 @@ mod tests {
         let (width, height, stride) = (8, 5, 8 * 4 + 6);
         let extent = (height as usize - 1) * stride + width as usize * 4;
         let mut buffer = vec![SENTINEL; 2 + extent + 3];
+        #[cfg(not(feature = "soft"))]
         let before = buffer.clone();
         let mut world = Batch::default();
         world
@@ -4764,8 +6023,23 @@ mod tests {
                 layers: [Layer::World(&world)],
             })
         };
-        assert_eq!(rejected, Err(Error::UnsupportedLayer));
-        assert_eq!(buffer, before, "rejected composition touched bytes");
+        #[cfg(feature = "soft")]
+        {
+            // The soft renderer draws world layers into borrowed
+            // memory. Only the clear lands for this degenerate
+            // triangle, and padding stays untouched.
+            assert_eq!(rejected, Ok(()));
+            let want: Vec<u8> = vec![255; width as usize * height as usize * 4];
+            assert_eq!(
+                visible_rows(&buffer, 2, stride, width, height),
+                want.as_slice()
+            );
+        }
+        #[cfg(not(feature = "soft"))]
+        {
+            assert_eq!(rejected, Err(Error::UnsupportedLayer));
+            assert_eq!(buffer, before, "rejected composition touched bytes");
+        }
 
         // Backdrop ignores Z and flat layers draw in order, exactly
         // as the owned target draws them.
@@ -4907,5 +6181,1537 @@ mod tests {
             );
             assert_sentinels(&buffer, 2, stride, width, height, 4);
         }
+    }
+
+    #[cfg(feature = "soft")]
+    fn soft_flat_pixels(
+        batch: &Batch,
+        width: u32,
+        height: u32,
+        clear: Color,
+        lanes: Option<u8>,
+        skip: bool,
+    ) -> Vec<u8> {
+        let mut offscreen = Offscreen::new(width, height).unwrap();
+        offscreen.clear(clear);
+        {
+            let mut target = offscreen.target();
+            target.lanes_override = lanes;
+            target.skip_simd = skip;
+            target.draw_batch_z::<false>(batch);
+        }
+        offscreen.pixels().to_vec()
+    }
+
+    #[cfg(feature = "soft")]
+    fn soft_deck(rng: &mut TestRng) -> Batch {
+        let mut batch = Batch::default();
+        for _ in 0..60 {
+            let tri = core::array::from_fn(|_| {
+                Vertex::new(
+                    [rng.below(140) as f32 - 30., rng.below(110) as f32 - 25., 0.],
+                    [
+                        rng.next() as u8,
+                        rng.next() as u8,
+                        rng.next() as u8,
+                        [0, 128, 255][rng.below(3)],
+                    ],
+                )
+            });
+            batch.triangle(tri).unwrap();
+        }
+        // Wide translucent gradient, a sliver and a zero-alpha quad.
+        let v = |x, y, color| Vertex::new([x, y, 0.], color);
+        batch
+            .triangle([
+                v(2., 4., [255, 0, 0, 200]),
+                v(62., 4., [0, 255, 0, 90]),
+                v(62., 44., [0, 0, 255, 200]),
+            ])
+            .unwrap();
+        batch
+            .triangle([
+                v(4., 20., [255; 4]),
+                v(60., 20.001, [255; 4]),
+                v(32., 20.002, [255; 4]),
+            ])
+            .unwrap();
+        batch.rect(10., 10., 20., 12., [40, 80, 120, 0]).unwrap();
+        // Thin diagonal: most of the bounding box is outside.
+        batch
+            .triangle([
+                v(0., 0., [255, 0, 0, 255]),
+                v(63., 47., [0, 255, 0, 200]),
+                v(63., 46., [0, 0, 255, 128]),
+            ])
+            .unwrap();
+        batch
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_flat_matches_scalar_on_a_random_deck() {
+        let clear = [9, 16, 33, 255];
+        for seed in [1u64, 7, 42, 0x5eed] {
+            let mut rng = TestRng::new(seed);
+            let batch = soft_deck(&mut rng);
+            let want = soft_flat_pixels(&batch, 64, 48, clear, None, true);
+            for lanes in [4u8, 8, 16] {
+                let got = soft_flat_pixels(&batch, 64, 48, clear, Some(lanes), false);
+                assert_within_one(&got, &want, &format!("seed {seed} lanes {lanes}"));
+            }
+            let got = soft_flat_pixels(&batch, 64, 48, clear, None, false);
+            assert_within_one(&got, &want, &format!("seed {seed} dispatched"));
+        }
+    }
+
+    /// Tail blocks at the right edge: interior spans ending at
+    /// the target edge run the masked tail kernel (or its scalar
+    /// fallback when the block would leave the row), in every
+    /// blend mode, at every lane width. The fringe past the span
+    /// end draws before the masked block loads the destination,
+    /// so a double blend or a kept stale lane shows up here as
+    /// more than a one-step delta.
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_flat_tail_blocks_match_scalar_at_the_right_edge() {
+        let clear = [9, 16, 33, 255];
+        let v = |x, y, color| Vertex::new([x, y, 0.], color);
+        let mut batch = Batch::default();
+        // Opaque span ending flush with the right edge.
+        batch
+            .triangle([
+                v(20., 2., [255, 0, 0, 255]),
+                v(64., 2., [0, 255, 0, 255]),
+                v(64., 30., [0, 0, 255, 255]),
+            ])
+            .unwrap();
+        // Constant-alpha span overrunning the right edge.
+        batch
+            .triangle([
+                v(18., 34., [255, 255, 0, 128]),
+                v(80., 34., [0, 255, 255, 128]),
+                v(80., 47., [255, 0, 255, 128]),
+            ])
+            .unwrap();
+        // General-alpha diagonal ending mid-row on every row.
+        batch
+            .triangle([
+                v(2., 6., [255, 0, 0, 64]),
+                v(50., 20., [0, 255, 0, 160]),
+                v(6., 44., [0, 0, 255, 255]),
+            ])
+            .unwrap();
+        let want = soft_flat_pixels(&batch, 64, 48, clear, None, true);
+        for lanes in [4u8, 8, 16] {
+            let got = soft_flat_pixels(&batch, 64, 48, clear, Some(lanes), false);
+            assert_within_one(&got, &want, &format!("tail lanes {lanes}"));
+        }
+        let got = soft_flat_pixels(&batch, 64, 48, clear, None, false);
+        assert_within_one(&got, &want, "tail dispatched");
+    }
+
+    /// Saturated steep gradients: the opaque clamp moved from
+    /// the kernel into the rasterizers relies on the stepped
+    /// value staying within half a byte of the true source at
+    /// every interior lane (see blend_core). These decks put
+    /// channels at 0 and 255 with long spans so an unbounded
+    /// overshoot would bleed into the neighboring packed
+    /// channel and show up here as a multi-step delta.
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_saturated_gradient_stays_within_one_step() {
+        let clear = [9, 16, 33, 255];
+        let mut batch = Batch::default();
+        for tri in [
+            [
+                Vertex::new([0., 0., 0.], [255, 0, 255, 255]),
+                Vertex::new([63., 0., 0.], [255, 255, 0, 255]),
+                Vertex::new([0., 47., 0.], [0, 255, 255, 255]),
+            ],
+            [
+                Vertex::new([63., 47., 0.], [0, 0, 0, 255]),
+                Vertex::new([0., 47., 0.], [255, 255, 255, 255]),
+                Vertex::new([63., 0., 0.], [255, 0, 0, 128]),
+            ],
+            [
+                Vertex::new([2., 40., 0.], [255, 255, 255, 200]),
+                Vertex::new([61., 44., 0.], [0, 0, 0, 200]),
+                Vertex::new([32., 4., 0.], [255, 0, 255, 90]),
+            ],
+            [
+                Vertex::new([0., 24., 0.], [0, 255, 0, 255]),
+                Vertex::new([63., 24., 0.], [255, 0, 255, 255]),
+                Vertex::new([63., 25., 0.], [0, 0, 255, 255]),
+            ],
+        ] {
+            batch.triangle(tri).unwrap();
+        }
+        let want = soft_flat_pixels(&batch, 64, 48, clear, None, true);
+        for lanes in [4u8, 8, 16] {
+            let got = soft_flat_pixels(&batch, 64, 48, clear, Some(lanes), false);
+            assert_within_one(&got, &want, &format!("saturated lanes {lanes}"));
+        }
+        let got = soft_flat_pixels(&batch, 64, 48, clear, None, false);
+        assert_within_one(&got, &want, "saturated dispatched");
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_retained_stream_matches_scalar_and_tracks_edits() {
+        let clear = [9, 16, 33, 255];
+        let mut rng = TestRng::new(99);
+        // General triangles only. A rect pair or a sliver keeps the
+        // batch dynamic by design, so the stream deck avoids both.
+        let mut batch = Batch::default();
+        for _ in 0..40 {
+            let tri = core::array::from_fn(|_| {
+                Vertex::new(
+                    [rng.below(120) as f32 - 20., rng.below(100) as f32 - 15., 0.],
+                    [
+                        rng.next() as u8,
+                        rng.next() as u8,
+                        rng.next() as u8,
+                        [100, 170, 255][rng.below(3)],
+                    ],
+                )
+            });
+            batch.triangle(tri).unwrap();
+        }
+        batch.retain();
+        let mut offscreen = Offscreen::new(64, 48).unwrap();
+        offscreen.clear(clear);
+        offscreen.draw_batch(&batch);
+        let first = offscreen.pixels().to_vec();
+        offscreen.clear(clear);
+        offscreen.draw_batch(&batch);
+        assert_eq!(offscreen.pixels(), first.as_slice(), "retained replay");
+        let want = soft_flat_pixels(&batch, 64, 48, clear, None, true);
+        assert_within_one(&first, &want, "stream equals scalar");
+        // Edit the first vertex color. The snapshot no longer
+        // matches, so the next draw rebuilds instead of replaying.
+        batch.edit(0..1).unwrap()[0].color = [1, 2, 3, 255];
+        offscreen.clear(clear);
+        offscreen.draw_batch(&batch);
+        let want = soft_flat_pixels(&batch, 64, 48, clear, None, true);
+        assert_within_one(offscreen.pixels(), &want, "edit rebuilt");
+        assert_ne!(offscreen.pixels(), first.as_slice());
+        // Truncate and refill to the same vertex count with
+        // different geometry. The refill must not replay the old
+        // plan.
+        let count = batch.vertices().len() / 3;
+        batch.truncate_triangles(count - 1);
+        batch
+            .triangle([
+                Vertex::new([4., 4., 0.], [255, 0, 0, 255]),
+                Vertex::new([60., 4., 0.], [0, 255, 0, 255]),
+                Vertex::new([32., 44., 0.], [0, 0, 255, 255]),
+            ])
+            .unwrap();
+        assert!(batch.retained());
+        offscreen.clear(clear);
+        offscreen.draw_batch(&batch);
+        let want = soft_flat_pixels(&batch, 64, 48, clear, None, true);
+        assert_within_one(offscreen.pixels(), &want, "refill rebuilt");
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_retained_batches_alternating_keep_their_streams() {
+        let clear = [9, 16, 33, 255];
+        let make = |seed: u64| {
+            let mut rng = TestRng::new(seed);
+            let mut batch = Batch::default();
+            for _ in 0..12 {
+                let tri = core::array::from_fn(|_| {
+                    Vertex::new(
+                        [rng.below(100) as f32 - 10., rng.below(80) as f32 - 10., 0.],
+                        [
+                            rng.next() as u8,
+                            rng.next() as u8,
+                            rng.next() as u8,
+                            [120, 255][rng.below(2)],
+                        ],
+                    )
+                });
+                batch.triangle(tri).unwrap();
+            }
+            batch.retain();
+            batch
+        };
+        let first = make(3);
+        let second = make(4);
+        let want_first = soft_flat_pixels(&first, 64, 48, clear, None, true);
+        let want_second = soft_flat_pixels(&second, 64, 48, clear, None, true);
+        let mut offscreen = Offscreen::new(64, 48).unwrap();
+        for _ in 0..2 {
+            offscreen.clear(clear);
+            offscreen.draw_batch(&first);
+            assert_within_one(offscreen.pixels(), &want_first, "first stream");
+            offscreen.clear(clear);
+            offscreen.draw_batch(&second);
+            assert_within_one(offscreen.pixels(), &want_second, "second stream");
+        }
+    }
+
+    /// A retained flat entry past the 64 MiB ceiling is refused
+    /// before its snapshot copy. Both draws take the dynamic path
+    /// and stay within one step of the scalar reference.
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_oversized_retained_flat_batch_stays_dynamic() {
+        let clear = [9, 16, 33, 255];
+        let per_tri = 3 * core::mem::size_of::<Vertex>()
+            + core::mem::size_of::<Option<crate::soft::FlatEntry>>();
+        let triangles = 64 * 1024 * 1024 / per_tri + 1;
+        let mut batch = Batch::default();
+        for i in 0..triangles {
+            let x = (i % 50) as f32;
+            let y = (i % 40) as f32;
+            batch
+                .triangle([
+                    Vertex::new([x, y, 0.], [255, 0, 0, 255]),
+                    Vertex::new([x + 2., y, 0.], [0, 255, 0, 255]),
+                    Vertex::new([x, y + 2., 0.], [0, 0, 255, 255]),
+                ])
+                .unwrap();
+        }
+        batch.retain();
+        let want = soft_flat_pixels(&batch, 64, 48, clear, None, true);
+        let mut offscreen = Offscreen::new(64, 48).unwrap();
+        offscreen.clear(clear);
+        offscreen.draw_batch(&batch);
+        let first = offscreen.pixels().to_vec();
+        assert_within_one(&first, &want, "oversized flat first draw");
+        {
+            let target = offscreen.target();
+            // SAFETY: test reads the cache on the owning thread
+            // outside any strip job.
+            let cache = unsafe { &*target.cache.get() };
+            assert!(cache.is_empty(), "oversized flat entry retained");
+        }
+        offscreen.clear(clear);
+        offscreen.draw_batch(&batch);
+        assert_eq!(
+            offscreen.pixels(),
+            first.as_slice(),
+            "oversized flat second draw"
+        );
+        assert_within_one(offscreen.pixels(), &want, "oversized flat second draw");
+    }
+
+    /// Same ceiling on the world stream. The exact size needs the
+    /// band index, so refusal lands after the plan build but
+    /// before the snapshot copy, and both draws stay dynamic.
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_oversized_retained_world_batch_stays_dynamic() {
+        let clear = [9, 16, 33, 255];
+        let per_tri = 3 * core::mem::size_of::<Vertex>()
+            + core::mem::size_of::<Option<crate::soft::WorldEntry>>();
+        let triangles = 64 * 1024 * 1024 / per_tri + 1;
+        let mut batch = Batch::default();
+        for i in 0..triangles {
+            let x = (i % 40) as f32 * 0.01 - 0.2;
+            let y = (i % 30) as f32 * 0.01 - 0.15;
+            batch
+                .triangle([
+                    Vertex::new([x, y, 1.], [255, 0, 0, 255]),
+                    Vertex::new([x + 0.01, y, 1.], [0, 255, 0, 255]),
+                    Vertex::new([x, y + 0.01, 1.], [0, 0, 255, 255]),
+                ])
+                .unwrap();
+        }
+        batch.retain();
+        let scene = Composition {
+            clear,
+            camera: Camera::default(),
+            layers: [Layer::World(&batch)],
+        };
+        let want = soft_world_pixels(&scene, 64, 48, None, true);
+        let mut offscreen = Offscreen::new(64, 48).unwrap();
+        offscreen.draw_composition(&scene).unwrap();
+        let first = offscreen.pixels().to_vec();
+        assert_within_one(&first, &want, "oversized world first draw");
+        {
+            let target = offscreen.target();
+            // SAFETY: test reads the cache on the owning thread
+            // outside any strip job.
+            let cache = unsafe { &*target.cache.get() };
+            assert!(cache.is_empty(), "oversized world entry retained");
+        }
+        offscreen.draw_composition(&scene).unwrap();
+        assert_eq!(
+            offscreen.pixels(),
+            first.as_slice(),
+            "oversized world second draw"
+        );
+        assert_within_one(offscreen.pixels(), &want, "oversized world second draw");
+    }
+
+    #[cfg(feature = "soft")]
+    fn soft_world_pixels<const N: usize>(
+        scene: &Composition<'_, N>,
+        width: u32,
+        height: u32,
+        lanes: Option<u8>,
+        skip: bool,
+    ) -> Vec<u8> {
+        let mut offscreen = Offscreen::new(width, height).unwrap();
+        if composition_needs_depth(scene) {
+            crate::soft::ensure_depth_buffer(&mut offscreen.state.depth, width, height).unwrap();
+        }
+        {
+            let mut target = offscreen.target();
+            target.lanes_override = lanes;
+            target.skip_simd = skip;
+            target.draw_composition(scene).unwrap();
+        }
+        offscreen.pixels().to_vec()
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_world_depth_orders_and_ties_match_scalar() {
+        let tri = |points: [(f32, f32, f32); 3], color| {
+            points.map(|(x, y, z)| Vertex::new([x, y, z], color))
+        };
+        let near = tri(
+            [(-0.5, -0.5, 3.), (0.5, -0.5, 3.), (0., 0.5, 3.)],
+            [255, 0, 0, 255],
+        );
+        let far = tri(
+            [(-3., -3., -3.), (3., -3., -3.), (0., 3., -3.)],
+            [0, 0, 255, 255],
+        );
+        for order in [0, 1] {
+            let mut batch = Batch::default();
+            if order == 0 {
+                batch.triangle(far).unwrap();
+                batch.triangle(near).unwrap();
+            } else {
+                batch.triangle(near).unwrap();
+                batch.triangle(far).unwrap();
+            }
+            let scene = Composition {
+                clear: [0, 255, 0, 255],
+                camera: Camera::default(),
+                layers: [Layer::World(&batch)],
+            };
+            for skip in [true, false] {
+                let pixels = soft_world_pixels(&scene, 16, 16, None, skip);
+                let center = 8 * (16 * 4) + 8 * 4;
+                assert_eq!(
+                    &pixels[center..center + 4],
+                    &[255, 0, 0, 255],
+                    "skip {skip}"
+                );
+                // Inside the far triangle only, past the near
+                // triangle on the left.
+                let far_only = 12 * (16 * 4) + 3 * 4;
+                assert_eq!(
+                    &pixels[far_only..far_only + 4],
+                    &[0, 0, 255, 255],
+                    "skip {skip}"
+                );
+            }
+            let want = soft_world_pixels(&scene, 16, 16, None, true);
+            for lanes in [4u8, 8, 16] {
+                assert_eq!(soft_world_pixels(&scene, 16, 16, Some(lanes), false), want);
+            }
+        }
+        // Exact depth tie: the second identical triangle loses.
+        let mut tied = Batch::default();
+        tied.triangle(near).unwrap();
+        tied.triangle(tri(
+            [(-0.5, -0.5, 3.), (0.5, -0.5, 3.), (0., 0.5, 3.)],
+            [0, 255, 0, 255],
+        ))
+        .unwrap();
+        let scene = Composition {
+            clear: [0, 0, 255, 255],
+            camera: Camera::default(),
+            layers: [Layer::World(&tied)],
+        };
+        for skip in [true, false] {
+            let pixels = soft_world_pixels(&scene, 16, 16, None, skip);
+            let center = 8 * (16 * 4) + 8 * 4;
+            assert_eq!(
+                &pixels[center..center + 4],
+                &[255, 0, 0, 255],
+                "tie skip {skip}"
+            );
+        }
+        // Tie at a depth whose f64 value rounds up in f32 (world
+        // z=1, eye distance 5). Comparing the unquantized f64
+        // candidate against the stored f32 would let the second
+        // triangle through.
+        let mut tied_up = Batch::default();
+        let flat_up = |color| {
+            [
+                Vertex::new([-1., -1., 1.], color),
+                Vertex::new([1., -1., 1.], color),
+                Vertex::new([0., 1., 1.], color),
+            ]
+        };
+        tied_up.triangle(flat_up([255, 0, 0, 255])).unwrap();
+        tied_up.triangle(flat_up([0, 255, 0, 255])).unwrap();
+        let scene = Composition {
+            clear: [0, 0, 255, 255],
+            camera: Camera::default(),
+            layers: [Layer::World(&tied_up)],
+        };
+        for skip in [true, false] {
+            let pixels = soft_world_pixels(&scene, 16, 16, None, skip);
+            let center = 8 * (16 * 4) + 8 * 4;
+            assert_eq!(
+                &pixels[center..center + 4],
+                &[255, 0, 0, 255],
+                "tie-up skip {skip}"
+            );
+        }
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_world_depth_interpolates_affinely_like_vulkan() {
+        // Sloped triangle (eye distances 2, 8, 8) over a constant
+        // plane at distance 3. At pixel (14, 37) of a 64x48 target
+        // the affine screen-space depth of the slope (0.741) sits
+        // behind the plane (0.677) while the perspective-correct
+        // depth (0.616) sits in front. llvmpipe shows the plane
+        // color there, matching Vulkan affine depth interpolation.
+        let mut batch = Batch::default();
+        let plane = |x: f32, y: f32| Vertex::new([x, y, 3.], [0, 0, 255, 255]);
+        batch
+            .triangle([plane(-4., -4.), plane(4., -4.), plane(4., 4.)])
+            .unwrap();
+        batch
+            .triangle([plane(-4., -4.), plane(4., 4.), plane(-4., 4.)])
+            .unwrap();
+        batch
+            .triangle([
+                Vertex::new([-2., -2., 4.], [255, 0, 0, 255]),
+                Vertex::new([2., -2., -2.], [255, 0, 0, 255]),
+                Vertex::new([0., 2., -2.], [255, 0, 0, 255]),
+            ])
+            .unwrap();
+        let scene = Composition {
+            clear: [0, 255, 0, 255],
+            camera: Camera::default(),
+            layers: [Layer::World(&batch)],
+        };
+        for skip in [true, false] {
+            let pixels = soft_world_pixels(&scene, 64, 48, None, skip);
+            let at = 37 * (64 * 4) + 14 * 4;
+            assert_eq!(&pixels[at..at + 4], &[0, 0, 255, 255], "skip {skip}");
+        }
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_world_identical_sloped_triangles_tie_to_the_first() {
+        // Two identical sloped triangles. Stepped f32 depth
+        // storage once rounded up on some lanes, letting the
+        // second triangle through the scalar tie fallback.
+        let z = 0.0531f32;
+        let points = [
+            Vertex::new([-2., -2., 4. - z], [255, 0, 0, 255]),
+            Vertex::new([2., -2., -2. + z], [255, 0, 0, 255]),
+            Vertex::new([0., 2., -2. - z], [255, 0, 0, 255]),
+        ];
+        let mut batch = Batch::default();
+        batch.triangle(points).unwrap();
+        batch
+            .triangle(points.map(|v| Vertex::new(v.position, [0, 255, 0, 255])))
+            .unwrap();
+        let scene = Composition {
+            clear: [0, 0, 255, 255],
+            camera: Camera::default(),
+            layers: [Layer::World(&batch)],
+        };
+        for skip in [true, false] {
+            let pixels = soft_world_pixels(&scene, 128, 96, None, skip);
+            let green = pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| **p == [0, 255, 0, 255])
+                .count();
+            assert_eq!(green, 0, "second triangle won lanes, skip {skip}");
+        }
+    }
+
+    /// Identical wide sloped pair across the 512-pixel segment
+    /// resync bound. The second triangle must lose everywhere,
+    /// including lanes past the bound where segmented stepping
+    /// restarts, and the SIMD frame stays within one step of
+    /// scalar. Stepped segment accumulators once risked
+    /// rounding a candidate past the stored depth there.
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_world_segment_tie_holds_across_the_resync_bound() {
+        let z = 0.0531f32;
+        let points = [
+            Vertex::new([-3., -2., 4. - z], [255, 0, 0, 255]),
+            Vertex::new([3., -2., -2. + z], [255, 0, 0, 255]),
+            Vertex::new([0., 2.5, -2. - z], [255, 0, 0, 255]),
+        ];
+        let mut batch = Batch::default();
+        batch.triangle(points).unwrap();
+        batch
+            .triangle(points.map(|v| Vertex::new(v.position, [0, 255, 0, 255])))
+            .unwrap();
+        let scene = Composition {
+            clear: [0, 0, 255, 255],
+            camera: Camera::default(),
+            layers: [Layer::World(&batch)],
+        };
+        let want = soft_world_pixels(&scene, 1024, 260, None, true);
+        for lanes in [4u8, 8, 16] {
+            let got = soft_world_pixels(&scene, 1024, 260, Some(lanes), false);
+            let green = got
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| **p == [0, 255, 0, 255])
+                .count();
+            assert_eq!(
+                green, 0,
+                "second triangle won past the bound, lanes {lanes}"
+            );
+            assert_within_one(&got, &want, &format!("segment tie lanes {lanes}"));
+        }
+    }
+
+    /// Wide triangles take the covered-span reject proof and the
+    /// depth-first kernel blocks. A fully occluded wide quad
+    /// stays invisible, an identical wide sloped partner still
+    /// ties to the first draw, and the SIMD frame stays within
+    /// one byte step of the scalar frame on both the dynamic
+    /// and the retained-stream routes.
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_world_wide_reject_keeps_ties_and_matches_scalar() {
+        let quad = |half: f32, z: f32, color| {
+            let v = |x: f32, y: f32| Vertex::new([x, y, z], color);
+            [
+                [v(-half, -half), v(half, -half), v(half, half)],
+                [v(-half, -half), v(half, half), v(-half, half)],
+            ]
+        };
+        let mut scenes: Vec<(Batch, bool)> = Vec::new();
+        // Near quad spans the view; the far quad behind it loses
+        // every fragment in both draw orders.
+        for swap in [false, true] {
+            let mut batch = Batch::default();
+            let near = quad(2., 3.5, [255, 0, 0, 255]);
+            let far = quad(2., -1., [0, 0, 255, 255]);
+            let (first, second) = if swap { (far, near) } else { (near, far) };
+            for tri in [first[0], first[1], second[0], second[1]] {
+                batch.triangle(tri).unwrap();
+            }
+            scenes.push((batch, true));
+        }
+        // Identical wide sloped pair: the second must lose.
+        let z = 0.0531f32;
+        let sloped = [
+            Vertex::new([-3., -2., 4. - z], [255, 0, 0, 255]),
+            Vertex::new([3., -2., -2. + z], [255, 0, 0, 255]),
+            Vertex::new([0., 2.5, -2. - z], [255, 0, 0, 255]),
+        ];
+        let mut tied = Batch::default();
+        tied.triangle(sloped).unwrap();
+        tied.triangle(sloped.map(|v| Vertex::new(v.position, [0, 255, 0, 255])))
+            .unwrap();
+        scenes.push((tied, false));
+        for (batch, full_cover) in &scenes {
+            let scene = Composition {
+                clear: [0, 0, 255, 255],
+                camera: Camera::default(),
+                layers: [Layer::World(batch)],
+            };
+            for skip in [true, false] {
+                let pixels = soft_world_pixels(&scene, 400, 260, None, skip);
+                if *full_cover {
+                    let center = (130 * 400 + 200) * 4;
+                    assert_eq!(
+                        pixels[center], 255,
+                        "wide reject changed the center, skip {skip}"
+                    );
+                    let blue = pixels
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|p| **p == [0, 0, 255, 255])
+                        .count();
+                    assert_eq!(blue, 0, "far color leaked, skip {skip}");
+                }
+                let green = pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|p| **p == [0, 255, 0, 255])
+                    .count();
+                assert_eq!(green, 0, "occluded or tied partner won, skip {skip}");
+                if !*full_cover {
+                    let red = pixels
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|p| **p == [255, 0, 0, 255])
+                        .count();
+                    assert!(red > 0, "wide sloped triangle never drew, skip {skip}");
+                }
+            }
+            let scalar = soft_world_pixels(&scene, 400, 260, None, true);
+            let simd = soft_world_pixels(&scene, 400, 260, None, false);
+            for (got, want) in simd
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(scalar.as_chunks::<4>().0)
+            {
+                assert_close(
+                    *got,
+                    [
+                        i32::from(want[0]),
+                        i32::from(want[1]),
+                        i32::from(want[2]),
+                        i32::from(want[3]),
+                    ],
+                );
+            }
+        }
+        // Retained replay takes the stream entry route.
+        let mut kept = Batch::default();
+        for tri in quad(2., 3.5, [255, 0, 0, 255]) {
+            kept.triangle(tri).unwrap();
+        }
+        for tri in quad(2., -1., [0, 0, 255, 255]) {
+            kept.triangle(tri).unwrap();
+        }
+        kept.retain();
+        let scene = Composition {
+            clear: [0, 0, 255, 255],
+            camera: Camera::default(),
+            layers: [Layer::World(&kept)],
+        };
+        let scalar = soft_world_pixels(&scene, 400, 260, None, true);
+        let simd = soft_world_pixels(&scene, 400, 260, None, false);
+        let center = (130 * 400 + 200) * 4;
+        assert_eq!(simd[center], 255, "retained wide reject changed the center");
+        for (got, want) in simd
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(scalar.as_chunks::<4>().0)
+        {
+            assert_close(
+                *got,
+                [
+                    i32::from(want[0]),
+                    i32::from(want[1]),
+                    i32::from(want[2]),
+                    i32::from(want[3]),
+                ],
+            );
+        }
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_world_matches_scalar_on_a_random_deck() {
+        let mut rng = TestRng::new(7);
+        let mut batch = Batch::default();
+        for _ in 0..40 {
+            let tri = core::array::from_fn(|_| {
+                Vertex::new(
+                    [
+                        rng.below(700) as f32 / 100. - 3.5,
+                        rng.below(700) as f32 / 100. - 3.5,
+                        rng.below(900) as f32 / 100. - 4.5,
+                    ],
+                    [
+                        rng.next() as u8,
+                        rng.next() as u8,
+                        rng.next() as u8,
+                        [90, 180, 255][rng.below(3)],
+                    ],
+                )
+            });
+            batch.triangle(tri).unwrap();
+        }
+        let scene = Composition {
+            clear: [9, 16, 33, 255],
+            camera: Camera::default(),
+            layers: [Layer::World(&batch)],
+        };
+        let want = soft_world_pixels(&scene, 48, 36, None, true);
+        for lanes in [4u8, 8, 16] {
+            assert_eq!(
+                soft_world_pixels(&scene, 48, 36, Some(lanes), false),
+                want,
+                "lanes {lanes}"
+            );
+        }
+    }
+
+    /// World tail spans at every lane width, including spans
+    /// clipped by the right and bottom target edges where the
+    /// masked tail block no longer fits and the scalar fringe
+    /// owns the remainder. The width sweep shifts each triangle
+    /// in subpixel steps so interior spans end at many different
+    /// remainders modulo the lane width.
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_world_tails_match_scalar_at_target_edges() {
+        let mut batch = Batch::default();
+        for shift in 0..8 {
+            let dx = shift as f32 * 0.11;
+            let dy = shift as f32 * 0.07;
+            let color = [40 + shift as u8 * 25, 200 - shift as u8 * 18, 90, 230];
+            batch
+                .triangle([
+                    Vertex::new([-1.6 + dx, -1.2 + dy, 1.0], color),
+                    Vertex::new([1.9 + dx, -0.9 + dy, 1.0], color),
+                    Vertex::new([0.2 + dx, 1.4 + dy, 1.0], color),
+                ])
+                .unwrap();
+        }
+        // Spills past the right edge: interior spans end at the
+        // target width, so a tail block starting near the edge
+        // exceeds the row and the scalar fringe must draw it.
+        batch
+            .triangle([
+                Vertex::new([0.5, -0.4, 0.5], [255, 120, 40, 255]),
+                Vertex::new([5.0, -0.2, 0.5], [255, 120, 40, 255]),
+                Vertex::new([5.0, 0.9, 0.5], [210, 90, 60, 255]),
+            ])
+            .unwrap();
+        // Spills past the bottom edge with a slanted right side.
+        batch
+            .triangle([
+                Vertex::new([-0.5, 0.2, 1.5], [60, 90, 230, 200]),
+                Vertex::new([3.5, 0.6, 1.5], [60, 90, 230, 200]),
+                Vertex::new([3.8, 4.5, 1.5], [60, 90, 230, 200]),
+            ])
+            .unwrap();
+        let scene = Composition {
+            clear: [9, 16, 33, 255],
+            camera: Camera::default(),
+            layers: [Layer::World(&batch)],
+        };
+        let want = soft_world_pixels(&scene, 64, 48, None, true);
+        for lanes in [4u8, 8, 16] {
+            let got = soft_world_pixels(&scene, 64, 48, Some(lanes), false);
+            assert_within_one(&got, &want, "world tails");
+            // The right-edge column must match the scalar
+            // coverage exactly: a tail drawn by the wrong path
+            // leaves the clear color or a stale depth there, both
+            // far outside the one-step band.
+            for y in 0..48u32 {
+                let at = (y * 64 * 4 + 63 * 4) as usize;
+                assert!(
+                    got[at].abs_diff(want[at]) <= 1
+                        && got[at + 1].abs_diff(want[at + 1]) <= 1
+                        && got[at + 2].abs_diff(want[at + 2]) <= 1
+                        && got[at + 3].abs_diff(want[at + 3]) <= 1,
+                    "lanes {lanes} right edge row {y}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_backdrop_fills_only_uncovered_pixels() {
+        let mut world = Batch::default();
+        world
+            .triangle([
+                Vertex::new([-2., -2., 3.], [255, 0, 0, 255]),
+                Vertex::new([2., -2., 3.], [255, 0, 0, 255]),
+                Vertex::new([0., 2., 3.], [255, 0, 0, 255]),
+            ])
+            .unwrap();
+        let mut backdrop = Batch::default();
+        backdrop.rect(0., 0., 16., 16., [0, 0, 255, 255]).unwrap();
+        let scene = Composition {
+            clear: [0, 255, 0, 255],
+            camera: Camera::default(),
+            layers: [Layer::World(&world), Layer::Backdrop(&backdrop)],
+        };
+        for skip in [true, false] {
+            let pixels = soft_world_pixels(&scene, 16, 16, None, skip);
+            let center = 4 * (16 * 4) + 8 * 4;
+            assert_eq!(
+                &pixels[center..center + 4],
+                &[255, 0, 0, 255],
+                "skip {skip}"
+            );
+            assert_eq!(&pixels[0..4], &[0, 0, 255, 255], "skip {skip}");
+        }
+        // Backdrop first: a translucent world triangle blends over it.
+        let mut translucent = Batch::default();
+        translucent
+            .triangle([
+                Vertex::new([-2., -2., 3.], [255, 0, 0, 128]),
+                Vertex::new([2., -2., 3.], [255, 0, 0, 128]),
+                Vertex::new([0., 2., 3.], [255, 0, 0, 128]),
+            ])
+            .unwrap();
+        let scene = Composition {
+            clear: [0, 0, 0, 255],
+            camera: Camera::default(),
+            layers: [Layer::Backdrop(&backdrop), Layer::World(&translucent)],
+        };
+        let want = soft_world_pixels(&scene, 16, 16, None, true);
+        assert_eq!(soft_world_pixels(&scene, 16, 16, None, false), want);
+        let center = 4 * (16 * 4) + 8 * 4;
+        assert_eq!(&want[center..center + 4], &[128, 0, 127, 255]);
+        // A later backdrop-only composition must not test against
+        // depth written by an earlier composition.
+        let scene = Composition {
+            clear: [0, 255, 0, 255],
+            camera: Camera::default(),
+            layers: [Layer::World(&world), Layer::Backdrop(&backdrop)],
+        };
+        let mut persistent = Offscreen::new(16, 16).unwrap();
+        persistent.draw_composition(&scene).unwrap();
+        persistent
+            .draw_composition(&Composition {
+                clear: [0, 255, 0, 255],
+                camera: Camera::default(),
+                layers: [Layer::Backdrop(&backdrop)],
+            })
+            .unwrap();
+        assert!(
+            persistent
+                .pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p == &[0, 0, 255, 255]),
+            "stale depth occluded a later backdrop"
+        );
+        // Tie at the backdrop threshold: a world fragment stored
+        // exactly at the far-plane step blocks the backdrop. The
+        // scalar path compared f64 against f32 and let it through.
+        let mut far = Batch::default();
+        far.triangle([
+            Vertex::new([-2., -2., -57.938305], [255, 0, 0, 255]),
+            Vertex::new([2., -2., -57.938305], [255, 0, 0, 255]),
+            Vertex::new([0., 2., -57.938305], [255, 0, 0, 255]),
+        ])
+        .unwrap();
+        let scene = Composition {
+            clear: [0, 255, 0, 255],
+            camera: Camera::default(),
+            layers: [Layer::World(&far), Layer::Backdrop(&backdrop)],
+        };
+        for skip in [true, false] {
+            let pixels = soft_world_pixels(&scene, 16, 16, None, skip);
+            let center = 8 * (16 * 4) + 8 * 4;
+            assert_eq!(
+                &pixels[center..center + 4],
+                &[255, 0, 0, 255],
+                "threshold tie skip {skip}"
+            );
+        }
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_backdrop_large_tri_matches_scalar() {
+        let mut world = Batch::default();
+        world
+            .triangle([
+                Vertex::new([-2., -2., 3.], [255, 0, 0, 255]),
+                Vertex::new([2., -2., 3.], [255, 0, 0, 255]),
+                Vertex::new([0., 2., 3.], [255, 0, 0, 255]),
+            ])
+            .unwrap();
+        let mut backdrop = Batch::default();
+        backdrop
+            .triangle([
+                Vertex::new([-40., -10., 0.], [10, 200, 30, 255]),
+                Vertex::new([140., -10., 0.], [40, 90, 220, 255]),
+                Vertex::new([50., 90., 0.], [240, 180, 20, 255]),
+            ])
+            .unwrap();
+        let scene = Composition {
+            clear: [0, 255, 0, 255],
+            camera: Camera::default(),
+            layers: [Layer::World(&world), Layer::Backdrop(&backdrop)],
+        };
+        let want = soft_world_pixels(&scene, 96, 64, None, true);
+        assert_eq!(soft_world_pixels(&scene, 96, 64, None, false), want);
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_world_rejects_a_bad_camera_without_touching_pixels() {
+        let mut world = Batch::default();
+        world
+            .triangle([Vertex::new([0., 0., 0.], [255; 4]); 3])
+            .unwrap();
+        let mut offscreen = target(4, 4, [7, 8, 9, 255]);
+        let before = offscreen.pixels().to_vec();
+        let bad = Camera {
+            distance: -1.,
+            pitch_degrees: 0.,
+        };
+        assert_eq!(
+            offscreen.draw_composition(&Composition {
+                clear: [255; 4],
+                camera: bad,
+                layers: [Layer::World(&world)],
+            }),
+            Err(Error::InvalidCamera)
+        );
+        assert_eq!(offscreen.pixels(), before.as_slice());
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_world_retained_stream_matches_scalar() {
+        let mut batch = Batch::default();
+        batch
+            .triangle([
+                Vertex::new([-2., -2., 3.], [255, 0, 0, 255]),
+                Vertex::new([2., -2., 3.], [0, 255, 0, 128]),
+                Vertex::new([0., 2., 1.], [0, 0, 255, 255]),
+            ])
+            .unwrap();
+        batch
+            .triangle([
+                Vertex::new([-3., 1., -2.], [255, 255, 0, 200]),
+                Vertex::new([3., 1., -2.], [0, 255, 255, 90]),
+                Vertex::new([0., -3., -2.], [255, 0, 255, 255]),
+            ])
+            .unwrap();
+        batch.retain();
+        let scene = Composition {
+            clear: [9, 16, 33, 255],
+            camera: Camera::default(),
+            layers: [Layer::World(&batch)],
+        };
+        let want = soft_world_pixels(&scene, 32, 24, None, true);
+        let mut offscreen = Offscreen::new(32, 24).unwrap();
+        for _ in 0..2 {
+            offscreen.draw_composition(&scene).unwrap();
+            assert_eq!(offscreen.pixels(), want.as_slice());
+        }
+    }
+
+    #[cfg(all(feature = "soft", feature = "mesh3d"))]
+    #[test]
+    fn soft_world_view_and_indexed_match_the_camera_path() {
+        let verts = [
+            Vertex::new([-2., -2., 3.], [255, 0, 0, 255]),
+            Vertex::new([2., -2., 3.], [255, 0, 0, 255]),
+            Vertex::new([2., 2., 3.], [255, 0, 0, 255]),
+            Vertex::new([-2., 2., 3.], [255, 0, 0, 255]),
+        ];
+        let mesh = crate::Mesh::new(&verts, &[0, 1, 2, 0, 2, 3]).unwrap();
+        let view = crate::Transform3D::translation([0., 0., -6.]);
+        let instances = [crate::Transform3D::IDENTITY];
+        let via_camera = {
+            let mut offscreen = Offscreen::new(16, 16).unwrap();
+            offscreen
+                .draw_composition(&Composition {
+                    clear: [0, 0, 255, 255],
+                    camera: Camera::default(),
+                    layers: [Layer::IndexedWorld(&mesh, &instances, None)],
+                })
+                .unwrap();
+            offscreen.pixels().to_vec()
+        };
+        let via_view = {
+            let mut offscreen = Offscreen::new(16, 16).unwrap();
+            offscreen
+                .draw_composition(&Composition {
+                    clear: [0, 0, 255, 255],
+                    camera: Camera::default(),
+                    layers: [Layer::IndexedWorld(&mesh, &instances, Some(&view))],
+                })
+                .unwrap();
+            offscreen.pixels().to_vec()
+        };
+        assert_eq!(via_camera, via_view);
+        let center = 4 * (16 * 4) + 8 * 4;
+        assert_eq!(&via_camera[center..center + 4], &[255, 0, 0, 255]);
+        // An invalid instance transform fails before the clear,
+        // like the GPU path, and leaves the pixels untouched.
+        let bad = [crate::Transform3D::scale([f32::NAN, 1., 1.])];
+        let mut offscreen = target(16, 16, [7, 8, 9, 255]);
+        let before = offscreen.pixels().to_vec();
+        assert_eq!(
+            offscreen.draw_composition(&Composition {
+                clear: [255; 4],
+                camera: Camera::default(),
+                layers: [Layer::IndexedWorld(&mesh, &bad, None)],
+            }),
+            Err(Error::InvalidGeometry)
+        );
+        assert_eq!(offscreen.pixels(), before.as_slice());
+    }
+
+    #[cfg(all(feature = "soft", feature = "mesh3d"))]
+    #[test]
+    fn soft_indexed_large_translation_stays_visible() {
+        // Instance at x=1e8 with a view that cancels it. The
+        // composed matrix keeps the local triangle intact. The
+        // materialized f32 world positions used before collapsed
+        // all three vertices to one x coordinate.
+        let verts = [
+            Vertex::new([-1., -1., 0.], [255, 0, 0, 255]),
+            Vertex::new([1., -1., 0.], [255, 0, 0, 255]),
+            Vertex::new([0., 1., 0.], [255, 0, 0, 255]),
+        ];
+        let mesh = crate::Mesh::new(&verts, &[0, 1, 2]).unwrap();
+        let shifted = crate::Transform3D::translation([100_000_000., 0., 0.]);
+        let view =
+            Camera::default().view() * crate::Transform3D::translation([-100_000_000., 0., 0.]);
+        let mut offscreen = Offscreen::new(64, 48).unwrap();
+        offscreen
+            .draw_composition(&Composition {
+                clear: [0, 0, 255, 255],
+                camera: Camera::default(),
+                layers: [Layer::IndexedWorld(&mesh, &[shifted], Some(&view))],
+            })
+            .unwrap();
+        let center = 24 * (64 * 4) + 32 * 4;
+        assert_eq!(&offscreen.pixels()[center..center + 4], &[255, 0, 0, 255]);
+    }
+}
+
+#[cfg(all(test, feature = "soft", feature = "std"))]
+mod thread_tests {
+    use super::*;
+    use crate::{Camera, Composition, Layer, Vertex};
+
+    fn deck_batch() -> Batch {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        let mut batch = Batch::default();
+        for _ in 0..160 {
+            let x = (next() % 280) as f32;
+            let y = (next() % 180) as f32;
+            let w = 20. + (next() % 120) as f32;
+            let h = 15. + (next() % 90) as f32;
+            let color = [
+                (next() % 256) as u8,
+                (next() % 256) as u8,
+                (next() % 256) as u8,
+                [255, 200, 128][(next() % 3) as usize],
+            ];
+            let v = |dx: f32, dy: f32, z: f32| Vertex::new([x + dx, y + dy, z], color);
+            batch
+                .triangle([v(0., 0., 0.), v(w, h * 0.2, 0.), v(w * 0.4, h, 0.5)])
+                .unwrap();
+        }
+        // A Z-crossing triangle takes the clipping path.
+        let zc = [255u8, 80, 40, 180];
+        batch
+            .triangle([
+                Vertex::new([10., 190., -2.], zc),
+                Vertex::new([300., 210., 2.], zc),
+                Vertex::new([150., 60., 0.5], zc),
+            ])
+            .unwrap();
+        // Opaque and translucent rects plus a gradient quad deck.
+        batch.rect(20., 20., 180., 90., [30, 90, 200, 255]).unwrap();
+        batch
+            .rect(60., 50., 180., 90., [220, 120, 40, 160])
+            .unwrap();
+        let g = [
+            Vertex::new([0., 120., 0.], [0, 0, 0, 255]),
+            Vertex::new([320., 120., 0.], [255, 255, 255, 255]),
+            Vertex::new([320., 200., 0.], [255, 255, 255, 255]),
+            Vertex::new([0., 200., 0.], [0, 0, 0, 255]),
+        ];
+        batch.triangle([g[0], g[1], g[2]]).unwrap();
+        batch.triangle([g[0], g[2], g[3]]).unwrap();
+        batch
+    }
+
+    fn world_batch() -> Batch {
+        let mut batch = Batch::default();
+        let tri = |batch: &mut Batch, z: f32, color: Color| {
+            let v = |x: f32, y: f32| Vertex::new([x, y, z], color);
+            batch
+                .triangle([v(-2., -2.), v(2., -1.), v(0., 2.)])
+                .unwrap();
+        };
+        tri(&mut batch, 1.5, [230, 60, 60, 255]);
+        // Exact depth tie with the first triangle. First draw wins.
+        tri(&mut batch, 1.5, [60, 230, 60, 255]);
+        tri(&mut batch, 0.5, [60, 120, 230, 200]);
+        tri(&mut batch, 2.5, [230, 220, 60, 255]);
+        batch
+    }
+
+    fn render_flat(threads: usize, batch: &Batch) -> Vec<u8> {
+        let mut target = Offscreen::with_threads(320, 240, threads).unwrap();
+        assert_eq!(
+            target.threads(),
+            if threads <= 1 { 1 } else { threads.min(64) }
+        );
+        target.clear([9, 16, 33, 255]);
+        target.draw_batch(batch);
+        target.draw_batch(batch);
+        target.pixels().to_vec()
+    }
+
+    #[test]
+    fn threaded_flat_matches_single_thread() {
+        let batch = deck_batch();
+        let single = render_flat(1, &batch);
+        for threads in [2usize, 3, 4, 8] {
+            assert_eq!(render_flat(threads, &batch), single, "threads={threads}");
+        }
+    }
+
+    #[cfg(all(feature = "soft", feature = "std"))]
+    #[test]
+    fn deferred_clear_matches_immediate_clear() {
+        const A: Color = [200, 30, 40, 255];
+        const B: Color = [10, 220, 90, 255];
+        // Readback materializes the deferred fill.
+        let mut pending = Offscreen::with_threads(320, 240, 8).unwrap();
+        pending.clear(A);
+        assert_eq!(pending.pixel(0, 0), Some(A));
+        assert_eq!(pending.pixel(319, 239), Some(A));
+        // A second clear replaces the deferred color.
+        pending.clear(B);
+        assert_eq!(pending.pixel(5, 5), Some(B));
+        // A partial fill materializes first, then draws.
+        pending.clear(A);
+        pending.fill_rgb_rect(3, 4, 10, 10, [1, 2, 3]);
+        assert_eq!(pending.pixel(0, 0), Some(A));
+        assert_eq!(pending.pixel(5, 5), Some([1, 2, 3, 255]));
+        // Dropping the pool keeps the deferred color readable.
+        pending.clear(B);
+        pending.set_threads(1);
+        assert_eq!(pending.pixel(0, 0), Some(B));
+        // Resize supersedes the deferred color with zeros.
+        pending.clear(A);
+        pending.resize(64, 64).unwrap();
+        assert_eq!(pending.pixel(0, 0), Some([0, 0, 0, 0]));
+        // A refused composition leaves the deferred clear
+        // pending instead of applying or losing it.
+        let mut world = Batch::default();
+        world
+            .triangle([Vertex::new([0., 0., 0.], [255; 4]); 3])
+            .unwrap();
+        let mut pending = Offscreen::with_threads(320, 240, 8).unwrap();
+        pending.clear(A);
+        let bad = Camera {
+            distance: -1.,
+            pitch_degrees: 0.,
+        };
+        assert_eq!(
+            pending.draw_composition(&Composition {
+                clear: [255; 4],
+                camera: bad,
+                layers: [Layer::World(&world)],
+            }),
+            Err(Error::InvalidCamera)
+        );
+        assert_eq!(pending.pixel(0, 0), Some(A));
+        // A small serial draw over the deferred clear matches
+        // the single-thread path byte for byte.
+        let mut small = Batch::default();
+        small
+            .triangle([
+                Vertex::new([10., 10., 0.], [255, 0, 0, 128]),
+                Vertex::new([60., 10., 0.], [255, 0, 0, 128]),
+                Vertex::new([10., 60., 0.], [255, 0, 0, 128]),
+            ])
+            .unwrap();
+        let render = |threads: usize| {
+            let mut target = Offscreen::with_threads(320, 240, threads).unwrap();
+            target.clear(A);
+            target.draw_batch(&small);
+            target.pixels().to_vec()
+        };
+        assert_eq!(render(8), render(1));
+    }
+
+    // A medium mixed batch (estimated work between the hot and
+    // cold dispatch floors) stays serial while the pool is
+    // parked and dispatches right after a completed job, with
+    // identical pixels either way.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    #[test]
+    fn cold_pool_keeps_medium_mixed_flat_serial_until_hot() {
+        let singles = |count: usize| {
+            let mut batch = Batch::default();
+            for i in 0..count {
+                let x = ((i % 20) * 40) as f32;
+                let y = ((i / 20) * 40) as f32;
+                batch
+                    .triangle([
+                        Vertex::new([x, y, 0.], [255, 0, 0, 255]),
+                        Vertex::new([x + 40., y, 0.], [0, 255, 0, 255]),
+                        Vertex::new([x, y + 40., 0.], [0, 0, 255, 255]),
+                    ])
+                    .unwrap();
+            }
+            batch
+        };
+        // 130 isolated triangles: 208,000 estimated work, past
+        // the hot mixed floor and under the cold one.
+        let medium = singles(130);
+        let clear: Color = [9, 16, 33, 255];
+        let mut serial = Offscreen::new(800, 520).unwrap();
+        serial.clear(clear);
+        serial.draw_batch(&medium);
+        let want = serial.pixels().to_vec();
+
+        let mut pooled = Offscreen::with_threads(800, 520, 8).unwrap();
+        assert!(
+            !pooled.target().dispatch_batch_z::<false>(&medium),
+            "parked pool must not dispatch a medium mixed batch"
+        );
+        pooled.clear(clear);
+        pooled.draw_batch(&medium);
+        assert_eq!(pooled.pixels(), want.as_slice(), "cold serial draw");
+        // A dispatching draw heats the pool; the medium batch
+        // then dispatches under the hot floor. Retry a bounded
+        // number of times so a preemption across the idle
+        // threshold cannot flake the check.
+        let big = singles(400);
+        let mut dispatched = false;
+        for _ in 0..10 {
+            pooled.clear(clear);
+            pooled.draw_batch(&big);
+            pooled.clear(clear);
+            if pooled.target().dispatch_batch_z::<false>(&medium) {
+                dispatched = true;
+                break;
+            }
+        }
+        assert!(dispatched, "hot pool must dispatch a medium mixed batch");
+        assert_eq!(pooled.pixels(), want.as_slice(), "hot dispatched draw");
+    }
+
+    #[test]
+    fn threaded_retained_flat_matches_single_thread() {
+        let mut batch = deck_batch();
+        batch.retain();
+        let single = render_flat(1, &batch);
+        for threads in [2usize, 4] {
+            assert_eq!(render_flat(threads, &batch), single, "threads={threads}");
+        }
+    }
+
+    #[test]
+    fn threaded_world_and_backdrop_match_single_thread() {
+        let world = world_batch();
+        let mut retained_world = world_batch();
+        retained_world.retain();
+        let backdrop = deck_batch();
+        let render = |threads: usize, retained: bool| -> Vec<u8> {
+            let mut target = Offscreen::with_threads(320, 240, threads).unwrap();
+            for _ in 0..2 {
+                target
+                    .draw_composition(&Composition {
+                        clear: [9, 16, 33, 255],
+                        camera: Camera::default(),
+                        layers: [
+                            Layer::World(if retained { &retained_world } else { &world }),
+                            Layer::Backdrop(&backdrop),
+                        ],
+                    })
+                    .unwrap();
+            }
+            target.pixels().to_vec()
+        };
+        for retained in [false, true] {
+            let single = render(1, retained);
+            for threads in [2usize, 4] {
+                assert_eq!(
+                    render(threads, retained),
+                    single,
+                    "threads={threads} retained={retained}"
+                );
+            }
+        }
+    }
+
+    /// Retained world streams replay through the row-band index
+    /// at thread counts above one. Tall overlapping translucent
+    /// triangles cross many 16-row bands, so a band visit order
+    /// or boundary error changes bytes against the serial
+    /// replay, which walks the plain plan list.
+    #[test]
+    fn threaded_retained_world_bands_match_serial_order() {
+        let mut batch = Batch::default();
+        for i in 0..40u32 {
+            let x = -2.5 + (i % 10) as f32 * 0.55;
+            let y0 = -3.0 + (i / 10) as f32 * 0.35;
+            let color = [
+                (37 * i % 256) as u8,
+                (91 * i % 256) as u8,
+                (53 * i % 256) as u8,
+                [90, 160, 230, 255][(i % 4) as usize],
+            ];
+            batch
+                .triangle([
+                    Vertex::new([x, y0, 1.0 + (i % 3) as f32 * 0.4], color),
+                    Vertex::new([x + 0.7, y0 + 0.4, 1.0 + (i % 3) as f32 * 0.4], color),
+                    Vertex::new([x + 0.2, y0 + 6.0, 1.0 + (i % 3) as f32 * 0.4], color),
+                ])
+                .unwrap();
+        }
+        batch.retain();
+        let render = |threads: usize| -> Vec<u8> {
+            let mut target = Offscreen::with_threads(320, 240, threads).unwrap();
+            for _ in 0..2 {
+                target
+                    .draw_composition(&Composition {
+                        clear: [9, 16, 33, 255],
+                        camera: Camera::default(),
+                        layers: [Layer::World(&batch)],
+                    })
+                    .unwrap();
+            }
+            target.pixels().to_vec()
+        };
+        let single = render(1);
+        for threads in [2usize, 4, 8] {
+            assert_eq!(render(threads), single, "threads={threads}");
+        }
+    }
+
+    /// Batches below the dispatch gates stay on the calling
+    /// thread at every pool size and must produce byte-identical
+    /// output to the single-thread path, for flat and world
+    /// layers alike. A large flat batch above the gate rides the
+    /// strips and must match too.
+    #[test]
+    fn gated_small_batches_match_single_thread() {
+        let mut small_flat = Batch::default();
+        small_flat
+            .triangle([
+                Vertex::new([20., 30., 0.], [255, 0, 0, 255]),
+                Vertex::new([90., 40., 0.], [0, 255, 0, 255]),
+                Vertex::new([40., 110., 0.], [0, 0, 255, 255]),
+            ])
+            .unwrap();
+        let flat_pixels = |threads: usize| -> Vec<u8> {
+            let mut target = Offscreen::with_threads(320, 240, threads).unwrap();
+            target.clear([9, 16, 33, 255]);
+            target.draw_batch(&small_flat);
+            target.pixels().to_vec()
+        };
+        let single_flat = flat_pixels(1);
+        for threads in [2usize, 8] {
+            assert_eq!(flat_pixels(threads), single_flat, "threads={threads}");
+        }
+        let mut small_world = Batch::default();
+        small_world
+            .triangle([
+                Vertex::new([-0.4, -0.3, 1.], [255, 80, 40, 255]),
+                Vertex::new([0.5, -0.2, 1.], [40, 255, 80, 255]),
+                Vertex::new([0.0, 0.4, 1.], [80, 40, 255, 255]),
+            ])
+            .unwrap();
+        small_world.retain();
+        let world_pixels = |threads: usize| -> Vec<u8> {
+            let mut target = Offscreen::with_threads(320, 240, threads).unwrap();
+            for _ in 0..2 {
+                target
+                    .draw_composition(&Composition {
+                        clear: [9, 16, 33, 255],
+                        camera: Camera::default(),
+                        layers: [Layer::World(&small_world)],
+                    })
+                    .unwrap();
+            }
+            target.pixels().to_vec()
+        };
+        let single_world = world_pixels(1);
+        for threads in [2usize, 8] {
+            assert_eq!(world_pixels(threads), single_world, "threads={threads}");
+        }
+        // The full deck batch matches as well, whichever side of
+        // the gate its sampled estimate lands on.
+        let big = deck_batch();
+        let big_pixels = |threads: usize| -> Vec<u8> {
+            let mut target = Offscreen::with_threads(320, 240, threads).unwrap();
+            target.clear([9, 16, 33, 255]);
+            target.draw_batch(&big);
+            target.pixels().to_vec()
+        };
+        let single_big = big_pixels(1);
+        for threads in [2usize, 8] {
+            assert_eq!(big_pixels(threads), single_big, "threads={threads}");
+        }
+    }
+
+    #[test]
+    fn threaded_surface_matches_offscreen() {
+        let batch = deck_batch();
+        let single = render_flat(1, &batch);
+        let (width, height, stride) = (320u32, 240u32, 320usize * 4 + 16);
+        let mut buffer = vec![0xABu8; (height as usize - 1) * stride + width as usize * 4];
+        for row in 0..height as usize {
+            let start = row * stride;
+            buffer[start..start + width as usize * 4]
+                .copy_from_slice(&single[row * width as usize * 4..(row + 1) * width as usize * 4]);
+        }
+        // Draw the same two passes over the copied single-thread
+        // result would double-blend translucent pixels, so instead
+        // compare a fresh threaded surface against a fresh threaded
+        // offscreen at equal counts and against single-thread
+        // offscreen from an empty buffer.
+        let mut surface = SurfaceMut::with_threads(&mut buffer, width, height, stride, 4).unwrap();
+        assert_eq!(surface.threads(), 4);
+        surface.clear([9, 16, 33, 255]);
+        surface.draw_batch(&batch);
+        surface.draw_batch(&batch);
+        let mut expected = Offscreen::with_threads(width, height, 1).unwrap();
+        expected.clear([9, 16, 33, 255]);
+        expected.draw_batch(&batch);
+        expected.draw_batch(&batch);
+        for row in 0..height as usize {
+            let start = row * stride;
+            assert_eq!(
+                &buffer[start..start + width as usize * 4],
+                &expected.pixels()[row * width as usize * 4..(row + 1) * width as usize * 4],
+                "row {row}"
+            );
+            if row + 1 < height as usize {
+                assert!(
+                    buffer[start + width as usize * 4..start + stride]
+                        .iter()
+                        .all(|&b| b == 0xAB)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn set_threads_updates_the_reported_count() {
+        let mut target = Offscreen::new(320, 240).unwrap();
+        assert_eq!(target.threads(), 1);
+        target.set_threads(0);
+        assert_eq!(target.threads(), 1);
+        target.set_threads(3);
+        assert_eq!(target.threads(), 3);
+        target.set_threads(3);
+        assert_eq!(target.threads(), 3);
+        target.set_threads(1);
+        assert_eq!(target.threads(), 1);
+        target.set_threads(1000);
+        assert_eq!(target.threads(), 64);
     }
 }

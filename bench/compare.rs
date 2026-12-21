@@ -151,14 +151,16 @@ fn main() -> Result<()> {
         return Err("comparison requires Linux x86_64".into());
     }
     env::set_current_dir(env!("CARGO_MANIFEST_DIR"))?;
-    run(Command::new("forge").args([
-        "build",
-        "--locked",
-        "--release",
-        "--no-default-features",
-        "--example",
-        "rotate",
-    ]))?;
+    run(
+        Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into())).args([
+            "build",
+            "--locked",
+            "--release",
+            "--no-default-features",
+            "--example",
+            "rotate",
+        ]),
+    )?;
     let dir = PathBuf::from("target").join(format!("comparison-{}", std::process::id()));
     fs::create_dir(&dir)?;
     let source = dir.join("vertices.bin");

@@ -25,13 +25,13 @@ There is a cost when the process starts without a terminal. `println!`, `eprintl
 
 ## Run the examples
 
-Use Forge with a Rust 2024 toolchain and the development libraries listed above.
+Use Cargo with the pinned `nightly-2026-11-13` toolchain from [rust-toolchain.toml](rust-toolchain.toml) and the development libraries listed above.
 
 ```sh
-forge run --release --example panel
-forge run --release --example prism
-forge run --release --features input --example editor
-forge run --release --features input,text --example timeline
+cargo run --release --example panel
+cargo run --release --example prism
+cargo run --release --features input --example editor
+cargo run --release --features input,text --example timeline
 ```
 
 [Panel](examples/panel.rs) draws a switch and waits for input. [Prism](examples/prism.rs) combines a rotating mesh with a 2D background and controls. Space toggles the switch or pauses the animation, and Escape exits. [Editor](examples/editor.rs) keeps shapes in a retained batch. Drag to move, click empty space to deselect, right-click or press R to cycle color, scroll or use arrow keys to resize and move, Tab cycles selection, Enter duplicates, and Delete removes.
@@ -43,8 +43,8 @@ forge run --release --features input,text --example timeline
 [Vkcube](examples/vkcube.rs) redraws the Khronos vkcube demo (the `vkcube` shipped by Linux distributions next to Mesa and the Vulkan loader) through Risco. It uses the same cube geometry, UVs and LunarG texture, the same eye at (0, 3, 5) looking at the origin, the same 0.2 grey clear color and the same spin. The cube turns by its spin angle on every presented frame (4 degrees at startup). Releasing Left or Right adjusts that angle by 0.2 degrees, releasing Space pauses, releasing Escape quits, and a left button press starts a window drag, all as in vkcube. `--width`, `--height` and `--c` mirror the vkcube options. The cube geometry is built once and the eye orbits it through `Layer::TexturedWorldView`, so each frame rewrites only the per-face tints. Two parts differ because the public API stops there. Risco projects with focal 2 where vkcube uses 45 degrees (focal 2.414), so the cube is scaled by 1.2071 to keep its angular size at the same eye distance, which changes perspective relief slightly. Risco samples UNORM textures with no sRGB decode or encode stage, so the per-face tint carries vkcube's linear-to-sRGB encode of the light, which factors over the texel product and lands within a few bytes of the vkcube shader. Filtering also happens in gamma space here and in linear space there.
 
 ```sh
-forge run --locked --release --features input,textures,mesh3d --example vkcube
-forge run --locked --release --features input,textures,mesh3d --example vkcube -- --width 800 --height 600 --c 600
+cargo run --locked --release --features input,textures,mesh3d --example vkcube
+cargo run --locked --release --features input,textures,mesh3d --example vkcube -- --width 800 --height 600 --c 600
 ```
 
 ## Play Sunward
@@ -52,7 +52,7 @@ forge run --locked --release --features input,textures,mesh3d --example vkcube -
 [Sunward](examples/sunward/main.rs) is a third-person game. Collect six turquoise shards, avoid the red sentries and return to the gold gate. You have three hearts. The radar rotates with the camera. The white marker points along the character's heading.
 
 ```sh
-forge run --locked --release --features input,text,vector,mesh3d --example sunward
+cargo run --locked --release --features input,text,vector,mesh3d --example sunward
 ```
 
 | Action | Controls |
@@ -70,7 +70,7 @@ The [simulation](examples/sunward/sim.rs) runs at 120 ticks per second and owns 
 Run the separate replay example to run a deterministic route and exit:
 
 ```sh
-forge run --locked --release --features input,text,vector,mesh3d --example sunward-replay
+cargo run --locked --release --features input,text,vector,mesh3d --example sunward-replay
 ```
 
 Replay runs a deterministic route over two ticks per redraw and exits nonzero if the route does not complete. It prints a legacy per-frame summary (`build_us` for simulation and geometry together, `present_us` for presentation), then cold, warmup and measured distributions under a `sunward-replay-v1` row. Window waits and asset construction stay outside both timers. Use GPU timestamps to measure GPU execution.
@@ -91,7 +91,7 @@ The checked-in SPIR-V files let ordinary builds run without a shader compiler. A
 
 ## Compact example builds
 
-On Linux x86-64 with glibc, [compact.sh](tools/compact.sh) splits debug information into separate files. It needs Forge with the `nightly-2026-11-13` backend, `rust-src`, `jq`, `llvm-objcopy` and the [native development libraries](#test). The first build recompiles the standard library. The script builds every executable example to `target/compact/`.
+On Linux x86-64 with glibc, [compact.sh](tools/compact.sh) splits debug information into separate files. It needs the pinned nightly toolchain with `rust-src`, plus `jq`, `llvm-objcopy` and the [native development libraries](#test). The first build recompiles the standard library. The script builds every executable example to `target/compact/`.
 
 ```sh
 ./tools/compact.sh
@@ -105,7 +105,7 @@ Ship the executable with its matching `.debug` file from the same build. Open th
 To compare drivers on hybrid Linux systems, limit enumeration to one driver for a run and check that both programs report the same physical GPU. Omit the override for normal selection, because Risco leaves vendor choice to the system. Measure CPU time alongside memory.
 
 ```sh
-env VK_DRIVER_FILES=/usr/share/vulkan/icd.d/intel_icd.json forge run --locked --release --example prism
+env VK_DRIVER_FILES=/usr/share/vulkan/icd.d/intel_icd.json cargo run --locked --release --example prism
 ```
 
 ## Draw a frame
@@ -175,11 +175,31 @@ fn main() -> DrawResult {
 
 The Vulkan renderer and `Offscreen` blend straight RGBA input with Porter-Duff source-over. Stored color is `src_rgb * src_alpha + dst_premult * (1 - src_alpha)`, and stored alpha is `src_alpha + dst_alpha * (1 - src_alpha)`. A fully transparent pixel reads back as `[0, 0, 0, 0]`. Low alpha can lose rounding. Convert with `Offscreen::write_straight` before passing pixels to `Image::new`.
 
-`draw_composition` clears to the composition color and draws flat layers in order. A nonempty world or textured layer returns `Error::UnsupportedLayer` and leaves the target untouched. An empty world layer is accepted. `resize` zeroes the image, reuses storage when capacity fits, and keeps the old target when the new size fails. See the [offscreen example](examples/offscreen.rs).
+`draw_composition` clears to the composition color and draws flat layers in order. A nonempty world or textured layer returns `Error::UnsupportedLayer` and leaves the target untouched. An empty world layer is accepted. With the `soft` feature below, world layers draw with depth instead. `resize` zeroes the image, reuses storage when capacity fits, and keeps the old target when the new size fails. See the [offscreen example](examples/offscreen.rs).
 
-Callers that already own compatible memory can draw into it with `SurfaceMut` instead of copying an `Offscreen` frame. Wrap a framebuffer or a subarea of a larger image with width, height and byte stride. The slice may start at any byte offset, the stride may be odd, and no padding is required after the last row. Construction preserves the bytes. Drawing writes only visible pixels and leaves padding untouched. Translucent drawing blends against the contents already there, so zeroing first is not needed. Straight-alpha and BGRA data are not converted. Its `clear`, `fill_rgb_rect`, `draw_batch` and `draw_composition` match the `Offscreen` calls and allocate nothing. See the [surface example](examples/surface.rs).
+Callers that already own compatible memory can draw into it with `SurfaceMut` instead of copying an `Offscreen` frame. Wrap a framebuffer or a subarea of a larger image with width, height and byte stride. The slice may start at any byte offset, the stride may be odd, and no padding is required after the last row. Construction preserves the bytes. Drawing writes only visible pixels and leaves padding untouched. Translucent drawing blends against the contents already there, so zeroing first is not needed. Straight-alpha and BGRA data are not converted. Its `clear`, `fill_rgb_rect`, `draw_batch` and `draw_composition` match the `Offscreen` calls and allocate nothing after warmup. With `soft`, a `SurfaceMut` allocates its depth buffer and retained stream snapshots on first use and keeps them while it lives. See the [surface example](examples/surface.rs).
 
 Vulkan A2 swapchain formats store four alpha levels. Each layer rounds to one of those levels, so differences from the CPU result can accumulate. Window transparency also depends on the compositor and the surface format.
+
+### Soft renderer
+
+The opt-in `soft` feature adds a slim-plan SIMD rasterizer to `Offscreen` and `SurfaceMut` and lets `draw_composition` draw world layers on the CPU. Without the feature both types keep the scalar behavior above, and a nonempty world layer returns `Error::UnsupportedLayer` as before. The feature needs the pinned nightly, because the kernels use portable SIMD (`core::simd`). It adds no dependencies and no OS integration. The core stays usable with `--no-default-features`, and `soft` joins that build only when named.
+
+Each general triangle first becomes a validated plan with ordered nodes, edge steps, fixed-point color steps and a blend mode (opaque, constant alpha, or general). The plan constructor is the only way to build one, and it rejects thin slivers, extreme per-pixel steps and shared straight colors. Rejected triangles stay on the scalar path. In a dynamic batch the first rejection turns the rest of that batch scalar. In a retained stream only the rejected triangles replay scalar. Wide accepted triangles rasterize through portable SIMD kernels. Lane width is 16 or 8 on x86_64 with `std` (AVX-512F, then AVX2, by runtime detection), the compile-time target width on x86_64 without `std`, and 4 lanes elsewhere, which is NEON on aarch64 and SSE2 on baseline x86_64. Interior spans are proven covered before a kernel touches them, and fringe pixels stay on the scalar path. Color output is near-identical to the scalar renderer, differing by at most one byte step per channel: accumulators resync from direct f64 evaluation at least every 128 pixels and the plan guards bound every step, which keeps the blended value within a few hundred Q16 units (under 0.01 byte) of the direct value, so rounding can differ by at most one. Coverage and depth ties stay exact. There is no other pixel approximation in either path.
+
+With `soft`, `World`, `WorldView` and `IndexedWorld` layers project with the same near and far camera math as the Vulkan pipelines and depth-test with strict LESS against a depth buffer cleared to 1 at composition start. SIMD, fringe and scalar paths store identical f32 depths, so an exact tie always resolves to the first draw. Color interpolates perspective-correct, as Vulkan varyings do. Depth interpolates the post-divide NDC values affinely in screen space, as Vulkan does. `Backdrop` tests at the far-plane step below the clear value and writes no depth, as on the GPU. An invalid camera or view returns `Error::InvalidCamera` before the target is touched. Textured layers stay unsupported. Two limits differ from Vulkan clipping and are part of the narrow contract. A triangle with any vertex at or behind the camera plane draws nothing, instead of clipping at the near plane. Fragments outside depth [0, 1] are discarded per pixel.
+
+With `soft` and `std`, `Offscreen::with_threads` and `SurfaceMut::with_threads` (or `set_threads` on an existing target) split each batch draw over horizontal row strips on a persistent worker pool. The default is one thread, which is the single-thread path above. Counts of 2 or more spawn the pool once, clamped at 64 participants including the caller, and steady draws allocate nothing. Strips write disjoint pixel and depth rows, and draws keep triangle order inside each strip, so translucent blending and depth ties resolve exactly as in the single-thread path and the output bytes are identical for every thread count. Small targets below 64 rows and empty batches stay single-threaded. The pool uses only `std` threads and condition variables, so no dependency is added. Callers pick the count, so nothing oversubscribes silently; `threads()` reports the active count.
+
+A retained batch (`Batch::retain`) reuses its plan stream across draws. The key is exact. The renderer stores a snapshot of the batch vertices and replays the plans only when the snapshot, the target size and, for world layers, the projection bits all match. An edit, a truncation or a same-length refill fails the match and rebuilds. Dynamic batches build plans per draw. After warmup both paths allocate nothing. A retained stream allocates its snapshot and plan list on its first build, and a world composition allocates its depth buffer on its first use. Retained streams share a 64 MiB budget for snapshots, plans and world band indexes, across at most four entries. An entry that alone exceeds the budget is never retained and draws through the dynamic path on every draw instead. Existing budgets measure the scalar build, so the gate numbers in this repository do not change when `soft` is off. Measure the soft paths with the [soft benchmark](bench/soft.md), which prints an FNV-1a hash per mode. The hash must match across thread counts and between soft builds. It need not match the scalar renderer, which can differ by one byte step per channel as described above.
+
+The sunward example presents through the CPU renderer with `--soft`. It opens the same window and reuses the same session and painter. The loop renders into an `Offscreen` split over row strips on the available cores (at most sixteen) and presents the stored premultiplied pixels with `Window::present_premultiplied`, so no Vulkan device is created and no straight-alpha conversion pass runs. `Window::present_pixels` remains for straight-alpha frames. Raster and presentation are separate features. `soft` gates the SIMD rasterizer and world layers in the core. `soft-present` gates only the CPU window presentation in the platform layer, so a caller that wants a CPU-presented window over the scalar renderer pays no nightly SIMD code, and a caller that wants only the rasterizer compiles no presentation code:
+
+```sh
+cargo run --locked --features="soft soft-present input mesh3d text vector" --example sunward -- --soft
+```
+
+Every 300 presented frames the soft route prints one stats line with the frame count, fps and an FNV-1a hash of the presented pixels. Check a soft run in `nvtop` or with MangoHud: the process should show no GPU load and no Vulkan overlay, unlike a plain sunward run. MangoHud does not appear on the `--soft` route at all, which is expected rather than a bug: MangoHud is a Vulkan layer overlay, and the soft route never initializes Vulkan. Building sunward without the `soft` feature excludes the CPU presentation route from the binary. On Wayland the route needs a compositor with `wl_shm`. Each commit is flushed without a roundtrip, and a buffer is rewritten only after its `wl_buffer.release` event. On Windows it blits through GDI.
 
 ## Draw without a window
 
@@ -260,7 +280,7 @@ Triangles tessellated outside the library enter through `clipped.triangles(&face
 The opt-in `vector` feature adds `line`, `polyline`, `fill_circle`, `fill_rounded_rect`, `quadratic_bezier` and `cubic_bezier` methods to `Canvas`. The feature needs no renderer, so the same calls work with `--no-default-features` and `Offscreen`. Shapes emit ordinary packed vertices into the batch, and the renderer draws them with no shader change.
 
 ```sh
-forge run --locked --release --no-default-features --features vector --example vector
+cargo run --locked --release --no-default-features --features vector --example vector
 ```
 
 ```rust
@@ -332,7 +352,7 @@ Use `batch.edit(start..end)` to edit raw vertices in place. An invalid range ret
 The opt-in `mesh3d` feature adds `Transform3D` and `Mesh` and builds with `--no-default-features`. `Transform3D` is a column-major 4 by 4 matrix. Points transform as `M * p`, and `a * b` applies `b` first. Builders cover translation, scale and axis rotations in radians. `checked` and `validate` reject non-finite entries and non-affine matrices. `look_at(eye, target, up)` rejects degenerate rigs with `InvalidCamera`.
 
 ```sh
-forge run --locked --release --features mesh3d --example mesh
+cargo run --locked --release --features mesh3d --example mesh
 ```
 
 [Mesh](examples/mesh.rs) draws 48 instances of one octahedron over a floor grid. Space pauses the motion.
@@ -344,7 +364,7 @@ forge run --locked --release --features mesh3d --example mesh
 The renderer submits a large group as one GPU draw per layer. Vulkan groups 256 or more instances, and smaller groups keep the per-instance path. The threshold comes from the [instances benchmark](bench/instances.md). Each instance streams a 64-byte matrix through a mapped buffer reused per swapchain image after its fence completes. Streams up to 1 MiB per image prefer host-visible device memory. The instanced shader and buffers build on first use, which can raise first-frame time and memory.
 
 ```sh
-forge run --locked --release --features mesh3d --example instances -- --count 1024
+cargo run --locked --release --features mesh3d --example instances -- --count 1024
 ```
 
 `Layer::WorldView(&batch, &view)` draws a plain batch with an explicit view in place of the composition camera. `Camera::view()` returns the transform for the existing `distance` and `pitch_degrees` fields. Use `look_at` views for yaw, roll or target-driven rigs. A non-finite view returns `InvalidCamera` at present time, and a non-finite instance returns `InvalidGeometry`.
@@ -356,7 +376,7 @@ Two CPU paths expand a mesh into a `Batch`. `batch.mesh_instance(mesh, transform
 The opt-in `text` feature adds `BitmapFont` and `Glyph`. Risco ships no font data. You supply a glyph table, and each run of lit cells becomes one `Batch` rectangle. The [text example](examples/text.rs) draws accented Portuguese lines from an original 5 by 8 table.
 
 ```sh
-forge run --release --features text --example text
+cargo run --release --features text --example text
 ```
 
 Each glyph row holds the low `width` bits of a `u32`, with the highest bit as the leftmost cell. Widths run from 1 to 32, every glyph needs the same row count, and the table must be in strictly ascending character order. `BitmapFont::new` checks the table once, rejects out-of-order characters and stray bits, and takes an optional fallback character. Measuring allocates nothing. Drawing allocates only when the batch grows.
@@ -391,7 +411,7 @@ One Unicode scalar maps to one glyph. There is no shaping or grapheme clustering
 The optional `vector-font` feature uses FreeType on Linux and enables `textures`, `image` and `window`. Supply a font path, or let [vector-text](examples/vector-text.rs) look for a system font. The `image` feature alone owns and edits straight RGBA pixels on the CPU. That ownership is covered under [Draw textures](#draw-textures).
 
 ```sh
-forge run --locked --release --features vector-font --example vector-text /path/to/font.ttf
+cargo run --locked --release --features vector-font --example vector-text /path/to/font.ttf
 ```
 
 `VectorFont::load(path, pixel_size, charset, fallback)` rasterizes up to 1,024 characters at a size of 1 to 256 pixels. The atlas uses one coverage byte per texel and leaves a one-pixel margin around each glyph. Each side is limited to 4,096 pixels. Read its dimensions and bytes with `font.coverage()`.
@@ -617,7 +637,7 @@ The contract has four rules. Use the pointers only on the thread that runs the `
 [External](examples/external.rs) walks the whole route. It keeps a text buffer, copies and pastes through its own Wayland data device or Win32 clipboard, asks for the text or pointer shape by hit test, lays out from `window.buffer_scale()`, and wakes an idle loop after a worker thread publishes text. It needs the manual loop, so `run` users who need a handle or a cursor shape switch to `with_window` as they already do for Escape as input.
 
 ```sh
-forge run --locked --release --features input,wake --example external
+cargo run --locked --release --features input,wake --example external
 ```
 
 ## Pointer and keyboard input
@@ -639,7 +659,7 @@ The queue holds 64 events and coalesces consecutive motion. Under pressure it dr
 The [textures example](examples/textures.rs) uploads an RGBA image, draws it under a flat overlay and changes its colors on Space.
 
 ```sh
-forge run --locked --release --features textures --example textures
+cargo run --locked --release --features textures --example textures
 ```
 
 `Image::new(width, height, pixels)` copies packed straight RGBA bytes, top row first. `Image::from_vec` adopts a `Vec<u8>` without copying when capacity equals length. Excess capacity is released on adoption and that shrink can copy once, so reserve exactly for the no-copy path. Straight bytes are not premultiplied like `Offscreen` storage. Convert with `Offscreen::write_straight` first. Dimensions must be nonzero and the byte count must be exactly four per pixel. This ownership needs only the `image` feature and runs on the CPU. For a GPU texture, enable `textures` and create it once with `renderer.create_texture(&image)`. The renderer checks the device size limit.
@@ -666,7 +686,7 @@ For a smaller upload or a CPU-only region edit, use `image.write_rect(ImageRect:
 ## Compare CPU rotation
 
 ```sh
-forge run --locked --release --no-default-features --example compare
+cargo run --locked --release --no-default-features --example compare
 ```
 
 This Linux x86-64 benchmark needs Clang and taskset. Linux perf supplies task time, user instructions and cycles when counters are available. It builds [the Rust worker](bench/rotate.rs) with Forge and [the standalone LLVM IR worker](bench/rotate.ll) with Clang. Neither worker opens a window.
@@ -678,18 +698,20 @@ The driver checks every output byte before timing, alternates run order on one C
 ## Measure Vulkan initialization
 
 ```sh
-forge run --locked --release --no-default-features --features vulkan-probe --example vulkan
+cargo run --locked --release --no-default-features --features vulkan-probe --example vulkan
 ```
 
 This optional executable needs the system Vulkan loader. It samples memory before creating an instance, after enumerating physical devices and after opening one graphics queue on the first device. It creates no swapchain and draws no frames. Use Prism to measure the complete renderer.
 
 ## Test
 
-[CI](.github/workflows/ci.yml) checks Ubuntu 26.04 and Windows with the pinned nightly from [rust-toolchain.toml](rust-toolchain.toml) (`nightly-2026-11-13`). The pin replaces the numeric MSRV that `Cargo.toml` used to carry. Forge v0.2.3 bundles a backend plugin for this nightly on Linux and Windows, and the CI jobs install it through rustup with the `clippy` and `rustfmt` components. Build with that toolchain. Install `libwayland-dev` and `libvulkan-dev` for graphics builds, plus `libfreetype-dev` for `vector-font`. CPU-only builds need none of them. CI installs `fonts-dejavu-core`, and local font tests skip when no supported system font is present. Run the package check from a clean checkout.
+[CI](.github/workflows/ci.yml) checks Ubuntu 26.04 and Windows with the pinned nightly from [rust-toolchain.toml](rust-toolchain.toml) (`nightly-2026-11-13`). The pin replaces the numeric MSRV that `Cargo.toml` used to carry. The CI jobs install it through rustup with the `clippy` and `rustfmt` components. Build with that toolchain. Install `libwayland-dev` and `libvulkan-dev` for graphics builds, plus `libfreetype-dev` for `vector-font`. CPU-only builds need none of them. CI installs `fonts-dejavu-core`, and local font tests skip when no supported system font is present. Run the package check from a clean checkout.
 
 Run `./tools/shaders.sh --check` with `glslc` and `spirv-tools`. It diffs the sources and checked-in artifacts against `shaders.manifest`, so a swapped or stale binary fails. It validates a fresh compilation without comparing bytes, since glslc versions differ. This leaves the working tree unchanged.
 
-Run the same checks locally with Forge, Bash and jq.
+Run the same checks locally with Cargo, Bash and jq.
+
+Forge was the project build tool until 2026-12-20. Its backend codegen measured far slower than LLVM on AVX2 paths. Identical rustc invocations except the backend showed a minimal portable `Simd<u32, 8>` AVX2 loop at 1.90x instructions, 9.20x cycles and 9.27x wall time under Forge. Product draws on the soft renderer measured depth 0.620 ms under LLVM against 2.085 ms under Forge (3.36x), flat 0.416 against 0.601, mesh-retained 1.229 against 1.575 and mesh-dynamic 1.455 against 1.981, with identical hashes. The soft-bench binary measured 687K under LLVM against 782K under Forge, while a clean Forge build finished faster (0.56 s against 1.94 s). The likely cause is the backend gate passing only asm target features without codegen target features. That limitation belonged to the pinned v0.2.3 release. The fix merged upstream in [0xtlt/forge#1668](https://github.com/0xtlt/forge/pull/1668) (commit c05fdd0) and [0xtlt/forge#1697](https://github.com/0xtlt/forge/issues/1697) was closed as completed. It awaits a release containing the fix. The cargo/LLVM switch stands on reproducibility and the measured performance above. Reevaluate Forge when a release with the fix ships. Historical Forge numbers elsewhere in this repository stay as dated records of their measurement day.
 
 ```sh
 ./tools/ci.sh
@@ -706,10 +728,10 @@ Normal tests run the [Prism workload](bench/budgets.rs) without a display. The f
 On Linux x86-64 with AVX, use Valgrind Callgrind to check instruction counts. These commands keep symbols only for the test build.
 
 ```sh
-forge test --locked --release --example prism --config profile.release.strip=false -- --ignored --nocapture
+cargo test --locked --release --example prism --config profile.release.strip=false -- --ignored --nocapture
 ```
 
-The limits cover 32,000 rectangles, 64 rotations of 3,000 vertices, 256 animated frames and 64 pause changes. They were measured with Forge 0.2.1 and Valgrind 3.26. Compiler changes can affect these counts. Compare both revisions with the same tools before changing a limit.
+The limits cover 32,000 rectangles, 64 rotations of 3,000 vertices, 256 animated frames and 64 pause changes. They were measured with Forge 0.2.1 (the build tool until 2026-12-20, see the dated note below) and Valgrind 3.26. Compiler changes can affect these counts. Compare both revisions with the same tools before changing a limit.
 
 See the [Vulkan scale benchmark](bench/scale.md) for a deterministic comparison of sparse and dense edits across up to 8,192 batches.
 
@@ -735,8 +757,8 @@ Graphics paths stay outside Miri because they call native libraries. The native 
 Run the GPU tests in a Wayland session on Linux. CI does not run this suite on either platform. It covers the callback loop and a five-layer composition, depth, blending, clipping, resize, layer order and draw counts. The 48-frame test reads pixels after presentation work. Vulkan requires transfer-source support. Each reused image in the retained fixture needs one 96-byte update and no new vertex buffer or command recording. A grid test changes three cells among 16,384 rectangles in one, two and 64 retained layers and checks that Vulkan copies only 288 vertex bytes per reused image. The extended checks cover partial texture updates, indexed meshes, camera changes and nested Vulkan devices. The glyph readback test requires a system font such as DejaVu Sans.
 
 ```sh
-forge test --locked --release --lib -- --ignored --test-threads=1
-forge test --locked --release --lib --all-features platform::checks -- --ignored --test-threads=1
+cargo test --locked --release --lib -- --ignored --test-threads=1
+cargo test --locked --release --lib --all-features platform::checks -- --ignored --test-threads=1
 ```
 
 `./tools/graphics.sh` runs the same ignored suite under an isolated headless compositor, one label at a time. It is separate from CI, defaults to headless `gamescope` (`RISCO_GRAPHICS_DISPLAY` overrides it) and allows `RISCO_GRAPHICS_TIMEOUT` seconds per label (default 120). Logs land in `target/graphics/`. Validation layers reach only the test child when the caller sets them, such as `VK_INSTANCE_LAYERS`.
@@ -752,8 +774,8 @@ For per-phase Vulkan timing, use the opt-in profile in [bench/frame-profile.md](
 If the NVIDIA loader reports `cannot allocate memory in static TLS block` after repeated device creation, run the same Vulkan cases in two fresh processes. These filters split the suite without changing the driver configuration.
 
 ```sh
-forge test --locked --release --lib --all-features platform::checks -- --ignored --test-threads=1 --skip platform::checks::textures::
-forge test --locked --release --lib --all-features platform::checks::textures:: -- --ignored --test-threads=1
+cargo test --locked --release --lib --all-features platform::checks -- --ignored --test-threads=1 --skip platform::checks::textures::
+cargo test --locked --release --lib --all-features platform::checks::textures:: -- --ignored --test-threads=1
 ```
 
 ### Vulkan timing and memory
@@ -763,7 +785,7 @@ This test draws 16,384 rectangles, records timestamps around the render pass bef
 The allocator total counts cumulative requests per heap, including test readback buffers and excluding driver-owned swapchain images. The optional `VK_EXT_memory_budget` figures estimate current usage and budget. A discrete GPU can also expose host-visible device memory.
 
 ```sh
-forge test --locked --release --lib vulkan_gpu_timing_and_memory_evidence -- --ignored --nocapture --test-threads=1
+cargo test --locked --release --lib vulkan_gpu_timing_and_memory_evidence -- --ignored --nocapture --test-threads=1
 ```
 
 ## License
