@@ -1045,7 +1045,16 @@ fn build_world_bands_into(
     bands[bands_count] = offset;
     let total = offset as usize;
     band_entries.clear();
-    if reserve_exact(band_entries, total).is_err() {
+    // Reserve the whole upper bound once, not just this
+    // frame's total. Band totals vary frame to frame (a
+    // rotating mesh crosses different band counts), and an
+    // exact-fit reserve would reallocate mid-stream the
+    // first time a later total beats every warmup total.
+    // The bound is one slot per entry per band, capped so
+    // pathological batches fall back to exact reserves.
+    let upper = plans.len().saturating_mul(bands_count);
+    let want = if upper <= (1 << 20) { upper } else { total };
+    if reserve_exact(band_entries, want).is_err() {
         return false;
     }
     band_entries.resize(total, 0);
