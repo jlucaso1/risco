@@ -3084,6 +3084,24 @@ impl Target<'_> {
     ) -> Option<u32> {
         let sign_mask = Simd::splat(0x7fff_ffffu32);
         let mut stored_bits = 0u32;
+        // Probe the first block before the row loop. Most
+        // calls pass on their first row, where the batched
+        // early exit below reads up to 128 depths first; one
+        // block decides the same pass outcome here, and the
+        // reject path rescans it once inside the full loop.
+        if y0 < y1 {
+            let base = (y0 - self.y_offset) as usize * self.width as usize;
+            let row = &self.depth[base + x0 as usize..base + x1 as usize];
+            if row.len() >= 8 {
+                // SAFETY: f32 and u32 share size and alignment.
+                let bits: &[u32] =
+                    unsafe { core::slice::from_raw_parts(row.as_ptr().cast::<u32>(), row.len()) };
+                let first = Simd::<u32, 8>::from_slice(&bits[..8]) & sign_mask;
+                if first.reduce_max() >= limit_bits {
+                    return None;
+                }
+            }
+        }
         for y in y0..y1 {
             let base = (y - self.y_offset) as usize * self.width as usize;
             let row = &self.depth[base + x0 as usize..base + x1 as usize];
@@ -3315,6 +3333,12 @@ impl Target<'_> {
         // the slice is only read here.
         let bits: &[u32] =
             unsafe { core::slice::from_raw_parts(row.as_ptr().cast::<u32>(), row.len()) };
+        if bits.len() >= 8 {
+            let first = Simd::<u32, 8>::from_slice(&bits[..8]) & sign_mask;
+            if first.reduce_max() >= limit_bits {
+                return None;
+            }
+        }
         let mut acc = Simd::<u32, 8>::splat(acc_bits);
         // Four blocks per iteration, as in `depth_scan_avx2`:
         // the single-block loop's scalar counter and branch
@@ -3689,16 +3713,11 @@ impl Target<'_> {
         // below the f32 kernel precision and the depth tie band,
         // and the 256-row re-evaluation bounds it exactly as the
         // stepped row weights bound theirs.
-        let grad_y = |values: [f64; 3]| (0..3).map(|i| values[i] * step_w_y[i] / area).sum::<f64>();
-        let step_iw_y64 = grad_y(raw.inv_w);
-        let step_zw_y64 = grad_y(raw.depth);
-        let cw_raw: [[f64; 4]; 3] =
-            core::array::from_fn(|i| core::array::from_fn(|c| raw.colors[i][c] * raw.inv_w[i]));
-        let mut step_cw_y64: [f64; 4] =
-            core::array::from_fn(|c| grad_y([cw_raw[0][c], cw_raw[1][c], cw_raw[2][c]]));
-        for channel in step_cw_y64[..3].iter_mut() {
-            *channel *= 255. * premultiply;
-        }
+        // Per-row steps are triangle-invariant and were
+        // computed once into the plan with this same scaling.
+        let step_iw_y64 = plan.step_iw_y();
+        let step_zw_y64 = plan.step_zw_y();
+        let step_cw_y64: [f64; 4] = plan.step_cw_y();
         let step_iw_x64 = plan.step_iw_x();
         let step_zw_x64 = plan.step_zw_x();
         let mut step_cw_x64 = plan.step_cw_x();
@@ -3721,7 +3740,14 @@ impl Target<'_> {
         };
         let tri_top = plan.y_start();
         let anchor_y = tri_top + ((y_lo - tri_top) / 256) * 256;
-        let (mut row_iw, mut row_cw, mut row_zw) = seed_anchor(anchor_y);
+        // Segments anchored at the triangle top start from the
+        // plan's stored anchor, evaluated there once at build;
+        // later anchors keep the direct evaluation.
+        let (mut row_iw, mut row_cw, mut row_zw) = if anchor_y == tri_top {
+            plan.anchor_top()
+        } else {
+            seed_anchor(anchor_y)
+        };
         {
             let rows_down = f64::from(y_lo - anchor_y);
             row_iw += step_iw_y64 * rows_down;
@@ -3740,33 +3766,51 @@ impl Target<'_> {
         // anchored at the triangle top exactly like the flat
         // rasterizer (see SpanWalk). The f64 interior_span
         // proof stays as the fallback outside the walk gates.
-        let mut walk = SpanWalk::new(
-            plan.step_w_x(),
-            plan.inv_step_w_x(),
-            step_w_y,
-            plan.guard_eps(),
-        );
-        if walk.ok {
-            let anchor_w = weights_at(
-                plan.xs(),
-                plan.ys(),
-                f64::from(plan.x_start()) + 0.5,
-                f64::from(anchor_y) + 0.5,
-            );
-            walk.resync(
+        // Segments anchored at the top step the plan's stored
+        // crossings down directly, the same resync-plus-step
+        // performed below on the direct path.
+        let mut walk = if anchor_y == tri_top && plan.walk_ok_top() {
+            let (slope, cross_top) = plan.walk_top();
+            let rows_down = i64::from(y_lo - anchor_y);
+            let mut cross = cross_top;
+            for i in 0..3 {
+                cross[i] += slope[i] * rows_down;
+            }
+            SpanWalk {
+                cross,
+                slope,
+                ok: true,
+            }
+        } else {
+            let mut walk = SpanWalk::new(
                 plan.step_w_x(),
                 plan.inv_step_w_x(),
+                step_w_y,
                 plan.guard_eps(),
-                plan.x_start(),
-                &anchor_w,
             );
             if walk.ok {
-                let rows_down = i64::from(y_lo - anchor_y);
-                for i in 0..3 {
-                    walk.cross[i] += walk.slope[i] * rows_down;
+                let anchor_w = weights_at(
+                    plan.xs(),
+                    plan.ys(),
+                    f64::from(plan.x_start()) + 0.5,
+                    f64::from(anchor_y) + 0.5,
+                );
+                walk.resync(
+                    plan.step_w_x(),
+                    plan.inv_step_w_x(),
+                    plan.guard_eps(),
+                    plan.x_start(),
+                    &anchor_w,
+                );
+                if walk.ok {
+                    let rows_down = i64::from(y_lo - anchor_y);
+                    for i in 0..3 {
+                        walk.cross[i] += walk.slope[i] * rows_down;
+                    }
                 }
             }
-        }
+            walk
+        };
         for y in y_lo..y_hi {
             let py = f64::from(y) + 0.5;
             if (y - y_lo) % 256 == 0 {
@@ -4325,23 +4369,6 @@ impl Target<'_> {
         let skip_simd = self.skip_simd;
         #[cfg(not(test))]
         let skip_simd = false;
-        if !skip_simd {
-            let xs = [nodes[0].x, nodes[1].x, nodes[2].x];
-            let ys = [nodes[0].y, nodes[1].y, nodes[2].y];
-            // Node colors already ride in 0..1 fractions.
-            let colors = [nodes[0].color, nodes[1].color, nodes[2].color];
-            if let super::Build::Plan(plan) =
-                super::SlimTri::try_new(xs, ys, colors, self.width, self.height)
-                && plan.x_end() - plan.x_start() >= 32
-            {
-                match self.kernel_width() {
-                    8 => self.rasterize_backdrop_plan::<8>(&nodes, &top_left, area, &plan),
-                    16 => self.rasterize_backdrop_plan::<16>(&nodes, &top_left, area, &plan),
-                    _ => self.rasterize_backdrop_plan::<4>(&nodes, &top_left, area, &plan),
-                }
-                return;
-            }
-        }
         let xs = [nodes[0].x, nodes[1].x, nodes[2].x];
         let ys = [nodes[0].y, nodes[1].y, nodes[2].y];
         let x_start = clamp_floor_u32(xs.iter().copied().fold(f64::INFINITY, f64::min), self.width);
@@ -4357,6 +4384,24 @@ impl Target<'_> {
             ys.iter().copied().fold(f64::NEG_INFINITY, f64::max),
             self.height,
         );
+        // The plan path needs a wide triangle; narrow ones fall
+        // through to the scalar loop below either way, so they
+        // skip the plan construction entirely. The bounds above
+        // are the same clamped bounds the plan would compute.
+        if !skip_simd && x_end - x_start >= 32 {
+            // Node colors already ride in 0..1 fractions.
+            let colors = [nodes[0].color, nodes[1].color, nodes[2].color];
+            if let super::Build::Plan(plan) =
+                super::SlimTri::try_new(xs, ys, colors, self.width, self.height)
+            {
+                match self.kernel_width() {
+                    8 => self.rasterize_backdrop_plan::<8>(&nodes, &top_left, area, &plan),
+                    16 => self.rasterize_backdrop_plan::<16>(&nodes, &top_left, area, &plan),
+                    _ => self.rasterize_backdrop_plan::<4>(&nodes, &top_left, area, &plan),
+                }
+                return;
+            }
+        }
         let y_start = y_start.max(self.strip_top);
         let y_end = y_end.min(self.strip_bottom);
         // Classify the bounds against the backdrop depth once.
@@ -4420,6 +4465,74 @@ impl Target<'_> {
             let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
             self.blend_gradient_at(index, w, area, [&nodes[0], &nodes[1], &nodes[2]]);
         }
+    }
+
+    /// Depth outcomes of one kernel block's lanes against the
+    /// backdrop threshold, as masked-bit predicates: pass when
+    /// some lane exceeds the limit, fail when some lane sits at
+    /// or below it. Stops as soon as both are proven. Lane order
+    /// cannot change the predicates, so the vector form decides
+    /// exactly what the scalar loop decides.
+    #[cfg(feature = "soft")]
+    fn backdrop_block_classify(&self, depths: &[f32], limit_bits: u32) -> (bool, bool) {
+        #[cfg(all(target_arch = "x86_64", feature = "std"))]
+        if depths.len() >= 8 && is_x86_feature_detected!("avx2") {
+            // SAFETY: the AVX2 check above just passed on this process.
+            return unsafe { self.backdrop_block_classify_avx2(depths, limit_bits) };
+        }
+        #[cfg(all(target_arch = "x86_64", not(feature = "std"), target_feature = "avx2"))]
+        if depths.len() >= 8 {
+            // SAFETY: the compiler enabled AVX2 for this target.
+            return unsafe { self.backdrop_block_classify_avx2(depths, limit_bits) };
+        }
+        let (mut seen_pass, mut seen_fail) = (false, false);
+        for &stored in depths {
+            let masked = stored.to_bits() & 0x7fff_ffff;
+            seen_fail |= masked <= limit_bits;
+            seen_pass |= masked > limit_bits;
+            if seen_pass && seen_fail {
+                break;
+            }
+        }
+        (seen_pass, seen_fail)
+    }
+
+    #[cfg(all(
+        feature = "soft",
+        target_arch = "x86_64",
+        any(feature = "std", target_feature = "avx2")
+    ))]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::chunks_exact_to_as_chunks)]
+    unsafe fn backdrop_block_classify_avx2(&self, depths: &[f32], limit_bits: u32) -> (bool, bool) {
+        let sign_mask = Simd::<u32, 8>::splat(0x7fff_ffff);
+        let (mut seen_pass, mut seen_fail) = (false, false);
+        // SAFETY: f32 and u32 share size and alignment, and the
+        // slice is only read here.
+        let bits: &[u32] =
+            unsafe { core::slice::from_raw_parts(depths.as_ptr().cast::<u32>(), depths.len()) };
+        let mut chunks = bits.chunks_exact(8);
+        for chunk in &mut chunks {
+            let block = Simd::<u32, 8>::from_array(
+                chunk
+                    .try_into()
+                    .expect("chunks_exact(8) yields 8-lane chunks"),
+            ) & sign_mask;
+            seen_pass |= block.reduce_max() > limit_bits;
+            seen_fail |= block.reduce_min() <= limit_bits;
+            if seen_pass && seen_fail {
+                return (seen_pass, seen_fail);
+            }
+        }
+        for &stored in chunks.remainder() {
+            let masked = stored & 0x7fff_ffff;
+            seen_fail |= masked <= limit_bits;
+            seen_pass |= masked > limit_bits;
+            if seen_pass && seen_fail {
+                break;
+            }
+        }
+        (seen_pass, seen_fail)
     }
 
     /// Backdrop triangle through its slim plan. Interior blocks
@@ -4555,16 +4668,10 @@ impl Target<'_> {
                 // stop as soon as both outcomes are proven, since
                 // partial blocks redraw lane by lane anyway.
                 const BACKDROP_BITS: u32 = BACKDROP_DEPTH.to_bits() & 0x7fff_ffff;
-                let mut seen_pass = false;
-                let mut seen_fail = false;
-                for &stored in &self.depth[depth_base..depth_base + L] {
-                    let masked = stored.to_bits() & 0x7fff_ffff;
-                    seen_fail |= masked <= BACKDROP_BITS;
-                    seen_pass |= masked > BACKDROP_BITS;
-                    if seen_pass && seen_fail {
-                        break;
-                    }
-                }
+                let (seen_pass, seen_fail) = self.backdrop_block_classify(
+                    &self.depth[depth_base..depth_base + L],
+                    BACKDROP_BITS,
+                );
                 if !seen_pass {
                     x += L as u32;
                     continue;
