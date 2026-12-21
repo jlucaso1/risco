@@ -4107,17 +4107,13 @@ mod tests {
             s.cpu_released[slot].set(false);
         }
         let release: [Argument; 0] = [];
-        // SAFETY: wl_buffer.release carries no argument.
-        unsafe { send(&s, buffers[2], 0, &release) };
-        assert_eq!(
-            s.cpu_released
-                .iter()
-                .map(|slot| slot.get())
-                .collect::<Vec<_>>(),
-            [false, false, true, false]
-        );
-        // SAFETY: Same event on an unknown proxy releases nothing.
-        unsafe { send(&s, fake(&s, 200), 0, &release) };
+        // SAFETY: wl_buffer.release carries no argument. The
+        // second send targets an unknown proxy, which must
+        // release nothing, so both sends share one block.
+        unsafe {
+            send(&s, buffers[2], 0, &release);
+            send(&s, fake(&s, 200), 0, &release);
+        }
         assert_eq!(
             s.cpu_released
                 .iter()
