@@ -1593,6 +1593,88 @@ struct CpuPool {
     height: u32,
 }
 
+/// Display socket candidates from a runtime directory,
+/// newest first. Nested compositors create their listening
+/// socket most recently, so the freshest `wayland-*` or
+/// `gamescope-*` socket is the one a stale inherited
+/// `WAYLAND_DISPLAY` most likely missed. The `-ei` suffix is
+/// gamescope's external-input socket, not a display, and
+/// regular files never qualify.
+#[cfg(all(feature = "std", target_os = "linux"))]
+fn display_candidates(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    use std::os::unix::fs::FileTypeExt;
+    let mut found: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let is_candidate = (name.starts_with("wayland-") || name.starts_with("gamescope-"))
+            && !name.ends_with("-ei");
+        if !is_candidate {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.file_type().is_socket() {
+            continue;
+        }
+        let modified = metadata
+            .modified()
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        found.push((modified, entry.path()));
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Connect to the first candidate that accepts a connection.
+/// Connecting only opens the socket. Protocol validation
+/// happens on the roundtrip in the caller, so a socket that
+/// is not a display fails there, not here.
+#[cfg(all(feature = "std", target_os = "linux"))]
+fn connect_first(candidates: &[std::path::PathBuf]) -> Ptr {
+    use std::os::unix::ffi::OsStrExt;
+    for path in candidates {
+        let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            continue;
+        };
+        // SAFETY: `name` outlives the connect call and libwayland
+        // copies what it needs from it.
+        let display = unsafe { wl_display_connect(name.as_ptr()) };
+        if !display.is_null() {
+            return display;
+        }
+    }
+    null_mut()
+}
+
+/// Connect to the compositor display. The environment answer
+/// wins when it connects. When it does not, scan the runtime
+/// directory for a fresher nested display instead of failing
+/// on a stale inherited `WAYLAND_DISPLAY`.
+fn connect_display() -> Ptr {
+    // SAFETY: Null name means libwayland reads WAYLAND_DISPLAY
+    // itself (or its default), which is the documented lookup.
+    let display = unsafe { wl_display_connect(null()) };
+    if !display.is_null() {
+        return display;
+    }
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let candidates = display_candidates(std::path::Path::new(&dir));
+        let display = connect_first(&candidates);
+        if !display.is_null() {
+            return display;
+        }
+    }
+    null_mut()
+}
+
 impl Connection {
     pub fn with_window_options<T>(
         options: &WindowOptions<'_>,
@@ -1601,7 +1683,7 @@ impl Connection {
         options.validate()?;
         let (title, [w, h]) = (options.title, options.size);
         unsafe {
-            let display = wl_display_connect(null());
+            let display = connect_display();
             if display.is_null() {
                 return Err(Error::WaylandUnavailable);
             }
@@ -3947,5 +4029,36 @@ mod tests {
         // SAFETY: This mirrors wl_surface.leave for the same output.
         unsafe { send(&s, surface, 1, &args) };
         assert_eq!(s.pixels.get(), [400, 200]);
+    }
+
+    /// Nested compositors create fresh display sockets whose
+    /// names the inherited environment does not know. The
+    /// fallback scan must prefer the newest display socket,
+    /// skip gamescope's external-input socket and regular
+    /// files, and connect to the winner.
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    #[test]
+    fn display_candidates_prefer_the_newest_display_socket() {
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("risco-display-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _wayland = UnixListener::bind(dir.join("wayland-1")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let _gamescope = UnixListener::bind(dir.join("gamescope-0")).unwrap();
+        let _ei = UnixListener::bind(dir.join("gamescope-0-ei")).unwrap();
+        std::fs::write(dir.join("wayland-bogus"), []).unwrap();
+        let candidates = super::display_candidates(&dir);
+        let names: Vec<String> = candidates
+            .iter()
+            .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, ["gamescope-0", "wayland-1"]);
+        // SAFETY: The listeners above accept connections on
+        // these paths. Disconnect releases the client side.
+        let display = unsafe { super::connect_first(&candidates) };
+        assert!(!display.is_null());
+        unsafe { super::wl_display_disconnect(display) };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
