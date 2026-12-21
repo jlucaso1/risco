@@ -4879,10 +4879,36 @@ impl Target<'_> {
         if !seen_pass {
             return;
         }
+        // Span-limited scalar loop. The proven outer span holds
+        // every covered pixel of the row, so pixels outside it
+        // skip the depth test and the coverage evaluation
+        // exactly as they fail them below. Row weights step by
+        // the exact y gradients and resync every 256 rows, the
+        // same margin proof interior_span relies on elsewhere.
+        let span_prod = (xs.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            - xs.iter().copied().fold(f64::INFINITY, f64::min)
+            + 1.)
+            * (ys.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                - ys.iter().copied().fold(f64::INFINITY, f64::min)
+                + 1.);
+        let guard_eps = span_prod * (1. / 1_099_511_627_776.);
+        let step_w_x = [-(ys[2] - ys[1]), -(ys[0] - ys[2]), -(ys[1] - ys[0])];
+        let inv_step_w_x = step_w_x.map(|step| if step == 0. { 0. } else { 1. / step });
+        let step_w_y = [xs[2] - xs[1], xs[0] - xs[2], xs[1] - xs[0]];
+        let mut w0 = weights_at(xs, ys, f64::from(x_start) + 0.5, f64::from(y_start) + 0.5);
         for y in y_start..y_end {
             let py = f64::from(y) + 0.5;
-            for x in x_start..x_end {
-                let depth_index = (y - self.y_offset) as usize * self.width as usize + x as usize;
+            if (y - y_start) % 256 == 0 {
+                w0 = weights_at(xs, ys, f64::from(x_start) + 0.5, py);
+            }
+            let (outer_first, _, _, outer_last) =
+                interior_span(step_w_x, inv_step_w_x, guard_eps, x_start, x_end, &w0);
+            for i in 0..3 {
+                w0[i] += step_w_y[i];
+            }
+            let row_depth_base = (y - self.y_offset) as usize * self.width as usize;
+            for x in outer_first..outer_last {
+                let depth_index = row_depth_base + x as usize;
                 if self.depth[depth_index] <= BACKDROP_DEPTH {
                     continue;
                 }
