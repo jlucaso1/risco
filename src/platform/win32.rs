@@ -2924,6 +2924,31 @@ mod tests {
     }
 
     #[cfg(feature = "input")]
+    fn pump(window: &Connection, events: &mut [InputEvent; 64]) -> DrawResult<Vec<InputEvent>> {
+        window.poll()?;
+        Ok(window.drain_input(events).to_vec())
+    }
+
+    // Clears the queue, then posts a left-button press at (10, 10)
+    // - plus a right-button press when asked - and pumps the down
+    // events back out. Returns the packed point for later posts.
+    #[cfg(feature = "input")]
+    fn press_buttons(
+        window: &Connection,
+        events: &mut [InputEvent; 64],
+        right: bool,
+    ) -> DrawResult<usize> {
+        pump(window, events)?;
+        let point = (10usize << 16) | 10;
+        post(window.hwnd, WM_LBUTTONDOWN, 1, point as isize);
+        if right {
+            post(window.hwnd, WM_RBUTTONDOWN, 2, point as isize);
+        }
+        pump(window, events)?;
+        Ok(point)
+    }
+
+    #[cfg(feature = "input")]
     #[test]
     fn without_motion_keeps_button_events_exact() {
         let events = [
@@ -2948,18 +2973,11 @@ mod tests {
     fn lost_capture_releases_held_buttons_once() -> DrawResult {
         Connection::with_window(c"Capture audit", [320, 240], |window| {
             let mut events = [InputEvent::PointerLeave; 64];
-            window.poll()?;
-            window.drain_input(&mut events);
-            let point = (10usize << 16) | 10;
-            post(window.hwnd, WM_LBUTTONDOWN, 1, point as isize);
-            post(window.hwnd, WM_RBUTTONDOWN, 2, point as isize);
-            window.poll()?;
-            window.drain_input(&mut events);
+            let point = press_buttons(window, &mut events, true)?;
             assert_ne!(release_capture(), 0, "capture was held");
-            window.poll()?;
-            let drained = window.drain_input(&mut events);
+            let drained = pump(window, &mut events)?;
             assert_eq!(
-                without_motion(drained),
+                without_motion(&drained),
                 [
                     released(PointerButton::LEFT),
                     released(PointerButton::RIGHT)
@@ -2968,9 +2986,8 @@ mod tests {
             );
             post(window.hwnd, WM_LBUTTONUP, 0, point as isize);
             post(window.hwnd, WM_RBUTTONUP, 0, point as isize);
-            window.poll()?;
-            let drained = window.drain_input(&mut events);
-            assert!(without_motion(drained).is_empty());
+            let drained = pump(window, &mut events)?;
+            assert!(without_motion(&drained).is_empty());
             Ok(())
         })
     }
@@ -2981,19 +2998,12 @@ mod tests {
     fn cancel_mode_releases_buttons_and_capture() -> DrawResult {
         Connection::with_window(c"Cancel audit", [320, 240], |window| {
             let mut events = [InputEvent::PointerLeave; 64];
-            window.poll()?;
-            window.drain_input(&mut events);
-            let point = (10usize << 16) | 10;
-            post(window.hwnd, WM_LBUTTONDOWN, 1, point as isize);
-            post(window.hwnd, WM_RBUTTONDOWN, 2, point as isize);
-            window.poll()?;
-            window.drain_input(&mut events);
+            let point = press_buttons(window, &mut events, true)?;
             assert_eq!(capture_window(), window.hwnd);
             post(window.hwnd, WM_CANCELMODE, 0, 0);
-            window.poll()?;
-            let drained = window.drain_input(&mut events);
+            let drained = pump(window, &mut events)?;
             assert_eq!(
-                without_motion(drained),
+                without_motion(&drained),
                 [
                     released(PointerButton::LEFT),
                     released(PointerButton::RIGHT)
@@ -3003,9 +3013,8 @@ mod tests {
             // The forwarded default procedure released capture.
             assert!(capture_window().is_null(), "capture released");
             post(window.hwnd, WM_LBUTTONUP, 0, point as isize);
-            window.poll()?;
-            let drained = window.drain_input(&mut events);
-            assert!(without_motion(drained).is_empty());
+            let drained = pump(window, &mut events)?;
+            assert!(without_motion(&drained).is_empty());
             Ok(())
         })
     }
@@ -3018,20 +3027,14 @@ mod tests {
         assert!(!private.is_null(), "private test window");
         let result = Connection::with_window(c"Transfer audit", [320, 240], |window| {
             let mut events = [InputEvent::PointerLeave; 64];
-            window.poll()?;
-            window.drain_input(&mut events);
-            let point = (10usize << 16) | 10;
-            post(window.hwnd, WM_LBUTTONDOWN, 1, point as isize);
-            window.poll()?;
-            window.drain_input(&mut events);
+            let point = press_buttons(window, &mut events, false)?;
             // Transfer capture to the private window on this thread.
             // SAFETY: These calls only affect this thread's capture to
             // windows this test owns.
             assert_eq!(unsafe { SetCapture(private) }, window.hwnd);
-            window.poll()?;
-            let drained = window.drain_input(&mut events);
+            let drained = pump(window, &mut events)?;
             assert_eq!(
-                without_motion(drained),
+                without_motion(&drained),
                 [released(PointerButton::LEFT)],
                 "transfer releases the held button once"
             );
@@ -3040,9 +3043,8 @@ mod tests {
             // neither dispatch a duplicate nor release the private
             // window's capture.
             post(window.hwnd, WM_LBUTTONUP, 0, point as isize);
-            window.poll()?;
-            let drained = window.drain_input(&mut events);
-            assert!(without_motion(drained).is_empty());
+            let drained = pump(window, &mut events)?;
+            assert!(without_motion(&drained).is_empty());
             assert_eq!(capture_window(), private);
             release_capture();
             Ok(())
@@ -3061,12 +3063,10 @@ mod tests {
         Connection::with_window(c"System key audit", [320, 240], |window| {
             let mut events = [InputEvent::PointerLeave; 64];
             post(window.hwnd, WM_SETFOCUS, 0, 0);
-            window.poll()?;
-            window.drain_input(&mut events);
+            pump(window, &mut events)?;
             let scan38 = (0x38usize << 16) as isize;
             post(window.hwnd, WM_SYSKEYDOWN, 0x12, scan38);
-            window.poll()?;
-            let drained = window.drain_input(&mut events);
+            let drained = pump(window, &mut events)?;
             let alt_down = InputEvent::Key {
                 key: Key::LEFT_ALT,
                 pressed: true,
@@ -3077,8 +3077,7 @@ mod tests {
                 drained
             );
             post(window.hwnd, WM_SYSKEYUP, 0x12, scan38);
-            window.poll()?;
-            let drained = window.drain_input(&mut events);
+            let drained = pump(window, &mut events)?;
             let alt_up = InputEvent::Key {
                 key: Key::LEFT_ALT,
                 pressed: false,
@@ -3103,8 +3102,7 @@ mod tests {
             let mut events = [InputEvent::PointerLeave; 64];
             window.set_close_on_escape(false);
             post(window.hwnd, WM_SETFOCUS, 0, 0);
-            window.poll()?;
-            window.drain_input(&mut events);
+            pump(window, &mut events)?;
             let escape_scan = (1usize << 16) as isize;
             post(window.hwnd, WM_KEYDOWN, 0x1b, escape_scan);
             assert!(matches!(window.poll()?, Event::Redraw { .. }));
@@ -3127,8 +3125,7 @@ mod tests {
             ));
             window.drain_input(&mut events);
             post(window.hwnd, WM_KEYUP, 0x20, (57usize << 16) as isize);
-            window.poll()?;
-            window.drain_input(&mut events);
+            pump(window, &mut events)?;
             window.set_close_on_escape(true);
             post(window.hwnd, WM_KEYDOWN, 0x1b, escape_scan);
             assert_eq!(window.poll()?, Event::Close);
