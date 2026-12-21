@@ -686,12 +686,12 @@ impl Offscreen {
     /// camera or view returns [`Error::InvalidCamera`] before the
     /// target is touched. With `soft` and `textures`, textured
     /// layers draw too: handles come from
-    /// [`Offscreen::create_texture`] or
-    /// [`Offscreen::create_font_texture`] on this target, sampling
+    /// `Offscreen::create_texture` or
+    /// `Offscreen::create_font_texture` on this target, sampling
     /// is linear filtering with clamp to edge like the Vulkan
     /// sampler, flat UVs interpolate affinely and world UVs and
     /// tints perspective-correct. A handle this target did not
-    /// issue returns [`Error::InvalidTexture`] before the target
+    /// issue returns `Error::InvalidTexture` before the target
     /// is touched. Textured layers draw on the calling thread, so
     /// their pixels do not depend on the strip thread count. A
     /// world triangle with any vertex at or behind the camera plane draws
@@ -1161,7 +1161,7 @@ impl<'a> SurfaceMut<'a> {
     /// With the `soft` feature, world layers draw with depth into a
     /// buffer this surface owns while it lives, and with `textures`
     /// textured layers sample slots from this surface state
-    /// ([`SurfaceMut::create_texture`]).
+    /// (`SurfaceMut::create_texture`).
     pub fn draw_composition<const N: usize>(&mut self, scene: &Composition<'_, N>) -> DrawResult {
         #[cfg(feature = "soft")]
         if composition_needs_depth(scene) {
