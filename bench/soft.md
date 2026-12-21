@@ -2,16 +2,18 @@
 
 This benchmark measures the `soft` feature paths in `Offscreen`. The
 binary is `bench/soft.rs`, built as the `soft-bench` example. It needs
-the pinned nightly and the `soft`, `mesh3d` and `std` features (the
-thread-count switches need `std`).
+the pinned nightly and the `soft`, `mesh3d`, `std` and `textures`
+features (the thread-count switches need `std`, and the textured mode
+needs texture slots).
 
 ## Run
 
 ```sh
-cargo build --locked --release --no-default-features --features soft,mesh3d,std --example soft-bench
+cargo build --locked --release --no-default-features --features soft,mesh3d,std,textures --example soft-bench
 taskset -c 2 ./target/release/examples/soft-bench ui 200
 taskset -c 2 ./target/release/examples/soft-bench mesh-retained 200
 taskset -c 2-3 ./target/release/examples/soft-bench mesh-retained 200 2
+taskset -c 2 ./target/release/examples/soft-bench textured 200
 ```
 
 The optional third argument sets the strip thread count (1 is the
@@ -52,6 +54,7 @@ catch regressions between soft revisions.
 | `mesh-retained` | The same sphere expanded once, retained, and drawn as a world layer every frame. After the first frame the plan stream replays. |
 | `depth` | Eight opaque quads at increasing eye distances, retained and drawn nearest first. The nearest spans the view and later quads shrink under perspective. Every later fragment at a covered pixel fails the depth test. |
 | `fallback` | Flat triangles the plan guards reject or the scalar paths own: shared-color translucent, Z-crossing, and subpixel-width steep gradients. |
+| `textured` | A 32 by 26 grid of 25 by 20 tiles, each sampling a 16 by 16 texel sub-rectangle of a 256 by 256 atlas at a rotating tint, plus one tilted textured world quad over the center. Textured layers draw on the calling thread in every thread count, so the hash must still match across counts. |
 
 Frames are 800 by 520 unless a mode says otherwise. The default
 thread count is 1. Compare against a software Vulkan device (llvmpipe)

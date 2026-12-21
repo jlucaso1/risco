@@ -8,10 +8,11 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use risco::{
-    Batch, Camera, Color, Composition, DrawResult, Layer, Mesh, Offscreen, Transform3D, Vertex,
+    Batch, Camera, Color, Composition, DrawResult, Image, Layer, Mesh, Offscreen, Rect, Texture,
+    TexturedBatch, TexturedVertex, Transform3D, Vertex,
 };
 
-const MODES: [&str; 8] = [
+const MODES: [&str; 9] = [
     "ui",
     "ui-retained",
     "flat",
@@ -20,6 +21,7 @@ const MODES: [&str; 8] = [
     "mesh-retained",
     "depth",
     "fallback",
+    "textured",
 ];
 const CLEAR: Color = [9, 16, 33, 255];
 
@@ -238,6 +240,102 @@ fn fallback_batch() -> DrawResult<Batch> {
     Ok(batch)
 }
 
+/// A 256 by 256 straight RGBA atlas. Red runs with x, green with
+/// y, blue with their sum, and one quadrant carries translucent
+/// texels so the blend path runs beside the opaque one.
+fn atlas_image() -> DrawResult<Image> {
+    let mut pixels = vec![0u8; 256 * 256 * 4];
+    for y in 0..256u32 {
+        for x in 0..256u32 {
+            let at = ((y * 256 + x) * 4) as usize;
+            pixels[at] = x as u8;
+            pixels[at + 1] = y as u8;
+            pixels[at + 2] = ((x + y) / 2) as u8;
+            pixels[at + 3] = if x >= 192 && y < 64 { 160 } else { 255 };
+        }
+    }
+    Image::new(256, 256, &pixels)
+}
+
+/// Atlas tiles over the full target plus one tilted world quad.
+/// Each 25 by 20 tile samples a 16 by 16 texel sub-rectangle at a
+/// different atlas offset and tint, so filtering and subrect UVs
+/// run on every pixel. The world quad tilts away at the top, so
+/// its UVs take the perspective path.
+fn textured_batches(texture: Texture) -> DrawResult<(TexturedBatch, TexturedBatch)> {
+    const TINTS: [Color; 4] = [
+        [255, 255, 255, 255],
+        [255, 255, 255, 200],
+        [220, 200, 255, 255],
+        [180, 255, 220, 240],
+    ];
+    let mut flat = TexturedBatch::default();
+    flat.reserve_triangles(32 * 26)?;
+    for row in 0..26u32 {
+        for col in 0..32u32 {
+            let cell = (col % 16) * 16;
+            let cell_row = (row % 16) * 16;
+            let u0 = cell as f32 / 256.;
+            let v0 = cell_row as f32 / 256.;
+            flat.draw_image_region(
+                texture,
+                Rect::new((col * 25) as f32, (row * 20) as f32, 25., 20.),
+                [u0, v0, u0 + 16. / 256., v0 + 16. / 256.],
+                TINTS[((col * 3 + row) % 4) as usize],
+            )?;
+        }
+    }
+    let vertex = |position: [f32; 3], uv: [f32; 2]| TexturedVertex::new(position, [255; 4], uv);
+    let mut world = TexturedBatch::default();
+    world.quad(
+        texture,
+        [
+            vertex([-2., -2., 2.], [0., 1.]),
+            vertex([2., -2., 2.], [1., 1.]),
+            vertex([2., 2., -2.], [1., 0.]),
+            vertex([-2., 2., -2.], [0., 0.]),
+        ],
+    )?;
+    Ok((flat, world))
+}
+
+fn run_textured(frames: usize, threads: usize) -> DrawResult {
+    let image = atlas_image()?;
+    let mut target = Offscreen::new(800, 520)?;
+    target.set_threads(threads);
+    let texture = target.create_texture(&image)?;
+    let (flat, world) = textured_batches(texture)?;
+    let scene = Composition {
+        clear: CLEAR,
+        camera: Camera::default(),
+        layers: [Layer::TexturedFlat(&flat), Layer::TexturedWorld(&world)],
+    };
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for _ in 0..20 {
+        target.draw_composition(&scene)?;
+        frame_hash(&target, &mut hash);
+    }
+    alloc_meter::reset_cost();
+    let start = Instant::now();
+    let mut draw_time = std::time::Duration::ZERO;
+    for _ in 0..frames {
+        let draw_start = Instant::now();
+        target.draw_composition(&scene)?;
+        draw_time += draw_start.elapsed();
+        frame_hash(&target, &mut hash);
+    }
+    let elapsed = start.elapsed();
+    report(
+        "textured",
+        frames,
+        elapsed,
+        draw_time,
+        hash,
+        target.threads(),
+    );
+    Ok(())
+}
+
 fn frame_hash(target: &Offscreen, hash: &mut u64) {
     black_box(target.pixels());
     profile::fnv1a_update(hash, target.pixels());
@@ -354,6 +452,7 @@ fn main() -> DrawResult {
                 target.draw_composition(&world(&batch))
             })?;
         }
+        "textured" => run_textured(frames, threads)?,
         _ => unreachable!("mode checked in main"),
     };
     Ok(())
