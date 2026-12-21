@@ -13,7 +13,7 @@ src/platform/vulkan/texture.rs 8 0
 src/platform/wayland.rs 100 21
 src/platform/wayland/wake.rs 3 0
 src/platform/win32.rs 59 3
-src/soft/kernel.rs 49 14
+src/soft/kernel.rs 61 18
 src/soft/pool.rs 4 2
-src/soft/target.rs 41 3
+src/soft/target.rs 42 3
 src/vector_font/ft.rs 14 1
