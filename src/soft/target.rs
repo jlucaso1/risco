@@ -164,7 +164,7 @@ pub(crate) const FLAT_DISPATCH_MIXED_COLD_MIN_WORK: u64 = 400_000;
 /// count estimates work without sampling projections. At 48 the
 /// Sunward crystal layer (60 triangles) measured faster
 /// dispatched at eight threads.
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", feature = "mesh3d"))]
 pub(crate) const WORLD_DISPATCH_MIN_TRIS: usize = 48;
 
 /// Minimum sampled projected bounding-box pixels before a world

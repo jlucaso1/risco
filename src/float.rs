@@ -1,10 +1,11 @@
 //! Float operations for the core drawing modules.
 //!
-//! The `std` feature forwards to the inherent `f32` and `f64`
-//! methods. Without it the crate builds for `core` only, where
-//! those methods do not exist, and the `no_std` implementations
-//! below take over. Rounding and `sqrt` are exact: their results
-//! match the inherent methods on every input. `sin_cos`, `acos`,
+//! Without the `std` feature the crate builds for `core` only,
+//! where the inherent float methods do not exist, and the `Float`
+//! implementations below take over. With `std` the core modules
+//! call the inherent methods directly and the trait is not compiled.
+//! Rounding and `sqrt` are exact: their results match the inherent
+//! methods on every input. `sin_cos`, `acos`,
 //! and `hypot` are polynomial approximations used only in `no_std`
 //! builds. They stay within a few ulp of the inherent methods.
 //! Angle reduction for `sin_cos` uses fixed-point pi/2 above
@@ -14,6 +15,7 @@
 
 /// Operations the core modules call on `f32` and `f64` values.
 #[allow(dead_code)]
+#[cfg(not(feature = "std"))]
 pub(crate) trait Float: Copy {
     fn floor(self) -> Self;
     fn ceil(self) -> Self;
@@ -24,121 +26,52 @@ pub(crate) trait Float: Copy {
     fn hypot(self, other: Self) -> Self;
 }
 
+#[cfg(not(feature = "std"))]
 impl Float for f32 {
-    #[cfg(feature = "std")]
-    fn floor(self) -> Self {
-        self.floor()
-    }
-    #[cfg(not(feature = "std"))]
     fn floor(self) -> Self {
         floor32_soft(self)
     }
-    #[cfg(feature = "std")]
-    fn ceil(self) -> Self {
-        self.ceil()
-    }
-    #[cfg(not(feature = "std"))]
     fn ceil(self) -> Self {
         ceil32_soft(self)
     }
-    #[cfg(feature = "std")]
-    fn round(self) -> Self {
-        self.round()
-    }
-    #[cfg(not(feature = "std"))]
     fn round(self) -> Self {
         round32_soft(self)
     }
-    #[cfg(feature = "std")]
-    fn sqrt(self) -> Self {
-        self.sqrt()
-    }
-    #[cfg(not(feature = "std"))]
     fn sqrt(self) -> Self {
         sqrt32_soft(self)
     }
-    #[cfg(feature = "std")]
-    fn sin_cos(self) -> (Self, Self) {
-        let (sin, cos) = f64::from(self).sin_cos();
-        (sin as f32, cos as f32)
-    }
-    #[cfg(not(feature = "std"))]
     fn sin_cos(self) -> (Self, Self) {
         let (sin, cos) = sin_cos64_soft(f64::from(self));
         (sin as f32, cos as f32)
     }
-    #[cfg(feature = "std")]
-    fn acos(self) -> Self {
-        f64::from(self).acos() as f32
-    }
-    #[cfg(not(feature = "std"))]
     fn acos(self) -> Self {
         acos64_soft(f64::from(self)) as f32
     }
-    #[cfg(feature = "std")]
-    fn hypot(self, other: Self) -> Self {
-        f64::from(self).hypot(f64::from(other)) as f32
-    }
-    #[cfg(not(feature = "std"))]
     fn hypot(self, other: Self) -> Self {
         hypot64_soft(f64::from(self), f64::from(other)) as f32
     }
 }
 
+#[cfg(not(feature = "std"))]
 impl Float for f64 {
-    #[cfg(feature = "std")]
-    fn floor(self) -> Self {
-        self.floor()
-    }
-    #[cfg(not(feature = "std"))]
     fn floor(self) -> Self {
         floor64_soft(self)
     }
-    #[cfg(feature = "std")]
-    fn ceil(self) -> Self {
-        self.ceil()
-    }
-    #[cfg(not(feature = "std"))]
     fn ceil(self) -> Self {
         ceil64_soft(self)
     }
-    #[cfg(feature = "std")]
-    fn round(self) -> Self {
-        self.round()
-    }
-    #[cfg(not(feature = "std"))]
     fn round(self) -> Self {
         round64_soft(self)
     }
-    #[cfg(feature = "std")]
-    fn sqrt(self) -> Self {
-        self.sqrt()
-    }
-    #[cfg(not(feature = "std"))]
     fn sqrt(self) -> Self {
         sqrt64_soft(self)
     }
-    #[cfg(feature = "std")]
-    fn sin_cos(self) -> (Self, Self) {
-        self.sin_cos()
-    }
-    #[cfg(not(feature = "std"))]
     fn sin_cos(self) -> (Self, Self) {
         sin_cos64_soft(self)
     }
-    #[cfg(feature = "std")]
-    fn acos(self) -> Self {
-        self.acos()
-    }
-    #[cfg(not(feature = "std"))]
     fn acos(self) -> Self {
         acos64_soft(self)
     }
-    #[cfg(feature = "std")]
-    fn hypot(self, other: Self) -> Self {
-        self.hypot(other)
-    }
-    #[cfg(not(feature = "std"))]
     fn hypot(self, other: Self) -> Self {
         hypot64_soft(self, other)
     }
