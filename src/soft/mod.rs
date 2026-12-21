@@ -270,3 +270,11 @@ pub(crate) fn project_with_matrix(
         depth: ndc[2],
     })
 }
+
+/// Straight f32 color of one vertex, the same conversion the flat
+/// scalar path applies to packed bytes. Consumers widen to f64
+/// where the scalar path evaluates in f64, which reconstructs
+/// the widened value bit for bit.
+pub(crate) fn color01(color: Color) -> [f32; 4] {
+    core::array::from_fn(|i| f32::from(color[i]) / 255.)
+}

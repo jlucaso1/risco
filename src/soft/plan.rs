@@ -477,14 +477,15 @@ impl SlimTri {
 }
 
 /// One projected world triangle before planning. Colors are
-/// straight f64 fractions, depths are Vulkan-style NDC z in
-/// `[0, 1]` at the vertices (values outside stay possible and the
-/// per-pixel range test discards those fragments).
+/// straight f32 fractions of packed bytes, widened to f64 at
+/// evaluation. Depths are Vulkan-style NDC z in `[0, 1]` at the
+/// vertices (values outside stay possible and the per-pixel
+/// range test discards those fragments).
 #[derive(Clone, Copy)]
 pub(crate) struct WorldTriRaw {
     pub(crate) screen: [[f64; 2]; 3],
     pub(crate) inv_w: [f64; 3],
-    pub(crate) colors: [[f64; 4]; 3],
+    pub(crate) colors: [[f32; 4]; 3],
     pub(crate) depth: [f64; 3],
 }
 
@@ -505,12 +506,12 @@ fn byte_fraction(byte: u8) -> f64 {
     BYTE_FRACTION[byte as usize]
 }
 
-/// The byte whose widened fraction is bit-identical to `value`.
+/// The byte whose f32 fraction is bit-identical to `value`.
 /// The rounded product only nominates a candidate; the bit
 /// comparison decides, so a miss keeps the triangle scalar.
-fn byte_color(value: f64) -> Option<u8> {
+fn byte_color(value: f32) -> Option<u8> {
     let byte = (value * 255. + 0.5) as u8;
-    (byte_fraction(byte).to_bits() == value.to_bits()).then_some(byte)
+    ((f32::from(byte) / 255.).to_bits() == value.to_bits()).then_some(byte)
 }
 
 /// A world triangle as a slim plan with perspective-correct
@@ -613,8 +614,8 @@ impl SlimWorldTri {
             return Build::Skip;
         }
         // The plan stores packed bytes only. A color that is not
-        // bit-identical to a widened byte fraction stays on the
-        // scalar path rather than widening the stored form.
+        // bit-identical to a byte fraction stays on the scalar
+        // path rather than widening the stored form.
         let mut stored_colors = [[0u8; 4]; 3];
         for i in 0..3 {
             for c in 0..4 {
@@ -624,8 +625,9 @@ impl SlimWorldTri {
                 }
             }
         }
-        let cw: [[f64; 4]; 3] =
-            core::array::from_fn(|i| core::array::from_fn(|c| raw.colors[i][c] * raw.inv_w[i]));
+        let cw: [[f64; 4]; 3] = core::array::from_fn(|i| {
+            core::array::from_fn(|c| f64::from(raw.colors[i][c]) * raw.inv_w[i])
+        });
         let zw = raw.depth;
         // One reciprocal feeds every gradient: the rounding
         // difference against per-term division is about 1e-16
@@ -658,11 +660,7 @@ impl SlimWorldTri {
         if !bounded {
             return Build::Ineligible;
         }
-        let alphas = [
-            raw.colors[0][3] as f32,
-            raw.colors[1][3] as f32,
-            raw.colors[2][3] as f32,
-        ];
+        let alphas = [raw.colors[0][3], raw.colors[1][3], raw.colors[2][3]];
         let (blend, const_alpha) = BlendMode::classify(alphas);
         // Per-row steps, computed once here with the
         // rasterizer's own expressions and operand order and
@@ -712,7 +710,7 @@ impl SlimWorldTri {
             ],
             inv_w: self.inv_w,
             colors: core::array::from_fn(|i| {
-                core::array::from_fn(|c| byte_fraction(self.colors[i][c]))
+                core::array::from_fn(|c| f32::from(self.colors[i][c]) / 255.)
             }),
             depth: self.zw,
         }
@@ -895,7 +893,7 @@ pub(crate) fn eval_world_pixel(
         iw += lambda * raw.inv_w[i];
         zw += lambda * raw.depth[i];
         for c in 0..4 {
-            src[c] += lambda * raw.colors[i][c] * raw.inv_w[i];
+            src[c] += lambda * f64::from(raw.colors[i][c]) * raw.inv_w[i];
         }
     }
     if !(iw.is_finite() && iw > 0.) {
@@ -949,7 +947,7 @@ pub(crate) fn normalize_world(raw: &WorldTriRaw) -> (WorldTriRaw, [bool; 3], f64
 mod tests {
     use super::*;
 
-    fn raw_with_colors(colors: [[f64; 4]; 3]) -> WorldTriRaw {
+    fn raw_with_colors(colors: [[f32; 4]; 3]) -> WorldTriRaw {
         WorldTriRaw {
             screen: [[10., 10.], [110., 10.], [10., 110.]],
             inv_w: [0.5, 1., 2.],
@@ -958,25 +956,28 @@ mod tests {
         }
     }
 
-    fn byte_colors(bytes: [[u8; 4]; 3]) -> [[f64; 4]; 3] {
-        core::array::from_fn(|i| core::array::from_fn(|c| byte_fraction(bytes[i][c])))
+    fn byte_colors(bytes: [[u8; 4]; 3]) -> [[f32; 4]; 3] {
+        core::array::from_fn(|i| core::array::from_fn(|c| f32::from(bytes[i][c]) / 255.))
     }
 
     #[test]
     fn byte_fraction_cycle_repeats_for_every_byte() {
         for _ in 0..3 {
             for byte in 0..=255u8 {
-                let value = byte_fraction(byte);
+                let value = f32::from(byte) / 255.;
                 assert_eq!(byte_color(value), Some(byte));
                 assert_eq!(
-                    byte_fraction(byte_color(value).unwrap()).to_bits(),
+                    (f32::from(byte_color(value).unwrap()) / 255.).to_bits(),
                     value.to_bits()
                 );
             }
         }
-        for value in [0.5, -0., 1. / 3., -0.25, 2.] {
+        for value in [0.5f32, -0., -0.25, 2.] {
             assert_eq!(byte_color(value), None, "{value}");
         }
+        // 85/255 and 1/3 are the same rational, so the correctly
+        // rounded f32 quotient is a byte fraction too.
+        assert_eq!(byte_color(1. / 3.), Some(85));
     }
 
     #[test]
@@ -1016,7 +1017,8 @@ mod tests {
     #[test]
     fn world_plan_keeps_the_byte_color_size() {
         assert_eq!(core::mem::size_of::<SlimWorldTri>(), 184);
-        assert_eq!(core::mem::size_of::<Option<crate::soft::WorldEntry>>(), 200);
+        assert_eq!(core::mem::size_of::<Option<crate::soft::WorldEntry>>(), 184);
+        assert_eq!(core::mem::size_of::<crate::soft::WorldTriRaw>(), 144);
         assert_eq!(core::mem::size_of::<SlimTri>(), 216);
         assert_eq!(core::mem::size_of::<Option<crate::soft::FlatEntry>>(), 216);
     }

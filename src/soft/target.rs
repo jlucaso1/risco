@@ -5512,7 +5512,7 @@ mod tests {
     #[test]
     fn world_plan_stores_no_derived_anchor_or_walk() {
         assert_eq!(size_of::<crate::soft::SlimWorldTri>(), 184);
-        assert_eq!(size_of::<Option<crate::soft::WorldEntry>>(), 200);
+        assert_eq!(size_of::<Option<crate::soft::WorldEntry>>(), 184);
     }
 
     // round_i64 differs from f64::round by one unit only when
