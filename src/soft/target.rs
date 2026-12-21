@@ -3932,19 +3932,73 @@ impl Target<'_> {
             f64::from(plan.x_start()) + 0.5,
             f64::from(y_lo) + 0.5,
         );
+        // Stepped crossings for the span proof, anchored at
+        // the triangle top like the flat and world walkers.
+        let tri_top = plan.y_start();
+        let anchor_y = tri_top + ((y_lo - tri_top) / 256) * 256;
+        let mut walk = SpanWalk::new(
+            plan.step_w_x(),
+            plan.inv_step_w_x(),
+            step_w_y,
+            plan.guard_eps(),
+        );
+        if walk.ok {
+            let anchor_w = weights_at(
+                plan.xs(),
+                plan.ys(),
+                f64::from(plan.x_start()) + 0.5,
+                f64::from(anchor_y) + 0.5,
+            );
+            walk.resync(
+                plan.step_w_x(),
+                plan.inv_step_w_x(),
+                plan.guard_eps(),
+                plan.x_start(),
+                &anchor_w,
+            );
+            if walk.ok {
+                let rows_down = i64::from(y_lo - anchor_y);
+                for i in 0..3 {
+                    walk.cross[i] += walk.slope[i] * rows_down;
+                }
+            }
+        }
         for y in y_lo..y_hi {
             let py = f64::from(y) + 0.5;
             if (y - y_lo) % 256 == 0 {
                 w0 = weights_at(plan.xs(), plan.ys(), f64::from(plan.x_start()) + 0.5, py);
             }
-            let (outer_first, first, last, outer_last) = interior_span(
-                plan.step_w_x(),
-                plan.inv_step_w_x(),
-                plan.guard_eps(),
-                plan.x_start(),
-                plan.x_end(),
-                &w0,
-            );
+            if y != y_lo && (y - tri_top) % 256 == 0 && walk.ok {
+                let wy = weights_at(plan.xs(), plan.ys(), f64::from(plan.x_start()) + 0.5, py);
+                walk.resync(
+                    plan.step_w_x(),
+                    plan.inv_step_w_x(),
+                    plan.guard_eps(),
+                    plan.x_start(),
+                    &wy,
+                );
+            }
+            let (outer_first, first, last, outer_last) = if walk.ok {
+                walk.span(
+                    plan.step_w_x(),
+                    plan.guard_eps(),
+                    plan.x_start(),
+                    plan.x_end(),
+                    &w0,
+                )
+            } else {
+                interior_span(
+                    plan.step_w_x(),
+                    plan.inv_step_w_x(),
+                    plan.guard_eps(),
+                    plan.x_start(),
+                    plan.x_end(),
+                    &w0,
+                )
+            };
+            if walk.ok {
+                walk.step_row();
+            }
             let row_w0 = w0;
             for i in 0..3 {
                 w0[i] += step_w_y[i];
