@@ -1212,11 +1212,7 @@ impl Window<'_> {
     /// the next attempt.
     #[cfg(feature = "soft-present")]
     pub fn begin_cpu_frame(&self, width: u32, height: u32) -> DrawResult<Option<CpuFrame<'_>>> {
-        let len = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or(crate::Error::CapacityOverflow)?;
-        checked_present_len(width, height, len)?;
+        present_len(width, height)?;
         Ok(self.0.cpu_begin(width, height)?.map(|token| CpuFrame {
             window: self,
             token,
@@ -1288,13 +1284,13 @@ impl Drop for CpuFrame<'_> {
     }
 }
 
-/// Validate one CPU-presented frame size before any native call.
-/// Both native backends take signed dimensions (the Wayland pool
-/// also takes a signed byte size, doubled for its two buffers),
-/// so anything past those ranges is rejected here instead of
-/// narrowing inside a native call.
+/// Byte length of one CPU-presented frame of this size, within
+/// the ranges both native backends accept. Both take signed
+/// dimensions (the Wayland pool also takes a signed byte size,
+/// doubled for its two buffers), so anything past those ranges is
+/// rejected here instead of narrowing inside a native call.
 #[cfg(feature = "soft-present")]
-fn checked_present_len(width: u32, height: u32, len: usize) -> DrawResult {
+fn present_len(width: u32, height: u32) -> DrawResult<usize> {
     if width == 0 || height == 0 {
         return Err(crate::Error::InvalidSize);
     }
@@ -1308,7 +1304,13 @@ fn checked_present_len(width: u32, height: u32, len: usize) -> DrawResult {
     if expected > (i32::MAX / 2) as usize {
         return Err(crate::Error::CapacityOverflow);
     }
-    if len != expected {
+    Ok(expected)
+}
+
+/// Validate one CPU-presented frame size before any native call.
+#[cfg(feature = "soft-present")]
+fn checked_present_len(width: u32, height: u32, len: usize) -> DrawResult {
+    if len != present_len(width, height)? {
         return Err(crate::Error::InvalidSize);
     }
     Ok(())
