@@ -6083,12 +6083,7 @@ mod tests {
                 .collect();
             let mut batch = Batch::default();
             for _ in 0..24 {
-                let color = [
-                    rng.next() as u8,
-                    rng.next() as u8,
-                    rng.next() as u8,
-                    rng.next() as u8,
-                ];
+                let color = core::array::from_fn(|_| rng.next() as u8);
                 let x = rng.int_in(-4, 14) as f32 + 0.25 * rng.below(4) as f32;
                 let y = rng.int_in(-4, 12) as f32 + 0.25 * rng.below(4) as f32;
                 if rng.below(2) == 0 {
@@ -6103,12 +6098,7 @@ mod tests {
                                 rng.int_in(-4, 16) as f32,
                                 rng.int_in(-2, 3) as f32,
                             ],
-                            [
-                                rng.next() as u8,
-                                rng.next() as u8,
-                                rng.next() as u8,
-                                rng.next() as u8,
-                            ],
+                            core::array::from_fn(|_| rng.next() as u8),
                         )
                     };
                     batch

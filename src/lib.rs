@@ -1238,12 +1238,7 @@ mod tests {
                             f32::from_bits(rng.next() as u32),
                             f32::from_bits(rng.next() as u32),
                         ],
-                        [
-                            rng.next() as u8,
-                            rng.next() as u8,
-                            rng.next() as u8,
-                            rng.next() as u8,
-                        ],
+                        core::array::from_fn(|_| rng.next() as u8),
                     )
                 })
                 .collect();
