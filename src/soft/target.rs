@@ -98,7 +98,9 @@ fn blend_one(
 const PLAN_CACHE_ENTRIES: usize = 4;
 
 /// Ceiling on retained snapshot plus plan bytes across all cache
-/// entries. The newest entry always stays, even past the cap.
+/// entries. An entry that alone exceeds the ceiling is refused
+/// before its snapshot is copied and draws through the dynamic
+/// path instead, so retained bytes never pass the ceiling.
 const CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Bounds width past which the world reject proof scans covered
@@ -258,20 +260,44 @@ pub(crate) fn world_work_estimate(
     scaled_work(sample_sum, samples, triangles.len() as u64)
 }
 
+/// Checked retained size of one entry from its parts. `None` on
+/// overflow, which admission treats as over the ceiling.
+fn retention_bytes(
+    snapshot_vertices: usize,
+    plan_entries: usize,
+    entry_bytes: usize,
+    band_elems: usize,
+) -> Option<usize> {
+    snapshot_vertices
+        .checked_mul(size_of::<Vertex>())?
+        .checked_add(plan_entries.checked_mul(entry_bytes)?)?
+        .checked_add(band_elems.checked_mul(size_of::<u32>())?)
+}
+
+/// Whether one retained entry fits the ceiling on its own.
+/// Callers check before building plans and again after building
+/// them, so an oversized entry is refused before its snapshot
+/// is copied and never enters the cache.
+fn retention_fits(bytes: Option<usize>) -> bool {
+    matches!(bytes, Some(bytes) if bytes <= CACHE_MAX_BYTES)
+}
+
 fn cache_entry_bytes(entry: &super::PlanCache) -> usize {
-    entry.snapshot.len() * size_of::<Vertex>()
-        + match &entry.kind {
-            super::CacheKind::Flat(plans) => plans.len() * size_of::<super::FlatEntry>(),
-            super::CacheKind::World {
-                plans,
-                bands,
-                band_entries,
-                ..
-            } => {
-                plans.len() * size_of::<super::WorldEntry>()
-                    + (bands.len() + band_entries.len()) * size_of::<u32>()
-            }
-        }
+    let (plan_entries, entry_bytes, band_elems) = match &entry.kind {
+        super::CacheKind::Flat(plans) => (plans.len(), size_of::<Option<super::FlatEntry>>(), 0),
+        super::CacheKind::World {
+            plans,
+            bands,
+            band_entries,
+            ..
+        } => (
+            plans.len(),
+            size_of::<Option<super::WorldEntry>>(),
+            bands.len() + band_entries.len(),
+        ),
+    };
+    retention_bytes(entry.snapshot.len(), plan_entries, entry_bytes, band_elems)
+        .unwrap_or(usize::MAX)
 }
 
 fn cache_enforce_cap(cache: &mut Vec<super::PlanCache>) {
@@ -2104,6 +2130,18 @@ impl Target<'_> {
                 if self.cache_ref().len() >= PLAN_CACHE_ENTRIES {
                     return false;
                 }
+                // Refuse an entry past the ceiling before building
+                // plans or copying the snapshot. The dynamic path
+                // draws the batch without retaining it.
+                let triangles = batch.vertices().as_chunks::<3>().0.len();
+                if !retention_fits(retention_bytes(
+                    batch.vertices().len(),
+                    triangles,
+                    size_of::<Option<super::FlatEntry>>(),
+                    0,
+                )) {
+                    return false;
+                }
                 let Some(plans) = self.build_flat_stream(batch) else {
                     return false;
                 };
@@ -2312,38 +2350,61 @@ impl Target<'_> {
                 Some(0)
             }
             None if self.cache_ref().len() >= PLAN_CACHE_ENTRIES => None,
-            None => match self.build_world_stream(batch, proj) {
-                Some(plans) => {
-                    let mut snapshot = Vec::new();
-                    if reserve_exact(&mut snapshot, batch.vertices().len()).is_ok() {
-                        snapshot.extend_from_slice(batch.vertices());
+            None => {
+                // Refuse an entry past the ceiling before building
+                // plans or copying the snapshot. The band index is
+                // only known after the build, so the exact size is
+                // checked again below before the snapshot copy.
+                let triangles = batch.vertices().as_chunks::<3>().0.len();
+                if !retention_fits(retention_bytes(
+                    batch.vertices().len(),
+                    triangles,
+                    size_of::<Option<super::WorldEntry>>(),
+                    0,
+                )) {
+                    return None;
+                }
+                match self.build_world_stream(batch, proj) {
+                    Some(plans) => {
                         let (width, height) = (self.width, self.height);
                         #[cfg(feature = "std")]
                         let (bands, band_entries) = build_world_bands(&plans, height);
                         #[cfg(not(feature = "std"))]
                         let (bands, band_entries) = (Vec::new(), Vec::new());
-                        self.cache_mut().insert(
-                            0,
-                            super::PlanCache {
-                                snapshot,
-                                width,
-                                height,
-                                kind: super::CacheKind::World {
-                                    stamp,
-                                    plans,
-                                    bands,
-                                    band_entries,
+                        if !retention_fits(retention_bytes(
+                            batch.vertices().len(),
+                            plans.len(),
+                            size_of::<Option<super::WorldEntry>>(),
+                            bands.len() + band_entries.len(),
+                        )) {
+                            return None;
+                        }
+                        let mut snapshot = Vec::new();
+                        if reserve_exact(&mut snapshot, batch.vertices().len()).is_ok() {
+                            snapshot.extend_from_slice(batch.vertices());
+                            self.cache_mut().insert(
+                                0,
+                                super::PlanCache {
+                                    snapshot,
+                                    width,
+                                    height,
+                                    kind: super::CacheKind::World {
+                                        stamp,
+                                        plans,
+                                        bands,
+                                        band_entries,
+                                    },
                                 },
-                            },
-                        );
-                        cache_enforce_cap(self.cache_mut());
-                        Some(0)
-                    } else {
-                        None
+                            );
+                            cache_enforce_cap(self.cache_mut());
+                            Some(0)
+                        } else {
+                            None
+                        }
                     }
+                    None => None,
                 }
-                None => None,
-            },
+            }
         }
     }
 
@@ -4445,4 +4506,50 @@ fn project_raw_matrix(
         colors,
         depth,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retention_admission_pins_the_ceiling_flat() {
+        let entry = size_of::<Option<crate::soft::FlatEntry>>();
+        let per_tri = 3 * size_of::<Vertex>() + entry;
+        let under = CACHE_MAX_BYTES / per_tri;
+        let bytes = retention_bytes(3 * under, under, entry, 0);
+        assert_eq!(bytes, Some(under * per_tri));
+        assert!(retention_fits(bytes));
+        let over = under + 1;
+        let bytes = retention_bytes(3 * over, over, entry, 0);
+        assert_eq!(bytes, Some(over * per_tri));
+        assert!(!retention_fits(bytes));
+    }
+
+    #[test]
+    fn retention_admission_pins_the_ceiling_world_with_bands() {
+        let entry = size_of::<Option<crate::soft::WorldEntry>>();
+        let per_tri = 3 * size_of::<Vertex>() + entry + size_of::<u32>();
+        let under = CACHE_MAX_BYTES / per_tri;
+        let bytes = retention_bytes(3 * under, under, entry, under);
+        assert_eq!(bytes, Some(under * per_tri));
+        assert!(retention_fits(bytes));
+        let over = under + 1;
+        assert!(!retention_fits(retention_bytes(
+            3 * over,
+            over,
+            entry,
+            over
+        )));
+    }
+
+    #[test]
+    fn retention_admission_rejects_overflow_and_accepts_the_exact_ceiling() {
+        let exact = CACHE_MAX_BYTES / size_of::<Vertex>();
+        assert_eq!(retention_bytes(exact, 0, 1, 0), Some(CACHE_MAX_BYTES));
+        assert!(retention_fits(retention_bytes(exact, 0, 1, 0)));
+        assert!(!retention_fits(retention_bytes(exact + 1, 0, 1, 0)));
+        assert_eq!(retention_bytes(usize::MAX, 1, 1, 0), None);
+        assert!(!retention_fits(None));
+    }
 }

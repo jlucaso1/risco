@@ -5910,6 +5910,101 @@ mod tests {
         }
     }
 
+    /// A retained flat entry past the 64 MiB ceiling is refused
+    /// before its snapshot copy. Both draws take the dynamic path
+    /// and stay within one step of the scalar reference.
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_oversized_retained_flat_batch_stays_dynamic() {
+        let clear = [9, 16, 33, 255];
+        let per_tri = 3 * core::mem::size_of::<Vertex>()
+            + core::mem::size_of::<Option<crate::soft::FlatEntry>>();
+        let triangles = 64 * 1024 * 1024 / per_tri + 1;
+        let mut batch = Batch::default();
+        for i in 0..triangles {
+            let x = (i % 50) as f32;
+            let y = (i % 40) as f32;
+            batch
+                .triangle([
+                    Vertex::new([x, y, 0.], [255, 0, 0, 255]),
+                    Vertex::new([x + 2., y, 0.], [0, 255, 0, 255]),
+                    Vertex::new([x, y + 2., 0.], [0, 0, 255, 255]),
+                ])
+                .unwrap();
+        }
+        batch.retain();
+        let want = soft_flat_pixels(&batch, 64, 48, clear, None, true);
+        let mut offscreen = Offscreen::new(64, 48).unwrap();
+        offscreen.clear(clear);
+        offscreen.draw_batch(&batch);
+        let first = offscreen.pixels().to_vec();
+        assert_within_one(&first, &want, "oversized flat first draw");
+        {
+            let target = offscreen.target();
+            // SAFETY: test reads the cache on the owning thread
+            // outside any strip job.
+            let cache = unsafe { &*target.cache.get() };
+            assert!(cache.is_empty(), "oversized flat entry retained");
+        }
+        offscreen.clear(clear);
+        offscreen.draw_batch(&batch);
+        assert_eq!(
+            offscreen.pixels(),
+            first.as_slice(),
+            "oversized flat second draw"
+        );
+        assert_within_one(offscreen.pixels(), &want, "oversized flat second draw");
+    }
+
+    /// Same ceiling on the world stream. The exact size needs the
+    /// band index, so refusal lands after the plan build but
+    /// before the snapshot copy, and both draws stay dynamic.
+    #[cfg(feature = "soft")]
+    #[test]
+    fn soft_oversized_retained_world_batch_stays_dynamic() {
+        let clear = [9, 16, 33, 255];
+        let per_tri = 3 * core::mem::size_of::<Vertex>()
+            + core::mem::size_of::<Option<crate::soft::WorldEntry>>();
+        let triangles = 64 * 1024 * 1024 / per_tri + 1;
+        let mut batch = Batch::default();
+        for i in 0..triangles {
+            let x = (i % 40) as f32 * 0.01 - 0.2;
+            let y = (i % 30) as f32 * 0.01 - 0.15;
+            batch
+                .triangle([
+                    Vertex::new([x, y, 1.], [255, 0, 0, 255]),
+                    Vertex::new([x + 0.01, y, 1.], [0, 255, 0, 255]),
+                    Vertex::new([x, y + 0.01, 1.], [0, 0, 255, 255]),
+                ])
+                .unwrap();
+        }
+        batch.retain();
+        let scene = Composition {
+            clear,
+            camera: Camera::default(),
+            layers: [Layer::World(&batch)],
+        };
+        let want = soft_world_pixels(&scene, 64, 48, None, true);
+        let mut offscreen = Offscreen::new(64, 48).unwrap();
+        offscreen.draw_composition(&scene).unwrap();
+        let first = offscreen.pixels().to_vec();
+        assert_within_one(&first, &want, "oversized world first draw");
+        {
+            let target = offscreen.target();
+            // SAFETY: test reads the cache on the owning thread
+            // outside any strip job.
+            let cache = unsafe { &*target.cache.get() };
+            assert!(cache.is_empty(), "oversized world entry retained");
+        }
+        offscreen.draw_composition(&scene).unwrap();
+        assert_eq!(
+            offscreen.pixels(),
+            first.as_slice(),
+            "oversized world second draw"
+        );
+        assert_within_one(offscreen.pixels(), &want, "oversized world second draw");
+    }
+
     #[cfg(feature = "soft")]
     fn soft_world_pixels<const N: usize>(
         scene: &Composition<'_, N>,
