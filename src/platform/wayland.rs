@@ -4056,7 +4056,7 @@ mod tests {
         assert_eq!(names, ["gamescope-0", "wayland-1"]);
         // SAFETY: The listeners above accept connections on
         // these paths. Disconnect releases the client side.
-        let display = unsafe { super::connect_first(&candidates) };
+        let display = super::connect_first(&candidates);
         assert!(!display.is_null());
         unsafe { super::wl_display_disconnect(display) };
         let _ = std::fs::remove_dir_all(&dir);
