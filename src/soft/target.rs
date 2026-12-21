@@ -1,18 +1,18 @@
 //! Rasterization onto the CPU target: span walking, fringe
 //! handling, retained streams and world drawing.
 
-#[cfg(all(not(feature = "std"), not(test)))]
-use crate::float::Float as _;
 use crate::offscreen::{
-    Node, Span, Target, batch_z_steps, clamp_ceil_u32, clamp_floor_u32, covered_weights,
-    ordered_nodes, rect_span_z, src_from_weights, tri_rows_overlap, weights_at,
+    Node, Span, Target, clamp_ceil_u32, clamp_floor_u32, covered_weights, ordered_nodes,
+    rect_span_z, src_from_weights, weights_at,
 };
+#[cfg(feature = "std")]
+use crate::offscreen::{batch_z_steps, tri_rows_overlap};
 use crate::{BACKDROP_DEPTH, Batch, DrawResult, Error, Vertex, reserve_exact};
 
 use alloc::vec::Vec;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
 use core::simd::Simd;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
 use core::simd::prelude::*;
 
 /// Blend one premultiplied destination pixel source-over with a

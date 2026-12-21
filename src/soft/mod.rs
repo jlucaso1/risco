@@ -37,8 +37,6 @@
 
 #[cfg(feature = "mesh3d")]
 use crate::Transform3D;
-#[cfg(all(not(feature = "std"), not(test)))]
-use crate::float::Float as _;
 use crate::{Camera, Vertex};
 use alloc::vec::Vec;
 
@@ -61,9 +59,11 @@ pub(crate) use plan::{
 };
 #[cfg(all(feature = "std", feature = "mesh3d"))]
 pub(crate) use target::WORLD_DISPATCH_MIN_TRIS;
+pub(crate) use target::ensure_depth_buffer;
+#[cfg(feature = "std")]
 pub(crate) use target::{
     BACKDROP_DISPATCH_MIN_WORK, FLAT_DISPATCH_MIN_WORK, WORLD_DISPATCH_MIN_WORK,
-    backdrop_work_estimate, ensure_depth_buffer, flat_work_estimate, world_work_estimate,
+    backdrop_work_estimate, flat_work_estimate, world_work_estimate,
 };
 
 /// A stamp for cached world plans. Holds the exact f32 bits of the

@@ -665,6 +665,7 @@ enum SurfaceState<'a> {
 
 #[cfg(feature = "soft")]
 impl SurfaceState<'_> {
+    #[cfg(feature = "std")]
     fn get(&self) -> &SoftState {
         match self {
             Self::Owned(state) => state,
