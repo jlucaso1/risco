@@ -3883,20 +3883,26 @@ impl Target<'_> {
             }
             walk
         };
+        let mut anchor_next = y_lo.wrapping_add(256 - ((y_lo - tri_top) % 256));
+        let mut depth_min_active = self.track_depth_min && self.depth_min > BACKDROP_DEPTH;
         for y in y_lo..y_hi {
             let py = f64::from(y) + 0.5;
             if (y - y_lo) % 256 == 0 {
                 w0 = weights_at(plan.xs(), plan.ys(), f64::from(plan.x_start()) + 0.5, py);
             }
-            if y != y_lo && (y - tri_top) % 256 == 0 && walk.ok {
-                let wy = weights_at(plan.xs(), plan.ys(), f64::from(plan.x_start()) + 0.5, py);
-                walk.resync(
-                    plan.step_w_x(),
-                    plan.inv_step_w_x(),
-                    plan.guard_eps(),
-                    plan.x_start(),
-                    &wy,
-                );
+            let anchor_hit = y == anchor_next;
+            if anchor_hit {
+                anchor_next = anchor_next.wrapping_add(256);
+                if walk.ok {
+                    let wy = weights_at(plan.xs(), plan.ys(), f64::from(plan.x_start()) + 0.5, py);
+                    walk.resync(
+                        plan.step_w_x(),
+                        plan.inv_step_w_x(),
+                        plan.guard_eps(),
+                        plan.x_start(),
+                        &wy,
+                    );
+                }
             }
             let (outer_first, first, last, outer_last) = if walk.ok {
                 walk.span(
@@ -3924,7 +3930,7 @@ impl Target<'_> {
                 w0[i] += step_w_y[i];
             }
             if y > y_lo {
-                if (y - tri_top) % 256 == 0 {
+                if anchor_hit {
                     (row_iw, row_cw, row_zw) = seed_anchor(y);
                 } else {
                     row_iw += step_iw_y64;
@@ -3934,6 +3940,8 @@ impl Target<'_> {
                     }
                 }
             }
+            let row_pixel_base = (y - self.y_offset) as usize * self.stride;
+            let row_depth_base = (y - self.y_offset) as usize * self.width as usize;
             let mut anchor_x: i64 = i64::from(plan.x_start());
             let mut acc_iw = row_iw;
             let mut acc_zw = row_zw;
@@ -3975,8 +3983,8 @@ impl Target<'_> {
                 if last - x < L as u32 && !(blend == super::BlendMode::Opaque && uniform_opaque) {
                     break;
                 }
-                let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
-                let depth_base = (y - self.y_offset) as usize * self.width as usize + x as usize;
+                let base = row_pixel_base + x as usize * 4;
+                let depth_base = row_depth_base + x as usize;
                 if blend == super::BlendMode::Opaque {
                     // One segment covers at most 512 pixels of
                     // f32 stepping from its start. The start
@@ -4035,7 +4043,7 @@ impl Target<'_> {
                                 }
                             }
                         }
-                        if self.track_depth_min && self.depth_min > BACKDROP_DEPTH {
+                        if depth_min_active {
                             for &stored in &self.depth[depth_base..depth_base + span_left as usize]
                             {
                                 if stored < self.depth_min {
@@ -4045,6 +4053,7 @@ impl Target<'_> {
                                     }
                                 }
                             }
+                            depth_min_active = self.depth_min > BACKDROP_DEPTH;
                         }
                         x = last;
                         continue;
@@ -4081,7 +4090,7 @@ impl Target<'_> {
                             }
                         }
                     }
-                    if self.track_depth_min && self.depth_min > BACKDROP_DEPTH {
+                    if depth_min_active {
                         for &stored in &self.depth[depth_base..depth_base + seg_px] {
                             if stored < self.depth_min {
                                 self.depth_min = stored;
@@ -4090,6 +4099,7 @@ impl Target<'_> {
                                 }
                             }
                         }
+                        depth_min_active = self.depth_min > BACKDROP_DEPTH;
                     }
                     x += seg_px as u32;
                     continue;
@@ -4118,7 +4128,7 @@ impl Target<'_> {
                         }
                     }
                 }
-                if self.track_depth_min && self.depth_min > BACKDROP_DEPTH {
+                if depth_min_active {
                     for &stored in &self.depth[depth_base..depth_base + L] {
                         if stored < self.depth_min {
                             self.depth_min = stored;
@@ -4127,6 +4137,7 @@ impl Target<'_> {
                             }
                         }
                     }
+                    depth_min_active = self.depth_min > BACKDROP_DEPTH;
                 }
                 x += L as u32;
             }
@@ -4150,6 +4161,9 @@ impl Target<'_> {
                     &mut acc_zw,
                     &mut acc_cw,
                     &mut anchor_x,
+                    row_depth_base,
+                    row_pixel_base,
+                    &mut depth_min_active,
                     blend,
                     const_alpha_q,
                     raw,
@@ -4232,6 +4246,9 @@ impl Target<'_> {
         acc_zw: &mut f64,
         acc_cw: &mut [f64; 4],
         anchor_x: &mut i64,
+        row_depth_base: usize,
+        row_pixel_base: usize,
+        depth_min_active: &mut bool,
         blend: super::BlendMode,
         const_alpha_q: i32,
         raw: &super::WorldTriRaw,
@@ -4242,8 +4259,8 @@ impl Target<'_> {
             let d = (i64::from(x) - *anchor_x) as f64;
             *acc_iw += step_iw * d;
             *acc_zw += step_zw * d;
-            for c in 0..4 {
-                acc_cw[c] += step_cw[c] * d;
+            for (acc, step) in acc_cw.iter_mut().zip(step_cw.iter()) {
+                *acc += step * d;
             }
             *anchor_x = i64::from(x);
         }
@@ -4260,8 +4277,8 @@ impl Target<'_> {
         };
         let keep = last - x;
         debug_assert!(keep < L as u32);
-        let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
-        let depth_base = (y - self.y_offset) as usize * self.width as usize + x as usize;
+        let base = row_pixel_base + x as usize * 4;
+        let depth_base = row_depth_base + x as usize;
         let fallback = super::world_block_tail_for::<L>(
             &mut self.pixels[base..base + L * 4],
             &mut self.depth[depth_base..depth_base + L],
@@ -4276,7 +4293,7 @@ impl Target<'_> {
                 }
             }
         }
-        if self.track_depth_min && self.depth_min > BACKDROP_DEPTH {
+        if *depth_min_active {
             for &stored in &self.depth[depth_base..depth_base + keep as usize] {
                 if stored < self.depth_min {
                     self.depth_min = stored;
@@ -4285,6 +4302,7 @@ impl Target<'_> {
                     }
                 }
             }
+            *depth_min_active = self.depth_min > BACKDROP_DEPTH;
         }
     }
 
@@ -4398,8 +4416,12 @@ impl Target<'_> {
             let straight = ((acc_cw[c] + step_cw[c] * dx) * inv_iw).clamp(0., 255.);
             src[c] = (straight * 65_536. + 0.5) as i32;
         }
-        let alpha01 = ((acc_cw[3] + step_cw[3] * dx) * inv_iw).clamp(0., 1.);
-        let alpha_q = (alpha01 * 16_777_216. + 0.5) as i32;
+        let alpha_q = if blend == super::BlendMode::Opaque {
+            1 << 24
+        } else {
+            let alpha01 = ((acc_cw[3] + step_cw[3] * dx) * inv_iw).clamp(0., 1.);
+            (alpha01 * 16_777_216. + 0.5) as i32
+        };
         let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
         blend_one(
             &mut self.pixels[index..index + 4],
