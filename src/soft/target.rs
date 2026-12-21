@@ -4087,13 +4087,7 @@ impl Target<'_> {
         for channel in step_cw_x64[..3].iter_mut() {
             *channel *= 255. * premultiply;
         }
-        let seed_anchor = |row_y: u32| -> (f64, [f64; 4], f64) {
-            let w = weights_at(
-                plan.xs(),
-                plan.ys(),
-                f64::from(plan.x_start()) + 0.5,
-                f64::from(row_y) + 0.5,
-            );
+        let seed_from_weights = |w: [f64; 3]| -> (f64, [f64; 4], f64) {
             let (iw, cw, zw) = plan.eval_weights(w);
             let mut scaled = cw;
             for channel in scaled[..3].iter_mut() {
@@ -4101,16 +4095,33 @@ impl Target<'_> {
             }
             (iw, scaled, zw)
         };
+        let seed_anchor = |row_y: u32| -> (f64, [f64; 4], f64) {
+            let w = weights_at(
+                plan.xs(),
+                plan.ys(),
+                f64::from(plan.x_start()) + 0.5,
+                f64::from(row_y) + 0.5,
+            );
+            seed_from_weights(w)
+        };
         let tri_top = plan.y_start();
         let anchor_y = tri_top + ((y_lo - tri_top) / 256) * 256;
-        // Segments anchored at the triangle top start from the
-        // plan's stored anchor, evaluated there once at build;
-        // later anchors keep the direct evaluation.
-        let (mut row_iw, mut row_cw, mut row_zw) = if anchor_y == tri_top {
-            plan.anchor_top()
-        } else {
-            seed_anchor(anchor_y)
-        };
+        // One direct evaluation at the segment anchor feeds the
+        // attribute seed, the span-walk resync and, when the
+        // segment starts on the anchor row, the row weights.
+        // The seed and the walk use the same expressions and
+        // operand order as the direct evaluation this setup
+        // always performed for anchors below the triangle top,
+        // so deriving the top anchor and crossings here keeps
+        // their values bit-identical instead of storing them
+        // per triangle in the plan.
+        let anchor_w = weights_at(
+            plan.xs(),
+            plan.ys(),
+            f64::from(plan.x_start()) + 0.5,
+            f64::from(anchor_y) + 0.5,
+        );
+        let (mut row_iw, mut row_cw, mut row_zw) = seed_from_weights(anchor_w);
         {
             let rows_down = f64::from(y_lo - anchor_y);
             row_iw += step_iw_y64 * rows_down;
@@ -4119,61 +4130,38 @@ impl Target<'_> {
                 row_cw[c] += step_cw_y64[c] * rows_down;
             }
         }
-        let mut w0 = weights_at(
-            plan.xs(),
-            plan.ys(),
-            f64::from(plan.x_start()) + 0.5,
-            f64::from(y_lo) + 0.5,
-        );
+        let mut w0 = if y_lo == anchor_y {
+            anchor_w
+        } else {
+            weights_at(
+                plan.xs(),
+                plan.ys(),
+                f64::from(plan.x_start()) + 0.5,
+                f64::from(y_lo) + 0.5,
+            )
+        };
         // Stepped fixed-point crossings for the span proof,
-        // anchored at the triangle top exactly like the flat
+        // anchored at the segment anchor exactly like the flat
         // rasterizer (see SpanWalk). The f64 interior_span
         // proof stays as the fallback outside the walk gates.
-        // Segments anchored at the top step the plan's stored
-        // crossings down directly, the same resync-plus-step
-        // performed below on the direct path.
-        let mut walk = if anchor_y == tri_top && plan.walk_ok_top() {
-            let (slope, cross_top) = plan.walk_top();
-            let rows_down = i64::from(y_lo - anchor_y);
-            let mut cross = cross_top;
-            for i in 0..3 {
-                cross[i] += slope[i] * rows_down;
-            }
-            SpanWalk {
-                cross,
-                slope,
-                ok: true,
-            }
-        } else {
-            let mut walk = SpanWalk::new(
-                plan.step_w_x(),
-                plan.inv_step_w_x(),
-                step_w_y,
+        let step_w_x = plan.step_w_x();
+        let inv_step_w_x = plan.inv_step_w_x();
+        let mut walk = SpanWalk::new(step_w_x, inv_step_w_x, step_w_y, plan.guard_eps());
+        if walk.ok {
+            walk.resync(
+                step_w_x,
+                inv_step_w_x,
                 plan.guard_eps(),
+                plan.x_start(),
+                &anchor_w,
             );
             if walk.ok {
-                let anchor_w = weights_at(
-                    plan.xs(),
-                    plan.ys(),
-                    f64::from(plan.x_start()) + 0.5,
-                    f64::from(anchor_y) + 0.5,
-                );
-                walk.resync(
-                    plan.step_w_x(),
-                    plan.inv_step_w_x(),
-                    plan.guard_eps(),
-                    plan.x_start(),
-                    &anchor_w,
-                );
-                if walk.ok {
-                    let rows_down = i64::from(y_lo - anchor_y);
-                    for i in 0..3 {
-                        walk.cross[i] += walk.slope[i] * rows_down;
-                    }
+                let rows_down = i64::from(y_lo - anchor_y);
+                for i in 0..3 {
+                    walk.cross[i] += walk.slope[i] * rows_down;
                 }
             }
-            walk
-        };
+        }
         let mut anchor_next = y_lo.wrapping_add(256 - ((y_lo - tri_top) % 256));
         let mut depth_min_active = self.track_depth_min && self.depth_min > BACKDROP_DEPTH;
         for y in y_lo..y_hi {
@@ -5485,6 +5473,52 @@ fn project_raw_matrix(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The segment anchor and span-walk crossings are derived
+    // from the stored geometry at draw time, so the plan keeps
+    // no per-triangle copy of either (96 bytes at 432 before).
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn world_plan_stores_no_derived_anchor_or_walk() {
+        assert_eq!(size_of::<crate::soft::SlimWorldTri>(), 336);
+        assert_eq!(size_of::<Option<crate::soft::WorldEntry>>(), 336);
+    }
+
+    // round_i64 differs from f64::round by one unit only when
+    // the value sits half an ulp below a half integer at a
+    // binade boundary (the slope_i product below) or is an odd
+    // integer where the spacing is 1 (2^52 + 1). In the walk
+    // that unit is 2^-32 px per row, far inside the span
+    // proof's quarter-pixel slack, so the span is unchanged
+    // even after the longest 255-row step between resyncs.
+    #[test]
+    fn span_walk_rounding_divergence_stays_inside_span_slack() {
+        let slope_i = (0.5f64 - 2f64.powi(-54)) / 4294967296.;
+        assert_eq!((slope_i * 4294967296.).round() as i64, 0);
+        assert_eq!(round_i64(4503599627370497.), 4503599627370498);
+        let step_w_x = [1.; 3];
+        let inv_step_w_x = [1.; 3];
+        let step_w_y = [-slope_i, 0., 0.];
+        let mut walk = SpanWalk::new(step_w_x, inv_step_w_x, step_w_y, 0.1);
+        assert!(walk.ok);
+        assert_eq!(walk.slope[0], 1);
+        walk.resync(step_w_x, inv_step_w_x, 0.1, 0, &[-9.7, -9.7, 100.]);
+        assert!(walk.ok);
+        let mut reference = SpanWalk {
+            cross: walk.cross,
+            slope: [0, walk.slope[1], walk.slope[2]],
+            ok: true,
+        };
+        for _ in 0..255 {
+            walk.step_row();
+            reference.step_row();
+        }
+        let w0 = [0.; 3];
+        assert_eq!(
+            walk.span(step_w_x, 0.1, 0, 64, &w0),
+            reference.span(step_w_x, 0.1, 0, 64, &w0)
+        );
+    }
 
     #[test]
     fn retention_admission_pins_the_ceiling_flat() {

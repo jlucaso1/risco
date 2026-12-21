@@ -501,26 +501,16 @@ pub(crate) struct SlimWorldTri {
     step_iw_x: f64,
     step_cw_x: [f64; 4],
     step_zw_x: f64,
-    /// Per-row attribute steps and the attribute anchor at the
-    /// triangle top (`y_start`, `x_start + 0.5`), premultiplied
-    /// exactly as the rasterizer scales them. A strip segment
-    /// whose 256-row anchor is the triangle top starts from
-    /// these instead of recomputing gradients, edge weights and
-    /// the perspective evaluation per segment; the arithmetic
-    /// and operand order match that recomputation bit for bit.
+    /// Per-row attribute steps, premultiplied exactly as the
+    /// rasterizer scales them. The attribute anchor at a
+    /// segment's 256-row anchor and the span-walk slope and
+    /// crossings are derived there from one direct evaluation
+    /// of the edge weights at that anchor, with the same
+    /// arithmetic the rasterizer's direct seed already used,
+    /// so no per-triangle copy of either is stored.
     step_iw_y: f64,
     step_zw_y: f64,
     step_cw_y: [f64; 4],
-    anchor_iw: f64,
-    anchor_cw: [f64; 4],
-    anchor_zw: f64,
-    /// Fixed-point span-walk slope and crossings at the triangle
-    /// top, plus whether the walk gates (slope bound and the
-    /// resync range at the top row) passed there. Segments
-    /// anchored at the top step these crossings down directly.
-    walk_slope: [i64; 3],
-    walk_cross_top: [i64; 3],
-    walk_ok_top: bool,
     blend: BlendMode,
     const_alpha: f32,
     /// Shared straight color as framebuffer bytes when every
@@ -585,7 +575,6 @@ impl SlimWorldTri {
             y_end,
             top_left,
             step_w_x,
-            inv_step_w_x,
             guard_eps,
             ..
         } = geom;
@@ -653,12 +642,10 @@ impl SlimWorldTri {
         } else {
             None
         };
-        // Segment-invariant raster setup, computed once here
-        // with the rasterizer's own expressions and operand
-        // order so a segment anchored at the triangle top
-        // starts from bit-identical values. Tall triangles
-        // whose segment anchor passes the top keep the
-        // rasterizer's direct evaluation at that anchor.
+        // Per-row steps, computed once here with the
+        // rasterizer's own expressions and operand order and
+        // premultiply scaling, so stepping an anchor down from
+        // a direct evaluation matches the direct values.
         let premultiply_raster = if blend == BlendMode::ConstAlpha {
             blend.const_alpha_q(const_alpha) as f64 / 16_777_216.
         } else {
@@ -671,55 +658,6 @@ impl SlimWorldTri {
         let mut step_cw_y = core::array::from_fn(|c| grad_y([cw[0][c], cw[1][c], cw[2][c]]));
         for channel in step_cw_y[..3].iter_mut() {
             *channel *= 255. * premultiply_raster;
-        }
-        let w_top = weights_at(xs, ys, f64::from(x_start) + 0.5, f64::from(y_start) + 0.5);
-        let (anchor_iw, anchor_cw_raw, anchor_zw) = {
-            let mut iw = 0.;
-            let mut cw_top = [0.; 4];
-            let mut zw_top = 0.;
-            for i in 0..3 {
-                let lambda = w_top[i] / area;
-                iw += lambda * raw.inv_w[i];
-                zw_top += lambda * zw[i];
-                for c in 0..4 {
-                    cw_top[c] += lambda * cw[i][c];
-                }
-            }
-            (iw, cw_top, zw_top)
-        };
-        let mut anchor_cw = anchor_cw_raw;
-        for channel in anchor_cw[..3].iter_mut() {
-            *channel *= 255. * premultiply_raster;
-        }
-        let mut min_step = f64::INFINITY;
-        for step in step_w_x {
-            let step = step.abs();
-            if step > 0. && step < min_step {
-                min_step = step;
-            }
-        }
-        let mut walk_slope = [0i64; 3];
-        let mut walk_ok_top = guard_eps * 8. <= min_step;
-        for i in 0..3 {
-            let slope_i = -step_w_y[i] * inv_step_w_x[i];
-            if !slope_i.is_finite() || slope_i.abs() > 4096. {
-                walk_ok_top = false;
-            }
-            walk_slope[i] = (slope_i * 4_294_967_296.).round() as i64;
-        }
-        let mut walk_cross_top = [0i64; 3];
-        if walk_ok_top {
-            let start_c = f64::from(x_start) + 0.5;
-            for i in 0..3 {
-                if step_w_x[i] != 0. {
-                    let c = start_c + (guard_eps - w_top[i]) * inv_step_w_x[i];
-                    if !c.is_finite() || c.abs() > 1_073_741_824. {
-                        walk_ok_top = false;
-                        break;
-                    }
-                    walk_cross_top[i] = (c * 4_294_967_296.).round() as i64;
-                }
-            }
         }
         Build::Plan(Self {
             xs,
@@ -740,12 +678,6 @@ impl SlimWorldTri {
             step_iw_y,
             step_zw_y,
             step_cw_y,
-            anchor_iw,
-            anchor_cw,
-            anchor_zw,
-            walk_slope,
-            walk_cross_top,
-            walk_ok_top,
             blend,
             const_alpha,
             uniform_rgb,
@@ -884,22 +816,6 @@ impl SlimWorldTri {
 
     pub(crate) fn step_cw_y(&self) -> [f64; 4] {
         self.step_cw_y
-    }
-
-    /// Attribute anchor at the triangle top row start, with
-    /// color channels already scaled to byte units.
-    pub(crate) fn anchor_top(&self) -> (f64, [f64; 4], f64) {
-        (self.anchor_iw, self.anchor_cw, self.anchor_zw)
-    }
-
-    /// Span-walk slope, triangle-top crossings, and whether the
-    /// walk gates passed at the triangle top.
-    pub(crate) fn walk_top(&self) -> ([i64; 3], [i64; 3]) {
-        (self.walk_slope, self.walk_cross_top)
-    }
-
-    pub(crate) fn walk_ok_top(&self) -> bool {
-        self.walk_ok_top
     }
 }
 
