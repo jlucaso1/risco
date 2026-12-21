@@ -1,6 +1,6 @@
 # file blocks decls
 src/lib.rs 2 1
-src/offscreen.rs 4 0
+src/offscreen.rs 3 0
 src/platform/mod.rs 1 0
 src/platform/vulkan/device.rs 11 2
 src/platform/vulkan/evidence.rs 4 0
@@ -11,7 +11,7 @@ src/platform/vulkan/mod.rs 10 0
 src/platform/vulkan/pipeline.rs 6 0
 src/platform/vulkan/readback.rs 2 1
 src/platform/vulkan/texture.rs 8 0
-src/platform/wayland.rs 102 21
+src/platform/wayland.rs 101 21
 src/platform/wayland/wake.rs 3 0
 src/platform/win32.rs 59 3
 src/soft/kernel.rs 31 4
