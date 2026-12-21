@@ -1239,6 +1239,7 @@ pub struct CpuFrame<'a> {
 /// pool mapping. Valid only between acquire and commit or
 /// abandon, which the connection active guard enforces.
 #[cfg(feature = "soft-present")]
+#[allow(dead_code)]
 pub(crate) struct CpuBufferToken {
     pub(crate) index: usize,
     pub(crate) ptr: *mut u8,
