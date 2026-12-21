@@ -49,7 +49,6 @@ unsafe impl Sync for Job {}
 struct PoolState {
     generation: u64,
     job: Option<Job>,
-    workers_done: usize,
     shutdown: bool,
     last_done: Option<std::time::Instant>,
 }
@@ -63,11 +62,11 @@ struct Shared {
     // the mutex to copy the job. The mutex state stays the
     // authority for the job payload and the parked paths.
     generation: AtomicU64,
-    // Finished-worker count for the current generation, spun on
-    // by the caller at the join. Incremented under the mutex
-    // beside the authoritative count and reset at publish,
-    // which can only happen after the previous join proved
-    // every increment landed.
+    // Finished-worker count for the current generation. Each
+    // worker adds one on completion and the caller spins on it
+    // at the join before parking on the done condvar. Reset at
+    // publish, which can only happen after the previous join
+    // proved every increment landed.
     done_count: AtomicUsize,
     // Per-worker spin budget for the next job, fixed at pool
     // creation. Zero when the pool saturates the cores this
@@ -159,7 +158,6 @@ impl WorkerPool {
             state: Mutex::new(PoolState {
                 generation: 0,
                 job: None,
-                workers_done: 0,
                 shutdown: false,
                 last_done: None,
             }),
@@ -316,7 +314,6 @@ impl WorkerPool {
                 threads: self.threads,
                 chunk,
             });
-            state.workers_done = 0;
             self.shared.next.store(0, Ordering::SeqCst);
             self.shared.done_count.store(0, Ordering::Release);
             let generation = state.generation;
@@ -332,20 +329,19 @@ impl WorkerPool {
             };
             run(ctx, top, bottom, 0);
         }
-        // Spin briefly on the done count before parking.
-        // Workers increment it under the mutex beside the
-        // authoritative count, so a completed spin also proves
-        // the mutex count is complete. The condvar wait stays
-        // for a caller whose spin budget ran out while a worker
-        // held a long tail chunk; it rechecks the mutex state,
-        // so a missed count only costs the spin, never
-        // correctness.
+        // Spin briefly on the done count before parking. The
+        // condvar wait stays for a caller whose spin budget ran
+        // out while a worker held a long tail chunk; it
+        // rechecks the same count under the lock, so a missed
+        // wakeup only costs the spin, never correctness.
         let _ = spin_until_budget(
             || self.shared.done_count.load(Ordering::Acquire) >= self.threads - 1,
             JOIN_SPIN_BUDGET,
         );
         let mut state = self.shared.state.lock().unwrap();
-        while state.generation == generation && state.workers_done < self.threads - 1 {
+        while state.generation == generation
+            && self.shared.done_count.load(Ordering::Acquire) < self.threads - 1
+        {
             state = self.shared.done.wait(state).unwrap();
         }
         debug_assert_eq!(state.job.map(|job| job.generation), Some(generation));
@@ -393,20 +389,14 @@ fn worker_loop(shared: Arc<Shared>, id: usize) {
             };
             (job.run)(job.ctx, top, bottom, id);
         }
-        // Count completion under the mutex and mirror it in
-        // the done count while still holding the lock, so a
-        // caller leaving its spin finds the mutex count already
-        // complete instead of sleeping on the condvar for the
-        // queued increments.
-        {
-            let mut state = shared.state.lock().unwrap();
-            if state.generation == job.generation {
-                state.workers_done += 1;
-                shared.done_count.fetch_add(1, Ordering::AcqRel);
-                if state.workers_done == job.threads - 1 {
-                    shared.done.notify_one();
-                }
-            }
+        // Count completion in the done count. Only the last
+        // worker takes the lock, to notify the caller in case
+        // it parked. The caller cannot publish the next job
+        // before this increment lands because its join waits
+        // for the full count, so no count here can be tardy.
+        if shared.done_count.fetch_add(1, Ordering::AcqRel) == job.threads - 2 {
+            let _state = shared.state.lock().unwrap();
+            shared.done.notify_one();
         }
     }
 }
