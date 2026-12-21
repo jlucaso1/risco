@@ -1817,7 +1817,7 @@ impl Connection {
     }
 
     #[cfg(feature = "soft-present")]
-    pub(crate) fn cpu_abandon(&self, _token: &super::CpuBufferToken) {}
+    pub(crate) fn cpu_abandon(&self) {}
 
     /// Present one validated frame through a top-down DIB
     /// section blitted to the window. The section lives for this

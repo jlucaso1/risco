@@ -1284,7 +1284,7 @@ impl CpuFrame<'_> {
 #[cfg(feature = "soft-present")]
 impl Drop for CpuFrame<'_> {
     fn drop(&mut self) {
-        self.window.0.cpu_abandon(&self.token);
+        self.window.0.cpu_abandon();
     }
 }
 

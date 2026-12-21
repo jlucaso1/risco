@@ -2423,7 +2423,7 @@ impl Connection {
     /// flip the alternation. Consumes the active frame guard
     /// whether the commit succeeds or the connection is gone.
     #[cfg(feature = "soft-present")]
-    fn cpu_commit_acquire(&self, acquire: &super::CpuBufferToken) -> DrawResult {
+    pub(super) fn cpu_commit(&self, acquire: &super::CpuBufferToken) -> DrawResult {
         self.state.cpu_frame_active.set(false);
         // SAFETY: Acquire installed the pool this index names and
         // the active guard kept every other pool operation out
@@ -2503,14 +2503,6 @@ impl Connection {
         }
     }
 
-    /// Abandon an acquired frame without presenting it. The
-    /// buffer stays released and unflipped, so the next acquire
-    /// reuses the same half.
-    #[cfg(feature = "soft-present")]
-    fn cpu_abandon_frame(&self) {
-        self.state.cpu_frame_active.set(false);
-    }
-
     /// Begin a direct presentation frame in the rasterizer byte
     /// order. Returns `None` when the compositor does not
     /// advertise that format, so the caller falls back to the
@@ -2529,17 +2521,12 @@ impl Connection {
         self.cpu_acquire(width, height, SHM_FORMAT_ABGR8888)
     }
 
-    /// Commit one token from [`Connection::cpu_begin`].
+    /// Abandon the active frame without presenting it. The
+    /// buffer stays released and unflipped, so the next acquire
+    /// reuses the same half.
     #[cfg(feature = "soft-present")]
-    pub(crate) fn cpu_commit(&self, token: &super::CpuBufferToken) -> DrawResult {
-        self.cpu_commit_acquire(token)
-    }
-
-    /// Abandon one token from [`Connection::cpu_begin`] without
-    /// presenting it.
-    #[cfg(feature = "soft-present")]
-    pub(crate) fn cpu_abandon(&self, _token: &super::CpuBufferToken) {
-        self.cpu_abandon_frame();
+    pub(crate) fn cpu_abandon(&self) {
+        self.state.cpu_frame_active.set(false);
     }
 
     /// Present one validated frame through a shared-memory
@@ -2580,7 +2567,7 @@ impl Connection {
                 acquire.format != SHM_FORMAT_ABGR8888,
             );
         }
-        self.cpu_commit_acquire(&acquire)
+        self.cpu_commit(&acquire)
     }
 
     /// Move the two dispatcher registrations of one pool between
