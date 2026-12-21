@@ -1624,7 +1624,14 @@ impl<'a> BorrowedVulkan<'a> {
     /// `VK_KHR_swapchain` enabled at creation. Enablement cannot
     /// be queried from the handles, so no check here substitutes
     /// for it. All handles must stay live, and the device must
-    /// not be lost or destroyed, for the whole `'a` borrow.
+    /// not be lost or destroyed, for the whole `'a` borrow. The
+    /// host must also externally synchronize the borrowed device
+    /// while a renderer uses it. Renderer construction and
+    /// destruction wait for device idle, and presents submit and
+    /// present on the borrowed queue, so the host must serialize
+    /// its own submissions on every queue of the device against
+    /// those operations. Keeping the handles alive alone is not
+    /// sufficient.
     pub unsafe fn new(
         instance: *mut c_void,
         physical: *mut c_void,
