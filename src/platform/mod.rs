@@ -1317,17 +1317,31 @@ fn checked_present_len(width: u32, height: u32, len: usize) -> DrawResult {
 }
 
 /// Copy one validated frame into a presentation buffer. A
-/// premultiplied input with no channel swap is a plain copy and
-/// with a swap goes through
-/// [`copy_bgra_from_premultiplied_rgba`]. A straight-alpha input
-/// is premultiplied per pixel first, which is the identity for
-/// opaque pixels, then stored swapped or not.
+/// premultiplied input with no channel swap is a plain copy.
+/// With a swap, red and blue trade places one u32 word per
+/// pixel while green and alpha stay. A straight-alpha input is
+/// premultiplied per pixel first, which is the identity for
+/// opaque pixels, then stored swapped or not. `dst` and `src`
+/// hold whole pixels; the caller validated equal lengths, so
+/// any trailing partial pixel (which validation excludes) is
+/// left untouched.
 #[cfg(feature = "soft-present")]
 #[inline(always)]
 pub(crate) fn copy_present_pixels(dst: &mut [u8], src: &[u8], premultiplied: bool, swap_rb: bool) {
     if premultiplied {
         if swap_rb {
-            copy_bgra_from_premultiplied_rgba(dst, src);
+            for (out, input) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0)
+            {
+                let pixel = u32::from_le_bytes(*input);
+                let swapped = ((pixel & 0x00FF_00FF) << 16)
+                    | ((pixel >> 16) & 0x00FF_00FF)
+                    | (pixel & 0xFF00_FF00);
+                out.copy_from_slice(&swapped.to_le_bytes());
+            }
         } else {
             dst.copy_from_slice(src);
         }
@@ -1346,27 +1360,6 @@ pub(crate) fn copy_present_pixels(dst: &mut [u8], src: &[u8], premultiplied: boo
         };
         let (red, blue) = if swap_rb { (2, 0) } else { (0, 2) };
         out.copy_from_slice(&[pixel[red], pixel[1], pixel[blue], pixel[3]]);
-    }
-}
-
-/// Copy premultiplied RGBA8 pixels into premultiplied BGRA byte
-/// order, the layout both CPU presentation backends store. The
-/// swap runs one pixel per u32 word: red and blue trade places,
-/// green and alpha stay. `dst` and `src` hold whole pixels; the
-/// caller validated equal lengths, so any trailing partial pixel
-/// (which validation excludes) is left untouched.
-#[cfg(feature = "soft-present")]
-pub(crate) fn copy_bgra_from_premultiplied_rgba(dst: &mut [u8], src: &[u8]) {
-    for (out, input) in dst
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(src.as_chunks::<4>().0)
-    {
-        let pixel = u32::from_le_bytes(*input);
-        let swapped =
-            ((pixel & 0x00FF_00FF) << 16) | ((pixel >> 16) & 0x00FF_00FF) | (pixel & 0xFF00_FF00);
-        out.copy_from_slice(&swapped.to_le_bytes());
     }
 }
 
@@ -1684,13 +1677,13 @@ mod tests {
     #[cfg(feature = "soft-present")]
     #[test]
     fn premultiplied_copy_swaps_channels_only() {
-        use super::copy_bgra_from_premultiplied_rgba;
+        use super::copy_present_pixels;
         // Opaque, translucent and transparent pixels: the copy
         // swaps red and blue and carries every byte value
         // through unchanged, alpha included.
         let src: [u8; 12] = [10, 20, 30, 255, 200, 100, 50, 128, 0, 0, 0, 0];
         let mut dst = [0u8; 12];
-        copy_bgra_from_premultiplied_rgba(&mut dst, &src);
+        copy_present_pixels(&mut dst, &src, true, true);
         assert_eq!(dst, [30, 20, 10, 255, 50, 100, 200, 128, 0, 0, 0, 0]);
         // Presenting premultiplied bytes lands on the same native
         // bytes as presenting the straight form: premultiplying
@@ -1699,7 +1692,7 @@ mod tests {
         let straight: crate::Color = [200, 100, 50, 128];
         let premultiplied = crate::premultiplied_bytes(straight);
         let mut via_premultiplied = [0u8; 4];
-        copy_bgra_from_premultiplied_rgba(&mut via_premultiplied, &premultiplied);
+        copy_present_pixels(&mut via_premultiplied, &premultiplied, true, true);
         assert_eq!(
             via_premultiplied,
             [
@@ -1713,7 +1706,6 @@ mod tests {
         // both channel orders with the same bytes: straight input
         // premultiplies first, opaque pixels pass through, and a
         // premultiplied input stored unswapped is a plain copy.
-        use super::copy_present_pixels;
         let mut plain = [0u8; 12];
         copy_present_pixels(&mut plain, &src, true, false);
         assert_eq!(plain, src);
