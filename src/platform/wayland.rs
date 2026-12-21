@@ -3036,6 +3036,18 @@ mod tests {
         (keyboard, surface)
     }
 
+    fn fake_connection() -> Connection {
+        Connection {
+            display: null_mut(),
+            surface: null_mut(),
+            state: State::default(),
+            #[cfg(feature = "soft-present")]
+            cpu_pool: std::cell::RefCell::new(None),
+            #[cfg(feature = "soft-present")]
+            cpu_retired: std::cell::RefCell::new(None),
+        }
+    }
+
     #[cfg(feature = "input")]
     fn pointer_and_surface(s: &State) -> (Ptr, Ptr) {
         let pointer = fake(s, 8);
@@ -3343,15 +3355,7 @@ mod tests {
         // Disabled: the pending redraw is delivered and Escape is
         // in its events, so the caller can cancel an action and
         // present the result in the same frame.
-        let connection = Connection {
-            display: null_mut(),
-            surface: null_mut(),
-            state: State::default(),
-            #[cfg(feature = "soft-present")]
-            cpu_pool: std::cell::RefCell::new(None),
-            #[cfg(feature = "soft-present")]
-            cpu_retired: std::cell::RefCell::new(None),
-        };
+        let connection = fake_connection();
         let s = &connection.state;
         s.set_logical([320, 240]);
         connection.set_close_on_escape(false);
@@ -3623,15 +3627,7 @@ mod tests {
     #[cfg(feature = "input")]
     #[test]
     fn queued_input_waits_for_the_outstanding_frame_callback() {
-        let connection = Connection {
-            display: null_mut(),
-            surface: null_mut(),
-            state: State::default(),
-            #[cfg(feature = "soft-present")]
-            cpu_pool: std::cell::RefCell::new(None),
-            #[cfg(feature = "soft-present")]
-            cpu_retired: std::cell::RefCell::new(None),
-        };
+        let connection = fake_connection();
         let s = &connection.state;
         s.callback.set(fake(s, 8));
         s.input.borrow_mut().queue(InputEvent::Key {
@@ -3653,15 +3649,7 @@ mod tests {
         // pending at the same time, and an outstanding frame
         // callback holds the redraw, so expiry reports Idle and
         // leaves the dirty flag for the callback delivery.
-        let connection = Connection {
-            display: null_mut(),
-            surface: null_mut(),
-            state: State::default(),
-            #[cfg(feature = "soft-present")]
-            cpu_pool: std::cell::RefCell::new(None),
-            #[cfg(feature = "soft-present")]
-            cpu_retired: std::cell::RefCell::new(None),
-        };
+        let connection = fake_connection();
         let s = &connection.state;
         s.set_logical([320, 240]);
         s.dirty.set(true);
@@ -3805,15 +3793,7 @@ mod tests {
 
     #[test]
     fn connection_reports_logical_pixel_and_scale_sizes() {
-        let connection = Connection {
-            display: null_mut(),
-            surface: null_mut(),
-            state: State::default(),
-            #[cfg(feature = "soft-present")]
-            cpu_pool: std::cell::RefCell::new(None),
-            #[cfg(feature = "soft-present")]
-            cpu_retired: std::cell::RefCell::new(None),
-        };
+        let connection = fake_connection();
         let s = &connection.state;
         s.set_logical([200, 100]);
         assert_eq!(s.preferred_buffer_scale(2), Some(2));
