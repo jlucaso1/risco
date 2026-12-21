@@ -6405,6 +6405,20 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "soft")]
+    fn assert_cache_empty(offscreen: &mut Offscreen, context: &str) {
+        let target = offscreen.target();
+        // SAFETY: test reads the cache on the owning thread outside any strip job.
+        let cache = unsafe { &*target.cache.get() };
+        assert!(cache.is_empty(), "{context} entry retained");
+    }
+
+    #[cfg(feature = "soft")]
+    fn assert_second_draw_matches(offscreen: &Offscreen, first: &[u8], want: &[u8], context: &str) {
+        assert_eq!(offscreen.pixels(), first, "{context} second draw");
+        assert_within_one(offscreen.pixels(), want, &format!("{context} second draw"));
+    }
+
     /// A retained flat entry past the 64 MiB ceiling is refused
     /// before its snapshot copy. Both draws take the dynamic path
     /// and stay within one step of the scalar reference.
@@ -6434,21 +6448,10 @@ mod tests {
         offscreen.draw_batch(&batch);
         let first = offscreen.pixels().to_vec();
         assert_within_one(&first, &want, "oversized flat first draw");
-        {
-            let target = offscreen.target();
-            // SAFETY: test reads the cache on the owning thread
-            // outside any strip job.
-            let cache = unsafe { &*target.cache.get() };
-            assert!(cache.is_empty(), "oversized flat entry retained");
-        }
+        assert_cache_empty(&mut offscreen, "oversized flat");
         offscreen.clear(clear);
         offscreen.draw_batch(&batch);
-        assert_eq!(
-            offscreen.pixels(),
-            first.as_slice(),
-            "oversized flat second draw"
-        );
-        assert_within_one(offscreen.pixels(), &want, "oversized flat second draw");
+        assert_second_draw_matches(&offscreen, &first, &want, "oversized flat");
     }
 
     /// Same ceiling on the world stream. The exact size needs the
@@ -6480,20 +6483,9 @@ mod tests {
         offscreen.draw_composition(&scene).unwrap();
         let first = offscreen.pixels().to_vec();
         assert_within_one(&first, &want, "oversized world first draw");
-        {
-            let target = offscreen.target();
-            // SAFETY: test reads the cache on the owning thread
-            // outside any strip job.
-            let cache = unsafe { &*target.cache.get() };
-            assert!(cache.is_empty(), "oversized world entry retained");
-        }
+        assert_cache_empty(&mut offscreen, "oversized world");
         offscreen.draw_composition(&scene).unwrap();
-        assert_eq!(
-            offscreen.pixels(),
-            first.as_slice(),
-            "oversized world second draw"
-        );
-        assert_within_one(offscreen.pixels(), &want, "oversized world second draw");
+        assert_second_draw_matches(&offscreen, &first, &want, "oversized world");
     }
 
     #[cfg(feature = "soft")]
