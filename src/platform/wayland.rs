@@ -2912,17 +2912,14 @@ impl Drop for Connection {
     fn drop(&mut self) {
         let s = &self.state;
         #[cfg(feature = "soft-present")]
-        if let Some(pool) = self.cpu_retired.borrow_mut().take() {
-            // SAFETY: No present is in flight while the connection
-            // drops on the window thread. Teardown destroys
-            // without waiting: the disconnect right below ends
-            // the compositor side either way.
-            unsafe { self.destroy_cpu_pool(&pool) };
-        }
-        #[cfg(feature = "soft-present")]
-        if let Some(pool) = self.cpu_pool.borrow_mut().take() {
-            // SAFETY: Same teardown contract as the retired pool.
-            unsafe { self.destroy_cpu_pool(&pool) };
+        for slot in [&self.cpu_retired, &self.cpu_pool] {
+            if let Some(pool) = slot.borrow_mut().take() {
+                // SAFETY: No present is in flight while the connection
+                // drops on the window thread. Teardown destroys
+                // without waiting: the disconnect right below ends
+                // the compositor side either way.
+                unsafe { self.destroy_cpu_pool(&pool) };
+            }
         }
         unsafe {
             for slot in &s.outputs.borrow().slots {
