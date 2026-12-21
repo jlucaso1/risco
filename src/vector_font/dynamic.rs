@@ -1,0 +1,1824 @@
+//! A font that rasterizes glyphs on demand into a bounded atlas page.
+//!
+//! [`DynamicFont`] is the dynamic counterpart of
+//! [`VectorFont`](super::VectorFont). The fixed font packs a declared
+//! charset once and never changes. This font starts empty and inserts
+//! each glyph the first time shaped text needs it, evicting the least
+//! recently used glyphs (idle-expired glyphs first) when the page or
+//! the glyph budget fills. Glyphs used by the call in flight are
+//! never evicted, so one line whose working set exceeds the page
+//! fails with [`Error::InvalidFont`] instead of corrupting placements
+//! already emitted for that line. Shaping and drawing leave the
+//! caller's batch untouched on every error.
+//!
+//! Shaping is a deliberate subset, sized to what a coverage atlas can
+//! show honestly without a shaping library:
+//!
+//! - Combining marks attach to their base glyph at the base pen
+//!   position with zero advance, instead of advancing like letters.
+//!   Marks with no glyph in any face are dropped, never drawn through
+//!   the fallback character.
+//! - Kerning uses the legacy FreeType pair table between logically
+//!   adjacent glyphs of one face, as the fixed font does.
+//! - The Latin ligatures `ff`, `fi`, `fl`, `ffi` and `ffl` (plus
+//!   `st`) collapse to their single presentation glyph when a face
+//!   holds it.
+//! - Arabic letters take their isolated, initial, medial or final
+//!   presentation form from the joining rules between neighbours,
+//!   with the mandatory lam-alef ligature. A face without the
+//!   presentation form glyph falls back to the base letter glyph.
+//! - Emoji sequences (ZWJ chains, skin tones, keycaps, flags) form
+//!   one grapheme cluster and draw the glyph of their first
+//!   pictographic character, through the fallback chain when that
+//!   character has no monochrome glyph. Colour emoji fonts cannot
+//!   rasterize into one coverage channel, so their glyphs fail over
+//!   to the next face or the fallback character the same way.
+//! - Bidirectional ordering follows the subset in
+//!   [`layout`](crate::layout): pure and mixed RTL text places glyphs
+//!   in visual order, numbers keep their internal order, and every
+//!   glyph carries the byte range of its grapheme cluster for cursor
+//!   and selection mapping.
+//!
+//! Indic conjuncts, GPOS mark anchors and script-specific GSUB
+//! features beyond the cases above are out of scope. They render as
+//! their component glyphs in logical order inside the base direction
+//! run, which keeps the text legible without claiming full shaping.
+//!
+//! Uploading: create the texture once with
+//! `Renderer::create_dynamic_font_texture`, then call
+//! `Renderer::update_dynamic_font_texture` after shaping or drawing
+//! new text. It uploads only the atlas rectangle dirtied since that
+//! texture last synced, or the whole page when the journal no longer
+//! covers the gap (for example after many evictions).
+
+use super::GLYPH_MARGIN;
+use super::arabic_pf::ARABIC_PF;
+use super::ft::{Face, Library};
+use crate::layout::{bidi_visual_into, graphemes, is_extend, is_pictographic};
+use crate::{Color, DrawResult, Error, Point, Rect, Size, Texture, TexturedBatch};
+use std::{collections::HashMap, marker::PhantomData, ops::Range, path::Path, rc::Rc};
+
+/// Byte budget of one [`DynamicFont`] atlas page and cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FontBudget {
+    /// Atlas page width in texels, from 1 to 4096.
+    pub atlas_width: u32,
+    /// Atlas page height in texels, from 1 to 4096. The texel product
+    /// is capped at 4096 by 4096, one coverage byte per texel.
+    pub atlas_height: u32,
+    /// Most glyphs held at once, from 1 to 65536.
+    pub max_glyphs: usize,
+    /// Glyphs unused for more than this many shape, measure and draw
+    /// calls (one tick per call) are evicted before fresher glyphs
+    /// when room is needed. Zero disables idle preference and evicts
+    /// by least recent use only.
+    pub max_idle: u64,
+}
+
+impl Default for FontBudget {
+    fn default() -> Self {
+        Self {
+            atlas_width: 1024,
+            atlas_height: 1024,
+            max_glyphs: 4096,
+            max_idle: 64,
+        }
+    }
+}
+
+impl FontBudget {
+    fn validate(&self) -> DrawResult {
+        let texels = (self.atlas_width as u64)
+            .checked_mul(self.atlas_height as u64)
+            .ok_or(Error::InvalidFont)?;
+        if !(1..=4096).contains(&self.atlas_width)
+            || !(1..=4096).contains(&self.atlas_height)
+            || texels > 4096 * 4096
+            || !(1..=65536).contains(&self.max_glyphs)
+        {
+            return Err(Error::InvalidFont);
+        }
+        Ok(())
+    }
+}
+
+/// Cache counters for one [`DynamicFont`]. A hit is a glyph reuse, a
+/// miss is a rasterization attempt (successful or not), and an
+/// eviction frees one cached glyph for room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    /// Glyph lookups served from the cache.
+    pub hits: u64,
+    /// Glyph rasterization attempts.
+    pub misses: u64,
+    /// Glyphs evicted to make room.
+    pub evictions: u64,
+    /// Glyphs cached right now.
+    pub glyphs: usize,
+    /// Glyph ceiling from the budget.
+    pub max_glyphs: usize,
+    /// Atlas page bytes (one coverage byte per texel).
+    pub atlas_bytes: usize,
+}
+
+/// One shaped glyph, in visual order. `advance` is the pen advance
+/// this glyph contributes (zero for combining marks). `dst` is in the
+/// coordinates passed to the shaping call. `cluster` is the byte
+/// range of the grapheme cluster the glyph belongs to, for cursor
+/// and selection mapping. A glyph with no bitmap (a space) carries a
+/// zero size and all zero UVs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShapedGlyph {
+    /// First source character this glyph draws.
+    pub ch: char,
+    /// Character whose raster is drawn. This is the presentation
+    /// form or ligature character for shaped glyphs, and the
+    /// fallback character when the source character has no glyph.
+    pub glyph: char,
+    /// Index of the face that supplied the glyph, in load order.
+    pub face: u32,
+    /// Byte range of the grapheme cluster in the source text.
+    pub cluster: Range<usize>,
+    /// Pen advance in atlas pixels. Zero for combining marks.
+    pub advance: f32,
+    /// Destination rectangle in shaping coordinates.
+    pub dst: Rect,
+    /// `[u0, v0, u1, v1]` selecting this glyph in the atlas page.
+    pub uv: [f32; 4],
+}
+
+/// Metrics of one rasterized glyph. Mirrors
+/// [`VectorGlyphInfo`](super::VectorGlyphInfo) for the dynamic cache.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DynGlyphInfo {
+    /// Face index that supplied the glyph.
+    pub face: u32,
+    /// Character that was rasterized.
+    pub glyph: char,
+    /// Pen advance in atlas pixels.
+    pub advance: f32,
+    /// Distance from the pen to the left bitmap edge, in atlas pixels.
+    pub bearing_x: f32,
+    /// Distance from the baseline up to the top bitmap edge, in pixels.
+    pub bearing_top: f32,
+    /// Bitmap width and height in atlas pixels. Zero for a space.
+    pub bitmap_size: Size,
+    /// `[u0, v0, u1, v1]` in the atlas page. All zero with no bitmap.
+    pub uv: [f32; 4],
+}
+
+/// What one dynamic atlas upload must copy for one texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AtlasUpload {
+    Unchanged,
+    Rect(u32, u32, u32, u32),
+    Full,
+}
+
+#[derive(Clone, Copy)]
+struct Slot {
+    face: u32,
+    index: u32,
+    glyph: char,
+    advance: f32,
+    bearing_x: i32,
+    bearing_top: i32,
+    width: u32,
+    height: u32,
+    x: u32,
+    y: u32,
+    cell_w: u32,
+    cell_h: u32,
+    last_used: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Item {
+    slot: usize,
+    face: u32,
+    index: u32,
+    glyph: char,
+    src: char,
+    advance: f32,
+    bearing_x: i32,
+    bearing_top: i32,
+    cell_w: u32,
+    cell_h: u32,
+    mark: bool,
+    seq: u32,
+    first: usize,
+    last: usize,
+}
+
+/// A scalable font with on-demand rasterization into one bounded
+/// atlas page. See the module notes for the shaping subset and the
+/// upload protocol. The font is neither `Send` nor `Sync`: load,
+/// shape, measure and draw run on the creating thread, and the
+/// FreeType faces close with the font.
+pub struct DynamicFont {
+    faces: Vec<Face>,
+    _library: Library,
+    thread: PhantomData<Rc<()>>,
+    budget: FontBudget,
+    coverage: Vec<u8>,
+    free_rects: Vec<(u32, u32, u32, u32)>,
+    slots: Vec<Option<Slot>>,
+    free_slots: Vec<usize>,
+    cache: HashMap<(u32, u32), usize>,
+    kern_cache: HashMap<(u32, u32, u32), f32>,
+    fallback: Option<char>,
+    pixel_size: u32,
+    ascent: f32,
+    line_height: f32,
+    tick: u64,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    revision: u64,
+    dirty: [(u64, (u32, u32, u32, u32)); 2],
+    covered_from: u64,
+    scratch: Vec<ShapedGlyph>,
+    items: Vec<Item>,
+    chars: Vec<char>,
+    byte_starts: Vec<usize>,
+    clusters: Vec<(usize, usize)>,
+    cluster_of: Vec<usize>,
+    forms: Vec<u8>,
+    bidi_levels: Vec<u8>,
+    bidi_visual: Vec<usize>,
+    visual_clusters: Vec<usize>,
+    seen: Vec<bool>,
+    placed: Vec<bool>,
+    line_ranges: Vec<(usize, usize)>,
+}
+
+const MAX_FACES: usize = 16;
+const MAX_KERN_ENTRIES: usize = 8192;
+
+impl DynamicFont {
+    /// Open the primary face at `pixel_size` with the default budget
+    /// (a 1024 by 1024 page, 4096 glyphs) and `fallback` as the
+    /// character drawn for source characters no face holds. `None`
+    /// makes such characters fail with [`Error::InvalidFont`], like
+    /// the fixed font without a fallback. The fallback character
+    /// itself is resolved through the face chain on first use, so it
+    /// need not exist in the primary face.
+    pub fn load(path: &Path, pixel_size: u32, fallback: Option<char>) -> DrawResult<Self> {
+        Self::with_budget(path, pixel_size, fallback, FontBudget::default())
+    }
+
+    /// Open the primary face with an explicit [`FontBudget`]. Fails
+    /// with [`Error::InvalidFont`] for a pixel size outside 1 to 256,
+    /// a budget outside its documented ranges, or a face FreeType
+    /// cannot open or rasterize.
+    pub fn with_budget(
+        path: &Path,
+        pixel_size: u32,
+        fallback: Option<char>,
+        budget: FontBudget,
+    ) -> DrawResult<Self> {
+        if !(1..=256).contains(&pixel_size) {
+            return Err(Error::InvalidFont);
+        }
+        budget.validate()?;
+        let library = Library::init()?;
+        let face = Face::new(&library, path)?;
+        if !face.set_pixel_sizes(pixel_size) {
+            return Err(Error::InvalidFont);
+        }
+        let Some((ascender, descender, height)) = face.raw_metrics() else {
+            return Err(Error::InvalidFont);
+        };
+        let ascent = ascender as f32 / 64.;
+        let descent = descender.checked_neg().ok_or(Error::InvalidFont)? as f32 / 64.;
+        let mut line_height = height as f32 / 64.;
+        if line_height <= 0. {
+            line_height = ascent + descent.max(0.);
+        }
+        if !ascent.is_finite() || !line_height.is_finite() || line_height <= 0. {
+            return Err(Error::InvalidFont);
+        }
+        let texels = (budget.atlas_width as usize)
+            .checked_mul(budget.atlas_height as usize)
+            .ok_or(Error::InvalidFont)?;
+        let mut coverage = Vec::new();
+        coverage
+            .try_reserve_exact(texels)
+            .map_err(|_| Error::InvalidFont)?;
+        coverage.resize(texels, 0);
+        Ok(Self {
+            faces: vec![face],
+            _library: library,
+            thread: PhantomData,
+            budget,
+            coverage,
+            free_rects: vec![(0, 0, budget.atlas_width, budget.atlas_height)],
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            cache: HashMap::new(),
+            kern_cache: HashMap::new(),
+            fallback,
+            pixel_size,
+            ascent,
+            line_height,
+            tick: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            revision: 0,
+            dirty: [(0, (0, 0, 0, 0)), (0, (0, 0, 0, 0))],
+            covered_from: 0,
+            scratch: Vec::new(),
+            items: Vec::new(),
+            chars: Vec::new(),
+            byte_starts: Vec::new(),
+            clusters: Vec::new(),
+            cluster_of: Vec::new(),
+            forms: Vec::new(),
+            bidi_levels: Vec::new(),
+            bidi_visual: Vec::new(),
+            visual_clusters: Vec::new(),
+            seen: Vec::new(),
+            placed: Vec::new(),
+            line_ranges: Vec::new(),
+        })
+    }
+
+    /// Append one more face to the fallback chain at the same pixel
+    /// size and return its face index. Characters resolve through
+    /// faces in load order. Glyphs already cached keep their face.
+    /// At most 16 faces. Fails with [`Error::InvalidFont`] and
+    /// changes nothing when the face cannot open.
+    pub fn add_fallback(&mut self, path: &Path) -> DrawResult<u32> {
+        if self.faces.len() >= MAX_FACES {
+            return Err(Error::InvalidFont);
+        }
+        let face = Face::new(&self._library, path)?;
+        if !face.set_pixel_sizes(self.pixel_size) {
+            return Err(Error::InvalidFont);
+        }
+        self.faces.push(face);
+        Ok((self.faces.len() - 1) as u32)
+    }
+
+    /// Atlas pixel size passed at load.
+    pub const fn pixel_size(&self) -> u32 {
+        self.pixel_size
+    }
+
+    /// Distance from a line top to its baseline, in atlas pixels,
+    /// from the primary face. Every face shares this baseline.
+    pub const fn ascent(&self) -> f32 {
+        self.ascent
+    }
+
+    /// Baseline to baseline distance. One line measures this high.
+    pub const fn line_height(&self) -> f32 {
+        self.line_height
+    }
+
+    /// Atlas page width in texels.
+    pub const fn atlas_width(&self) -> u32 {
+        self.budget.atlas_width
+    }
+
+    /// Atlas page height in texels.
+    pub const fn atlas_height(&self) -> u32 {
+        self.budget.atlas_height
+    }
+
+    /// Cache counters and occupancy.
+    pub fn stats(&self) -> CacheStats {
+        CacheStats {
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+            glyphs: self.cache.len(),
+            max_glyphs: self.budget.max_glyphs,
+            atlas_bytes: self.coverage.len(),
+        }
+    }
+
+    pub(crate) fn atlas_pixels(&self) -> &[u8] {
+        &self.coverage
+    }
+
+    pub(crate) fn atlas_revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(crate) fn atlas_upload_since(&self, since: u64) -> AtlasUpload {
+        if since == self.revision {
+            return AtlasUpload::Unchanged;
+        }
+        if since < self.covered_from {
+            return AtlasUpload::Full;
+        }
+        let mut union: Option<(u32, u32, u32, u32)> = None;
+        for &(rev, rect) in &self.dirty {
+            if rev > since && rect.2 > 0 && rect.3 > 0 {
+                union = Some(match union {
+                    None => rect,
+                    Some((x, y, w, h)) => {
+                        let x0 = x.min(rect.0);
+                        let y0 = y.min(rect.1);
+                        let x1 = (x + w).max(rect.0 + rect.2);
+                        let y1 = (y + h).max(rect.1 + rect.3);
+                        (x0, y0, x1 - x0, y1 - y0)
+                    }
+                });
+            }
+        }
+        match union {
+            Some((x, y, w, h)) => AtlasUpload::Rect(x, y, w, h),
+            None => AtlasUpload::Full,
+        }
+    }
+
+    /// Metrics of one already rasterized character, resolved through
+    /// the face chain without rasterizing. Returns `None` until a
+    /// shape, measure or draw call has needed the glyph.
+    pub fn glyph_info(&self, ch: char) -> Option<DynGlyphInfo> {
+        for (face, index) in self.candidates(ch, None) {
+            if let Some(&slot_id) = self.cache.get(&(face, index)) {
+                let slot = self.slots[slot_id].as_ref()?;
+                return Some(DynGlyphInfo {
+                    face,
+                    glyph: slot.glyph,
+                    advance: slot.advance,
+                    bearing_x: slot.bearing_x as f32,
+                    bearing_top: slot.bearing_top as f32,
+                    bitmap_size: Size {
+                        width: slot.width as f32,
+                        height: slot.height as f32,
+                    },
+                    uv: self.slot_uv(slot),
+                });
+            }
+        }
+        None
+    }
+
+    fn slot_uv(&self, slot: &Slot) -> [f32; 4] {
+        if slot.cell_w == 0 || slot.cell_h == 0 {
+            return [0.; 4];
+        }
+        [
+            slot.x as f32 / self.budget.atlas_width as f32,
+            slot.y as f32 / self.budget.atlas_height as f32,
+            (slot.x + slot.cell_w) as f32 / self.budget.atlas_width as f32,
+            (slot.y + slot.cell_h) as f32 / self.budget.atlas_height as f32,
+        ]
+    }
+
+    /// Evict every glyph idle longer than the budget TTL and return
+    /// how many were freed. Automatic eviction applies the same
+    /// preference when room runs out, so this is for callers that
+    /// want to release the page between scenes. Texture uploads see
+    /// the freed rectangles as dirty.
+    pub fn trim_idle(&mut self) -> usize {
+        if self.budget.max_idle == 0 {
+            return 0;
+        }
+        let tick = self.tick;
+        let max_idle = self.budget.max_idle;
+        let victims: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(id, slot)| {
+                slot.as_ref()
+                    .filter(|s| tick.saturating_sub(s.last_used) > max_idle)
+                    .map(|_| id)
+            })
+            .collect();
+        let freed = victims.len();
+        for id in victims {
+            self.evict(id);
+        }
+        freed
+    }
+
+    /// Size of `text` at the atlas pixel size, without drawing.
+    /// Rasterizes the glyphs the text needs, like shaping does.
+    /// Lines split on `'\n'`, `"\r\n"` counts as one ending, and the
+    /// height is one [`line_height`](Self::line_height) per line.
+    pub fn measure(&mut self, text: &str) -> DrawResult<Size> {
+        self.shape_impl(text, Point { x: 0., y: 0. })
+    }
+
+    /// Shape `text` with its first line top at `origin`, in visual
+    /// order, replacing the contents of `out`. The returned size is
+    /// the measured size in shaping coordinates. On error `out` is
+    /// empty and the cache keeps the glyphs rasterized so far.
+    /// Callers that shape the same text every frame can reuse one
+    /// `out` buffer and stay allocation free after warmup.
+    pub fn shape_into(
+        &mut self,
+        out: &mut Vec<ShapedGlyph>,
+        text: &str,
+        origin: Point,
+    ) -> DrawResult<Size> {
+        let size = self.shape_impl(text, origin)?;
+        out.clear();
+        out.extend(self.scratch.drain(..));
+        Ok(size)
+    }
+
+    /// Draw `text` with its first line top at (`x`, `y`) and return
+    /// its measured size. Reserves every quad before writing any, so
+    /// a failure leaves the batch intact.
+    pub fn draw(
+        &mut self,
+        batch: &mut TexturedBatch,
+        texture: Texture,
+        text: &str,
+        x: f32,
+        y: f32,
+        tint: Color,
+    ) -> DrawResult<Size> {
+        batch
+            .canvas()
+            .draw_dynamic_text(self, texture, text, Point { x, y }, tint)
+    }
+
+    fn touch(&mut self, rect: (u32, u32, u32, u32)) {
+        self.revision = self.revision.saturating_add(1);
+        let revision = self.revision;
+        if self.dirty[0].0 == revision {
+            let cur = &mut self.dirty[0].1;
+            let x1 = cur.0 + cur.2;
+            let y1 = cur.1 + cur.3;
+            cur.0 = cur.0.min(rect.0);
+            cur.1 = cur.1.min(rect.1);
+            cur.2 = x1.max(rect.0 + rect.2) - cur.0;
+            cur.3 = y1.max(rect.1 + rect.3) - cur.1;
+            return;
+        }
+        let previous = core::mem::replace(&mut self.dirty[0], (revision, rect));
+        let dropped = core::mem::replace(&mut self.dirty[1], previous).0;
+        self.covered_from = self.covered_from.max(dropped);
+    }
+
+    fn zero_rect(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        let stride = self.budget.atlas_width as usize;
+        for row in 0..h as usize {
+            let start = (y as usize + row) * stride + x as usize;
+            if let Some(slice) = self.coverage.get_mut(start..start + w as usize) {
+                slice.fill(0);
+            }
+        }
+    }
+
+    fn alloc_cell(&mut self, cell_w: u32, cell_h: u32) -> Option<(u32, u32)> {
+        let mut best: Option<(usize, u64, u32, u32)> = None;
+        for (i, &(x, y, w, h)) in self.free_rects.iter().enumerate() {
+            if w >= cell_w && h >= cell_h {
+                let score = (w as u64 * h as u64, y, x);
+                if best.is_none_or(|(_, a, b, c)| score < (a, b, c)) {
+                    best = Some((i, score.0, score.1, score.2));
+                }
+            }
+        }
+        let (i, ..) = best?;
+        let (x, y, w, h) = self.free_rects.swap_remove(i);
+        if w > cell_w {
+            self.free_rects.push((x + cell_w, y, w - cell_w, cell_h));
+        }
+        if h > cell_h {
+            self.free_rects.push((x, y + cell_h, w, h - cell_h));
+        }
+        Some((x, y))
+    }
+
+    fn free_cell(&mut self, rect: (u32, u32, u32, u32)) {
+        self.free_rects.push(rect);
+        // Coalesce touching neighbours so a freed shelf can host a
+        // wider glyph again. Free lists stay small (at most two
+        // entries per cached glyph), so the quadratic pass is fine.
+        let mut merged = true;
+        while merged {
+            merged = false;
+            'outer: for i in 0..self.free_rects.len() {
+                for j in (i + 1)..self.free_rects.len() {
+                    let a = self.free_rects[i];
+                    let b = self.free_rects[j];
+                    let joined = if a.1 == b.1 && a.3 == b.3 && a.0 + a.2 == b.0 {
+                        Some((a.0, a.1, a.2 + b.2, a.3))
+                    } else if b.1 == a.1 && b.3 == a.3 && b.0 + b.2 == a.0 {
+                        Some((b.0, b.1, b.2 + a.2, a.3))
+                    } else if a.0 == b.0 && a.2 == b.2 && a.1 + a.3 == b.1 {
+                        Some((a.0, a.1, a.2, a.3 + b.3))
+                    } else if b.0 == a.0 && b.2 == a.2 && b.1 + b.3 == a.1 {
+                        Some((b.0, b.1, b.2, b.3 + a.3))
+                    } else {
+                        None
+                    };
+                    if let Some(rect) = joined {
+                        self.free_rects.swap_remove(j);
+                        self.free_rects[i] = rect;
+                        merged = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pick one eviction victim: idle-expired glyphs first, then the
+    /// least recently used. Glyphs touched by the call in flight are
+    /// never candidates.
+    fn victim(&self) -> Option<usize> {
+        let mut expired: Option<(u64, usize)> = None;
+        let mut lru: Option<(u64, usize)> = None;
+        for (id, slot) in self.slots.iter().enumerate() {
+            let Some(slot) = slot else { continue };
+            if slot.last_used >= self.tick {
+                continue;
+            }
+            let idle = self.tick.saturating_sub(slot.last_used);
+            if self.budget.max_idle > 0 && idle > self.budget.max_idle {
+                if expired.is_none_or(|(seen, _)| slot.last_used < seen) {
+                    expired = Some((slot.last_used, id));
+                }
+            }
+            if lru.is_none_or(|(seen, _)| slot.last_used < seen) {
+                lru = Some((slot.last_used, id));
+            }
+        }
+        expired.or(lru).map(|(_, id)| id)
+    }
+
+    fn evict(&mut self, id: usize) {
+        let Some(slot) = self.slots[id].take() else {
+            return;
+        };
+        self.cache.remove(&(slot.face, slot.index));
+        self.evictions += 1;
+        if slot.cell_w > 0 {
+            self.zero_rect(slot.x, slot.y, slot.cell_w, slot.cell_h);
+            self.touch((slot.x, slot.y, slot.cell_w, slot.cell_h));
+            self.free_cell((slot.x, slot.y, slot.cell_w, slot.cell_h));
+        }
+        self.free_slots.push(id);
+    }
+
+    fn ensure(&mut self, face: u32, index: u32, glyph: char) -> DrawResult<usize> {
+        if let Some(&id) = self.cache.get(&(face, index)) {
+            self.hits += 1;
+            if let Some(slot) = &mut self.slots[id] {
+                slot.last_used = self.tick;
+            }
+            return Ok(id);
+        }
+        self.misses += 1;
+        let mut area_left = self.coverage.len();
+        let staged = self.faces[face as usize].load_glyph_index(
+            index,
+            glyph,
+            &mut area_left,
+            (self.budget.atlas_width, self.budget.atlas_height),
+        )?;
+        let (cell_w, cell_h) = if staged.width == 0 {
+            (0, 0)
+        } else {
+            (
+                staged.width + 2 * GLYPH_MARGIN,
+                staged.height + 2 * GLYPH_MARGIN,
+            )
+        };
+        while self.cache.len() >= self.budget.max_glyphs {
+            let Some(id) = self.victim() else {
+                return Err(Error::InvalidFont);
+            };
+            self.evict(id);
+        }
+        let cell = if cell_w == 0 {
+            (0, 0)
+        } else {
+            loop {
+                if let Some(cell) = self.alloc_cell(cell_w, cell_h) {
+                    break cell;
+                }
+                let Some(id) = self.victim() else {
+                    return Err(Error::InvalidFont);
+                };
+                self.evict(id);
+            }
+        };
+        if cell_w > 0 {
+            self.zero_rect(cell.0, cell.1, cell_w, cell_h);
+            let stride = self.budget.atlas_width as usize;
+            let width = staged.width as usize;
+            for row in 0..staged.height as usize {
+                let dst = (cell.1 as usize + GLYPH_MARGIN as usize + row) * stride
+                    + cell.0 as usize
+                    + GLYPH_MARGIN as usize;
+                if let (Some(src), Some(out)) = (
+                    staged.gray.get(row * width..row * width + width),
+                    self.coverage.get_mut(dst..dst + width),
+                ) {
+                    out.copy_from_slice(src);
+                }
+            }
+            self.touch((cell.0, cell.1, cell_w, cell_h));
+        }
+        let slot = Slot {
+            face,
+            index,
+            glyph,
+            advance: staged.advance,
+            bearing_x: staged.bearing_x,
+            bearing_top: staged.bearing_top,
+            width: staged.width,
+            height: staged.height,
+            x: cell.0,
+            y: cell.1,
+            cell_w,
+            cell_h,
+            last_used: self.tick,
+        };
+        let id = match self.free_slots.pop() {
+            Some(id) => {
+                self.slots[id] = Some(slot);
+                id
+            }
+            None => {
+                self.slots.push(Some(slot));
+                self.slots.len() - 1
+            }
+        };
+        self.cache.insert((face, index), id);
+        Ok(id)
+    }
+
+    /// Faces holding `ch`, preferred face first, then load order.
+    fn candidates(&self, ch: char, preferred: Option<u32>) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        if let Some(face) = preferred
+            && (face as usize) < self.faces.len()
+        {
+            let index = self.faces[face as usize].char_index(ch);
+            if index != 0 {
+                out.push((face, index));
+            }
+        }
+        for face in 0..self.faces.len() as u32 {
+            if Some(face) == preferred {
+                continue;
+            }
+            let index = self.faces[face as usize].char_index(ch);
+            if index != 0 {
+                out.push((face, index));
+            }
+        }
+        out
+    }
+
+    fn first_face(&self, ch: char) -> Option<u32> {
+        self.faces
+            .iter()
+            .position(|face| face.char_index(ch) != 0)
+            .map(|i| i as u32)
+    }
+
+    /// First candidate whose rasterization succeeds, with its slot.
+    fn resolve_and_ensure(
+        &mut self,
+        ch: char,
+        preferred: Option<u32>,
+    ) -> Option<(usize, u32, u32)> {
+        for (face, index) in self.candidates(ch, preferred) {
+            if let Ok(slot) = self.ensure(face, index, ch) {
+                return Some((slot, face, index));
+            }
+        }
+        None
+    }
+
+    fn kern(&mut self, face: u32, left: u32, right: u32) -> DrawResult<f32> {
+        let key = (face, left, right);
+        if let Some(&value) = self.kern_cache.get(&key) {
+            return Ok(value);
+        }
+        let value = self.faces[face as usize]
+            .kern(left, right)
+            .ok_or(Error::InvalidFont)?;
+        if self.kern_cache.len() >= MAX_KERN_ENTRIES {
+            self.kern_cache.clear();
+        }
+        self.kern_cache.insert(key, value);
+        Ok(value)
+    }
+
+    fn shape_impl(&mut self, text: &str, origin: Point) -> DrawResult<Size> {
+        self.tick = self.tick.saturating_add(1);
+        self.scratch.clear();
+        if !text.is_empty() && !(origin.x.is_finite() && origin.y.is_finite()) {
+            return Err(Error::InvalidGeometry);
+        }
+        // Split lines on '\n', folding a preceding '\r' into the
+        // ending. A lone '\r' stays an ordinary character.
+        self.line_ranges.clear();
+        let mut start = 0usize;
+        for (i, ch) in text.char_indices() {
+            if ch == '\n' {
+                let end = if i > start && text.as_bytes()[i - 1] == b'\r' {
+                    i - 1
+                } else {
+                    i
+                };
+                self.line_ranges.push((start, end));
+                start = i + 1;
+            }
+        }
+        self.line_ranges.push((start, text.len()));
+        let mut widest = 0f32;
+        for line_no in 0..self.line_ranges.len() {
+            let (lo, hi) = self.line_ranges[line_no];
+            let width = self.shape_line(&text[lo..hi], lo, origin, line_no as f32)?;
+            widest = widest.max(width);
+        }
+        let height = self.line_height * self.line_ranges.len() as f32;
+        let size = Size {
+            width: widest,
+            height,
+        };
+        if size.width.is_finite() && size.height.is_finite() {
+            Ok(size)
+        } else {
+            Err(Error::CapacityOverflow)
+        }
+    }
+
+    fn shape_line(
+        &mut self,
+        line: &str,
+        base_byte: usize,
+        origin: Point,
+        line_no: f32,
+    ) -> DrawResult<f32> {
+        self.chars.clear();
+        self.byte_starts.clear();
+        for (byte, ch) in line.char_indices() {
+            self.chars.push(ch);
+            self.byte_starts.push(base_byte + byte);
+        }
+        let n = self.chars.len();
+        self.clusters.clear();
+        self.cluster_of.clear();
+        self.cluster_of.resize(n, 0);
+        // Cluster byte ranges ascend with the char byte starts, so
+        // one pointer walk maps both ends.
+        let mut cursor = 0usize;
+        for range in graphemes(line) {
+            while cursor < n && self.byte_starts[cursor] < base_byte + range.start {
+                cursor += 1;
+            }
+            let lo = cursor;
+            while cursor < n && self.byte_starts[cursor] < base_byte + range.end {
+                cursor += 1;
+            }
+            let id = self.clusters.len();
+            self.clusters.push((lo, cursor));
+            for slot in &mut self.cluster_of[lo..cursor] {
+                *slot = id;
+            }
+        }
+        self.forms.clear();
+        self.forms.resize(n, 0);
+        compute_arabic_forms(&self.chars, &mut self.forms);
+        self.items.clear();
+        self.generate_items()?;
+        bidi_visual_into(&self.chars, &mut self.bidi_levels, &mut self.bidi_visual);
+        self.seen.clear();
+        self.seen.resize(self.clusters.len(), false);
+        self.visual_clusters.clear();
+        for idx in 0..self.bidi_visual.len() {
+            let ci = self.bidi_visual[idx];
+            let cid = self.cluster_of[ci];
+            if !self.seen[cid] {
+                self.seen[cid] = true;
+                self.visual_clusters.push(cid);
+            }
+        }
+        self.placed.clear();
+        self.placed.resize(self.items.len(), false);
+        let mut pen = 0f32;
+        let mut prev_nonmark: Option<(u32, u32, u32)> = None;
+        let mut anchor = 0f32;
+        for idx in 0..self.visual_clusters.len() {
+            let cid = self.visual_clusters[idx];
+            let (clo, chi) = self.clusters[cid];
+            for item_idx in 0..self.items.len() {
+                if self.placed[item_idx] {
+                    continue;
+                }
+                let item = self.items[item_idx];
+                if item.last < clo || item.first >= chi {
+                    continue;
+                }
+                self.placed[item_idx] = true;
+                if !item.mark {
+                    if let Some((pseq, pface, pindex)) = prev_nonmark
+                        && pface == item.face
+                    {
+                        let pair = if item.seq == pseq + 1 {
+                            Some((pindex, item.index))
+                        } else if pseq == item.seq + 1 {
+                            Some((item.index, pindex))
+                        } else {
+                            None
+                        };
+                        if let Some((l, r)) = pair {
+                            pen += self.kern(item.face, l, r)?;
+                        }
+                    }
+                    anchor = pen;
+                    pen += item.advance;
+                    prev_nonmark = Some((item.seq, item.face, item.index));
+                }
+                let Some(slot) = self.slots[item.slot].as_ref() else {
+                    return Err(Error::InvalidFont);
+                };
+                let uv = self.slot_uv(slot);
+                let dst = Rect::new(
+                    origin.x + anchor + item.bearing_x as f32 - GLYPH_MARGIN as f32,
+                    origin.y + line_no * self.line_height + self.ascent
+                        - item.bearing_top as f32
+                        - GLYPH_MARGIN as f32,
+                    item.cell_w as f32,
+                    item.cell_h as f32,
+                );
+                if !dst.origin.x.is_finite() || !dst.origin.y.is_finite() {
+                    return Err(Error::CapacityOverflow);
+                }
+                self.scratch.push(ShapedGlyph {
+                    ch: item.src,
+                    glyph: item.glyph,
+                    face: item.face,
+                    cluster: self.item_cluster(item_idx),
+                    advance: if item.mark { 0. } else { item.advance },
+                    dst,
+                    uv,
+                });
+            }
+        }
+        if !pen.is_finite() {
+            return Err(Error::CapacityOverflow);
+        }
+        Ok(pen.max(0.))
+    }
+
+    fn item_cluster(&self, item_idx: usize) -> Range<usize> {
+        // Every glyph claims the union of the grapheme clusters its
+        // consumed chars touch, so a base and its marks share one
+        // range and a ligature spans the merged clusters.
+        let item = &self.items[item_idx];
+        let first_cid = self.cluster_of[item.first];
+        let last_cid = self.cluster_of[item.last];
+        let (lo, _) = self.clusters[first_cid];
+        let (_, hi) = self.clusters[last_cid];
+        if lo >= hi {
+            let at = self.byte_starts[item.first];
+            return at..at;
+        }
+        self.byte_starts[lo]..self.char_byte_end(hi - 1)
+    }
+
+    fn char_byte_end(&self, char_idx: usize) -> usize {
+        self.byte_starts[char_idx] + self.chars[char_idx].len_utf8()
+    }
+
+    fn generate_items(&mut self) -> DrawResult {
+        let n = self.chars.len();
+        let mut seq = 0u32;
+        let mut i = 0usize;
+        while i < n {
+            let ch = self.chars[i];
+            if is_zero_width(ch) {
+                i += 1;
+                continue;
+            }
+            let cid = self.cluster_of[i];
+            let (clo, chi) = self.clusters[cid];
+            // Emoji and flag sequences draw their first character
+            // and claim the whole cluster.
+            if i == clo && is_sequence_cluster(&self.chars[clo..chi]) {
+                self.push_resolved(ch, i, i, &mut seq)?;
+                i = chi;
+                continue;
+            }
+            if is_extend(ch) && i > clo {
+                // Combining mark: attach at the base pen, or drop
+                // when no face holds it. Marks are never drawn
+                // through the fallback character.
+                if let Some((slot_id, face, index)) = self.resolve_and_ensure(ch, None) {
+                    self.push_item(slot_id, face, index, ch, i, i, true, seq);
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(end) = self.latin_ligature(i, &mut seq) {
+                i = end;
+                continue;
+            }
+            if let Some(end) = self.arabic_item(i, &mut seq)? {
+                i = end;
+                continue;
+            }
+            if ch == '\t' {
+                self.push_resolved(' ', i, i, &mut seq)?;
+                if let Some(item) = self.items.last_mut() {
+                    item.src = '\t';
+                }
+                i += 1;
+                continue;
+            }
+            if ch.is_control() {
+                i += 1;
+                continue;
+            }
+            self.push_resolved(ch, i, i, &mut seq)?;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn push_item(
+        &mut self,
+        slot_id: usize,
+        face: u32,
+        index: u32,
+        src: char,
+        first: usize,
+        last: usize,
+        mark: bool,
+        seq: u32,
+    ) {
+        let slot = self.slots[slot_id].as_ref().expect("resolved slot");
+        self.items.push(Item {
+            slot: slot_id,
+            face,
+            index,
+            glyph: slot.glyph,
+            src,
+            advance: slot.advance,
+            bearing_x: slot.bearing_x,
+            bearing_top: slot.bearing_top,
+            cell_w: slot.cell_w,
+            cell_h: slot.cell_h,
+            mark,
+            seq,
+            first,
+            last,
+        });
+    }
+
+    /// Resolve `ch` through the chain (then the fallback character)
+    /// and push one base item covering chars `first..=last`.
+    fn push_resolved(&mut self, ch: char, first: usize, last: usize, seq: &mut u32) -> DrawResult {
+        let resolved = self
+            .resolve_and_ensure(ch, None)
+            .or_else(|| match self.fallback {
+                Some(fb) if fb != ch => self.resolve_and_ensure(fb, None),
+                _ => None,
+            });
+        let Some((slot_id, face, index)) = resolved else {
+            return Err(Error::InvalidFont);
+        };
+        self.push_item(slot_id, face, index, ch, first, last, false, *seq);
+        *seq += 1;
+        if let Some(item) = self.items.last_mut() {
+            item.src = ch;
+        }
+        Ok(())
+    }
+
+    fn latin_ligature(&mut self, i: usize, seq: &mut u32) -> Option<usize> {
+        const LIGATURES: &[(&[char], char)] = &[
+            (&['f', 'f', 'i'], '\u{FB03}'),
+            (&['f', 'f', 'l'], '\u{FB04}'),
+            (&['f', 'f'], '\u{FB00}'),
+            (&['f', 'i'], '\u{FB01}'),
+            (&['f', 'l'], '\u{FB02}'),
+            (&['s', 't'], '\u{FB06}'),
+        ];
+        let first = self.chars[i];
+        if first != 'f' && first != 's' {
+            return None;
+        }
+        for &(text, lig) in LIGATURES {
+            if self.chars.get(i..i + text.len()) != Some(text) {
+                continue;
+            }
+            let preferred = self.first_face(first);
+            let Some((slot_id, face, index)) = self.resolve_and_ensure(lig, preferred) else {
+                continue;
+            };
+            self.push_item(
+                slot_id,
+                face,
+                index,
+                first,
+                i,
+                i + text.len() - 1,
+                false,
+                *seq,
+            );
+            *seq += 1;
+            return Some(i + text.len());
+        }
+        None
+    }
+
+    fn arabic_item(&mut self, i: usize, seq: &mut u32) -> DrawResult<Option<usize>> {
+        let ch = self.chars[i];
+        let Ok(idx) = ARABIC_PF.binary_search_by_key(&ch, |&(base, _)| base) else {
+            return Ok(None);
+        };
+        let forms = ARABIC_PF[idx].1;
+        // Lam-alef: mandatory ligature over the next letter.
+        if ch == '\u{0644}'
+            && let Some((alef_idx, lig)) = lam_alef(&self.chars, i)
+        {
+            let preferred = self.first_face(ch);
+            if let Some((slot_id, face, index)) = self.resolve_and_ensure(lig, preferred) {
+                self.push_item(slot_id, face, index, ch, i, alef_idx, false, *seq);
+                *seq += 1;
+                // Marks between lam and alef attach to the
+                // ligature like marks after it would.
+                for m in (i + 1)..alef_idx {
+                    let mc = self.chars[m];
+                    if is_extend(mc) && !is_zero_width(mc) {
+                        if let Some((mid, mface, mindex)) = self.resolve_and_ensure(mc, None) {
+                            self.push_item(mid, mface, mindex, mc, m, m, true, *seq);
+                        }
+                    }
+                }
+                return Ok(Some(alef_idx + 1));
+            }
+        }
+        let form = self.forms[i] as usize;
+        let pf = forms[form.min(3)];
+        let preferred = self.first_face(ch);
+        let resolved = if pf != '\0' {
+            self.resolve_and_ensure(pf, preferred)
+                .or_else(|| self.resolve_and_ensure(ch, preferred))
+        } else {
+            self.resolve_and_ensure(ch, preferred)
+        };
+        match resolved {
+            Some((slot_id, face, index)) => {
+                self.push_item(slot_id, face, index, ch, i, i, false, *seq);
+                *seq += 1;
+                Ok(Some(i + 1))
+            }
+            None => {
+                self.push_resolved(ch, i, i, seq)?;
+                Ok(Some(i + 1))
+            }
+        }
+    }
+}
+
+impl crate::TextureCanvas<'_> {
+    /// Draw shaped glyphs from a [`DynamicFont`] with the current
+    /// transform and clip. The returned size is in local pixels. A
+    /// failed draw preserves prior geometry. Glyphs rasterize on
+    /// demand; call `Renderer::update_dynamic_font_texture`
+    /// afterwards when the atlas page changed.
+    pub fn draw_dynamic_text(
+        &mut self,
+        font: &mut DynamicFont,
+        texture: Texture,
+        text: &str,
+        origin: Point,
+        tint: Color,
+    ) -> DrawResult<Size> {
+        let size = font.shape_impl(text, origin)?;
+        if !(origin.x + size.width).is_finite() || !(origin.y + size.height).is_finite() {
+            return Err(Error::CapacityOverflow);
+        }
+        let visible = font.scratch.iter().filter(|g| g.uv != [0.; 4]).count();
+        self.batch.reserve_glyphs(visible)?;
+        let start = self.batch.vertices().len() / 3;
+        let mut drawn = Ok(());
+        for glyph in font.scratch.iter() {
+            if glyph.uv == [0.; 4] {
+                continue;
+            }
+            drawn = self.draw_image_region(texture, glyph.dst, glyph.uv, tint);
+            if drawn.is_err() {
+                break;
+            }
+        }
+        if drawn.is_err() {
+            self.batch.truncate_triangles(start);
+        }
+        drawn.map(|()| size)
+    }
+}
+
+fn is_zero_width(ch: char) -> bool {
+    matches!(ch as u32, 0x200C | 0x200D | 0x200E | 0x200F | 0xFEFF)
+        || (0x2060..=0x2064).contains(&(ch as u32))
+        || (0x2066..=0x2069).contains(&(ch as u32))
+        || (0xE0020..=0xE007F).contains(&(ch as u32))
+}
+
+fn is_sequence_cluster(chars: &[char]) -> bool {
+    if chars.len() < 2 {
+        return false;
+    }
+    let regional = (0x1F1E6..=0x1F1FF).contains(&(chars[0] as u32));
+    if regional {
+        return true;
+    }
+    let zwj = chars.contains(&'\u{200D}');
+    let keycap = chars.contains(&'\u{20E3}');
+    let modifier = chars
+        .iter()
+        .any(|&c| (0x1F3FB..=0x1F3FF).contains(&(c as u32)));
+    (zwj || keycap || modifier) && is_pictographic(chars[0])
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Joining {
+    Dual,
+    Right,
+    Non,
+    Causing,
+    Transparent,
+    None,
+}
+
+fn arabic_joining(ch: char) -> Joining {
+    let cp = ch as u32;
+    if matches!(cp, 0x0640 | 0x200D) {
+        return Joining::Causing;
+    }
+    if (0x064B..=0x065F).contains(&cp)
+        || cp == 0x0670
+        || (0x06D6..=0x06DC).contains(&cp)
+        || (0x06DF..=0x06E4).contains(&cp)
+        || (0x06E7..=0x06E8).contains(&cp)
+        || (0x06EA..=0x06ED).contains(&cp)
+        || (0x0610..=0x061A).contains(&cp)
+        || (0x08D3..=0x08E1).contains(&cp)
+    {
+        return Joining::Transparent;
+    }
+    if let Ok(idx) = ARABIC_PF.binary_search_by_key(&ch, |&(base, _)| base) {
+        let forms = ARABIC_PF[idx].1;
+        return if forms[1] != '\0' {
+            Joining::Dual
+        } else if forms[3] != '\0' {
+            Joining::Right
+        } else {
+            Joining::Non
+        };
+    }
+    if (0x0620..=0x064A).contains(&cp)
+        || (0x066E..=0x06FF).contains(&cp)
+        || (0x0750..=0x077F).contains(&cp)
+        || (0x08A0..=0x08FF).contains(&cp)
+    {
+        Joining::Non
+    } else {
+        Joining::None
+    }
+}
+
+fn joins_backward(from: Joining, to: Joining) -> bool {
+    matches!(from, Joining::Dual | Joining::Causing)
+        && matches!(to, Joining::Dual | Joining::Right | Joining::Causing)
+}
+
+fn scan_joining(chars: &[char], start: usize, step: isize) -> Option<Joining> {
+    let mut i = start as isize;
+    while i >= 0 && (i as usize) < chars.len() {
+        let joining = arabic_joining(chars[i as usize]);
+        if joining != Joining::Transparent {
+            return Some(joining);
+        }
+        i += step;
+    }
+    None
+}
+
+/// Presentation form index per char: 0 isolated, 1 initial, 2 medial,
+/// 3 final. Non-Arabic chars keep 0 and never read the entry.
+fn compute_arabic_forms(chars: &[char], out: &mut [u8]) {
+    for i in 0..chars.len() {
+        let own = arabic_joining(chars[i]);
+        if !matches!(own, Joining::Dual | Joining::Right | Joining::Non) {
+            continue;
+        }
+        let prev = if i > 0 {
+            scan_joining(chars, i - 1, -1)
+        } else {
+            None
+        };
+        let next = if i + 1 < chars.len() {
+            scan_joining(chars, i + 1, 1)
+        } else {
+            None
+        };
+        let to_prev = prev.is_some_and(|p| joins_backward(p, own));
+        let to_next = next.is_some_and(|nx| joins_backward(own, nx));
+        out[i] = match (to_prev, to_next) {
+            (true, true) => 2,
+            (false, true) => 1,
+            (true, false) => 3,
+            (false, false) => 0,
+        };
+    }
+}
+
+/// The ligature presentation character for lam plus the next
+/// non-transparent letter when that letter is an alef variant, and
+/// the alef char index. Final forms apply when the lam joins to a
+/// previous letter.
+fn lam_alef(chars: &[char], i: usize) -> Option<(usize, char)> {
+    let mut j = i + 1;
+    while j < chars.len() && arabic_joining(chars[j]) == Joining::Transparent {
+        j += 1;
+    }
+    if j >= chars.len() {
+        return None;
+    }
+    let (isolated, final_form) = match chars[j] {
+        '\u{0622}' => ('\u{FEF5}', '\u{FEF6}'),
+        '\u{0623}' => ('\u{FEF7}', '\u{FEF8}'),
+        '\u{0625}' => ('\u{FEF9}', '\u{FEFA}'),
+        '\u{0627}' => ('\u{FEFB}', '\u{FEFC}'),
+        _ => return None,
+    };
+    let prev = if i > 0 {
+        scan_joining(chars, i - 1, -1)
+    } else {
+        None
+    };
+    let joins_prev = prev.is_some_and(|p| joins_backward(p, Joining::Dual));
+    Some((j, if joins_prev { final_form } else { isolated }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TexturedBatch;
+    use std::path::PathBuf;
+
+    const ARABIC_FACE: &str = "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf";
+    const HEBREW_FACE: &str = "/usr/share/fonts/noto/NotoSansHebrew-Regular.ttf";
+    const COLOR_FACE: &str = "/usr/share/fonts/noto/NotoColorEmoji.ttf";
+
+    fn dejavu() -> Option<PathBuf> {
+        super::super::system_font()
+    }
+
+    fn default_font() -> Option<DynamicFont> {
+        let path = dejavu()?;
+        DynamicFont::load(&path, 20, Some('?')).ok()
+    }
+
+    fn shaped(font: &mut DynamicFont, text: &str) -> Vec<ShapedGlyph> {
+        let mut out = Vec::new();
+        font.shape_into(&mut out, text, Point { x: 0., y: 0. })
+            .expect("shape should succeed");
+        out
+    }
+
+    fn glyphs(shaped: &[ShapedGlyph]) -> Vec<char> {
+        shaped.iter().map(|g| g.glyph).collect()
+    }
+
+    #[test]
+    fn portuguese_ligatures_and_combining_marks_shape() {
+        let Some(mut font) = default_font() else {
+            return;
+        };
+        // The fi ligature is one glyph claiming both letters.
+        let text = "Olá fi";
+        let out = shaped(&mut font, text);
+        let lig = out
+            .iter()
+            .find(|g| g.glyph == '\u{FB01}')
+            .expect("fi ligature glyph");
+        assert_eq!(lig.ch, 'f');
+        let fi_byte = text.rfind("fi").unwrap();
+        assert_eq!(lig.cluster, fi_byte..fi_byte + 2);
+        // A combining acute attaches to its base with zero advance
+        // instead of advancing like a letter.
+        let out = shaped(&mut font, "e\u{301}x");
+        assert_eq!(out.len(), 3);
+        let (base, mark, after) = (&out[0], &out[1], &out[2]);
+        assert_eq!((base.glyph, mark.glyph, after.glyph), ('e', '\u{301}', 'x'));
+        assert_eq!(mark.advance, 0.);
+        assert_eq!(mark.cluster, 0..3);
+        assert_eq!(base.cluster, 0..3);
+        assert!(
+            mark.dst.origin.x < base.dst.origin.x + base.advance,
+            "mark anchored past its base: {mark:?}"
+        );
+        // The mark contributes no pen advance: widths with and
+        // without it are identical, kerning included.
+        assert_eq!(mark.advance, 0.);
+        assert_eq!(
+            font.measure("e\u{301}x").unwrap(),
+            font.measure("ex").unwrap()
+        );
+        let _ = after;
+        // Kerning narrows at least one classic pair below the sum
+        // of advances, as with the fixed font.
+        shaped(&mut font, "AV To");
+        let pairs = ["AV", "VA", "To", "Ta", "Te", "Yo", "Ay", "WA", "L.", "f."];
+        let kerned = pairs.iter().any(|pair| {
+            let mut chars = pair.chars();
+            let sum = font.glyph_info(chars.next().unwrap()).unwrap().advance
+                + font.glyph_info(chars.next().unwrap()).unwrap().advance;
+            font.measure(pair)
+                .map(|s| s.width < sum - 0.01)
+                .unwrap_or(false)
+        });
+        assert!(kerned, "no kerning found in candidate pairs");
+    }
+
+    #[test]
+    fn arabic_letters_take_joining_forms() {
+        let Some(mut font) = default_font() else {
+            return;
+        };
+        // السلام: alef isolated, lam initial, seen medial, then
+        // the lam-alef ligature in final form, meem isolated. The
+        // paragraph is RTL, so shaped output reverses that order,
+        // matching the fribidi visual string for the same input.
+        let out = shaped(&mut font, "\u{627}\u{644}\u{633}\u{644}\u{627}\u{645}");
+        assert_eq!(
+            glyphs(&out),
+            vec!['\u{FEE1}', '\u{FEFC}', '\u{FEB4}', '\u{FEDF}', '\u{FE8D}']
+        );
+        // Lam-alef is one mandatory ligature glyph.
+        let out = shaped(&mut font, "\u{0644}\u{0627}");
+        assert_eq!(glyphs(&out), vec!['\u{FEFB}']);
+        assert_eq!(out[0].cluster, 0..4);
+        // After a joining letter the ligature takes its final form
+        // and the beh its initial form.
+        let out = shaped(&mut font, "\u{628}\u{644}\u{0627}");
+        assert_eq!(glyphs(&out), vec!['\u{FEFC}', '\u{FE91}']);
+        // Fatha is a combining mark with zero advance.
+        let out = shaped(&mut font, "\u{628}\u{64B}");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1].glyph, '\u{64B}');
+        assert_eq!(out[1].advance, 0.);
+        assert_eq!(out[0].cluster, out[1].cluster);
+    }
+
+    #[test]
+    fn hebrew_and_mixed_text_uses_visual_order() {
+        let Some(mut font) = default_font() else {
+            return;
+        };
+        let out = shaped(&mut font, "abc אבג def");
+        assert_eq!(
+            out.iter().map(|g| g.glyph).collect::<String>(),
+            "abc גבא def"
+        );
+        let out = shaped(&mut font, "\u{5E9}\u{5DC}\u{5D5}\u{5DD}");
+        assert_eq!(
+            glyphs(&out),
+            vec!['\u{5DD}', '\u{5D5}', '\u{5DC}', '\u{5E9}']
+        );
+        // Numbers keep their internal order inside RTL runs.
+        let text = "אבג 123 דה";
+        let out = shaped(&mut font, text);
+        assert_eq!(
+            out.iter().map(|g| g.glyph).collect::<String>(),
+            "הד 123 גבא"
+        );
+    }
+
+    #[test]
+    fn emoji_sequences_consume_one_cluster() {
+        let Some(mut font) = default_font() else {
+            return;
+        };
+        // Sun plus variation selector: one advancing glyph whose
+        // cluster covers both scalars.
+        let out = shaped(&mut font, "\u{2600}\u{FE0F}x");
+        assert_eq!(out.iter().filter(|g| g.advance > 0.).count(), 2);
+        let sun = out
+            .iter()
+            .find(|g| g.glyph == '\u{2600}')
+            .expect("sun glyph");
+        assert_eq!(sun.cluster, 0..6);
+        // A ZWJ family sequence is one advancing glyph between the
+        // surrounding letters, whatever face supplies it.
+        let family = "👨\u{200D}👩\u{200D}👧";
+        let text = format!("a{family}b");
+        let out = shaped(&mut font, &text);
+        assert_eq!(out.iter().filter(|g| g.advance > 0.).count(), 3);
+        let middle = out
+            .iter()
+            .find(|g| g.advance > 0. && g.glyph != 'a' && g.glyph != 'b')
+            .expect("family glyph");
+        assert_eq!(middle.cluster, 1..1 + family.len());
+        for text in ["👍🏽x", "\u{1F1E7}\u{1F1F7}x", "1\u{20E3}x"] {
+            let out = shaped(&mut font, text);
+            assert_eq!(
+                out.iter().filter(|g| g.advance > 0.).count(),
+                2,
+                "{text:?}: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_counts_hits_and_misses_and_repeats_bit_exact() {
+        let Some(mut font) = default_font() else {
+            return;
+        };
+        shaped(&mut font, "banana");
+        let stats = font.stats();
+        assert_eq!(stats.misses, 3, "b, a and n rasterize once: {stats:?}");
+        assert_eq!(stats.hits, 3);
+        assert_eq!(stats.glyphs, 3);
+        let first = shaped(&mut font, "banana");
+        let stats = font.stats();
+        assert_eq!(stats.misses, 3);
+        assert_eq!(stats.hits, 9);
+        for _ in 0..32 {
+            assert_eq!(shaped(&mut font, "banana"), first);
+        }
+        // A fresh font with the same inputs packs the same page:
+        // insertion order is first-use order, so UVs match bit for
+        // bit across loads.
+        let Some(mut other) = default_font() else {
+            return;
+        };
+        assert_eq!(shaped(&mut other, "banana"), first);
+        let mixed = "Olá fi لا אבג ☀";
+        let a = shaped(&mut font, mixed);
+        let b = shaped(&mut other, mixed);
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!(x.dst.origin.x.to_bits(), y.dst.origin.x.to_bits());
+            assert_eq!(x.dst.origin.y.to_bits(), y.dst.origin.y.to_bits());
+            assert_eq!(x.uv.map(f32::to_bits), y.uv.map(f32::to_bits));
+            assert_eq!((x.ch, x.glyph, x.face), (y.ch, y.glyph, y.face));
+            assert_eq!(x.cluster, y.cluster);
+        }
+    }
+
+    #[test]
+    fn eviction_honors_budget_ttl_and_refresh() {
+        let Some(path) = dejavu() else { return };
+        let budget = FontBudget {
+            atlas_width: 256,
+            atlas_height: 256,
+            max_glyphs: 2,
+            max_idle: 1,
+        };
+        let mut font = DynamicFont::with_budget(&path, 16, Some('?'), budget).unwrap();
+        shaped(&mut font, "ab");
+        shaped(&mut font, "a");
+        shaped(&mut font, "c");
+        assert!(font.glyph_info('a').is_some(), "refreshed glyph survives");
+        assert!(font.glyph_info('b').is_none(), "idle glyph evicted first");
+        assert!(font.glyph_info('c').is_some());
+        let stats = font.stats();
+        assert_eq!(stats.glyphs, 2);
+        assert!(stats.evictions >= 1);
+        // Evicted glyphs rasterize again on demand.
+        shaped(&mut font, "ab");
+        assert!(font.glyph_info('b').is_some());
+        assert!(font.stats().glyphs <= 2);
+    }
+
+    #[test]
+    fn trim_idle_frees_only_expired_glyphs() {
+        let Some(path) = dejavu() else { return };
+        let budget = FontBudget {
+            atlas_width: 256,
+            atlas_height: 256,
+            max_glyphs: 8,
+            max_idle: 1,
+        };
+        let mut font = DynamicFont::with_budget(&path, 16, Some('?'), budget).unwrap();
+        shaped(&mut font, "ab");
+        shaped(&mut font, "c");
+        shaped(&mut font, "c");
+        assert_eq!(font.trim_idle(), 2);
+        assert!(font.glyph_info('c').is_some());
+        assert!(font.glyph_info('a').is_none());
+        assert_eq!(font.trim_idle(), 0);
+    }
+
+    #[test]
+    fn undersized_page_fails_the_glyph_not_the_font() {
+        let Some(path) = dejavu() else { return };
+        let budget = FontBudget {
+            atlas_width: 8,
+            atlas_height: 8,
+            max_glyphs: 4,
+            max_idle: 0,
+        };
+        let mut font = DynamicFont::with_budget(&path, 32, Some('?'), budget).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(
+            font.shape_into(&mut out, "W", Point { x: 0., y: 0. }),
+            Err(Error::InvalidFont)
+        );
+        assert!(out.is_empty());
+        // A space needs no texels and still shapes.
+        let size = font.measure(" ").unwrap();
+        assert!(size.width > 0.);
+    }
+
+    #[test]
+    fn fallback_chain_supplies_missing_scripts() {
+        let Some(path) = dejavu() else { return };
+        let hebrew = PathBuf::from(HEBREW_FACE);
+        if hebrew.is_file() {
+            let mut font = DynamicFont::load(&hebrew, 20, Some('?')).unwrap();
+            assert_eq!(font.add_fallback(&path).unwrap(), 1);
+            // Paragraph direction comes from the Hebrew letter, so
+            // the Latin letter lands at the visual left edge.
+            let out = shaped(&mut font, "\u{5D0}a");
+            assert_eq!(out.len(), 2);
+            assert_eq!(out[0].glyph, 'a');
+            assert_eq!(out[0].face, 1);
+            assert_eq!(out[1].glyph, '\u{5D0}');
+            assert_eq!(out[1].face, 0);
+        }
+        // A character no face holds draws the fallback character.
+        let Some(mut font) = default_font() else {
+            return;
+        };
+        let out = shaped(&mut font, "\u{10FFFF}");
+        assert_eq!(glyphs(&out), vec!['?']);
+        // Without a fallback the same text fails and shapes nothing.
+        let strict = DynamicFont::load(&path, 20, None).unwrap();
+        let mut strict = strict;
+        let mut out = Vec::new();
+        assert_eq!(
+            strict.shape_into(&mut out, "a\u{10FFFF}", Point { x: 0., y: 0. }),
+            Err(Error::InvalidFont)
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn color_font_glyphs_fail_over_to_the_next_face() {
+        let color = PathBuf::from(COLOR_FACE);
+        let Some(path) = dejavu() else { return };
+        if !color.is_file() {
+            return;
+        }
+        let Ok(mut font) = DynamicFont::load(&color, 20, Some('?')) else {
+            return;
+        };
+        if font.add_fallback(&path).is_err() {
+            return;
+        }
+        let out = shaped(&mut font, "\u{2600}");
+        assert_eq!(glyphs(&out), vec!['\u{2600}']);
+        assert_eq!(out[0].face, 1, "monochrome face supplies the sun: {out:?}");
+    }
+
+    #[test]
+    fn allocator_keeps_cells_disjoint_under_churn() {
+        let Some(path) = dejavu() else { return };
+        let budget = FontBudget {
+            atlas_width: 128,
+            atlas_height: 128,
+            max_glyphs: 6,
+            max_idle: 2,
+        };
+        let mut font = DynamicFont::with_budget(&path, 16, Some('?'), budget).unwrap();
+        let texts = [
+            "abcdef", "ghij", "klmnop", "qrstuv", "wxyzAB", "CDEFGH", "ijklmn",
+        ];
+        for round in 0..24 {
+            shaped(&mut font, texts[round % texts.len()]);
+            let mut rects: Vec<(u32, u32, u32, u32)> = Vec::new();
+            for slot in font.slots.iter().flatten() {
+                if slot.cell_w == 0 {
+                    continue;
+                }
+                assert!(slot.x + slot.cell_w <= 128 && slot.y + slot.cell_h <= 128);
+                rects.push((slot.x, slot.y, slot.cell_w, slot.cell_h));
+            }
+            let disjoint = |a: &(u32, u32, u32, u32), b: &(u32, u32, u32, u32)| {
+                a.0 + a.2 <= b.0 || b.0 + b.2 <= a.0 || a.1 + a.3 <= b.1 || b.1 + b.3 <= a.1
+            };
+            for pair in rects.windows(2) {
+                assert!(disjoint(&pair[0], &pair[1]), "cells overlap: {pair:?}");
+            }
+            for pair in rects.iter().enumerate() {
+                for other in &rects[pair.0 + 1..] {
+                    assert!(disjoint(pair.1, other), "cells overlap: {pair:?} {other:?}");
+                }
+            }
+            for free in &font.free_rects {
+                assert!(free.2 > 0 && free.3 > 0);
+                assert!(free.0 + free.2 <= 128 && free.1 + free.3 <= 128);
+                for cell in &rects {
+                    assert!(disjoint(free, cell), "free rect overlaps a live cell");
+                }
+            }
+            assert!(font.stats().evictions > 0 || round < 2);
+        }
+    }
+
+    #[test]
+    fn draw_matches_measure_and_failures_keep_the_batch() -> DrawResult {
+        let Some(mut font) = default_font() else {
+            return Ok(());
+        };
+        let texture = crate::Texture::new(1, 0, 0);
+        let text = "Olá fi لا";
+        let mut probe = Vec::new();
+        font.shape_into(&mut probe, text, Point { x: 3., y: 4. })?;
+        let visible = probe.iter().filter(|g| g.uv != [0.; 4]).count();
+        let mut batch = TexturedBatch::default();
+        let size = font.draw(&mut batch, texture, text, 3., 4., [255; 4])?;
+        assert_eq!(size, font.measure(text)?);
+        assert_eq!(batch.vertices().len(), visible * 6);
+        // Drawing through a clipped, translated canvas keeps the
+        // local size and respects the clip in destination pixels.
+        let mut clipped_batch = TexturedBatch::default();
+        let clip = crate::Rect::new(3., 0., 30., 100.);
+        let clipped_size = clipped_batch.canvas().clipped(clip).draw_dynamic_text(
+            &mut font,
+            texture,
+            text,
+            Point { x: 3., y: 4. },
+            [255; 4],
+        )?;
+        assert_eq!(clipped_size, size);
+        assert!(!clipped_batch.vertices().is_empty());
+        assert!(clipped_batch.vertices().iter().all(|v| v.position[0] >= 3.));
+        // A strict font failing mid-text leaves prior geometry.
+        let Some(path) = dejavu() else { return Ok(()) };
+        let mut strict = DynamicFont::load(&path, 20, None)?;
+        let mut batch = TexturedBatch::default();
+        batch.draw_image(texture, crate::Rect::new(0., 0., 1., 1.), [255; 4])?;
+        let before = batch.vertices().len();
+        assert_eq!(
+            strict.draw(&mut batch, texture, "a\u{10FFFF}", 0., 0., [255; 4]),
+            Err(Error::InvalidFont)
+        );
+        assert_eq!(batch.vertices().len(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_inputs_are_rejected_without_touching_the_batch() {
+        let Some(path) = dejavu() else { return };
+        let budget = FontBudget::default();
+        assert_eq!(
+            DynamicFont::load(&path, 0, Some('?')).map(|_| ()),
+            Err(Error::InvalidFont)
+        );
+        assert_eq!(
+            DynamicFont::load(&path, 257, Some('?')).map(|_| ()),
+            Err(Error::InvalidFont)
+        );
+        let bad = FontBudget {
+            atlas_width: 0,
+            ..budget
+        };
+        assert_eq!(
+            DynamicFont::with_budget(&path, 20, Some('?'), bad).map(|_| ()),
+            Err(Error::InvalidFont)
+        );
+        let bad = FontBudget {
+            max_glyphs: 0,
+            ..budget
+        };
+        assert_eq!(
+            DynamicFont::with_budget(&path, 20, Some('?'), bad).map(|_| ()),
+            Err(Error::InvalidFont)
+        );
+        let Some(mut font) = default_font() else {
+            return;
+        };
+        let mut out = Vec::new();
+        assert_eq!(
+            font.shape_into(&mut out, "a", Point { x: f32::NAN, y: 0. }),
+            Err(Error::InvalidGeometry)
+        );
+        assert!(out.is_empty());
+        // The Arabic face path loads when present and stays usable
+        // for its own script through the chain in the other tests.
+        let arabic = PathBuf::from(ARABIC_FACE);
+        if arabic.is_file() {
+            let mut font = DynamicFont::load(&arabic, 20, Some('?')).unwrap();
+            let out = shaped(&mut font, "\u{627}\u{644}\u{633}\u{644}\u{627}\u{645}");
+            assert_eq!(out.len(), 5);
+            assert!(out.iter().all(|g| g.face == 0));
+        }
+    }
+}

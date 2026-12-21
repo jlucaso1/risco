@@ -1,6 +1,6 @@
 #[cfg(windows)]
 use super::try_vec_filled;
-use super::{DrawResult, Error, MAX_ATLAS_DIMENSION, SUBPIXEL_SCALE, reserve_exact};
+use super::{DrawResult, Error, GLYPH_MARGIN, MAX_ATLAS_DIMENSION, SUBPIXEL_SCALE, reserve_exact};
 use std::{
     ffi::CString,
     os::raw::{c_char, c_int, c_long, c_short, c_ulong, c_ushort, c_void},
@@ -181,7 +181,7 @@ unsafe extern "C" {
     fn FT_Done_Face(face: *mut FtFaceRec) -> c_int;
     fn FT_Set_Pixel_Sizes(face: *mut FtFaceRec, width: u32, height: u32) -> c_int;
     fn FT_Get_Char_Index(face: *mut FtFaceRec, charcode: c_ulong) -> u32;
-    fn FT_Load_Char(face: *mut FtFaceRec, charcode: c_ulong, load_flags: c_int) -> c_int;
+    fn FT_Load_Glyph(face: *mut FtFaceRec, glyph_index: u32, load_flags: c_int) -> c_int;
     fn FT_Get_Kerning(
         face: *mut FtFaceRec,
         left_glyph: u32,
@@ -301,14 +301,41 @@ impl Face {
         (status == 0).then_some(pair.x as f32 / SUBPIXEL_SCALE)
     }
 
+    pub(super) fn char_index(&self, ch: char) -> u32 {
+        // SAFETY: the face stays alive for the call.
+        unsafe { FT_Get_Char_Index(self.raw, ch as c_ulong) }
+    }
+
     pub(super) fn load_glyph(&self, ch: char, area_left: &mut usize) -> DrawResult<StagedGlyph> {
-        // SAFETY: the face stays alive for the whole call, and each load is
-        // finished before the slot is read again for the next character.
-        let index = unsafe { FT_Get_Char_Index(self.raw, ch as c_ulong) };
+        let index = self.char_index(ch);
         if index == 0 {
             return Err(Error::InvalidFont);
         }
-        let status = unsafe { FT_Load_Char(self.raw, ch as c_ulong, FT_LOAD_RENDER) };
+        self.load_glyph_index(
+            index,
+            ch,
+            area_left,
+            (MAX_ATLAS_DIMENSION, MAX_ATLAS_DIMENSION),
+        )
+    }
+
+    /// Rasterize one already resolved glyph index. `ch` only labels
+    /// the staged glyph. A cell over `max_cell` (margin included)
+    /// fails before its bitmap is copied, so a caller with a bounded
+    /// atlas page never stages a glyph that cannot fit it.
+    pub(super) fn load_glyph_index(
+        &self,
+        index: u32,
+        ch: char,
+        area_left: &mut usize,
+        max_cell: (u32, u32),
+    ) -> DrawResult<StagedGlyph> {
+        if index == 0 {
+            return Err(Error::InvalidFont);
+        }
+        // SAFETY: the face stays alive for the whole call, and each load is
+        // finished before the slot is read again for the next character.
+        let status = unsafe { FT_Load_Glyph(self.raw, index, FT_LOAD_RENDER) };
         if status != 0 {
             return Err(Error::InvalidFont);
         }
@@ -334,10 +361,14 @@ impl Face {
         let (width, height, gray) = if width == 0 && height == 0 {
             (0, 0, Vec::new())
         } else {
+            let cell_w = width.checked_add(2 * GLYPH_MARGIN);
+            let cell_h = height.checked_add(2 * GLYPH_MARGIN);
             if width == 0
                 || height == 0
                 || width > MAX_ATLAS_DIMENSION
                 || height > MAX_ATLAS_DIMENSION
+                || !cell_w.is_some_and(|cell| cell <= max_cell.0)
+                || !cell_h.is_some_and(|cell| cell <= max_cell.1)
                 || bitmap.pixel_mode != FT_PIXEL_MODE_GRAY
                 || bitmap.buffer.is_null()
                 || !(2..=256).contains(&bitmap.num_grays)

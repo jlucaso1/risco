@@ -420,6 +420,44 @@ Call `renderer.create_font_texture(&font)` once per renderer. The texture sample
 
 `measure` and `draw` use glyph advances and FreeType pair kerning. Text maps one Unicode scalar to one glyph, with no shaping. Missing characters use the fallback or return `Error::InvalidFont`. Use `TexturedBatch::canvas` and `TextureCanvas::draw_text` for clipped or transformed text, and `placements` for individual positions and UV coordinates. The font face stays on the thread that loaded it. The [vector text example](examples/vector-text.rs) centers each line in a panel and clips glyphs to the window.
 
+### Draw shaped text on demand
+
+`DynamicFont::load(path, pixel_size, fallback)` needs no charset. It rasterizes each glyph the first time shaped text uses it into one bounded atlas page, and evicts least recently used glyphs when the page fills or the glyph count reaches the budget ceiling. Glyphs idle longer than the budget TTL draw calls go first. `FontBudget` sets the page size (1 to 4096 texels a side, at most 4096 by 4096), the glyph ceiling (at most 65536) and the TTL. `font.stats()` reports hits, misses and evictions. A line whose working set alone exceeds the page fails with `Error::InvalidFont` and leaves the batch intact, because glyphs emitted by the call in flight are never evicted.
+
+```rust,no_run
+use risco::{DynamicFont, FontBudget, Texture, TexturedBatch};
+use std::path::Path;
+
+fn draw(dynamic: &mut DynamicFont, batch: &mut TexturedBatch, texture: Texture) -> risco::DrawResult {
+    let size = dynamic.measure("Olá, mundo!")?;
+    dynamic.draw(batch, texture, "Olá, mundo!", 8., 8., [220, 238, 255, 255])?;
+    let _ = size;
+    Ok(())
+}
+# fn main() -> risco::DrawResult {
+#     let mut dynamic = DynamicFont::with_budget(
+#         Path::new("/path/to/font.ttf"),
+#         32,
+#         Some('?'),
+#         FontBudget::default(),
+#     )?;
+#     let mut batch = TexturedBatch::default();
+#     let _ = draw;
+#     let _ = (&mut batch, &mut dynamic);
+#     Ok(())
+# }
+```
+
+Call `renderer.create_dynamic_font_texture(&font)` once per renderer, then `renderer.update_dynamic_font_texture(texture, &font)` after shaping, measuring or drawing text with new glyphs. The update copies only the dirtied atlas rectangle since that texture last synced, and the whole page when the font journal no longer covers the gap. Measuring and shaping rasterize too, so measure first and upload once for a frame. `TextureCanvas::draw_dynamic_text` draws with the current transform and clip, and `shape_into` writes `ShapedGlyph` values with their grapheme cluster byte range for cursor and selection mapping. Callers who only draw watch `font.stats()` for the hit ratio.
+
+`add_fallback(path)` appends a face to the resolution chain. Each character takes the first face that holds a glyph for it, so a primary face for Hebrew plus a Latin fallback serves mixed lines from one font object. Kerning stays inside one face. The fallback character itself resolves through the chain on first use.
+
+Shaping covers combining marks attached to their base at zero advance, FreeType pair kerning between adjacent glyphs, the Latin ligatures `ff`, `fi`, `fl`, `ffi`, `ffl` and `st` when a face holds the ligature glyph, Arabic joining forms with the lam-alef ligature, and bidirectional visual ordering for mixed left-to-right and right-to-left lines where numbers keep their internal order. Emoji sequences form one cluster and draw their first pictographic glyph through the chain. A face without the Arabic presentation form falls back to the base letter. Explicit bidi controls, bracket pairing, Indic conjuncts, GPOS mark positioning and colour emoji are outside this subset, and degrade to component glyphs in logical order rather than failing.
+
+The standalone `text-layout` feature carries `graphemes` with no font or FreeType dependency for cursor math in callers that draw with the bitmap font or their own rasterizer.
+
+The [dynamic text example](examples/dynamic-text.rs) draws Portuguese, Arabic, Hebrew and emoji lines through one dynamic font and uploads new glyphs as they appear.
+
 ## Drive the window yourself
 
 Use `with_window` to control when to process events and present a frame. The window and renderer live inside the callback. The layer count is a const generic. Pick the maximum at compile time and use `Layer::Empty` to leave slots unused. The composition borrows batches, so changing their order needs no vertex copies on the CPU.

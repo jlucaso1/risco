@@ -828,6 +828,114 @@ fn font_coverage_matches_the_rgba_reference() -> DrawResult {
 
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
+fn dynamic_font_texture_updates_only_new_glyphs() -> DrawResult {
+    use crate::{Camera, DynamicFont, Image, Layer, TexturedBatch};
+    let Some(path) = crate::vector_font::system_font() else {
+        return Ok(());
+    };
+    Connection::with_window(c"Dynamic font", [640, 260], |window| {
+        let mut gpu = Gpu::open(window)?;
+        let [w, h] = window.size();
+        let mut font = DynamicFont::load(&path, 32, Some('?'))?;
+        let texture = gpu.create_dynamic_font_texture(&font)?;
+        let ink_rows = |pixels: &[u8], y0: usize, y1: usize| -> bool {
+            let stride = w as usize * 4;
+            pixels.chunks_exact(4).enumerate().any(|(i, p)| {
+                let y = i * 4 / stride;
+                (y0..y1).contains(&y) && (p[0] > 16 || p[1] > 16 || p[2] > 16)
+            })
+        };
+        // First wave: Portuguese text rasterizes into the page and
+        // one partial upload carries it to the GPU.
+        let mut batch = TexturedBatch::default();
+        font.draw(&mut batch, texture, "Olá fi", 10., 10., [255; 4])?;
+        super::take_texture_upload_stats();
+        gpu.update_dynamic_font_texture(texture, &font)?;
+        let (uploads, uploaded) = super::take_texture_upload_stats();
+        assert_eq!(uploads, 1);
+        assert!(uploaded > 0, "partial upload copied nothing");
+        assert!(
+            uploaded < 1024 * 1024,
+            "first wave uploaded {uploaded} bytes, expected a partial rectangle"
+        );
+        eprintln!(
+            "DYN_FONT_GPU wave=pt uploads={uploads} bytes={uploaded} rect_page={}",
+            font.atlas_width() * font.atlas_height()
+        );
+        let pixels = render_frame(
+            &mut gpu,
+            window,
+            &comp(
+                [0, 0, 0, 255],
+                Camera::default(),
+                [Layer::TexturedFlat(&batch), Layer::Empty, Layer::Empty],
+            ),
+        )?;
+        assert!(ink_rows(&pixels, 0, 90), "first wave text has no ink");
+        // Second wave: new Arabic glyphs upload as a new partial
+        // rectangle while the Portuguese glyphs stay resident.
+        let mut batch = TexturedBatch::default();
+        font.draw(
+            &mut batch,
+            texture,
+            "\u{627}\u{644}\u{633}\u{644}\u{627}\u{645}",
+            10.,
+            110.,
+            [255; 4],
+        )?;
+        super::take_texture_upload_stats();
+        gpu.update_dynamic_font_texture(texture, &font)?;
+        let (uploads, uploaded) = super::take_texture_upload_stats();
+        assert_eq!(uploads, 1);
+        assert!(uploaded > 0 && uploaded < 1024 * 1024);
+        eprintln!("DYN_FONT_GPU wave=ar uploads={uploads} bytes={uploaded}");
+        let pixels = render_frame(
+            &mut gpu,
+            window,
+            &comp(
+                [0, 0, 0, 255],
+                Camera::default(),
+                [Layer::TexturedFlat(&batch), Layer::Empty, Layer::Empty],
+            ),
+        )?;
+        assert!(
+            ink_rows(&pixels, 90, h as usize),
+            "second wave text has no ink"
+        );
+        // A font with another page size cannot update this texture,
+        // and a regular image texture cannot pose as a font page.
+        let small = DynamicFont::with_budget(
+            &path,
+            32,
+            Some('?'),
+            crate::FontBudget {
+                atlas_width: 128,
+                atlas_height: 128,
+                max_glyphs: 16,
+                max_idle: 0,
+            },
+        )?;
+        assert_eq!(
+            gpu.update_dynamic_font_texture(texture, &small),
+            Err(crate::Error::InvalidFont)
+        );
+        let plain = Image::new(1, 1, &[255; 4])?;
+        let plain_texture = gpu.create_texture(&plain)?;
+        assert_eq!(
+            gpu.update_dynamic_font_texture(plain_texture, &font),
+            Err(crate::Error::InvalidTexture)
+        );
+        gpu.destroy_texture(plain_texture)?;
+        // An unchanged revision uploads nothing.
+        super::take_texture_upload_stats();
+        gpu.update_dynamic_font_texture(texture, &font)?;
+        assert_eq!(super::take_texture_upload_stats(), (0, 0));
+        gpu.destroy_texture(texture)
+    })
+}
+
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
 fn texture_churn_keeps_stale_handles_invalid() -> DrawResult {
     use crate::{Image, Texture};
     Connection::with_window(c"Texture churn", [320, 240], |window| {

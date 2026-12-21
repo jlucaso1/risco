@@ -569,12 +569,38 @@ impl<const N: usize> super::Gpu<'_, N> {
         &mut self,
         coverage: &crate::FontCoverage,
     ) -> DrawResult<Texture> {
+        self.create_coverage_texture(coverage.width(), coverage.height(), coverage.pixels(), 0)
+    }
+
+    /// Upload a dynamic atlas page. The slot records the font
+    /// revision it was created at, so later updates copy only the
+    /// dirtied rectangle (or the whole page after a journal gap).
+    #[cfg(feature = "vector-font")]
+    pub(crate) fn create_dynamic_font_texture(
+        &mut self,
+        font: &crate::DynamicFont,
+    ) -> DrawResult<Texture> {
+        self.create_coverage_texture(
+            font.atlas_width(),
+            font.atlas_height(),
+            font.atlas_pixels(),
+            font.atlas_revision(),
+        )
+    }
+
+    #[cfg(feature = "vector-font")]
+    fn create_coverage_texture(
+        &mut self,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+        revision: u64,
+    ) -> DrawResult<Texture> {
         #[cfg(test)]
         if let Some(error) = self.fail_next.take() {
             return Err(error);
         }
         let reuse = self.reuse_slot()?;
-        let (width, height) = (coverage.width(), coverage.height());
         // R8_UNORM with a view that reads white RGB and coverage in
         // alpha uploads one byte per texel. Device padding varies.
         // A device without linear sampled R8 transfer destinations
@@ -591,14 +617,14 @@ impl<const N: usize> super::Gpu<'_, N> {
                     b: vk::COMPONENT_SWIZZLE_ONE,
                     a: vk::COMPONENT_SWIZZLE_R,
                 },
-                std::borrow::Cow::Borrowed(coverage.pixels()),
+                std::borrow::Cow::Borrowed(pixels),
                 1,
             )
         } else {
             (
                 vk::FORMAT_R8G8B8A8_UNORM,
                 vk::ComponentMapping::default(),
-                std::borrow::Cow::Owned(crate::vector_font::coverage_to_rgba(coverage.pixels())?),
+                std::borrow::Cow::Owned(crate::vector_font::coverage_to_rgba(pixels)?),
                 4,
             )
         };
@@ -608,12 +634,71 @@ impl<const N: usize> super::Gpu<'_, N> {
                 width,
                 height,
                 image_id: 0,
-                revision: 0,
+                revision,
                 format,
                 components,
             },
         )?;
         self.upload_and_install(slot, reuse, &source, width, bytes_per_texel)
+    }
+
+    /// Copy the atlas rectangle dirtied since this texture last
+    /// synced with its font. An unchanged revision copies nothing.
+    /// A texture that is not a font texture, or whose page size
+    /// differs from the font, fails without touching the device.
+    /// On hardware without sampled R8 filtering the upload takes
+    /// the expanded RGBA form of the whole page, like creation.
+    #[cfg(feature = "vector-font")]
+    pub(crate) fn update_dynamic_font_texture(
+        &mut self,
+        texture: Texture,
+        font: &crate::DynamicFont,
+    ) -> DrawResult {
+        #[cfg(test)]
+        if let Some(error) = self.fail_next.take() {
+            return Err(error);
+        }
+        let (image_handle, revision) = {
+            let slot = self.textures.slot(texture)?;
+            if slot.image_id != 0 {
+                return Err(Error::InvalidTexture);
+            }
+            if slot.width != font.atlas_width() || slot.height != font.atlas_height() {
+                return Err(Error::InvalidFont);
+            }
+            (slot.image, slot.revision)
+        };
+        let rect = match font.atlas_upload_since(revision) {
+            crate::vector_font::AtlasUpload::Unchanged => return Ok(()),
+            crate::vector_font::AtlasUpload::Full => {
+                ImageRect::new(0, 0, font.atlas_width(), font.atlas_height())
+            }
+            crate::vector_font::AtlasUpload::Rect(x, y, w, h) => ImageRect::new(x, y, w, h),
+        };
+        let (source, bytes_per_texel) = if self
+            .textures
+            .format_supported(&self.ctx, vk::FORMAT_R8_UNORM)
+        {
+            (std::borrow::Cow::Borrowed(font.atlas_pixels()), 1)
+        } else {
+            (
+                std::borrow::Cow::Owned(crate::vector_font::coverage_to_rgba(font.atlas_pixels())?),
+                4,
+            )
+        };
+        self.textures.upload(
+            &self.ctx,
+            image_handle,
+            UploadSpec {
+                source: &source,
+                source_width: font.atlas_width(),
+                bytes_per_texel,
+                rect,
+                fresh: false,
+            },
+        )?;
+        self.textures.slots[texture.slot as usize].revision = font.atlas_revision();
+        Ok(())
     }
 
     pub(crate) fn update_texture(&mut self, texture: Texture, image: &Image) -> DrawResult {

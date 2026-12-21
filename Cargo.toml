@@ -20,12 +20,13 @@ window = ["std"]
 wake = ["window"]
 wayland = ["window"]
 text = []
+text-layout = []
 input = ["window"]
 vulkan = ["window"]
 vulkan-probe = ["std"]
 image = []
 textures = ["image", "window"]
-vector-font = ["textures"]
+vector-font = ["textures", "text-layout"]
 vector = []
 mesh3d = []
 soft = []
@@ -105,6 +106,11 @@ required-features = ["window", "text"]
 
 [[example]]
 name = "vector-text"
+test = true
+required-features = ["window", "vector-font"]
+
+[[example]]
+name = "dynamic-text"
 test = true
 required-features = ["window", "vector-font"]
 
