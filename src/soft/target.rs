@@ -123,6 +123,14 @@ const BACKDROP_DEPTH: f32 = 65534. / 65535.;
 #[cfg(feature = "std")]
 pub(crate) const FLAT_DISPATCH_MIN_WORK: u64 = 600_000;
 
+/// Second flat dispatch floor for batches the rect-span copy path
+/// does not cover. Strip jobs rescan every triangle per chunk, so
+/// a batch of solid rect pairs pays more in rescans than the
+/// serial draw saves, while general triangles cost the serial
+/// span walk per row and win from the split far sooner.
+#[cfg(feature = "std")]
+pub(crate) const FLAT_DISPATCH_MIXED_MIN_WORK: u64 = 150_000;
+
 /// Minimum world triangles before an indexed draw dispatches to
 /// the pool, on the same wake-cost argument. Indexed setup runs
 /// per triangle through the composed instance matrix, so the
@@ -213,6 +221,37 @@ pub(crate) fn flat_work_estimate(batch: &Batch, min_work: u64) -> u64 {
         }
     }
     scaled_work(sample_sum, samples, triangles.len() as u64)
+}
+
+/// Whether sampled consecutive pairs of a flat batch all form
+/// axis-aligned rects. One pair per block of the batch, aligned
+/// to even indices the way the draw loop pairs triangles, keeps
+/// the check at most 48 rect tests. Mixed batches answer false
+/// as soon as a sampled pair is a general triangle.
+#[cfg(feature = "std")]
+fn flat_samples_all_rect_pairs<const IGNORE_Z: bool>(
+    batch: &Batch,
+    width: u32,
+    height: u32,
+) -> bool {
+    let triangles = batch.vertices().as_chunks::<3>().0;
+    if triangles.len() < 2 {
+        return false;
+    }
+    let block = triangles.len().div_ceil(48).max(2);
+    let mut start = 0usize;
+    while start < triangles.len() {
+        let pair = start & !1;
+        if pair + 1 >= triangles.len() {
+            break;
+        }
+        if rect_span_z::<IGNORE_Z>(&triangles[pair], &triangles[pair + 1], width, height).is_none()
+        {
+            return false;
+        }
+        start += block;
+    }
+    true
 }
 
 /// Sampled projected bounding-box work of a world batch for the
@@ -1378,8 +1417,15 @@ impl Target<'_> {
         // Small batches stay serial: waking parked workers costs
         // more than the draw saves when the covered area is tiny.
         // The estimate caps each triangle's bounding box so wide
-        // spans on the fast rect path cannot dominate it.
-        if flat_work_estimate(batch, FLAT_DISPATCH_MIN_WORK) < FLAT_DISPATCH_MIN_WORK {
+        // spans on the fast rect path cannot dominate it. A mixed
+        // batch dispatches sooner: its general triangles pay the
+        // serial span walk, while rect-only batches would pay
+        // more in per-strip rescans than the split saves.
+        let est = flat_work_estimate(batch, FLAT_DISPATCH_MIN_WORK);
+        if est < FLAT_DISPATCH_MIN_WORK
+            && (est < FLAT_DISPATCH_MIXED_MIN_WORK
+                || flat_samples_all_rect_pairs::<IGNORE_Z>(batch, self.width, self.height))
+        {
             return false;
         }
         self.simd_batch_ok = true;
@@ -4865,6 +4911,31 @@ mod tests {
         assert!(!retention_fits(retention_bytes(exact + 1, 0, 1, 0)));
         assert_eq!(retention_bytes(usize::MAX, 1, 1, 0), None);
         assert!(!retention_fits(None));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn rect_pair_sampling_pins_mixed_batches() -> DrawResult {
+        let color: crate::Color = [200, 30, 30, 255];
+        let mut rects = Batch::default();
+        for i in 0..4 {
+            rects.rect(10. * i as f32, 0., 8., 6., color)?;
+        }
+        assert!(flat_samples_all_rect_pairs::<false>(&rects, 800, 520));
+
+        let vertex = |x: f32, y: f32| Vertex::new([x, y, 0.], color);
+        let mut mixed = Batch::default();
+        for i in 0..4 {
+            mixed.rect(10. * i as f32, 0., 8., 6., color)?;
+        }
+        mixed.triangle([vertex(100., 0.), vertex(140., 0.), vertex(120., 40.)])?;
+        mixed.triangle([vertex(200., 0.), vertex(240., 0.), vertex(220., 40.)])?;
+        assert!(!flat_samples_all_rect_pairs::<false>(&mixed, 800, 520));
+
+        let mut single = Batch::default();
+        single.triangle([vertex(100., 0.), vertex(140., 0.), vertex(120., 40.)])?;
+        assert!(!flat_samples_all_rect_pairs::<false>(&single, 800, 520));
+        Ok(())
     }
 }
 
