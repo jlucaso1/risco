@@ -106,7 +106,8 @@ const EXTEND: &[(u32, u32)] = &[
     (0x0825, 0x0827),
     (0x0829, 0x082D),
     (0x0859, 0x085B),
-    (0x08D3, 0x0902),
+    (0x08D3, 0x08E1),
+    (0x08E3, 0x0902),
     (0x093A, 0x093A),
     (0x093C, 0x093C),
     (0x0941, 0x0948),
@@ -157,7 +158,6 @@ const EXTEND: &[(u32, u32)] = &[
     (0x0D62, 0x0D63),
     (0x0DCA, 0x0DCA),
     (0x0DD2, 0x0DD3),
-    (0x0DD8, 0x0DDF),
     (0x0E31, 0x0E31),
     (0x0E34, 0x0E3A),
     (0x0E47, 0x0E4E),
@@ -188,7 +188,7 @@ const EXTEND: &[(u32, u32)] = &[
     (0x109D, 0x109D),
     (0x135D, 0x135F),
     (0x1712, 0x1714),
-    (0x1732, 0x1734),
+    (0x1732, 0x1733),
     (0x1752, 0x1753),
     (0x1772, 0x1773),
     (0x17B4, 0x17B5),
@@ -207,15 +207,9 @@ const EXTEND: &[(u32, u32)] = &[
     (0x1A56, 0x1A56),
     (0x1A58, 0x1A5E),
     (0x1A60, 0x1A60),
-    (0x1A62, 0x1A65),
-    (0x1A6B, 0x1A72),
-    (0x1A80, 0x1A82),
-    (0x1A85, 0x1A8B),
-    (0x1A8D, 0x1A93),
-    (0x1A95, 0x1A95),
-    (0x1A98, 0x1A99),
-    (0x1AA0, 0x1AA6),
-    (0x1AA8, 0x1AAD),
+    (0x1A62, 0x1A62),
+    (0x1A65, 0x1A65),
+    (0x1A6B, 0x1A6C),
     (0x1AB0, 0x1ABE),
     (0x1B00, 0x1B03),
     (0x1B34, 0x1B34),
@@ -324,7 +318,8 @@ const EXTEND: &[(u32, u32)] = &[
     (0x116AD, 0x116AD),
     (0x116B0, 0x116B5),
     (0x116B7, 0x116B7),
-    (0x1171D, 0x1171F),
+    (0x1171D, 0x1171D),
+    (0x1171F, 0x1171F),
     (0x11722, 0x11725),
     (0x11727, 0x1172B),
     (0x11C30, 0x11C36),
@@ -399,6 +394,7 @@ const SPACING_MARK: &[(u32, u32)] = &[
     (0x0D4A, 0x0D4C),
     (0x0D57, 0x0D57),
     (0x0D82, 0x0D82),
+    (0x0DD8, 0x0DDF),
     (0x102B, 0x102C),
     (0x1031, 0x1031),
     (0x1038, 0x1038),
@@ -406,13 +402,15 @@ const SPACING_MARK: &[(u32, u32)] = &[
     (0x1056, 0x1057),
     (0x1062, 0x1064),
     (0x1067, 0x106D),
-    (0x1075, 0x1081),
     (0x1084, 0x1084),
     (0x1087, 0x108C),
     (0x109D, 0x109D),
+    (0x1734, 0x1734),
     (0x17B6, 0x17B6),
     (0x17BE, 0x17C4),
     (0x17C7, 0x17C7),
+    (0x1A63, 0x1A64),
+    (0x1A6D, 0x1A72),
     (0x1B04, 0x1B04),
     (0x1B35, 0x1B35),
     (0x1B3B, 0x1B3B),
@@ -421,7 +419,6 @@ const SPACING_MARK: &[(u32, u32)] = &[
     (0x1B82, 0x1B82),
     (0x1BA1, 0x1BA1),
     (0x1BA6, 0x1BA7),
-    (0x1BAE, 0x1BAF),
     (0x1BE7, 0x1BE7),
     (0x1BEA, 0x1BEC),
     (0x1BF2, 0x1BF3),
@@ -431,9 +428,9 @@ const SPACING_MARK: &[(u32, u32)] = &[
     (0x1CD3, 0x1CD3),
     (0x1CDA, 0x1CDB),
     (0x1CDC, 0x1CDC),
-    (0xA837, 0xA83A),
     (0xAA43, 0xAA43),
-    (0xAA7A, 0xAA7E),
+    (0xAA7B, 0xAA7B),
+    (0xAA7D, 0xAA7D),
     (0xABE6, 0xABE7),
     (0x11002, 0x11002),
     (0x11070, 0x11070),
@@ -442,7 +439,8 @@ const SPACING_MARK: &[(u32, u32)] = &[
     (0x11103, 0x11103),
     (0x1112A, 0x1112A),
     (0x11173, 0x11173),
-    (0x11182, 0x111B4),
+    (0x11182, 0x11182),
+    (0x111B3, 0x111B4),
     (0x111C5, 0x111C5),
     (0x1122C, 0x1122E),
     (0x11232, 0x11233),
@@ -467,6 +465,7 @@ const SPACING_MARK: &[(u32, u32)] = &[
     (0x116AD, 0x116AD),
     (0x116B0, 0x116B5),
     (0x116B7, 0x116B7),
+    (0x1171E, 0x1171E),
     (0x11720, 0x11721),
     (0x11726, 0x11726),
     (0x11C30, 0x11C36),
@@ -736,8 +735,9 @@ impl Iterator for Graphemes<'_> {
 
 // ---- Bidirectional resolution (UAX #9 subset) ----
 
+#[cfg(any(feature = "vector-font", test))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Bidi {
+pub(crate) enum Bidi {
     L,
     R,
     AL,
@@ -752,6 +752,7 @@ enum Bidi {
     WS,
 }
 
+#[cfg(any(feature = "vector-font", test))]
 fn bidi_class(ch: char) -> Bidi {
     let cp = ch as u32;
     if matches!(cp, 0x200C | 0x200D | 0x200E | 0x200F | 0x00AD | 0xFEFF)
@@ -866,20 +867,27 @@ fn bidi_class(ch: char) -> Bidi {
 pub(crate) fn bidi_visual(chars: &[char]) -> (alloc::vec::Vec<u8>, alloc::vec::Vec<usize>) {
     let mut levels = alloc::vec::Vec::new();
     let mut visual = alloc::vec::Vec::new();
-    bidi_visual_into(chars, &mut levels, &mut visual);
+    let mut class = alloc::vec::Vec::new();
+    bidi_visual_into(chars, &mut levels, &mut visual, &mut class);
     (levels, visual)
 }
 
-/// Buffer-reusing form of the paragraph resolver. Both outputs are
-/// replaced, keeping their capacity for the next line.
+/// Buffer-reusing form of the paragraph resolver. All three buffers
+/// are replaced in place, keeping their capacity for the next line,
+/// so shaping steady text allocates nothing. Gated to the dynamic
+/// font build and tests because the standalone `text-layout`
+/// feature exposes only grapheme segmentation.
+#[cfg(any(feature = "vector-font", test))]
 pub(crate) fn bidi_visual_into(
     chars: &[char],
     levels_out: &mut alloc::vec::Vec<u8>,
     visual_out: &mut alloc::vec::Vec<usize>,
+    class_scratch: &mut alloc::vec::Vec<Bidi>,
 ) {
-    use alloc::{vec, vec::Vec};
     let n = chars.len();
-    let mut class: Vec<Bidi> = chars.iter().map(|&c| bidi_class(c)).collect();
+    class_scratch.clear();
+    class_scratch.extend(chars.iter().map(|&c| bidi_class(c)));
+    let class: &mut [Bidi] = class_scratch;
     let para: Bidi = class
         .iter()
         .find(|&&c| matches!(c, Bidi::L | Bidi::R | Bidi::AL))
@@ -909,51 +917,55 @@ pub(crate) fn bidi_visual_into(
     }
     // W2: European numbers after Arabic letters become Arabic numbers.
     for i in 0..n {
-        if class[i] == Bidi::EN && strong_before(&class, i) == Some(Bidi::AL) {
+        if class[i] == Bidi::EN && strong_before(class, i) == Some(Bidi::AL) {
             class[i] = Bidi::AN;
         }
     }
     // W3: Arabic letters become right-to-left strong.
-    for c in &mut class {
+    for c in class.iter_mut() {
         if *c == Bidi::AL {
             *c = Bidi::R;
         }
     }
-    // W4: a single separator between two numbers of one kind joins them.
+    // W4: a single separator between two numbers of one kind joins
+    // them. Both common and European separators behave this way in
+    // the FriBidi oracle these tests pin against.
     for i in 1..n.saturating_sub(1) {
-        if class[i] == Bidi::CS && class[i - 1] == class[i + 1] && matches!(class[i], Bidi::CS) {
-            let kind = class[i - 1];
-            if matches!(kind, Bidi::EN | Bidi::AN) {
-                class[i] = kind;
-            }
+        if matches!(class[i], Bidi::CS | Bidi::ES)
+            && class[i - 1] == class[i + 1]
+            && matches!(class[i - 1], Bidi::EN | Bidi::AN)
+        {
+            class[i] = class[i - 1];
         }
     }
-    // W5: terminators and separators next to European numbers join them.
-    loop {
-        let mut changed = false;
-        for i in 0..n {
-            if matches!(class[i], Bidi::ES | Bidi::CS | Bidi::ET) {
-                let near_en =
-                    (i > 0 && class[i - 1] == Bidi::EN) || (i + 1 < n && class[i + 1] == Bidi::EN);
-                if near_en {
-                    class[i] = Bidi::EN;
-                    changed = true;
-                }
-            }
+    // W5: a run of European terminators adjacent to a European
+    // number joins it. Separators do not propagate this way, so a
+    // sign before a number stays a neutral (W6) instead of joining.
+    let mut run = 0;
+    while run < n {
+        if class[run] != Bidi::ET {
+            run += 1;
+            continue;
         }
-        if !changed {
-            break;
+        let start = run;
+        while run < n && class[run] == Bidi::ET {
+            run += 1;
+        }
+        let adjacent_en =
+            (start > 0 && class[start - 1] == Bidi::EN) || (run < n && class[run] == Bidi::EN);
+        if adjacent_en {
+            class[start..run].fill(Bidi::EN);
         }
     }
     // W6: every remaining separator becomes a neutral.
-    for c in &mut class {
+    for c in class.iter_mut() {
         if matches!(*c, Bidi::ES | Bidi::CS | Bidi::ET) {
             *c = Bidi::ON;
         }
     }
     // W7: European numbers after left-to-right strong become strong.
     for i in 0..n {
-        if class[i] == Bidi::EN && strong_before(&class, i) == Some(Bidi::L) {
+        if class[i] == Bidi::EN && strong_before(class, i) == Some(Bidi::L) {
             class[i] = Bidi::L;
         }
     }
@@ -977,39 +989,27 @@ pub(crate) fn bidi_visual_into(
         while i < n && is_neutral(class[i]) {
             i += 1;
         }
+        // A missing side of the paragraph counts as the embedding
+        // direction, so edge punctuation stays with the paragraph
+        // instead of flipping with the final word.
+        let embed = if para == Bidi::L { Bidi::L } else { Bidi::R };
         let before = if start > 0 {
             direction(class[start - 1])
         } else {
             None
-        };
-        let after = if i < n { direction(class[i]) } else { None };
-        let resolved = match (before, after) {
-            (Some(a), Some(b)) if a == b => a,
-            _ if before.is_some() && after.is_some() => {
-                if para == Bidi::L {
-                    Bidi::L
-                } else {
-                    Bidi::R
-                }
-            }
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            _ => {
-                if para == Bidi::L {
-                    Bidi::L
-                } else {
-                    Bidi::R
-                }
-            }
-        };
+        }
+        .unwrap_or(embed);
+        let after = if i < n { direction(class[i]) } else { None }.unwrap_or(embed);
+        let resolved = if before == after { before } else { embed };
         for c in &mut class[start..i] {
             *c = resolved;
         }
     }
     // I1 and I2: implicit levels from the embedding level.
     let even = para_level % 2 == 0;
-    let mut levels: Vec<u8> = vec![para_level; n];
-    for (level, &c) in levels.iter_mut().zip(&class) {
+    levels_out.clear();
+    levels_out.resize(n, para_level);
+    for (level, &c) in levels_out.iter_mut().zip(class.iter()) {
         *level = match (even, c) {
             (true, Bidi::L) => para_level,
             (true, Bidi::R) => para_level + 1,
@@ -1022,34 +1022,33 @@ pub(crate) fn bidi_visual_into(
     // L1: trailing whitespace and separators sit at the paragraph level.
     for i in (0..n).rev() {
         if chars[i] == ' ' || chars[i] == '\t' {
-            levels[i] = para_level;
+            levels_out[i] = para_level;
         } else {
             break;
         }
     }
     // L2: reverse runs from the highest level down to the lowest odd.
-    let mut visual: Vec<usize> = (0..n).collect();
+    visual_out.clear();
+    visual_out.extend(0..n);
     if n == 0 {
-        *levels_out = levels;
-        *visual_out = visual;
         return;
     }
-    let max_level = *levels.iter().max().unwrap_or(&0);
-    let min_odd = levels.iter().copied().filter(|l| l % 2 == 1).min();
+    let max_level = *levels_out.iter().max().unwrap_or(&0);
+    let min_odd = levels_out.iter().copied().filter(|l| l % 2 == 1).min();
     if let Some(lowest) = min_odd {
         let mut level = max_level;
         loop {
             let mut i = 0;
             while i < n {
-                if levels[visual[i]] < level {
+                if levels_out[visual_out[i]] < level {
                     i += 1;
                     continue;
                 }
                 let start = i;
-                while i < n && levels[visual[i]] >= level {
+                while i < n && levels_out[visual_out[i]] >= level {
                     i += 1;
                 }
-                visual[start..i].reverse();
+                visual_out[start..i].reverse();
             }
             if level == lowest {
                 break;
@@ -1057,8 +1056,6 @@ pub(crate) fn bidi_visual_into(
             level -= 1;
         }
     }
-    *levels_out = levels;
-    *visual_out = visual;
 }
 
 #[cfg(test)]
@@ -1114,6 +1111,14 @@ mod tests {
         // A Devanagari conjunct with virama stays one cluster.
         let conjunct = "\u{915}\u{94D}\u{937}";
         assert_eq!(clusters(conjunct), vec![conjunct]);
+        // Tai Tham decimal digits are ordinary characters with
+        // their own boundaries, never combining marks.
+        assert_eq!(
+            clusters("x\u{1A80}\u{1A81}\u{1A95}"),
+            vec!["x", "\u{1A80}", "\u{1A81}", "\u{1A95}"]
+        );
+        // Sinhala vowel signs are spacing marks, still one cluster.
+        assert_eq!(clusters("\u{0D9A}\u{0DDA}").len(), 1);
         // Ranges always tile the input exactly.
         for text in [
             "Olá, mundo!",
@@ -1160,5 +1165,19 @@ mod tests {
         let chars: Vec<char> = mixed.chars().collect();
         let (levels, _) = bidi_visual(&chars);
         assert!(levels.iter().all(|&l| l <= 2));
+        // W4 joins a separator between two numbers, W5 joins only
+        // terminators next to a number, and a lone sign stays a
+        // neutral. Each expectation is the fribidi visual string.
+        assert_eq!(visual("אבג 1-2"), "1-2 גבא");
+        assert_eq!(visual("אבג 1-2-3"), "1-2-3 גבא");
+        assert_eq!(visual("אבג 1-abc"), "abc-1 גבא");
+        assert_eq!(visual("abc אבג +12 def"), "abc 12+ גבא def");
+        assert_eq!(visual("אבג $12"), "$12 גבא");
+        assert_eq!(visual("abc 1,000 def"), "abc 1,000 def");
+        // Neutral runs at a paragraph edge take the embedding
+        // direction on the missing side, not the final word's.
+        assert_eq!(visual("abc אבג!"), "abc גבא!");
+        assert_eq!(visual("אבג abc!"), "!abc גבא");
+        assert_eq!(visual("אבג!"), "!גבא");
     }
 }
