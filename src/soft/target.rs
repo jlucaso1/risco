@@ -7,7 +7,7 @@ use crate::offscreen::{
     Node, Span, Target, batch_z_steps, clamp_ceil_u32, clamp_floor_u32, covered_weights,
     ordered_nodes, rect_span_z, src_from_weights, tri_rows_overlap, weights_at,
 };
-use crate::{Batch, DrawResult, Error, Vertex, reserve_exact};
+use crate::{BACKDROP_DEPTH, Batch, DrawResult, Error, Vertex, reserve_exact};
 
 use alloc::vec::Vec;
 #[cfg(target_arch = "x86_64")]
@@ -121,12 +121,6 @@ const CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// proof pays one span computation per row, so narrow triangles
 /// keep the rectangle scan.
 const SPAN_REJECT_MIN_WIDTH: u32 = 128;
-
-/// Far-plane step the backdrop depth test compares against. The
-/// tracked depth minimum only feeds that test, so balancing
-/// scans may stop once the minimum reaches this value: every
-/// later decision in the composition reads the same outcome.
-const BACKDROP_DEPTH: f32 = 65534. / 65535.;
 
 /// Minimum flat work, in capped bounding-box pixels, before a
 /// batch dispatches to the pool. Below it the parked-worker wake
@@ -5497,7 +5491,7 @@ fn project_raw_matrix(
         screen[i] = projected.screen;
         inv_w[i] = projected.inv_w;
         depth[i] = projected.depth;
-        colors[i] = super::color01(tri[i].color);
+        colors[i] = crate::color01(tri[i].color);
     }
     Some(super::WorldTriRaw {
         screen,

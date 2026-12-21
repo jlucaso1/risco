@@ -170,6 +170,13 @@ pub(crate) fn straight_bytes(color: Color) -> Color {
     })
 }
 
+/// Straight f64 channels of one color, widened from the f32
+/// division by 255 the scalar paths apply to packed bytes, so a
+/// stored byte reconstructs bit for bit.
+pub(crate) fn color01(color: Color) -> [f64; 4] {
+    core::array::from_fn(|i| f64::from(f32::from(color[i]) / 255.))
+}
+
 /// Premultiply one straight color into stored RGBA8 bytes.
 pub(crate) fn premultiplied_bytes(color: Color) -> Color {
     let alpha = u16::from(color[3]);
@@ -765,6 +772,12 @@ pub(crate) const FAR: f64 = 64.;
 /// Half-height of the shared camera projection at unit distance.
 #[cfg(any(feature = "window", feature = "soft"))]
 pub(crate) const HALF_HEIGHT: f64 = 0.5;
+/// Backdrop depth test value shared by the Vulkan pipelines and
+/// the soft CPU renderer. One D16 step below the depth clear
+/// value, so it passes where nothing wrote depth and fails
+/// behind any world fragment closer than the far plane.
+#[cfg(any(feature = "window", feature = "soft"))]
+pub(crate) const BACKDROP_DEPTH: f32 = 65534. / 65535.;
 
 #[cfg(any(feature = "window", feature = "soft"))]
 fn half_width(width: u32, height: u32) -> f64 {

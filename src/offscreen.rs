@@ -1,7 +1,7 @@
 #[cfg(all(not(feature = "std"), not(test)))]
 use crate::float::Float as _;
 use crate::{
-    Batch, Color, Composition, DrawResult, Error, Layer, Vertex, checked_rgba_bytes,
+    Batch, Color, Composition, DrawResult, Error, Layer, Vertex, checked_rgba_bytes, color01,
     premultiplied_bytes, reserve_exact, straight_bytes, try_vec_filled,
 };
 use alloc::vec::Vec;
@@ -1161,8 +1161,8 @@ impl Target<'_> {
         if y_start >= y_end {
             return;
         }
-        let from: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(left_color[i]) / 255.));
-        let to: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(right_color[i]) / 255.));
+        let from = color01(left_color);
+        let to = color01(right_color);
         let span = right - left;
         // Byte-scale affine coefficients per channel. Evaluating
         // base + t * slope with t from the reciprocal differs from
@@ -1266,8 +1266,8 @@ impl Target<'_> {
         let (x_start, x_end, y_start, y_end, top, bottom, top_color, bottom_color, _) = gradient;
         let y_start = y_start.max(self.strip_top);
         let y_end = y_end.min(self.strip_bottom);
-        let from: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(top_color[i]) / 255.));
-        let to: [f64; 4] = core::array::from_fn(|i| f64::from(f32::from(bottom_color[i]) / 255.));
+        let from = color01(top_color);
+        let to = color01(bottom_color);
         let span = bottom - top;
         let mut ambiguous = [0u32; 64];
         let mut ambiguous_count = 0usize;

@@ -39,7 +39,7 @@
 use crate::Transform3D;
 #[cfg(all(not(feature = "std"), not(test)))]
 use crate::float::Float as _;
-use crate::{Camera, Color, Vertex};
+use crate::{Camera, Vertex};
 use alloc::vec::Vec;
 
 mod kernel;
@@ -269,10 +269,4 @@ pub(crate) fn project_with_matrix(
         inv_w: 1. / w,
         depth: ndc[2],
     })
-}
-
-/// Straight f64 color of one vertex, the same conversion the flat
-/// scalar path applies to packed bytes.
-pub(crate) fn color01(color: Color) -> [f64; 4] {
-    core::array::from_fn(|i| f64::from(f32::from(color[i]) / 255.))
 }
