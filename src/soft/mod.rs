@@ -59,8 +59,9 @@ pub(crate) use plan::{
     BlendMode, Build, SlimTri, SlimWorldTri, WorldTriRaw, eval_world_pixel, normalize_world,
 };
 pub(crate) use target::{
-    FLAT_DISPATCH_MIN_WORK, WORLD_DISPATCH_MIN_TRIS, WORLD_DISPATCH_MIN_WORK, ensure_depth_buffer,
-    flat_work_estimate, world_work_estimate,
+    BACKDROP_DISPATCH_MIN_WORK, FLAT_DISPATCH_MIN_WORK, WORLD_DISPATCH_MIN_TRIS,
+    WORLD_DISPATCH_MIN_WORK, backdrop_work_estimate, ensure_depth_buffer, flat_work_estimate,
+    world_work_estimate,
 };
 
 /// A stamp for cached world plans. Holds the exact f32 bits of the

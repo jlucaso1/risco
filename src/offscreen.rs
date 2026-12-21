@@ -366,9 +366,20 @@ fn composition_parallel_ahead<const N: usize>(
 ) -> bool {
     for layer in &scene.layers {
         match layer {
-            Layer::Flat(batch) | Layer::Backdrop(batch) => {
+            Layer::Flat(batch) => {
                 if crate::soft::flat_work_estimate(batch, crate::soft::FLAT_DISPATCH_MIN_WORK)
                     >= crate::soft::FLAT_DISPATCH_MIN_WORK
+                {
+                    return true;
+                }
+            }
+            Layer::Backdrop(batch) => {
+                if crate::soft::backdrop_work_estimate(
+                    batch,
+                    width,
+                    height,
+                    crate::soft::BACKDROP_DISPATCH_MIN_WORK,
+                ) >= crate::soft::BACKDROP_DISPATCH_MIN_WORK
                 {
                     return true;
                 }

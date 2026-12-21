@@ -134,9 +134,11 @@ pub(crate) const FLAT_DISPATCH_MIXED_MIN_WORK: u64 = 150_000;
 /// Minimum world triangles before an indexed draw dispatches to
 /// the pool, on the same wake-cost argument. Indexed setup runs
 /// per triangle through the composed instance matrix, so the
-/// count estimates work without sampling projections.
+/// count estimates work without sampling projections. At 48 the
+/// Sunward crystal layer (60 triangles) measured faster
+/// dispatched at eight threads.
 #[cfg(feature = "std")]
-pub(crate) const WORLD_DISPATCH_MIN_TRIS: usize = 128;
+pub(crate) const WORLD_DISPATCH_MIN_TRIS: usize = 48;
 
 /// Minimum sampled projected bounding-box pixels before a world
 /// batch dispatches to the pool. A few huge triangles cost as
@@ -150,6 +152,16 @@ pub(crate) const WORLD_DISPATCH_MIN_WORK: u64 = 200_000;
 /// anyway wakes the workers once for the clear beside them.
 #[cfg(feature = "std")]
 const CLEAR_DISPATCH_MIN_PIXELS: u64 = 1 << 20;
+
+/// Minimum visible bounding-box pixels before a backdrop batch
+/// dispatches to the pool. Unlike the flat gate, triangles are
+/// not area-capped here: the backdrop rasterizer walks each
+/// triangle's visible span, so one full-screen triangle costs as
+/// much serially as a dense small batch. Capping at a few
+/// thousand pixels per triangle kept a handful of huge backdrop
+/// triangles on the serial path while they dominated the frame.
+#[cfg(feature = "std")]
+pub(crate) const BACKDROP_DISPATCH_MIN_WORK: u64 = 200_000;
 
 /// Stride that samples at most 48 triangles evenly across a
 /// batch for the dispatch estimates. Sampling keeps the gate
@@ -290,6 +302,53 @@ pub(crate) fn world_work_estimate(
             }
             sample_sum += (max_x - min_x) * (max_y - min_y);
         }
+        samples += 1;
+        index += stride;
+        if estimate_reached(sample_sum, planned, triangles.len(), min_work) {
+            return min_work;
+        }
+    }
+    scaled_work(sample_sum, samples, triangles.len() as u64)
+}
+
+/// Visible bounding-box work of a backdrop batch for its
+/// dispatch gate, estimated from evenly spaced samples with the
+/// same early exit as the flat gate. Areas clamp to the target
+/// extent the rasterizer walks, so offscreen triangles cost
+/// nothing here. Unlike [`flat_work_estimate`] there is no
+/// per-triangle cap.
+#[cfg(feature = "std")]
+pub(crate) fn backdrop_work_estimate(batch: &Batch, width: u32, height: u32, min_work: u64) -> u64 {
+    let triangles = batch.vertices().as_chunks::<3>().0;
+    if triangles.is_empty() || width == 0 || height == 0 {
+        return 0;
+    }
+    let stride = estimate_stride(triangles.len());
+    let planned = triangles.len().div_ceil(stride) as f64;
+    let (width_f, height_f) = (f64::from(width), f64::from(height));
+    let mut sample_sum = 0f64;
+    let mut samples = 0u64;
+    let mut index = 0;
+    while index < triangles.len() {
+        let tri = &triangles[index];
+        let mut min_x = tri[0].position[0];
+        let mut max_x = min_x;
+        let mut min_y = tri[0].position[1];
+        let mut max_y = min_y;
+        for vertex in &tri[1..] {
+            min_x = min_x.min(vertex.position[0]);
+            max_x = max_x.max(vertex.position[0]);
+            min_y = min_y.min(vertex.position[1]);
+            max_y = max_y.max(vertex.position[1]);
+        }
+        let span_w = max_x - min_x;
+        let span_h = max_y - min_y;
+        if !(span_w >= 0. && span_h >= 0.) {
+            return u64::MAX;
+        }
+        let visible_w = (f64::from(max_x).min(width_f) - f64::from(min_x).max(0.)).max(0.);
+        let visible_h = (f64::from(max_y).min(height_f) - f64::from(min_y).max(0.)).max(0.);
+        sample_sum += visible_w * visible_h;
         samples += 1;
         index += stride;
         if estimate_reached(sample_sum, planned, triangles.len(), min_work) {
@@ -1332,9 +1391,7 @@ impl Target<'_> {
         // depth quads) gain nothing from the rescan saving and
         // lose balance to coarse chunks. So the coarse split
         // applies only once the entry list is long enough for
-        // rescans to dominate. The banded world runners (scratch
-        // and retained stream) visit only overlapping bands and
-        // keep the fine default below.
+        // rescans to dominate.
         let entries = match &job {
             StripJob::FlatStream { index } => match &self.cache_ref()[*index].kind {
                 super::CacheKind::Flat(plans) => plans.len(),
@@ -1363,20 +1420,27 @@ impl Target<'_> {
             | StripJob::Backdrop { .. }
                 if entries >= 512 =>
             {
-                (2, 16)
+                (4, 16)
             }
-            // The banded world scratch and retained-stream
-            // runners visit only the entries overlapping their
-            // chunk, so finer chunks cost them no rescans and
-            // shorten the tail chunk the caller waits on at the
-            // join. Every other runner still rescans or
-            // reprojects per chunk and keeps the coarser split.
-            StripJob::ScratchWorld => (32, 4),
+            // The banded world runners visit only entries
+            // overlapping their chunk, but each visit still
+            // pays the per-entry raster setup for the rows it
+            // draws. At the old fine split a triangle spanning
+            // several chunks paid that setup once per chunk; at
+            // four chunks per thread with a 16-row floor it
+            // pays once per 16-row band it spans, near the
+            // minimum the band index allows, while enough
+            // chunks remain for dynamic balance. Measured on
+            // the Sunward scene at eight threads, this split
+            // cut instructions 8 percent and draw time 7
+            // percent against the fine split, and two chunks
+            // per thread gave the balance back.
+            StripJob::ScratchWorld => (4, 16),
             StripJob::WorldStream { index }
                 if entries >= 512
                     && matches!(&self.cache_ref()[*index].kind, super::CacheKind::World { bands, .. } if !bands.is_empty()) =>
             {
-                (32, 4)
+                (4, 16)
             }
             _ => (8, 8),
         };
@@ -1551,7 +1615,9 @@ impl Target<'_> {
         if !self.strips_enabled() || batch.vertices().is_empty() {
             return false;
         }
-        if flat_work_estimate(batch, FLAT_DISPATCH_MIN_WORK) < FLAT_DISPATCH_MIN_WORK {
+        if backdrop_work_estimate(batch, self.width, self.height, BACKDROP_DISPATCH_MIN_WORK)
+            < BACKDROP_DISPATCH_MIN_WORK
+        {
             return false;
         }
         self.run_strips(StripJob::Backdrop { batch }, strip_run_backdrop);
