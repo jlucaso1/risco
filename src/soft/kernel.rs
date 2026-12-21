@@ -68,7 +68,11 @@ fn load_packed<const L: usize>(dst: &[u8]) -> Simd<u32, L> {
         unsafe { core::ptr::read_unaligned(dst.as_ptr().cast::<Simd<u32, L>>()) }
     } else {
         Simd::from_array(core::array::from_fn(|i| {
-            u32::from_le_bytes(dst[i * 4..i * 4 + 4].try_into().unwrap())
+            u32::from_le_bytes(
+                dst[i * 4..i * 4 + 4]
+                    .try_into()
+                    .expect("packed pixel slice holds 4 bytes"),
+            )
         }))
     }
 }
@@ -354,14 +358,14 @@ pub(crate) fn flat_row_opaque<const L: usize>(
     } else {
         let mut chunks = dst.chunks_exact_mut(L * 4);
         for _ in 0..full {
-            let chunk = chunks.next().unwrap();
+            let chunk = chunks.next().expect("full blocks counted from dst length");
             store_packed(chunk, pack_opaque::<L>(cur));
             cur[0] += step_v[0];
             cur[1] += step_v[1];
             cur[2] += step_v[2];
         }
         if tail {
-            let chunk = chunks.next().unwrap();
+            let chunk = chunks.next().expect("full blocks counted from dst length");
             let packed = pack_opaque::<L>(cur);
             let keep = lanes.simd_lt(Simd::splat(tail_keep as i32));
             store_packed(chunk, keep.select(packed, load_packed(chunk)));
