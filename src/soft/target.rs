@@ -2037,30 +2037,24 @@ impl Target<'_> {
         // stored entries read as empty, so batch order scans
         // below stay simple index loops.
         let positions = scratch.world_segment_count * WORLD_SEGMENT_TRIS;
-        let last_scalar = (0..positions).rev().find(|&position| {
-            matches!(
-                scratch_world_slot(&scratch.world_segments, position),
-                Some(super::WorldEntry::Scalar(_))
-            )
-        });
+        // Stored entries only: segment tails past the stored
+        // entries read empty in every scan below either way.
+        let any_scalar = scratch.world_segments[..scratch.world_segment_count]
+            .iter()
+            .flatten()
+            .any(|entry| matches!(entry, Some(super::WorldEntry::Scalar(_))));
         let mut guard_done = false;
-        if let Some(last_scalar) = last_scalar.filter(|_| self.depth.len() == pixels) {
-            // Bounding-box area of every entry before the last
-            // scalar: the cost of one full-frame simulation.
-            // Localized evaluation over each scalar rect may
-            // spend at most this much before switching to that
-            // simulation, which bounds the pass at roughly
-            // twice the full simulation in the worst case.
-            let mut budget: u64 = 0;
-            for position in 0..last_scalar {
-                let Some(entry) = scratch_world_slot(&scratch.world_segments, position) else {
-                    continue;
-                };
-                let (x0, x1, y0, y1) = world_entry_bounds(entry, width, height);
-                budget = budget.saturating_add(
-                    u64::from(x1.saturating_sub(x0)) * u64::from(y1.saturating_sub(y0)),
-                );
-            }
+        if any_scalar && self.depth.len() == pixels {
+            // Localized evaluation may spend at most four
+            // full-frame scans of counted overlap visits
+            // before switching to the full-frame simulation,
+            // which folds each earlier entry once. Both
+            // evaluations decide the same reject, so the
+            // bound only picks the cheaper path; the exact
+            // bounding-box budget it replaces cost an O(n)
+            // precompute over every entry, more than the
+            // simulation it bounded on dense batches.
+            let budget: u64 = (pixels as u64).saturating_mul(4);
             guard_done = true;
             let mut visits: u64 = 0;
             // Once set, `sim_depth` holds the full-frame
@@ -2209,7 +2203,7 @@ impl Target<'_> {
                 break;
             }
         }
-        if !guard_done {
+        if !guard_done && any_scalar {
             let mut guard_tripped = false;
             for position in 0..positions {
                 let Some(slot) = scratch_world_slot_mut(&mut scratch.world_segments, position)
