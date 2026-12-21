@@ -33,12 +33,6 @@ pub(super) fn backdrop([w, h]: [i32; 2]) -> Matrix {
     ]
 }
 
-#[cfg(feature = "mesh3d")]
-#[inline]
-pub(super) fn multiply(a: &Matrix, b: &Matrix) -> Matrix {
-    crate::multiply_matrix(a, b)
-}
-
 pub(super) fn perspective([w, h]: [i32; 2], camera: Camera) -> Matrix {
     crate::perspective_matrix(w as u32, h as u32, camera)
 }

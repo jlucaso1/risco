@@ -1063,7 +1063,8 @@ impl<const N: usize> Frame<N> {
                         }
                     };
                     for (j, instance) in instances.iter().enumerate() {
-                        dst[first + j].write(pipeline::multiply(&view_matrix, &instance.columns()));
+                        dst[first + j]
+                            .write(crate::multiply_matrix(&view_matrix, &instance.columns()));
                     }
                     first += instances.len();
                 }
@@ -1423,7 +1424,7 @@ impl<const N: usize> Frame<N> {
                         crate::platform::checks::opaque_draw(instances.len());
                     }
                     for instance in instances {
-                        let matrix = pipeline::multiply(&view_matrix, &instance.columns());
+                        let matrix = crate::multiply_matrix(&view_matrix, &instance.columns());
                         binder.custom(
                             if key.opaque[i] {
                                 pipes.world_opaque
