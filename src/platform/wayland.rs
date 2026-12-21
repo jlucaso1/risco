@@ -2829,20 +2829,23 @@ impl Connection {
                     (width * 4) as i32,
                     format as i32,
                 );
-                if buffer.is_null() {
-                    // Earlier buffers made it past the null check
-                    // above, so each one is live and registered.
+                let registered = !buffer.is_null() && {
+                    self.state.watch(&self.state.cpu_buffers[index], *buffer);
+                    !self.state.failed.get()
+                };
+                if !registered {
+                    // A null buffer never reached its slot. A
+                    // watch failure left the new buffer registered
+                    // in it, and earlier buffers are live and
+                    // registered either way.
+                    if !buffer.is_null() {
+                        self.state.cpu_buffers[index].set(null_mut());
+                        wl_proxy_destroy(*buffer);
+                    }
                     for (made_index, &made) in buffers[..index].iter().enumerate() {
                         self.state.cpu_buffers[made_index].set(null_mut());
                         wl_proxy_destroy(made);
                     }
-                    munmap(map, total);
-                    return fail(pool);
-                }
-                self.state.watch(&self.state.cpu_buffers[index], *buffer);
-                if self.state.failed.get() {
-                    self.state.cpu_buffers[index].set(null_mut());
-                    wl_proxy_destroy(*buffer);
                     munmap(map, total);
                     return fail(pool);
                 }
