@@ -713,20 +713,24 @@ pub(crate) fn world_segment_opaque<const L: usize, const UNIFORM: bool>(
     }
 }
 
-/// Generate one kernel family's AVX2 and AVX-512F wrappers plus
-/// its width 8 and 16 dispatchers. Every family dispatches the
-/// same way: the cached detection bit (or the compile-time target
-/// feature without `std`) picks the `target_feature` instantiation
-/// of the generic kernel, otherwise the generic kernel runs
-/// directly. The invocation names the four functions and spells
-/// out the generic calls once; the cfg and safety argument lives
-/// here only.
+/// Generate one kernel family's AVX2 and AVX-512F wrappers, its
+/// width 8 and 16 dispatchers and its width selector. Every
+/// family dispatches the same way: the cached detection bit (or
+/// the compile-time target feature without `std`) picks the
+/// `target_feature` instantiation of the generic kernel,
+/// otherwise the generic kernel runs directly, and the selector
+/// routes on the const lane width. The invocation names the
+/// functions and spells out the generic calls once; the cfg,
+/// safety argument and routing live here only.
 macro_rules! dispatch {
     (
         w8: $w8:ident, w16: $w16:ident,
         avx2: $avx2:ident, avx512: $avx512:ident,
+        forfn: $forfn:ident,
         ret: $ret:ty,
         params: $params:tt,
+        args: $args:tt,
+        body4: $body4:expr,
         body8: $body8:expr, body16: $body16:expr,
         avx2call: $avx2call:expr, avx512call: $avx512call:expr,
     ) => {
@@ -777,13 +781,29 @@ macro_rules! dispatch {
             }
             $body16
         }
+
+        /// Width-selected block. The const comparisons fold away
+        /// in each generic instantiation.
+        #[inline(always)]
+        pub(crate) fn $forfn<const L: usize> $params -> $ret {
+            if L >= 16 {
+                $w16 $args
+            } else if L >= 8 {
+                $w8 $args
+            } else {
+                $body4
+            }
+        }
     };
     (
         uniform: $u:ident,
         w8: $w8:ident, w16: $w16:ident,
         avx2: $avx2:ident, avx512: $avx512:ident,
+        forfn: $forfn:ident,
         ret: $ret:ty,
         params: $params:tt,
+        args: $args:tt,
+        body4: $body4:expr,
         body8: $body8:expr, body16: $body16:expr,
         avx2call: $avx2call:expr, avx512call: $avx512call:expr,
     ) => {
@@ -834,14 +854,30 @@ macro_rules! dispatch {
             }
             $body16
         }
+
+        /// Width-selected block. The const comparisons fold away
+        /// in each generic instantiation.
+        #[inline(always)]
+        pub(crate) fn $forfn<const L: usize, const $u: bool> $params -> $ret {
+            if L >= 16 {
+                $w16::<$u> $args
+            } else if L >= 8 {
+                $w8::<$u> $args
+            } else {
+                $body4
+            }
+        }
     };
 }
 
 dispatch! {
     w8: flat_block_w8, w16: flat_block_w16,
     avx2: flat_kernel_avx2, avx512: flat_kernel_avx512,
+    forfn: flat_block_for,
     ret: u32,
     params: (dst: &mut [u8], ctx: &FlatCtx),
+    args: (dst, ctx),
+    body4: flat_block_w4(dst, ctx),
     body8: flat_kernel::<8>(dst, ctx),
     body16: flat_kernel::<16>(dst, ctx),
     avx2call: flat_kernel_avx2(dst, ctx),
@@ -851,8 +887,11 @@ dispatch! {
 dispatch! {
     w8: world_block_w8, w16: world_block_w16,
     avx2: world_kernel_avx2, avx512: world_kernel_avx512,
+    forfn: world_block_for,
     ret: u32,
     params: (dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx),
+    args: (dst, depth, ctx),
+    body4: world_block_w4(dst, depth, ctx),
     body8: world_kernel::<8, false, false>(dst, depth, ctx, 0, 8),
     body16: world_kernel::<16, false, false>(dst, depth, ctx, 0, 16),
     avx2call: world_kernel_avx2(dst, depth, ctx),
@@ -862,8 +901,11 @@ dispatch! {
 dispatch! {
     w8: world_block_tail_w8, w16: world_block_tail_w16,
     avx2: world_kernel_tail_avx2, avx512: world_kernel_tail_avx512,
+    forfn: world_block_tail_for,
     ret: u32,
     params: (dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx, keep_below: u32),
+    args: (dst, depth, ctx, keep_below),
+    body4: world_kernel::<4, true, false>(dst, depth, ctx, 0, keep_below),
     body8: world_kernel::<8, true, false>(dst, depth, ctx, 0, keep_below),
     body16: world_kernel::<16, true, false>(dst, depth, ctx, 0, keep_below),
     avx2call: world_kernel_tail_avx2(dst, depth, ctx, keep_below),
@@ -922,34 +964,6 @@ pub(crate) fn pick_lanes() -> u8 {
     }
 }
 
-/// Width-selected flat block. The const comparisons fold away in
-/// each generic instantiation.
-#[inline]
-pub(crate) fn flat_block_for<const L: usize>(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
-    if L >= 16 {
-        flat_block_w16(dst, ctx)
-    } else if L >= 8 {
-        flat_block_w8(dst, ctx)
-    } else {
-        flat_block_w4(dst, ctx)
-    }
-}
-
-#[inline]
-pub(crate) fn world_block_for<const L: usize>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    ctx: &WorldCtx,
-) -> u32 {
-    if L >= 16 {
-        world_block_w16(dst, depth, ctx)
-    } else if L >= 8 {
-        world_block_w8(dst, depth, ctx)
-    } else {
-        world_block_w4(dst, depth, ctx)
-    }
-}
-
 pub(crate) fn flat_block_w4(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
     flat_kernel::<4>(dst, ctx)
 }
@@ -957,140 +971,62 @@ pub(crate) fn flat_block_w4(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
 dispatch! {
     w8: flat_block_tail_w8, w16: flat_block_tail_w16,
     avx2: flat_kernel_tail_avx2, avx512: flat_kernel_tail_avx512,
+    forfn: flat_block_tail_for,
     ret: u32,
     params: (dst: &mut [u8], ctx: &FlatCtx, keep_below: u32),
+    args: (dst, ctx, keep_below),
+    body4: flat_kernel_tail::<4>(dst, ctx, keep_below),
     body8: flat_kernel_tail::<8>(dst, ctx, keep_below),
     body16: flat_kernel_tail::<16>(dst, ctx, keep_below),
     avx2call: flat_kernel_tail_avx2(dst, ctx, keep_below),
     avx512call: flat_kernel_tail_avx512(dst, ctx, keep_below),
 }
 
-/// Width-selected masked flat tail block. The const comparisons
-/// fold away in each generic instantiation.
-#[inline]
-pub(crate) fn flat_block_tail_for<const L: usize>(
-    dst: &mut [u8],
-    ctx: &FlatCtx,
-    keep_below: u32,
-) -> u32 {
-    if L >= 16 {
-        flat_block_tail_w16(dst, ctx, keep_below)
-    } else if L >= 8 {
-        flat_block_tail_w8(dst, ctx, keep_below)
-    } else {
-        flat_kernel_tail::<4>(dst, ctx, keep_below)
-    }
-}
-
 dispatch! {
     w8: flat_tail_opaque_w8, w16: flat_tail_opaque_w16,
     avx2: flat_tail_opaque_avx2, avx512: flat_tail_opaque_avx512,
+    forfn: flat_tail_opaque_for,
     ret: (),
     params: (dst: &mut [u8], acc: [i32; 3], step: [i32; 3], keep_below: u32),
+    args: (dst, acc, step, keep_below),
+    body4: flat_tail_opaque::<4>(dst, acc, step, keep_below),
     body8: flat_tail_opaque::<8>(dst, acc, step, keep_below),
     body16: flat_tail_opaque::<16>(dst, acc, step, keep_below),
     avx2call: flat_tail_opaque_avx2(dst, acc, step, keep_below),
     avx512call: flat_tail_opaque_avx512(dst, acc, step, keep_below),
 }
 
-/// Width-selected opaque tail block.
-#[inline]
-pub(crate) fn flat_tail_opaque_for<const L: usize>(
-    dst: &mut [u8],
-    acc: [i32; 3],
-    step: [i32; 3],
-    keep_below: u32,
-) {
-    if L >= 16 {
-        flat_tail_opaque_w16(dst, acc, step, keep_below)
-    } else if L >= 8 {
-        flat_tail_opaque_w8(dst, acc, step, keep_below)
-    } else {
-        flat_tail_opaque::<4>(dst, acc, step, keep_below)
-    }
-}
-
 dispatch! {
     w8: flat_row_opaque_w8, w16: flat_row_opaque_w16,
     avx2: flat_row_opaque_avx2, avx512: flat_row_opaque_avx512,
+    forfn: flat_row_opaque_for,
     ret: (),
     params: (dst: &mut [u8], acc: [i32; 3], step: [i32; 3], full_blocks: usize, tail_keep: u32),
+    args: (dst, acc, step, full_blocks, tail_keep),
+    body4: flat_row_opaque::<4>(dst, acc, step, full_blocks, tail_keep),
     body8: flat_row_opaque::<8>(dst, acc, step, full_blocks, tail_keep),
     body16: flat_row_opaque::<16>(dst, acc, step, full_blocks, tail_keep),
     avx2call: flat_row_opaque_avx2(dst, acc, step, full_blocks, tail_keep),
     avx512call: flat_row_opaque_avx512(dst, acc, step, full_blocks, tail_keep),
 }
 
-/// Width-selected opaque row covering full blocks plus an
-/// optional masked tail block in one dispatch.
-#[inline]
-pub(crate) fn flat_row_opaque_for<const L: usize>(
-    dst: &mut [u8],
-    acc: [i32; 3],
-    step: [i32; 3],
-    full_blocks: usize,
-    tail_keep: u32,
-) {
-    if L >= 16 {
-        flat_row_opaque_w16(dst, acc, step, full_blocks, tail_keep)
-    } else if L >= 8 {
-        flat_row_opaque_w8(dst, acc, step, full_blocks, tail_keep)
-    } else {
-        flat_row_opaque::<4>(dst, acc, step, full_blocks, tail_keep)
-    }
-}
-
 pub(crate) fn world_block_w4(dst: &mut [u8], depth: &mut [f32], ctx: &WorldCtx) -> u32 {
     world_kernel::<4, false, false>(dst, depth, ctx, 0, 4)
-}
-
-/// Width-selected masked world tail block. The const comparisons
-/// fold away in each generic instantiation.
-#[inline]
-pub(crate) fn world_block_tail_for<const L: usize>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    ctx: &WorldCtx,
-    keep_below: u32,
-) -> u32 {
-    if L >= 16 {
-        world_block_tail_w16(dst, depth, ctx, keep_below)
-    } else if L >= 8 {
-        world_block_tail_w8(dst, depth, ctx, keep_below)
-    } else {
-        world_kernel::<4, true, false>(dst, depth, ctx, 0, keep_below)
-    }
 }
 
 dispatch! {
     uniform: UNIFORM,
     w8: world_segment_w8, w16: world_segment_w16,
     avx2: world_segment_opaque_avx2, avx512: world_segment_opaque_avx512,
+    forfn: world_segment_for,
     ret: (),
     params: (dst: &mut [u8], depth: &mut [f32], seg: &WorldSegment, uniform_packed: u32, fallbacks: &mut [core::mem::MaybeUninit<u32>]),
+    args: (dst, depth, seg, uniform_packed, fallbacks),
+    body4: world_segment_opaque::<4, UNIFORM>(dst, depth, seg, uniform_packed, fallbacks),
     body8: world_segment_opaque::<8, UNIFORM>(dst, depth, seg, uniform_packed, fallbacks),
     body16: world_segment_opaque::<16, UNIFORM>(dst, depth, seg, uniform_packed, fallbacks),
     avx2call: world_segment_opaque_avx2::<UNIFORM>(dst, depth, seg, uniform_packed, fallbacks),
     avx512call: world_segment_opaque_avx512::<UNIFORM>(dst, depth, seg, uniform_packed, fallbacks),
-}
-
-/// Width-selected opaque world segment. One dispatch covers
-/// every block up to the caller's accumulator resync.
-#[inline]
-pub(crate) fn world_segment_for<const L: usize, const UNIFORM: bool>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    seg: &WorldSegment,
-    uniform_packed: u32,
-    fallbacks: &mut [core::mem::MaybeUninit<u32>],
-) {
-    if L >= 16 {
-        world_segment_w16::<UNIFORM>(dst, depth, seg, uniform_packed, fallbacks)
-    } else if L >= 8 {
-        world_segment_w8::<UNIFORM>(dst, depth, seg, uniform_packed, fallbacks)
-    } else {
-        world_segment_opaque::<4, UNIFORM>(dst, depth, seg, uniform_packed, fallbacks)
-    }
 }
 
 /// Opaque world tail block: one masked lane block for the
@@ -1131,30 +1067,15 @@ dispatch! {
     uniform: UNIFORM,
     w8: world_tail_opaque_w8, w16: world_tail_opaque_w16,
     avx2: world_tail_opaque_avx2, avx512: world_tail_opaque_avx512,
+    forfn: world_tail_opaque_for,
     ret: u32,
     params: (dst: &mut [u8], depth: &mut [f32], seg: &WorldSegment, uniform_packed: u32, keep_below: u32),
+    args: (dst, depth, seg, uniform_packed, keep_below),
+    body4: world_tail_opaque::<4, UNIFORM>(dst, depth, seg, uniform_packed, keep_below),
     body8: world_tail_opaque::<8, UNIFORM>(dst, depth, seg, uniform_packed, keep_below),
     body16: world_tail_opaque::<16, UNIFORM>(dst, depth, seg, uniform_packed, keep_below),
     avx2call: world_tail_opaque_avx2::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below),
     avx512call: world_tail_opaque_avx512::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below),
-}
-
-/// Width-selected opaque world tail block.
-#[inline]
-pub(crate) fn world_tail_opaque_for<const L: usize, const UNIFORM: bool>(
-    dst: &mut [u8],
-    depth: &mut [f32],
-    seg: &WorldSegment,
-    uniform_packed: u32,
-    keep_below: u32,
-) -> u32 {
-    if L >= 16 {
-        world_tail_opaque_w16::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
-    } else if L >= 8 {
-        world_tail_opaque_w8::<UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
-    } else {
-        world_tail_opaque::<4, UNIFORM>(dst, depth, seg, uniform_packed, keep_below)
-    }
 }
 
 /// Backdrop depth verdict for one lane block: `(any_pass,
@@ -1180,24 +1101,15 @@ fn backdrop_verdict<const L: usize>(depth: &[f32], limit_bits: u32) -> (bool, bo
 dispatch! {
     w8: backdrop_verdict_w8, w16: backdrop_verdict_w16,
     avx2: backdrop_verdict_avx2, avx512: backdrop_verdict_avx512,
+    forfn: backdrop_verdict_for,
     ret: (bool, bool),
     params: (depth: &[f32], limit_bits: u32),
+    args: (depth, limit_bits),
+    body4: backdrop_verdict::<4>(depth, limit_bits),
     body8: backdrop_verdict::<8>(depth, limit_bits),
     body16: backdrop_verdict::<16>(depth, limit_bits),
     avx2call: backdrop_verdict_avx2(depth, limit_bits),
     avx512call: backdrop_verdict_avx512(depth, limit_bits),
-}
-
-/// Width-selected backdrop block verdict.
-#[inline]
-pub(crate) fn backdrop_verdict_for<const L: usize>(depth: &[f32], limit_bits: u32) -> (bool, bool) {
-    if L >= 16 {
-        backdrop_verdict_w16(depth, limit_bits)
-    } else if L >= 8 {
-        backdrop_verdict_w8(depth, limit_bits)
-    } else {
-        backdrop_verdict::<4>(depth, limit_bits)
-    }
 }
 
 #[cfg(test)]
