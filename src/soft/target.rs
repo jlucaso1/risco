@@ -779,6 +779,134 @@ fn depth_rejects_rect(
     cand_min > f64::from(stored_max) + 1e-5
 }
 
+/// Rectangle an entry can draw into, as a superset of the
+/// pixels its rasterizer touches.
+#[cfg(feature = "std")]
+fn world_entry_bounds(entry: super::WorldEntry, width: u32, height: u32) -> (u32, u32, u32, u32) {
+    match entry {
+        super::WorldEntry::Plan(plan) => {
+            (plan.x_start(), plan.x_end(), plan.y_start(), plan.y_end())
+        }
+        super::WorldEntry::Scalar(raw) => {
+            let xs = [raw.screen[0][0], raw.screen[1][0], raw.screen[2][0]];
+            let ys = [raw.screen[0][1], raw.screen[1][1], raw.screen[2][1]];
+            let fold = |values: [f64; 3], lo: bool, extent: u32| {
+                if lo {
+                    clamp_floor_u32(values.iter().copied().fold(f64::INFINITY, f64::min), extent)
+                } else {
+                    clamp_ceil_u32(
+                        values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                        extent,
+                    )
+                }
+            };
+            (
+                fold(xs, true, width),
+                fold(xs, false, width),
+                fold(ys, true, height),
+                fold(ys, false, height),
+            )
+        }
+    }
+}
+
+/// Fold one entry's fragment depths into a simulated depth
+/// buffer over the clip rectangle `[clip_x0, clip_x1) x
+/// [clip_y0, clip_y1)`, whose origin maps to sim index zero.
+/// The band pass uses it to reproduce the depth state the
+/// serial path sees at each ineligible entry's turn: the
+/// stored depth after any entry sequence is the pointwise
+/// minimum of the batch-start depth and every in-range
+/// fragment depth drawn so far, and the kernels write exactly
+/// the scalar depth narrowed to f32 (up to a cast-boundary ulp),
+/// so this fold matches the serial buffer. Coverage, the
+/// inverse-w check and the range test mirror
+/// `eval_world_pixel`.
+#[cfg(feature = "std")]
+fn apply_world_entry_depth(
+    entry: super::WorldEntry,
+    sim: &mut [f32],
+    sim_width: u32,
+    clip_x0: u32,
+    clip_y0: u32,
+    clip_x1: u32,
+    clip_y1: u32,
+) {
+    let (raw, top_left, area, x0, x1, y0, y1) = match entry {
+        super::WorldEntry::Plan(plan) => (
+            *plan.raw(),
+            plan.top_left(),
+            plan.area(),
+            plan.x_start().max(clip_x0),
+            plan.x_end().min(clip_x1),
+            plan.y_start().max(clip_y0),
+            plan.y_end().min(clip_y1),
+        ),
+        super::WorldEntry::Scalar(raw_in) => {
+            let (raw, top_left, area) = super::normalize_world(&raw_in);
+            let xs = [raw.screen[0][0], raw.screen[1][0], raw.screen[2][0]];
+            let ys = [raw.screen[0][1], raw.screen[1][1], raw.screen[2][1]];
+            let x0 = clamp_floor_u32(xs.iter().copied().fold(f64::INFINITY, f64::min), clip_x1)
+                .max(clip_x0);
+            let x1 = clamp_ceil_u32(
+                xs.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                clip_x1,
+            )
+            .min(clip_x1);
+            let y0 = clamp_floor_u32(ys.iter().copied().fold(f64::INFINITY, f64::min), clip_y1)
+                .max(clip_y0);
+            let y1 = clamp_ceil_u32(
+                ys.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                clip_y1,
+            )
+            .min(clip_y1);
+            (raw, top_left, area, x0, x1, y0, y1)
+        }
+    };
+    if !(area.is_finite() && area > 0.) || x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let xs = [raw.screen[0][0], raw.screen[1][0], raw.screen[2][0]];
+    let ys = [raw.screen[0][1], raw.screen[1][1], raw.screen[2][1]];
+    for y in y0..y1 {
+        let py = f64::from(y) + 0.5;
+        for x in x0..x1 {
+            let w = weights_at(xs, ys, f64::from(x) + 0.5, py);
+            let mut iw = 0.;
+            let mut zw = 0.;
+            let mut covered = true;
+            for i in 0..3 {
+                if !(w[i] > 0. || (w[i] == 0. && top_left[i])) {
+                    covered = false;
+                    break;
+                }
+                let lambda = w[i] / area;
+                iw += lambda * raw.inv_w[i];
+                zw += lambda * raw.depth[i];
+            }
+            if !covered || !(iw.is_finite() && iw > 0.) || !(0. ..=1.).contains(&zw) {
+                continue;
+            }
+            let depth32 = zw as f32;
+            let index = (y - clip_y0) as usize * sim_width as usize + (x - clip_x0) as usize;
+            if let Some(slot) = sim.get_mut(index)
+                && depth32 < *slot
+            {
+                *slot = depth32;
+            }
+        }
+    }
+}
+
+/// Extra margin on the simulated reject test in the band pass.
+/// Kernel depth candidates are the scalar f64 depth narrowed
+/// to f32 up to a few f64 ulps before the cast, so simulated
+/// and serial stored depths differ by at most a cast-boundary
+/// f32 ulp. Requiring this much more than the serial margins
+/// keeps a simulated reject sound at the serial turn.
+#[cfg(feature = "std")]
+const SIM_REJECT_MARGIN: f64 = 2e-7;
+
 /// Classify one projected world triangle into a scratch entry.
 /// Matches the retained stream builder: the per-triangle plan
 /// proof gates kernel use, an ineligible triangle keeps its own
@@ -805,7 +933,11 @@ fn world_entry_for(
     // reject below runs against the batch-start buffer, which
     // is an upper bound for every later serial state (stored
     // depth only decreases within a batch), so a reject here
-    // is also a reject serially at this triangle's turn.
+    // is also a reject serially at this triangle's turn. The
+    // converse needs the turn-time depth, including occluders
+    // earlier in this batch, so the band pass re-evaluates
+    // each surviving Scalar entry against a simulated depth
+    // buffer before applying the guard downgrade.
     let ys = [raw.screen[0][1], raw.screen[1][1], raw.screen[2][1]];
     let y0 = clamp_floor_u32(ys.iter().copied().fold(f64::INFINITY, f64::min), height);
     let y1 = clamp_ceil_u32(ys.iter().copied().fold(f64::NEG_INFINITY, f64::max), height);
@@ -1408,15 +1540,187 @@ impl Target<'_> {
         // Serial guard parity: the single-threaded path turns
         // every entry after the first ineligible one scalar.
         // Mirror that ordering here so thread count cannot
-        // change pixels.
-        let mut guard_tripped = false;
-        for entry in scratch.world.iter_mut() {
-            match entry {
-                Some(super::WorldEntry::Scalar(_)) => guard_tripped = true,
-                Some(super::WorldEntry::Plan(plan)) if guard_tripped => {
-                    *entry = Some(super::WorldEntry::Scalar(*plan.raw()));
+        // change pixels. Build-time classification tested
+        // ineligible entries against the batch-start depth, so
+        // an entry an earlier same-batch occluder rejects at
+        // its serial turn still looks drawable here. Re-evaluate
+        // each Scalar entry against the turn-time depth instead:
+        // fold earlier entries into a buffer over just this
+        // entry's rect, seeded from the batch-start depth, and
+        // drop the entry when the serial reject proof fires on
+        // it, so it cannot trip the guard. The first entry the
+        // simulation cannot reject trips the guard exactly as
+        // serial drawing does, and no later entry needs
+        // simulating.
+        let width = self.width;
+        let pixels = width as usize * height as usize;
+        let last_scalar = scratch
+            .world
+            .iter()
+            .rposition(|entry| matches!(entry, Some(super::WorldEntry::Scalar(_))));
+        let mut guard_done = false;
+        if let Some(last_scalar) = last_scalar.filter(|_| self.depth.len() == pixels) {
+            // Bounding-box area of every entry before the last
+            // scalar: the cost of one full-frame simulation.
+            // Localized evaluation over each scalar rect may
+            // spend at most this much before switching to that
+            // simulation, which bounds the pass at roughly
+            // twice the full simulation in the worst case.
+            let mut budget: u64 = 0;
+            for entry in scratch.world[..last_scalar].iter().flatten() {
+                let (x0, x1, y0, y1) = world_entry_bounds(*entry, width, height);
+                budget = budget.saturating_add(
+                    u64::from(x1.saturating_sub(x0)) * u64::from(y1.saturating_sub(y0)),
+                );
+            }
+            guard_done = true;
+            let mut visits: u64 = 0;
+            // Once set, `sim_depth` holds the full-frame
+            // simulation with this many leading entries folded in.
+            let mut full_applied: Option<usize> = None;
+            for index in 0..scratch.world.len() {
+                let Some(super::WorldEntry::Scalar(raw)) = scratch.world[index] else {
+                    continue;
+                };
+                let (x0, x1, y0, y1) =
+                    world_entry_bounds(super::WorldEntry::Scalar(raw), width, height);
+                let cand_min = raw.depth.iter().copied().fold(f64::INFINITY, f64::min);
+                // An empty rect reads no stored depth in either
+                // path, so it needs no simulation margin.
+                let cand_eff = if x1 > x0 && y1 > y0 {
+                    cand_min - SIM_REJECT_MARGIN
+                } else {
+                    cand_min
+                };
+                let mut rejected = x1 <= x0 || y1 <= y0;
+                if rejected {
+                    rejected = cand_eff > 1e-5;
                 }
-                _ => {}
+                if x1 > x0 && y1 > y0 {
+                    let mut switch_to_full = full_applied.is_some();
+                    if !switch_to_full {
+                        let rect_w = (x1 - x0) as usize;
+                        let rect_h = (y1 - y0) as usize;
+                        // Size once to a full frame, the largest
+                        // rect or simulation this target can ask
+                        // for, so later growth never allocates.
+                        // Clear first: reserving against the
+                        // previous rect length would grow past
+                        // the frame size on every switch.
+                        scratch.sim_depth.clear();
+                        if reserve_exact(&mut scratch.sim_depth, pixels).is_ok() {
+                            scratch.sim_depth.resize(rect_w * rect_h, 0.);
+                            for (row, yy) in (y0..y1).enumerate() {
+                                let base = yy as usize * width as usize + x0 as usize;
+                                scratch.sim_depth[row * rect_w..(row + 1) * rect_w]
+                                    .copy_from_slice(&self.depth[base..base + rect_w]);
+                            }
+                            rejected = depth_rejects_rect(
+                                &scratch.sim_depth,
+                                rect_w as u32,
+                                0,
+                                rect_w as u32,
+                                0,
+                                rect_h as u32,
+                                cand_eff,
+                            );
+                            for earlier in 0..index {
+                                if rejected {
+                                    break;
+                                }
+                                let Some(entry) = scratch.world[earlier] else {
+                                    continue;
+                                };
+                                let (ex0, ex1, ey0, ey1) = world_entry_bounds(entry, width, height);
+                                let (cx0, cy0) = (ex0.max(x0), ey0.max(y0));
+                                let (cx1, cy1) = (ex1.min(x1), ey1.min(y1));
+                                if cx1 <= cx0 || cy1 <= cy0 {
+                                    continue;
+                                }
+                                visits = visits
+                                    .saturating_add(u64::from(cx1 - cx0) * u64::from(cy1 - cy0));
+                                apply_world_entry_depth(
+                                    entry,
+                                    &mut scratch.sim_depth,
+                                    rect_w as u32,
+                                    cx0,
+                                    cy0,
+                                    cx1,
+                                    cy1,
+                                );
+                                if visits > budget {
+                                    switch_to_full = true;
+                                    break;
+                                }
+                                rejected = depth_rejects_rect(
+                                    &scratch.sim_depth,
+                                    rect_w as u32,
+                                    0,
+                                    rect_w as u32,
+                                    0,
+                                    rect_h as u32,
+                                    cand_eff,
+                                );
+                            }
+                        }
+                    }
+                    if switch_to_full {
+                        if full_applied.is_none() {
+                            scratch.sim_depth.clear();
+                            if reserve_exact(&mut scratch.sim_depth, pixels).is_ok() {
+                                scratch.sim_depth.extend_from_slice(&self.depth[..]);
+                                full_applied = Some(0);
+                            }
+                        }
+                        if let Some(applied) = full_applied {
+                            for earlier in applied..index {
+                                if let Some(entry) = scratch.world[earlier] {
+                                    apply_world_entry_depth(
+                                        entry,
+                                        &mut scratch.sim_depth,
+                                        width,
+                                        0,
+                                        0,
+                                        width,
+                                        height,
+                                    );
+                                }
+                            }
+                            full_applied = Some(index + 1);
+                            rejected = depth_rejects_rect(
+                                &scratch.sim_depth,
+                                width,
+                                x0,
+                                x1,
+                                y0,
+                                y1,
+                                cand_eff,
+                            );
+                        }
+                    }
+                }
+                if rejected {
+                    scratch.world[index] = None;
+                    continue;
+                }
+                for entry in scratch.world.iter_mut().skip(index + 1) {
+                    if let Some(super::WorldEntry::Plan(plan)) = entry {
+                        *entry = Some(super::WorldEntry::Scalar(*plan.raw()));
+                    }
+                }
+                break;
+            }
+        }
+        if !guard_done {
+            let mut guard_tripped = false;
+            for entry in scratch.world.iter_mut() {
+                match entry {
+                    Some(super::WorldEntry::Scalar(_)) => guard_tripped = true,
+                    Some(super::WorldEntry::Plan(plan)) if guard_tripped => {
+                        *entry = Some(super::WorldEntry::Scalar(*plan.raw()));
+                    }
+                    _ => {}
+                }
             }
         }
         build_world_bands_into(

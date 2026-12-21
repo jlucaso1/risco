@@ -89,6 +89,7 @@ impl Offscreen {
                 world_bands: Vec::new(),
                 world_band_entries: Vec::new(),
                 band_cursors: Vec::new(),
+                sim_depth: Vec::new(),
             }),
             #[cfg(all(feature = "soft", feature = "std"))]
             pool: None,
@@ -539,6 +540,7 @@ impl<'a> SurfaceMut<'a> {
                 world_bands: Vec::new(),
                 world_band_entries: Vec::new(),
                 band_cursors: Vec::new(),
+                sim_depth: Vec::new(),
             }),
             #[cfg(all(feature = "soft", feature = "std"))]
             pool: None,
@@ -2976,6 +2978,122 @@ mod tests {
             .unwrap();
         batch
             .mesh_instance(&sphere_mesh(), crate::Transform3D::IDENTITY)
+            .unwrap();
+        let draw = |threads: usize| {
+            let mut target = Offscreen::with_threads(512, 384, threads).unwrap();
+            target
+                .draw_composition(&Composition {
+                    clear: [9, 16, 33, 255],
+                    camera: Camera::default(),
+                    layers: [Layer::World(&batch)],
+                })
+                .unwrap();
+            target.pixels().to_vec()
+        };
+        let one = draw(1);
+        assert_eq!(draw(4), one, "threads=4 diverged from serial");
+        assert_eq!(draw(8), one, "threads=8 diverged from serial");
+    }
+
+    /// A plan-ineligible sliver that an earlier triangle in the
+    /// same batch depth-rejects must not trip the scratch guard:
+    /// serial rendering rejects it at its turn, after the
+    /// occluder has written depth, and keeps later plans on the
+    /// kernel. Scratch builds classify against the depth at
+    /// batch start, which has no occluder yet, so the band pass
+    /// re-evaluates the sliver against the simulated depth at
+    /// its turn before downgrading anything. Output bytes must
+    /// not depend on the worker count.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    #[test]
+    fn soft_world_same_batch_occluded_sliver_does_not_trip_the_scratch_guard() {
+        let mut batch = Batch::default();
+        let quad_color: Color = [180, 40, 40, 255];
+        let bl = Vertex::new([-3., -2.25, 2.5], quad_color);
+        let br = Vertex::new([3., -2.25, 2.5], quad_color);
+        let tr = Vertex::new([3., 2.25, 2.5], quad_color);
+        let tl = Vertex::new([-3., 2.25, 2.5], quad_color);
+        batch.triangle([bl, br, tr]).unwrap();
+        batch.triangle([bl, tr, tl]).unwrap();
+        // Thin diagonal sliver behind the occluder, one f32 ulp
+        // thick at the far corner, so the plan sliver guard
+        // rejects it while its bounding rect stays on screen.
+        batch
+            .triangle([
+                Vertex::new([-2., -2., 0.], [0, 255, 0, 255]),
+                Vertex::new([2., 2., 0.], [0, 255, 0, 255]),
+                Vertex::new([2., 2.0000002, 0.], [0, 255, 0, 255]),
+            ])
+            .unwrap();
+        // Visible gradients in front of the occluder. Their
+        // kernel bytes differ from the scalar bytes somewhere,
+        // so a spurious guard trip shows up as a byte diff.
+        batch
+            .triangle([
+                Vertex::new([-1.6, -1.3, 3.2], [255, 30, 20, 255]),
+                Vertex::new([1.9, -1.0, 3.2], [30, 255, 120, 255]),
+                Vertex::new([0.3, 1.7, 3.2], [40, 90, 255, 190]),
+            ])
+            .unwrap();
+        batch
+            .triangle([
+                Vertex::new([-1.9, 1.5, 3.6], [240, 200, 30, 255]),
+                Vertex::new([0.2, 1.9, 3.6], [30, 220, 240, 255]),
+                Vertex::new([2.0, 0.4, 3.6], [200, 60, 220, 220]),
+            ])
+            .unwrap();
+        let draw = |threads: usize| {
+            let mut target = Offscreen::with_threads(512, 384, threads).unwrap();
+            target
+                .draw_composition(&Composition {
+                    clear: [9, 16, 33, 255],
+                    camera: Camera::default(),
+                    layers: [Layer::World(&batch)],
+                })
+                .unwrap();
+            target.pixels().to_vec()
+        };
+        let one = draw(1);
+        assert_eq!(draw(4), one, "threads=4 diverged from serial");
+        assert_eq!(draw(8), one, "threads=8 diverged from serial");
+    }
+
+    /// The visible counterpart of the same-batch occluder case:
+    /// a plan-ineligible sliver in front of the occluder draws
+    /// and trips the serial guard, so later gradients replay
+    /// scalar at every thread count. The simulated turn-time
+    /// depth must not drop it.
+    #[cfg(all(feature = "soft", feature = "std"))]
+    #[test]
+    fn soft_world_visible_sliver_still_trips_the_scratch_guard() {
+        let mut batch = Batch::default();
+        let quad_color: Color = [180, 40, 40, 255];
+        let bl = Vertex::new([-3., -2.25, 2.5], quad_color);
+        let br = Vertex::new([3., -2.25, 2.5], quad_color);
+        let tr = Vertex::new([3., 2.25, 2.5], quad_color);
+        let tl = Vertex::new([-3., 2.25, 2.5], quad_color);
+        batch.triangle([bl, br, tr]).unwrap();
+        batch.triangle([bl, tr, tl]).unwrap();
+        batch
+            .triangle([
+                Vertex::new([-2., -2., 3.], [0, 255, 0, 255]),
+                Vertex::new([2., 2., 3.], [0, 255, 0, 255]),
+                Vertex::new([2., 2.0000002, 3.], [0, 255, 0, 255]),
+            ])
+            .unwrap();
+        batch
+            .triangle([
+                Vertex::new([-1.6, -1.3, 3.2], [255, 30, 20, 255]),
+                Vertex::new([1.9, -1.0, 3.2], [30, 255, 120, 255]),
+                Vertex::new([0.3, 1.7, 3.2], [40, 90, 255, 190]),
+            ])
+            .unwrap();
+        batch
+            .triangle([
+                Vertex::new([-1.9, 1.5, 3.6], [240, 200, 30, 255]),
+                Vertex::new([0.2, 1.9, 3.6], [30, 220, 240, 255]),
+                Vertex::new([2.0, 0.4, 3.6], [200, 60, 220, 220]),
+            ])
             .unwrap();
         let draw = |threads: usize| {
             let mut target = Offscreen::with_threads(512, 384, threads).unwrap();
