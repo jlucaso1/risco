@@ -413,11 +413,7 @@ impl Batch {
         if width < 0. {
             return Err(Error::InvalidGeometry);
         }
-        let fill = self
-            .vertices
-            .get_mut(range.start..range.end)
-            .ok_or(Error::InvalidHandle)?;
-        let right = fill[0].position[0] + width;
+        let right = self.rect_slice(&range)?[0].position[0] + width;
         // A NaN or infinite width lands here as a non-finite right edge.
         // Validate before marking or writing. A failed update must not
         // mark a Vulkan upload revision for vertices that stay unchanged.
@@ -425,10 +421,8 @@ impl Batch {
             return Err(Error::InvalidGeometry);
         }
         // B and both copies of C form the right edge in ABC, ACD order.
-        #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
-        if self.retained.is_some() {
-            self.upload.mark(range.start..range.end);
-        }
+        self.mark_upload(range.clone());
+        let fill = self.rect_slice_mut(range)?;
         for i in [1, 2, 4] {
             fill[i].position[0] = right;
         }

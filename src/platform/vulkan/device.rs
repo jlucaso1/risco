@@ -165,6 +165,19 @@ pub(super) fn enumerate<T: Default + Copy>(
     Ok(unsafe { Vec::from_raw_parts(ptr.cast::<T>(), count, cap) })
 }
 
+/// Who owns the instance and device handles. A shared instance is
+/// released by the last owner under the shared lock. Borrowed handles
+/// belong to the host, so drop destroys nothing.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Ownership {
+    #[default]
+    Owned,
+    #[cfg(target_os = "linux")]
+    Shared,
+    #[cfg(feature = "embed")]
+    Borrowed,
+}
+
 #[derive(Default)]
 pub(super) struct Context {
     pub instance: vk::Instance,
@@ -181,10 +194,7 @@ pub(super) struct Context {
     pub memory_budget_enabled: bool,
     #[cfg(test)]
     pub properties2_enabled: bool,
-    #[cfg(target_os = "linux")]
-    shared_instance: bool,
-    #[cfg(feature = "embed")]
-    borrowed: bool,
+    ownership: Ownership,
 }
 
 impl Context {
@@ -263,7 +273,7 @@ impl Context {
             if let Some(instance) = shared_instance {
                 return Ok(Self {
                     instance,
-                    shared_instance: true,
+                    ownership: Ownership::Shared,
                     #[cfg(test)]
                     properties2_enabled,
                     ..Self::default()
@@ -433,7 +443,7 @@ impl Context {
                 device,
                 family,
                 queue,
-                borrowed: true,
+                ownership: Ownership::Borrowed,
                 ..Self::default()
             };
             vk::get_physical_device_properties(physical, &mut ctx.properties);
@@ -446,7 +456,7 @@ impl Context {
 impl Drop for Context {
     fn drop(&mut self) {
         #[cfg(feature = "embed")]
-        if self.borrowed {
+        if self.ownership == Ownership::Borrowed {
             return;
         }
         unsafe {
@@ -456,31 +466,34 @@ impl Drop for Context {
             if !self.surface.0.is_null() {
                 vk::destroy_surface(self.instance, self.surface, null());
             }
-            #[cfg(target_os = "linux")]
-            if self.shared_instance {
-                if !self.instance.0.is_null() {
-                    // Destroy under the lock so a concurrent creation
-                    // cannot slip between the last owner dropping and
-                    // the shared instance being destroyed.
-                    let mut shared = SHARED_INSTANCE
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    if let Some(owner) = shared.as_mut() {
-                        debug_assert_eq!(owner.instance.0, self.instance.0);
-                        owner.owners -= 1;
-                        if owner.owners == 0
-                            && let Some(owner) = shared.take()
-                        {
-                            vk::destroy_instance(owner.instance, null());
+            match self.ownership {
+                #[cfg(feature = "embed")]
+                Ownership::Borrowed => {}
+                #[cfg(target_os = "linux")]
+                Ownership::Shared => {
+                    if !self.instance.0.is_null() {
+                        // Destroy under the lock so a concurrent creation
+                        // cannot slip between the last owner dropping and
+                        // the shared instance being destroyed.
+                        let mut shared = SHARED_INSTANCE
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if let Some(owner) = shared.as_mut() {
+                            debug_assert_eq!(owner.instance.0, self.instance.0);
+                            owner.owners -= 1;
+                            if owner.owners == 0
+                                && let Some(owner) = shared.take()
+                            {
+                                vk::destroy_instance(owner.instance, null());
+                            }
                         }
                     }
                 }
-            } else if !self.instance.0.is_null() {
-                vk::destroy_instance(self.instance, null());
-            }
-            #[cfg(not(target_os = "linux"))]
-            if !self.instance.0.is_null() {
-                vk::destroy_instance(self.instance, null());
+                Ownership::Owned => {
+                    if !self.instance.0.is_null() {
+                        vk::destroy_instance(self.instance, null());
+                    }
+                }
             }
         }
     }

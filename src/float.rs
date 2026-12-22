@@ -302,16 +302,13 @@ fn sin_cos64_soft(x: f64) -> (f64, f64) {
         let count = round64_soft(x * TWO_OVER_PI);
         let r = ((x - count * PIO2_HI) - count * PIO2_MID) - count * PIO2_LO;
         let (sin_r, cos_r) = sin_cos_taylor(r);
-        let quadrant = count % 4.;
-        let quadrant = if quadrant < 0. {
-            quadrant + 4.
-        } else {
-            quadrant
-        };
+        // The count is integer-valued and below 2^22 in magnitude
+        // here, so the quadrant is exact as an integer.
+        let quadrant = (count as i64).rem_euclid(4);
         return match quadrant {
-            0. => (sin_r, cos_r),
-            1. => (cos_r, -sin_r),
-            2. => (-sin_r, -cos_r),
+            0 => (sin_r, cos_r),
+            1 => (cos_r, -sin_r),
+            2 => (-sin_r, -cos_r),
             _ => (-cos_r, sin_r),
         };
     }

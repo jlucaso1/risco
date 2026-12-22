@@ -409,15 +409,12 @@ fn retention_fits(bytes: Option<usize>) -> bool {
 fn cache_entry_bytes(entry: &super::PlanCache) -> usize {
     let (plan_entries, entry_bytes, band_elems) = match &entry.kind {
         super::CacheKind::Flat(plans) => (plans.len(), size_of::<Option<super::FlatEntry>>(), 0),
-        super::CacheKind::World {
-            plans,
-            bands,
-            band_entries,
-            ..
-        } => (
+        super::CacheKind::World { plans, bands, .. } => (
             plans.len(),
             size_of::<Option<super::WorldEntry>>(),
-            bands.len() + band_entries.len(),
+            bands
+                .as_ref()
+                .map_or(0, |bands| bands.offsets.len() + bands.entries.len()),
         ),
     };
     retention_bytes(entry.snapshot.len(), plan_entries, entry_bytes, band_elems)
@@ -426,7 +423,13 @@ fn cache_entry_bytes(entry: &super::PlanCache) -> usize {
 
 fn cache_enforce_cap(cache: &mut Vec<super::PlanCache>) {
     cache.truncate(PLAN_CACHE_ENTRIES);
-    while cache.len() > 1 && cache.iter().map(cache_entry_bytes).sum::<usize>() > CACHE_MAX_BYTES {
+    while cache.len() > 1
+        && cache
+            .iter()
+            .map(cache_entry_bytes)
+            .fold(0usize, usize::saturating_add)
+            > CACHE_MAX_BYTES
+    {
         cache.pop();
     }
 }
@@ -524,19 +527,19 @@ impl StripCtx<'_> {
         } else {
             unsafe { core::slice::from_raw_parts_mut(self.pixels_base, 0) }
         };
-        let depth = if self.depth_len < self.width as usize * self.height as usize {
-            // A stale depth buffer from before a resize does not
-            // match this target extent. Hand out an empty slice:
-            // flat jobs never read depth, and world jobs arrive
-            // only after the public wrapper sized the buffer.
-            unsafe { core::slice::from_raw_parts_mut(self.depth_base, 0) }
-        } else if self.depth_len == 0 {
-            unsafe { core::slice::from_raw_parts_mut(self.depth_base, 0) }
-        } else {
-            let offset = top as usize * self.width as usize;
-            let len = (bottom - top) as usize * self.width as usize;
-            unsafe { core::slice::from_raw_parts_mut(self.depth_base.add(offset), len) }
-        };
+        let depth =
+            if self.depth_len < self.width as usize * self.height as usize || self.depth_len == 0 {
+                // A stale depth buffer from before a resize does not
+                // match this target extent, and an unsized buffer has
+                // no base pointer to slice. Hand out an empty slice:
+                // flat jobs never read depth, and world jobs arrive
+                // only after the public wrapper sized the buffer.
+                unsafe { core::slice::from_raw_parts_mut(self.depth_base, 0) }
+            } else {
+                let offset = top as usize * self.width as usize;
+                let len = (bottom - top) as usize * self.width as usize;
+                unsafe { core::slice::from_raw_parts_mut(self.depth_base.add(offset), len) }
+            };
         Target {
             pixels,
             width: self.width,
@@ -748,18 +751,17 @@ fn strip_run_flat_stream(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id:
 /// index. Shared by the retained stream and scratch runners,
 /// which resolve a band reference to its entry differently: the
 /// retained stream indexes its plan list directly, the scratch
-/// segments decode a packed segment and local position. An
-/// empty band index (the builder fallback both callers store)
-/// scans every entry instead. Band lists preserve batch order,
-/// so per-pixel order matches serial replay either way.
+/// segments decode a packed segment and local position. Without
+/// a band index the runner scans every entry instead. Band lists
+/// preserve batch order, so per-pixel order matches serial replay
+/// either way.
 #[cfg(feature = "std")]
 #[allow(clippy::too_many_arguments)]
 fn strip_run_world_entries<'a, R, I>(
     ctx: &StripCtx<'_>,
     resolve: R,
     fallback: I,
-    bands: &[u32],
-    band_entries: &[u32],
+    bands: Option<(&[u32], &[u32])>,
     top: u32,
     bottom: u32,
     id: usize,
@@ -767,7 +769,7 @@ fn strip_run_world_entries<'a, R, I>(
     R: Fn(u32) -> Option<&'a super::WorldEntry>,
     I: Iterator<Item = &'a super::WorldEntry>,
 {
-    if bands.is_empty() {
+    let Some((bands, band_entries)) = bands else {
         let mut sub = ctx.subtarget(top, bottom);
         ctx.fill_pending(&mut sub);
         for entry in fallback {
@@ -775,7 +777,7 @@ fn strip_run_world_entries<'a, R, I>(
         }
         ctx.finish(id, top, bottom, &sub);
         return;
-    }
+    };
     // Visit only the bands this chunk overlaps, with the
     // subtarget clamped to each band so an entry spanning two
     // bands draws each row exactly once.
@@ -813,22 +815,20 @@ fn strip_run_world_stream(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id
     // mutation. `ctx.finish` writes only the per-worker
     // depth-minimum and guard-flag slots, never the cache.
     let cache: &Vec<super::PlanCache> = unsafe { &*(*ctx.cache).get() };
-    let (plans, bands, band_entries): (&[Option<super::WorldEntry>], &[u32], &[u32]) =
-        match &cache[index].kind {
-            super::CacheKind::World {
-                plans,
-                bands,
-                band_entries,
-                ..
-            } => (plans, bands, band_entries),
-            super::CacheKind::Flat(_) => (&[], &[], &[]),
-        };
+    let (plans, bands) = match &cache[index].kind {
+        super::CacheKind::World { plans, bands, .. } => (
+            plans.as_slice(),
+            bands
+                .as_ref()
+                .map(|bands| (bands.offsets.as_slice(), bands.entries.as_slice())),
+        ),
+        super::CacheKind::Flat(_) => (&[][..], None),
+    };
     strip_run_world_entries(
         ctx,
         |reference| plans.get(reference as usize).and_then(Option::as_ref),
         plans.iter().flatten(),
         bands,
-        band_entries,
         top,
         bottom,
         id,
@@ -1341,14 +1341,14 @@ where
 }
 
 /// Row-band index for one retained world stream, built once
-/// beside the plans into fresh buffers. Empty on any builder
+/// beside the plans into fresh buffers. `None` on any builder
 /// failure, and the strip runner falls back to scanning every
 /// entry per chunk then. References are plan indices, the
 /// same values the retained runner resolves through its list.
 #[cfg(feature = "std")]
-fn build_world_bands(plans: &[Option<super::WorldEntry>], height: u32) -> (Vec<u32>, Vec<u32>) {
+fn build_world_bands(plans: &[Option<super::WorldEntry>], height: u32) -> Option<super::RowBands> {
     if height == 0 || plans.len() > u32::MAX as usize {
-        return (Vec::new(), Vec::new());
+        return None;
     }
     let mut bands = Vec::new();
     let mut band_entries = Vec::new();
@@ -1365,9 +1365,12 @@ fn build_world_bands(plans: &[Option<super::WorldEntry>], height: u32) -> (Vec<u
         &mut band_entries,
         &mut cursors,
     ) {
-        (bands, band_entries)
+        Some(super::RowBands {
+            offsets: bands,
+            entries: band_entries,
+        })
     } else {
-        (Vec::new(), Vec::new())
+        None
     }
 }
 
@@ -1557,7 +1560,10 @@ fn strip_run_scratch_world(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, i
         return;
     }
     let segments = ctx.scratch_world_segments();
-    let (bands, band_entries) = ctx.scratch_world_bands();
+    let (offsets, entries) = ctx.scratch_world_bands();
+    // The scratch build proved the index before dispatch, so an
+    // empty offsets vec here can only mean the pre-build state.
+    let bands = (!offsets.is_empty()).then_some((offsets, entries));
     strip_run_world_entries(
         ctx,
         |reference| {
@@ -1569,7 +1575,6 @@ fn strip_run_scratch_world(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, i
         },
         segments.iter().flat_map(|entries| entries.iter()).flatten(),
         bands,
-        band_entries,
         top,
         bottom,
         id,
@@ -1739,7 +1744,7 @@ impl Target<'_> {
             StripJob::ScratchWorld => (4, 16),
             StripJob::WorldStream { index }
                 if entries >= 512
-                    && matches!(&self.cache_ref()[*index].kind, super::CacheKind::World { bands, .. } if !bands.is_empty()) =>
+                    && matches!(&self.cache_ref()[*index].kind, super::CacheKind::World { bands, .. } if bands.is_some()) =>
             {
                 (4, 16)
             }
@@ -2053,7 +2058,6 @@ impl Target<'_> {
             .iter()
             .flatten()
             .any(|entry| matches!(entry, Some(super::WorldEntry::Scalar(_))));
-        let mut guard_done = false;
         if any_scalar && self.depth.len() == pixels {
             // Localized evaluation may spend at most four
             // full-frame scans of counted overlap visits
@@ -2065,7 +2069,6 @@ impl Target<'_> {
             // precompute over every entry, more than the
             // simulation it bounded on dense batches.
             let budget: u64 = (pixels as u64).saturating_mul(4);
-            guard_done = true;
             let mut visits: u64 = 0;
             // Once set, `sim_depth` holds the full-frame
             // simulation with this many leading entries folded in.
@@ -2212,8 +2215,7 @@ impl Target<'_> {
                 }
                 break;
             }
-        }
-        if !guard_done && any_scalar {
+        } else if any_scalar {
             let mut guard_tripped = false;
             for position in 0..positions {
                 let Some(slot) = scratch_world_slot_mut(&mut scratch.world_segments, position)
@@ -2515,21 +2517,14 @@ impl Target<'_> {
             }
             alpha_row = round_i64(src[3] * 16_777_216.) + i64::from(alpha_step_q_y) * rows_down;
         }
-        if walk.ok {
-            walk.resync(
-                plan.step_w_x(),
-                plan.inv_step_w_x(),
-                plan.guard_eps(),
-                plan.x_start(),
-                &anchor_w,
-            );
-            if walk.ok {
-                let rows_down = i64::from(y_lo - anchor_y);
-                for i in 0..3 {
-                    walk.cross[i] += walk.slope[i] * rows_down;
-                }
-            }
-        }
+        walk.resync(
+            plan.step_w_x(),
+            plan.inv_step_w_x(),
+            plan.guard_eps(),
+            plan.x_start(),
+            &anchor_w,
+        );
+        walk.step_down(i64::from(y_lo - anchor_y));
         for y in y_lo..y_hi {
             let py = f64::from(y) + 0.5;
             if (y - tri_top) % 256 == 0 {
@@ -2541,37 +2536,33 @@ impl Target<'_> {
                     }
                     alpha_row = round_i64(src[3] * 16_777_216.);
                 }
-                if walk.ok {
-                    walk.resync(
-                        plan.step_w_x(),
-                        plan.inv_step_w_x(),
-                        plan.guard_eps(),
-                        plan.x_start(),
-                        &w0,
-                    );
-                }
-            }
-            let (outer_first, first, last, outer_last) = if walk.ok {
-                walk.span(
-                    plan.step_w_x(),
-                    plan.guard_eps(),
-                    plan.x_start(),
-                    plan.x_end(),
-                    &w0,
-                )
-            } else {
-                interior_span(
+                walk.resync(
                     plan.step_w_x(),
                     plan.inv_step_w_x(),
                     plan.guard_eps(),
                     plan.x_start(),
+                    &w0,
+                );
+            }
+            let (outer_first, first, last, outer_last) = walk
+                .span(
+                    plan.step_w_x(),
+                    plan.guard_eps(),
+                    plan.x_start(),
                     plan.x_end(),
                     &w0,
                 )
-            };
-            if walk.ok {
-                walk.step_row();
-            }
+                .unwrap_or_else(|| {
+                    interior_span(
+                        plan.step_w_x(),
+                        plan.inv_step_w_x(),
+                        plan.guard_eps(),
+                        plan.x_start(),
+                        plan.x_end(),
+                        &w0,
+                    )
+                });
+            walk.step_row();
             let row_w0 = w0;
             for i in 0..3 {
                 w0[i] += step_w_y[i];
@@ -2657,7 +2648,7 @@ impl Target<'_> {
                     // loads), as in the separate tail path below.
                     let tail_x = x + (seg_blocks * L) as u32;
                     let has_tail = tail_x < last && tail_x + L as u32 <= self.width;
-                    let mut acc_block = [0i32; 4];
+                    let mut acc_block = [0i32; 3];
                     for c in 0..3 {
                         acc_block[c] = acc_at[c] as i32;
                         acc_at[c] += i64::from(step_q[c]) * seg_px;
@@ -2717,7 +2708,7 @@ impl Target<'_> {
                         alpha_at = round_i64(src[3] * 16_777_216.);
                         resync_x = i64::from(x);
                     }
-                    let mut acc_block = [0i32; 4];
+                    let mut acc_block = [0i32; 3];
                     for c in 0..3 {
                         acc_block[c] = acc_at[c].clamp(-(255 << 16), 2 * (255 << 16)) as i32;
                         acc_at[c] += i64::from(step_q[c]) * L as i64;
@@ -2725,10 +2716,12 @@ impl Target<'_> {
                     let ctx = super::FlatCtx {
                         acc: acc_block,
                         step: step_q,
-                        alpha_acc: alpha_at.clamp(0, 1 << 24) as i32,
-                        alpha_step: alpha_step_q,
-                        blend,
-                        const_alpha_q,
+                        blend: super::FlatBlend::new(
+                            blend,
+                            const_alpha_q,
+                            alpha_at.clamp(0, 1 << 24) as i32,
+                            alpha_step_q,
+                        ),
                     };
                     alpha_at += i64::from(alpha_step_q) * L as i64;
                     let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
@@ -2756,7 +2749,7 @@ impl Target<'_> {
                     }
                     alpha_at = round_i64(src[3] * 16_777_216.);
                 }
-                let mut acc_block = [0i32; 4];
+                let mut acc_block = [0i32; 3];
                 for c in 0..3 {
                     acc_block[c] = if opaque {
                         acc_at[c] as i32
@@ -2793,10 +2786,12 @@ impl Target<'_> {
                     let ctx = super::FlatCtx {
                         acc: acc_block,
                         step: step_q,
-                        alpha_acc: alpha_value.clamp(0, 1 << 24) as i32,
-                        alpha_step: alpha_step_q,
-                        blend,
-                        const_alpha_q,
+                        blend: super::FlatBlend::new(
+                            blend,
+                            const_alpha_q,
+                            alpha_value.clamp(0, 1 << 24) as i32,
+                            alpha_step_q,
+                        ),
                     };
                     super::flat_block_tail_for::<L>(
                         &mut self.pixels[base..base + L * 4],
@@ -2872,7 +2867,7 @@ impl Target<'_> {
         acc: [i64; 3],
         row_w0: [f64; 3],
         x_start: u32,
-        step_q: [i32; 4],
+        step_q: [i32; 3],
         blend: super::BlendMode,
         const_alpha_q: i32,
     ) {
@@ -3233,14 +3228,16 @@ impl Target<'_> {
                     Some(plans) => {
                         let (width, height) = (self.width, self.height);
                         #[cfg(feature = "std")]
-                        let (bands, band_entries) = build_world_bands(&plans, height);
+                        let bands = build_world_bands(&plans, height);
                         #[cfg(not(feature = "std"))]
-                        let (bands, band_entries) = (Vec::new(), Vec::new());
+                        let bands: Option<super::RowBands> = None;
                         if !retention_fits(retention_bytes(
                             batch.vertices().len(),
                             plans.len(),
                             size_of::<Option<super::WorldEntry>>(),
-                            bands.len() + band_entries.len(),
+                            bands
+                                .as_ref()
+                                .map_or(0, |bands| bands.offsets.len() + bands.entries.len()),
                         )) {
                             return None;
                         }
@@ -3257,7 +3254,6 @@ impl Target<'_> {
                                         stamp,
                                         plans,
                                         bands,
-                                        band_entries,
                                     },
                                 },
                             );
@@ -3603,37 +3599,33 @@ impl Target<'_> {
                     f64::from(plan.x_start()) + 0.5,
                     f64::from(y) + 0.5,
                 );
-                if walk.ok {
-                    walk.resync(
-                        plan.step_w_x(),
-                        plan.inv_step_w_x(),
-                        plan.guard_eps(),
-                        plan.x_start(),
-                        &w0,
-                    );
-                }
-            }
-            let (outer_first, _, _, outer_last) = if walk.ok {
-                walk.span(
-                    plan.step_w_x(),
-                    plan.guard_eps(),
-                    plan.x_start(),
-                    plan.x_end(),
-                    &w0,
-                )
-            } else {
-                interior_span(
+                walk.resync(
                     plan.step_w_x(),
                     plan.inv_step_w_x(),
                     plan.guard_eps(),
                     plan.x_start(),
+                    &w0,
+                );
+            }
+            let (outer_first, _, _, outer_last) = walk
+                .span(
+                    plan.step_w_x(),
+                    plan.guard_eps(),
+                    plan.x_start(),
                     plan.x_end(),
                     &w0,
                 )
-            };
-            if walk.ok {
-                walk.step_row();
-            }
+                .unwrap_or_else(|| {
+                    interior_span(
+                        plan.step_w_x(),
+                        plan.inv_step_w_x(),
+                        plan.guard_eps(),
+                        plan.x_start(),
+                        plan.x_end(),
+                        &w0,
+                    )
+                });
+            walk.step_row();
             for i in 0..3 {
                 w0[i] += step_w_y[i];
             }
@@ -4195,21 +4187,14 @@ impl Target<'_> {
         let step_w_x = plan.step_w_x();
         let inv_step_w_x = plan.inv_step_w_x();
         let mut walk = SpanWalk::new(step_w_x, inv_step_w_x, step_w_y, plan.guard_eps());
-        if walk.ok {
-            walk.resync(
-                step_w_x,
-                inv_step_w_x,
-                plan.guard_eps(),
-                plan.x_start(),
-                &anchor_w,
-            );
-            if walk.ok {
-                let rows_down = i64::from(y_lo - anchor_y);
-                for i in 0..3 {
-                    walk.cross[i] += walk.slope[i] * rows_down;
-                }
-            }
-        }
+        walk.resync(
+            step_w_x,
+            inv_step_w_x,
+            plan.guard_eps(),
+            plan.x_start(),
+            &anchor_w,
+        );
+        walk.step_down(i64::from(y_lo - anchor_y));
         let mut anchor_next = y_lo.wrapping_add(256 - ((y_lo - tri_top) % 256));
         let mut depth_min_active = self.track_depth_min && self.depth_min > BACKDROP_DEPTH;
         for y in y_lo..y_hi {
@@ -4220,7 +4205,7 @@ impl Target<'_> {
             let anchor_hit = y == anchor_next;
             if anchor_hit {
                 anchor_next = anchor_next.wrapping_add(256);
-                if walk.ok {
+                if walk.live() {
                     let wy = weights_at(plan.xs(), plan.ys(), f64::from(plan.x_start()) + 0.5, py);
                     walk.resync(
                         plan.step_w_x(),
@@ -4231,27 +4216,25 @@ impl Target<'_> {
                     );
                 }
             }
-            let (outer_first, first, last, outer_last) = if walk.ok {
-                walk.span(
+            let (outer_first, first, last, outer_last) = walk
+                .span(
                     plan.step_w_x(),
                     plan.guard_eps(),
                     plan.x_start(),
                     plan.x_end(),
                     &w0,
                 )
-            } else {
-                interior_span(
-                    plan.step_w_x(),
-                    plan.inv_step_w_x(),
-                    plan.guard_eps(),
-                    plan.x_start(),
-                    plan.x_end(),
-                    &w0,
-                )
-            };
-            if walk.ok {
-                walk.step_row();
-            }
+                .unwrap_or_else(|| {
+                    interior_span(
+                        plan.step_w_x(),
+                        plan.inv_step_w_x(),
+                        plan.guard_eps(),
+                        plan.x_start(),
+                        plan.x_end(),
+                        &w0,
+                    )
+                });
+            walk.step_row();
             let row_w0 = w0;
             for i in 0..3 {
                 w0[i] += step_w_y[i];
@@ -4436,11 +4419,15 @@ impl Target<'_> {
                     acc_iw: (acc_iw + step_iw_x64 * dx64) as f32,
                     step_iw,
                     acc_cw: core::array::from_fn(|c| (acc_cw[c] + step_cw_x64[c] * dx64) as f32),
-                    step_cw,
+                    step_cw: [step_cw[0], step_cw[1], step_cw[2]],
                     acc_zw: acc_zw + step_zw * dx64,
                     step_zw,
-                    blend,
-                    const_alpha_q,
+                    blend: super::WorldBlend::new(
+                        blend,
+                        const_alpha_q,
+                        (acc_cw[3] + step_cw_x64[3] * dx64) as f32,
+                        step_cw[3],
+                    ),
                 };
                 let fallback = super::world_block_for::<L>(
                     &mut self.pixels[base..base + L * 4],
@@ -4596,11 +4583,15 @@ impl Target<'_> {
             acc_iw: (*acc_iw + step_iw * dx64) as f32,
             step_iw: step_iw as f32,
             acc_cw: core::array::from_fn(|c| (acc_cw[c] + step_cw[c] * dx64) as f32),
-            step_cw: core::array::from_fn(|c| step_cw[c] as f32),
+            step_cw: [step_cw[0] as f32, step_cw[1] as f32, step_cw[2] as f32],
             acc_zw: *acc_zw + step_zw * dx64,
             step_zw,
-            blend,
-            const_alpha_q,
+            blend: super::WorldBlend::new(
+                blend,
+                const_alpha_q,
+                (acc_cw[3] + step_cw[3] * dx64) as f32,
+                step_cw[3] as f32,
+            ),
         };
         let keep = last - x;
         debug_assert!(keep < L as u32);
@@ -5024,7 +5015,7 @@ impl Target<'_> {
             step_w_y,
             plan.guard_eps(),
         );
-        if walk.ok {
+        if walk.live() {
             let anchor_w = weights_at(
                 plan.xs(),
                 plan.ys(),
@@ -5038,19 +5029,14 @@ impl Target<'_> {
                 plan.x_start(),
                 &anchor_w,
             );
-            if walk.ok {
-                let rows_down = i64::from(y_lo - anchor_y);
-                for i in 0..3 {
-                    walk.cross[i] += walk.slope[i] * rows_down;
-                }
-            }
+            walk.step_down(i64::from(y_lo - anchor_y));
         }
         for y in y_lo..y_hi {
             let py = f64::from(y) + 0.5;
             if (y - y_lo) % 256 == 0 {
                 w0 = weights_at(plan.xs(), plan.ys(), f64::from(plan.x_start()) + 0.5, py);
             }
-            if y != y_lo && (y - tri_top) % 256 == 0 && walk.ok {
+            if y != y_lo && (y - tri_top) % 256 == 0 && walk.live() {
                 let wy = weights_at(plan.xs(), plan.ys(), f64::from(plan.x_start()) + 0.5, py);
                 walk.resync(
                     plan.step_w_x(),
@@ -5060,27 +5046,25 @@ impl Target<'_> {
                     &wy,
                 );
             }
-            let (outer_first, first, last, outer_last) = if walk.ok {
-                walk.span(
+            let (outer_first, first, last, outer_last) = walk
+                .span(
                     plan.step_w_x(),
                     plan.guard_eps(),
                     plan.x_start(),
                     plan.x_end(),
                     &w0,
                 )
-            } else {
-                interior_span(
-                    plan.step_w_x(),
-                    plan.inv_step_w_x(),
-                    plan.guard_eps(),
-                    plan.x_start(),
-                    plan.x_end(),
-                    &w0,
-                )
-            };
-            if walk.ok {
-                walk.step_row();
-            }
+                .unwrap_or_else(|| {
+                    interior_span(
+                        plan.step_w_x(),
+                        plan.inv_step_w_x(),
+                        plan.guard_eps(),
+                        plan.x_start(),
+                        plan.x_end(),
+                        &w0,
+                    )
+                });
+            walk.step_row();
             let row_w0 = w0;
             for i in 0..3 {
                 w0[i] += step_w_y[i];
@@ -5128,7 +5112,7 @@ impl Target<'_> {
                     continue;
                 }
                 let dx = i64::from(x) - resync_x;
-                let mut acc_block = [0i32; 4];
+                let mut acc_block = [0i32; 3];
                 for c in 0..3 {
                     let value = i64::from(acc[c]) + i64::from(step_q[c]) * dx;
                     acc_block[c] = if blend == super::BlendMode::Opaque {
@@ -5141,10 +5125,12 @@ impl Target<'_> {
                 let ctx = super::FlatCtx {
                     acc: acc_block,
                     step: step_q,
-                    alpha_acc: alpha_value.clamp(0, 1 << 24) as i32,
-                    alpha_step: alpha_step_q,
-                    blend,
-                    const_alpha_q,
+                    blend: super::FlatBlend::new(
+                        blend,
+                        const_alpha_q,
+                        alpha_value.clamp(0, 1 << 24) as i32,
+                        alpha_step_q,
+                    ),
                 };
                 let base = (y - self.y_offset) as usize * self.stride + x as usize * 4;
                 super::flat_block_for::<L>(&mut self.pixels[base..base + L * 4], &ctx);
@@ -5286,9 +5272,13 @@ impl SpanWalk {
         }
     }
 
-    /// Recompute crossings from the row-start weights. Returns
-    /// false when a crossing leaves the bounded range, which
-    /// retires the walk for the rest of the triangle.
+    fn live(&self) -> bool {
+        self.ok
+    }
+
+    /// Recompute crossings from the row-start weights. A crossing
+    /// outside the bounded range retires the walk for the rest of
+    /// the triangle, and a retired walk ignores every later call.
     fn resync(
         &mut self,
         step_w_x: [f64; 3],
@@ -5296,37 +5286,53 @@ impl SpanWalk {
         guard_eps: f64,
         x_start: u32,
         w0: &[f64; 3],
-    ) -> bool {
+    ) {
+        if !self.ok {
+            return;
+        }
         let start_c = f64::from(x_start) + 0.5;
         for i in 0..3 {
             if step_w_x[i] != 0. {
                 let c = start_c + (guard_eps - w0[i]) * inv_step_w_x[i];
                 if !c.is_finite() || c.abs() > 1_073_741_824. {
                     self.ok = false;
-                    return false;
+                    return;
                 }
                 self.cross[i] = round_i64(c * 4_294_967_296.);
             }
         }
-        true
+    }
+
+    /// Advance the crossings by whole rows from an anchor resync.
+    #[inline(always)]
+    fn step_down(&mut self, rows_down: i64) {
+        if self.ok {
+            for i in 0..3 {
+                self.cross[i] += self.slope[i] * rows_down;
+            }
+        }
     }
 
     #[inline(always)]
     fn step_row(&mut self) {
-        for i in 0..3 {
-            self.cross[i] += self.slope[i];
+        if self.ok {
+            for i in 0..3 {
+                self.cross[i] += self.slope[i];
+            }
         }
     }
 
     /// Proven span for one row from the stepped crossings, in
-    /// the same tuple form as `interior_span`. Interior pixels
-    /// keep a quarter pixel of slack from the stepped crossings
-    /// (the stepped crossing sits within an eighth pixel of the
-    /// exact one, plus quantization far below that). The exact
-    /// outer crossings sit within a quarter pixel of the
-    /// interior ones, so widening the interior bounds by one
-    /// pixel contains the exact outer span: covered pixels stay
-    /// inside the outer span and interior pixels stay covered.
+    /// the same tuple form as `interior_span`, or `None` once the
+    /// walk retires and the caller falls back to `interior_span`.
+    /// Interior pixels keep a quarter pixel of slack from the
+    /// stepped crossings (the stepped crossing sits within an
+    /// eighth pixel of the exact one, plus quantization far below
+    /// that). The exact outer crossings sit within a quarter
+    /// pixel of the interior ones, so widening the interior
+    /// bounds by one pixel contains the exact outer span:
+    /// covered pixels stay inside the outer span and interior
+    /// pixels stay covered.
     #[inline(always)]
     fn span(
         &self,
@@ -5335,7 +5341,10 @@ impl SpanWalk {
         x_start: u32,
         x_end: u32,
         w0: &[f64; 3],
-    ) -> (u32, u32, u32, u32) {
+    ) -> Option<(u32, u32, u32, u32)> {
+        if !self.ok {
+            return None;
+        }
         const QUARTER: i64 = 1 << 30;
         const THREE_QUARTER: i64 = 3 << 30;
         let (xf, xe) = (i64::from(x_start), i64::from(x_end));
@@ -5356,7 +5365,7 @@ impl SpanWalk {
                         upper = c;
                     }
                 } else if w0[$i] <= -guard_eps {
-                    return (x_start, x_start, x_start, x_start);
+                    return Some((x_start, x_start, x_start, x_start));
                 } else if w0[$i] <= guard_eps {
                     interior_empty = true;
                 }
@@ -5398,14 +5407,14 @@ impl SpanWalk {
         let outer_first = (first - 1).max(xf) as u32;
         let outer_last = (last + 1).min(xe) as u32;
         if interior_empty {
-            return (outer_first, x_start, x_start, outer_last.max(x_start));
+            return Some((outer_first, x_start, x_start, outer_last.max(x_start)));
         }
         if first > last {
-            return (outer_first, x_start, x_start, outer_last.max(x_start));
+            return Some((outer_first, x_start, x_start, outer_last.max(x_start)));
         }
         let first = first as u32;
         let last = last as u32;
-        (outer_first, first, last, outer_last)
+        Some((outer_first, first, last, outer_last))
     }
 }
 
@@ -5575,10 +5584,10 @@ mod tests {
         let inv_step_w_x = [1.; 3];
         let step_w_y = [-slope_i, 0., 0.];
         let mut walk = SpanWalk::new(step_w_x, inv_step_w_x, step_w_y, 0.1);
-        assert!(walk.ok);
+        assert!(walk.live());
         assert_eq!(walk.slope[0], 1);
         walk.resync(step_w_x, inv_step_w_x, 0.1, 0, &[-9.7, -9.7, 100.]);
-        assert!(walk.ok);
+        assert!(walk.live());
         let mut reference = SpanWalk {
             cross: walk.cross,
             slope: [0, walk.slope[1], walk.slope[2]],
@@ -5716,12 +5725,12 @@ mod band_tests {
         assert_eq!(entries, [1, 3, 1, 2, 3, 1, 1, 7]);
         assert!(bands.capacity() >= bands_cap);
         assert!(entries.capacity() >= entries_cap);
-        // The retained wrapper agrees, and height zero keeps
-        // its historical empty index.
-        let (wrap_bands, wrap_entries) = build_world_bands(&plans, 64);
-        assert_eq!(wrap_bands, bands);
-        assert_eq!(wrap_entries, entries);
-        assert_eq!(build_world_bands(&plans, 0), (Vec::new(), Vec::new()));
+        // The retained wrapper agrees, and height zero reports
+        // no index at all.
+        let wrapped = build_world_bands(&plans, 64).expect("height 64 builds bands");
+        assert_eq!(wrapped.offsets, bands);
+        assert_eq!(wrapped.entries, entries);
+        assert!(build_world_bands(&plans, 0).is_none());
         assert!(build_world_bands_into(
             || plans
                 .iter()
