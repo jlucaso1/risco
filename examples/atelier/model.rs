@@ -586,19 +586,32 @@ impl Document {
         {
             return None;
         }
+        // Complete subtrees move, not just the roots. Collecting only
+        // roots would leave descendants behind and break the
+        // contiguous subtree invariant.
+        let mut moving: Vec<usize> = Vec::new();
+        for &id in ids {
+            let index = self.index(id)?;
+            let (start, end) = self.subtree_range(index);
+            moving.extend(start..end);
+        }
+        moving.sort_unstable();
+        moving.dedup();
         let group_id = group.id;
         let mut group = group;
         group.parent = parent;
         let mut out: Vec<Node> = Vec::with_capacity(self.nodes.len() + 1);
         let mut kids: Vec<Node> = Vec::new();
         let mut placed = false;
-        for mut node in std::mem::take(&mut self.nodes) {
-            if ids.contains(&node.id) {
+        for (position, mut node) in std::mem::take(&mut self.nodes).into_iter().enumerate() {
+            if moving.binary_search(&position).is_ok() {
                 if !placed {
                     out.push(group.clone());
                     placed = true;
                 }
-                node.parent = Some(group_id);
+                if ids.contains(&node.id) {
+                    node.parent = Some(group_id);
+                }
                 kids.push(node);
             } else {
                 out.push(node);
@@ -1227,6 +1240,46 @@ mod tests {
         assert!(doc.step_layer(loose, true));
         let board_at = doc.index(node(&doc, "Board").id).unwrap();
         assert_eq!(doc.nodes[board_at + 4].name, "Loose");
+    }
+
+    #[test]
+    fn grouping_containers_moves_their_whole_subtrees() {
+        let mut doc = Document::empty("t");
+        let mk = |doc: &mut Document, name: &str, kind: Kind, parent: Option<NodeId>| {
+            let id = doc.mint().unwrap();
+            let node = Node::new(
+                id,
+                name,
+                kind,
+                Xform::new(Vec2::new(0., 0.), Vec2::new(10., 10.)),
+            );
+            match parent {
+                Some(parent) => {
+                    doc.add_child(parent, node).expect("container parent");
+                }
+                None => {
+                    doc.add_top(node);
+                }
+            }
+            id
+        };
+        let frame_a = mk(&mut doc, "A", Kind::Frame, None);
+        let child_a = mk(&mut doc, "a", Kind::Rect, Some(frame_a));
+        let frame_b = mk(&mut doc, "B", Kind::Frame, None);
+        let child_b = mk(&mut doc, "b", Kind::Rect, Some(frame_b));
+        let group_id = doc.mint().unwrap();
+        let group = Node::new(
+            group_id,
+            "G",
+            Kind::Group,
+            Xform::new(Vec2::new(0., 0.), Vec2::new(10., 10.)),
+        );
+        assert_eq!(doc.group_nodes(&[frame_a, frame_b], group), Some(group_id));
+        let names: Vec<&str> = doc.nodes.iter().map(|node| node.name.as_str()).collect();
+        assert_eq!(names, ["G", "A", "a", "B", "b"]);
+        assert_eq!(doc.descendants(frame_a), vec![child_a]);
+        assert_eq!(doc.descendants(frame_b), vec![child_b]);
+        assert_eq!(doc.get(child_a).unwrap().parent, Some(frame_a));
     }
 
     #[test]
