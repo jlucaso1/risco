@@ -260,7 +260,8 @@ impl Painter {
     ) -> DrawResult {
         self.draw_topbar(editor, layout_now, font)?;
         self.draw_layers(editor, layout_now, font)?;
-        self.draw_inspector(editor, layout_now, font)
+        self.draw_inspector(editor, layout_now, font)?;
+        self.draw_tooltip(editor, layout_now, font)
     }
 
     fn draw_topbar(
@@ -828,5 +829,85 @@ impl Painter {
             }
         }
         Ok(())
+    }
+}
+
+/// Tooltip box for `anchor`: below the control, centered on it,
+/// flipped above when the window bottom has no room, clamped
+/// inside the window on both axes. Pure geometry so the clamp
+/// is testable without a painter.
+fn tooltip_rect(anchor: Rect, text_width: f32, size: [f32; 2]) -> Rect {
+    let width = (text_width + 16.).min((size[0] - 8.).max(0.));
+    let height = 22.;
+    let center = anchor.origin.x + anchor.size.width * 0.5;
+    let x = (center - width * 0.5).clamp(4., (size[0] - width - 4.).max(4.));
+    let below = anchor.origin.y + anchor.size.height + 6.;
+    let y = if below + height <= size[1] - 4. {
+        below
+    } else {
+        anchor.origin.y - height - 6.
+    }
+    .clamp(4., (size[1] - height - 4.).max(4.));
+    Rect::new(x, y, width, height)
+}
+
+impl Painter {
+    /// Drawn last, over every panel. Hit-testing never sees it:
+    /// the press handlers only consult layout rects, so the box
+    /// cannot block a click or steal focus.
+    fn draw_tooltip(
+        &mut self,
+        editor: &Editor,
+        layout_now: Layout,
+        font: BitmapFont<'_>,
+    ) -> DrawResult {
+        let Some((text, anchor)) = editor.shown_tooltip(layout_now.size) else {
+            return Ok(());
+        };
+        let text_width = font.measure(&text, 1.)?.width;
+        let rect = tooltip_rect(anchor, text_width, layout_now.size);
+        if rect.size.width <= 0. {
+            return Ok(());
+        }
+        self.ui.canvas().rect(rect, [24, 24, 28, 245])?;
+        border(&mut self.ui, rect, PANEL_EDGE)?;
+        draw_fitted(
+            &mut self.ui,
+            font,
+            &text,
+            rect.origin.x + 8.,
+            rect.origin.y + 7.,
+            1.,
+            rect.size.width - 14.,
+            TEXT,
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tooltip_clamps_inside_every_window_edge() {
+        let size = [1440., 900.];
+        // Toolbar button at the left edge: box shifts right.
+        let left = tooltip_rect(Rect::new(8., 48., 40., 40.), 90., size);
+        assert!(left.origin.x >= 4.);
+        assert!(left.origin.y >= 94.);
+        // Inspector button at the right edge: box shifts left.
+        let right = tooltip_rect(Rect::new(1380., 400., 40., 24.), 160., size);
+        assert!(right.origin.x + right.size.width <= size[0] - 4.);
+        // Bottom control flips above instead of leaving.
+        let bottom = tooltip_rect(Rect::new(700., 860., 52., 26.), 90., size);
+        assert!(bottom.origin.y + bottom.size.height <= 860.);
+        // Topbar control stays below, never over the bar.
+        let top = tooltip_rect(Rect::new(700., 7., 52., 26.), 90., size);
+        assert!(top.origin.y >= 39.);
+        // Tiny window: still inside.
+        let tiny = tooltip_rect(Rect::new(0., 0., 40., 40.), 200., [220., 120.]);
+        assert!(tiny.origin.x >= 4. && tiny.origin.x + tiny.size.width <= 216.);
+        assert!(tiny.origin.y >= 4. && tiny.origin.y + tiny.size.height <= 116.);
     }
 }

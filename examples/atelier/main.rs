@@ -264,7 +264,32 @@ where
     let frame_limit = options.frames.filter(|limit| *limit > 0);
     let mut presented = 0u32;
     let mut last_cursor = risco::CursorShape::Default;
-    while let Event::Redraw { size, .. } = window.wait()? {
+    // A frame request outstanding with no present since, and a
+    // tooltip deadline that already expired into that state:
+    // presenting on that Idle would break frame pacing, so the
+    // loop blocks on `wait` until the redraw arrives instead.
+    let mut requested = false;
+    let mut deadline_blocked = false;
+    loop {
+        let event = match editor.tooltip_deadline() {
+            Some(deadline) if !deadline_blocked => window.wait_until(deadline)?,
+            _ => window.wait()?,
+        };
+        let size = match event {
+            Event::Redraw { size, .. } => {
+                requested = false;
+                deadline_blocked = false;
+                size
+            }
+            Event::Idle if !requested && window.size()[0] > 0 && window.size()[1] > 0 => {
+                window.size()
+            }
+            Event::Idle => {
+                deadline_blocked = true;
+                continue;
+            }
+            _ => break,
+        };
         // Buffer pixels in, logical units inside; the renderer
         // scales vertices back up.
         let scale = sane_scale(window.buffer_scale());
@@ -276,6 +301,7 @@ where
         for &event in drained {
             editor.input(logical_event(event, scale), size);
         }
+        editor.tooltip_tick(std::time::Instant::now());
         let shape = editor.hover_cursor(size);
         if shape != last_cursor {
             window.set_cursor(shape);
@@ -299,6 +325,7 @@ where
             // surface commit. The next redraw drains the latest
             // motion, and an unchanged frame blocks again.
             window.request_frame()?;
+            requested = true;
         }
         present(window, &mut painter, &mut editor, size, scale, font)?;
         editor.mark_presented(size);
@@ -501,6 +528,42 @@ mod tests {
             image.pixels().len(),
             (image.width() as usize) * (image.height() as usize) * 4
         );
+    }
+
+    #[test]
+    fn tooltip_hover_is_identical_at_every_scale() {
+        // Buffer-pixel motion divided by the buffer scale must
+        // land on the same logical control at 1, 1.5 and 2.
+        let size = [1440., 900.];
+        let rect = layout::compute(size)
+            .tool_button_rect(editor::Tool::Pen)
+            .unwrap();
+        let logical = [
+            rect.origin.x + rect.size.width * 0.5,
+            rect.origin.y + rect.size.height * 0.5,
+        ];
+        for scale in [1., 1.5, 2.] {
+            let mut editor = Editor::new(demo_document());
+            editor.fit_all(size);
+            editor.input(
+                logical_event(
+                    InputEvent::PointerMotion {
+                        position: [logical[0] * scale, logical[1] * scale],
+                    },
+                    scale,
+                ),
+                size,
+            );
+            assert!(editor.tooltip_deadline().is_some(), "pending at {scale}");
+            editor.tooltip_tick(std::time::Instant::now() + std::time::Duration::from_millis(600));
+            assert_eq!(
+                editor
+                    .shown_tooltip(size)
+                    .map(|(text, _)| text.into_owned()),
+                Some("Pen (P)".to_string()),
+                "scale {scale}"
+            );
+        }
     }
 
     #[test]

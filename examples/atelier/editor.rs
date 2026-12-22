@@ -86,6 +86,45 @@ pub enum Focus {
     Field(FieldId),
 }
 
+/// One chrome control a tooltip can name. The rect comes from
+/// the same layout hit-test the press handlers use, so a tooltip
+/// can never describe a control the pointer is not over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TooltipTarget {
+    Tool(Tool),
+    Top(TopButton),
+    LayerEye(usize),
+    LayerRow(usize),
+    Field(FieldId),
+    Slider(SliderKind),
+    Swatch { fill: bool, index: usize },
+    Preview { fill: bool },
+    Inspector(InspectorButton),
+}
+
+/// Hover tooltip lifecycle. `Pending` carries the instant the
+/// pointer entered the control; the main loop waits until
+/// `deadline` instead of polling, so an idle window with no
+/// pending tooltip never wakes. `warm_until` is the short grace
+/// after a shown tooltip hides during which the next control
+/// only waits the short delay, like adjacent Figma tooltips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TooltipState {
+    Hidden {
+        warm_until: Option<std::time::Instant>,
+    },
+    Pending {
+        target: TooltipTarget,
+        since: std::time::Instant,
+        warm: bool,
+    },
+    Shown(TooltipTarget),
+}
+
+const TOOLTIP_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+const TOOLTIP_WARM_DELAY: std::time::Duration = std::time::Duration::from_millis(80);
+const TOOLTIP_WARM_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tool {
     #[default]
@@ -456,6 +495,7 @@ struct Presented {
     dirty: bool,
     snap: bool,
     hover_row: Option<usize>,
+    tooltip: Option<TooltipTarget>,
 }
 
 /// Modifier keys currently held, reset as one on keyboard leave.
@@ -521,6 +561,7 @@ pub struct Editor {
     clipboard: Vec<Vec<Node>>,
     paste_count: u32,
     last_press: Option<(Vec2, std::time::Instant)>,
+    tooltip: TooltipState,
     version_counter: u64,
 }
 
@@ -783,6 +824,7 @@ impl Editor {
             clipboard: Vec::new(),
             paste_count: 0,
             last_press: None,
+            tooltip: TooltipState::Hidden { warm_until: None },
             version_counter,
         }
     }
@@ -913,6 +955,10 @@ impl Editor {
         out.dirty = self.is_dirty();
         out.snap = self.snap_enabled;
         out.hover_row = self.hover_row(size);
+        out.tooltip = match self.tooltip {
+            TooltipState::Shown(target) => Some(target),
+            _ => None,
+        };
     }
 
     pub fn visual_dirty(&mut self, size: [f32; 2]) -> bool {
@@ -967,6 +1013,279 @@ impl Editor {
         let rows = layout::compute(size).layers_rows_rect()?;
         layout::rect_contains(rows, self.pointer)
             .then_some(((self.pointer.y - rows.origin.y) / layout::ROW_H) as usize)
+    }
+
+    /// The chrome control under the pointer and its rect, in
+    /// press-handler priority: topbar, toolbar, layers, then
+    /// inspector controls before the fields they overlap.
+    fn tooltip_target_at(
+        &self,
+        layout_now: layout::Layout,
+    ) -> Option<(TooltipTarget, risco::Rect)> {
+        let at = |rect: risco::Rect| {
+            (rect.size.width > 0. && layout::rect_contains(rect, self.pointer)).then_some(rect)
+        };
+        for button in TopButton::ORDER {
+            if let Some(rect) = at(layout_now.top_button_rect(button)) {
+                return Some((TooltipTarget::Top(button), rect));
+            }
+        }
+        if let Some(tool) = layout_now.tool_at(self.pointer) {
+            let rect = layout_now.tool_button_rect(tool)?;
+            return Some((TooltipTarget::Tool(tool), rect));
+        }
+        if layout_now.in_layers(self.pointer) {
+            let visible = layout_now.layer_visible_rows();
+            for index in 0..visible {
+                let row = self.layer_scroll + index;
+                if row >= self.doc.nodes.len() {
+                    break;
+                }
+                let doc_index = self.doc.nodes.len() - 1 - row;
+                if let Some(rect) = layout_now.layer_eye_rect(index).and_then(at) {
+                    return Some((TooltipTarget::LayerEye(doc_index), rect));
+                }
+                if let Some(rect) = layout_now.layer_row_rect(index).and_then(at) {
+                    return Some((TooltipTarget::LayerRow(doc_index), rect));
+                }
+            }
+            return None;
+        }
+        if layout_now.in_inspector(self.pointer) {
+            for button in INSPECTOR_BUTTONS {
+                if let Some(rect) = layout_now.inspector_button_rect(button).and_then(at) {
+                    return Some((TooltipTarget::Inspector(button), rect));
+                }
+            }
+            for kind in [SliderKind::Opacity, SliderKind::Radius] {
+                if let Some(rect) = layout_now.inspector_slider_rect(kind).and_then(at) {
+                    // The knob sticks out of the track; grow the
+                    // hover rect to the drawn knob height.
+                    let rect = risco::Rect::new(
+                        rect.origin.x,
+                        rect.origin.y - 4.,
+                        rect.size.width,
+                        rect.size.height + 8.,
+                    );
+                    return Some((TooltipTarget::Slider(kind), rect));
+                }
+            }
+            for fill in [true, false] {
+                if let Some(rect) = layout_now.preview_rect(fill).and_then(at) {
+                    return Some((TooltipTarget::Preview { fill }, rect));
+                }
+                for index in 0..SWATCHES.len() {
+                    if let Some(rect) = layout_now.swatch_rect(fill, index).and_then(at) {
+                        return Some((TooltipTarget::Swatch { fill, index }, rect));
+                    }
+                }
+            }
+        }
+        for field in FieldId::ORDER {
+            if let Some(rect) = self.field_rect(field, layout_now).and_then(at) {
+                return Some((TooltipTarget::Field(field), rect));
+            }
+        }
+        None
+    }
+
+    /// Tooltip copy: name plus the real shortcut where one
+    /// exists. Dynamic text only where the control itself is
+    /// dynamic (layer name/visibility, swatch color).
+    pub fn tooltip_text(&self, target: TooltipTarget) -> std::borrow::Cow<'static, str> {
+        use std::borrow::Cow;
+        let fixed: &'static str = match target {
+            TooltipTarget::Tool(tool) => match tool {
+                Tool::Move => "Move (V)",
+                Tool::Frame => "Frame (F)",
+                Tool::Rect => "Rectangle (R)",
+                Tool::Ellipse => "Ellipse (O)",
+                Tool::Line => "Line (L)",
+                Tool::Polygon => "Polygon",
+                Tool::Star => "Star",
+                Tool::Pen => "Pen (P)",
+                Tool::Image => "Image",
+                Tool::Text => "Text (T)",
+                Tool::Hand => "Hand (H)",
+                Tool::Zoom => "Zoom (Z)",
+            },
+            TooltipTarget::Top(button) => match button {
+                TopButton::Undo => "Undo (Ctrl+Z)",
+                TopButton::Redo => "Redo (Ctrl+Shift+Z)",
+                TopButton::Snap => "Snap to guides and grid",
+                TopButton::Save => "Save (Ctrl+S)",
+                TopButton::Open => "Open (Ctrl+O)",
+                TopButton::Export => "Export SVG (Ctrl+E)",
+                TopButton::ZoomOut => "Zoom out (Ctrl+-)",
+                TopButton::ZoomPct => "Zoom to 100% (Ctrl+0)",
+                TopButton::ZoomIn => "Zoom in (Ctrl++)",
+                TopButton::Fit => "Fit to screen (Ctrl+Shift+1)",
+            },
+            TooltipTarget::Field(field) => match field {
+                FieldId::DocName => "Document name",
+                FieldId::NodeName => "Layer name",
+                FieldId::X => "X position",
+                FieldId::Y => "Y position",
+                FieldId::W => "Width",
+                FieldId::H => "Height",
+                FieldId::Rotation => "Rotation (degrees)",
+                FieldId::Opacity => "Opacity (%)",
+                FieldId::Radius => "Corner radius",
+                FieldId::StrokeWidth => "Stroke width",
+                FieldId::FontSize => "Font size",
+                FieldId::TextContent => "Text content",
+            },
+            TooltipTarget::Slider(SliderKind::Opacity) => "Opacity",
+            TooltipTarget::Slider(SliderKind::Radius) => "Corner radius",
+            TooltipTarget::Preview { fill: true } => "Current fill color",
+            TooltipTarget::Preview { fill: false } => "Current stroke color",
+            TooltipTarget::Inspector(button) => match button {
+                InspectorButton::BringForward => "Bring forward (Ctrl+])",
+                InspectorButton::SendBackward => "Send backward (Ctrl+[)",
+                InspectorButton::Duplicate => "Duplicate (Ctrl+D)",
+                InspectorButton::Group => "Group selection (Ctrl+G)",
+                InspectorButton::Ungroup => "Ungroup (Ctrl+Shift+G)",
+                InspectorButton::Delete => "Delete (Del)",
+                InspectorButton::Align(AlignMode::Left) => "Align left (Alt+A)",
+                InspectorButton::Align(AlignMode::CenterX) => {
+                    "Align horizontal centers (Alt+Shift+A)"
+                }
+                InspectorButton::Align(AlignMode::Right) => "Align right (Alt+D)",
+                InspectorButton::Align(AlignMode::Top) => "Align top (Alt+T)",
+                InspectorButton::Align(AlignMode::CenterY) => {
+                    "Align vertical centers (Alt+Shift+T)"
+                }
+                InspectorButton::Align(AlignMode::Bottom) => "Align bottom (Alt+Shift+D)",
+                InspectorButton::DistributeH => "Distribute horizontally (Alt+W)",
+                InspectorButton::DistributeV => "Distribute vertically (Alt+Shift+W)",
+                InspectorButton::TextLeft => "Align text left",
+                InspectorButton::TextCenter => "Align text center",
+                InspectorButton::TextRight => "Align text right",
+                InspectorButton::FillNone => "Remove fill",
+                InspectorButton::StrokeNone => "Remove stroke",
+            },
+            TooltipTarget::LayerEye(index) => {
+                return Cow::Borrowed(
+                    if self.doc.nodes.get(index).is_some_and(|node| node.visible) {
+                        "Hide layer"
+                    } else {
+                        "Show layer"
+                    },
+                );
+            }
+            TooltipTarget::LayerRow(index) => {
+                return match self.doc.nodes.get(index) {
+                    Some(node) => Cow::Owned(format!("{} ({})", node.name, node.kind.label())),
+                    None => Cow::Borrowed("Layer"),
+                };
+            }
+            TooltipTarget::Swatch { fill, index } => {
+                let color = SWATCHES[index.min(SWATCHES.len() - 1)];
+                return Cow::Owned(format!(
+                    "{} color #{:02X}{:02X}{:02X}",
+                    if fill { "Fill" } else { "Stroke" },
+                    color[0],
+                    color[1],
+                    color[2]
+                ));
+            }
+        };
+        Cow::Borrowed(fixed)
+    }
+
+    fn hide_tooltip(&mut self, now: std::time::Instant) {
+        let warm_until = match self.tooltip {
+            TooltipState::Shown(_) => Some(now + TOOLTIP_WARM_GRACE),
+            TooltipState::Hidden { warm_until } => warm_until,
+            TooltipState::Pending { .. } => None,
+        };
+        self.tooltip = TooltipState::Hidden { warm_until };
+    }
+
+    /// Re-evaluate hover after the pointer moved. Staying inside
+    /// the same control keeps the original entry instant, so
+    /// small jitter does not restart the delay; entering a new
+    /// control while one is shown (or just hid) waits only the
+    /// warm delay. Any active gesture or field edit hides it.
+    fn update_tooltip(&mut self, layout_now: layout::Layout, now: std::time::Instant) {
+        let busy = self.drag.is_active()
+            || self.slider.is_some()
+            || self.field_drag
+            || self.text_drag
+            || self.pen.is_some()
+            || self.text_edit.is_some()
+            || matches!(self.focus, Focus::Field(_));
+        let target = if busy {
+            None
+        } else {
+            self.tooltip_target_at(layout_now).map(|(target, _)| target)
+        };
+        match (self.tooltip, target) {
+            (TooltipState::Shown(current), Some(next)) if current == next => {}
+            (
+                TooltipState::Pending {
+                    target: current, ..
+                },
+                Some(next),
+            ) if current == next => {}
+            (_, Some(next)) => {
+                let warm = match self.tooltip {
+                    TooltipState::Shown(_) => true,
+                    TooltipState::Hidden { warm_until } => {
+                        warm_until.is_some_and(|until| now < until)
+                    }
+                    TooltipState::Pending { warm, .. } => warm,
+                };
+                self.tooltip = TooltipState::Pending {
+                    target: next,
+                    since: now,
+                    warm,
+                };
+            }
+            (_, None) => self.hide_tooltip(now),
+        }
+    }
+
+    /// When the pending tooltip becomes due, for the main
+    /// loop's timed wait. `None` means the window can block
+    /// indefinitely: no hover, no wakeups.
+    pub fn tooltip_deadline(&self) -> Option<std::time::Instant> {
+        match self.tooltip {
+            TooltipState::Pending { since, warm, .. } => Some(
+                since
+                    + if warm {
+                        TOOLTIP_WARM_DELAY
+                    } else {
+                        TOOLTIP_DELAY
+                    },
+            ),
+            _ => None,
+        }
+    }
+
+    /// Promote a due pending tooltip. Called by the main loop
+    /// after every wake, including the timed one.
+    pub fn tooltip_tick(&mut self, now: std::time::Instant) {
+        if let TooltipState::Pending { target, .. } = self.tooltip
+            && self.tooltip_deadline().is_some_and(|due| now >= due)
+        {
+            self.tooltip = TooltipState::Shown(target);
+        }
+    }
+
+    /// The shown tooltip's text and anchor rect, recomputed
+    /// against the current layout so a resize cannot leave it
+    /// floating over a control that moved or hid.
+    pub fn shown_tooltip(
+        &self,
+        size: [f32; 2],
+    ) -> Option<(std::borrow::Cow<'static, str>, risco::Rect)> {
+        let TooltipState::Shown(target) = self.tooltip else {
+            return None;
+        };
+        let layout_now = layout::compute(size);
+        let (current, rect) = self.tooltip_target_at(layout_now)?;
+        (current == target).then(|| (self.tooltip_text(target), rect))
     }
 
     pub fn mark_presented(&mut self, size: [f32; 2]) {
@@ -3251,6 +3570,7 @@ impl Editor {
         match event {
             InputEvent::PointerEnter { position } | InputEvent::PointerMotion { position } => {
                 self.pointer = Vec2::new(position[0], position[1]);
+                self.update_tooltip(layout_now, std::time::Instant::now());
                 let world = self.pointer_world();
                 let shift = self.shift_held();
                 if let Some((kind, id, _)) = self.slider {
@@ -3442,12 +3762,14 @@ impl Editor {
                 }
             }
             InputEvent::PointerLeave => {
+                self.hide_tooltip(std::time::Instant::now());
                 self.cancel_drag(false);
             }
             InputEvent::PointerButton {
                 button,
                 pressed: true,
             } => {
+                self.hide_tooltip(std::time::Instant::now());
                 if button == PointerButton::LEFT {
                     if let Focus::Field(active) = self.focus {
                         let inside = self
@@ -3650,6 +3972,7 @@ impl Editor {
             }
             InputEvent::PointerButton { .. } => {}
             InputEvent::PointerAxis { axis, value } => {
+                self.hide_tooltip(std::time::Instant::now());
                 if !value.is_finite() || value == 0. {
                     return;
                 }
@@ -3690,6 +4013,7 @@ impl Editor {
                 }
             }
             InputEvent::KeyboardLeave | InputEvent::Reset => {
+                self.hide_tooltip(std::time::Instant::now());
                 self.cancel_drag(true);
                 self.slider = None;
                 if matches!(self.focus, Focus::Field(_)) {
@@ -3705,6 +4029,7 @@ impl Editor {
             InputEvent::Key { key, pressed } => {
                 self.set_modifier(key, pressed);
                 if pressed {
+                    self.hide_tooltip(std::time::Instant::now());
                     if matches!(self.focus, Focus::Field(_)) {
                         self.field_key(key);
                     } else if self.text_edit.is_some() {
@@ -5073,6 +5398,159 @@ mod tests {
         let canvas = layout_now.canvas_origin();
         editor.input(enter([canvas.x + 30., canvas.y + 30.]), SIZE2);
         assert_eq!(editor.hover_cursor(SIZE2), risco::CursorShape::Move);
+    }
+
+    fn center(rect: risco::Rect) -> [f32; 2] {
+        [
+            rect.origin.x + rect.size.width * 0.5,
+            rect.origin.y + rect.size.height * 0.5,
+        ]
+    }
+
+    #[test]
+    fn tooltip_waits_for_the_delay_then_shows_and_hides() {
+        let (mut editor, _) = hero_fit2();
+        let layout_now = crate::layout::compute(SIZE2);
+        let rect = layout_now.tool_button_rect(Tool::Pen).unwrap();
+        let start = std::time::Instant::now();
+        editor.pointer = Vec2::new(center(rect)[0], center(rect)[1]);
+        editor.update_tooltip(layout_now, start);
+        assert!(editor.shown_tooltip(SIZE2).is_none(), "pending, not shown");
+        editor.tooltip_tick(start + std::time::Duration::from_millis(499));
+        assert!(editor.shown_tooltip(SIZE2).is_none(), "delay not met");
+        editor.tooltip_tick(start + TOOLTIP_DELAY);
+        let (text, anchor) = editor.shown_tooltip(SIZE2).expect("shown after delay");
+        assert_eq!(text, "Pen (P)");
+        assert_eq!(anchor, rect);
+        // Jitter inside the same control keeps it shown.
+        editor.pointer = editor.pointer + Vec2::new(3., 3.);
+        editor.update_tooltip(layout_now, start + TOOLTIP_DELAY);
+        assert!(editor.shown_tooltip(SIZE2).is_some());
+        // Moving to the adjacent tool swaps content after only
+        // the warm delay.
+        let next = layout_now.tool_button_rect(Tool::Text).unwrap();
+        editor.pointer = Vec2::new(center(next)[0], center(next)[1]);
+        let moved = start + TOOLTIP_DELAY;
+        editor.update_tooltip(layout_now, moved);
+        assert!(
+            editor.shown_tooltip(SIZE2).is_none(),
+            "swapping hides first"
+        );
+        editor.tooltip_tick(moved + TOOLTIP_WARM_DELAY);
+        assert_eq!(editor.shown_tooltip(SIZE2).unwrap().0, "Text (T)");
+        // Click hides; scroll hides; leaving hides.
+        editor.input(button(PointerButton::LEFT, true), SIZE2);
+        assert!(editor.shown_tooltip(SIZE2).is_none(), "click hides");
+        editor.input(button(PointerButton::LEFT, false), SIZE2);
+        editor.pointer = Vec2::new(center(rect)[0], center(rect)[1]);
+        editor.update_tooltip(layout_now, std::time::Instant::now());
+        editor.tooltip_tick(std::time::Instant::now() + TOOLTIP_DELAY);
+        assert!(editor.shown_tooltip(SIZE2).is_some());
+        editor.input(axis(PointerAxis::VERTICAL, 30.), SIZE2);
+        assert!(editor.shown_tooltip(SIZE2).is_none(), "scroll hides");
+        editor.update_tooltip(layout_now, std::time::Instant::now());
+        editor.tooltip_tick(std::time::Instant::now() + TOOLTIP_DELAY);
+        assert!(editor.shown_tooltip(SIZE2).is_some());
+        editor.input(InputEvent::PointerLeave, SIZE2);
+        assert!(editor.shown_tooltip(SIZE2).is_none(), "leave hides");
+        assert!(editor.tooltip_deadline().is_none(), "idle has no wakeup");
+    }
+
+    #[test]
+    fn tooltip_never_shows_while_editing_or_dragging() {
+        let (mut editor, _) = hero_fit2();
+        let layout_now = crate::layout::compute(SIZE2);
+        let field = layout_now.inspector_field_rect(FieldId::X).unwrap();
+        editor.input(enter(center(field)), SIZE2);
+        editor.tooltip_tick(std::time::Instant::now() + TOOLTIP_DELAY);
+        assert_eq!(editor.shown_tooltip(SIZE2).unwrap().0, "X position");
+        // Clicking into the field starts editing: tooltip gone
+        // and hover inside the field does not bring it back.
+        editor.input(button(PointerButton::LEFT, true), SIZE2);
+        editor.input(button(PointerButton::LEFT, false), SIZE2);
+        assert_eq!(editor.focus, Focus::Field(FieldId::X));
+        editor.input(motion(center(field)), SIZE2);
+        editor.tooltip_tick(std::time::Instant::now() + TOOLTIP_DELAY);
+        assert!(editor.shown_tooltip(SIZE2).is_none());
+        assert!(editor.tooltip_deadline().is_none());
+    }
+
+    #[test]
+    fn every_chrome_control_has_a_tooltip() {
+        let (mut editor, _) = hero_fit2();
+        let layout_now = crate::layout::compute(SIZE2);
+        let check = |editor: &mut Editor, rect: risco::Rect, what: &str| {
+            editor.pointer = Vec2::new(center(rect)[0], center(rect)[1]);
+            let (target, _) = editor
+                .tooltip_target_at(layout_now)
+                .unwrap_or_else(|| panic!("no tooltip target for {what}"));
+            assert!(!editor.tooltip_text(target).is_empty(), "{what}");
+        };
+        for tool in Tool::ORDER {
+            check(
+                &mut editor,
+                layout_now.tool_button_rect(tool).unwrap(),
+                "tool",
+            );
+        }
+        for button in TopButton::ORDER {
+            check(
+                &mut editor,
+                layout_now.top_button_rect(button),
+                "top button",
+            );
+        }
+        check(&mut editor, layout_now.doc_name_rect(), "doc name");
+        for field in FieldId::ORDER {
+            if let Some(rect) = editor.field_rect(field, layout_now) {
+                check(&mut editor, rect, "field");
+            }
+        }
+        for kind in [SliderKind::Opacity, SliderKind::Radius] {
+            check(
+                &mut editor,
+                layout_now.inspector_slider_rect(kind).unwrap(),
+                "slider",
+            );
+        }
+        for button in INSPECTOR_BUTTONS {
+            check(
+                &mut editor,
+                layout_now.inspector_button_rect(button).unwrap(),
+                "inspector button",
+            );
+        }
+        for fill in [true, false] {
+            check(
+                &mut editor,
+                layout_now.preview_rect(fill).unwrap(),
+                "preview",
+            );
+            for index in 0..SWATCHES.len() {
+                check(
+                    &mut editor,
+                    layout_now.swatch_rect(fill, index).unwrap(),
+                    "swatch",
+                );
+            }
+        }
+        let eye = layout_now.layer_eye_rect(0).unwrap();
+        check(&mut editor, eye, "layer eye");
+        let row = layout_now.layer_row_rect(0).unwrap();
+        let name_point = [row.origin.x + row.size.width - 20., center(row)[1]];
+        editor.pointer = Vec2::new(name_point[0], name_point[1]);
+        let (target, _) = editor.tooltip_target_at(layout_now).expect("layer row");
+        assert!(matches!(target, TooltipTarget::LayerRow(_)));
+        assert!(editor.tooltip_text(target).contains('('));
+        // Shortcut copy spot checks.
+        assert_eq!(
+            editor.tooltip_text(TooltipTarget::Top(TopButton::Save)),
+            "Save (Ctrl+S)"
+        );
+        assert_eq!(
+            editor.tooltip_text(TooltipTarget::Inspector(InspectorButton::Duplicate)),
+            "Duplicate (Ctrl+D)"
+        );
     }
 
     #[test]
