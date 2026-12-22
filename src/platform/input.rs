@@ -362,6 +362,7 @@ impl InputQueue {
     /// events at the new scale; without this, events queued at
     /// the old scale would be read as new-scale buffer pixels
     /// and land at the wrong logical point.
+    #[cfg(any(not(windows), test))]
     pub fn rescale_positions(&mut self, factor: [f32; 2]) {
         for index in 0..self.len {
             let event = match self.at(index) {
@@ -523,6 +524,7 @@ impl InputTracker {
         self.queue.drain_into(out)
     }
 
+    #[cfg(not(windows))]
     pub(crate) fn rescale_queued(&mut self, factor: [f32; 2]) {
         self.queue.rescale_positions(factor);
     }
