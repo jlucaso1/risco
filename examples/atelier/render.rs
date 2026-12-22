@@ -420,9 +420,12 @@ impl Painter {
             }
             let is_image = matches!(node.kind, Kind::Image) && texture.is_some();
             let (_, segment) = cursor.next(is_image);
+            // The trailing flat segment (index SEGMENTS) has no
+            // textured counterpart; untextured shapes there never
+            // touch the textured batch they are handed.
             let drawn = Self::draw_node(
                 &mut self.flat[segment],
-                &mut self.textured[segment],
+                &mut self.textured[segment.min(SEGMENTS - 1)],
                 &mut self.scratch,
                 &mut self.path_points,
                 &mut self.text_scratch,

@@ -2829,12 +2829,14 @@ impl Editor {
         if visible == 0 {
             return;
         }
+        let mut sorted = self.selection.clone();
+        sorted.sort_unstable();
         if let Some(row) = self
             .doc
             .nodes
             .iter()
             .rev()
-            .position(|node| self.selection.contains(&node.id))
+            .position(|node| sorted.binary_search(&node.id).is_ok())
         {
             if row < self.layer_scroll {
                 self.layer_scroll = row;
