@@ -656,7 +656,7 @@ pub struct Document {
     pub version: u64,
 }
 
-fn sorted_ids(ids: &[NodeId]) -> Vec<NodeId> {
+pub fn sorted_ids(ids: &[NodeId]) -> Vec<NodeId> {
     let mut sorted = ids.to_vec();
     sorted.sort_unstable();
     sorted.dedup();

@@ -1287,9 +1287,7 @@ impl Editor {
     /// carries. Children follow their parent contiguously, so an
     /// ancestor stack tracks coverage without pairwise searches.
     fn walk_covered(&self, mut visit: impl FnMut(usize, &Node, bool)) {
-        let mut selected: Vec<NodeId> = self.selection.clone();
-        selected.sort_unstable();
-        selected.dedup();
+        let selected = sorted_ids(&self.selection);
         // Ancestor ids of the current node, root first.
         let mut stack: Vec<NodeId> = Vec::new();
         let mut covered_depth: Option<usize> = None;
@@ -1624,9 +1622,7 @@ impl Editor {
     pub fn step_selection(&mut self, forward: bool) {
         // Root indices, subtree ends and previous-sibling starts,
         // all from one traversal with an ancestor stack.
-        let mut selected: Vec<NodeId> = self.selection.clone();
-        selected.sort_unstable();
-        selected.dedup();
+        let selected = sorted_ids(&self.selection);
         let total = self.doc.nodes.len();
         let mut ends = vec![0usize; total];
         let mut prev_sibling: Vec<Option<usize>> = vec![None; total];
@@ -1918,9 +1914,7 @@ impl Editor {
 
     pub fn ungroup_selection(&mut self) {
         self.end_drag_for_structural_edit();
-        let mut sorted = self.selection.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
+        let sorted = sorted_ids(&self.selection);
         let groups: Vec<NodeId> = self
             .doc
             .nodes
@@ -1941,9 +1935,7 @@ impl Editor {
     /// Per-root linear get/index searches make align, distribute
     /// and grouping quadratic on stress selections.
     fn root_spans(&self, roots: &[NodeId]) -> Vec<(usize, usize)> {
-        let mut sorted = roots.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
+        let sorted = sorted_ids(roots);
         self.doc.subtree_spans(&sorted)
     }
 
