@@ -61,6 +61,10 @@ pub use mesh::{Mesh, Transform3D};
 mod text;
 #[cfg(feature = "text")]
 pub use text::{BitmapFont, Glyph};
+#[cfg(feature = "text-layout")]
+mod layout;
+#[cfg(feature = "text-layout")]
+pub use layout::{Graphemes, graphemes};
 mod error;
 pub use error::Error;
 mod float;
@@ -91,7 +95,10 @@ mod vector_font;
     any(target_os = "linux", target_os = "windows"),
     feature = "vector-font"
 ))]
-pub use vector_font::{FontCoverage, GlyphPlacement, GlyphPlacements, VectorFont, VectorGlyphInfo};
+pub use vector_font::{
+    CacheStats, DynGlyphInfo, DynamicFont, FontBudget, FontCoverage, GlyphPlacement,
+    GlyphPlacements, ShapedGlyph, VectorFont, VectorGlyphInfo,
+};
 
 #[cfg(test)]
 pub(crate) struct TestRng(u64);

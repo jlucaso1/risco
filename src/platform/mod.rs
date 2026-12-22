@@ -1583,6 +1583,40 @@ impl<const N: usize> Renderer<'_, N> {
         self.latch_loss(result)
     }
 
+    /// Upload a dynamic atlas page. Sampling yields white RGB and
+    /// glyph coverage in alpha, like a fixed font texture. Glyphs
+    /// the font rasterizes later reach the GPU through
+    /// [`Renderer::update_dynamic_font_texture`]. Destroy the handle
+    /// with [`Renderer::destroy_texture`] when done.
+    #[cfg(all(feature = "textures", feature = "vector-font"))]
+    pub fn create_dynamic_font_texture(
+        &mut self,
+        font: &crate::DynamicFont,
+    ) -> DrawResult<crate::Texture> {
+        self.check()?;
+        let result = self.gpu.create_dynamic_font_texture(font);
+        self.latch_loss(result)
+    }
+
+    /// Re-upload the atlas rectangle a dynamic font dirtied since
+    /// this texture last synced. An unchanged font revision is a
+    /// no-op and allocates nothing on the single-channel path. When
+    /// the font journal no longer covers the gap, for example after
+    /// many evictions, the whole page uploads instead. The texture
+    /// must come from `create_dynamic_font_texture` for a font with
+    /// the same page size, or the call fails with
+    /// `Error::InvalidTexture` or `Error::InvalidFont`.
+    #[cfg(all(feature = "textures", feature = "vector-font"))]
+    pub fn update_dynamic_font_texture(
+        &mut self,
+        texture: crate::Texture,
+        font: &crate::DynamicFont,
+    ) -> DrawResult {
+        self.check()?;
+        let result = self.gpu.update_dynamic_font_texture(texture, font);
+        self.latch_loss(result)
+    }
+
     /// Re-upload an image into its texture when its revision changed since
     /// the last upload. An unchanged revision is a no-op and allocates
     /// nothing. Edits made through `Image::write_rect` or `Image::edit_rect`
