@@ -191,12 +191,13 @@ pub enum Decorations {
 /// mode before the first frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Pacing {
-    /// The compositor paces the loop. On Wayland a frame request
-    /// completes on its frame callback or on a frame presented after
-    /// it, but only while at most a few frames run ahead of the last
-    /// callback, so the commit backlog ahead of a lazy compositor
-    /// stays bounded. This is the default and the resting behavior
-    /// every caller had before this choice existed.
+    /// The compositor paces the loop. A frame request completes
+    /// on its frame callback (on the compositor flush on Windows),
+    /// so a continuous loop presents one frame per refresh period
+    /// while the async present queue still overlaps submission
+    /// with execution. A callback the compositor drops fails open
+    /// after a grace period instead of wedging the window. This
+    /// is the default.
     #[default]
     Compositor,
     /// Presentation itself paces the loop, with no compositor frame
@@ -1181,28 +1182,21 @@ impl Window<'_> {
     ///
     /// Call this immediately before presenting a frame only when
     /// another frame should follow it, as in continuous animation.
-    /// The request completes when the compositor frame callback
-    /// fires or when a frame presented after the request returns,
-    /// whichever comes first, and that completion delivers the
-    /// next [`Event::Redraw`] even if nothing else changed. A
-    /// continuous loop is therefore paced by presentation
-    /// backpressure (swapchain acquisition blocks when no image is
-    /// free) rather than by one callback round trip per frame, so
-    /// more than one frame stays in flight and a callback the
-    /// compositor drops cannot wedge the window. With FIFO
-    /// presentation that backpressure paces the loop at refresh
-    /// rate; with mailbox it can run ahead of refresh and the
-    /// compositor discards the frames it does not show. On
-    /// Windows the software presentation route records no
-    /// presented frame, so there a request still completes on
-    /// its nominal deadline or compositor flush instead. At most
-    /// a few frames run ahead of the last callback; past that the
-    /// request completes on its callback alone, so the commit
-    /// backlog a lazy compositor must absorb stays bounded. A
-    /// window opened with [`Pacing::Unlocked`] instead creates no
-    /// callback and completes the request on the next presented
-    /// frame without that bound, so the loop runs ahead of refresh
-    /// at presentation pace until the caller stops requesting.
+    /// Under [`Pacing::Compositor`] the request completes when the
+    /// compositor frame callback fires (the compositor flush on
+    /// Windows, the nominal deadline in timed consultations), and
+    /// that completion delivers the next [`Event::Redraw`] even if
+    /// nothing else changed. A continuous loop therefore presents
+    /// one frame per refresh period; submission still overlaps
+    /// execution because presenting returns while the GPU queue
+    /// works, and a callback the compositor drops fails open after
+    /// a grace period instead of wedging the window. A window
+    /// opened with [`Pacing::Unlocked`] instead creates no callback
+    /// and completes the request on the next presented frame, so
+    /// the loop runs ahead of refresh at presentation pace (swapchain
+    /// acquisition blocks when no image is free) until the caller
+    /// stops requesting, and the compositor discards the frames it
+    /// does not show.
     /// Presenting never requires a request. An idle or scheduled
     /// present (after a redraw, or after `wait_until` expiry)
     /// must not request, or the loop never rests. While a request

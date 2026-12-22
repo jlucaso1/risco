@@ -1585,13 +1585,19 @@ impl Connection {
 
     // A minimized or zero-sized window never reports a redraw.
     // The dirty flag survives, so restoring the size redraws at once.
-    // A frame presented since the request completes it like the
-    // Wayland callback path: presentation backpressure already paced
-    // the present, so the continuous loop need not wait out the
-    // nominal deadline or a DwmFlush for a frame already on screen.
+    // Compositor pacing completes a request only in pace (the
+    // DwmFlush block in wait) or at the nominal deadline in the
+    // timed consultations, so presents track the refresh rate. A
+    // frame presented since the request completes it at once only
+    // under unlocked pacing, where presentation backpressure in
+    // that present already paced the loop.
     pending_method!(|s: &State| {
         let size = s.pixels.get();
-        if s.frame.get() == FramePhase::Presented && size[0] > 0 && size[1] > 0 {
+        if s.frame.get() == FramePhase::Presented
+            && s.pacing.get() == Pacing::Unlocked
+            && size[0] > 0
+            && size[1] > 0
+        {
             s.frame.set(FramePhase::Idle);
             false
         } else {
