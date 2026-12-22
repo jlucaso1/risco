@@ -135,6 +135,42 @@ fn rounded_rect_into(width: f32, height: f32, radius: f32, out: &mut Vec<Vec2>) 
     }
 }
 
+/// Walks document order assigning flat and textured segments. The
+/// composition alternates four flat and four textured layers, so up to
+/// four image groups keep their exact place among shapes. Further
+/// groups reuse the last textured layer and lose exact interleaving
+/// against later shapes.
+pub(crate) struct SegmentCursor {
+    flat: usize,
+    tex_used: usize,
+    in_textured: bool,
+}
+
+impl SegmentCursor {
+    fn new() -> Self {
+        Self {
+            flat: 0,
+            tex_used: 0,
+            in_textured: false,
+        }
+    }
+
+    /// Returns (is_textured_segment, segment_index).
+    fn next(&mut self, is_image: bool) -> (bool, usize) {
+        if is_image {
+            self.in_textured = true;
+            (true, self.tex_used.min(3))
+        } else {
+            if self.in_textured {
+                self.in_textured = false;
+                self.tex_used += 1;
+                self.flat += 1;
+            }
+            (false, self.flat.min(3))
+        }
+    }
+}
+
 pub struct Painter {
     pub(crate) flat: [Batch; SEGMENTS],
     pub(crate) textured: [TexturedBatch; SEGMENTS],
@@ -366,8 +402,13 @@ impl Painter {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_node(
-        &mut self,
+        flat: &mut Batch,
+        textured: &mut TexturedBatch,
+        scratch: &mut Vec<Vec2>,
+        path_points: &mut Vec<Vec2>,
+        text_scratch: &mut Batch,
         node: &Node,
         camera: Camera2,
         origin: Vec2,
@@ -402,7 +443,7 @@ impl Painter {
                 let line_height = (font.height() as f32 + 1.) * scale;
                 let rotated = node.xform.rotation != 0.;
                 if rotated {
-                    self.text_scratch.clear();
+                    text_scratch.clear();
                 }
                 let mut y = top_left.y;
                 for line in content.split('\n') {
@@ -414,7 +455,7 @@ impl Painter {
                     };
                     if !line.is_empty() {
                         let target: &mut Batch = if rotated {
-                            &mut self.text_scratch
+                            &mut text_scratch
                         } else {
                             &mut self.flat[segment]
                         };
@@ -435,7 +476,7 @@ impl Painter {
                     // center, then append the triangles to the canvas.
                     let center = screen_point(camera, origin, node.xform.center());
                     let rotation = node.xform.rotation;
-                    for vertex in self.text_scratch.vertices_mut() {
+                    for vertex in text_scratch.vertices_mut() {
                         let point = Vec2::new(vertex.position[0], vertex.position[1]);
                         let turned = center + (point - center).rotate(rotation);
                         vertex.position[0] = turned.x;
@@ -444,7 +485,7 @@ impl Painter {
                     for tri in self.text_scratch.vertices().as_chunks::<3>().0 {
                         self.flat[segment].triangle([tri[0], tri[1], tri[2]])?;
                     }
-                    self.text_scratch.clear();
+                    text_scratch.clear();
                 }
                 Ok(true)
             }
@@ -509,7 +550,7 @@ impl Painter {
                 if anchors.len() < 2 {
                     return Ok(false);
                 }
-                let points = &mut self.path_points;
+                let points = &mut path_points;
                 points.clear();
                 let segments = if *closed {
                     anchors.len()
@@ -563,7 +604,7 @@ impl Painter {
                 Ok(true)
             }
             Kind::Rect | Kind::Ellipse | Kind::Polygon { .. } | Kind::Star { .. } | Kind::Frame => {
-                self.scratch.clear();
+                scratch.clear();
                 let zoom = camera.zoom;
                 let radius_px = node.xform.size.x.max(node.xform.size.y) * 0.5 * zoom;
                 let segments = ((radius_px / 5.).ceil() as usize).clamp(12, 64);
@@ -572,11 +613,11 @@ impl Painter {
                         node.xform.size.x,
                         node.xform.size.y,
                         node.corner_radius,
-                        &mut self.scratch,
+                        &mut scratch,
                     ),
-                    _ => node.outline_points_into(segments, &mut self.scratch),
+                    _ => node.outline_points_into(segments, &mut scratch),
                 }
-                for point in self.scratch.iter_mut() {
+                for point in scratch.iter_mut() {
                     *point = proj(camera, origin, node, *point);
                 }
                 if let Some(fill) = node.fill {
