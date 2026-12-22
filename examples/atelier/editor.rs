@@ -1384,6 +1384,7 @@ impl Editor {
     }
 
     pub fn group_selection(&mut self) {
+        self.end_drag_for_structural_edit();
         let roots = self.movers();
         if roots.len() < 2 {
             return;
@@ -1417,6 +1418,7 @@ impl Editor {
     }
 
     pub fn ungroup_selection(&mut self) {
+        self.end_drag_for_structural_edit();
         let groups: Vec<NodeId> = self
             .selection
             .iter()
@@ -1899,10 +1901,15 @@ impl Editor {
         let Kind::Text { content, .. } = &mut node.kind else {
             return;
         };
-        let before = (content.len(), content.matches('\n').count());
+        fn fingerprint(text: &str) -> u64 {
+            text.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+            })
+        }
+        let before = fingerprint(content);
         let cursor = &mut edit.cursor;
         f(content, cursor);
-        if (content.len(), content.matches('\n').count()) == before {
+        if fingerprint(content) == before {
             // Deleting at a boundary changed nothing; do not resize
             // or invalidate the document.
             return;
