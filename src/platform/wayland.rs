@@ -512,13 +512,6 @@ const MAX_OUTPUTS: usize = 8;
 /// window on a done that will never come.
 const WITHHOLD_GRACE: Duration = Duration::from_millis(50);
 
-/// Counted presents still ahead after a done whose callback was
-/// stamped at counted-present total `stamp`: everything presented
-/// after that callback's own present remains unconfirmed.
-fn after_done(presents: u64, stamp: u64) -> u32 {
-    u32::try_from(presents.saturating_sub(stamp)).unwrap_or(u32::MAX)
-}
-
 /// Output binding decision, taken once after the first registry
 /// roundtrip. `Pending` records outputs without binding them.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -606,10 +599,6 @@ struct State {
     pacing: Cell<Pacing>,
     frame_requested: Cell<bool>,
     presented: Cell<bool>,
-    callback_stamp: Cell<Option<u64>>,
-    callback_base: Cell<u64>,
-    presents: Cell<u64>,
-    since_done: Cell<u32>,
     withheld_since: RefCell<Option<Instant>>,
     surface: Cell<Ptr>,
     fractional_manager: Cell<Ptr>,
@@ -1497,12 +1486,6 @@ unsafe extern "C" fn event(
         if object == s.callback.get() {
             s.callback.set(null_mut());
             s.presented.set(false);
-            // Presents after this request's own present stay ahead
-            // of the callback that just completed; the count tracks
-            // them for the accounting the tests pin.
-            let stamp = s.callback_stamp.get().unwrap_or(s.callback_base.get());
-            s.since_done.set(after_done(s.presents.get(), stamp));
-            s.callback_stamp.set(None);
             s.dirty.set(true);
             wl_proxy_destroy(object);
         } else if object == s.registry.get() {
@@ -2457,32 +2440,19 @@ impl Connection {
         // like wait, instead of pending forever on a callback the
         // compositor dropped.
         if self.withheld_left() == Some(Duration::ZERO) {
-            for proxy in self.synthesize_done() {
-                if !proxy.is_null() {
-                    // SAFETY: Retired callback proxies of this
-                    // connection whose dones never arrived within
-                    // the grace bound. The synthesized allowance
-                    // stands in for them; a late done for a destroyed
-                    // proxy is discarded by libwayland.
-                    unsafe { wl_proxy_destroy(proxy) };
-                }
+            let proxy = self.synthesize_done();
+            if !proxy.is_null() {
+                // SAFETY: The live callback proxy of this connection
+                // whose done never arrived within the grace bound.
+                // The synthesized allowance stands in for it; a late
+                // done for a destroyed proxy is discarded by
+                // libwayland.
+                unsafe { wl_proxy_destroy(proxy) };
             }
         }
-        if let Some(superseded) = self.complete_presented() {
-            // The presented frame completed the request. Destroy
-            // the oldest retired proxy only when the queue grew
-            // past its cap (dones lost or delayed past it);
-            // ordinary retirements leave through their done event
-            // in the dispatcher.
-            if !superseded.is_null() {
-                // SAFETY: The superseded proxy is a retired callback
-                // of this connection that the queue no longer
-                // references. Its done may still arrive and will be
-                // discarded for the destroyed proxy; the reset it
-                // would have carried is by its stamp, and the next
-                // live done still resets by its own stamp.
-                unsafe { wl_proxy_destroy(superseded) };
-            }
+        if self.complete_presented() {
+            // The presented frame completed the unlocked request;
+            // fall through to deliver its redraw below.
         } else if !s.callback.get().is_null()
             || (s.pacing.get() == Pacing::Unlocked && s.frame_requested.get())
             || !(s.space.get() || s.dirty.get())
@@ -2522,32 +2492,23 @@ impl Connection {
     // so presents track the refresh rate while the async GPU
     // queue still overlaps submission with execution. The grace
     // synthesis in pending covers a done the compositor drops.
-    fn complete_presented(&self) -> Option<Ptr> {
+    fn complete_presented(&self) -> bool {
         let s = &self.state;
         // Unlocked pacing never creates a callback, so the request
         // is the flag alone: a frame presented since it completes
-        // it at once, with no proxy to retire. Presentation
-        // backpressure in that present already bounded the backlog
-        // the caller asked to run ahead with.
+        // it at once. Presentation backpressure in that present
+        // already bounded the backlog the caller asked to run
+        // ahead with.
         if s.pacing.get() == Pacing::Unlocked && s.frame_requested.get() && s.presented.get() {
             s.frame_requested.set(false);
             s.presented.set(false);
-            return Some(null_mut());
+            return true;
         }
-        None
+        false
     }
 
     pub(super) fn note_presented(&self) {
-        let s = &self.state;
-        s.presented.set(true);
-        if !s.callback.get().is_null() {
-            let total = s.presents.get().saturating_add(1);
-            s.presents.set(total);
-            s.since_done.set(s.since_done.get().saturating_add(1));
-            if !s.callback.get().is_null() && s.callback_stamp.get().is_none() {
-                s.callback_stamp.set(Some(total));
-            }
-        }
+        self.state.presented.set(true);
     }
 
     // Grace remainder left for a withheld request, or None when
@@ -2560,25 +2521,17 @@ impl Connection {
     }
 
     // Fail one lost allowance open: take the live callback the
-    // compositor never answered, restart the ahead count, and
-    // hand the taken proxy back for the caller to destroy.
-    // Setting dirty delivers the redraw the
-    // done would have carried; a late done for a destroyed proxy
-    // is discarded by libwayland. The next presented request
-    // re-arms the grace from its own first pending.
-    fn synthesize_done(&self) -> Vec<Ptr> {
+    // compositor never answered and hand it back for the caller
+    // to destroy. Setting dirty delivers the redraw the done
+    // would have carried; a late done for a destroyed proxy is
+    // discarded by libwayland. The next presented request re-arms
+    // the grace from its own first pending.
+    fn synthesize_done(&self) -> Ptr {
         let s = &self.state;
         s.withheld_since.borrow_mut().take();
-        s.since_done.set(0);
         s.presented.set(false);
-        s.callback_stamp.set(None);
-        let live = s.callback.replace(null_mut());
         s.dirty.set(true);
-        if live.is_null() {
-            Vec::new()
-        } else {
-            vec![live]
-        }
+        s.callback.replace(null_mut())
     }
 
     pub fn wait(&self) -> DrawResult<Event> {
@@ -2662,7 +2615,6 @@ impl Connection {
     fn retire_frame_callback(&self) {
         self.state.presented.set(false);
         self.state.frame_requested.set(false);
-        self.state.callback_stamp.set(None);
         let callback = self.state.callback.replace(null_mut());
         if !callback.is_null() {
             // SAFETY: The callback proxy belongs to this
@@ -3294,8 +3246,6 @@ impl Connection {
             return Err(Error::FrameCallback);
         }
         self.state.presented.set(false);
-        self.state.callback_base.set(self.state.presents.get());
-        self.state.callback_stamp.set(None);
         Ok(())
     }
 }
@@ -4214,9 +4164,7 @@ mod tests {
             "a queued redraw waits behind the callback"
         );
         // Presents after the request never complete it ahead of
-        // the done, however many land. The first present stamps
-        // the request and every present is counted, which is the
-        // accounting the dispatcher's done reset maintains.
+        // the done, however many land.
         connection.note_presented();
         assert_eq!(connection.pending(), Event::Idle);
         connection.note_presented();
@@ -4226,31 +4174,24 @@ mod tests {
             Event::Idle,
             "no burst completion ahead of the callback"
         );
-        assert_eq!(s.callback_stamp.get(), Some(1), "first present stamps");
-        assert_eq!(s.since_done.get(), 3);
-        assert_eq!(after_done(s.presents.get(), 1), 2);
         assert!(
             s.withheld_since.borrow().is_some(),
             "the grace arms on a presented frame awaiting its done"
         );
         // The dispatcher done transition for the live callback:
-        // clear it, reset by its stamp, dirty, destroy (the destroy
-        // itself is the dispatcher's). Only now does pending
-        // deliver exactly one redraw.
+        // clear it, dirty, destroy (the destroy itself is the
+        // dispatcher's). Only now does pending deliver exactly
+        // one redraw.
         s.callback.set(null_mut());
         s.presented.set(false);
-        s.since_done.set(after_done(
-            s.presents.get(),
-            s.callback_stamp.take().unwrap(),
-        ));
         s.dirty.set(true);
         assert!(matches!(connection.pending(), Event::Redraw { .. }));
         assert!(!s.presented.get(), "completion delivered once");
         assert!(!s.dirty.get());
         assert_eq!(connection.pending(), Event::Idle);
-        // Lost done: synthesis takes the live callback, queues the
-        // redraw the done would have carried, and restarts the
-        // count, so a dropped callback cannot wedge wait().
+        // Lost done: synthesis takes the live callback and queues
+        // the redraw the done would have carried, so a dropped
+        // callback cannot wedge wait().
         s.callback.set(fake(s, 24));
         s.presented.set(false);
         *s.withheld_since.borrow_mut() = Some(
@@ -4259,10 +4200,9 @@ mod tests {
                 .unwrap_or_else(Instant::now),
         );
         assert_eq!(connection.withheld_left(), Some(Duration::ZERO));
-        assert_eq!(connection.synthesize_done(), [fake(s, 24)]);
+        assert_eq!(connection.synthesize_done(), fake(s, 24));
         assert!(s.callback.get().is_null(), "request consumed by synthesis");
         assert!(s.dirty.get(), "synthesis queues the lost redraw");
-        assert_eq!(s.since_done.get(), 0);
         assert!(s.withheld_since.borrow().is_none());
         assert!(matches!(connection.pending(), Event::Redraw { .. }));
         // The synthesis pending runs on grace expiry (the destroy
@@ -4276,18 +4216,17 @@ mod tests {
                 .checked_sub(WITHHOLD_GRACE + Duration::from_millis(1))
                 .unwrap_or_else(Instant::now),
         );
-        assert_eq!(connection.synthesize_done(), [fake(s, 32)]);
+        assert_eq!(connection.synthesize_done(), fake(s, 32));
         assert!(s.callback.get().is_null(), "request consumed by synthesis");
         assert!(matches!(connection.pending(), Event::Redraw { .. }));
         assert!(s.withheld_since.borrow().is_none());
-        assert_eq!(s.since_done.get(), 0);
         std::mem::forget(connection);
     }
 
     #[test]
     fn unlocked_request_needs_no_callback_done() {
-        // Unlocked pacing creates no callback object and has no
-        // ahead bound: the presented frame alone completes the
+        // Unlocked pacing creates no callback object: the
+        // presented frame alone completes the
         // request, so a loop presenting at full rate never waits
         // for a done the compositor only sends at refresh.
         let connection = fake_connection();
@@ -4316,7 +4255,6 @@ mod tests {
         assert!(s.frame_requested.get());
         // With no done ever arriving (unlocked keeps no callback
         // to answer), the present still completes the request once.
-        s.since_done.set(50);
         connection.note_presented();
         assert!(matches!(connection.pending(), Event::Redraw { .. }));
         assert!(!s.frame_requested.get());
@@ -4349,7 +4287,6 @@ mod tests {
         assert!(connection.frame_outstanding());
         assert_eq!(connection.wake_fd(), None);
         s.presented.set(true);
-        s.since_done.set(50);
         assert_eq!(connection.pending(), Event::Idle);
         // The null display was never connected, so Drop must not run.
         std::mem::forget(connection);
