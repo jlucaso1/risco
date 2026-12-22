@@ -1157,6 +1157,12 @@ impl Editor {
         let mut parent = self.doc.nodes[index].parent;
         while let Some(id) = parent {
             let Some(at) = self.doc.index(id) else { break };
+            // A locked ancestor freezes the whole subtree:
+            // promoting the hit or entering the member would
+            // let an ordinary drag modify locked geometry.
+            if self.doc.nodes[at].locked {
+                return None;
+            }
             if matches!(self.doc.nodes[at].kind, Kind::Group) {
                 group = Some(id);
             }
@@ -5091,6 +5097,43 @@ mod tests {
         editor.select_all();
         editor.delete_selection();
         assert!(editor.doc.nodes.is_empty(), "delete leaves no empty group");
+    }
+
+    #[test]
+    fn locked_group_child_hit_cannot_drag_the_group() {
+        let mut doc = Document::empty("t");
+        let a = doc.mint().unwrap();
+        doc.add_top(Node::new(
+            a,
+            "a",
+            Kind::Rect,
+            Xform::new(Vec2::new(100., 100.), Vec2::new(40., 40.)),
+        ));
+        let b = doc.mint().unwrap();
+        doc.add_top(Node::new(
+            b,
+            "b",
+            Kind::Rect,
+            Xform::new(Vec2::new(160., 100.), Vec2::new(40., 40.)),
+        ));
+        let mut editor = Editor::new(doc);
+        editor.selection = vec![a, b];
+        editor.group_selection();
+        let group_id = editor.selection[0];
+        let group_origin = editor.doc.get(group_id).unwrap().xform.origin;
+        editor.doc.get_mut(group_id).unwrap().locked = true;
+        editor.doc.touch();
+        editor.fit_all(SIZE);
+        // World (120, 120) is inside the unlocked first child,
+        // whose group ancestor is locked: no hit, and no drag.
+        assert_eq!(editor.hit_node(Vec2::new(120., 120.)), None);
+        let start = screen(&editor, Vec2::new(120., 120.));
+        let moved = screen(&editor, Vec2::new(150., 120.));
+        at(&mut editor, start);
+        editor.input(button(PointerButton::LEFT, true), SIZE);
+        editor.input(motion(moved), SIZE);
+        editor.input(button(PointerButton::LEFT, false), SIZE);
+        assert_eq!(editor.doc.get(group_id).unwrap().xform.origin, group_origin);
     }
 
     #[test]
