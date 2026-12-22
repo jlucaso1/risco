@@ -896,7 +896,11 @@ impl Editor {
         self.pen = None;
         self.text_edit = None;
         self.snap_guides.clear();
-        self.selection.retain(|id| self.doc.get(*id).is_some());
+        // Sorted membership, not a document scan per selected id:
+        // a stress selection surviving undo is quadratic otherwise.
+        let mut live: Vec<NodeId> = self.doc.nodes.iter().map(|node| node.id).collect();
+        live.sort_unstable();
+        self.selection.retain(|id| live.binary_search(id).is_ok());
     }
 
     pub fn hit_node(&mut self, world: Vec2) -> Option<NodeId> {
@@ -1747,14 +1751,33 @@ impl Editor {
         // Nested groups in one selection: an inner group can be
         // both a returned child and dissolved itself, and shared
         // children can repeat. Keep live ids once, in order.
-        let mut seen: Vec<NodeId> = Vec::new();
-        children.retain(|id| {
-            self.doc.get(*id).is_some() && !seen.contains(id) && {
-                seen.push(*id);
-                true
-            }
-        });
+        let mut live: Vec<NodeId> = self.doc.nodes.iter().map(|node| node.id).collect();
+        live.sort_unstable();
+        let mut seen = std::collections::BTreeSet::new();
+        children.retain(|id| live.binary_search(id).is_ok() && seen.insert(*id));
         self.selection = children;
+    }
+
+    /// Resolve root ids to subtree spans in one document scan.
+    /// Per-root linear get/index searches make align, distribute
+    /// and grouping quadratic on stress selections.
+    fn root_spans(&self, roots: &[NodeId]) -> Vec<(usize, usize)> {
+        let mut sorted = roots.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut spans = Vec::with_capacity(sorted.len());
+        for (index, node) in self.doc.nodes.iter().enumerate() {
+            if sorted.binary_search(&node.id).is_ok() {
+                spans.push(self.doc.subtree_range(index));
+            }
+        }
+        spans
+    }
+
+    fn shift_span(&mut self, span: (usize, usize), delta: Vec2) {
+        for node in &mut self.doc.nodes[span.0..span.1] {
+            node.xform.origin = clamp_origin(node.xform.origin + delta);
+        }
     }
 
     pub fn align(&mut self, mode: AlignMode) {
@@ -1765,12 +1788,10 @@ impl Editor {
         let Some((lo, hi)) = self.doc.union_aabb(&roots) else {
             return;
         };
+        let spans = self.root_spans(&roots);
         self.push_undo_before();
-        for id in &roots {
-            let Some(node) = self.doc.get(*id) else {
-                continue;
-            };
-            let (nlo, nhi) = node.xform.aabb();
+        for span in spans {
+            let (nlo, nhi) = self.doc.nodes[span.0].xform.aabb();
             let delta = match mode {
                 AlignMode::Left => Vec2::new(lo.x - nlo.x, 0.),
                 AlignMode::CenterX => Vec2::new((lo.x + hi.x) * 0.5 - (nlo.x + nhi.x) * 0.5, 0.),
@@ -1779,62 +1800,48 @@ impl Editor {
                 AlignMode::CenterY => Vec2::new(0., (lo.y + hi.y) * 0.5 - (nlo.y + nhi.y) * 0.5),
                 AlignMode::Bottom => Vec2::new(0., hi.y - nhi.y),
             };
-            self.shift_subtree(*id, delta);
+            self.shift_span(span, delta);
         }
         self.doc.touch();
     }
 
     pub fn distribute(&mut self, horizontal: bool) {
-        let mut roots = self.movers();
+        let roots = self.movers();
         if roots.len() < 3 {
             return;
         }
-        let center_of = |doc: &Document, id: NodeId| {
-            doc.get(id).map(|node| {
-                let (lo, hi) = node.xform.aabb();
-                if horizontal {
-                    (lo.x + hi.x) * 0.5
-                } else {
-                    (lo.y + hi.y) * 0.5
-                }
-            })
+        let center = |editor: &Self, span: (usize, usize)| {
+            let (lo, hi) = editor.doc.nodes[span.0].xform.aabb();
+            if horizontal {
+                (lo.x + hi.x) * 0.5
+            } else {
+                (lo.y + hi.y) * 0.5
+            }
         };
-        roots.sort_by(|a, b| {
-            center_of(&self.doc, *a)
-                .partial_cmp(&center_of(&self.doc, *b))
+        let mut spans = self.root_spans(&roots);
+        spans.sort_by(|a, b| {
+            center(self, *a)
+                .partial_cmp(&center(self, *b))
                 .unwrap_or(core::cmp::Ordering::Equal)
         });
-        let Some(first) = center_of(&self.doc, roots[0]) else {
+        if spans.len() < 3 {
             return;
-        };
-        let Some(last) = center_of(&self.doc, roots[roots.len() - 1]) else {
-            return;
-        };
-        let span = roots.len() - 1;
+        }
+        let first = center(self, spans[0]);
+        let last = center(self, spans[spans.len() - 1]);
+        let span_count = spans.len() - 1;
         self.push_undo_before();
-        for (index, id) in roots.iter().enumerate().take(span).skip(1) {
-            let Some(current) = center_of(&self.doc, *id) else {
-                continue;
-            };
-            let target = first + (last - first) * (index as f32 / span as f32);
+        for (index, span) in spans.iter().enumerate().take(span_count).skip(1) {
+            let current = center(self, *span);
+            let target = first + (last - first) * (index as f32 / span_count as f32);
             let delta = if horizontal {
                 Vec2::new(target - current, 0.)
             } else {
                 Vec2::new(0., target - current)
             };
-            self.shift_subtree(*id, delta);
+            self.shift_span(*span, delta);
         }
         self.doc.touch();
-    }
-
-    fn shift_subtree(&mut self, id: NodeId, delta: Vec2) {
-        let mut affected = vec![id];
-        affected.extend(self.doc.descendants(id));
-        for target in affected {
-            if let Some(node) = self.doc.get_mut(target) {
-                node.xform.origin = clamp_origin(node.xform.origin + delta);
-            }
-        }
     }
 
     pub fn select_all(&mut self) {

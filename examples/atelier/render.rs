@@ -783,12 +783,20 @@ impl Painter {
                     triangulate(flat, ring, ear_indices, with_opacity(fill, opacity))?;
                 }
                 if let Some(stroke) = node.stroke {
+                    // Closed paths pass the unique ring with the
+                    // closed flag so the seam vertex gets a miter
+                    // join like every other corner.
+                    let (ring, closed) = if *closed {
+                        (&points[..points.len().saturating_sub(1)], true)
+                    } else {
+                        (&points[..], false)
+                    };
                     stroke_outline(
                         flat,
-                        points,
+                        ring,
                         (stroke.width * zoom).max(1.),
                         with_opacity(stroke.color, opacity),
-                        false,
+                        closed,
                     )?;
                 }
                 Ok(true)
