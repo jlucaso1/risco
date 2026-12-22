@@ -87,6 +87,9 @@ pub enum Drag {
         handle: Handle8,
         start_world: Vec2,
         start: Xform,
+        /// Path payload at drag start. Resizing scales anchors in
+        /// place, so cancelling must restore them with the transform.
+        start_anchors: Option<Vec<Anchor>>,
     },
     Rotate {
         id: NodeId,
@@ -265,30 +268,52 @@ impl Editor {
     }
 
     pub fn mark_presented(&mut self, size: [f32; 2]) {
-        self.presented = Some(Presented {
-            doc_version: self.doc.version,
-            origin_bits: [
-                self.camera.origin.x.to_bits(),
-                self.camera.origin.y.to_bits(),
-            ],
-            zoom_bits: self.camera.zoom.to_bits(),
-            size_bits: [size[0].to_bits(), size[1].to_bits()],
-            selection: self.selection.clone(),
+        // Reuse the snapshot storage so presenting with a selection
+        // does not allocate a fresh vector every frame.
+        let drag = self.drag_summary();
+        let presented = self.presented.get_or_insert_with(|| Presented {
+            doc_version: 0,
+            origin_bits: [0; 2],
+            zoom_bits: 0,
+            size_bits: [0; 2],
+            selection: Vec::new(),
             tool: self.tool,
-            drag: self.drag_summary(),
+            drag: DragSummary::None,
         });
+        presented.doc_version = self.doc.version;
+        presented.origin_bits = [
+            self.camera.origin.x.to_bits(),
+            self.camera.origin.y.to_bits(),
+        ];
+        presented.zoom_bits = self.camera.zoom.to_bits();
+        presented.size_bits = [size[0].to_bits(), size[1].to_bits()];
+        presented.selection.clear();
+        presented.selection.extend_from_slice(&self.selection);
+        presented.tool = self.tool;
+        presented.drag = drag;
     }
 
     pub fn hit_node(&mut self, world: Vec2) -> Option<NodeId> {
         self.grid.ensure(&self.doc);
         let tol = 6. / self.camera.zoom.max(0.01);
-        for &index in self.grid.query_point(world).iter().rev() {
+        // The tolerance reaches across cell boundaries, so query the
+        // expanded rectangle instead of only the pointer cell.
+        let mut candidates = std::mem::take(&mut self.scratch);
+        self.grid.query_rect(
+            world - Vec2::new(tol, tol),
+            world + Vec2::new(tol, tol),
+            &mut candidates,
+        );
+        let mut hit = None;
+        for &index in candidates.iter().rev() {
             let node = &self.doc.nodes[index];
             if node.contains(world, tol) {
-                return Some(node.id);
+                hit = Some(node.id);
+                break;
             }
         }
-        None
+        self.scratch = candidates;
+        hit
     }
 
     pub fn handle_points(&self, node: &Node) -> [(Handle8, Vec2); 8] {
@@ -343,34 +368,46 @@ impl Editor {
         }
     }
 
-    /// Nodes whose origin moves when the selection moves. A selected
-    /// container carries its descendants, so a descendant that is also
-    /// selected must not move twice.
-    fn movers(&self) -> Vec<NodeId> {
-        let mut movers: Vec<NodeId> = Vec::new();
-        for &id in &self.selection {
-            let carried = self
-                .selection
-                .iter()
-                .any(|&other| other != id && self.doc.descendants(other).contains(&id));
-            if !carried {
-                movers.push(id);
+    /// Indices covered by the selection in one document pass: every
+    /// selected node plus the descendants a selected container
+    /// carries. Children follow their parent contiguously, so an
+    /// ancestor stack tracks coverage without pairwise searches.
+    fn covered_indices(&self) -> Vec<usize> {
+        let mut selected: Vec<NodeId> = self.selection.clone();
+        selected.sort_unstable();
+        selected.dedup();
+        let mut covered = Vec::new();
+        // Ancestor ids of the current node, root first.
+        let mut stack: Vec<NodeId> = Vec::new();
+        let mut covered_depth: Option<usize> = None;
+        for (index, node) in self.doc.nodes.iter().enumerate() {
+            while stack.last().copied() != node.parent {
+                if stack.pop().is_none() {
+                    break;
+                }
             }
+            let depth = stack.len();
+            if covered_depth.is_some_and(|root| depth <= root) {
+                covered_depth = None;
+            }
+            if covered_depth.is_some() {
+                covered.push(index);
+            } else if selected.binary_search(&node.id).is_ok() {
+                covered.push(index);
+                covered_depth = Some(depth);
+            }
+            stack.push(node.id);
         }
-        movers
+        covered
     }
 
     fn move_starts(&self) -> Vec<(NodeId, Vec2)> {
-        let mut affected: Vec<NodeId> = Vec::new();
-        for id in self.movers() {
-            affected.push(id);
-            affected.extend(self.doc.descendants(id));
-        }
-        affected.sort_unstable();
-        affected.dedup();
-        affected
+        self.covered_indices()
             .into_iter()
-            .filter_map(|id| self.doc.get(id).map(|node| (id, node.xform.origin)))
+            .map(|index| {
+                let node = &self.doc.nodes[index];
+                (node.id, node.xform.origin)
+            })
             .collect()
     }
 
@@ -408,13 +445,26 @@ impl Editor {
                     self.doc.touch();
                 }
             }
-            Drag::Resize { id, start, .. } if revert => {
-                let (id, start) = (*id, *start);
-                if let Some(node) = self.doc.get_mut(id)
-                    && node.xform != start
-                {
+            Drag::Resize {
+                id,
+                start,
+                start_anchors,
+                ..
+            } if revert => {
+                let (id, start, anchors) = (*id, *start, start_anchors.clone());
+                if let Some(node) = self.doc.get_mut(id) {
+                    let mut changed = node.xform != start;
                     node.xform = start;
-                    self.doc.touch();
+                    if let (Kind::Path { anchors: live, .. }, Some(saved)) =
+                        (&mut node.kind, anchors)
+                        && *live != saved
+                    {
+                        *live = saved;
+                        changed = true;
+                    }
+                    if changed {
+                        self.doc.touch();
+                    }
                 }
             }
             Drag::Rotate {
@@ -529,8 +579,15 @@ impl Editor {
                 line_rotation = delta.y.atan2(delta.x);
             }
         }
-        if square {
+        if square && tool != Tool::Line {
+            // Keep the drag start as the fixed corner: expand along
+            // the drag direction, then derive the origin from it.
             let side = size.x.max(size.y);
+            let end = Vec2::new(
+                start.x + side * if cur.x >= start.x { 1. } else { -1. },
+                start.y + side * if cur.y >= start.y { 1. } else { -1. },
+            );
+            origin = Vec2::new(start.x.min(end.x), start.y.min(end.y));
             size = Vec2::new(side, side);
         }
         if size.x < 2. || size.y < 2. {
@@ -618,6 +675,46 @@ impl Editor {
         }
     }
 
+    /// Step every selected subtree one sibling toward the front or
+    /// back. Processing in document order against the step direction
+    /// keeps selected siblings from swapping with each other.
+    pub fn step_selection(&mut self, forward: bool) {
+        let mut ids = self.covered_roots();
+        if forward {
+            ids.reverse();
+        }
+        for id in ids {
+            self.doc.step_layer(id, forward);
+        }
+    }
+
+    /// Selected nodes with no selected ancestor, in document order.
+    fn covered_roots(&self) -> Vec<NodeId> {
+        let mut selected: Vec<NodeId> = self.selection.clone();
+        selected.sort_unstable();
+        selected.dedup();
+        let mut roots = Vec::new();
+        let mut stack: Vec<NodeId> = Vec::new();
+        let mut covered_depth: Option<usize> = None;
+        for node in &self.doc.nodes {
+            while stack.last().copied() != node.parent {
+                if stack.pop().is_none() {
+                    break;
+                }
+            }
+            let depth = stack.len();
+            if covered_depth.is_some_and(|root| depth <= root) {
+                covered_depth = None;
+            }
+            if covered_depth.is_none() && selected.binary_search(&node.id).is_ok() {
+                roots.push(node.id);
+                covered_depth = Some(depth);
+            }
+            stack.push(node.id);
+        }
+        roots
+    }
+
     pub fn delete_selection(&mut self) {
         if self.selection.is_empty() {
             return;
@@ -662,8 +759,10 @@ impl Editor {
                         start_screen,
                         start_origin,
                     } => {
+                        // The grabbed document point stays under the
+                        // pointer, so the origin moves against it.
                         self.camera.origin = *start_origin
-                            - (*start_screen - self.pointer) * (1. / self.camera.zoom);
+                            - (self.pointer - *start_screen) * (1. / self.camera.zoom);
                         self.camera.clamp_zoom();
                     }
                     Drag::Move {
@@ -690,6 +789,7 @@ impl Editor {
                         handle,
                         start_world,
                         start,
+                        ..
                     } => {
                         let next = Self::resized(*start, *handle, world, *start_world);
                         if let Some(node) = self.doc.get_mut(*id)
@@ -749,7 +849,11 @@ impl Editor {
                 pressed: true,
             } => {
                 let world = self.pointer_world();
-                if button == PointerButton::MIDDLE || self.space || self.tool == Tool::Hand {
+                // Only buttons with a release handler may start a pan,
+                // or a right-button press would stick the drag.
+                if button == PointerButton::MIDDLE
+                    || (button == PointerButton::LEFT && (self.space || self.tool == Tool::Hand))
+                {
                     self.drag = Drag::Pan {
                         start_screen: self.pointer,
                         start_origin: self.camera.origin,
@@ -895,16 +999,23 @@ impl Editor {
     }
 
     fn begin_handle_drag(&mut self, hit: HitKind, world: Vec2) {
-        let Some(node) = self.single().map(|node| (node.id, node.xform)) else {
+        let Some(node) = self.single().map(|node| {
+            let anchors = match &node.kind {
+                Kind::Path { anchors, .. } => Some(anchors.clone()),
+                _ => None,
+            };
+            (node.id, node.xform, anchors)
+        }) else {
             return;
         };
-        let (id, xform) = node;
+        let (id, xform, start_anchors) = node;
         self.drag = match hit {
             HitKind::Resize(handle) => Drag::Resize {
                 id,
                 handle,
                 start_world: world,
                 start: xform,
+                start_anchors,
             },
             HitKind::Rotate => {
                 let center = xform.center();
@@ -940,16 +1051,8 @@ impl Editor {
                         .zoom_at(center, Vec2::new(0., 0.), canvas, factor);
                 }
                 Key::DIGIT_1 if self.shift_held() => self.fit_all(size),
-                Key::RIGHT_BRACE => {
-                    for id in self.selection.clone() {
-                        self.doc.step_layer(id, true);
-                    }
-                }
-                Key::LEFT_BRACE => {
-                    for id in self.selection.clone() {
-                        self.doc.step_layer(id, false);
-                    }
-                }
+                Key::RIGHT_BRACE => self.step_selection(true),
+                Key::LEFT_BRACE => self.step_selection(false),
                 _ => {}
             }
             return;
@@ -1291,5 +1394,109 @@ mod tests {
         );
         press(&mut editor, Key::TAB);
         assert_ne!(editor.selection[0], id);
+    }
+
+    #[test]
+    fn pan_keeps_the_grabbed_point_under_the_pointer() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE);
+        at(&mut editor, [450., 325.]);
+        let grabbed = editor
+            .camera
+            .to_world(Vec2::new(450., 325.), Vec2::new(0., 0.));
+        editor.input(button(PointerButton::MIDDLE, true), SIZE);
+        editor.input(motion([550., 375.]), SIZE);
+        let under = editor
+            .camera
+            .to_world(Vec2::new(550., 375.), Vec2::new(0., 0.));
+        assert!((under.x - grabbed.x).abs() < 0.01 && (under.y - grabbed.y).abs() < 0.01);
+        editor.input(button(PointerButton::MIDDLE, false), SIZE);
+    }
+
+    #[test]
+    fn square_create_keeps_the_start_corner_fixed() {
+        let mut editor = Editor::new(Document::empty("t"));
+        press(&mut editor, Key::R);
+        editor.input(key(Key::LEFT_SHIFT, true), SIZE);
+        at(&mut editor, [100., 100.]);
+        editor.input(button(PointerButton::LEFT, true), SIZE);
+        editor.input(motion([50., 20.]), SIZE);
+        editor.input(button(PointerButton::LEFT, false), SIZE);
+        editor.input(key(Key::LEFT_SHIFT, false), SIZE);
+        let node = &editor.doc.nodes[0];
+        assert_eq!(node.xform.size, Vec2::new(80., 80.));
+        assert_eq!(node.xform.origin, Vec2::new(20., 20.));
+    }
+
+    #[test]
+    fn escape_restores_path_anchors_after_resize() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE);
+        let blob = editor
+            .doc
+            .nodes
+            .iter()
+            .find(|node| node.name == "Blob path")
+            .unwrap()
+            .clone();
+        editor.selection = vec![blob.id];
+        let corner = editor.to_screen(blob.xform.corners()[2]);
+        at(&mut editor, [corner.x, corner.y]);
+        editor.input(button(PointerButton::LEFT, true), SIZE);
+        let target = editor.to_screen(blob.xform.corners()[2] + Vec2::new(120., 60.));
+        editor.input(motion([target.x, target.y]), SIZE);
+        assert_ne!(editor.doc.get(blob.id).unwrap().kind, blob.kind);
+        press(&mut editor, Key::ESCAPE);
+        let after = editor.doc.get(blob.id).unwrap();
+        assert_eq!(after.kind, blob.kind);
+        assert_eq!(after.xform, blob.xform);
+    }
+
+    #[test]
+    fn hit_test_reaches_across_grid_cells_within_tolerance() {
+        let mut doc = Document::empty("t");
+        let id = doc.mint().unwrap();
+        let mut node = Node::new(
+            id,
+            "rule",
+            Kind::Line,
+            Xform::new(Vec2::new(100., 260.), Vec2::new(400., 4.)),
+        );
+        node.stroke = Some(Stroke {
+            color: [255, 255, 255, 255],
+            width: 4.,
+        });
+        doc.add_top(node);
+        let mut editor = Editor::new(doc);
+        editor.camera = Camera2 {
+            origin: Vec2::new(0., 0.),
+            zoom: 0.5,
+        };
+        // Pointer sits in the cell above the line, inside tolerance.
+        assert_eq!(editor.hit_node(Vec2::new(200., 255.)), Some(id));
+    }
+
+    #[test]
+    fn step_selection_moves_sibling_runs_together() {
+        let mut doc = Document::empty("t");
+        let mut ids = Vec::new();
+        for name in ["a", "b", "c", "d"] {
+            let id = doc.mint().unwrap();
+            doc.add_top(Node::new(
+                id,
+                name,
+                Kind::Rect,
+                Xform::new(Vec2::new(0., 0.), Vec2::new(10., 10.)),
+            ));
+            ids.push(id);
+        }
+        let mut editor = Editor::new(doc);
+        editor.selection = vec![ids[0], ids[1]];
+        editor.step_selection(true);
+        let names: Vec<&str> = editor.doc.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["c", "a", "b", "d"]);
+        editor.step_selection(false);
+        let names: Vec<&str> = editor.doc.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c", "d"]);
     }
 }

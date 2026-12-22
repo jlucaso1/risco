@@ -285,11 +285,15 @@ impl Node {
                 nx * nx + ny * ny <= 1.
             }
             Kind::Line | Kind::Path { .. } => {
-                self.outline_points(24)
+                let points = self.outline_points(24);
+                let closed = matches!(&self.kind, Kind::Path { closed: true, .. });
+                points
                     .windows(2)
                     .any(|pair| segment_distance(local, pair[0], pair[1]) <= hit_tol)
-                    || matches!(&self.kind, Kind::Path { closed: true, .. })
-                        && point_in_polygon(local, &self.outline_points(12))
+                    || closed
+                        && points.len() > 2
+                        && (segment_distance(local, points[points.len() - 1], points[0]) <= hit_tol
+                            || point_in_polygon(local, &points))
             }
             Kind::Polygon { .. } | Kind::Star { .. } => {
                 point_in_polygon(local, &self.outline_points(0))
@@ -463,19 +467,6 @@ impl Document {
         (index, end)
     }
 
-    pub fn descendants(&self, id: NodeId) -> Vec<NodeId> {
-        match self.index(id) {
-            Some(index) => {
-                let (start, end) = self.subtree_range(index);
-                self.nodes[start + 1..end]
-                    .iter()
-                    .map(|node| node.id)
-                    .collect()
-            }
-            None => Vec::new(),
-        }
-    }
-
     pub fn add_top(&mut self, mut node: Node) -> NodeId {
         node.parent = None;
         let id = node.id;
@@ -587,7 +578,22 @@ impl SpatialGrid {
             if !node.visible || matches!(node.kind, Kind::Group) {
                 continue;
             }
-            let (lo, hi) = node.xform.aabb();
+            let (mut lo, mut hi) = node.xform.aabb();
+            if let Kind::Text { content, size, .. } = &node.kind {
+                // Glyphs can overflow the node box. Index a
+                // conservative rendered bound so culling and hit
+                // tests keep text whose box left the view; exact
+                // metrics live in the font, over-inclusion is safe.
+                let chars = content
+                    .split('\n')
+                    .map(|line| line.chars().count())
+                    .max()
+                    .unwrap_or(0) as f32;
+                let lines = content.split('\n').count() as f32;
+                let grow = Vec2::new(chars * 6. * size, lines * 8. * size);
+                lo = lo - grow;
+                hi = hi + grow;
+            }
             let (x0, y0) = cell_of(lo);
             let (x1, y1) = cell_of(hi);
             for cy in y0..=y1 {
@@ -597,13 +603,6 @@ impl SpatialGrid {
             }
         }
         self.built_version = doc.version;
-    }
-
-    pub fn query_point(&self, world: Vec2) -> &[usize] {
-        self.cells
-            .get(&cell_of(world))
-            .map(|cell| cell.as_slice())
-            .unwrap_or(&[])
     }
 
     pub fn query_rect(&self, lo: Vec2, hi: Vec2, out: &mut Vec<usize>) {
@@ -1073,14 +1072,12 @@ mod tests {
         let mut grid = SpatialGrid::default();
         grid.ensure(&doc);
         let hit = |grid: &SpatialGrid, point: Vec2| {
-            grid.query_point(point)
-                .iter()
-                .rev()
-                .copied()
-                .find_map(|index| {
-                    let node = &doc.nodes[index];
-                    node.contains(point, 2.).then_some(node.id)
-                })
+            let mut candidates = Vec::new();
+            grid.query_rect(point, point, &mut candidates);
+            candidates.iter().rev().copied().find_map(|index| {
+                let node = &doc.nodes[index];
+                node.contains(point, 2.).then_some(node.id)
+            })
         };
         assert_eq!(hit(&grid, Vec2::new(50., 50.)), Some(top));
         assert_eq!(hit(&grid, Vec2::new(5., 5.)), Some(base));
@@ -1143,5 +1140,30 @@ mod tests {
     fn sides_clamp_to_the_supported_range() {
         assert_eq!(Sides::new(0).get(), 3);
         assert_eq!(Sides::new(200).get(), 64);
+    }
+
+    #[test]
+    fn closed_path_hit_tests_the_closing_segment() {
+        let mut doc = Document::empty("t");
+        let id = doc.mint().unwrap();
+        let anchors = [(0., 0.), (100., 0.), (100., 100.)]
+            .iter()
+            .map(|(x, y)| Anchor::plain(Vec2::new(*x, *y)))
+            .collect();
+        let node = Node::new(
+            id,
+            "tri",
+            Kind::Path {
+                anchors,
+                closed: true,
+            },
+            Xform::new(Vec2::new(0., 0.), Vec2::new(100., 100.)),
+        );
+        doc.add_top(node);
+        let node = doc.get(id).unwrap();
+        // Just outside the hypotenuse (the closing segment), within
+        // tolerance of the edge but outside the filled interior.
+        assert!(node.contains(Vec2::new(45., 52.), 6.));
+        assert!(!node.contains(Vec2::new(20., 80.), 6.));
     }
 }
