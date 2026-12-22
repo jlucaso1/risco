@@ -20,6 +20,9 @@ struct SlotSpec {
     revision: u64,
     // Owning dynamic font identity, zero for image and fixed-font
     // slots. A slot revision is meaningless against another font.
+    // Only vector-font builds create and update dynamic font slots,
+    // so only they carry the identity.
+    #[cfg(feature = "vector-font")]
     font_id: u64,
     format: u32,
     components: vk::ComponentMapping,
@@ -38,6 +41,7 @@ pub(super) struct VkSlot {
     pub generation: u32,
     image_id: u64,
     revision: u64,
+    #[cfg(feature = "vector-font")]
     font_id: u64,
     width: u32,
     height: u32,
@@ -217,14 +221,16 @@ impl TextureStore {
     }
 
     fn create_slot(&self, ctx: &Context, spec: SlotSpec) -> Result<VkSlot> {
+        #[cfg(feature = "vector-font")]
+        let font_id = spec.font_id;
         let SlotSpec {
             width,
             height,
             image_id,
             revision,
-            font_id,
             format,
             components,
+            ..
         } = spec;
         if width > self.max_dimension || height > self.max_dimension {
             return Err(Error::InvalidImage);
@@ -237,6 +243,7 @@ impl TextureStore {
             device,
             image_id,
             revision,
+            #[cfg(feature = "vector-font")]
             font_id,
             width,
             height,
@@ -563,6 +570,7 @@ impl<const N: usize> super::Gpu<'_, N> {
                 height: image.height(),
                 image_id: image.id,
                 revision: image.revision,
+                #[cfg(feature = "vector-font")]
                 font_id: 0,
                 format: vk::FORMAT_R8G8B8A8_UNORM,
                 components: vk::ComponentMapping::default(),

@@ -23,6 +23,35 @@ test() {
     "$cargo" test "$@"
 }
 
+# Lint each distinct example feature set on its own. An example set
+# is the smallest feature list that example is built with, so a
+# field read only under another feature stays unread in its own
+# set and -D warnings fails the run. The feature graph has 17
+# names, so the full power set would be 131072 runs. The 15
+# metadata sets derived below plus the no-default, default, cpu and
+# all-features runs in each branch cover every feature in at least
+# one run where its code compiles. These runs lint only. The
+# extreme sets also run the test suites, and Windows runners have
+# no Vulkan loader or FreeType DLL to run the windowed suites.
+lint_example_sets() {
+    local sets set
+    sets=$(jq -er -L tools 'include "features"; [.packages[0]|examples] | map(.[1]|select(length>0)|split(",")|sort|join(",")) | unique | .[]' <<<"$metadata")
+    while IFS= read -r set; do
+        "$cargo" clippy --locked --all-targets --no-default-features --features "$set" -- -D warnings
+    done <<<"$sets"
+}
+
+# Documented combos no example required-features list states. The
+# first is the README sunward soft route. The second is the scalar
+# CPU-presented window the README describes, where soft-present
+# platform code compiles without the soft SIMD kernels. A
+# soft-present singleton would compile none of it, because the
+# platform module needs window.
+lint_documented() {
+    "$cargo" clippy --locked --all-targets --features "soft,soft-present,input,mesh3d,text,vector" -- -D warnings
+    "$cargo" clippy --locked --all-targets --no-default-features --features "window,soft-present" -- -D warnings
+}
+
 if [[ ${RUNNER_OS:-$(uname -s)} == Windows* || ${OSTYPE:-} == msys* ]]; then
     # Hosted Windows runners may lack vulkan-1.dll and the FreeType DLL.
     # They link the import stubs, so build every target, but only run
@@ -37,6 +66,8 @@ if [[ ${RUNNER_OS:-$(uname -s)} == Windows* || ${OSTYPE:-} == msys* ]]; then
     "$cargo" clippy --locked --all-targets --no-default-features -- -D warnings
     "$cargo" clippy --locked --all-targets --no-default-features --features "$runtime" -- -D warnings
     "$cargo" clippy --locked --all-targets --all-features -- -D warnings
+    lint_example_sets
+    lint_documented
     test --locked --release --all-targets --no-default-features --features "$runtime"
     CARGO="$cargo" ./tools/windows-window-tests.sh
     # --all-targets --no-run compiles every target, including the Win32
@@ -91,6 +122,8 @@ for alias in vulkan wayland; do
     test --locked --release --lib --no-default-features --features "$alias"
 done
 check --all-features
+lint_example_sets
+lint_documented
 # Fail-safe: window alone, with neither alias enabled, must really
 # link the Vulkan loader and no GL library.
 "$cargo" build --locked --release --no-default-features --features window --example panel

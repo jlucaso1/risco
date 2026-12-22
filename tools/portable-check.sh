@@ -4,15 +4,16 @@ cd "$(dirname "$0")/.."
 cargo=${CARGO:-cargo}
 
 # Portability gate for the core drawing modules. The library is
-# checked for both targets with no `std` feature, and a minimal
-# external consumer crate is checked against it, so a change that
-# leaks `std` into the core or breaks the public API for embedded
-# and wasm callers fails here instead of on their machines. Checks
+# linted for both targets with no `std` feature and warnings denied,
+# and a minimal external consumer crate is checked against it, so a
+# change that leaks `std` into the core, breaks the public API for
+# embedded and wasm callers, or leaves a warning in the no_std
+# configuration fails here instead of on their machines. Checks
 # compile only. Nothing runs on either target.
 features="text,image,vector,mesh3d"
 for target in wasm32-unknown-unknown thumbv7em-none-eabihf; do
-    "$cargo" check --locked --lib --target "$target" \
-        --no-default-features --features "$features"
+    "$cargo" clippy --locked --lib --target "$target" \
+        --no-default-features --features "$features" -- -D warnings
 done
 
 consumer=target/portable-consumer
