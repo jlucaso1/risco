@@ -107,6 +107,17 @@ pub enum Align {
     Right,
 }
 
+impl Align {
+    /// Horizontal offset of a line of width `line_w` in a box.
+    pub fn offset(self, box_w: f32, line_w: f32) -> f32 {
+        match self {
+            Self::Left => 0.,
+            Self::Center => ((box_w - line_w) * 0.5).max(0.),
+            Self::Right => (box_w - line_w).max(0.),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Sides(pub u8);
 
@@ -244,6 +255,79 @@ impl Xform {
     }
 }
 
+/// Corners of a `size` box at the local origin, clockwise.
+pub fn rect_corners(size: Vec2) -> [Vec2; 4] {
+    [
+        Vec2::new(0., 0.),
+        Vec2::new(size.x, 0.),
+        size,
+        Vec2::new(0., size.y),
+    ]
+}
+
+/// Rendered text extent: glyphs overflow a shrunken box. The embedded
+/// font advances at most six units per glyph and nine per line.
+fn text_extent(content: &str, size: f32, box_size: Vec2) -> Vec2 {
+    let (mut widest, mut lines, mut current) = (0usize, 1usize, 0usize);
+    for ch in content.chars() {
+        if ch == '\n' {
+            widest = widest.max(current);
+            current = 0;
+            lines += 1;
+        } else {
+            current += 1;
+        }
+    }
+    Vec2::new(
+        (widest.max(current) as f32 * 6. * size).max(box_size.x),
+        (lines as f32 * 9. * size).max(box_size.y),
+    )
+}
+
+fn union(acc: Option<(Vec2, Vec2)>, (lo, hi): (Vec2, Vec2)) -> Option<(Vec2, Vec2)> {
+    Some(match acc {
+        None => (lo, hi),
+        Some((alo, ahi)) => (
+            Vec2::new(alo.x.min(lo.x), alo.y.min(lo.y)),
+            Vec2::new(ahi.x.max(hi.x), ahi.y.max(hi.y)),
+        ),
+    })
+}
+
+/// Flatten cubic path segments (12 samples each, t in [0, 1)) through
+/// `map`; an open path also gets its exact final anchor. Callers that
+/// need a closed ring duplicate the first point themselves.
+pub fn flatten_path_into(
+    anchors: &[Anchor],
+    closed: bool,
+    out: &mut Vec<Vec2>,
+    mut map: impl FnMut(Vec2) -> Vec2,
+) {
+    let segments = if closed {
+        anchors.len()
+    } else {
+        anchors.len().saturating_sub(1)
+    };
+    for i in 0..segments {
+        let (a, b) = (&anchors[i], &anchors[(i + 1) % anchors.len()]);
+        let (c1, c2) = (a.out_handle.unwrap_or(a.pos), b.in_handle.unwrap_or(b.pos));
+        for step in 0..12 {
+            let t = step as f32 / 12.;
+            let u = 1. - t;
+            let cubic = |p0: f32, p1: f32, p2: f32, p3: f32| {
+                u * u * u * p0 + 3. * u * u * t * p1 + 3. * u * t * t * p2 + t * t * t * p3
+            };
+            out.push(map(Vec2::new(
+                cubic(a.pos.x, c1.x, c2.x, b.pos.x),
+                cubic(a.pos.y, c1.y, c2.y, b.pos.y),
+            )));
+        }
+    }
+    if !closed && let Some(last) = anchors.last() {
+        out.push(map(last.pos));
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Node {
     pub id: NodeId,
@@ -276,6 +360,10 @@ impl Node {
         }
     }
 
+    pub fn stroke_half(&self) -> f32 {
+        self.stroke.map_or(0., |stroke| stroke.width * 0.5)
+    }
+
     pub fn contains(&self, world: Vec2, hit_tol: f32) -> bool {
         if !self.visible || self.locked {
             return false;
@@ -284,7 +372,7 @@ impl Node {
         // Painted strokes extend half their width past the
         // geometry; closed-shape hit tests include that extent
         // plus the picking tolerance, like the line branch.
-        let pad = hit_tol + self.stroke.map_or(0., |stroke| stroke.width * 0.5);
+        let pad = hit_tol + self.stroke_half();
         match &self.kind {
             Kind::Ellipse => {
                 let rx = self.xform.size.x * 0.5 + pad;
@@ -297,23 +385,15 @@ impl Node {
                 nx * nx + ny * ny <= 1.
             }
             Kind::Line | Kind::Path { .. } => {
-                // The painted stroke extends half its width past the
-                // centerline; hit testing must cover it too.
-                let hit_tol = hit_tol + self.stroke.map_or(0., |stroke| stroke.width * 0.5);
                 let points = self.outline_points(24);
                 let closed = matches!(&self.kind, Kind::Path { closed: true, .. });
                 points
                     .windows(2)
-                    .any(|pair| segment_distance(local, pair[0], pair[1]) <= hit_tol)
-                    || join_hit(
-                        local,
-                        &points,
-                        self.stroke.map_or(0., |stroke| stroke.width * 0.5),
-                        closed,
-                    )
+                    .any(|pair| segment_distance(local, pair[0], pair[1]) <= pad)
+                    || join_hit(local, &points, self.stroke_half(), closed)
                     || closed
                         && points.len() > 2
-                        && (segment_distance(local, points[points.len() - 1], points[0]) <= hit_tol
+                        && (segment_distance(local, points[points.len() - 1], points[0]) <= pad
                             || point_in_polygon(local, &points))
             }
             Kind::Polygon { .. } | Kind::Star { .. } => {
@@ -324,34 +404,12 @@ impl Node {
                         .any(|pair| segment_distance(local, pair[0], pair[1]) <= pad)
                     || points.len() > 2
                         && segment_distance(local, points[points.len() - 1], points[0]) <= pad
-                    || join_hit(
-                        local,
-                        &points,
-                        self.stroke.map_or(0., |stroke| stroke.width * 0.5),
-                        true,
-                    )
+                    || join_hit(local, &points, self.stroke_half(), true)
             }
             Kind::Group => false,
             Kind::Text { content, size, .. } => {
-                // Glyphs overflow a shrunken box; hit the rendered
-                // extent, matching bounds().
-                let mut widest = 0usize;
-                let mut lines = 1usize;
-                let mut current = 0usize;
-                for ch in content.chars() {
-                    if ch == '\n' {
-                        widest = widest.max(current);
-                        current = 0;
-                        lines += 1;
-                    } else {
-                        current += 1;
-                    }
-                }
-                widest = widest.max(current);
-                let extent = Vec2::new(
-                    (widest as f32 * 6. * size).max(self.xform.size.x),
-                    (lines as f32 * 9. * size).max(self.xform.size.y),
-                );
+                // Hit the rendered extent, matching bounds().
+                let extent = text_extent(content, *size, self.xform.size);
                 local.x >= -hit_tol
                     && local.y >= -hit_tol
                     && local.x <= extent.x + hit_tol
@@ -368,18 +426,7 @@ impl Node {
                 let outside = Vec2::new(qx.max(0.), qy.max(0.)).len();
                 let inside = qx.max(qy).min(0.);
                 outside + inside - r <= pad
-                    || r <= 0.
-                        && join_hit(
-                            local,
-                            &[
-                                Vec2::new(0., 0.),
-                                Vec2::new(size.x, 0.),
-                                Vec2::new(size.x, size.y),
-                                Vec2::new(0., size.y),
-                            ],
-                            self.stroke.map_or(0., |stroke| stroke.width * 0.5),
-                            true,
-                        )
+                    || r <= 0. && join_hit(local, &rect_corners(size), self.stroke_half(), true)
             }
             _ => {
                 local.x >= 0.
@@ -390,10 +437,8 @@ impl Node {
         }
     }
 
-    /// Bounds covering everything the painter can emit for this node.
-    /// Text glyphs overflow a shrunken box, so the grid indexes the
-    /// rendered extent: the embedded font advances at most six units
-    /// per glyph and nine per line at the node text size.
+    /// Bounds covering everything the painter can emit for this node,
+    /// including text overflow past a shrunken box.
     pub fn bounds(&self) -> (Vec2, Vec2) {
         let (lo, hi) = self.xform.aabb();
         // Painted strokes extend past the geometry box; the grid and
@@ -413,100 +458,66 @@ impl Node {
         };
         let (lo, hi) = (lo - Vec2::new(pad, pad), hi + Vec2::new(pad, pad));
         if let Kind::Path { anchors, .. } = &self.kind {
-            let mut lo = lo;
-            let mut hi = hi;
+            let mut acc = Some((lo, hi));
             for anchor in anchors {
                 for local in [Some(anchor.pos), anchor.in_handle, anchor.out_handle]
                     .into_iter()
                     .flatten()
                 {
                     let world = self.xform.to_world(local);
-                    lo.x = lo.x.min(world.x - pad);
-                    lo.y = lo.y.min(world.y - pad);
-                    hi.x = hi.x.max(world.x + pad);
-                    hi.y = hi.y.max(world.y + pad);
+                    acc = union(
+                        acc,
+                        (world - Vec2::new(pad, pad), world + Vec2::new(pad, pad)),
+                    );
                 }
             }
-            return (lo, hi);
+            return acc.unwrap_or((lo, hi));
         }
         let Kind::Text { content, size, .. } = &self.kind else {
             return (lo, hi);
         };
-        let mut widest = 0usize;
-        let mut lines = 1usize;
-        let mut current = 0usize;
-        for ch in content.chars() {
-            if ch == '\n' {
-                widest = widest.max(current);
-                current = 0;
-                lines += 1;
-            } else {
-                current += 1;
-            }
+        let extent = text_extent(content, *size, self.xform.size);
+        let mut acc = Some((lo, hi));
+        for corner in rect_corners(extent) {
+            let world = self.xform.to_world(corner);
+            acc = union(acc, (world, world));
         }
-        widest = widest.max(current);
-        let extent = Vec2::new(
-            (widest as f32 * 6. * size).max(self.xform.size.x),
-            (lines as f32 * 9. * size).max(self.xform.size.y),
-        );
-        let corners = [
-            Vec2::new(0., 0.),
-            Vec2::new(extent.x, 0.),
-            extent,
-            Vec2::new(0., extent.y),
-        ]
-        .map(|local| self.xform.to_world(local));
-        let mut lo = lo;
-        let mut hi = hi;
-        for corner in corners {
-            lo.x = lo.x.min(corner.x);
-            lo.y = lo.y.min(corner.y);
-            hi.x = hi.x.max(corner.x);
-            hi.y = hi.y.max(corner.y);
-        }
-        (lo, hi)
+        acc.unwrap_or((lo, hi))
     }
 
     /// Boundary points in local coordinates written into `out`, which
     /// keeps its allocation. `segments` only scales the ellipse fan.
-    /// Path flattening lives in the renderer.
     pub fn outline_points_into(&self, segments: usize, out: &mut Vec<Vec2>) {
         out.clear();
         let (w, h) = (self.xform.size.x, self.xform.size.y);
-        match &self.kind {
-            Kind::Ellipse => {
-                let count = segments.clamp(12, 72).max(12);
-                out.extend((0..count).map(|i| {
-                    let angle = (i as f32 / count as f32) * std::f32::consts::TAU;
-                    Vec2::new(
-                        w * 0.5 + (w * 0.5) * angle.cos(),
-                        h * 0.5 + (h * 0.5) * angle.sin(),
-                    )
-                }));
-            }
-            Kind::Polygon { sides } => out.extend((0..sides.get()).map(|i| {
-                let angle = (i as f32 / sides.get() as f32) * std::f32::consts::TAU
-                    - std::f32::consts::FRAC_PI_2;
+        // Ellipse, polygon and star share the radial fan; only the
+        // count, phase and inner radius differ.
+        let mut radial = |count: usize, phase: f32, inner: Option<f32>| {
+            out.extend((0..count).map(|i| {
+                let angle = (i as f32 / count as f32) * std::f32::consts::TAU + phase;
+                let radius = match inner {
+                    Some(ratio) if i % 2 == 1 => ratio,
+                    _ => 1.,
+                };
                 Vec2::new(
-                    w * 0.5 + (w * 0.5) * angle.cos(),
-                    h * 0.5 + (h * 0.5) * angle.sin(),
+                    w * 0.5 + (w * 0.5) * radius * angle.cos(),
+                    h * 0.5 + (h * 0.5) * radius * angle.sin(),
                 )
-            })),
+            }));
+        };
+        match &self.kind {
+            Kind::Ellipse => radial(segments.clamp(12, 72), 0., None),
+            Kind::Polygon { sides } => {
+                radial(sides.get() as usize, -std::f32::consts::FRAC_PI_2, None)
+            }
             Kind::Star {
                 points,
                 inner_ratio,
-            } => {
-                let ratio = inner_ratio.clamp(0.05, 0.95);
-                out.extend((0..points.get() * 2).map(|i| {
-                    let angle = (i as f32 / (points.get() * 2) as f32) * std::f32::consts::TAU
-                        - std::f32::consts::FRAC_PI_2;
-                    let radius = if i % 2 == 0 { 1. } else { ratio };
-                    Vec2::new(
-                        w * 0.5 + (w * 0.5) * radius * angle.cos(),
-                        h * 0.5 + (h * 0.5) * radius * angle.sin(),
-                    )
-                }));
-            }
+            } => radial(
+                points.get() as usize * 2,
+                -std::f32::consts::FRAC_PI_2,
+                Some(inner_ratio.clamp(0.05, 0.95)),
+            ),
             Kind::Line => out.extend([Vec2::new(0., h * 0.5), Vec2::new(w, h * 0.5)]),
             Kind::Path { anchors, closed } => {
                 // Flatten the rendered cubic segments, not the anchor
@@ -514,43 +525,11 @@ impl Node {
                 if anchors.len() < 2 {
                     out.extend(anchors.iter().map(|anchor| anchor.pos));
                 } else {
-                    let count = if *closed {
-                        anchors.len()
-                    } else {
-                        anchors.len() - 1
-                    };
-                    for i in 0..count {
-                        let a = &anchors[i];
-                        let b = &anchors[(i + 1) % anchors.len()];
-                        let c1 = a.out_handle.unwrap_or(a.pos);
-                        let c2 = b.in_handle.unwrap_or(b.pos);
-                        for step in 0..12 {
-                            let t = step as f32 / 12.;
-                            let u = 1. - t;
-                            out.push(Vec2::new(
-                                u * u * u * a.pos.x
-                                    + 3. * u * u * t * c1.x
-                                    + 3. * u * t * t * c2.x
-                                    + t * t * t * b.pos.x,
-                                u * u * u * a.pos.y
-                                    + 3. * u * u * t * c1.y
-                                    + 3. * u * t * t * c2.y
-                                    + t * t * t * b.pos.y,
-                            ));
-                        }
-                    }
-                    if !closed {
-                        out.push(anchors[anchors.len() - 1].pos);
-                    }
+                    flatten_path_into(anchors, *closed, out, |point| point);
                 }
             }
             Kind::Rect | Kind::Text { .. } | Kind::Image | Kind::Frame | Kind::Group => {
-                out.extend([
-                    Vec2::new(0., 0.),
-                    Vec2::new(w, 0.),
-                    Vec2::new(w, h),
-                    Vec2::new(0., h),
-                ]);
+                out.extend(rect_corners(self.xform.size));
             }
         }
     }
@@ -667,6 +646,13 @@ pub struct Document {
     pub version: u64,
 }
 
+fn sorted_ids(ids: &[NodeId]) -> Vec<NodeId> {
+    let mut sorted = ids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted
+}
+
 impl Document {
     pub fn empty(name: impl Into<String>) -> Self {
         Self {
@@ -700,9 +686,7 @@ impl Document {
     }
 
     /// Subtree spans for the given sorted ids in one ancestor-stack
-    /// traversal. Resolving each boundary through depth() searched
-    /// the document for every ancestor of every descendant, which
-    /// is quadratic for a late container with many children.
+    /// traversal (per-boundary depth() lookups are quadratic).
     pub fn subtree_spans(&self, sorted_ids: &[NodeId]) -> Vec<(usize, usize)> {
         let mut spans = Vec::new();
         let mut stack: Vec<(NodeId, Option<usize>)> = Vec::new();
@@ -774,8 +758,7 @@ impl Document {
         }
         // One pass: draining each subtree shifts the tail every
         // time, which is quadratic when deleting a large selection.
-        let mut sorted: Vec<NodeId> = ids.to_vec();
-        sorted.sort_unstable();
+        let sorted = sorted_ids(ids);
         let mut stack: Vec<NodeId> = Vec::new();
         let mut covered_depth: Option<usize> = None;
         let mut removed = false;
@@ -802,32 +785,16 @@ impl Document {
         }
     }
 
-    /// Union of every node bounds in one pass over the slice.
     /// Union of painted bounds (strokes, text overflow) over
-    /// effectively visible nodes, for fit-to-view: transform
-    /// boxes alone crop artwork that extends past them.
+    /// effectively visible nodes, for fit-to-view and SVG export:
+    /// transform boxes alone crop artwork that extends past them.
     pub fn union_all_aabb(&self) -> Option<(Vec2, Vec2)> {
         let visible = self.effective_visible();
-        let mut lo: Option<Vec2> = None;
-        let mut hi: Option<Vec2> = None;
-        for (node, shown) in self.nodes.iter().zip(&visible) {
-            if !shown || matches!(node.kind, Kind::Group) {
-                continue;
-            }
-            let (node_lo, node_hi) = node.bounds();
-            lo = Some(match lo {
-                Some(current) => Vec2::new(current.x.min(node_lo.x), current.y.min(node_lo.y)),
-                None => node_lo,
-            });
-            hi = Some(match hi {
-                Some(current) => Vec2::new(current.x.max(node_hi.x), current.y.max(node_hi.y)),
-                None => node_hi,
-            });
-        }
-        match (lo, hi) {
-            (Some(lo), Some(hi)) => Some((lo, hi)),
-            _ => None,
-        }
+        self.nodes
+            .iter()
+            .zip(&visible)
+            .filter(|(node, shown)| **shown && !matches!(node.kind, Kind::Group))
+            .fold(None, |acc, (node, _)| union(acc, node.bounds()))
     }
 
     /// Per-node effective visibility: a node is hidden when it or
@@ -855,12 +822,9 @@ impl Document {
         if ids.len() < 2 || !group.kind.is_container() {
             return None;
         }
-        // Resolve the selected roots in one scan: repeated linear
-        // get/index/contains per root is quadratic on stress
-        // documents. Sorted ids give binary-search membership.
-        let mut sorted: Vec<NodeId> = ids.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
+        // One scan with binary-search membership: per-root linear
+        // lookups are quadratic on stress documents.
+        let sorted = sorted_ids(ids);
         let mut roots: Vec<usize> = Vec::with_capacity(sorted.len());
         for (index, node) in self.nodes.iter().enumerate() {
             if sorted.binary_search(&node.id).is_ok() {
@@ -914,15 +878,11 @@ impl Document {
         Some(group_id)
     }
 
-    /// Dissolve many groups in one traversal. Per-group ungroup
-    /// searches, rescans subtree spans and shifts the node vector
-    /// each time, which is quadratic for bulk ungrouping. Children
-    /// of dissolved groups reparent to the nearest surviving
+    /// Dissolve many groups in one traversal (per-group ungroup is
+    /// quadratic). Children reparent to the nearest surviving
     /// ancestor; returns surviving direct children in order.
     pub fn ungroup_many(&mut self, ids: &[NodeId]) -> Vec<NodeId> {
-        let mut sorted = ids.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
+        let sorted = sorted_ids(ids);
         let mut children = Vec::new();
         let mut out: Vec<Node> = Vec::with_capacity(self.nodes.len());
         // (id, effective parent for its children, dissolved)
@@ -966,29 +926,11 @@ impl Document {
 
     /// Union of the axis aligned bounds of the given nodes.
     pub fn union_aabb(&self, ids: &[NodeId]) -> Option<(Vec2, Vec2)> {
-        let mut sorted: Vec<NodeId> = ids.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
-        let mut lo: Option<Vec2> = None;
-        let mut hi: Option<Vec2> = None;
-        for node in &self.nodes {
-            if sorted.binary_search(&node.id).is_err() {
-                continue;
-            }
-            let (node_lo, node_hi) = node.xform.aabb();
-            lo = Some(match lo {
-                Some(current) => Vec2::new(current.x.min(node_lo.x), current.y.min(node_lo.y)),
-                None => node_lo,
-            });
-            hi = Some(match hi {
-                Some(current) => Vec2::new(current.x.max(node_hi.x), current.y.max(node_hi.y)),
-                None => node_hi,
-            });
-        }
-        match (lo, hi) {
-            (Some(lo), Some(hi)) => Some((lo, hi)),
-            _ => None,
-        }
+        let sorted = sorted_ids(ids);
+        self.nodes
+            .iter()
+            .filter(|node| sorted.binary_search(&node.id).is_ok())
+            .fold(None, |acc, node| union(acc, node.xform.aabb()))
     }
 }
 
@@ -1011,18 +953,13 @@ impl SpatialGrid {
             return;
         }
         // Keep cell storage: dragging touches the version on every
-        // motion event, and dropping every cell vector would
-        // reallocate the whole index each time. Retained storage
-        // is bounded after the rebuild below by pruning empty
-        // cells, never by discarding active ones.
+        // motion event; retained storage is pruned after the rebuild.
         for cell in self.cells.values_mut() {
             cell.clear();
         }
         self.overflow.clear();
-        // Container visibility hides the whole subtree from render
-        // culling and hit testing alike. The ancestor stack is
-        // retained scratch: rebuilding on every drag motion must not
-        // allocate it again.
+        // The ancestor stack is retained scratch: rebuilding on
+        // every drag motion must not allocate it again.
         self.stack.clear();
         for (index, node) in doc.nodes.iter().enumerate() {
             while self
@@ -1053,10 +990,8 @@ impl SpatialGrid {
             }
         }
         if self.cells.len() > 8192 {
-            // Bound retained storage without sacrificing reuse:
-            // keep every active cell plus a small spare pool, drop
-            // the rest of the empty cells a formerly larger
-            // document left behind.
+            // Keep active cells plus a small spare pool; drop the
+            // empty cells a formerly larger document left behind.
             let mut spare = 0usize;
             self.cells.retain(|_, cell| {
                 if !cell.is_empty() {
@@ -1141,16 +1076,15 @@ impl Camera2 {
     }
 
     pub fn clamp_zoom(&mut self) {
-        if self.zoom.is_finite() {
-            self.zoom = self.zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        self.zoom = if self.zoom.is_finite() {
+            self.zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM)
         } else {
-            self.zoom = 1.;
-        }
-        if !self.origin.x.is_finite() {
-            self.origin.x = 0.;
-        }
-        if !self.origin.y.is_finite() {
-            self.origin.y = 0.;
+            1.
+        };
+        for axis in [&mut self.origin.x, &mut self.origin.y] {
+            if !axis.is_finite() {
+                *axis = 0.;
+            }
         }
     }
 
@@ -1230,25 +1164,28 @@ fn child(
 /// free path inside, plus one shape outside any frame.
 pub fn demo_document() -> Document {
     let mut doc = Document::empty("Atelier demo");
+    let tweak = |doc: &mut Document, id: NodeId, apply: &dyn Fn(&mut Node)| {
+        if let Some(node) = doc.get_mut(id) {
+            apply(node);
+        }
+    };
     let white = [255, 255, 255, 255];
     let ink = [24, 24, 28, 255];
 
-    let home = {
-        let id = doc.mint().expect("demo node ids fit u32");
-        let mut node = Node::new(
-            id,
-            "Home",
-            Kind::Frame,
-            Xform::new(Vec2::new(0., 0.), Vec2::new(1100., 760.)),
-        );
-        node.fill = Some(white);
+    let home = top(
+        &mut doc,
+        "Home",
+        Kind::Frame,
+        Vec2::new(0., 0.),
+        Vec2::new(1100., 760.),
+        white,
+    );
+    tweak(&mut doc, home, &|node| {
         node.stroke = Some(Stroke {
             color: [160, 160, 165, 255],
             width: 1.,
         });
-        doc.add_top(node);
-        id
-    };
+    });
     let hero = child(
         &mut doc,
         home,
@@ -1258,10 +1195,8 @@ pub fn demo_document() -> Document {
         Vec2::new(560., 300.),
         DEMO_FILL[1],
     );
-    if let Some(node) = doc.get_mut(hero) {
-        node.corner_radius = 24.;
-    }
-    let sun = child(
+    tweak(&mut doc, hero, &|node| node.corner_radius = 24.);
+    child(
         &mut doc,
         home,
         "Sun",
@@ -1270,7 +1205,6 @@ pub fn demo_document() -> Document {
         Vec2::new(180., 180.),
         DEMO_FILL[2],
     );
-    let _ = sun;
     child(
         &mut doc,
         home,
@@ -1309,9 +1243,7 @@ pub fn demo_document() -> Document {
         Vec2::new(150., 150.),
         DEMO_FILL[4],
     );
-    if let Some(node) = doc.get_mut(star) {
-        node.xform.rotation = 0.18;
-    }
+    tweak(&mut doc, star, &|node| node.xform.rotation = 0.18);
     let card = child(
         &mut doc,
         home,
@@ -1321,13 +1253,13 @@ pub fn demo_document() -> Document {
         Vec2::new(300., 140.),
         DEMO_FILL[0],
     );
-    if let Some(node) = doc.get_mut(card) {
+    tweak(&mut doc, card, &|node| {
         node.corner_radius = 16.;
         node.stroke = Some(Stroke {
             color: ink,
             width: 3.,
         });
-    }
+    });
     let rule = child(
         &mut doc,
         home,
@@ -1337,13 +1269,13 @@ pub fn demo_document() -> Document {
         Vec2::new(520., 4.),
         DEMO_FILL[3],
     );
-    if let Some(node) = doc.get_mut(rule) {
+    tweak(&mut doc, rule, &|node| {
         node.fill = None;
         node.stroke = Some(Stroke {
             color: DEMO_FILL[3],
             width: 4.,
         });
-    }
+    });
     let anchors = [
         (60., 140.),
         (210., 30.),
@@ -1351,9 +1283,8 @@ pub fn demo_document() -> Document {
         (300., 220.),
         (130., 240.),
     ]
-    .iter()
-    .map(|(x, y)| Anchor::plain(Vec2::new(*x, *y)))
-    .collect();
+    .map(|(x, y)| Anchor::plain(Vec2::new(x, y)))
+    .into();
     let blob = child(
         &mut doc,
         home,
@@ -1366,25 +1297,21 @@ pub fn demo_document() -> Document {
         Vec2::new(390., 270.),
         [52, 204, 168, 255],
     );
-    if let Some(node) = doc.get_mut(blob) {
+    tweak(&mut doc, blob, &|node| {
         node.stroke = Some(Stroke {
             color: ink,
             width: 3.,
         });
-    }
+    });
 
-    let board = {
-        let id = doc.mint().expect("demo node ids fit u32");
-        let mut node = Node::new(
-            id,
-            "Board",
-            Kind::Frame,
-            Xform::new(Vec2::new(1250., 0.), Vec2::new(700., 760.)),
-        );
-        node.fill = Some([30, 30, 36, 255]);
-        doc.add_top(node);
-        id
-    };
+    let board = top(
+        &mut doc,
+        "Board",
+        Kind::Frame,
+        Vec2::new(1250., 0.),
+        Vec2::new(700., 760.),
+        [30, 30, 36, 255],
+    );
     child(
         &mut doc,
         board,
@@ -1415,17 +1342,16 @@ pub fn demo_document() -> Document {
         Vec2::new(200., 150.),
         [255, 255, 255, 255],
     );
-    let group = {
-        let id = doc.mint().expect("demo node ids fit u32");
-        let node = Node::new(
-            id,
-            "Pair",
-            Kind::Group,
-            Xform::new(Vec2::new(430., 700.), Vec2::new(150., 50.)),
-        );
-        doc.add_child(home, node).expect("group joins Home");
-        id
-    };
+    let group = child(
+        &mut doc,
+        home,
+        "Pair",
+        Kind::Group,
+        Vec2::new(430., 700.),
+        Vec2::new(150., 50.),
+        white,
+    );
+    tweak(&mut doc, group, &|node| node.fill = None);
     child(
         &mut doc,
         group,
@@ -1453,9 +1379,7 @@ pub fn demo_document() -> Document {
         Vec2::new(180., 110.),
         DEMO_FILL[2],
     );
-    if let Some(node) = doc.get_mut(loose) {
-        node.xform.rotation = -0.12;
-    }
+    tweak(&mut doc, loose, &|node| node.xform.rotation = -0.12);
     doc.touch();
     doc
 }
@@ -1463,6 +1387,12 @@ pub fn demo_document() -> Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn add(doc: &mut Document, name: &str, kind: Kind, origin: Vec2, size: Vec2) -> NodeId {
+        let id = doc.mint().unwrap();
+        doc.add_top(Node::new(id, name, kind, Xform::new(origin, size)));
+        id
+    }
 
     fn node<'a>(doc: &'a Document, name: &str) -> &'a Node {
         doc.nodes
@@ -1516,6 +1446,8 @@ mod tests {
                 }
             }
         }
+        assert_eq!(Sides::new(0).get(), 3);
+        assert_eq!(Sides::new(200).get(), 64);
         assert!(node(&doc, "Hero").parent.is_some());
         assert!(node(&doc, "Loose").parent.is_none());
     }
@@ -1523,30 +1455,22 @@ mod tests {
     #[test]
     fn hit_testing_respects_topmost_ellipse_and_rotation() {
         let mut doc = Document::empty("t");
-        let base = {
-            let id = doc.mint().unwrap();
-            let mut node = Node::new(
-                id,
-                "base",
-                Kind::Rect,
-                Xform::new(Vec2::new(0., 0.), Vec2::new(100., 100.)),
-            );
-            node.fill = Some([1, 1, 1, 255]);
-            doc.add_top(node);
-            id
-        };
-        let top = {
-            let id = doc.mint().unwrap();
-            let mut node = Node::new(
-                id,
-                "top",
-                Kind::Ellipse,
-                Xform::new(Vec2::new(25., 25.), Vec2::new(50., 50.)),
-            );
-            node.fill = Some([2, 2, 2, 255]);
-            doc.add_top(node);
-            id
-        };
+        let base = add(
+            &mut doc,
+            "base",
+            Kind::Rect,
+            Vec2::new(0., 0.),
+            Vec2::new(100., 100.),
+        );
+        doc.get_mut(base).unwrap().fill = Some([1, 1, 1, 255]);
+        let top = add(
+            &mut doc,
+            "top",
+            Kind::Ellipse,
+            Vec2::new(25., 25.),
+            Vec2::new(50., 50.),
+        );
+        doc.get_mut(top).unwrap().fill = Some([2, 2, 2, 255]);
         let mut grid = SpatialGrid::default();
         grid.ensure(&doc);
         let hit = |grid: &SpatialGrid, point: Vec2| {
@@ -1620,29 +1544,21 @@ mod tests {
     }
 
     #[test]
-    fn sides_clamp_to_the_supported_range() {
-        assert_eq!(Sides::new(0).get(), 3);
-        assert_eq!(Sides::new(200).get(), 64);
-    }
-
-    #[test]
     fn closed_path_hit_tests_the_closing_segment() {
         let mut doc = Document::empty("t");
-        let id = doc.mint().unwrap();
         let anchors = [(0., 0.), (100., 0.), (100., 100.)]
-            .iter()
-            .map(|(x, y)| Anchor::plain(Vec2::new(*x, *y)))
-            .collect();
-        let node = Node::new(
-            id,
+            .map(|(x, y)| Anchor::plain(Vec2::new(x, y)))
+            .into();
+        let id = add(
+            &mut doc,
             "tri",
             Kind::Path {
                 anchors,
                 closed: true,
             },
-            Xform::new(Vec2::new(0., 0.), Vec2::new(100., 100.)),
+            Vec2::new(0., 0.),
+            Vec2::new(100., 100.),
         );
-        doc.add_top(node);
         let node = doc.get(id).unwrap();
         // Just outside the hypotenuse (the closing segment), within
         // tolerance of the edge but outside the filled interior.
@@ -1653,17 +1569,17 @@ mod tests {
     #[test]
     fn text_bounds_cover_glyphs_past_a_shrunken_box() {
         let mut doc = Document::empty("t");
-        let id = doc.mint().unwrap();
-        doc.add_top(Node::new(
-            id,
+        let id = add(
+            &mut doc,
             "label",
             Kind::Text {
                 content: "abcdefghij".to_string(),
                 size: 2.,
                 align: Align::Left,
             },
-            Xform::new(Vec2::new(64., 0.), Vec2::new(1., 10.)),
-        ));
+            Vec2::new(64., 0.),
+            Vec2::new(1., 10.),
+        );
         let (lo, hi) = doc.get(id).unwrap().bounds();
         assert_eq!(lo.x, 64.);
         assert!(hi.x >= 64. + 10. * 6. * 2., "hi.x {}", hi.x);
@@ -1677,15 +1593,14 @@ mod tests {
     #[test]
     fn oversized_bounds_use_the_overflow_list_not_billions_of_cells() {
         let mut doc = Document::empty("t");
-        let id = doc.mint().unwrap();
-        let mut node = Node::new(
-            id,
+        let id = add(
+            &mut doc,
             "huge",
             Kind::Rect,
-            Xform::new(Vec2::new(0., 0.), Vec2::new(1e9, 1e9)),
+            Vec2::new(0., 0.),
+            Vec2::new(1e9, 1e9),
         );
-        node.fill = Some([1, 1, 1, 255]);
-        doc.add_top(node);
+        doc.get_mut(id).unwrap().fill = Some([1, 1, 1, 255]);
         let mut grid = SpatialGrid::default();
         grid.ensure(&doc);
         assert!(grid.cells.len() < 1024, "cells {}", grid.cells.len());
@@ -1704,18 +1619,17 @@ mod tests {
     #[test]
     fn stroke_bounds_cover_the_minimum_painted_width() {
         let mut doc = Document::empty("t");
-        let id = doc.mint().unwrap();
-        let mut node = Node::new(
-            id,
+        let id = add(
+            &mut doc,
             "card",
             Kind::Rect,
-            Xform::new(Vec2::new(100., 100.), Vec2::new(50., 50.)),
+            Vec2::new(100., 100.),
+            Vec2::new(50., 50.),
         );
-        node.stroke = Some(Stroke {
+        doc.get_mut(id).unwrap().stroke = Some(Stroke {
             color: [0, 0, 0, 255],
             width: 3.,
         });
-        doc.add_top(node);
         let (lo, hi) = doc.get(id).unwrap().bounds();
         // One screen pixel at MIN_ZOOM is 20 units, half is 10.
         assert!(lo.x <= 90. && lo.y <= 90., "lo {lo:?}");
