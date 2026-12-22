@@ -2066,9 +2066,20 @@ impl Connection {
         }
     }
 
+    /// Whether a frame request is outstanding and uncompleted.
+    /// Compositor pacing tracks it with the callback proxy.
+    /// Unlocked pacing has no proxy, so the flag is the request.
+    /// Every site that waits beside the display consults this one
+    /// predicate, so a signaled wake descriptor can neither spin
+    /// a blocking wait nor pierce pacing in either pacing.
+    fn frame_outstanding(&self) -> bool {
+        !self.state.callback.get().is_null()
+            || (self.state.pacing.get() == Pacing::Unlocked && self.state.frame_requested.get())
+    }
+
     fn dispatch(&self) -> DrawResult {
         #[cfg(feature = "wake")]
-        if self.state.callback.get().is_null()
+        if !self.frame_outstanding()
             && let Some(signal) = self.state.wake.signal()
         {
             return signal.dispatch(self);
@@ -2172,14 +2183,14 @@ impl Connection {
     }
 
     /// Wake descriptor to wait on beside the display, if any. An
-    /// outstanding frame callback excludes it, so a signaled wake
+    /// outstanding frame request excludes it, so a signaled wake
     /// request cannot busy-loop the wait or pierce frame pacing;
-    /// the request stays pending until the callback delivers the
-    /// redraw. No descriptor is created here: waiting for time
-    /// never forces the wake signal into existence.
+    /// the request stays pending until the present or callback
+    /// delivers the redraw. No descriptor is created here: waiting
+    /// for time never forces the wake signal into existence.
     fn wake_fd(&self) -> Option<i32> {
         #[cfg(feature = "wake")]
-        if self.state.callback.get().is_null() {
+        if !self.frame_outstanding() {
             return self.state.wake.signal().map(|signal| signal.fd());
         }
         None
@@ -4364,6 +4375,12 @@ mod tests {
         connection.request_frame().unwrap();
         assert!(s.callback.get().is_null(), "no callback object created");
         assert!(s.frame_requested.get());
+        // The outstanding flag excludes the wake descriptor from
+        // blocking waits exactly like a live callback does, so a
+        // signaled RedrawHandle cannot spin the buffer-release
+        // wait behind an unlocked CPU frame.
+        assert!(connection.frame_outstanding());
+        assert_eq!(connection.wake_fd(), None);
         assert_eq!(connection.pending(), Event::Idle, "no present yet");
         s.dirty.set(true);
         assert_eq!(
@@ -4380,6 +4397,7 @@ mod tests {
         connection.note_presented();
         assert!(matches!(connection.pending(), Event::Redraw { .. }));
         assert!(!s.frame_requested.get());
+        assert!(!connection.frame_outstanding());
         assert_eq!(
             connection.pending(),
             Event::Idle,
@@ -4405,6 +4423,8 @@ mod tests {
         // past the ahead bound only a done releases the wait.
         s.pacing.set(Pacing::Compositor);
         s.callback.set(fake(s, 8));
+        assert!(connection.frame_outstanding());
+        assert_eq!(connection.wake_fd(), None);
         s.presented.set(true);
         s.since_done.set(MAX_AHEAD + 1);
         assert_eq!(connection.pending(), Event::Idle);
