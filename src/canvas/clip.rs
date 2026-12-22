@@ -1,4 +1,6 @@
 use super::{Canvas, Point, Rect, Transform2D};
+#[cfg(feature = "paint")]
+use crate::Paint;
 #[cfg(all(not(feature = "std"), not(test)))]
 use crate::float::Float as _;
 use crate::{Color, DrawResult, Error, Vertex};
@@ -364,6 +366,92 @@ impl Clipped<'_> {
             }
             Ok(())
         })
+    }
+
+    /// Paint one triangle in local coordinates under this clip. The
+    /// paint is sampled at the local points, so it moves with the
+    /// shape, and clip crossings interpolate the sampled colors
+    /// exactly like [`Clipped::triangles`] vertex colors. A
+    /// non-finite local or transformed point returns
+    /// `InvalidGeometry` and appends nothing; a non-finite local
+    /// point is never sampled.
+    #[cfg(feature = "paint")]
+    pub fn triangle_paint<P: Paint + ?Sized>(
+        &mut self,
+        points: [Point; 3],
+        paint: &P,
+    ) -> DrawResult {
+        super::check_points(&points)?;
+        let tri = points.map(|p| Vertex::new([p.x, p.y, 0.], paint.sample(p)));
+        self.triangles(&[tri])
+    }
+
+    /// Paint one quad in local coordinates under this clip.
+    /// Sampling and validation match [`Clipped::triangle_paint`];
+    /// the quad clips as its two triangles.
+    #[cfg(feature = "paint")]
+    pub fn quad_paint<P: Paint + ?Sized>(&mut self, points: [Point; 4], paint: &P) -> DrawResult {
+        super::check_points(&points)?;
+        let [a, b, c, d] = points.map(|p| Vertex::new([p.x, p.y, 0.], paint.sample(p)));
+        self.triangles(&[[a, b, c], [a, c, d]])
+    }
+
+    /// Paint a rectangle in local coordinates under this clip,
+    /// sampling `paint` at its local corners. Size rules match
+    /// [`Clipped::rect`].
+    #[cfg(feature = "paint")]
+    pub fn rect_paint<P: Paint + ?Sized>(&mut self, r: Rect, paint: &P) -> DrawResult {
+        self.quad_paint(r.checked_corners()?, paint)
+    }
+
+    /// Paint a subdivided rectangle in local coordinates under this
+    /// clip, sampling `paint` at every local grid point. Grid rules
+    /// match `Canvas::rect_paint_grid`; cells clip independently and
+    /// any failure appends nothing.
+    #[cfg(feature = "paint")]
+    pub fn rect_paint_grid<P: Paint + ?Sized>(
+        &mut self,
+        r: Rect,
+        paint: &P,
+        columns: usize,
+        rows: usize,
+    ) -> DrawResult {
+        super::check_rect(r)?;
+        if columns == 0 || rows == 0 {
+            return Err(Error::InvalidGeometry);
+        }
+        // The cell count bounds the work even when the clip drops
+        // every cell, so overflow fails before sampling.
+        columns
+            .checked_mul(rows)
+            .and_then(|cells| cells.checked_mul(2))
+            .ok_or(Error::CapacityOverflow)?;
+        let grid_point = |column: usize, row: usize| Point {
+            x: (f64::from(r.origin.x) + f64::from(r.size.width) * column as f64 / columns as f64)
+                as f32,
+            y: (f64::from(r.origin.y) + f64::from(r.size.height) * row as f64 / rows as f64) as f32,
+        };
+        let start = self.canvas.batch.vertices.len();
+        let result = (|| {
+            for row in 0..rows {
+                for column in 0..columns {
+                    self.quad_paint(
+                        [
+                            grid_point(column, row),
+                            grid_point(column + 1, row),
+                            grid_point(column + 1, row + 1),
+                            grid_point(column, row + 1),
+                        ],
+                        paint,
+                    )?;
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.canvas.batch.vertices.truncate(start);
+        }
+        result
     }
 
     fn draw(&mut self, tris: &[[Point; 3]], color: Color) -> DrawResult {

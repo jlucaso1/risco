@@ -1,3 +1,5 @@
+#[cfg(feature = "paint")]
+use crate::Paint;
 #[cfg(all(not(feature = "std"), not(test)))]
 use crate::float::Float as _;
 use crate::{Batch, Color, DrawResult, Error, Vertex};
@@ -545,6 +547,61 @@ impl Canvas<'_> {
             .rect(r.origin.x, r.origin.y, r.size.width, r.size.height, color)
     }
 
+    /// Append one triangle painted by sampling `paint` at its three
+    /// points. Validation matches [`Canvas::triangle`], and the
+    /// renderer interpolates the sampled colors across the triangle.
+    #[cfg(feature = "paint")]
+    pub fn triangle_paint<P: Paint + ?Sized>(
+        &mut self,
+        points: [Point; 3],
+        paint: &P,
+    ) -> DrawResult {
+        check_points(&points)?;
+        self.batch
+            .triangle(points.map(|p| Vertex::new([p.x, p.y, 0.], paint.sample(p))))
+    }
+
+    /// Append one quad painted by sampling `paint` at its four
+    /// points. Validation matches [`Canvas::quad`].
+    #[cfg(feature = "paint")]
+    pub fn quad_paint<P: Paint + ?Sized>(&mut self, points: [Point; 4], paint: &P) -> DrawResult {
+        check_points(&points)?;
+        self.batch
+            .quad(points.map(|p| Vertex::new([p.x, p.y, 0.], paint.sample(p))))
+    }
+
+    /// Append an axis-aligned rectangle painted by sampling `paint`
+    /// at its four corners. Validation matches [`Canvas::rect`]. A
+    /// paint that varies linearly across the rectangle is exact; a
+    /// nonlinear paint is approximated by the two triangles, so use
+    /// [`Canvas::rect_paint_grid`] to sample it more densely.
+    #[cfg(feature = "paint")]
+    pub fn rect_paint<P: Paint + ?Sized>(&mut self, r: Rect, paint: &P) -> DrawResult {
+        self.quad_paint(r.checked_corners()?, paint)
+    }
+
+    /// Append an axis-aligned rectangle subdivided into `columns`
+    /// by `rows` cells, sampling `paint` at every grid point. This
+    /// is the dense-sampling path for nonlinear paints (radial
+    /// gradients, textures, consumer shaders): each cell
+    /// interpolates its four sampled corners, so finer grids follow
+    /// the paint more closely at two triangles per cell. A zero
+    /// column or row count returns `InvalidGeometry`, a grid whose
+    /// triangle count overflows returns `CapacityOverflow`, and any
+    /// failure appends nothing. Rectangle validation matches
+    /// [`Canvas::rect`], including zero-area rectangles, which emit
+    /// degenerate cells.
+    #[cfg(feature = "paint")]
+    pub fn rect_paint_grid<P: Paint + ?Sized>(
+        &mut self,
+        r: Rect,
+        paint: &P,
+        columns: usize,
+        rows: usize,
+    ) -> DrawResult {
+        emit_paint_grid(self.batch, r, paint, columns, rows, None)
+    }
+
     /// Track an axis-aligned rectangle for later updates with
     /// `Batch::set_width`, `Batch::set_rect`, `Batch::set_color` and
     /// `Batch::translate`. A zero width rectangle stays valid and later
@@ -640,6 +697,119 @@ impl Transformed<'_> {
     pub fn rect(&mut self, r: Rect, color: Color) -> DrawResult {
         self.quad(r.checked_corners()?, color)
     }
+}
+
+impl Transformed<'_> {
+    /// Paint one triangle in local coordinates. The paint is sampled
+    /// at the local points, so it moves with the shape; the
+    /// transformed points are checked like [`Transformed::triangle`]
+    /// and a non-finite local point returns `InvalidGeometry`
+    /// without sampling.
+    #[cfg(feature = "paint")]
+    pub fn triangle_paint<P: Paint + ?Sized>(
+        &mut self,
+        points: [Point; 3],
+        paint: &P,
+    ) -> DrawResult {
+        check_points(&points)?;
+        let colors = points.map(|p| paint.sample(p));
+        let points = points.map(|p| self.transform.apply(p));
+        check_points(&points)?;
+        self.batch.triangle(core::array::from_fn(|i| {
+            Vertex::new([points[i].x, points[i].y, 0.], colors[i])
+        }))
+    }
+
+    /// Paint one quad in local coordinates. Sampling and validation
+    /// match [`Transformed::triangle_paint`].
+    #[cfg(feature = "paint")]
+    pub fn quad_paint<P: Paint + ?Sized>(&mut self, points: [Point; 4], paint: &P) -> DrawResult {
+        check_points(&points)?;
+        let colors = points.map(|p| paint.sample(p));
+        let points = points.map(|p| self.transform.apply(p));
+        check_points(&points)?;
+        self.batch.quad(core::array::from_fn(|i| {
+            Vertex::new([points[i].x, points[i].y, 0.], colors[i])
+        }))
+    }
+
+    /// Paint a rectangle in local coordinates, sampling `paint` at
+    /// its local corners. Size rules match [`Transformed::rect`].
+    #[cfg(feature = "paint")]
+    pub fn rect_paint<P: Paint + ?Sized>(&mut self, r: Rect, paint: &P) -> DrawResult {
+        self.quad_paint(r.checked_corners()?, paint)
+    }
+
+    /// Paint a subdivided rectangle in local coordinates, sampling
+    /// `paint` at every local grid point. Grid rules match
+    /// [`Canvas::rect_paint_grid`]; every transformed grid point is
+    /// checked before anything is appended.
+    #[cfg(feature = "paint")]
+    pub fn rect_paint_grid<P: Paint + ?Sized>(
+        &mut self,
+        r: Rect,
+        paint: &P,
+        columns: usize,
+        rows: usize,
+    ) -> DrawResult {
+        emit_paint_grid(self.batch, r, paint, columns, rows, Some(self.transform))
+    }
+}
+
+/// Shared grid emission for the plain and transformed canvases. The
+/// paint always samples the local grid point; `transform` only moves
+/// the emitted positions.
+#[cfg(feature = "paint")]
+fn emit_paint_grid<P: Paint + ?Sized>(
+    batch: &mut Batch,
+    r: Rect,
+    paint: &P,
+    columns: usize,
+    rows: usize,
+    transform: Option<Transform2D>,
+) -> DrawResult {
+    check_rect(r)?;
+    if columns == 0 || rows == 0 {
+        return Err(Error::InvalidGeometry);
+    }
+    let triangles = columns
+        .checked_mul(rows)
+        .and_then(|cells| cells.checked_mul(2))
+        .ok_or(Error::CapacityOverflow)?;
+    let grid_point = |column: usize, row: usize| Point {
+        x: (f64::from(r.origin.x) + f64::from(r.size.width) * column as f64 / columns as f64)
+            as f32,
+        y: (f64::from(r.origin.y) + f64::from(r.size.height) * row as f64 / rows as f64) as f32,
+    };
+    if let Some(transform) = transform {
+        for row in 0..=rows {
+            for column in 0..=columns {
+                check_points(&[transform.apply(grid_point(column, row))])?;
+            }
+        }
+    }
+    batch.reserve_triangles(triangles)?;
+    batch.try_append(|batch| {
+        for row in 0..rows {
+            for column in 0..columns {
+                let corners = [
+                    grid_point(column, row),
+                    grid_point(column + 1, row),
+                    grid_point(column + 1, row + 1),
+                    grid_point(column, row + 1),
+                ];
+                let colors = corners.map(|p| paint.sample(p));
+                let corners = match transform {
+                    Some(transform) => corners.map(|p| transform.apply(p)),
+                    None => corners,
+                };
+                batch.quad(core::array::from_fn(|i| {
+                    Vertex::new([corners[i].x, corners[i].y, 0.], colors[i])
+                }))?;
+            }
+        }
+        Ok(())
+    })
 }
 
 const _: () = {
