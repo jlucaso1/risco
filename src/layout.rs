@@ -2528,7 +2528,14 @@ pub(crate) fn bidi_visual_into(
             continue;
         }
         let start = run;
-        while run < n && class[run] == Bidi::ET {
+        // BN characters do not break a terminator run: the run is
+        // every terminator up to the last ET before a non-ET,
+        // non-BN character, with BN slots themselves untouched.
+        let mut last_et = run;
+        while run < n && matches!(class[run], Bidi::ET | Bidi::BN) {
+            if class[run] == Bidi::ET {
+                last_et = run;
+            }
             run += 1;
         }
         let mut before_en = false;
@@ -2551,7 +2558,11 @@ pub(crate) fn bidi_visual_into(
         }
         let adjacent_en = before_en || after_en;
         if adjacent_en {
-            class[start..run].fill(Bidi::EN);
+            for slot in &mut class[start..=last_et] {
+                if *slot == Bidi::ET {
+                    *slot = Bidi::EN;
+                }
+            }
         }
     }
     // W6: every remaining separator becomes a neutral.
@@ -3129,6 +3140,11 @@ mod tests {
         // European numbers stay numbers (W7 sees R, not the Latin
         // before it), and ALM turns them Arabic numbers (W2).
         assert_eq!(visual("abc אבג\tדהו"), "abc גבא\tוהד");
+        // BN inside a terminator run does not split it for W5.
+        assert_eq!(
+            visual("\u{5D0}\u{5D1}\u{5D2} $\u{200D}$12 abc"),
+            "abc $\u{200D}$12 \u{5D2}\u{5D1}\u{5D0}"
+        );
         assert_eq!(visual("abc אבג \u{200D}\tדהו"), "abc גבא \u{200D}\tוהד");
         // BN joiners do not break numeric runs for W4/W5.
         assert_eq!(
