@@ -1001,13 +1001,15 @@ impl DynamicFont {
         self.forms.resize(n, 0);
         compute_arabic_forms(&self.chars, &mut self.forms);
         self.items.clear();
-        self.generate_items()?;
+        // Levels come first: glyph selection at odd levels mirrors
+        // punctuation (Rule L4), so items need their levels ready.
         bidi_visual_into(
             &self.chars,
             &mut self.bidi_levels,
             &mut self.bidi_visual,
             &mut self.bidi_class,
         );
+        self.generate_items()?;
         self.seen.clear();
         self.seen.resize(self.clusters.len(), false);
         self.visual_clusters.clear();
@@ -1271,9 +1273,21 @@ impl DynamicFont {
         {
             resolved = self.resolve_and_ensure(fb, None)?;
         }
-        let Some((slot_id, _, _)) = resolved else {
+        let Some((mut slot_id, face, _)) = resolved else {
             return Err(Error::InvalidFont);
         };
+        // Rule L4: at an odd embedding level a mirrored character
+        // draws with its pair glyph when a face holds it. The
+        // source character and cluster stay unchanged.
+        if let Some(mirror) = crate::layout::mirrored_pair(ch)
+            && self
+                .bidi_levels
+                .get(first)
+                .is_some_and(|level| level % 2 == 1)
+            && let Ok(Some((mirrored_slot, _, _))) = self.resolve_and_ensure(mirror, Some(face))
+        {
+            slot_id = mirrored_slot;
+        }
         self.push_item(slot_id, ch, first, last, false, *seq);
         *seq += 1;
         if let Some(item) = self.items.last_mut() {
@@ -1409,6 +1423,7 @@ fn is_zero_width(ch: char) -> bool {
     // 2066-206F) are likewise invisible here: the bidi subset does
     // not honor them, so they must never consume a glyph slot or
     // trigger the fallback character.
+    let cp = ch as u32;
     matches!(
         ch as u32,
         0x00AD | 0x061C | 0x200B | 0x200C | 0x200D | 0x200E | 0x200F | 0xFEFF
@@ -1422,6 +1437,15 @@ fn is_zero_width(ch: char) -> bool {
         || (0xFE00..=0xFE0F).contains(&(ch as u32))
         || (0xE0100..=0xE01EF).contains(&(ch as u32))
         || (0xE0020..=0xE007F).contains(&(ch as u32))
+        // Combining grapheme joiner and the remaining invisible
+        // format controls: they shape segmentation, never glyphs.
+        || cp == 0x034F
+        || cp == 0x180E
+        || (0xFFF9..=0xFFFB).contains(&cp)
+        || (0x13430..=0x1343F).contains(&cp)
+        || (0x1BCA0..=0x1BCA3).contains(&cp)
+        || (0x1D173..=0x1D17A).contains(&cp)
+        || cp == 0xE0001
 }
 
 fn is_sequence_cluster(chars: &[char]) -> bool {
@@ -1653,6 +1677,7 @@ mod tests {
         // embedding or isolate control shape as nothing.
         for text in [
             "a\u{00AD}b",
+            "a\u{034F}b",
             "a\u{200B}b",
             "a\u{61C}b",
             "a\u{202A}b",
@@ -1769,6 +1794,15 @@ mod tests {
                 && bet.dst.origin.x < sheva.dst.origin.x + sheva.dst.size.width,
             "sheva beside its base: {sheva:?} bet {bet:?}"
         );
+        // Mirrored punctuation flips glyph at odd levels while
+        // the source characters stay put in clusters.
+        let out = shaped(&mut font, "(\u{5D0}\u{5D1}\u{5D2})");
+        assert_eq!(
+            out.iter().map(|g| g.glyph).collect::<String>(),
+            "(\u{5D2}\u{5D1}\u{5D0})"
+        );
+        assert_eq!(out[0].ch, ')');
+        assert_eq!(out[0].glyph, '(');
         // Numbers keep their internal order inside RTL runs.
         let text = "אבג 123 דה";
         let out = shaped(&mut font, text);
