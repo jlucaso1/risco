@@ -125,6 +125,7 @@ fn draw_field(
         PANEL_EDGE
     };
     border(batch, rect, edge)?;
+    let width_of = |text: &str| font.measure(text, 1.).map_or(0., |measured| measured.width);
     if focused && selection.1 > selection.0 {
         let mut line_start = 0usize;
         for (row, line) in value.split('\n').enumerate() {
@@ -132,12 +133,8 @@ fn draw_field(
             let seg_lo = selection.0.max(line_start);
             let seg_hi = selection.1.min(line_end);
             if seg_hi > seg_lo {
-                let before_w = font
-                    .measure(&value[line_start..seg_lo], 1.)
-                    .map_or(0., |measured| measured.width);
-                let seg_w = font
-                    .measure(&value[seg_lo..seg_hi], 1.)
-                    .map_or(0., |measured| measured.width);
+                let before_w = width_of(&value[line_start..seg_lo]);
+                let seg_w = width_of(&value[seg_lo..seg_hi]);
                 batch.canvas().rect(
                     Rect::new(
                         rect.origin.x + 6. + before_w,
@@ -184,9 +181,7 @@ fn draw_field(
         for (row, line) in value.split('\n').enumerate() {
             let line_end = line_start + line.len();
             if caret <= line_end {
-                let before_w = font
-                    .measure(&value[line_start..caret], 1.)
-                    .map_or(0., |measured| measured.width);
+                let before_w = width_of(&value[line_start..caret]);
                 cursor_x =
                     (rect.origin.x + 6. + before_w + 1.).min(rect.origin.x + rect.size.width - 4.);
                 cursor_y = rect.origin.y + 5. + row as f32 * 12.;
@@ -509,12 +504,8 @@ impl Painter {
             let rows = layout_now.layers_rows_rect().expect("layers present");
             let track_h = rows.size.height;
             let thumb_h = (track_h * visible_rows as f32 / total as f32).clamp(8., track_h);
-            let span = total.saturating_sub(visible_rows) as f32;
-            let offset = if span <= 0. {
-                0.
-            } else {
-                (track_h - thumb_h) * editor.layer_scroll as f32 / span
-            };
+            let span = (total - visible_rows) as f32;
+            let offset = (track_h - thumb_h) * editor.layer_scroll as f32 / span;
             self.ui.canvas().rect(
                 Rect::new(
                     panel.origin.x + panel.size.width - 5.,
@@ -540,33 +531,25 @@ impl Painter {
         };
         let focused = editor.focus == Focus::Field(field);
         let enabled = editor.field_applicable(field);
-        if focused {
-            draw_field(
-                &mut self.ui,
-                font,
-                rect,
-                &editor.edit_buffer,
-                FieldState {
-                    focused: true,
-                    selection: editor.field_edit.range(editor.edit_buffer.len()),
-                    caret: Some(editor.field_edit.caret),
-                    error: editor.field_error,
-                    enabled,
-                },
-            )?;
-            return Ok(());
-        }
-        editor.write_field_text(field, &mut self.text_buf);
-        draw_field(
-            &mut self.ui,
-            font,
-            rect,
-            &self.text_buf,
+        let state = if focused {
+            FieldState {
+                focused: true,
+                selection: editor.field_edit.range(editor.edit_buffer.len()),
+                caret: Some(editor.field_edit.caret),
+                error: editor.field_error,
+                enabled,
+            }
+        } else {
             FieldState {
                 enabled,
                 ..Default::default()
-            },
-        )
+            }
+        };
+        if focused {
+            return draw_field(&mut self.ui, font, rect, &editor.edit_buffer, state);
+        }
+        editor.write_field_text(field, &mut self.text_buf);
+        draw_field(&mut self.ui, font, rect, &self.text_buf, state)
     }
 
     fn draw_slider(&mut self, editor: &Editor, layout_now: Layout, kind: SliderKind) -> DrawResult {

@@ -215,13 +215,8 @@ fn collapsed_outward(points: &[Vec2], half: f32) -> Option<bool> {
 
 fn outer_ring_into(points: &[Vec2], half: f32, outward_plus: bool, out: &mut Vec<Vec2>) {
     out.clear();
-    out.extend((0..points.len()).map(|i| {
-        if outward_plus {
-            points[i] + stroke_offset(points, i, half, true)
-        } else {
-            points[i] - stroke_offset(points, i, half, true)
-        }
-    }));
+    let sign = if outward_plus { 1. } else { -1. };
+    out.extend((0..points.len()).map(|i| points[i] + stroke_offset(points, i, half, true) * sign));
 }
 
 pub(crate) fn stroke_outline(
@@ -247,11 +242,7 @@ pub(crate) fn stroke_outline(
         let mut indices = Vec::new();
         return triangulate(batch, &outer, &mut indices, color);
     }
-    let segments = if closed {
-        points.len()
-    } else {
-        points.len() - 1
-    };
+    let segments = points.len() - usize::from(!closed);
     for i in 0..segments {
         let j = (i + 1) % points.len();
         if points[i] == points[j] {
@@ -349,14 +340,9 @@ pub(crate) fn emit_triangles(
     color: Color,
 ) -> DrawResult {
     for triangle in triangles {
-        batch.canvas().triangle(
-            [
-                points[triangle[0]].into(),
-                points[triangle[1]].into(),
-                points[triangle[2]].into(),
-            ],
-            color,
-        )?;
+        batch
+            .canvas()
+            .triangle(triangle.map(|index| points[index].into()), color)?;
     }
     Ok(())
 }
@@ -398,20 +384,16 @@ fn anchors_fingerprint(anchors: &[Anchor]) -> u64 {
 }
 
 pub(crate) fn fan(batch: &mut Batch, center: Vec2, points: &[Vec2], color: Color) -> DrawResult {
-    for pair in points.windows(2) {
-        batch
-            .canvas()
-            .triangle([center.into(), pair[0].into(), pair[1].into()], color)?;
-    }
     if points.len() > 1 {
-        batch.canvas().triangle(
-            [
-                center.into(),
-                points[points.len() - 1].into(),
-                points[0].into(),
-            ],
-            color,
-        )?;
+        for (a, b) in points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .take(points.len())
+        {
+            batch
+                .canvas()
+                .triangle([center.into(), (*a).into(), (*b).into()], color)?;
+        }
     }
     Ok(())
 }
@@ -451,14 +433,13 @@ impl SegmentCursor {
     fn next(&mut self, is_image: bool) -> usize {
         if is_image {
             self.in_textured = true;
-            self.segment.min(SEGMENTS - 1)
-        } else {
-            if self.in_textured {
-                self.in_textured = false;
-                self.segment += 1;
-            }
-            self.segment.min(SEGMENTS)
+            return self.segment.min(SEGMENTS - 1);
         }
+        if self.in_textured {
+            self.in_textured = false;
+            self.segment += 1;
+        }
+        self.segment.min(SEGMENTS)
     }
 }
 
@@ -891,11 +872,7 @@ impl Painter {
                 if *closed {
                     points.push(proj(camera, origin, node, anchors[0].pos));
                 }
-                let ring = if *closed {
-                    &points[..points.len().saturating_sub(1)]
-                } else {
-                    &points[..]
-                };
+                let ring = &points[..points.len().saturating_sub(usize::from(*closed))];
                 if *closed && let Some(fill) = fill {
                     // Ear clipping: a centroid fan spills outside
                     // concave paths. The clip itself is quadratic,
@@ -1094,42 +1071,36 @@ impl Painter {
     }
 
     fn draw_drag_preview(&mut self, editor: &Editor) -> DrawResult {
-        let camera = editor.camera;
-        match &editor.drag {
+        let (start, cur, tool, square) = match &editor.drag {
             Drag::Create {
                 tool,
                 start_world,
                 cur_world,
                 square,
-            } => {
-                let a = camera.to_screen(*start_world, editor.canvas_origin());
-                let mut b = camera.to_screen(*cur_world, editor.canvas_origin());
-                if *tool == crate::editor::Tool::Line {
-                    return stroke_segment(&mut self.ui, a, b, 2., SELECT);
-                }
-                if *square {
-                    // Mirror finish_create: the start corner stays
-                    // fixed and the side expands along the drag.
-                    let side = (b.x - a.x).abs().max((b.y - a.y).abs());
-                    b = Vec2::new(
-                        a.x + side * if b.x >= a.x { 1. } else { -1. },
-                        a.y + side * if b.y >= a.y { 1. } else { -1. },
-                    );
-                }
-                self.draw_preview_rect(a, b)?;
-            }
+            } => (*start_world, *cur_world, Some(*tool), *square),
             Drag::Marquee {
                 start_world,
                 cur_world,
                 ..
-            } => {
-                let a = camera.to_screen(*start_world, editor.canvas_origin());
-                let b = camera.to_screen(*cur_world, editor.canvas_origin());
-                self.draw_preview_rect(a, b)?;
-            }
-            _ => {}
+            } => (*start_world, *cur_world, None, false),
+            _ => return Ok(()),
+        };
+        let camera = editor.camera;
+        let a = camera.to_screen(start, editor.canvas_origin());
+        let mut b = camera.to_screen(cur, editor.canvas_origin());
+        if tool == Some(crate::editor::Tool::Line) {
+            return stroke_segment(&mut self.ui, a, b, 2., SELECT);
         }
-        Ok(())
+        if square {
+            // Mirror finish_create: the start corner stays
+            // fixed and the side expands along the drag.
+            let side = (b.x - a.x).abs().max((b.y - a.y).abs());
+            b = Vec2::new(
+                a.x + side * if b.x >= a.x { 1. } else { -1. },
+                a.y + side * if b.y >= a.y { 1. } else { -1. },
+            );
+        }
+        self.draw_preview_rect(a, b)
     }
 
     pub fn draw_hint(
@@ -1262,27 +1233,10 @@ impl Painter {
             Tool::Image => {
                 let points = rel(center, [(-10., -8.), (10., -8.), (10., 8.), (-10., 8.)]);
                 stroke_outline(&mut self.ui, &points, 2., color, true)?;
-                stroke_segment(
-                    &mut self.ui,
-                    center + Vec2::new(-10., 8.),
-                    center + Vec2::new(-2., -3.),
-                    2.,
-                    color,
-                )?;
-                stroke_segment(
-                    &mut self.ui,
-                    center + Vec2::new(-2., -3.),
-                    center + Vec2::new(4., 3.),
-                    2.,
-                    color,
-                )?;
-                stroke_segment(
-                    &mut self.ui,
-                    center + Vec2::new(4., 3.),
-                    center + Vec2::new(10., -4.),
-                    2.,
-                    color,
-                )?;
+                let ridge = rel(center, [(-10., 8.), (-2., -3.), (4., 3.), (10., -4.)]);
+                for pair in ridge.windows(2) {
+                    stroke_segment(&mut self.ui, pair[0], pair[1], 2., color)?;
+                }
             }
             Tool::Text => {
                 let width = font.measure("T", 2.)?.width;
