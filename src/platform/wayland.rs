@@ -1182,6 +1182,9 @@ mod keymap {
     /// # Safety
     /// Called once through the `OnceLock` initializer on the first
     /// keymap arrival.
+    // The XkbFns field types annotate each resolve transmute;
+    // repeating them at the call sites would duplicate the table.
+    #[allow(clippy::missing_transmute_annotations)]
     unsafe fn load_xkb_fns() -> Option<XkbFns> {
         // SAFETY: The names are static C strings and the flags ask for
         // immediate binding. A failed open returns null here; a handle
@@ -1203,7 +1206,7 @@ mod keymap {
                     if ptr.is_null() {
                         return None;
                     }
-                    std::mem::transmute(ptr)
+                    std::mem::transmute::<Ptr, _>(ptr)
                 }};
             }
             Some(XkbFns {
