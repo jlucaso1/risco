@@ -2100,9 +2100,12 @@ impl Editor {
     /// topmost order returns at once. `Some(out)` marks a handle.
     fn pen_hit_at(&self, screen: Vec2) -> Option<(NodeId, usize, Option<bool>, Anchor, Xform)> {
         let visible = self.doc.effective_visible();
+        let locked = self.locked_subtrees();
         let mut fallback = None;
-        for (node, shown) in self.doc.nodes.iter().zip(&visible).rev() {
-            if !shown || node.locked {
+        for ((node, shown), subtree_locked) in
+            self.doc.nodes.iter().zip(&visible).zip(&locked).rev()
+        {
+            if !shown || *subtree_locked {
                 continue;
             }
             let Kind::Path { anchors, .. } = &node.kind else {
@@ -4856,6 +4859,44 @@ mod tests {
         editor.input(motion(moved), SIZE);
         editor.input(button(PointerButton::LEFT, false), SIZE);
         assert_eq!(editor.doc.get(group_id).unwrap().xform.origin, group_origin);
+    }
+
+    #[test]
+    fn pen_picking_skips_paths_under_locked_ancestors() {
+        let mut doc = Document::empty("t");
+        let group = doc.mint().unwrap();
+        doc.add(
+            None,
+            Node::new(
+                group,
+                "group",
+                Kind::Group,
+                Xform::new(Vec2::new(0., 0.), Vec2::new(300., 300.)),
+            ),
+        );
+        let path = doc.mint().unwrap();
+        doc.add(
+            Some(group),
+            Node::new(
+                path,
+                "path",
+                Kind::Path {
+                    anchors: vec![
+                        Anchor::plain(Vec2::new(100., 100.)),
+                        Anchor::plain(Vec2::new(200., 100.)),
+                    ],
+                    closed: false,
+                },
+                Xform::new(Vec2::new(0., 0.), Vec2::new(300., 300.)),
+            ),
+        );
+        let mut editor = Editor::new(doc);
+        editor.fit_all(SIZE);
+        let at = editor.to_screen(Vec2::new(100., 100.));
+        assert!(editor.pen_hit_at(at).is_some());
+        editor.doc.get_mut(group).unwrap().locked = true;
+        editor.doc.touch();
+        assert!(editor.pen_hit_at(at).is_none());
     }
 
     #[test]
