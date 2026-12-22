@@ -570,16 +570,6 @@ impl Document {
         Some(id)
     }
 
-    pub fn remove(&mut self, id: NodeId) -> bool {
-        let Some(index) = self.index(id) else {
-            return false;
-        };
-        let (start, end) = self.subtree_range(index);
-        self.nodes.drain(start..end);
-        self.touch();
-        true
-    }
-
     pub fn remove_many(&mut self, ids: &[NodeId]) {
         if ids.is_empty() {
             return;
@@ -1235,7 +1225,7 @@ mod tests {
         assert!(home_children.contains(&"Hero"));
         assert!(doc.step_layer(card, false));
         let removed_before = doc.nodes.len();
-        assert!(doc.remove(node(&doc, "Home").id));
+        doc.remove_many(&[node(&doc, "Home").id]);
         assert!(doc.nodes.len() < removed_before);
         assert!(doc.get(hero).is_none());
         assert!(doc.get(node(&doc, "Board").id).is_some());
