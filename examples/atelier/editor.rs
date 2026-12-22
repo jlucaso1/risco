@@ -1464,37 +1464,34 @@ impl Editor {
         })
     }
 
-    fn create_kind(tool: Tool) -> Kind {
+    fn tool_spec(tool: Tool) -> (Kind, Vec2) {
         match tool {
-            Tool::Frame => Kind::Frame,
-            Tool::Rect => Kind::Rect,
-            Tool::Ellipse => Kind::Ellipse,
-            Tool::Line => Kind::Line,
-            Tool::Polygon => Kind::Polygon {
-                sides: Sides::new(6),
-            },
-            Tool::Star => Kind::Star {
-                points: Sides::new(5),
-                inner_ratio: 0.45,
-            },
-            Tool::Image => Kind::Image,
-            Tool::Text => Kind::Text {
-                content: String::new(),
-                size: 3.,
-                align: Align::Left,
-            },
-            _ => Kind::Rect,
-        }
-    }
-
-    fn default_size(tool: Tool) -> Vec2 {
-        match tool {
-            Tool::Frame => Vec2::new(480., 320.),
-            Tool::Line => Vec2::new(200., 4.),
-            Tool::Text => Vec2::new(220., 36.),
-            Tool::Image => Vec2::new(220., 160.),
-            Tool::Ellipse => Vec2::new(140., 140.),
-            _ => Vec2::new(160., 110.),
+            Tool::Frame => (Kind::Frame, Vec2::new(480., 320.)),
+            Tool::Ellipse => (Kind::Ellipse, Vec2::new(140., 140.)),
+            Tool::Line => (Kind::Line, Vec2::new(200., 4.)),
+            Tool::Polygon => (
+                Kind::Polygon {
+                    sides: Sides::new(6),
+                },
+                Vec2::new(160., 110.),
+            ),
+            Tool::Star => (
+                Kind::Star {
+                    points: Sides::new(5),
+                    inner_ratio: 0.45,
+                },
+                Vec2::new(160., 110.),
+            ),
+            Tool::Image => (Kind::Image, Vec2::new(220., 160.)),
+            Tool::Text => (
+                Kind::Text {
+                    content: String::new(),
+                    size: 3.,
+                    align: Align::Left,
+                },
+                Vec2::new(220., 36.),
+            ),
+            _ => (Kind::Rect, Vec2::new(160., 110.)),
         }
     }
 
@@ -1524,15 +1521,15 @@ impl Editor {
             origin = Vec2::new(start.x.min(end.x), start.y.min(end.y));
             size = Vec2::new(side, side);
         }
+        let (kind, default_size) = Self::tool_spec(tool);
         if size.x < 2. || size.y < 2. {
-            size = Self::default_size(tool);
+            size = default_size;
             origin = start;
         }
         size = clamp_size(size);
         origin = clamp_origin(origin);
         let Some(id) = self.doc.mint() else { return };
         self.push_undo_before();
-        let kind = Self::create_kind(tool);
         let mut node = Node::new(id, kind.label(), kind, Xform::new(origin, size));
         node.xform.rotation = line_rotation;
         let color = PALETTE[self.next_color % PALETTE.len()];
