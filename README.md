@@ -212,6 +212,9 @@ fn main() -> risco::DrawResult {
     assert_eq!(target.pixel(4, 4), Some([255, 255, 255, 255]));
     Ok(())
 }
+
+#[cfg(not(feature = "mask"))]
+fn main() {}
 ```
 
 Vulkan A2 swapchain formats store four alpha levels. Each layer rounds to one of those levels, so differences from the CPU result can accumulate. Window transparency also depends on the compositor and the surface format.
