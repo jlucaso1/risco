@@ -71,14 +71,7 @@ impl Layout {
     }
 
     pub fn in_canvas(&self, point: Vec2) -> bool {
-        point.x >= self.canvas.origin.x
-            && point.y >= self.canvas.origin.y
-            && point.x < self.canvas.origin.x + self.canvas.size.width
-            && point.y < self.canvas.origin.y + self.canvas.size.height
-    }
-
-    pub fn in_toolbar(&self, point: Vec2) -> bool {
-        rect_contains(self.toolbar, point) && self.toolbar.size.width > 0.
+        rect_contains(self.canvas, point)
     }
 
     pub fn in_layers(&self, point: Vec2) -> bool {
@@ -90,15 +83,11 @@ impl Layout {
             .is_some_and(|rect| rect_contains(rect, point))
     }
 
-    pub fn in_topbar(&self, point: Vec2) -> bool {
-        rect_contains(self.topbar, point) && self.topbar.size.height > 0.
-    }
-
     pub fn in_chrome(&self, point: Vec2) -> bool {
-        self.in_toolbar(point)
+        (self.toolbar.size.width > 0. && rect_contains(self.toolbar, point))
             || self.in_layers(point)
             || self.in_inspector(point)
-            || self.in_topbar(point)
+            || (self.topbar.size.height > 0. && rect_contains(self.topbar, point))
     }
 
     pub fn tool_button_rect(&self, tool: Tool) -> Option<Rect> {
@@ -205,6 +194,12 @@ impl Layout {
             .is_some_and(|panel| panel.size.height >= needed)
     }
 
+    /// Inspector panel, content x and content width.
+    fn panel_metrics(&self) -> Option<(Rect, f32, f32)> {
+        let panel = self.inspector?;
+        Some((panel, panel.origin.x + PAD, panel.size.width - PAD * 2.))
+    }
+
     /// Fixed inspector geometry. Sections always occupy the same rows
     /// whether or not the selection can use them, so hit rects stay
     /// stable while the selection changes.
@@ -219,9 +214,7 @@ impl Layout {
         if !self.section_visible(needed) {
             return None;
         }
-        let panel = self.inspector?;
-        let x = panel.origin.x + PAD;
-        let w = panel.size.width - PAD * 2.;
+        let (panel, x, w) = self.panel_metrics()?;
         let half = (w - 8.) * 0.5;
         let y = panel.origin.y;
         let (field_y, field_x, field_w) = match field {
@@ -256,9 +249,7 @@ impl Layout {
         if !self.section_visible(needed) {
             return None;
         }
-        let panel = self.inspector?;
-        let x = panel.origin.x + PAD;
-        let w = panel.size.width - PAD * 2.;
+        let (panel, x, w) = self.panel_metrics()?;
         let y = match kind {
             SliderKind::Opacity => panel.origin.y + 200.,
             SliderKind::Radius => panel.origin.y + 428.,
@@ -270,9 +261,7 @@ impl Layout {
         if !self.section_visible(if fill { 320. } else { 410. }) {
             return None;
         }
-        let panel = self.inspector?;
-        let x = panel.origin.x + PAD;
-        let w = panel.size.width - PAD * 2.;
+        let (panel, x, w) = self.panel_metrics()?;
         let base_y = if fill {
             panel.origin.y + 276.
         } else {
@@ -309,9 +298,7 @@ impl Layout {
         if !self.section_visible(needed) {
             return None;
         }
-        let panel = self.inspector?;
-        let x = panel.origin.x + PAD;
-        let w = panel.size.width - PAD * 2.;
+        let (panel, x, w) = self.panel_metrics()?;
         let third = (w - 12.) / 3.;
         let half = (w - 6.) * 0.5;
         let six = (w - 25.) / 6.;
@@ -352,27 +339,15 @@ impl Layout {
         Some(Rect::new(bx, by, bw, FIELD_H))
     }
 
-    pub fn fill_preview_rect(&self) -> Option<Rect> {
-        if !self.section_visible(320.) {
+    pub fn preview_rect(&self, fill: bool) -> Option<Rect> {
+        let (needed, y) = if fill { (320., 248.) } else { (410., 338.) };
+        if !self.section_visible(needed) {
             return None;
         }
         let panel = self.inspector?;
         Some(Rect::new(
             panel.origin.x + PAD,
-            panel.origin.y + 248.,
-            28.,
-            24.,
-        ))
-    }
-
-    pub fn stroke_preview_rect(&self) -> Option<Rect> {
-        if !self.section_visible(410.) {
-            return None;
-        }
-        let panel = self.inspector?;
-        Some(Rect::new(
-            panel.origin.x + PAD,
-            panel.origin.y + 338.,
+            panel.origin.y + y,
             28.,
             24.,
         ))
@@ -440,7 +415,7 @@ mod tests {
         );
         assert!(layout.in_layers(Vec2::new(100., 100.)));
         assert!(layout.in_inspector(Vec2::new(1400., 100.)));
-        assert!(layout.in_topbar(Vec2::new(700., 10.)));
+        assert!(rect_contains(layout.topbar, Vec2::new(700., 10.)));
         assert!(layout.in_canvas(Vec2::new(400., 100.)));
         let rect = layout.tool_button_rect(Tool::Rect).unwrap();
         let center = Vec2::new(
@@ -455,6 +430,12 @@ mod tests {
                 .inspector_button_rect(InspectorButton::Align(AlignMode::Left))
                 .is_some()
         );
+        // Arrange controls sit below the expanded text field.
+        let text = layout.inspector_field_rect(FieldId::TextContent).unwrap();
+        let fwd = layout
+            .inspector_button_rect(InspectorButton::BringForward)
+            .unwrap();
+        assert!(fwd.origin.y >= text.origin.y + text.size.height);
     }
 
     #[test]
@@ -496,16 +477,6 @@ mod tests {
                 "doc name at width {width} overlaps zoom"
             );
         }
-    }
-
-    #[test]
-    fn arrange_controls_sit_below_the_expanded_text_field() {
-        let layout = compute([1440., 900.]);
-        let text = layout.inspector_field_rect(FieldId::TextContent).unwrap();
-        let fwd = layout
-            .inspector_button_rect(InspectorButton::BringForward)
-            .unwrap();
-        assert!(fwd.origin.y >= text.origin.y + text.size.height);
     }
 
     #[test]

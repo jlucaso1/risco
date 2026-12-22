@@ -25,11 +25,9 @@ fn sane_scale(scale: f32) -> f32 {
     }
 }
 
-/// Convert one platform event from buffer pixels to the logical
-/// units the editor lays out and hit-tests in. Pointer positions
-/// and scroll deltas arrive in buffer pixels; dividing by the
-/// same scale the renderer multiplies vertices by keeps the
-/// pointer over the pixel it visually covers at any DPI.
+/// Convert one platform event from buffer pixels to logical units:
+/// dividing by the renderer's vertex scale keeps the pointer over
+/// the pixel it visually covers at any DPI.
 fn logical_event(event: InputEvent, scale: f32) -> InputEvent {
     match event {
         InputEvent::PointerEnter { position } => InputEvent::PointerEnter {
@@ -65,6 +63,30 @@ struct Options {
     frames: Option<u32>,
     file: Option<std::path::PathBuf>,
     export_svg: Option<std::path::PathBuf>,
+}
+
+fn or_exit<T>(result: Result<T, String>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn slot_or_create(
+    slot: &mut Option<Texture>,
+    create: impl FnOnce() -> DrawResult<Texture>,
+) -> DrawResult<Texture> {
+    match slot {
+        Some(slot) => Ok(*slot),
+        None => {
+            let created = create()?;
+            *slot = Some(created);
+            Ok(created)
+        }
+    }
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
@@ -242,10 +264,8 @@ where
     let mut presented = 0u32;
     let mut last_cursor = risco::CursorShape::Default;
     while let Event::Redraw { size, .. } = window.wait()? {
-        // The platform reports buffer pixels and delivers pointer
-        // input in buffer pixels. The editor works in logical
-        // units, so divide once here and let the renderer scale
-        // vertices back up; at scale 1 both are the same numbers.
+        // Buffer pixels in, logical units inside; the renderer
+        // scales vertices back up.
         let scale = sane_scale(window.buffer_scale());
         let size = size.map(|d| d as f32 / scale);
         if !editor.fitted {
@@ -307,26 +327,14 @@ where
 
 fn run_vulkan(options: Options) -> DrawResult<()> {
     let font = BitmapFont::new(&GLYPHS, Some('?'))?;
-    let editor = match initial_editor(&options) {
-        Ok(editor) => editor,
-        Err(message) => {
-            eprintln!("{message}");
-            std::process::exit(2);
-        }
-    };
+    let editor = or_exit(initial_editor(&options));
     with_window::<LAYERS, _>(c"Atelier | Risco", options.size, |window, renderer| {
         let mut texture: Option<Texture> = None;
         let result = play(
             window,
             |_window, painter, editor, size, scale, font| {
-                let slot = match texture {
-                    Some(slot) => slot,
-                    None => {
-                        let slot = renderer.create_texture(painter.image())?;
-                        texture = Some(slot);
-                        slot
-                    }
-                };
+                let slot =
+                    slot_or_create(&mut texture, || renderer.create_texture(painter.image()))?;
                 let frame = painter.render(editor, size, scale, Some(slot), font)?;
                 renderer.present(&frame)
             },
@@ -344,13 +352,7 @@ fn run_vulkan(options: Options) -> DrawResult<()> {
 #[cfg(all(feature = "soft", feature = "soft-present"))]
 fn run_soft(options: Options) -> DrawResult<()> {
     let font = BitmapFont::new(&GLYPHS, Some('?'))?;
-    let mut editor = match initial_editor(&options) {
-        Ok(editor) => editor,
-        Err(message) => {
-            eprintln!("{message}");
-            std::process::exit(2);
-        }
-    };
+    let mut editor = or_exit(initial_editor(&options));
     editor.route = "Soft";
     with_cpu_window(c"Atelier | Risco (soft)", options.size, |window| {
         #[cfg(feature = "std")]
@@ -372,14 +374,9 @@ fn run_soft(options: Options) -> DrawResult<()> {
                 );
                 match window.begin_cpu_frame(width, height)? {
                     Some(mut cpu) => {
-                        let slot = match state_texture {
-                            Some(slot) => slot,
-                            None => {
-                                let slot = state.create_texture(painter.image())?;
-                                state_texture = Some(slot);
-                                slot
-                            }
-                        };
+                        let slot = slot_or_create(&mut state_texture, || {
+                            state.create_texture(painter.image())
+                        })?;
                         let frame = painter.render(editor, size, scale, Some(slot), font)?;
                         {
                             let stride = cpu.stride();
@@ -414,14 +411,9 @@ fn run_soft(options: Options) -> DrawResult<()> {
                             // would retain another image copy per resize.
                             target.resize(width, height)?;
                         }
-                        let slot = match target_texture {
-                            Some(slot) => slot,
-                            None => {
-                                let slot = target.create_texture(painter.image())?;
-                                target_texture = Some(slot);
-                                slot
-                            }
-                        };
+                        let slot = slot_or_create(&mut target_texture, || {
+                            target.create_texture(painter.image())
+                        })?;
                         let frame = painter.render(editor, size, scale, Some(slot), font)?;
                         target.draw_composition(&frame)?;
                         window.present_premultiplied(target.pixels(), width, height)
@@ -441,21 +433,9 @@ fn main() -> DrawResult {
         println!("{USAGE}");
         return Ok(());
     }
-    let options = match parse_args(args.into_iter()) {
-        Ok(options) => options,
-        Err(message) => {
-            eprintln!("{message}");
-            std::process::exit(2);
-        }
-    };
+    let options = or_exit(parse_args(args.into_iter()));
     if let Some(path) = &options.export_svg {
-        let document = match initial_document(&options) {
-            Ok(document) => document,
-            Err(message) => {
-                eprintln!("{message}");
-                std::process::exit(2);
-            }
-        };
+        let document = or_exit(initial_document(&options));
         if let Err(error) = editor::write_atomic(path, &file::export_svg(&document)) {
             eprintln!("cannot write {}: {error}", path.display());
             std::process::exit(2);

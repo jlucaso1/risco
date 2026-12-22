@@ -3,6 +3,7 @@ use crate::layout::{InspectorButton, Layout, PAD, SliderKind, TopButton, rect_co
 use crate::model::{Kind, Vec2};
 use crate::render::Painter;
 use risco::{Batch, BitmapFont, Color, DrawResult, Rect};
+use std::fmt::Write as _;
 
 const PANEL_BG: Color = [45, 45, 50, 255];
 const PANEL_EDGE: Color = [80, 80, 90, 255];
@@ -68,32 +69,20 @@ fn draw_fitted(
 }
 
 fn border(batch: &mut Batch, rect: Rect, color: Color) -> DrawResult {
-    batch.canvas().rect(
-        Rect::new(rect.origin.x, rect.origin.y, rect.size.width, 1.),
-        color,
-    )?;
-    batch.canvas().rect(
-        Rect::new(
-            rect.origin.x,
-            rect.origin.y + rect.size.height - 1.,
-            rect.size.width,
-            1.,
-        ),
-        color,
-    )?;
-    batch.canvas().rect(
-        Rect::new(rect.origin.x, rect.origin.y, 1., rect.size.height),
-        color,
-    )?;
-    batch.canvas().rect(
-        Rect::new(
-            rect.origin.x + rect.size.width - 1.,
-            rect.origin.y,
-            1.,
-            rect.size.height,
-        ),
-        color,
-    )?;
+    let (x, y, w, h) = (
+        rect.origin.x,
+        rect.origin.y,
+        rect.size.width,
+        rect.size.height,
+    );
+    for edge in [
+        Rect::new(x, y, w, 1.),
+        Rect::new(x, y + h - 1., w, 1.),
+        Rect::new(x, y, 1., h),
+        Rect::new(x + w - 1., y, 1., h),
+    ] {
+        batch.canvas().rect(edge, color)?;
+    }
     Ok(())
 }
 
@@ -252,18 +241,6 @@ fn draw_button(
     Ok(())
 }
 
-fn section_label(
-    batch: &mut Batch,
-    font: BitmapFont<'_>,
-    text: &str,
-    x: f32,
-    y: f32,
-    color: Color,
-) -> DrawResult {
-    font.draw(batch, text, x, y, 1., color)?;
-    Ok(())
-}
-
 impl Painter {
     pub(crate) fn draw_chrome(
         &mut self,
@@ -309,13 +286,11 @@ impl Painter {
                 self.text_buf.push_str(" *");
             }
         }
-        let doc_value = std::mem::take(&mut self.text_buf);
-        let doc_rect = layout_now.doc_name_rect();
         draw_field(
             &mut self.ui,
             font,
-            doc_rect,
-            &doc_value,
+            layout_now.doc_name_rect(),
+            &self.text_buf,
             FieldState {
                 focused: doc_focused,
                 selection: if doc_focused {
@@ -328,43 +303,21 @@ impl Painter {
                 enabled: true,
             },
         )?;
-        self.text_buf = doc_value;
-        draw_button(
-            &mut self.ui,
-            font,
-            layout_now.top_button_rect(TopButton::Undo),
-            "Undo",
-            editor.can_undo(),
-            false,
-        )?;
-        draw_button(
-            &mut self.ui,
-            font,
-            layout_now.top_button_rect(TopButton::Redo),
-            "Redo",
-            editor.can_redo(),
-            false,
-        )?;
-        draw_button(
-            &mut self.ui,
-            font,
-            layout_now.top_button_rect(TopButton::Snap),
-            "Snap",
-            true,
-            editor.snap_enabled,
-        )?;
-        for (button, label) in [
-            (TopButton::Save, "Save"),
-            (TopButton::Open, "Open"),
-            (TopButton::Export, "Export"),
+        for (button, label, enabled, active) in [
+            (TopButton::Undo, "Undo", editor.can_undo(), false),
+            (TopButton::Redo, "Redo", editor.can_redo(), false),
+            (TopButton::Snap, "Snap", true, editor.snap_enabled),
+            (TopButton::Save, "Save", true, false),
+            (TopButton::Open, "Open", true, false),
+            (TopButton::Export, "Export", true, false),
         ] {
             draw_button(
                 &mut self.ui,
                 font,
                 layout_now.top_button_rect(button),
                 label,
-                true,
-                false,
+                enabled,
+                active,
             )?;
         }
         if !editor.status.is_empty() {
@@ -388,37 +341,29 @@ impl Painter {
             false,
         )?;
         self.text_buf.clear();
-        {
-            use std::fmt::Write as _;
-            let pct = (editor.camera.zoom * 100.).round() as i64;
-            let _ = write!(self.text_buf, "{pct}%");
-        }
-        let pct_text = std::mem::take(&mut self.text_buf);
+        let _ = write!(
+            self.text_buf,
+            "{}%",
+            (editor.camera.zoom * 100.).round() as i64
+        );
         draw_button(
             &mut self.ui,
             font,
             layout_now.top_button_rect(TopButton::ZoomPct),
-            &pct_text,
+            &self.text_buf,
             true,
             false,
         )?;
-        self.text_buf = pct_text;
-        draw_button(
-            &mut self.ui,
-            font,
-            layout_now.top_button_rect(TopButton::ZoomIn),
-            "+",
-            true,
-            false,
-        )?;
-        draw_button(
-            &mut self.ui,
-            font,
-            layout_now.top_button_rect(TopButton::Fit),
-            "Fit",
-            true,
-            false,
-        )?;
+        for (button, label) in [(TopButton::ZoomIn, "+"), (TopButton::Fit, "Fit")] {
+            draw_button(
+                &mut self.ui,
+                font,
+                layout_now.top_button_rect(button),
+                label,
+                true,
+                false,
+            )?;
+        }
         let route_x = layout_now.topbar.origin.x + layout_now.topbar.size.width - PAD - 262.;
         font.draw(
             &mut self.ui,
@@ -450,34 +395,27 @@ impl Painter {
             ),
             PANEL_EDGE,
         )?;
-        section_label(
+        font.draw(
             &mut self.ui,
-            font,
             "Layers",
             panel.origin.x + PAD,
             panel.origin.y + 13.,
+            1.,
             TEXT_DIM,
         )?;
         self.text_buf.clear();
-        {
-            use std::fmt::Write as _;
-            let _ = write!(self.text_buf, "{}", editor.doc.nodes.len());
-        }
+        let _ = write!(self.text_buf, "{}", editor.doc.nodes.len());
         let count_w = font.measure(&self.text_buf, 1.)?.width;
-        let count_text = std::mem::take(&mut self.text_buf);
         font.draw(
             &mut self.ui,
-            &count_text,
+            &self.text_buf,
             panel.origin.x + panel.size.width - PAD - count_w,
             panel.origin.y + 13.,
             1.,
             TEXT_DIM,
         )?;
-        self.text_buf = count_text;
-        // Depths for every row in one pass: Document::depth walks
-        // parents with linear id lookups, which is quadratic on a
-        // stress document. Selection membership binary-searches a
-        // sorted copy in reused storage.
+        // Depths in one pass (per-row parent walks are quadratic);
+        // selection membership binary-searches a sorted copy.
         self.depths.clear();
         self.ancestor_stack.clear();
         for node in &editor.doc.nodes {
@@ -490,9 +428,7 @@ impl Painter {
                 .push(self.ancestor_stack.len().min(u16::MAX as usize) as u16);
             self.ancestor_stack.push(node.id);
         }
-        self.sorted_selection.clear();
-        self.sorted_selection.extend_from_slice(&editor.selection);
-        self.sorted_selection.sort_unstable();
+        self.sort_selection(editor);
         let total = editor.doc.nodes.len();
         let visible_rows = layout_now.layer_visible_rows();
         for visible_index in 0..visible_rows {
@@ -516,7 +452,6 @@ impl Painter {
             }
             let depth = usize::from(self.depths.get(doc_index).copied().unwrap_or(0));
             let indent = depth as f32 * 14.;
-            // Eye toggle.
             if let Some(eye) = layout_now.layer_eye_rect(visible_index) {
                 let color = if node.visible { TEXT } else { GUIDES_NONE };
                 self.ui.canvas().rect(
@@ -570,7 +505,6 @@ impl Painter {
                 if node.visible { TEXT } else { TEXT_DIM },
             )?;
         }
-        // Scroll thumb.
         if total > visible_rows && visible_rows > 0 {
             let rows = layout_now.layers_rows_rect().expect("layers present");
             let track_h = rows.size.height;
@@ -592,10 +526,6 @@ impl Painter {
             )?;
         }
         Ok(())
-    }
-
-    fn field_value(&mut self, editor: &Editor, field: FieldId) {
-        editor.write_field_text(field, &mut self.text_buf);
     }
 
     fn draw_inspector_field(
@@ -626,13 +556,12 @@ impl Painter {
             )?;
             return Ok(());
         }
-        self.field_value(editor, field);
-        let value = std::mem::take(&mut self.text_buf);
+        editor.write_field_text(field, &mut self.text_buf);
         draw_field(
             &mut self.ui,
             font,
             rect,
-            &value,
+            &self.text_buf,
             FieldState {
                 focused: false,
                 selection: (0, 0),
@@ -640,19 +569,10 @@ impl Painter {
                 error: false,
                 enabled,
             },
-        )?;
-        self.text_buf = value;
-        Ok(())
+        )
     }
 
-    fn draw_slider(
-        &mut self,
-        editor: &Editor,
-        layout_now: Layout,
-        kind: SliderKind,
-        font: BitmapFont<'_>,
-    ) -> DrawResult {
-        let _ = font;
+    fn draw_slider(&mut self, editor: &Editor, layout_now: Layout, kind: SliderKind) -> DrawResult {
         let Some(track) = layout_now.inspector_slider_rect(kind) else {
             return Ok(());
         };
@@ -681,14 +601,7 @@ impl Painter {
         Ok(())
     }
 
-    fn draw_swatch_grid(
-        &mut self,
-        editor: &Editor,
-        layout_now: Layout,
-        fill: bool,
-        font: BitmapFont<'_>,
-    ) -> DrawResult {
-        let _ = font;
+    fn draw_swatch_grid(&mut self, editor: &Editor, layout_now: Layout, fill: bool) -> DrawResult {
         let current = editor.single().and_then(|node| {
             if fill {
                 node.fill
@@ -701,11 +614,15 @@ impl Painter {
                 continue;
             };
             self.ui.canvas().rect(rect, *color)?;
-            if current == Some(*color) {
-                border(&mut self.ui, rect, SELECT)?;
-            } else {
-                border(&mut self.ui, rect, PANEL_EDGE)?;
-            }
+            border(
+                &mut self.ui,
+                rect,
+                if current == Some(*color) {
+                    SELECT
+                } else {
+                    PANEL_EDGE
+                },
+            )?;
         }
         Ok(())
     }
@@ -732,6 +649,49 @@ impl Painter {
         border(&mut self.ui, rect, PANEL_EDGE)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_color_section(
+        &mut self,
+        editor: &Editor,
+        layout_now: Layout,
+        font: BitmapFont<'_>,
+        x: f32,
+        y: f32,
+        fill: bool,
+    ) -> DrawResult {
+        let (label, label_y, none) = if fill {
+            ("Fill", y + 232., InspectorButton::FillNone)
+        } else {
+            ("Stroke", y + 322., InspectorButton::StrokeNone)
+        };
+        font.draw(&mut self.ui, label, x, label_y, 1., TEXT_DIM)?;
+        if let Some(rect) = layout_now.preview_rect(fill) {
+            let color = editor.single().and_then(|node| {
+                if fill {
+                    node.fill
+                } else {
+                    node.stroke.map(|stroke| stroke.color)
+                }
+            });
+            self.draw_preview_box(rect, color)?;
+        }
+        if !fill {
+            font.draw(&mut self.ui, "W", x + 92., y + 346., 1., TEXT_DIM)?;
+            self.draw_inspector_field(editor, layout_now, FieldId::StrokeWidth, font)?;
+        }
+        if let Some(rect) = layout_now.inspector_button_rect(none) {
+            draw_button(
+                &mut self.ui,
+                font,
+                rect,
+                "None",
+                editor.single().is_some(),
+                false,
+            )?;
+        }
+        self.draw_swatch_grid(editor, layout_now, fill)
+    }
+
     fn draw_inspector(
         &mut self,
         editor: &Editor,
@@ -751,37 +711,23 @@ impl Painter {
         let w = panel.size.width - PAD * 2.;
         let half = (w - 8.) * 0.5;
         self.text_buf.clear();
-        {
-            use std::fmt::Write as _;
-            match editor.selection.len() {
-                0 => {
-                    let _ = write!(self.text_buf, "Document");
-                }
-                1 => {
-                    let _ = write!(self.text_buf, "Design");
-                }
-                count => {
-                    let _ = write!(self.text_buf, "{count} objects");
-                }
+        match editor.selection.len() {
+            0 => self.text_buf.push_str("Document"),
+            1 => self.text_buf.push_str("Design"),
+            count => {
+                let _ = write!(self.text_buf, "{count} objects");
             }
         }
-        {
-            let title = std::mem::take(&mut self.text_buf);
-            font.draw(&mut self.ui, &title, x, y + 8., 1., TEXT)?;
-            self.text_buf = title;
-        }
-        self.text_buf.clear();
-        // Name + position.
+        font.draw(&mut self.ui, &self.text_buf, x, y + 8., 1., TEXT)?;
         self.draw_inspector_field(editor, layout_now, FieldId::NodeName, font)?;
-        section_label(&mut self.ui, font, "Position", x, y + 60., TEXT_DIM)?;
+        font.draw(&mut self.ui, "Position", x, y + 60., 1., TEXT_DIM)?;
         font.draw(&mut self.ui, "X", x, y + 82., 1., TEXT_DIM)?;
         font.draw(&mut self.ui, "Y", x + half + 8., y + 82., 1., TEXT_DIM)?;
         for field in [FieldId::X, FieldId::Y, FieldId::Rotation] {
             self.draw_inspector_field(editor, layout_now, field, font)?;
         }
         font.draw(&mut self.ui, "Rot", x, y + 110., 1., TEXT_DIM)?;
-        // Size.
-        section_label(&mut self.ui, font, "Size", x, y + 136., TEXT_DIM)?;
+        font.draw(&mut self.ui, "Size", x, y + 136., 1., TEXT_DIM)?;
         font.draw(&mut self.ui, "W", x, y + 158., 1., TEXT_DIM)?;
         font.draw(&mut self.ui, "H", x + half + 8., y + 158., 1., TEXT_DIM)?;
         for field in [FieldId::W, FieldId::H] {
@@ -790,66 +736,27 @@ impl Painter {
         if y + 228. > panel.origin.y + panel.size.height {
             return Ok(());
         }
-        // Opacity.
-        section_label(&mut self.ui, font, "Opacity", x, y + 184., TEXT_DIM)?;
-        self.draw_slider(editor, layout_now, SliderKind::Opacity, font)?;
+        font.draw(&mut self.ui, "Opacity", x, y + 184., 1., TEXT_DIM)?;
+        self.draw_slider(editor, layout_now, SliderKind::Opacity)?;
         self.draw_inspector_field(editor, layout_now, FieldId::Opacity, font)?;
         if y + 320. > panel.origin.y + panel.size.height {
             return Ok(());
         }
-        // Fill.
-        section_label(&mut self.ui, font, "Fill", x, y + 232., TEXT_DIM)?;
-        if let Some(rect) = layout_now.fill_preview_rect() {
-            let color = editor.single().and_then(|node| node.fill);
-            self.draw_preview_box(rect, color)?;
-        }
-        if let Some(rect) = layout_now.inspector_button_rect(InspectorButton::FillNone) {
-            draw_button(
-                &mut self.ui,
-                font,
-                rect,
-                "None",
-                editor.single().is_some(),
-                false,
-            )?;
-        }
-        self.draw_swatch_grid(editor, layout_now, true, font)?;
+        self.draw_color_section(editor, layout_now, font, x, y, true)?;
         if y + 410. > panel.origin.y + panel.size.height {
             return Ok(());
         }
-        // Stroke.
-        section_label(&mut self.ui, font, "Stroke", x, y + 322., TEXT_DIM)?;
-        if let Some(rect) = layout_now.stroke_preview_rect() {
-            let color = editor
-                .single()
-                .and_then(|node| node.stroke.map(|stroke| stroke.color));
-            self.draw_preview_box(rect, color)?;
-        }
-        font.draw(&mut self.ui, "W", x + 92., y + 346., 1., TEXT_DIM)?;
-        self.draw_inspector_field(editor, layout_now, FieldId::StrokeWidth, font)?;
-        if let Some(rect) = layout_now.inspector_button_rect(InspectorButton::StrokeNone) {
-            draw_button(
-                &mut self.ui,
-                font,
-                rect,
-                "None",
-                editor.single().is_some(),
-                false,
-            )?;
-        }
-        self.draw_swatch_grid(editor, layout_now, false, font)?;
+        self.draw_color_section(editor, layout_now, font, x, y, false)?;
         if y + 456. > panel.origin.y + panel.size.height {
             return Ok(());
         }
-        // Radius.
-        section_label(&mut self.ui, font, "Corner radius", x, y + 412., TEXT_DIM)?;
-        self.draw_slider(editor, layout_now, SliderKind::Radius, font)?;
+        font.draw(&mut self.ui, "Corner radius", x, y + 412., 1., TEXT_DIM)?;
+        self.draw_slider(editor, layout_now, SliderKind::Radius)?;
         self.draw_inspector_field(editor, layout_now, FieldId::Radius, font)?;
         if y + 532. > panel.origin.y + panel.size.height {
             return Ok(());
         }
-        // Text.
-        section_label(&mut self.ui, font, "Text", x, y + 460., TEXT_DIM)?;
+        font.draw(&mut self.ui, "Text", x, y + 460., 1., TEXT_DIM)?;
         font.draw(&mut self.ui, "Size", x, y + 482., 1., TEXT_DIM)?;
         self.draw_inspector_field(editor, layout_now, FieldId::FontSize, font)?;
         let text_align = match editor.single().map(|node| &node.kind) {
@@ -881,7 +788,7 @@ impl Painter {
             return Ok(());
         }
         // Arrange sits below the expanded text field (504..576).
-        section_label(&mut self.ui, font, "Arrange", x, y + 584., TEXT_DIM)?;
+        font.draw(&mut self.ui, "Arrange", x, y + 584., 1., TEXT_DIM)?;
         let single = editor.single().is_some();
         for (button, label, enabled) in [
             (InspectorButton::BringForward, "Fwd", single),
@@ -907,8 +814,7 @@ impl Painter {
         if y + 734. > panel.origin.y + panel.size.height {
             return Ok(());
         }
-        // Align and distribute.
-        section_label(&mut self.ui, font, "Align", x, y + 660., TEXT_DIM)?;
+        font.draw(&mut self.ui, "Align", x, y + 660., 1., TEXT_DIM)?;
         let multi = editor.selection.len() >= 2;
         for (mode, label) in [
             (crate::editor::AlignMode::Left, "L"),
