@@ -196,7 +196,9 @@ pub enum Drag {
     },
     Move {
         start_world: Vec2,
-        starts: Vec<(NodeId, Vec2)>,
+        /// Node indices, not ids: order cannot change during a move
+        /// drag, and id lookups are linear per node per motion event.
+        starts: Vec<(usize, Vec2)>,
     },
     Resize {
         id: NodeId,
@@ -297,6 +299,7 @@ struct Presented {
     slider: bool,
     status: String,
     dirty: bool,
+    snap: bool,
 }
 
 pub struct Editor {
@@ -336,6 +339,7 @@ pub struct Editor {
     next_color: usize,
     presented: Option<Presented>,
     scratch: Vec<usize>,
+    snap_scratch: SnapScratch,
     undo: Vec<Document>,
     redo: Vec<Document>,
     drag_snapshot: Option<Document>,
@@ -397,6 +401,7 @@ impl Editor {
             next_color: 0,
             presented: None,
             scratch: Vec::new(),
+            snap_scratch: SnapScratch::default(),
             undo: Vec::new(),
             redo: Vec::new(),
             drag_snapshot: None,
@@ -541,6 +546,7 @@ impl Editor {
             || presented.slider != self.slider.is_some()
             || presented.status != self.status
             || presented.dirty != self.is_dirty()
+            || presented.snap != self.snap_enabled
     }
 
     pub fn mark_presented(&mut self, size: [f32; 2]) {
@@ -570,6 +576,7 @@ impl Editor {
             slider: false,
             status: String::new(),
             dirty: false,
+            snap: false,
         });
         presented.doc_version = self.doc.version;
         presented.origin_bits = [
@@ -590,6 +597,7 @@ impl Editor {
         presented.field_error = self.field_error;
         presented.layer_scroll = self.layer_scroll;
         presented.slider = self.slider.is_some();
+        presented.snap = self.snap_enabled;
         presented.status.clone_from(&self.status);
         presented.dirty = dirty;
     }
@@ -655,7 +663,10 @@ impl Editor {
         let cap = history_cap(self.doc.nodes.len());
         self.undo.push(snapshot);
         if self.undo.len() > cap {
-            self.undo.remove(0);
+            // The cap shrinks as the document grows; trim all excess,
+            // not one snapshot per push.
+            let excess = self.undo.len() - cap;
+            self.undo.drain(..excess);
         }
         self.redo.clear();
     }
@@ -729,12 +740,28 @@ impl Editor {
         for &index in candidates.iter().rev() {
             let node = &self.doc.nodes[index];
             if node.contains(world, tol) {
-                hit = Some(node.id);
+                hit = Some(index);
                 break;
             }
         }
         self.scratch = candidates;
-        hit
+        let index = hit?;
+        // A click on a group member selects the outermost group so
+        // the group stays reachable after deselection. Clicking
+        // again while the group is selected enters to the member.
+        let mut group = None;
+        let mut parent = self.doc.nodes[index].parent;
+        while let Some(id) = parent {
+            let Some(at) = self.doc.index(id) else { break };
+            if matches!(self.doc.nodes[at].kind, Kind::Group) {
+                group = Some(id);
+            }
+            parent = self.doc.nodes[at].parent;
+        }
+        match group {
+            Some(id) if !self.selection.contains(&id) => Some(id),
+            _ => Some(self.doc.nodes[index].id),
+        }
     }
 
     pub fn handle_points(&self, node: &Node) -> [(Handle8, Vec2); 8] {
@@ -822,20 +849,17 @@ impl Editor {
         covered
     }
 
-    fn move_starts(&self) -> Vec<(NodeId, Vec2)> {
+    fn move_starts(&self) -> Vec<(usize, Vec2)> {
         self.covered_indices()
             .into_iter()
-            .map(|index| {
-                let node = &self.doc.nodes[index];
-                (node.id, node.xform.origin)
-            })
+            .map(|index| (index, self.doc.nodes[index].xform.origin))
             .collect()
     }
 
-    fn apply_move_starts(&mut self, starts: &[(NodeId, Vec2)], delta: Vec2) {
+    fn apply_move_starts(&mut self, starts: &[(usize, Vec2)], delta: Vec2) {
         let mut changed = false;
-        for &(id, origin) in starts {
-            if let Some(node) = self.doc.get_mut(id) {
+        for &(index, origin) in starts {
+            if let Some(node) = self.doc.nodes.get_mut(index) {
                 let next = origin + delta;
                 if node.xform.origin != next {
                     node.xform.origin = next;
@@ -854,8 +878,8 @@ impl Editor {
                 // Restoring goes through absolute origins stored at drag
                 // start. Sizes and rotations never changed under Move.
                 let mut touched = false;
-                for (id, origin) in starts.clone() {
-                    if let Some(node) = self.doc.get_mut(id)
+                for (index, origin) in starts.clone() {
+                    if let Some(node) = self.doc.nodes.get_mut(index)
                         && node.xform.origin != origin
                     {
                         node.xform.origin = origin;
@@ -1148,8 +1172,23 @@ impl Editor {
         if forward {
             ids.reverse();
         }
+        // A run at the sibling boundary stays together: when the
+        // leading root cannot step, roots behind it whose next
+        // sibling is blocked must not swap past it.
+        let mut blocked: Vec<NodeId> = Vec::new();
         for id in ids {
-            self.doc.step_layer(id, forward);
+            let Some(index) = self.doc.index(id) else {
+                continue;
+            };
+            let next_sibling = self
+                .doc
+                .sibling(index, forward)
+                .map(|at| self.doc.nodes[at].id);
+            if next_sibling.is_some_and(|sibling| blocked.contains(&sibling))
+                || !self.doc.step_layer(id, forward)
+            {
+                blocked.push(id);
+            }
         }
     }
 
@@ -1534,6 +1573,9 @@ impl Editor {
 
     fn pen_anchor_at(&self, screen: Vec2) -> Option<(NodeId, usize, Anchor, Xform)> {
         for node in self.doc.nodes.iter().rev() {
+            if !node.visible || node.locked {
+                continue;
+            }
             let Kind::Path { anchors, .. } = &node.kind else {
                 continue;
             };
@@ -1549,6 +1591,9 @@ impl Editor {
 
     fn pen_handle_at(&self, screen: Vec2) -> Option<(NodeId, usize, bool, Anchor, Xform)> {
         for node in self.doc.nodes.iter().rev() {
+            if !node.visible || node.locked {
+                continue;
+            }
             let Kind::Path { anchors, .. } = &node.kind else {
                 continue;
             };
@@ -1851,10 +1896,11 @@ impl Editor {
     }
 
     fn insert_text(&mut self, replacement: &str) {
-        let Some(edit) = self.text_edit.clone() else {
+        // Borrow only the range: cloning TextEdit would clone its
+        // whole pre-edit document snapshot on every keystroke.
+        let Some((lo, hi)) = self.text_edit.as_ref().map(Self::text_range) else {
             return;
         };
-        let (lo, hi) = Self::text_range(&edit);
         let inserted = replacement.len();
         self.edit_text_mut(|content, cursor| {
             content.replace_range(lo..hi, replacement);
@@ -1866,11 +1912,15 @@ impl Editor {
     }
 
     fn delete_text_range(&mut self) -> bool {
-        let Some(edit) = self.text_edit.clone() else {
+        let Some((lo, hi)) = self.text_edit.as_ref().map(Self::text_range) else {
             return false;
         };
-        let (lo, hi) = Self::text_range(&edit);
         if lo == hi {
+            // An empty selection anchor must not survive into the
+            // next deletion, where it would point past the cursor.
+            if let Some(edit) = &mut self.text_edit {
+                edit.anchor = None;
+            }
             return false;
         }
         self.edit_text_mut(|content, cursor| {
@@ -2302,6 +2352,17 @@ impl Editor {
                 }
                 let (start, end) = self.doc.subtree_range(index);
                 for node in &mut self.doc.nodes[start + 1..end] {
+                    if let Kind::Path { anchors, .. } = &mut node.kind {
+                        for anchor in anchors.iter_mut() {
+                            anchor.pos = Vec2::new(anchor.pos.x * ratio.x, anchor.pos.y * ratio.y);
+                            if let Some(handle) = &mut anchor.in_handle {
+                                *handle = Vec2::new(handle.x * ratio.x, handle.y * ratio.y);
+                            }
+                            if let Some(handle) = &mut anchor.out_handle {
+                                *handle = Vec2::new(handle.x * ratio.x, handle.y * ratio.y);
+                            }
+                        }
+                    }
                     // Scale child offsets in the container local frame.
                     let offset = (node.xform.center() - old.center()).rotate(-old.rotation);
                     let scaled = Vec2::new(offset.x * ratio.x, offset.y * ratio.y);
@@ -2546,6 +2607,11 @@ impl Editor {
             return false;
         }
         for field in FieldId::ORDER {
+            // DocName lives in the top bar; its inspector rect alias
+            // would shadow the node name field.
+            if field == FieldId::DocName {
+                continue;
+            }
             if layout_now
                 .inspector_field_rect(field)
                 .is_some_and(|rect| layout::rect_contains(rect, self.pointer))
@@ -2837,12 +2903,14 @@ impl Editor {
                         let cursor = self.text_cursor_at(id, world);
                         let shift = self.shift_held();
                         if let Some(edit) = &mut self.text_edit {
-                            edit.cursor = cursor;
                             if !shift {
                                 edit.anchor = None;
-                            } else {
-                                edit.anchor.get_or_insert(cursor);
+                            } else if edit.anchor.is_none() {
+                                // Extend from where the cursor was,
+                                // not from the click itself.
+                                edit.anchor = Some(edit.cursor);
                             }
+                            edit.cursor = cursor;
                         }
                         return;
                     }
@@ -2966,8 +3034,13 @@ impl Editor {
                 }
                 if layout_now.in_layers(self.pointer) {
                     let step = if value > 0. { 3 } else { -3 };
+                    let max = self
+                        .doc
+                        .nodes
+                        .len()
+                        .saturating_sub(layout_now.layer_visible_rows());
                     let next = self.layer_scroll as i64 + step;
-                    self.layer_scroll = next.max(0) as usize;
+                    self.layer_scroll = (next.max(0) as usize).min(max);
                     return;
                 }
                 if layout_now.in_chrome(self.pointer) {
@@ -3058,17 +3131,24 @@ impl Editor {
         else {
             return;
         };
-        let mut delta = world - *start_world;
-        let mut guides: Vec<(bool, f32)> = Vec::new();
+        let start_world = *start_world;
+        let mut delta = world - start_world;
+        self.snap_guides.clear();
         if self.snap_enabled {
             let tol = (6. / self.camera.zoom.max(0.01)).min(64.);
-            let (adjusted, found) = snap_move(&self.doc, &self.grid, starts, delta, tol);
-            delta = adjusted;
-            guides = found;
+            delta = snap_move(
+                &self.doc,
+                &self.grid,
+                starts,
+                delta,
+                tol,
+                &mut self.snap_scratch,
+                &mut self.snap_guides,
+            );
         }
         let mut changed = false;
-        for (id, origin) in starts.iter() {
-            if let Some(node) = self.doc.get_mut(*id) {
+        for (index, origin) in starts.iter() {
+            if let Some(node) = self.doc.nodes.get_mut(*index) {
                 let next = *origin + delta;
                 if node.xform.origin != next {
                     node.xform.origin = next;
@@ -3079,7 +3159,6 @@ impl Editor {
         if changed {
             self.doc.touch();
         }
-        self.snap_guides = guides;
     }
 
     fn set_modifier(&mut self, key: Key, down: bool) {
@@ -3349,17 +3428,29 @@ pub fn snap_point_to_grid(point: Vec2, step: f32, tol: f32) -> Vec2 {
     Vec2::new(snap_axis(point.x), snap_axis(point.y))
 }
 
+/// Reused snap candidate storage: motion events must not allocate.
+#[derive(Default)]
+struct SnapScratch {
+    candidates: Vec<usize>,
+    lines_x: Vec<f32>,
+    lines_y: Vec<f32>,
+}
+
 fn snap_move(
     doc: &Document,
     grid: &SpatialGrid,
-    starts: &[(NodeId, Vec2)],
+    starts: &[(usize, Vec2)],
     delta: Vec2,
     tol: f32,
-) -> (Vec2, Vec<(bool, f32)>) {
+    scratch: &mut SnapScratch,
+    guides: &mut Vec<(bool, f32)>,
+) -> Vec2 {
     let mut lo: Option<Vec2> = None;
     let mut hi: Option<Vec2> = None;
-    for (id, origin) in starts {
-        let Some(node) = doc.get(*id) else { continue };
+    for (index, origin) in starts {
+        let Some(node) = doc.nodes.get(*index) else {
+            continue;
+        };
         let shift = *origin - node.xform.origin;
         // Node origins in the live document already sit at starts plus
         // the previous motion delta. shift is start minus live, which
@@ -3378,10 +3469,9 @@ fn snap_move(
         });
     }
     let (Some(lo), Some(hi)) = (lo, hi) else {
-        return (delta, Vec::new());
+        return delta;
     };
     let mut adjusted = delta;
-    let mut guides: Vec<(bool, f32)> = Vec::new();
     let edges_x = [
         lo.x + delta.x,
         (lo.x + hi.x) * 0.5 + delta.x,
@@ -3395,29 +3485,32 @@ fn snap_move(
     // Object candidates first. They win over the coarse grid.
     let search_lo = Vec2::new(lo.x + delta.x - tol * 4., lo.y + delta.y - tol * 4.);
     let search_hi = Vec2::new(hi.x + delta.x + tol * 4., hi.y + delta.y + tol * 4.);
-    let mut candidates: Vec<usize> = Vec::new();
     // The grid holds drag start positions. Movers are excluded below,
-    // so their stale entries never contribute a snap line.
-    grid.query_rect(search_lo, search_hi, &mut candidates);
-    let excluded: Vec<NodeId> = starts.iter().map(|(id, _)| *id).collect();
-    let mut object_lines_x: Vec<f32> = Vec::new();
-    let mut object_lines_y: Vec<f32> = Vec::new();
-    for &index in &candidates {
+    // so their stale entries never contribute a snap line. Starts are
+    // ascending indices, so exclusion is a binary search.
+    grid.query_rect(search_lo, search_hi, &mut scratch.candidates);
+    scratch.lines_x.clear();
+    scratch.lines_y.clear();
+    for &index in &scratch.candidates {
+        if starts.binary_search_by_key(&index, |(at, _)| *at).is_ok() {
+            continue;
+        }
         let Some(node) = doc.nodes.get(index) else {
             continue;
         };
-        if excluded.contains(&node.id) {
-            continue;
-        }
         let (nlo, nhi) = node.xform.aabb();
-        object_lines_x.extend([nlo.x, (nlo.x + nhi.x) * 0.5, nhi.x]);
-        object_lines_y.extend([nlo.y, (nlo.y + nhi.y) * 0.5, nhi.y]);
+        scratch
+            .lines_x
+            .extend([nlo.x, (nlo.x + nhi.x) * 0.5, nhi.x]);
+        scratch
+            .lines_y
+            .extend([nlo.y, (nlo.y + nhi.y) * 0.5, nhi.y]);
     }
     for axis in 0..2 {
         let (edges, lines) = if axis == 0 {
-            (edges_x, &object_lines_x)
+            (edges_x, &scratch.lines_x)
         } else {
-            (edges_y, &object_lines_y)
+            (edges_y, &scratch.lines_y)
         };
         let mut best: Option<(f32, f32)> = None;
         for edge in edges {
@@ -3456,7 +3549,7 @@ fn snap_move(
             }
         }
     }
-    (adjusted, guides)
+    adjusted
 }
 
 #[cfg(test)]
@@ -4114,8 +4207,18 @@ mod tests {
         assert!(!editor.doc.get(hero_id).unwrap().visible);
         tap_rect(&mut editor, SIZE2, eye);
         assert!(editor.doc.get(hero_id).unwrap().visible);
+        // Everything fits, so scrolling clamps at zero instead of
+        // pushing the list past its end.
         editor.input(enter([120., 200.]), SIZE2);
         editor.input(axis(PointerAxis::VERTICAL, 30.), SIZE2);
+        assert_eq!(editor.layer_scroll, 0);
+        // A short window hides rows; now the wheel scrolls, still
+        // clamped to the last full page.
+        let short = [SIZE2[0], 300.];
+        editor.input(enter([120., 200.]), short);
+        editor.input(axis(PointerAxis::VERTICAL, 30.), short);
+        let visible = crate::layout::compute(short).layer_visible_rows();
+        assert_eq!(editor.layer_scroll, (total - visible).min(3));
         assert!(editor.layer_scroll > 0);
     }
 
@@ -4468,6 +4571,40 @@ mod tests {
             _ => unreachable!(),
         };
         assert_eq!(content, "\n");
+    }
+
+    #[test]
+    fn step_selection_moves_sibling_runs_together() {
+        let mut doc = Document::empty("t");
+        let mut ids = Vec::new();
+        for name in ["a", "b", "c", "d"] {
+            let id = doc.mint().unwrap();
+            doc.add_top(Node::new(
+                id,
+                name,
+                Kind::Rect,
+                Xform::new(Vec2::new(0., 0.), Vec2::new(10., 10.)),
+            ));
+            ids.push(id);
+        }
+        let mut editor = Editor::new(doc);
+        editor.selection = vec![ids[0], ids[1]];
+        editor.step_selection(true);
+        let names: Vec<&str> = editor.doc.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["c", "a", "b", "d"]);
+        editor.step_selection(false);
+        let names: Vec<&str> = editor.doc.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c", "d"]);
+        // A run against the boundary stays together instead of
+        // swapping its trailing member past the blocked leader.
+        editor.selection = vec![ids[2], ids[3]];
+        editor.step_selection(true);
+        let names: Vec<&str> = editor.doc.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c", "d"]);
+        editor.selection = vec![ids[0], ids[1]];
+        editor.step_selection(false);
+        let names: Vec<&str> = editor.doc.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c", "d"]);
     }
 
     #[test]

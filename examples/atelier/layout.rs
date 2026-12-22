@@ -144,7 +144,18 @@ impl Layout {
             TopButton::ZoomPct => (right - PAD - 164., 56.),
             TopButton::ZoomOut => (right - PAD - 190., 26.),
         };
-        Rect::new(x, y.max(self.topbar.origin.y), w, 26.)
+        // Narrow windows: left controls that would collide with the
+        // zoom cluster hide instead of overlapping it. A zero-width
+        // rect draws nothing and never contains the pointer.
+        let zoom_left = right - PAD - 190.;
+        let hidden = matches!(button, TopButton::Undo | TopButton::Redo | TopButton::Snap)
+            && x + w > zoom_left;
+        Rect::new(
+            x,
+            y.max(self.topbar.origin.y),
+            if hidden { 0. } else { w },
+            26.,
+        )
     }
 
     pub fn layers_rows_rect(&self) -> Option<Rect> {
