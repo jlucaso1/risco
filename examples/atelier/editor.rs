@@ -2056,7 +2056,7 @@ impl Editor {
             .nodes
             .iter()
             .zip(&visible)
-            .filter(|(node, shown)| **shown && !node.locked && !matches!(node.kind, Kind::Group))
+            .filter(|(node, shown)| **shown && !node.locked)
             .map(|(node, _)| node.id)
             .collect();
     }
@@ -5041,6 +5041,56 @@ mod tests {
         assert!(editor.doc.get(group_id).is_none());
         editor.undo();
         assert!(editor.doc.get(group_id).is_some());
+    }
+
+    #[test]
+    fn select_all_includes_group_roots_for_copy_and_delete() {
+        let mut doc = Document::empty("t");
+        let a = doc.mint().unwrap();
+        doc.add_top(Node::new(
+            a,
+            "a",
+            Kind::Rect,
+            Xform::new(Vec2::new(0., 0.), Vec2::new(10., 10.)),
+        ));
+        let b = doc.mint().unwrap();
+        doc.add_top(Node::new(
+            b,
+            "b",
+            Kind::Rect,
+            Xform::new(Vec2::new(20., 0.), Vec2::new(10., 10.)),
+        ));
+        let mut editor = Editor::new(doc);
+        editor.selection = vec![a, b];
+        editor.group_selection();
+        let group_id = editor.selection[0];
+        assert!(matches!(
+            editor.doc.get(group_id).unwrap().kind,
+            Kind::Group
+        ));
+        editor.select_all();
+        assert!(
+            editor.selection.contains(&group_id),
+            "select all must include the group root"
+        );
+        editor.copy_selection();
+        editor.paste();
+        let pasted_groups: Vec<_> = editor
+            .doc
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.kind, Kind::Group))
+            .collect();
+        assert_eq!(pasted_groups.len(), 2, "paste must keep the grouping");
+        let pasted_group = pasted_groups
+            .iter()
+            .find(|node| node.id != group_id)
+            .expect("pasted group");
+        assert_eq!(editor.doc.descendants(pasted_group.id).len(), 2);
+        editor.undo();
+        editor.select_all();
+        editor.delete_selection();
+        assert!(editor.doc.nodes.is_empty(), "delete leaves no empty group");
     }
 
     #[test]
