@@ -8,12 +8,37 @@ use super::plan::BlendMode;
 /// Per-block fixed-point blend inputs for the flat kernel.
 #[derive(Clone, Copy)]
 pub(crate) struct FlatCtx {
-    pub(crate) acc: [i32; 4],
-    pub(crate) step: [i32; 4],
-    pub(crate) alpha_acc: i32,
-    pub(crate) alpha_step: i32,
-    pub(crate) blend: BlendMode,
-    pub(crate) const_alpha_q: i32,
+    pub(crate) acc: [i32; 3],
+    pub(crate) step: [i32; 3],
+    pub(crate) blend: FlatBlend,
+}
+
+/// Flat blend state for one block. The alpha inputs each mode
+/// reads ride in the variant, so a constant mode has no unused
+/// accumulator fields to keep coherent.
+#[derive(Clone, Copy)]
+pub(crate) enum FlatBlend {
+    Opaque,
+    ConstAlpha(i32),
+    General { acc: i32, step: i32 },
+}
+
+impl FlatBlend {
+    pub(crate) fn new(
+        blend: BlendMode,
+        const_alpha_q: i32,
+        alpha_acc: i32,
+        alpha_step: i32,
+    ) -> Self {
+        match blend {
+            BlendMode::Opaque => Self::Opaque,
+            BlendMode::ConstAlpha => Self::ConstAlpha(const_alpha_q),
+            BlendMode::General => Self::General {
+                acc: alpha_acc,
+                step: alpha_step,
+            },
+        }
+    }
 }
 
 /// Per-block f32 inputs for the world kernel. Colors ride in byte
@@ -26,12 +51,31 @@ pub(crate) struct FlatCtx {
 pub(crate) struct WorldCtx {
     pub(crate) acc_iw: f32,
     pub(crate) step_iw: f32,
-    pub(crate) acc_cw: [f32; 4],
-    pub(crate) step_cw: [f32; 4],
+    pub(crate) acc_cw: [f32; 3],
+    pub(crate) step_cw: [f32; 3],
     pub(crate) acc_zw: f64,
     pub(crate) step_zw: f64,
-    pub(crate) blend: BlendMode,
-    pub(crate) const_alpha_q: i32,
+    pub(crate) blend: WorldBlend,
+}
+
+/// World blend state for one block, same split as [`FlatBlend`].
+/// The general variant carries the alpha-over-w accumulator and
+/// step the kernel evaluates per lane.
+#[derive(Clone, Copy)]
+pub(crate) enum WorldBlend {
+    Opaque,
+    ConstAlpha(i32),
+    General { acc_aw: f32, step_aw: f32 },
+}
+
+impl WorldBlend {
+    pub(crate) fn new(blend: BlendMode, const_alpha_q: i32, acc_aw: f32, step_aw: f32) -> Self {
+        match blend {
+            BlendMode::Opaque => Self::Opaque,
+            BlendMode::ConstAlpha => Self::ConstAlpha(const_alpha_q),
+            BlendMode::General => Self::General { acc_aw, step_aw },
+        }
+    }
 }
 
 /// Accumulator start and per-pixel steps for one opaque world
@@ -224,26 +268,22 @@ fn blend_core<
 /// keep the loaded destination. The caller draws any fringe
 /// pixels inside the block first, so the loaded destination
 /// already carries them. `dst` holds exactly `L` pixels and the
-/// caller proves the block lies inside the row. Returns zero:
-/// color lanes no longer fall back (see the blend contract on
-/// `blend_core`).
+/// caller proves the block lies inside the row.
 #[inline(always)]
 fn flat_kernel_impl<const L: usize, const TAIL: bool>(
     dst: &mut [u8],
     ctx: &FlatCtx,
     keep_below: u32,
-) -> u32 {
+) {
     let lanes = Simd::<i32, L>::from_array(core::array::from_fn(|i| i as i32));
     let src = core::array::from_fn(|c| Simd::splat(ctx.acc[c]) + Simd::splat(ctx.step[c]) * lanes);
-    let alpha_q = match ctx.blend {
-        BlendMode::Opaque => Simd::splat(1 << 24),
-        BlendMode::ConstAlpha => Simd::splat(ctx.const_alpha_q),
-        BlendMode::General => Simd::splat(ctx.alpha_acc) + Simd::splat(ctx.alpha_step) * lanes,
-    };
     let (packed, packed_dst) = match ctx.blend {
-        BlendMode::Opaque => blend_core::<L, true, true, false>(dst, src, alpha_q),
-        BlendMode::ConstAlpha => blend_core::<L, true, false, false>(dst, src, alpha_q),
-        BlendMode::General => blend_core::<L, false, false, true>(dst, src, alpha_q),
+        FlatBlend::Opaque => blend_core::<L, true, true, false>(dst, src, Simd::splat(1 << 24)),
+        FlatBlend::ConstAlpha(q) => blend_core::<L, true, false, false>(dst, src, Simd::splat(q)),
+        FlatBlend::General { acc, step } => {
+            let alpha_q = Simd::splat(acc) + Simd::splat(step) * lanes;
+            blend_core::<L, false, false, true>(dst, src, alpha_q)
+        }
     };
     if TAIL {
         let keep: Mask<i32, L> =
@@ -252,14 +292,12 @@ fn flat_kernel_impl<const L: usize, const TAIL: bool>(
     } else {
         store_packed(dst, packed);
     }
-    0
 }
 
 /// Flat affine kernel over one full lane block. `dst` holds exactly
-/// `L` pixels. Returns zero: color lanes no longer fall back (see
-/// the blend contract on `blend_core`).
+/// `L` pixels.
 #[inline(always)]
-pub(crate) fn flat_kernel<const L: usize>(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
+pub(crate) fn flat_kernel<const L: usize>(dst: &mut [u8], ctx: &FlatCtx) {
     flat_kernel_impl::<L, false>(dst, ctx, L as u32)
 }
 
@@ -268,13 +306,9 @@ pub(crate) fn flat_kernel<const L: usize>(dst: &mut [u8], ctx: &FlatCtx) -> u32 
 /// caller draws any fringe pixels inside the block first, so the
 /// loaded destination already carries them. `dst` holds exactly
 /// `L` pixels and the caller proves the block lies inside the
-/// row. Returns zero, as [`flat_kernel`].
+/// row.
 #[inline(always)]
-pub(crate) fn flat_kernel_tail<const L: usize>(
-    dst: &mut [u8],
-    ctx: &FlatCtx,
-    keep_below: u32,
-) -> u32 {
+pub(crate) fn flat_kernel_tail<const L: usize>(dst: &mut [u8], ctx: &FlatCtx, keep_below: u32) {
     flat_kernel_impl::<L, true>(dst, ctx, keep_below)
 }
 
@@ -451,7 +485,7 @@ pub(crate) fn world_kernel<const L: usize, const TAIL: bool, const UNIFORM: bool
     keep_below: u32,
 ) -> u32 {
     debug_assert!(!TAIL || (1..=L as u32).contains(&keep_below));
-    debug_assert!(!UNIFORM || ctx.blend == BlendMode::Opaque);
+    debug_assert!(!UNIFORM || matches!(ctx.blend, WorldBlend::Opaque));
     let lanes = Simd::<f32, L>::from_array(core::array::from_fn(|i| i as f32));
     let iw = Simd::splat(ctx.acc_iw) + Simd::splat(ctx.step_iw) * lanes;
     // Depth candidates are evaluated in f64 lanes and narrowed to
@@ -507,12 +541,15 @@ pub(crate) fn world_kernel<const L: usize, const TAIL: bool, const UNIFORM: bool
         // The rasterizer premultiplies the constant-alpha gradients
         // and carries the alpha lane in 0..1 units over w, so only the
         // general blend evaluates an alpha lane here.
-        let (alpha_q, premultiplied, opaque) = match ctx.blend {
-            BlendMode::Opaque => (Simd::splat(1 << 24), true, true),
-            BlendMode::ConstAlpha => (Simd::splat(ctx.const_alpha_q), true, false),
-            BlendMode::General => {
-                let alpha01 = ((Simd::splat(ctx.acc_cw[3]) + Simd::splat(ctx.step_cw[3]) * lanes)
-                    * inv_iw)
+        match ctx.blend {
+            WorldBlend::Opaque => {
+                blend_core::<L, true, true, false>(dst, src, Simd::splat(1 << 24))
+            }
+            WorldBlend::ConstAlpha(q) => {
+                blend_core::<L, true, false, false>(dst, src, Simd::splat(q))
+            }
+            WorldBlend::General { acc_aw, step_aw } => {
+                let alpha01 = ((Simd::splat(acc_aw) + Simd::splat(step_aw) * lanes) * inv_iw)
                     .simd_max(Simd::splat(0.))
                     .simd_min(Simd::splat(1.));
                 // SAFETY: alpha01 is clamped to [0, 1] above, so the
@@ -520,13 +557,8 @@ pub(crate) fn world_kernel<const L: usize, const TAIL: bool, const UNIFORM: bool
                 let q: Simd<i32, L> = unsafe {
                     (alpha01 * Simd::splat(16_777_216.) + Simd::splat(0.5)).to_int_unchecked()
                 };
-                (q, false, false)
+                blend_core::<L, false, false, true>(dst, src, q)
             }
-        };
-        match (premultiplied, opaque) {
-            (true, true) => blend_core::<L, true, true, false>(dst, src, alpha_q),
-            (true, false) => blend_core::<L, true, false, false>(dst, src, alpha_q),
-            _ => blend_core::<L, false, false, true>(dst, src, alpha_q),
         }
     };
     // Flagged lanes are recomputed by the caller over the
@@ -879,7 +911,7 @@ dispatch! {
     w8: flat_block_w8, w16: flat_block_w16,
     avx2: flat_kernel_avx2, avx512: flat_kernel_avx512,
     forfn: flat_block_for,
-    ret: u32,
+    ret: (),
     params: (dst: &mut [u8], ctx: &FlatCtx),
     args: (dst, ctx),
     body4: flat_block_w4(dst, ctx),
@@ -969,7 +1001,7 @@ pub(crate) fn pick_lanes() -> u8 {
     }
 }
 
-pub(crate) fn flat_block_w4(dst: &mut [u8], ctx: &FlatCtx) -> u32 {
+pub(crate) fn flat_block_w4(dst: &mut [u8], ctx: &FlatCtx) {
     flat_kernel::<4>(dst, ctx)
 }
 
@@ -977,7 +1009,7 @@ dispatch! {
     w8: flat_block_tail_w8, w16: flat_block_tail_w16,
     avx2: flat_kernel_tail_avx2, avx512: flat_kernel_tail_avx512,
     forfn: flat_block_tail_for,
-    ret: u32,
+    ret: (),
     params: (dst: &mut [u8], ctx: &FlatCtx, keep_below: u32),
     args: (dst, ctx, keep_below),
     body4: flat_kernel_tail::<4>(dst, ctx, keep_below),
@@ -1058,12 +1090,11 @@ pub(crate) fn world_tail_opaque<const L: usize, const UNIFORM: bool>(
     let ctx = WorldCtx {
         acc_iw: seg.acc_iw,
         step_iw: seg.step_iw,
-        acc_cw: [seg.acc_cw[0], seg.acc_cw[1], seg.acc_cw[2], 0.],
-        step_cw: [seg.step_cw[0], seg.step_cw[1], seg.step_cw[2], 0.],
+        acc_cw: seg.acc_cw,
+        step_cw: seg.step_cw,
         acc_zw: seg.acc_zw,
         step_zw: seg.step_zw,
-        blend: BlendMode::Opaque,
-        const_alpha_q: 1 << 24,
+        blend: WorldBlend::Opaque,
     };
     world_kernel::<L, true, UNIFORM>(dst, depth, &ctx, uniform_packed, keep_below)
 }
@@ -1125,12 +1156,11 @@ mod tests {
         WorldCtx {
             acc_iw: 1.,
             step_iw: 0.,
-            acc_cw: [128., 64., 32., 255.],
-            step_cw: [0.; 4],
+            acc_cw: [128., 64., 32.],
+            step_cw: [0.; 3],
             acc_zw: 0.5,
             step_zw: 0.,
-            blend: BlendMode::Opaque,
-            const_alpha_q: 1 << 24,
+            blend: WorldBlend::Opaque,
         }
     }
 

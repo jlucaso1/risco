@@ -20,13 +20,13 @@ pub(crate) enum BlendMode {
 }
 
 impl BlendMode {
-    fn classify(alphas: [f32; 3]) -> (Self, f32) {
+    fn classify(alphas: [f32; 3]) -> Self {
         if alphas.iter().all(|a| *a == 1.) {
-            (Self::Opaque, 1.)
+            Self::Opaque
         } else if alphas[0] == alphas[1] && alphas[1] == alphas[2] {
-            (Self::ConstAlpha, alphas[0])
+            Self::ConstAlpha
         } else {
-            (Self::General, 0.)
+            Self::General
         }
     }
 
@@ -69,6 +69,32 @@ pub(crate) enum Build<T> {
     Ineligible,
 }
 
+/// Winding normalization for one triangle. The scalar area sign
+/// picks exactly one of the two orders, so no other permutation
+/// is representable.
+#[derive(Clone, Copy)]
+enum Winding {
+    Forward,
+    Swapped,
+}
+
+impl Winding {
+    fn from_signed(signed: f64) -> Self {
+        if signed < 0. {
+            Self::Swapped
+        } else {
+            Self::Forward
+        }
+    }
+
+    fn reorder<T: Copy>(self, values: [T; 3]) -> [T; 3] {
+        match self {
+            Self::Forward => values,
+            Self::Swapped => [values[0], values[2], values[1]],
+        }
+    }
+}
+
 /// Shared ordered geometry for both plan constructors: winding
 /// normalization, sliver guard, bounds and edge steps. The flat
 /// plan stores its edge steps because the rasterizer asks for
@@ -77,7 +103,7 @@ pub(crate) enum Build<T> {
 struct PlanGeometry {
     xs: [f64; 3],
     ys: [f64; 3],
-    order: [usize; 3],
+    winding: Winding,
     area: f64,
     span_prod: f64,
     x_start: u32,
@@ -93,9 +119,9 @@ fn plan_geometry(xs_in: [f64; 3], ys_in: [f64; 3], width: u32, height: u32) -> B
     if signed == 0. {
         return Build::Skip;
     }
-    let order = if signed < 0. { [0, 2, 1] } else { [0, 1, 2] };
-    let xs = [xs_in[order[0]], xs_in[order[1]], xs_in[order[2]]];
-    let ys = [ys_in[order[0]], ys_in[order[1]], ys_in[order[2]]];
+    let winding = Winding::from_signed(signed);
+    let xs = winding.reorder(xs_in);
+    let ys = winding.reorder(ys_in);
     let area = signed.abs();
     let (min_x, max_x) = (
         xs.iter().copied().fold(f64::INFINITY, f64::min),
@@ -127,7 +153,7 @@ fn plan_geometry(xs_in: [f64; 3], ys_in: [f64; 3], width: u32, height: u32) -> B
     Build::Plan(PlanGeometry {
         xs,
         ys,
-        order,
+        winding,
         area,
         span_prod,
         x_start,
@@ -211,9 +237,9 @@ pub(crate) struct SlimTri {
     y_end: u32,
     step_w_x: [f64; 3],
     inv_step_w_x: [f64; 3],
-    step_q: [i32; 4],
+    step_q: [i32; 3],
     alpha_step_q: i32,
-    step_q_y: [i32; 4],
+    step_q_y: [i32; 3],
     alpha_step_q_y: i32,
     blend: BlendMode,
 }
@@ -275,7 +301,7 @@ impl SlimTri {
         let geom = PlanGeometry {
             xs,
             ys,
-            order: [0, 1, 2],
+            winding: Winding::Forward,
             area,
             span_prod,
             x_start,
@@ -292,7 +318,7 @@ impl SlimTri {
         let PlanGeometry {
             xs,
             ys,
-            order,
+            winding,
             area,
             span_prod,
             x_start,
@@ -303,13 +329,9 @@ impl SlimTri {
             inv_step_w_x,
         } = geom;
         let guard_eps = span_prod * (1. / 1_099_511_627_776.);
-        let colors = [
-            colors_in[order[0]],
-            colors_in[order[1]],
-            colors_in[order[2]],
-        ];
+        let colors = winding.reorder(colors_in);
         let alphas = [colors[0][3], colors[1][3], colors[2][3]];
-        let (blend, const_alpha) = BlendMode::classify(alphas);
+        let blend = BlendMode::classify(alphas);
         if colors[0] == colors[1] && colors[1] == colors[2] {
             // A shared straight color takes the scalar uniform
             // paths, whose integer blend the general kernel does
@@ -325,9 +347,8 @@ impl SlimTri {
             }
         }
         let premultiply = match blend {
-            BlendMode::Opaque => 1.0,
-            BlendMode::ConstAlpha => f64::from(const_alpha),
-            BlendMode::General => 1.0,
+            BlendMode::ConstAlpha => f64::from(colors[0][3]),
+            _ => 1.0,
         };
         let step_src_x = src_steps(step_w_x, area, colors);
         let step_w_y = [xs[2] - xs[1], xs[0] - xs[2], xs[1] - xs[0]];
@@ -346,8 +367,8 @@ impl SlimTri {
             return Build::Ineligible;
         }
         let step_bound = 255 * 65_536;
-        let mut step_q = [0i32; 4];
-        let mut step_q_y = [0i32; 4];
+        let mut step_q = [0i32; 3];
+        let mut step_q_y = [0i32; 3];
         for channel in 0..3 {
             let Some(q) = bounded_step_q(
                 step_src_x[channel] * premultiply * 255. * 65_536.,
@@ -445,7 +466,7 @@ impl SlimTri {
         self.inv_step_w_x
     }
 
-    pub(crate) fn step_q(&self) -> [i32; 4] {
+    pub(crate) fn step_q(&self) -> [i32; 3] {
         self.step_q
     }
 
@@ -453,7 +474,7 @@ impl SlimTri {
         self.alpha_step_q
     }
 
-    pub(crate) fn step_q_y(&self) -> [i32; 4] {
+    pub(crate) fn step_q_y(&self) -> [i32; 3] {
         self.step_q_y
     }
 
@@ -507,31 +528,15 @@ fn byte_color(value: f32) -> Option<u8> {
     ((f32::from(byte) / 255.).to_bits() == value.to_bits()).then_some(byte)
 }
 
-/// Reorder a raw world triangle's vertices by `order`. The plan
+/// Reorder a raw world triangle's vertices by `winding`. The plan
 /// constructor and the scalar normalization build the same
 /// winding-ordered form.
-fn reorder_world(raw: &WorldTriRaw, order: [usize; 3]) -> WorldTriRaw {
+fn reorder_world(raw: &WorldTriRaw, winding: Winding) -> WorldTriRaw {
     WorldTriRaw {
-        screen: [
-            raw.screen[order[0]],
-            raw.screen[order[1]],
-            raw.screen[order[2]],
-        ],
-        inv_w: [
-            raw.inv_w[order[0]],
-            raw.inv_w[order[1]],
-            raw.inv_w[order[2]],
-        ],
-        colors: [
-            raw.colors[order[0]],
-            raw.colors[order[1]],
-            raw.colors[order[2]],
-        ],
-        depth: [
-            raw.depth[order[0]],
-            raw.depth[order[1]],
-            raw.depth[order[2]],
-        ],
+        screen: winding.reorder(raw.screen),
+        inv_w: winding.reorder(raw.inv_w),
+        colors: winding.reorder(raw.colors),
+        depth: winding.reorder(raw.depth),
     }
 }
 
@@ -593,7 +598,7 @@ impl SlimWorldTri {
         let PlanGeometry {
             xs,
             ys,
-            order,
+            winding,
             area,
             span_prod,
             x_start,
@@ -604,7 +609,7 @@ impl SlimWorldTri {
             ..
         } = geom;
         let guard_eps = span_prod * (1. / 1_099_511_627_776.);
-        let raw = reorder_world(raw_in, order);
+        let raw = reorder_world(raw_in, winding);
         // Perspective interpolation is a convex combination with
         // positive weights inside the triangle, so a depth range
         // fully outside [0, 1] at the vertices covers nothing.
@@ -661,13 +666,13 @@ impl SlimWorldTri {
             return Build::Ineligible;
         }
         let alphas = [raw.colors[0][3], raw.colors[1][3], raw.colors[2][3]];
-        let (blend, const_alpha) = BlendMode::classify(alphas);
+        let blend = BlendMode::classify(alphas);
         // Per-row steps, computed once here with the
         // rasterizer's own expressions and operand order and
         // premultiply scaling, so stepping an anchor down from
         // a direct evaluation matches the direct values.
         let premultiply_raster = if blend == BlendMode::ConstAlpha {
-            blend.const_alpha_q(const_alpha) as f64 / 16_777_216.
+            blend.const_alpha_q(raw.colors[0][3]) as f64 / 16_777_216.
         } else {
             1.
         };
@@ -910,8 +915,7 @@ pub(crate) fn eval_world_pixel(
 pub(crate) fn normalize_world(raw: &WorldTriRaw) -> (WorldTriRaw, [bool; 3], f64) {
     let (p, q, r) = (raw.screen[0], raw.screen[1], raw.screen[2]);
     let signed = edge_xy(p[0], p[1], q[0], q[1], r[0], r[1]);
-    let order = if signed < 0. { [0, 2, 1] } else { [0, 1, 2] };
-    let raw = reorder_world(raw, order);
+    let raw = reorder_world(raw, Winding::from_signed(signed));
     let xs = [raw.screen[0][0], raw.screen[1][0], raw.screen[2][0]];
     let ys = [raw.screen[0][1], raw.screen[1][1], raw.screen[2][1]];
     let top_left = [
@@ -998,7 +1002,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<SlimWorldTri>(), 184);
         assert_eq!(core::mem::size_of::<Option<crate::soft::WorldEntry>>(), 184);
         assert_eq!(core::mem::size_of::<crate::soft::WorldTriRaw>(), 144);
-        assert_eq!(core::mem::size_of::<SlimTri>(), 216);
-        assert_eq!(core::mem::size_of::<Option<crate::soft::FlatEntry>>(), 216);
+        assert_eq!(core::mem::size_of::<SlimTri>(), 208);
+        assert_eq!(core::mem::size_of::<Option<crate::soft::FlatEntry>>(), 208);
     }
 }

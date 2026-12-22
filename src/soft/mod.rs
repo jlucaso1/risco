@@ -58,9 +58,9 @@ mod textured;
 pub(crate) use pool::WorkerPool;
 
 pub(crate) use kernel::{
-    FlatCtx, WorldCtx, WorldSegment, backdrop_verdict_for, flat_block_for, flat_block_tail_for,
-    flat_row_opaque_for, flat_tail_opaque_for, pick_lanes, world_block_for, world_block_tail_for,
-    world_segment_for, world_tail_opaque_for,
+    FlatBlend, FlatCtx, WorldBlend, WorldCtx, WorldSegment, backdrop_verdict_for, flat_block_for,
+    flat_block_tail_for, flat_row_opaque_for, flat_tail_opaque_for, pick_lanes, world_block_for,
+    world_block_tail_for, world_segment_for, world_tail_opaque_for,
 };
 pub(crate) use plan::{
     BlendMode, Build, SlimTri, SlimWorldTri, WorldTriRaw, eval_world_pixel, normalize_world,
@@ -78,24 +78,13 @@ pub(crate) use textured::{SoftTexture, resolve_texture};
 
 /// A stamp for cached world plans. Holds the exact f32 bits of the
 /// projection inputs so a changed camera or view rebuilds. Fixed
-/// size, so stamping a draw allocates nothing: tag word, then the
-/// camera pair or the 16 view column words.
+/// size, so stamping a draw allocates nothing: the camera pair or
+/// the 16 view column words, tagged by the variant itself.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ProjStamp {
-    bits: [u32; 17],
-    len: u8,
-}
-
-impl ProjStamp {
-    fn new(tag: u32, values: &[u32]) -> Self {
-        let mut bits = [0u32; 17];
-        bits[0] = tag;
-        bits[1..1 + values.len()].copy_from_slice(values);
-        Self {
-            bits,
-            len: (values.len() + 1) as u8,
-        }
-    }
+pub(crate) enum ProjStamp {
+    Camera([u32; 2]),
+    #[cfg(feature = "mesh3d")]
+    View([u32; 16]),
 }
 
 /// One flat stream entry. `Scalar` keeps the original vertices so
@@ -130,13 +119,19 @@ pub(crate) enum CacheKind {
         stamp: ProjStamp,
         plans: Vec<Option<WorldEntry>>,
         /// Row-band index over `plans`, built once beside the
-        /// stream under `std`: band offsets and the entry indices
-        /// in each band, in batch order. Empty when banding was
+        /// stream under `std`. `None` when banding was
         /// unavailable, and strip runners fall back to scanning
         /// every entry per chunk then.
-        bands: Vec<u32>,
-        band_entries: Vec<u32>,
+        bands: Option<RowBands>,
     },
+}
+
+/// Row-band index over one entry stream: band offsets (one entry
+/// per band plus a final total) and the entry references in each
+/// band, in batch order.
+pub(crate) struct RowBands {
+    pub(crate) offsets: Vec<u32>,
+    pub(crate) entries: Vec<u32>,
 }
 
 /// Reusable strip-job plan storage for dynamic batches. The
@@ -207,10 +202,9 @@ pub(crate) enum Projection {
 impl Projection {
     pub(crate) fn stamp(&self) -> ProjStamp {
         match self {
-            Self::Camera(camera) => ProjStamp::new(
-                0,
-                &[camera.distance.to_bits(), camera.pitch_degrees.to_bits()],
-            ),
+            Self::Camera(camera) => {
+                ProjStamp::Camera([camera.distance.to_bits(), camera.pitch_degrees.to_bits()])
+            }
             #[cfg(feature = "mesh3d")]
             Self::View(view) => {
                 let mut values = [0u32; 16];
@@ -219,7 +213,7 @@ impl Projection {
                         values[i * 4 + j] = value.to_bits();
                     }
                 }
-                ProjStamp::new(1, &values)
+                ProjStamp::View(values)
             }
         }
     }
@@ -287,4 +281,15 @@ pub(crate) fn project_with_matrix(
 /// the widened value bit for bit.
 pub(crate) fn color01(color: Color) -> [f32; 4] {
     core::array::from_fn(|i| f32::from(color[i]) / 255.)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn proj_stamp_keeps_the_tagged_layout_size() {
+        #[cfg(feature = "mesh3d")]
+        assert_eq!(core::mem::size_of::<super::ProjStamp>(), 68);
+        #[cfg(not(feature = "mesh3d"))]
+        assert_eq!(core::mem::size_of::<super::ProjStamp>(), 8);
+    }
 }
