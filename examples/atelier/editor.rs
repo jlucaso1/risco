@@ -611,6 +611,32 @@ pub(crate) fn write_atomic(path: &std::path::Path, contents: &str) -> std::io::R
     result
 }
 
+/// Bounds enclosing every anchor and handle point.
+fn anchors_bounds(anchors: &[Anchor]) -> Option<(Vec2, Vec2)> {
+    let first = anchors.first()?;
+    let (mut lo, mut hi) = (first.pos, first.pos);
+    for anchor in anchors {
+        for point in [
+            anchor.pos,
+            anchor.in_handle.unwrap_or(anchor.pos),
+            anchor.out_handle.unwrap_or(anchor.pos),
+        ] {
+            lo = Vec2::new(lo.x.min(point.x), lo.y.min(point.y));
+            hi = Vec2::new(hi.x.max(point.x), hi.y.max(point.y));
+        }
+    }
+    Some((lo, hi))
+}
+
+/// Apply one point mapping to every anchor and handle.
+fn map_anchors(anchors: &mut [Anchor], map: impl Fn(Vec2) -> Vec2) {
+    for anchor in anchors {
+        anchor.pos = map(anchor.pos);
+        anchor.in_handle = anchor.in_handle.map(&map);
+        anchor.out_handle = anchor.out_handle.map(&map);
+    }
+}
+
 /// Scale a descendant path's anchors by a container resize. Anchor
 /// coordinates live in the child's own frame, so the container-axis
 /// ratios apply between rotations by the child's relative angle;
@@ -628,20 +654,11 @@ fn scale_descendant_anchors(
     // then back into the child's frame with its new rotation:
     // scaled_child may have turned the child, and converting
     // back with the old angle would rotate the curve twice.
-    let map = |point: Vec2| {
+    map_anchors(anchors, |point| {
         let offset = (point - old_size * 0.5).rotate(old_relative);
         let scaled = Vec2::new(offset.x * ratio.x, offset.y * ratio.y);
         new_size * 0.5 + scaled.rotate(-new_relative)
-    };
-    for anchor in anchors.iter_mut() {
-        anchor.pos = map(anchor.pos);
-        if let Some(handle) = &mut anchor.in_handle {
-            *handle = map(*handle);
-        }
-        if let Some(handle) = &mut anchor.out_handle {
-            *handle = map(*handle);
-        }
-    }
+    });
 }
 
 fn history_cap(nodes: usize) -> usize {
@@ -1426,39 +1443,26 @@ impl Editor {
         // Clamp before anchoring: at the size limit the unclamped
         // width would move the opposite edge.
         let size = clamp_size(size);
-        let anchor_old = Vec2::new(
-            if handle.west() {
-                start.size.x * 0.5
-            } else if handle.east() {
-                -start.size.x * 0.5
-            } else {
-                0.
-            },
-            if handle.north() {
-                start.size.y * 0.5
-            } else if handle.south() {
-                -start.size.y * 0.5
-            } else {
-                0.
-            },
-        );
-        let anchor_world = start.center() + anchor_old.rotate(start.rotation);
-        let anchor_new = Vec2::new(
-            if handle.west() {
-                size.x * 0.5
-            } else if handle.east() {
-                -size.x * 0.5
-            } else {
-                0.
-            },
-            if handle.north() {
-                size.y * 0.5
-            } else if handle.south() {
-                -size.y * 0.5
-            } else {
-                0.
-            },
-        );
+        let anchor = |size: Vec2| {
+            Vec2::new(
+                if handle.west() {
+                    size.x * 0.5
+                } else if handle.east() {
+                    -size.x * 0.5
+                } else {
+                    0.
+                },
+                if handle.north() {
+                    size.y * 0.5
+                } else if handle.south() {
+                    -size.y * 0.5
+                } else {
+                    0.
+                },
+            )
+        };
+        let anchor_world = start.center() + anchor(start.size).rotate(start.rotation);
+        let anchor_new = anchor(size);
         let center = anchor_world - anchor_new.rotate(start.rotation);
         Xform {
             origin: clamp_origin(center - size * 0.5),
@@ -2077,24 +2081,10 @@ impl Editor {
             let Kind::Path { anchors, .. } = &node.kind else {
                 return;
             };
-            let Some(first) = anchors.first() else {
+            let Some(bounds) = anchors_bounds(anchors) else {
                 return;
             };
-            let mut lo = first.pos;
-            let mut hi = first.pos;
-            for anchor in anchors {
-                for point in [
-                    anchor.pos,
-                    anchor.in_handle.unwrap_or(anchor.pos),
-                    anchor.out_handle.unwrap_or(anchor.pos),
-                ] {
-                    lo.x = lo.x.min(point.x);
-                    lo.y = lo.y.min(point.y);
-                    hi.x = hi.x.max(point.x);
-                    hi.y = hi.y.max(point.y);
-                }
-            }
-            (lo, hi)
+            bounds
         };
         let old = node.xform;
         let new_size = clamp_size(Vec2::new(hi.x - lo.x, hi.y - lo.y));
@@ -2103,15 +2093,7 @@ impl Editor {
         }
         let center = old.center() + (lo + new_size * 0.5 - old.size * 0.5).rotate(old.rotation);
         if let Kind::Path { anchors, .. } = &mut node.kind {
-            for anchor in anchors.iter_mut() {
-                anchor.pos = anchor.pos - lo;
-                if let Some(handle) = &mut anchor.in_handle {
-                    *handle = *handle - lo;
-                }
-                if let Some(handle) = &mut anchor.out_handle {
-                    *handle = *handle - lo;
-                }
-            }
+            map_anchors(anchors, |point| point - lo);
         }
         node.xform = Xform {
             origin: center - new_size * 0.5,
@@ -2237,31 +2219,13 @@ impl Editor {
         if pen.anchors.len() < need {
             return;
         }
-        let mut lo = pen.anchors[0].pos;
-        let mut hi = lo;
-        for anchor in &pen.anchors {
-            for point in [
-                anchor.pos,
-                anchor.in_handle.unwrap_or(anchor.pos),
-                anchor.out_handle.unwrap_or(anchor.pos),
-            ] {
-                lo.x = lo.x.min(point.x);
-                lo.y = lo.y.min(point.y);
-                hi.x = hi.x.max(point.x);
-                hi.y = hi.y.max(point.y);
-            }
-        }
+        let Some((lo, hi)) = anchors_bounds(&pen.anchors) else {
+            return;
+        };
         let Some(id) = self.doc.mint() else { return };
         self.push_undo_before();
-        let local: Vec<Anchor> = pen
-            .anchors
-            .iter()
-            .map(|anchor| Anchor {
-                pos: anchor.pos - lo,
-                in_handle: anchor.in_handle.map(|point| point - lo),
-                out_handle: anchor.out_handle.map(|point| point - lo),
-            })
-            .collect();
+        let mut local = pen.anchors.clone();
+        map_anchors(&mut local, |point| point - lo);
         let mut node = Node::new(
             id,
             "Path",
@@ -3070,15 +3034,9 @@ impl Editor {
             FieldId::W | FieldId::H => {
                 let ratio = Vec2::new(new.size.x / old.size.x, new.size.y / old.size.y);
                 if let Kind::Path { anchors, .. } = &mut self.doc.nodes[index].kind {
-                    for anchor in anchors.iter_mut() {
-                        anchor.pos = Vec2::new(anchor.pos.x * ratio.x, anchor.pos.y * ratio.y);
-                        if let Some(handle) = &mut anchor.in_handle {
-                            *handle = Vec2::new(handle.x * ratio.x, handle.y * ratio.y);
-                        }
-                        if let Some(handle) = &mut anchor.out_handle {
-                            *handle = Vec2::new(handle.x * ratio.x, handle.y * ratio.y);
-                        }
-                    }
+                    map_anchors(anchors, |point| {
+                        Vec2::new(point.x * ratio.x, point.y * ratio.y)
+                    });
                 }
                 let (start, end) = self.doc.subtree_range(index);
                 for node in &mut self.doc.nodes[start + 1..end] {
@@ -3593,16 +3551,9 @@ impl Editor {
                                     next.size.x / node.xform.size.x,
                                     next.size.y / node.xform.size.y,
                                 );
-                                for anchor in anchors.iter_mut() {
-                                    anchor.pos =
-                                        Vec2::new(anchor.pos.x * ratio.x, anchor.pos.y * ratio.y);
-                                    if let Some(handle) = &mut anchor.in_handle {
-                                        *handle = Vec2::new(handle.x * ratio.x, handle.y * ratio.y);
-                                    }
-                                    if let Some(handle) = &mut anchor.out_handle {
-                                        *handle = Vec2::new(handle.x * ratio.x, handle.y * ratio.y);
-                                    }
-                                }
+                                map_anchors(anchors, |point| {
+                                    Vec2::new(point.x * ratio.x, point.y * ratio.y)
+                                });
                             }
                             node.xform = next;
                             self.doc.touch();
