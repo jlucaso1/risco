@@ -285,6 +285,9 @@ impl Node {
                 nx * nx + ny * ny <= 1.
             }
             Kind::Line | Kind::Path { .. } => {
+                // The painted stroke extends half its width past the
+                // centerline; hit testing must cover it too.
+                let hit_tol = hit_tol + self.stroke.map_or(0., |stroke| stroke.width * 0.5);
                 let points = self.outline_points(24);
                 let closed = matches!(&self.kind, Kind::Path { closed: true, .. });
                 points
@@ -578,8 +581,36 @@ impl Document {
     }
 
     pub fn remove_many(&mut self, ids: &[NodeId]) {
-        for &id in ids {
-            self.remove(id);
+        if ids.is_empty() {
+            return;
+        }
+        // One pass: draining each subtree shifts the tail every
+        // time, which is quadratic when deleting a large selection.
+        let mut sorted: Vec<NodeId> = ids.to_vec();
+        sorted.sort_unstable();
+        let mut stack: Vec<NodeId> = Vec::new();
+        let mut covered_depth: Option<usize> = None;
+        let mut removed = false;
+        self.nodes.retain(|node| {
+            while stack.last().copied() != node.parent {
+                if stack.pop().is_none() {
+                    break;
+                }
+            }
+            let depth = stack.len();
+            if covered_depth.is_some_and(|root| depth <= root) {
+                covered_depth = None;
+            }
+            if covered_depth.is_none() && sorted.binary_search(&node.id).is_ok() {
+                covered_depth = Some(depth);
+            }
+            stack.push(node.id);
+            let keep = covered_depth.is_none();
+            removed |= !keep;
+            keep
+        });
+        if removed {
+            self.touch();
         }
     }
 
