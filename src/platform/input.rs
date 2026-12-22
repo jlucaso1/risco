@@ -1,19 +1,14 @@
-//! Pointer and keyboard events plus the bounded queue between the platform
-//! dispatcher and callers. This module is compiled only with the `input`
-//! feature, so the default build keeps the Space and Escape handling that
-//! predates it.
+//! Pointer and keyboard events plus the bounded queue between the
+//! platform dispatcher and callers, compiled only with `input`.
 //!
-//! The queue has a fixed capacity. Pointer motion replaces a motion event
-//! at the tail. When the queue is full, motion and scroll events drop
-//! first. A key or button event evicts the oldest motion or scroll event.
-//! If nothing can be evicted, the queue is cleared and a single
-//! [`InputEvent::Reset`] takes its place instead of dropping the incoming
-//! event. The same reset is queued when the set of held keys or buttons
-//! overflows. A consumer that receives `Reset` must clear every piece of
-//! state it derives from input, such as an active drag, held modifiers and
-//! pressed buttons. That keeps a drag or a stuck key impossible even when
-//! the queue or the held set cannot admit a release or a leave event.
-//! Drops and resets are counted together by [`InputQueue::dropped`].
+//! Motion replaces a motion event at the tail. When the fixed queue
+//! is full, motion and scroll drop first; a key or button evicts the
+//! oldest motion or scroll, or clears the queue to a single
+//! [`InputEvent::Reset`] when nothing can be evicted. Held-set
+//! overflow queues the same reset. On `Reset` a consumer must clear
+//! all input-derived state (drag, modifiers, buttons), so a stuck
+//! key or drag stays impossible. Drops and resets count together in
+//! [`InputQueue::dropped`].
 
 /// Fixed number of events the input queue can hold.
 pub const INPUT_QUEUE_CAPACITY: usize = 64;
@@ -364,40 +359,31 @@ impl InputQueue {
         event
     }
 
-    /// Copy up to `out.len()` events in arrival order and remove them.
-    /// Events beyond the capacity of `out` stay queued.
     /// Multiply queued pointer positions and scroll deltas by a
-    /// per-axis factor. A buffer-scale change converts later
-    /// events at the new scale; without this, events queued at
-    /// the old scale would be read as new-scale buffer pixels
-    /// and land at the wrong logical point.
+    /// per-axis factor, so events queued at the old buffer scale
+    /// still mean the same logical point at the new scale.
     #[cfg(any(not(windows), test))]
-    pub fn rescale_positions(&mut self, factor: [f32; 2]) {
+    pub(crate) fn rescale_positions(&mut self, factor: [f32; 2]) {
         for index in 0..self.len {
-            let event = match self.at(index) {
-                Some(InputEvent::PointerEnter { position }) => Some(InputEvent::PointerEnter {
-                    position: [position[0] * factor[0], position[1] * factor[1]],
-                }),
-                Some(InputEvent::PointerMotion { position }) => Some(InputEvent::PointerMotion {
-                    position: [position[0] * factor[0], position[1] * factor[1]],
-                }),
-                Some(InputEvent::PointerAxis { axis, value }) => Some(InputEvent::PointerAxis {
-                    axis,
-                    value: value
-                        * if axis == PointerAxis::HORIZONTAL {
-                            factor[0]
-                        } else {
-                            factor[1]
-                        },
-                }),
-                _ => None,
-            };
-            if let Some(event) = event {
-                self.put_at(index, Some(event));
+            let slot = &mut self.slots[(self.head + index) % INPUT_QUEUE_CAPACITY];
+            match slot {
+                Some(
+                    InputEvent::PointerEnter { position } | InputEvent::PointerMotion { position },
+                ) => *position = [position[0] * factor[0], position[1] * factor[1]],
+                Some(InputEvent::PointerAxis { axis, value }) => {
+                    *value *= if *axis == PointerAxis::HORIZONTAL {
+                        factor[0]
+                    } else {
+                        factor[1]
+                    };
+                }
+                _ => {}
             }
         }
     }
 
+    /// Copy up to `out.len()` events in arrival order and remove
+    /// them. Events beyond the capacity of `out` stay queued.
     pub fn drain_into(&mut self, out: &mut [InputEvent]) -> usize {
         let count = out.len().min(self.len);
         for slot in out.iter_mut().take(count) {
@@ -476,11 +462,9 @@ enum EscapePolicy {
 }
 
 /// Held-key, held-button, focus and queue transitions shared by the
-/// platform dispatchers, plus the per-window Escape policy both
-/// dispatchers consult on a fresh press. Platform code owns protocol
-/// decoding and focus snapshots. Accepted events mark the tracker
-/// dirty. Callers fold that into their window state once per pump
-/// through [`InputTracker::take_dirty`].
+/// dispatchers, plus the per-window Escape policy. Platform code owns
+/// protocol decoding and focus snapshots; accepted events mark the
+/// tracker dirty for [`InputTracker::take_dirty`] once per pump.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct InputTracker {
     queue: InputQueue,
@@ -510,13 +494,10 @@ impl InputTracker {
         self.queue.dropped()
     }
 
-    /// Whether a fresh Escape press closes this window. Only a
-    /// fresh press consults the policy: repeats, releases, held
-    /// keys reported at focus time and every other close source
-    /// ignore it, and changing it never cancels a close that was
-    /// already received. Each window owns its tracker, so nested
-    /// or successive windows cannot leak the policy into each
-    /// other.
+    /// Whether a fresh Escape press closes this window. Only a fresh
+    /// press consults the policy; repeats, releases, held keys and
+    /// other close sources ignore it, and changing it never cancels a
+    /// close already received. The policy is per window.
     pub(crate) fn close_on_escape(&self) -> bool {
         matches!(self.escape_policy, EscapePolicy::Close)
     }

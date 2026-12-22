@@ -25,16 +25,23 @@ impl std::fmt::Display for ParseError {
     }
 }
 
-fn escape(text: &str, out: &mut String) {
+fn escape_with(text: &str, out: &mut String, repl: fn(char) -> Option<&'static str>) {
     for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            _ => out.push(ch),
+        match repl(ch) {
+            Some(text) => out.push_str(text),
+            None => out.push(ch),
         }
     }
+}
+
+fn escape(text: &str, out: &mut String) {
+    escape_with(text, out, |ch| match ch {
+        '\\' => Some("\\\\"),
+        '\n' => Some("\\n"),
+        '\r' => Some("\\r"),
+        '\t' => Some("\\t"),
+        _ => None,
+    });
 }
 
 fn unescape(text: &str) -> Option<String> {
@@ -254,9 +261,6 @@ pub fn parse(text: &str) -> Result<Document, ParseError> {
         if nodes.len() >= MAX_NODES {
             return Err(err(line_no, "too many nodes"));
         }
-        // Fixed fields come first; the name is the rest of the line.
-        // Text content sits inside the kind field, so text nodes split
-        // differently: find the geometry tail from the right.
         let node = parse_node(rest, line_no, &mut lines)?;
         if seen.contains_key(&node.id) {
             return Err(err(line_no, "duplicate node id"));
@@ -323,11 +327,8 @@ fn parse_node(rest: &str, line_no: usize, lines: &mut Lines<'_>) -> Result<Node,
     let kind_tag = fields.next().ok_or(err("missing kind"))?;
     let tail = fields.next().ok_or(err("missing node fields"))?;
 
-    // The tail ends with: x y w h rotation fill stroke opacity radius
-    // visible locked name... For text, content precedes the geometry.
-    // Split off the last nine whitespace fields plus the name by
-    // scanning from the right past the name is impossible (names hold
-    // spaces), so geometry is located by kind arity instead.
+    // Geometry is located by kind arity: names hold spaces, so the
+    // tail cannot be split from the right.
     let (kind, geo) = match kind_tag {
         "rect" => (Kind::Rect, tail),
         "ellipse" => (Kind::Ellipse, tail),
@@ -336,7 +337,7 @@ fn parse_node(rest: &str, line_no: usize, lines: &mut Lines<'_>) -> Result<Node,
         "frame" => (Kind::Frame, tail),
         "group" => (Kind::Group, tail),
         "polygon" => {
-            let (sides, geo) = split_once(tail).ok_or(err("missing polygon sides"))?;
+            let (sides, geo) = tail.split_once(' ').ok_or(err("missing polygon sides"))?;
             let sides: u8 = sides.parse().map_err(|_| err("bad polygon sides"))?;
             (
                 Kind::Polygon {
@@ -346,8 +347,8 @@ fn parse_node(rest: &str, line_no: usize, lines: &mut Lines<'_>) -> Result<Node,
             )
         }
         "star" => {
-            let (points, geo) = split_once(tail).ok_or(err("missing star points"))?;
-            let (inner, geo) = split_once(geo).ok_or(err("missing star ratio"))?;
+            let (points, geo) = tail.split_once(' ').ok_or(err("missing star points"))?;
+            let (inner, geo) = geo.split_once(' ').ok_or(err("missing star ratio"))?;
             let points: u8 = points.parse().map_err(|_| err("bad star points"))?;
             let inner_ratio = finite(inner).ok_or(err("bad star ratio"))?;
             (
@@ -359,8 +360,10 @@ fn parse_node(rest: &str, line_no: usize, lines: &mut Lines<'_>) -> Result<Node,
             )
         }
         "path" => {
-            let (closed, geo) = split_once(tail).ok_or(err("missing path closed flag"))?;
-            let (count, geo) = split_once(geo).ok_or(err("missing anchor count"))?;
+            let (closed, geo) = tail
+                .split_once(' ')
+                .ok_or(err("missing path closed flag"))?;
+            let (count, geo) = geo.split_once(' ').ok_or(err("missing anchor count"))?;
             let count: usize = count.parse().map_err(|_| err("bad anchor count"))?;
             if count > MAX_ANCHORS {
                 return Err(err("too many anchors"));
@@ -423,42 +426,18 @@ fn parse_node(rest: &str, line_no: usize, lines: &mut Lines<'_>) -> Result<Node,
         _ => return Err(err("unknown kind")),
     };
 
-    let (xform, fill, stroke, opacity, radius, visible, locked, name) =
-        parse_geometry(geo, line_no)?;
-    let mut node = Node::new(id, name, kind, xform);
-    node.parent = parent;
-    node.fill = fill;
-    node.stroke = stroke;
-    node.opacity = opacity;
-    node.corner_radius = radius;
-    node.visible = visible;
-    node.locked = locked;
-    Ok(node)
-}
-
-fn split_once(text: &str) -> Option<(&str, &str)> {
-    text.split_once(' ')
+    parse_geometry(id, parent, kind, geo, line_no)
 }
 
 /// Geometry tail: x y w h rotation fill stroke opacity radius visible
 /// locked, then the escaped name as the rest of the line.
-#[allow(clippy::type_complexity)]
 fn parse_geometry(
+    id: NodeId,
+    parent: Option<NodeId>,
+    kind: Kind,
     geo: &str,
     line_no: usize,
-) -> Result<
-    (
-        Xform,
-        Option<Color>,
-        Option<Stroke>,
-        u8,
-        f32,
-        bool,
-        bool,
-        String,
-    ),
-    ParseError,
-> {
+) -> Result<Node, ParseError> {
     let err = |message: &'static str| ParseError {
         line: line_no,
         message,
@@ -502,16 +481,15 @@ fn parse_geometry(
     }
     let mut xform = Xform::new(Vec2::new(x, y), Vec2::new(w, h));
     xform.rotation = rotation;
-    Ok((
-        xform,
-        fill,
-        stroke,
-        opacity,
-        radius.max(0.),
-        visible,
-        locked,
-        name,
-    ))
+    let mut node = Node::new(id, name, kind, xform);
+    node.parent = parent;
+    node.fill = fill;
+    node.stroke = stroke;
+    node.opacity = opacity;
+    node.corner_radius = radius.max(0.);
+    node.visible = visible;
+    node.locked = locked;
+    Ok(node)
 }
 
 fn parse_text_node(
@@ -525,16 +503,16 @@ fn parse_text_node(
         message,
     };
     // tail: <size> <align> <content-length> <content> <geometry...>
-    let (size, rest) = split_once(tail).ok_or(err("missing text size"))?;
+    let (size, rest) = tail.split_once(' ').ok_or(err("missing text size"))?;
     let size = finite(size).ok_or(err("bad text size"))?.clamp(0.5, 32.);
-    let (align, rest) = split_once(rest).ok_or(err("missing text align"))?;
+    let (align, rest) = rest.split_once(' ').ok_or(err("missing text align"))?;
     let align = match align {
         "l" => Align::Left,
         "c" => Align::Center,
         "r" => Align::Right,
         _ => return Err(err("bad text align")),
     };
-    let (len, rest) = split_once(rest).ok_or(err("missing content length"))?;
+    let (len, rest) = rest.split_once(' ').ok_or(err("missing content length"))?;
     let len: usize = len.parse().map_err(|_| err("bad content length"))?;
     if len > rest.len() || !rest.is_char_boundary(len) {
         return Err(err("content length out of range"));
@@ -543,37 +521,32 @@ fn parse_text_node(
     let geo = rest[len..]
         .strip_prefix(' ')
         .ok_or(err("missing geometry"))?;
-    let (xform, fill, stroke, opacity, radius, visible, locked, name) =
-        parse_geometry(geo, line_no)?;
-    let mut node = Node::new(
+    parse_geometry(
         id,
-        name,
+        parent,
         Kind::Text {
             content,
             size,
             align,
         },
-        xform,
-    );
-    node.parent = parent;
-    node.fill = fill;
-    node.stroke = stroke;
-    node.opacity = opacity;
-    node.corner_radius = radius;
-    node.visible = visible;
-    node.locked = locked;
-    Ok(node)
+        geo,
+        line_no,
+    )
 }
 
 fn xml_escape(text: &str, out: &mut String) {
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(ch),
-        }
+    escape_with(text, out, |ch| match ch {
+        '&' => Some("&amp;"),
+        '<' => Some("&lt;"),
+        '>' => Some("&gt;"),
+        '"' => Some("&quot;"),
+        _ => None,
+    });
+}
+
+fn opacity_attr(out: &mut String, name: &str, alpha: u8) {
+    if alpha < 255 {
+        let _ = write!(out, " {name}=\"{:.3}\"", f32::from(alpha) / 255.);
     }
 }
 
@@ -581,17 +554,11 @@ fn hex(color: Color) -> String {
     format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2])
 }
 
-fn paint_attrs(node: &Node, out: &mut String) {
-    paint_attrs_fill(node, node.fill, out);
-}
-
-fn paint_attrs_fill(node: &Node, fill: Option<Color>, out: &mut String) {
+fn paint_attrs(node: &Node, fill: Option<Color>, out: &mut String) {
     match fill {
         Some(color) => {
             let _ = write!(out, " fill=\"{}\"", hex(color));
-            if color[3] < 255 {
-                let _ = write!(out, " fill-opacity=\"{:.3}\"", f32::from(color[3]) / 255.);
-            }
+            opacity_attr(out, "fill-opacity", color[3]);
         }
         None => out.push_str(" fill=\"none\""),
     }
@@ -602,17 +569,9 @@ fn paint_attrs_fill(node: &Node, fill: Option<Color>, out: &mut String) {
             hex(stroke.color),
             stroke.width
         );
-        if stroke.color[3] < 255 {
-            let _ = write!(
-                out,
-                " stroke-opacity=\"{:.3}\"",
-                f32::from(stroke.color[3]) / 255.
-            );
-        }
+        opacity_attr(out, "stroke-opacity", stroke.color[3]);
     }
-    if node.opacity < 255 {
-        let _ = write!(out, " opacity=\"{:.3}\"", f32::from(node.opacity) / 255.);
-    }
+    opacity_attr(out, "opacity", node.opacity);
 }
 
 /// Export the document as standalone SVG in document order. Images
@@ -621,29 +580,9 @@ fn paint_attrs_fill(node: &Node, fill: Option<Color>, out: &mut String) {
 pub fn export_svg(doc: &Document) -> String {
     // Effective visibility: descendants of a hidden container are
     // neither emitted nor counted in the viewport, matching canvas.
-    let mut bounds_stack: Vec<(NodeId, bool)> = Vec::new();
+    let visible = doc.effective_visible();
     let (lo, hi) = doc
-        .nodes
-        .iter()
-        .filter(|node| {
-            while bounds_stack
-                .last()
-                .is_some_and(|(id, _)| Some(*id) != node.parent)
-            {
-                bounds_stack.pop();
-            }
-            let ancestor_hidden = bounds_stack.last().is_some_and(|(_, hidden)| *hidden);
-            bounds_stack.push((node.id, ancestor_hidden || !node.visible));
-            !ancestor_hidden && node.visible && !matches!(node.kind, Kind::Group)
-        })
-        .map(|node| node.bounds())
-        .fold(None, |acc: Option<(Vec2, Vec2)>, (nlo, nhi)| match acc {
-            None => Some((nlo, nhi)),
-            Some((lo, hi)) => Some((
-                Vec2::new(lo.x.min(nlo.x), lo.y.min(nlo.y)),
-                Vec2::new(hi.x.max(nhi.x), hi.y.max(nhi.y)),
-            )),
-        })
+        .union_all_aabb()
         .unwrap_or((Vec2::new(0., 0.), Vec2::new(100., 100.)));
     let width = (hi.x - lo.x).max(1.);
     let height = (hi.y - lo.y).max(1.);
@@ -656,17 +595,8 @@ pub fn export_svg(doc: &Document) -> String {
     out.push_str("<title>");
     xml_escape(&doc.name, &mut out);
     out.push_str("</title>\n");
-    let mut ancestors: Vec<(NodeId, bool)> = Vec::new();
-    for node in &doc.nodes {
-        while ancestors
-            .last()
-            .is_some_and(|(id, _)| Some(*id) != node.parent)
-        {
-            ancestors.pop();
-        }
-        let ancestor_hidden = ancestors.last().is_some_and(|(_, hidden)| *hidden);
-        ancestors.push((node.id, ancestor_hidden || !node.visible));
-        if ancestor_hidden || !node.visible || matches!(node.kind, Kind::Group) {
+    for (node, shown) in doc.nodes.iter().zip(&visible) {
+        if !shown || matches!(node.kind, Kind::Group) {
             continue;
         }
         let x = node.xform;
@@ -696,7 +626,7 @@ pub fn export_svg(doc: &Document) -> String {
                     "<rect x=\"{:?}\" y=\"{:?}\" width=\"{:?}\" height=\"{:?}\" rx=\"{:?}\"",
                     x.origin.x, x.origin.y, x.size.x, x.size.y, node.corner_radius
                 );
-                paint_attrs(node, &mut out);
+                paint_attrs(node, node.fill, &mut out);
                 out.push_str("/>");
             }
             Kind::Ellipse => {
@@ -708,7 +638,7 @@ pub fn export_svg(doc: &Document) -> String {
                     x.size.x * 0.5,
                     x.size.y * 0.5
                 );
-                paint_attrs(node, &mut out);
+                paint_attrs(node, node.fill, &mut out);
                 out.push_str("/>");
             }
             Kind::Line => {
@@ -719,14 +649,11 @@ pub fn export_svg(doc: &Document) -> String {
                     "<line x1=\"{:?}\" y1=\"{:?}\" x2=\"{:?}\" y2=\"{:?}\" stroke-linecap=\"round\"",
                     a.x, a.y, b.x, b.y
                 );
-                paint_attrs(node, &mut out);
+                paint_attrs(node, node.fill, &mut out);
                 if node.stroke.is_none() {
                     let color = node.fill.unwrap_or([255, 255, 255, 255]);
                     let _ = write!(out, " stroke=\"{}\" stroke-width=\"2\"", hex(color));
-                    if color[3] < 255 {
-                        let _ =
-                            write!(out, " stroke-opacity=\"{:.3}\"", f32::from(color[3]) / 255.);
-                    }
+                    opacity_attr(&mut out, "stroke-opacity", color[3]);
                 }
                 out.push_str("/>");
             }
@@ -737,7 +664,7 @@ pub fn export_svg(doc: &Document) -> String {
                     let _ = write!(out, "{:?},{:?} ", world.x, world.y);
                 }
                 out.push('"');
-                paint_attrs(node, &mut out);
+                paint_attrs(node, node.fill, &mut out);
                 out.push_str("/>");
             }
             Kind::Path { anchors, closed } => {
@@ -766,7 +693,7 @@ pub fn export_svg(doc: &Document) -> String {
                         out.push_str(" Z");
                     }
                     out.push('"');
-                    paint_attrs_fill(node, if *closed { node.fill } else { None }, &mut out);
+                    paint_attrs(node, (*closed).then_some(node.fill).flatten(), &mut out);
                     out.push_str("/>");
                 }
             }
@@ -802,16 +729,11 @@ pub fn export_svg(doc: &Document) -> String {
                 match node.fill {
                     Some(color) => {
                         let _ = write!(out, " fill=\"{}\"", hex(color));
-                        if color[3] < 255 {
-                            let _ =
-                                write!(out, " fill-opacity=\"{:.3}\"", f32::from(color[3]) / 255.);
-                        }
+                        opacity_attr(&mut out, "fill-opacity", color[3]);
                     }
                     None => out.push_str(" fill=\"none\""),
                 }
-                if node.opacity < 255 {
-                    let _ = write!(out, " opacity=\"{:.3}\"", f32::from(node.opacity) / 255.);
-                }
+                opacity_attr(&mut out, "opacity", node.opacity);
                 out.push('>');
                 for (index, line) in content.split('\n').enumerate() {
                     if index == 0 {
@@ -831,9 +753,7 @@ pub fn export_svg(doc: &Document) -> String {
                     "<rect x=\"{:?}\" y=\"{:?}\" width=\"{:?}\" height=\"{:?}\" fill=\"#888\"",
                     x.origin.x, x.origin.y, x.size.x, x.size.y
                 );
-                if node.opacity < 255 {
-                    let _ = write!(out, " opacity=\"{:.3}\"", f32::from(node.opacity) / 255.);
-                }
+                opacity_attr(&mut out, "opacity", node.opacity);
                 out.push_str("/><text x=\"");
                 let _ = write!(
                     out,
@@ -856,6 +776,12 @@ mod tests {
     use super::*;
     use crate::model::demo_document;
 
+    fn add(doc: &mut Document, name: &str, kind: Kind, origin: Vec2, size: Vec2) -> NodeId {
+        let id = doc.mint().unwrap();
+        doc.add_top(Node::new(id, name, kind, Xform::new(origin, size)));
+        id
+    }
+
     #[test]
     fn demo_document_round_trips_exactly() {
         let doc = demo_document();
@@ -869,20 +795,20 @@ mod tests {
     #[test]
     fn text_with_spaces_and_newlines_round_trips() {
         let mut doc = Document::empty("a b");
-        let id = doc.mint().unwrap();
-        let mut node = Node::new(
-            id,
+        let id = add(
+            &mut doc,
             "my label",
             Kind::Text {
                 content: "hello world\nsecond line \\ tab\t".to_string(),
                 size: 2.5,
                 align: Align::Center,
             },
-            Xform::new(Vec2::new(1.5, -2.25), Vec2::new(300., 80.)),
+            Vec2::new(1.5, -2.25),
+            Vec2::new(300., 80.),
         );
+        let node = doc.get_mut(id).unwrap();
         node.xform.rotation = 0.3;
         node.fill = Some([1, 2, 3, 4]);
-        doc.add_top(node);
         let back = parse(&serialize(&doc)).unwrap();
         assert_eq!(back.nodes, doc.nodes);
     }
@@ -914,19 +840,20 @@ mod tests {
         assert!(svg.contains("<path"));
         assert!(svg.contains("<text"));
         assert!(svg.contains("Atelier demo"));
+        assert!(svg.contains("stroke-linejoin=\"round\""), "{svg}");
         assert!(svg.ends_with("</svg>\n"));
     }
 
     #[test]
     fn duplicated_geometry_past_the_old_limit_round_trips_exactly() {
         let mut doc = Document::empty("t");
-        let id = doc.mint().unwrap();
-        doc.add_top(Node::new(
-            id,
+        add(
+            &mut doc,
             "edge",
             Kind::Rect,
-            Xform::new(Vec2::new(1_000_016., -1_000_016.), Vec2::new(200_000., 50.)),
-        ));
+            Vec2::new(1_000_016., -1_000_016.),
+            Vec2::new(200_000., 50.),
+        );
         let back = parse(&serialize(&doc)).unwrap();
         assert_eq!(back.nodes, doc.nodes);
     }
@@ -934,15 +861,14 @@ mod tests {
     #[test]
     fn hidden_container_children_stay_out_of_svg_and_its_viewport() {
         let mut doc = Document::empty("t");
-        let group_id = doc.mint().unwrap();
-        let mut group = Node::new(
-            group_id,
+        let group_id = add(
+            &mut doc,
             "secret",
             Kind::Group,
-            Xform::new(Vec2::new(5000., 5000.), Vec2::new(100., 100.)),
+            Vec2::new(5000., 5000.),
+            Vec2::new(100., 100.),
         );
-        group.visible = false;
-        doc.add_top(group);
+        doc.get_mut(group_id).unwrap().visible = false;
         let child_id = doc.mint().unwrap();
         let mut child = Node::new(
             child_id,
@@ -952,15 +878,14 @@ mod tests {
         );
         child.fill = Some([255, 0, 0, 255]);
         doc.add_child(group_id, child).unwrap();
-        let visible_id = doc.mint().unwrap();
-        let mut visible = Node::new(
-            visible_id,
+        let visible_id = add(
+            &mut doc,
             "shown",
             Kind::Rect,
-            Xform::new(Vec2::new(0., 0.), Vec2::new(10., 10.)),
+            Vec2::new(0., 0.),
+            Vec2::new(10., 10.),
         );
-        visible.fill = Some([0, 255, 0, 255]);
-        doc.add_top(visible);
+        doc.get_mut(visible_id).unwrap().fill = Some([0, 255, 0, 255]);
         let svg = export_svg(&doc);
         assert!(!svg.contains("5000"), "{svg}");
         assert!(svg.contains("#00ff00"), "{svg}");
@@ -991,25 +916,19 @@ mod tests {
     }
 
     #[test]
-    fn svg_strokes_use_round_joins_inside_the_viewbox_pad() {
-        let svg = export_svg(&demo_document());
-        assert!(svg.contains("stroke-linejoin=\"round\""), "{svg}");
-    }
-
-    #[test]
     fn svg_text_alignment_is_computed_per_line() {
         let mut doc = Document::empty("t");
-        let id = doc.mint().unwrap();
-        doc.add_top(Node::new(
-            id,
+        add(
+            &mut doc,
             "label",
             Kind::Text {
                 content: "AAAAAAAAAA\nA".to_string(),
                 size: 1.,
                 align: Align::Center,
             },
-            Xform::new(Vec2::new(100., 100.), Vec2::new(20., 100.)),
-        ));
+            Vec2::new(100., 100.),
+            Vec2::new(20., 100.),
+        );
         let svg = export_svg(&doc);
         // The widest line overflows the box and anchors at its
         // clamped center. The short line centers in the box on
