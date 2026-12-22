@@ -245,14 +245,19 @@ pub(crate) fn stroke_outline(
     Ok(())
 }
 
-pub(crate) fn triangulate(
-    batch: &mut Batch,
+/// Ear-clip `points` into index triangles without emitting them.
+/// Splitting clipping from emission lets callers cache the
+/// triangles and re-emit them under a new camera transform:
+/// clipping is quadratic in the anchor count and must not repeat
+/// on camera-only redraws with the geometry unchanged.
+pub(crate) fn triangulate_clip(
     points: &[Vec2],
     indices: &mut Vec<usize>,
-    color: Color,
-) -> DrawResult {
+    triangles: &mut Vec<[usize; 3]>,
+) {
+    triangles.clear();
     if points.len() < 3 {
-        return Ok(());
+        return;
     }
     let area2: f32 = points
         .iter()
@@ -268,9 +273,11 @@ pub(crate) fn triangulate(
         guard -= 1;
         let mut clipped = false;
         for at in 0..indices.len() {
-            let prev = points[indices[(at + indices.len() - 1) % indices.len()]];
+            let prev_at = (at + indices.len() - 1) % indices.len();
+            let next_at = (at + 1) % indices.len();
+            let prev = points[indices[prev_at]];
             let here = points[indices[at]];
-            let next = points[indices[(at + 1) % indices.len()]];
+            let next = points[indices[next_at]];
             if cross(prev, here, next) * sign <= 0. {
                 continue;
             }
@@ -291,9 +298,7 @@ pub(crate) fn triangulate(
             if contains {
                 continue;
             }
-            batch
-                .canvas()
-                .triangle([prev.into(), here.into(), next.into()], color)?;
+            triangles.push([indices[prev_at], indices[at], indices[next_at]]);
             indices.remove(at);
             clipped = true;
             break;
@@ -303,16 +308,63 @@ pub(crate) fn triangulate(
         }
     }
     if indices.len() == 3 {
+        triangles.push([indices[0], indices[1], indices[2]]);
+    }
+}
+
+pub(crate) fn emit_triangles(
+    batch: &mut Batch,
+    points: &[Vec2],
+    triangles: &[[usize; 3]],
+    color: Color,
+) -> DrawResult {
+    for triangle in triangles {
         batch.canvas().triangle(
             [
-                points[indices[0]].into(),
-                points[indices[1]].into(),
-                points[indices[2]].into(),
+                points[triangle[0]].into(),
+                points[triangle[1]].into(),
+                points[triangle[2]].into(),
             ],
             color,
         )?;
     }
     Ok(())
+}
+
+pub(crate) fn triangulate(
+    batch: &mut Batch,
+    points: &[Vec2],
+    indices: &mut Vec<usize>,
+    color: Color,
+) -> DrawResult {
+    let mut triangles = Vec::new();
+    triangulate_clip(points, indices, &mut triangles);
+    emit_triangles(batch, points, &triangles, color)
+}
+
+/// FNV fingerprint of a path's anchors, used as the tessellation
+/// cache key alongside the flattened ring length.
+fn anchors_fingerprint(anchors: &[Anchor]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |value: u64| {
+        hash ^= value;
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    };
+    mix(anchors.len() as u64);
+    for anchor in anchors {
+        mix(f64::from(anchor.pos.x).to_bits());
+        mix(f64::from(anchor.pos.y).to_bits());
+        for handle in [anchor.in_handle, anchor.out_handle] {
+            match handle {
+                Some(point) => {
+                    mix(f64::from(point.x).to_bits() ^ 0x9e37_79b9_7f4a_7c15);
+                    mix(f64::from(point.y).to_bits());
+                }
+                None => mix(0),
+            }
+        }
+    }
+    hash
 }
 
 pub(crate) fn fan(batch: &mut Batch, center: Vec2, points: &[Vec2], color: Color) -> DrawResult {
@@ -400,6 +452,11 @@ pub struct Painter {
     pub(crate) ancestor_stack: Vec<crate::model::NodeId>,
     indices: Vec<usize>,
     pub(crate) ear_indices: Vec<usize>,
+    /// Closed-path tessellation by node id: anchors fingerprint,
+    /// flattened ring length, clipped triangles. Reused across
+    /// camera-only redraws until the geometry fingerprint moves.
+    pub(crate) tess_cache:
+        std::collections::HashMap<crate::model::NodeId, (u64, usize, Vec<[usize; 3]>)>,
     image: Image,
 }
 
@@ -419,6 +476,7 @@ impl Painter {
             ear_indices: Vec::new(),
             ancestor_stack: Vec::new(),
             indices: Vec::new(),
+            tess_cache: std::collections::HashMap::new(),
             image,
         }
     }
@@ -502,6 +560,7 @@ impl Painter {
                 &mut self.path_points,
                 &mut self.text_scratch,
                 &mut self.ear_indices,
+                &mut self.tess_cache,
                 node,
                 camera,
                 origin,
@@ -654,6 +713,10 @@ impl Painter {
         path_points: &mut Vec<Vec2>,
         text_scratch: &mut Batch,
         ear_indices: &mut Vec<usize>,
+        tess_cache: &mut std::collections::HashMap<
+            crate::model::NodeId,
+            (u64, usize, Vec<[usize; 3]>),
+        >,
         node: &Node,
         camera: Camera2,
         origin: Vec2,
@@ -798,9 +861,27 @@ impl Painter {
                 }
                 if *closed && let Some(fill) = node.fill {
                     // Ear clipping: a centroid fan spills outside
-                    // concave paths.
+                    // concave paths. The clip itself is quadratic,
+                    // so its triangles are cached per path geometry
+                    // and re-emitted under the current camera until
+                    // an anchor moves.
                     let ring = &points[..points.len().saturating_sub(1)];
-                    triangulate(flat, ring, ear_indices, with_opacity(fill, opacity))?;
+                    let color = with_opacity(fill, opacity);
+                    let fingerprint = anchors_fingerprint(anchors);
+                    let hit = tess_cache.get(&node.id).filter(|(seen, ring_len, _)| {
+                        *seen == fingerprint && *ring_len == ring.len()
+                    });
+                    if let Some((_, _, triangles)) = hit {
+                        emit_triangles(flat, ring, triangles, color)?;
+                    } else {
+                        let mut triangles = Vec::new();
+                        triangulate_clip(ring, ear_indices, &mut triangles);
+                        if tess_cache.len() >= 64 {
+                            tess_cache.clear();
+                        }
+                        tess_cache.insert(node.id, (fingerprint, ring.len(), triangles.clone()));
+                        emit_triangles(flat, ring, &triangles, color)?;
+                    }
                 }
                 if let Some(stroke) = node.stroke {
                     // Closed paths pass the unique ring with the
@@ -1519,6 +1600,68 @@ mod tests {
         // band edge alike, single coverage keeps alpha uniform.
         assert_eq!(coverage(Vec2::new(145., 151.)), 1);
         assert_eq!(coverage(Vec2::new(10., 151.)), 1);
+    }
+
+    #[test]
+    fn closed_path_tessellation_is_cached_until_geometry_changes() {
+        let mut doc = Document::empty("t");
+        let id = doc.mint().unwrap();
+        let mut node = Node::new(
+            id,
+            "path",
+            Kind::Path {
+                anchors: vec![
+                    Anchor::plain(Vec2::new(100., 100.)),
+                    Anchor::plain(Vec2::new(200., 100.)),
+                    Anchor::plain(Vec2::new(200., 200.)),
+                    Anchor::plain(Vec2::new(100., 200.)),
+                ],
+                closed: true,
+            },
+            Xform::new(Vec2::new(0., 0.), Vec2::new(300., 300.)),
+        );
+        node.fill = Some(WHITE);
+        doc.add_top(node);
+        let mut editor = Editor::new(doc);
+        let font = BitmapFont::new(&GLYPHS_FOR_TEST, Some('?')).unwrap();
+        let mut painter = Painter::new(test_image());
+        let render_once = |painter: &mut Painter, editor: &mut Editor| {
+            painter
+                .render(editor, [800., 600.], 1., None, font)
+                .unwrap();
+        };
+        render_once(&mut painter, &mut editor);
+        let (fingerprint, _, triangles) = painter
+            .tess_cache
+            .get(&id)
+            .cloned()
+            .expect("tessellation cached");
+        assert!(!triangles.is_empty());
+        // A camera-only move reuses the cached triangles: plant a
+        // single triangle in the entry and confirm the next render
+        // emits exactly it instead of re-clipping the full path.
+        painter.tess_cache.get_mut(&id).unwrap().2 = vec![[0, 1, 2]];
+        editor.camera.origin.x += 25.;
+        render_once(&mut painter, &mut editor);
+        let white = painter.flat[0]
+            .vertices()
+            .iter()
+            .filter(|vertex| vertex.color == WHITE)
+            .count();
+        assert_eq!(white, 3, "cached triangles must be re-emitted as-is");
+        let cached_after_pan = painter.tess_cache.get(&id).cloned().expect("cache kept");
+        assert_eq!(cached_after_pan.0, fingerprint);
+        // Moving an anchor changes the fingerprint and forces a
+        // fresh tessellation on the next render.
+        if let Some(node) = editor.doc.get_mut(id)
+            && let Kind::Path { anchors, .. } = &mut node.kind
+        {
+            anchors[0].pos = Vec2::new(400., 400.);
+        }
+        editor.doc.touch();
+        render_once(&mut painter, &mut editor);
+        let recached = painter.tess_cache.get(&id).expect("cache kept");
+        assert_ne!(recached.0, fingerprint);
     }
 
     #[test]
