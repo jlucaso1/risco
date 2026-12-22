@@ -140,6 +140,22 @@ struct TexNode {
     uv: [f64; 2],
 }
 
+/// All three nodes of one triangle, or `None` when any vertex
+/// fails the finite check [`tex_node`] applies.
+fn tex_nodes(tri: &[TexturedVertex; 3]) -> Option<[TexNode; 3]> {
+    let mut nodes = [TexNode {
+        x: 0.,
+        y: 0.,
+        z: 0.,
+        tint: [0.; 4],
+        uv: [0.; 2],
+    }; 3];
+    for (node, vertex) in nodes.iter_mut().zip(tri.iter()) {
+        *node = tex_node(vertex)?;
+    }
+    Some(nodes)
+}
+
 fn tex_node(vertex: &TexturedVertex) -> Option<TexNode> {
     if !vertex.position.iter().all(|v| v.is_finite()) || !vertex.uv.iter().all(|v| v.is_finite()) {
         return None;
@@ -226,19 +242,9 @@ impl Target<'_> {
     }
 
     fn draw_textured_flat_triangle(&mut self, tri: &[TexturedVertex; 3], texture: &SoftTexture) {
-        let n0 = match tex_node(&tri[0]) {
-            Some(node) => node,
-            None => return,
+        let Some(nodes) = tex_nodes(tri) else {
+            return;
         };
-        let n1 = match tex_node(&tri[1]) {
-            Some(node) => node,
-            None => return,
-        };
-        let n2 = match tex_node(&tri[2]) {
-            Some(node) => node,
-            None => return,
-        };
-        let nodes = [n0, n1, n2];
         let min_z = nodes.iter().map(|n| n.z).fold(f64::INFINITY, f64::min);
         let max_z = nodes.iter().map(|n| n.z).fold(f64::NEG_INFINITY, f64::max);
         if max_z < -1. || min_z > 1. {
