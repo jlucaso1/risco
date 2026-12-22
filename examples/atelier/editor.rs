@@ -324,13 +324,8 @@ impl EditState {
 
     pub fn range(&self, len: usize) -> (usize, usize) {
         let caret = self.caret.min(len);
-        match self.anchor {
-            Some(anchor) => {
-                let anchor = anchor.min(len);
-                (anchor.min(caret), anchor.max(caret))
-            }
-            None => (caret, caret),
-        }
+        let anchor = self.anchor.map_or(caret, |anchor| anchor.min(len));
+        (anchor.min(caret), anchor.max(caret))
     }
 
     pub fn select_all(&mut self, len: usize) {
@@ -343,9 +338,7 @@ impl EditState {
     }
 
     pub fn extend_to(&mut self, at: usize) {
-        if self.anchor.is_none() {
-            self.anchor = Some(self.caret);
-        }
+        self.anchor.get_or_insert(self.caret);
         self.caret = at;
     }
 
@@ -683,15 +676,15 @@ pub(crate) fn write_atomic(path: &std::path::Path, contents: &str) -> std::io::R
 fn anchors_bounds(anchors: &[Anchor]) -> Option<(Vec2, Vec2)> {
     let first = anchors.first()?;
     let (mut lo, mut hi) = (first.pos, first.pos);
-    for anchor in anchors {
-        for point in [
+    for point in anchors.iter().flat_map(|anchor| {
+        [
             anchor.pos,
             anchor.in_handle.unwrap_or(anchor.pos),
             anchor.out_handle.unwrap_or(anchor.pos),
-        ] {
-            lo = Vec2::new(lo.x.min(point.x), lo.y.min(point.y));
-            hi = Vec2::new(hi.x.max(point.x), hi.y.max(point.y));
-        }
+        ]
+    }) {
+        lo = Vec2::new(lo.x.min(point.x), lo.y.min(point.y));
+        hi = Vec2::new(hi.x.max(point.x), hi.y.max(point.y));
     }
     Some((lo, hi))
 }
@@ -913,16 +906,15 @@ impl Editor {
         let Some(pen) = &self.pen else {
             return (0, [0, 0]);
         };
-        let bits = match pen.anchors.last() {
-            Some(anchor) => [
+        let bits = pen.anchors.last().map_or([0, 0], |anchor| {
+            [
                 anchor.pos.x.to_bits(),
                 anchor
                     .out_handle
                     .map_or(anchor.pos.y, |handle| handle.x)
                     .to_bits(),
-            ],
-            None => [0, 0],
-        };
+            ]
+        });
         (pen.anchors.len(), bits)
     }
 
@@ -980,16 +972,13 @@ impl Editor {
     /// hand tools, and the platform default elsewhere.
     pub fn hover_cursor(&self, size: [f32; 2]) -> risco::CursorShape {
         use risco::CursorShape;
-        if self.text_edit.is_some() {
-            let world = self.pointer_world();
-            let inside = self.text_edit.as_ref().is_some_and(|edit| {
-                self.doc
-                    .get(edit.id)
-                    .is_some_and(|node| node.contains(world, 0.))
-            });
-            if inside {
-                return CursorShape::Text;
-            }
+        if let Some(edit) = &self.text_edit
+            && self
+                .doc
+                .get(edit.id)
+                .is_some_and(|node| node.contains(self.pointer_world(), 0.))
+        {
+            return CursorShape::Text;
         }
         let layout_now = layout::compute(size);
         for field in FieldId::ORDER {
@@ -1412,9 +1401,7 @@ impl Editor {
     }
 
     fn begin_drag_snapshot(&mut self) {
-        if self.drag_snapshot.is_none() {
-            self.drag_snapshot = Some(self.doc.clone());
-        }
+        self.drag_snapshot.get_or_insert_with(|| self.doc.clone());
     }
 
     fn commit_drag_snapshot(&mut self) {
@@ -1661,12 +1648,12 @@ impl Editor {
     }
 
     fn cancel_drag(&mut self, revert: bool) {
-        match &self.drag {
+        match std::mem::replace(&mut self.drag, Drag::None) {
             Drag::Move { starts, .. } if revert => {
                 // Restoring goes through absolute origins stored at drag
                 // start. Sizes and rotations never changed under Move.
                 let mut touched = false;
-                for (index, origin) in starts.clone() {
+                for (index, origin) in starts {
                     if let Some(node) = self.doc.nodes.get_mut(index)
                         && node.xform.origin != origin
                     {
@@ -1685,8 +1672,8 @@ impl Editor {
                 subtree,
                 ..
             } if revert => {
-                let (id, start, anchors) = (*id, *start, start_anchors.clone());
-                restore_subtree(&mut self.doc.nodes, subtree);
+                let anchors = start_anchors;
+                restore_subtree(&mut self.doc.nodes, &subtree);
                 if let Some(node) = self.doc.get_mut(id) {
                     let mut changed = node.xform != start;
                     node.xform = start;
@@ -1708,9 +1695,8 @@ impl Editor {
                 subtree,
                 ..
             } if revert => {
-                let (id, rotation) = (*id, *start_rotation);
-                restore_subtree(&mut self.doc.nodes, subtree);
-                self.set_rotation(id, rotation);
+                restore_subtree(&mut self.doc.nodes, &subtree);
+                self.set_rotation(id, start_rotation);
             }
             Drag::PenAnchor {
                 id,
@@ -1724,18 +1710,16 @@ impl Editor {
                 start_anchors,
                 ..
             } if revert => {
-                let (id, start, saved) = (*id, *start, start_anchors.clone());
                 if let Some(node) = self.doc.get_mut(id) {
                     node.xform = start;
                     if let Kind::Path { anchors, .. } = &mut node.kind {
-                        *anchors = saved;
+                        *anchors = start_anchors;
                     }
                     self.doc.touch();
                 }
             }
             _ => {}
         }
-        self.drag = Drag::None;
         self.snap_guides.clear();
         if revert {
             self.drag_snapshot = None;
@@ -1859,11 +1843,9 @@ impl Editor {
             _ => node.fill = Some(color),
         }
         let is_text = matches!(node.kind, Kind::Text { .. });
-        let parent = if matches!(tool, Tool::Frame) {
-            None
-        } else {
-            self.frame_at(start)
-        };
+        let parent = (tool != Tool::Frame)
+            .then(|| self.frame_at(start))
+            .flatten();
         let _ = self.doc.add(parent, node);
         self.select_only(id);
         self.tool = Tool::Move;
@@ -2234,10 +2216,7 @@ impl Editor {
             id,
             "Group",
             Kind::Group,
-            Xform::new(
-                clamp_origin(lo),
-                clamp_size(Vec2::new(hi.x - lo.x, hi.y - lo.y)),
-            ),
+            Xform::new(clamp_origin(lo), clamp_size(hi - lo)),
         );
         if self.doc.group_nodes(&roots, group).is_some() {
             self.select_only(id);
@@ -2371,17 +2350,14 @@ impl Editor {
     /// so edited geometry outside the old box would otherwise be
     /// unselectable in its new cell and culled while visible.
     fn refit_path_bounds(node: &mut Node) {
-        let (lo, hi) = {
-            let Kind::Path { anchors, .. } = &node.kind else {
-                return;
-            };
-            let Some(bounds) = anchors_bounds(anchors) else {
-                return;
-            };
-            bounds
+        let Kind::Path { anchors, .. } = &node.kind else {
+            return;
+        };
+        let Some((lo, hi)) = anchors_bounds(anchors) else {
+            return;
         };
         let old = node.xform;
-        let new_size = clamp_size(Vec2::new(hi.x - lo.x, hi.y - lo.y));
+        let new_size = clamp_size(hi - lo);
         if lo == Vec2::new(0., 0.) && new_size == old.size {
             return;
         }
@@ -2467,16 +2443,11 @@ impl Editor {
 
     fn pen_press(&mut self, world: Vec2) {
         if self.pen.is_some() {
-            let (first, last) = {
-                let pen = self.pen.as_ref().expect("checked above");
-                let first = pen.anchors.first().map(|anchor| anchor.pos);
-                let last = pen.anchors.last().map(|anchor| anchor.pos);
-                (first, last)
-            };
+            let pen = self.pen.as_ref().expect("checked above");
+            let first = pen.anchors.first().map(|anchor| anchor.pos);
+            let last = pen.anchors.last().map(|anchor| anchor.pos);
             let near = |point: Vec2| (self.pointer - self.to_screen(point)).len() <= 10.;
-            if first.is_some_and(near)
-                && self.pen.as_ref().is_some_and(|pen| pen.anchors.len() >= 3)
-            {
+            if first.is_some_and(near) && pen.anchors.len() >= 3 {
                 self.finish_pen(true);
                 return;
             }
@@ -2544,10 +2515,7 @@ impl Editor {
                 anchors: local,
                 closed,
             },
-            Xform::new(
-                clamp_origin(lo),
-                clamp_size(Vec2::new(hi.x - lo.x, hi.y - lo.y)),
-            ),
+            Xform::new(clamp_origin(lo), clamp_size(hi - lo)),
         );
         if closed {
             node.fill = Some(self.next_palette());
@@ -2562,15 +2530,12 @@ impl Editor {
     }
 
     fn update_text_size(&mut self, id: NodeId) {
-        let measured = {
-            let Some(node) = self.doc.get(id) else { return };
-            let Kind::Text { content, size, .. } = &node.kind else {
-                return;
-            };
-            match self.font.measure(content, *size) {
-                Ok(measured) => measured,
-                Err(_) => return,
-            }
+        let Some(node) = self.doc.get(id) else { return };
+        let Kind::Text { content, size, .. } = &node.kind else {
+            return;
+        };
+        let Ok(measured) = self.font.measure(content, *size) else {
+            return;
         };
         if let Some(node) = self.doc.get_mut(id) {
             node.xform.size = clamp_size(Vec2::new(measured.width, measured.height));
@@ -2684,14 +2649,16 @@ impl Editor {
         self.update_text_size(id);
     }
 
-    fn insert_text(&mut self, replacement: &str) {
+    fn text_range(&self) -> Option<(usize, usize)> {
         // Borrow only the range: cloning TextEdit would clone its
         // whole pre-edit document snapshot on every keystroke.
-        let Some((lo, hi)) = self
-            .text_edit
+        self.text_edit
             .as_ref()
             .map(|edit| edit.edit.range(usize::MAX))
-        else {
+    }
+
+    fn insert_text(&mut self, replacement: &str) {
+        let Some((lo, hi)) = self.text_range() else {
             return;
         };
         let inserted = replacement.len();
@@ -2702,11 +2669,7 @@ impl Editor {
     }
 
     fn delete_text_range(&mut self) -> bool {
-        let Some((lo, hi)) = self
-            .text_edit
-            .as_ref()
-            .map(|edit| edit.edit.range(usize::MAX))
-        else {
+        let Some((lo, hi)) = self.text_range() else {
             return false;
         };
         if lo == hi {
@@ -2725,11 +2688,8 @@ impl Editor {
     }
 
     fn prev_char_boundary(content: &str, at: usize) -> usize {
-        content[..at.min(content.len())]
-            .char_indices()
-            .last()
-            .map(|(index, _)| index)
-            .unwrap_or(0)
+        let at = at.min(content.len());
+        at - content[..at].chars().next_back().map_or(0, char::len_utf8)
     }
 
     fn next_char_boundary(content: &str, at: usize) -> usize {
@@ -2957,20 +2917,15 @@ impl Editor {
     }
 
     fn field_history_jump(&mut self, undo: bool) {
-        let Some((buffer, state)) = if undo {
-            &mut self.field_undo
+        let (from, to) = if undo {
+            (&mut self.field_undo, &mut self.field_redo)
         } else {
-            &mut self.field_redo
-        }
-        .pop() else {
+            (&mut self.field_redo, &mut self.field_undo)
+        };
+        let Some((buffer, state)) = from.pop() else {
             return;
         };
-        if undo {
-            &mut self.field_redo
-        } else {
-            &mut self.field_undo
-        }
-        .push((self.edit_buffer.clone(), self.field_edit));
+        to.push((self.edit_buffer.clone(), self.field_edit));
         self.edit_buffer = buffer;
         self.field_edit = state;
         self.field_error = false;
@@ -3044,23 +2999,19 @@ impl Editor {
             (previous - self.pointer).len() <= 6.
                 && now.duration_since(when) <= std::time::Duration::from_millis(400)
         });
-        self.last_press = if is_double {
-            None
-        } else {
-            Some((self.pointer, now))
-        };
+        self.last_press = (!is_double).then_some((self.pointer, now));
         is_double
     }
 
     fn field_press(&mut self, field: FieldId, layout_now: layout::Layout) {
         let at = self.field_caret_at(field, layout_now);
         let is_double = self.take_double_press();
-        if is_double {
-            let (lo, hi) = word_range_at(&self.edit_buffer, at);
-            self.field_edit.select_range(lo, hi);
+        let (lo, hi) = if is_double {
+            word_range_at(&self.edit_buffer, at)
         } else {
-            self.field_edit.select_range(at, at);
-        }
+            (at, at)
+        };
+        self.field_edit.select_range(lo, hi);
         self.field_drag = true;
     }
 
@@ -3136,14 +3087,10 @@ impl Editor {
                 }
             }
             _ => {
-                let Ok(value) = text.parse::<f32>() else {
+                let Some(value) = text.parse::<f32>().ok().filter(|value| value.is_finite()) else {
                     self.field_error = true;
                     return false;
                 };
-                if !value.is_finite() {
-                    self.field_error = true;
-                    return false;
-                }
                 let Some(id) = self.single().map(|node| node.id) else {
                     self.end_field_edit();
                     return true;
@@ -3266,11 +3213,7 @@ impl Editor {
                     return;
                 }
                 Key::Z => {
-                    if shift {
-                        self.field_history_jump(false);
-                    } else {
-                        self.field_history_jump(true);
-                    }
+                    self.field_history_jump(!shift);
                     return;
                 }
                 Key::Y => {
@@ -3292,11 +3235,8 @@ impl Editor {
                     return;
                 };
                 let len = FieldId::ORDER.len();
-                let next = if shift {
-                    FieldId::ORDER[(current.index() + len - 1) % len]
-                } else {
-                    FieldId::ORDER[(current.index() + 1) % len]
-                };
+                let step = if shift { len - 1 } else { 1 };
+                let next = FieldId::ORDER[(current.index() + step) % len];
                 if self.commit_field() {
                     self.start_field(next);
                 }
@@ -3323,10 +3263,10 @@ impl Editor {
                 self.field_edit.move_to(target, shift);
             }
             Key::HOME | Key::END => {
-                let target = if key == Key::HOME {
-                    0
-                } else {
+                let target = if key == Key::END {
                     self.edit_buffer.len()
+                } else {
+                    0
                 };
                 self.field_edit.move_to(target, shift);
             }
@@ -3348,8 +3288,7 @@ impl Editor {
         if visible == 0 {
             return;
         }
-        let mut sorted = self.selection.clone();
-        sorted.sort_unstable();
+        let sorted = sorted_ids(&self.selection);
         if let Some(row) = self
             .doc
             .nodes
@@ -3357,11 +3296,9 @@ impl Editor {
             .rev()
             .position(|node| sorted.binary_search(&node.id).is_ok())
         {
-            if row < self.layer_scroll {
-                self.layer_scroll = row;
-            } else if row >= self.layer_scroll + visible {
-                self.layer_scroll = row + 1 - visible;
-            }
+            self.layer_scroll = self
+                .layer_scroll
+                .clamp((row + 1).saturating_sub(visible), row);
         }
         self.layer_scroll = self.layer_scroll.min(total.saturating_sub(visible));
     }
@@ -3463,9 +3400,7 @@ impl Editor {
             && layout::rect_contains(eye, self.pointer)
         {
             self.push_undo_before();
-            if let Some(node) = self.doc.get_mut(id) {
-                node.visible = !node.visible;
-            }
+            self.doc.nodes[doc_index].visible = !self.doc.nodes[doc_index].visible;
             self.doc.touch();
             return true;
         }
@@ -3640,13 +3575,12 @@ impl Editor {
                     self.field_edit.caret = self.field_caret_at(active, layout_now);
                     return;
                 }
-                if self.text_drag && self.text_edit.is_some() {
-                    let edit_id = self.text_edit.as_ref().map(|edit| edit.id);
-                    if let Some(edit_id) = edit_id {
-                        let cursor = self.text_cursor_at(edit_id, world);
-                        if let Some(edit) = &mut self.text_edit {
-                            edit.edit.caret = cursor;
-                        }
+                if self.text_drag
+                    && let Some(edit_id) = self.text_edit.as_ref().map(|edit| edit.id)
+                {
+                    let cursor = self.text_cursor_at(edit_id, world);
+                    if let Some(edit) = &mut self.text_edit {
+                        edit.edit.caret = cursor;
                     }
                     return;
                 }
@@ -3654,7 +3588,8 @@ impl Editor {
                     self.move_motion(world);
                     return;
                 }
-                match &mut self.drag {
+                let mut drag = std::mem::replace(&mut self.drag, Drag::None);
+                match &mut drag {
                     Drag::Pan {
                         start_screen,
                         start_origin,
@@ -3679,9 +3614,7 @@ impl Editor {
                             pointer = snap_point_to_grid(pointer, 16., 6. / self.camera.zoom);
                         }
                         let next = Self::resized(*start, *handle, pointer, *start_world);
-                        let (id, start) = (*id, *start);
-                        let subtree = std::mem::take(subtree);
-                        if let Some(node) = self.doc.get_mut(id)
+                        if let Some(node) = self.doc.get_mut(*id)
                             && node.xform != next
                         {
                             if let Kind::Path { anchors, .. } = &mut node.kind {
@@ -3702,21 +3635,18 @@ impl Editor {
                         if !subtree.is_empty() {
                             let ratio =
                                 Vec2::new(next.size.x / start.size.x, next.size.y / start.size.y);
-                            for saved in &subtree {
+                            for saved in subtree.iter() {
                                 if let Some(node) = self.doc.nodes.get_mut(saved.index) {
                                     scale_descendant(
                                         node,
                                         saved.xform,
-                                        start,
+                                        *start,
                                         next,
                                         ratio,
                                         saved.anchors.as_deref(),
                                     );
                                 }
                             }
-                        }
-                        if let Drag::Resize { subtree: slot, .. } = &mut self.drag {
-                            *slot = subtree;
                         }
                     }
                     Drag::Rotate {
@@ -3726,30 +3656,22 @@ impl Editor {
                         start,
                         subtree,
                     } => {
-                        let Some(node) = self.doc.get(*id).map(|node| node.xform.center()) else {
-                            return;
-                        };
-                        let angle = (world.y - node.y).atan2(world.x - node.x);
-                        let mut rotation = *start_rotation + (angle - *start_pointer_angle);
-                        if shift {
-                            let step = std::f32::consts::PI / 12.;
-                            rotation = (rotation / step).round() * step;
-                        }
-                        let (id, start) = (*id, *start);
-                        let subtree = std::mem::take(subtree);
-                        self.set_rotation(id, rotation);
-                        let delta = rotation - start.rotation;
-                        {
+                        if let Some(center) = self.doc.get(*id).map(|node| node.xform.center()) {
+                            let angle = (world.y - center.y).atan2(world.x - center.x);
+                            let mut rotation = *start_rotation + (angle - *start_pointer_angle);
+                            if shift {
+                                let step = std::f32::consts::PI / 12.;
+                                rotation = (rotation / step).round() * step;
+                            }
+                            self.set_rotation(*id, rotation);
+                            let delta = rotation - start.rotation;
                             // Rebuild even at delta zero so returning
                             // to the start angle restores descendants.
-                            for saved in &subtree {
+                            for saved in subtree.iter() {
                                 if let Some(node) = self.doc.nodes.get_mut(saved.index) {
                                     rotate_descendant(node, saved.xform, start.center(), delta);
                                 }
                             }
-                        }
-                        if let Drag::Rotate { subtree: slot, .. } = &mut self.drag {
-                            *slot = subtree;
                         }
                     }
                     Drag::Create { cur_world, .. } | Drag::Marquee { cur_world, .. } => {
@@ -3772,7 +3694,6 @@ impl Editor {
                         start_anchors,
                     } => {
                         let delta_local = (world - *start_world).rotate(-start.rotation);
-                        let anchor = *start_anchor;
                         Self::rebuild_pen_node(
                             &mut self.doc,
                             *id,
@@ -3780,10 +3701,11 @@ impl Editor {
                             start_anchors,
                             *index,
                             |slot| {
-                                slot.pos = anchor.pos + delta_local;
-                                slot.in_handle = anchor.in_handle.map(|point| point + delta_local);
+                                slot.pos = start_anchor.pos + delta_local;
+                                slot.in_handle =
+                                    start_anchor.in_handle.map(|point| point + delta_local);
                                 slot.out_handle =
-                                    anchor.out_handle.map(|point| point + delta_local);
+                                    start_anchor.out_handle.map(|point| point + delta_local);
                             },
                         );
                     }
@@ -3796,7 +3718,6 @@ impl Editor {
                         ..
                     } => {
                         let local = start.to_local(world);
-                        let out = *out;
                         Self::rebuild_pen_node(
                             &mut self.doc,
                             *id,
@@ -3805,7 +3726,7 @@ impl Editor {
                             *index,
                             |slot| {
                                 let mirror = Some(slot.pos * 2. - local);
-                                if out {
+                                if *out {
                                     slot.out_handle = Some(local);
                                     slot.in_handle = mirror;
                                 } else {
@@ -3817,6 +3738,7 @@ impl Editor {
                     }
                     Drag::None => {}
                 }
+                self.drag = drag;
             }
             InputEvent::PointerLeave => {
                 self.hide_tooltip(std::time::Instant::now());
@@ -4040,8 +3962,8 @@ impl Editor {
                         .nodes
                         .len()
                         .saturating_sub(layout_now.layer_visible_rows());
-                    let next = self.layer_scroll as i64 + step;
-                    self.layer_scroll = (next.max(0) as usize).min(max);
+                    self.layer_scroll =
+                        (self.layer_scroll as i64 + step).clamp(0, max as i64) as usize;
                     return;
                 }
                 if layout_now.in_chrome(self.pointer) {
@@ -4053,18 +3975,11 @@ impl Editor {
                     self.camera
                         .zoom_at(self.pointer, self.canvas_origin, canvas, factor);
                 } else {
-                    let delta = Vec2::new(
-                        if axis == PointerAxis::HORIZONTAL {
-                            value
-                        } else {
-                            0.
-                        },
-                        if axis == PointerAxis::VERTICAL {
-                            value
-                        } else {
-                            0.
-                        },
-                    );
+                    let delta = match axis {
+                        PointerAxis::HORIZONTAL => Vec2::new(value, 0.),
+                        PointerAxis::VERTICAL => Vec2::new(0., value),
+                        _ => Vec2::new(0., 0.),
+                    };
                     self.camera.origin = self.camera.origin + delta * (1. / self.camera.zoom);
                     self.camera.clamp_zoom();
                 }
@@ -4391,8 +4306,7 @@ fn snap_move(
     scratch: &mut SnapScratch,
     guides: &mut Vec<(bool, f32)>,
 ) -> Vec2 {
-    let mut lo: Option<Vec2> = None;
-    let mut hi: Option<Vec2> = None;
+    let mut bounds = None;
     for (index, origin) in starts {
         let Some(node) = doc.nodes.get(*index) else {
             continue;
@@ -4403,16 +4317,9 @@ fn snap_move(
         // is the negative previous delta, so adding it to the live
         // bounds recovers the drag start bounds.
         let (live_lo, live_hi) = node.xform.aabb();
-        let start_lo = live_lo + shift;
-        let start_hi = live_hi + shift;
-        lo = Some(lo.map_or(start_lo, |c| {
-            Vec2::new(c.x.min(start_lo.x), c.y.min(start_lo.y))
-        }));
-        hi = Some(hi.map_or(start_hi, |c| {
-            Vec2::new(c.x.max(start_hi.x), c.y.max(start_hi.y))
-        }));
+        bounds = union(bounds, (live_lo + shift, live_hi + shift));
     }
-    let (Some(lo), Some(hi)) = (lo, hi) else {
+    let Some((lo, hi)) = bounds else {
         return delta;
     };
     let mut adjusted = delta;

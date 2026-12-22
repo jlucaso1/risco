@@ -273,7 +273,7 @@ fn text_extent(content: &str, size: f32, box_size: Vec2) -> Vec2 {
     )
 }
 
-fn union(acc: Option<(Vec2, Vec2)>, (lo, hi): (Vec2, Vec2)) -> Option<(Vec2, Vec2)> {
+pub fn union(acc: Option<(Vec2, Vec2)>, (lo, hi): (Vec2, Vec2)) -> Option<(Vec2, Vec2)> {
     Some(match acc {
         None => (lo, hi),
         Some((alo, ahi)) => (
