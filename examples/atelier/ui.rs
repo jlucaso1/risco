@@ -124,16 +124,25 @@ fn draw_field(
     } else {
         (value, TEXT_DIM)
     };
-    let drawn = draw_fitted(
-        batch,
-        font,
-        shown,
-        rect.origin.x + 6.,
-        rect.origin.y + rect.size.height * 0.5 - 4.,
-        1.,
-        rect.size.width - 14.,
-        color,
-    )?;
+    // Multiline values draw one fitted line per row inside the
+    // taller content field instead of overflowing it.
+    let mut drawn = 0.;
+    for (row, line) in shown.split('\n').enumerate() {
+        let y = rect.origin.y + 8. + row as f32 * 12.;
+        if y + 8. > rect.origin.y + rect.size.height {
+            break;
+        }
+        drawn = draw_fitted(
+            batch,
+            font,
+            line,
+            rect.origin.x + 6.,
+            y,
+            1.,
+            rect.size.width - 14.,
+            color,
+        )?;
+    }
     if focused {
         let cursor_x = rect.origin.x + 6. + drawn + 1.;
         batch.canvas().rect(
