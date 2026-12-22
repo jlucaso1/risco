@@ -848,8 +848,16 @@ impl SpatialGrid {
         for cell in self.cells.values_mut() {
             cell.clear();
         }
+        // Container visibility hides the whole subtree from render
+        // culling and hit testing alike.
+        let mut stack: Vec<(NodeId, bool)> = Vec::new();
         for (index, node) in doc.nodes.iter().enumerate() {
-            if !node.visible || matches!(node.kind, Kind::Group) {
+            while stack.last().is_some_and(|(id, _)| Some(*id) != node.parent) {
+                stack.pop();
+            }
+            let ancestor_hidden = stack.last().is_some_and(|(_, hidden)| *hidden);
+            stack.push((node.id, ancestor_hidden || !node.visible));
+            if ancestor_hidden || !node.visible || matches!(node.kind, Kind::Group) {
                 continue;
             }
             let (lo, hi) = node.bounds();

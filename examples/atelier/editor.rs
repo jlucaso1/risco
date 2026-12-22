@@ -311,6 +311,7 @@ struct Presented {
     layer_scroll: usize,
     slider: bool,
     snap: bool,
+    hover_row: i64,
 }
 
 pub struct Editor {
@@ -549,6 +550,18 @@ impl Editor {
             || presented.layer_scroll != self.layer_scroll
             || presented.slider != self.slider.is_some()
             || presented.snap != self.snap_enabled
+            || presented.hover_row != self.hover_row(size)
+    }
+
+    fn hover_row(&self, size: [f32; 2]) -> i64 {
+        let layout_now = layout::compute(size);
+        let Some(rows) = layout_now.layers_rows_rect() else {
+            return -1;
+        };
+        if !layout::rect_contains(rows, self.pointer) {
+            return -1;
+        }
+        ((self.pointer.y - rows.origin.y) / layout::ROW_H) as i64
     }
 
     pub fn mark_presented(&mut self, size: [f32; 2]) {
@@ -559,6 +572,7 @@ impl Editor {
         let text = self.text_summary();
         let guides = self.snap_guides.len();
         let focus = self.focus_index();
+        let hover_row = self.hover_row(size);
         let presented = self.presented.get_or_insert_with(|| Presented {
             doc_version: 0,
             origin_bits: [0; 2],
@@ -576,6 +590,7 @@ impl Editor {
             layer_scroll: 0,
             slider: false,
             snap: false,
+            hover_row: -1,
         });
         presented.doc_version = self.doc.version;
         presented.origin_bits = [
@@ -597,6 +612,7 @@ impl Editor {
         presented.layer_scroll = self.layer_scroll;
         presented.slider = self.slider.is_some();
         presented.snap = self.snap_enabled;
+        presented.hover_row = hover_row;
     }
 
     fn push_history(&mut self, snapshot: Document) {
@@ -659,6 +675,7 @@ impl Editor {
         self.doc.version = self.version_counter;
         self.drag = Drag::None;
         self.drag_snapshot = None;
+        self.slider = None;
         self.pen = None;
         self.text_edit = None;
         self.snap_guides.clear();
@@ -2178,7 +2195,11 @@ impl Editor {
         let Focus::Field(field) = self.focus else {
             return true;
         };
-        let text = self.edit_buffer.trim().to_string();
+        let text = if field == FieldId::TextContent {
+            self.edit_buffer.clone()
+        } else {
+            self.edit_buffer.trim().to_string()
+        };
         match field {
             FieldId::DocName => {
                 if text.is_empty() {
@@ -2259,10 +2280,10 @@ impl Editor {
                 let old_xform = self.doc.get(id).map(|node| node.xform);
                 if let Some(node) = self.doc.get_mut(id) {
                     match field {
-                        FieldId::X => node.xform.origin.x = value,
-                        FieldId::Y => node.xform.origin.y = value,
-                        FieldId::W => node.xform.size.x = value.max(MIN_SIZE),
-                        FieldId::H => node.xform.size.y = value.max(MIN_SIZE),
+                        FieldId::X => node.xform.origin.x = value.clamp(-1e6, 1e6),
+                        FieldId::Y => node.xform.origin.y = value.clamp(-1e6, 1e6),
+                        FieldId::W => node.xform.size.x = value.clamp(MIN_SIZE, 1e5),
+                        FieldId::H => node.xform.size.y = value.clamp(MIN_SIZE, 1e5),
                         FieldId::Rotation => node.xform.rotation = value.to_radians(),
                         FieldId::Opacity => {
                             node.opacity = (value.clamp(0., 100.) / 100. * 255.).round() as u8
@@ -2276,7 +2297,7 @@ impl Editor {
                             let color = node.stroke.map_or(INK, |stroke| stroke.color);
                             node.stroke = Some(Stroke {
                                 color,
-                                width: value.max(0.5),
+                                width: value.clamp(0.5, 512.),
                             });
                         }
                         FieldId::FontSize => {
@@ -2556,7 +2577,11 @@ impl Editor {
             InspectorButton::TextLeft
             | InspectorButton::TextCenter
             | InspectorButton::TextRight => {
-                let Some(id) = self.single().map(|node| node.id) else {
+                let Some(id) = self
+                    .single()
+                    .filter(|node| matches!(node.kind, Kind::Text { .. }))
+                    .map(|node| node.id)
+                else {
                     return;
                 };
                 let align = match button {
@@ -2596,7 +2621,12 @@ impl Editor {
     }
 
     fn handle_inspector_press(&mut self, layout_now: layout::Layout) -> bool {
-        if layout_now.inspector.is_none() {
+        let Some(panel) = layout_now.inspector else {
+            return false;
+        };
+        // Sections below the panel bottom are not drawn; their hit
+        // rects must not act either.
+        if self.pointer.y > panel.origin.y + panel.size.height {
             return false;
         }
         for field in FieldId::ORDER {
@@ -2921,6 +2951,9 @@ impl Editor {
                         if !self.commit_field() {
                             return;
                         }
+                    }
+                    if layout_now.in_chrome(self.pointer) && self.text_edit.is_some() {
+                        self.commit_text_edit();
                     }
                     if self.handle_topbar_press(layout_now, size) {
                         return;
@@ -3437,14 +3470,14 @@ fn write_num(out: &mut String, value: f32) {
         let _ = write!(out, "{}", value.round() as i64);
         return;
     }
-    let mut text = format!("{value:.2}");
-    while text.ends_with('0') {
-        text.pop();
+    let start = out.len();
+    let _ = write!(out, "{value:.2}");
+    while out[start..].ends_with('0') {
+        out.pop();
     }
-    if text.ends_with('.') {
-        text.pop();
+    if out[start..].ends_with('.') {
+        out.pop();
     }
-    out.push_str(&text);
 }
 
 fn line_bounds(content: &str, at: usize) -> (usize, usize) {
