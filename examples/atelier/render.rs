@@ -161,7 +161,9 @@ pub(crate) fn stroke_outline(
         let mut orig2 = 0f32;
         let mut plus2 = 0f32;
         let mut minus2 = 0f32;
-        let mut reversed_edge = false;
+        let mut perimeter = 0f32;
+        let mut reversed_plus = 0f32;
+        let mut reversed_minus = 0f32;
         for i in 0..points.len() {
             let j = (i + 1) % points.len();
             orig2 += points[i].x * points[j].y - points[j].x * points[i].y;
@@ -171,17 +173,28 @@ pub(crate) fn stroke_outline(
             let (c, d) = (points[i] - oi, points[j] - oj);
             minus2 += c.x * d.y - d.x * c.y;
             let edge = points[j] - points[i];
+            let edge_len = edge.len();
+            perimeter += edge_len;
             let dot = |v: Vec2| v.x * edge.x + v.y * edge.y;
-            if edge.x * edge.x + edge.y * edge.y > 0. && (dot(b - a) <= 0. || dot(d - c) <= 0.) {
-                reversed_edge = true;
+            if edge_len > 0. {
+                if dot(b - a) <= 0. {
+                    reversed_plus += edge_len;
+                }
+                if dot(d - c) <= 0. {
+                    reversed_minus += edge_len;
+                }
             }
         }
-        let inward2 = if plus2.abs() <= minus2.abs() {
-            plus2
+        let (inward2, reversed_inward) = if plus2.abs() <= minus2.abs() {
+            (plus2, reversed_plus)
         } else {
-            minus2
+            (minus2, reversed_minus)
         };
-        let collapsed = reversed_edge
+        // A rounded corner narrower than the stroke reverses only
+        // its short arc edges while the interior hole remains;
+        // collapse of the whole interior reverses most of the
+        // perimeter. Only the latter fills the outward contour.
+        let collapsed = reversed_inward > perimeter * 0.5
             || orig2 == 0.
             || inward2.signum() != orig2.signum()
             || inward2.abs() >= orig2.abs();
@@ -849,10 +862,15 @@ impl Painter {
                     } else {
                         let mut triangles = Vec::new();
                         triangulate_clip(ring, ear_indices, &mut triangles);
-                        if tess_cache.len() >= 64 {
-                            tess_cache.clear();
+                        // Bounded admission: once full, keep the
+                        // retained entries instead of flushing them
+                        // all, which would make every retained path
+                        // miss again on the next redraw. Paths past
+                        // the limit still emit, just uncached.
+                        if tess_cache.len() < 64 || tess_cache.contains_key(&node.id) {
+                            tess_cache
+                                .insert(node.id, (fingerprint, ring.len(), triangles.clone()));
                         }
-                        tess_cache.insert(node.id, (fingerprint, ring.len(), triangles.clone()));
                         emit_triangles(flat, ring, &triangles, color)?;
                     }
                 }
@@ -1586,6 +1604,51 @@ mod tests {
         // band edge alike, single coverage keeps alpha uniform.
         assert_eq!(coverage(Vec2::new(145., 151.)), 1);
         assert_eq!(coverage(Vec2::new(10., 151.)), 1);
+    }
+
+    #[test]
+    fn rounded_corner_collapse_keeps_the_interior_hole() {
+        let mut doc = Document::empty("t");
+        let id = doc.mint().unwrap();
+        let mut node = Node::new(
+            id,
+            "box",
+            Kind::Rect,
+            Xform::new(Vec2::new(100., 100.), Vec2::new(100., 100.)),
+        );
+        node.corner_radius = 10.;
+        node.stroke = Some(Stroke {
+            color: [255, 255, 255, 128],
+            width: 24.,
+        });
+        doc.add(None, node);
+        let mut editor = Editor::new(doc);
+        let font = BitmapFont::new(&GLYPHS_FOR_TEST, Some('?')).unwrap();
+        let mut painter = Painter::new(test_image());
+        let _frame = painter
+            .render(&mut editor, [800., 600.], 1., None, font)
+            .unwrap();
+        let stroke: Color = [255, 255, 255, 128];
+        let point = editor.to_screen(Vec2::new(150., 150.));
+        let covered = painter.flat[0]
+            .vertices()
+            .chunks(3)
+            .filter(|triangle| triangle.iter().all(|vertex| vertex.color == stroke))
+            .filter(|triangle| {
+                let (a, b, c) = (
+                    triangle[0].position,
+                    triangle[1].position,
+                    triangle[2].position,
+                );
+                let area = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]);
+                let alpha =
+                    ((b[1] - c[1]) * (point.x - c[0]) + (c[0] - b[0]) * (point.y - c[1])) / area;
+                let beta =
+                    ((c[1] - a[1]) * (point.x - c[0]) + (a[0] - c[0]) * (point.y - c[1])) / area;
+                alpha >= -0.01 && beta >= -0.01 && alpha + beta <= 1.01
+            })
+            .count();
+        assert_eq!(covered, 0, "center hole must stay unpainted");
     }
 
     #[test]
