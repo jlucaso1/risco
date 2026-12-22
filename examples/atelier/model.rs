@@ -733,6 +733,19 @@ impl Document {
     }
 
     #[cfg(test)]
+    pub(crate) fn add_for_test(
+        &mut self,
+        name: &str,
+        kind: Kind,
+        origin: Vec2,
+        size: Vec2,
+    ) -> NodeId {
+        let id = self.mint().unwrap();
+        self.add(None, Node::new(id, name, kind, Xform::new(origin, size)));
+        id
+    }
+
+    #[cfg(test)]
     pub fn descendants(&self, id: NodeId) -> Vec<NodeId> {
         match self.index(id) {
             Some(index) => {
@@ -1376,12 +1389,6 @@ pub fn demo_document() -> Document {
 mod tests {
     use super::*;
 
-    fn add(doc: &mut Document, name: &str, kind: Kind, origin: Vec2, size: Vec2) -> NodeId {
-        let id = doc.mint().unwrap();
-        doc.add(None, Node::new(id, name, kind, Xform::new(origin, size)));
-        id
-    }
-
     fn node<'a>(doc: &'a Document, name: &str) -> &'a Node {
         doc.nodes
             .iter()
@@ -1443,16 +1450,9 @@ mod tests {
     #[test]
     fn hit_testing_respects_topmost_ellipse_and_rotation() {
         let mut doc = Document::empty("t");
-        let base = add(
-            &mut doc,
-            "base",
-            Kind::Rect,
-            Vec2::new(0., 0.),
-            Vec2::new(100., 100.),
-        );
+        let base = doc.add_for_test("base", Kind::Rect, Vec2::new(0., 0.), Vec2::new(100., 100.));
         doc.get_mut(base).unwrap().fill = Some([1, 1, 1, 255]);
-        let top = add(
-            &mut doc,
+        let top = doc.add_for_test(
             "top",
             Kind::Ellipse,
             Vec2::new(25., 25.),
@@ -1530,8 +1530,7 @@ mod tests {
         let anchors = [(0., 0.), (100., 0.), (100., 100.)]
             .map(|(x, y)| Anchor::plain(Vec2::new(x, y)))
             .into();
-        let id = add(
-            &mut doc,
+        let id = doc.add_for_test(
             "tri",
             Kind::Path {
                 anchors,
@@ -1550,8 +1549,7 @@ mod tests {
     #[test]
     fn text_bounds_cover_glyphs_past_a_shrunken_box() {
         let mut doc = Document::empty("t");
-        let id = add(
-            &mut doc,
+        let id = doc.add_for_test(
             "label",
             Kind::Text {
                 content: "abcdefghij".to_string(),
@@ -1574,13 +1572,7 @@ mod tests {
     #[test]
     fn oversized_bounds_use_the_overflow_list_not_billions_of_cells() {
         let mut doc = Document::empty("t");
-        let id = add(
-            &mut doc,
-            "huge",
-            Kind::Rect,
-            Vec2::new(0., 0.),
-            Vec2::new(1e9, 1e9),
-        );
+        let id = doc.add_for_test("huge", Kind::Rect, Vec2::new(0., 0.), Vec2::new(1e9, 1e9));
         doc.get_mut(id).unwrap().fill = Some([1, 1, 1, 255]);
         let mut grid = SpatialGrid::default();
         grid.ensure(&doc);
@@ -1600,8 +1592,7 @@ mod tests {
     #[test]
     fn stroke_bounds_cover_the_minimum_painted_width() {
         let mut doc = Document::empty("t");
-        let id = add(
-            &mut doc,
+        let id = doc.add_for_test(
             "card",
             Kind::Rect,
             Vec2::new(100., 100.),

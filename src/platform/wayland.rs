@@ -2762,15 +2762,23 @@ impl Connection {
         Ok(())
     }
 
+    /// The toplevel proxy, or the invalid-window error every
+    /// toplevel request reports before the window exists.
+    fn toplevel(&self) -> DrawResult<Ptr> {
+        let top = self.state.top.get();
+        if top.is_null() {
+            Err(Error::InvalidWindow)
+        } else {
+            Ok(top)
+        }
+    }
+
     pub fn set_title(&self, title: &CStr) -> DrawResult {
         check_title(title)?;
-        let s = &self.state;
-        if s.top.get().is_null() {
-            return Err(Error::InvalidWindow);
-        }
+        let top = self.toplevel()?;
         // SAFETY: The toplevel belongs to this connection.
         unsafe {
-            marshal!(s.top.get(), 2, s.wm_version.get().max(1), title.as_ptr());
+            marshal!(top, 2, self.state.wm_version.get().max(1), title.as_ptr());
         }
         Ok(())
     }
@@ -2787,9 +2795,7 @@ impl Connection {
             return Ok(());
         }
         let s = &self.state;
-        if s.top.get().is_null() {
-            return Err(Error::InvalidWindow);
-        }
+        self.toplevel()?;
         s.min_size.set(minimum);
         s.max_size.set(maximum);
         let version = s.wm_version.get().max(1);
@@ -2824,13 +2830,11 @@ impl Connection {
 
     pub fn set_maximized(&self, maximized: bool) -> DrawResult {
         let s = &self.state;
-        if s.top.get().is_null() {
-            return Err(Error::InvalidWindow);
-        }
+        let top = self.toplevel()?;
         // SAFETY: The toplevel belongs to this connection.
         unsafe {
             marshal!(
-                s.top.get(),
+                top,
                 if maximized { 9 } else { 10 },
                 s.wm_version.get().max(1)
             );
@@ -2840,34 +2844,24 @@ impl Connection {
 
     pub fn set_fullscreen(&self, fullscreen: bool) -> DrawResult {
         let s = &self.state;
-        if s.top.get().is_null() {
-            return Err(Error::InvalidWindow);
-        }
+        let top = self.toplevel()?;
         // SAFETY: The toplevel belongs to this connection. The
         // output argument is null, so the compositor chooses.
         unsafe {
             if fullscreen {
-                marshal!(
-                    s.top.get(),
-                    11,
-                    s.wm_version.get().max(1),
-                    null_mut::<c_void>()
-                );
+                marshal!(top, 11, s.wm_version.get().max(1), null_mut::<c_void>());
             } else {
-                wl_proxy_marshal_flags(s.top.get(), 12, null(), s.wm_version.get().max(1), 0);
+                wl_proxy_marshal_flags(top, 12, null(), s.wm_version.get().max(1), 0);
             }
         }
         Ok(())
     }
 
     pub fn minimize(&self) -> DrawResult {
-        let s = &self.state;
-        if s.top.get().is_null() {
-            return Err(Error::InvalidWindow);
-        }
+        let top = self.toplevel()?;
         // SAFETY: The toplevel belongs to this connection.
         unsafe {
-            wl_proxy_marshal_flags(s.top.get(), 13, null(), s.wm_version.get().max(1), 0);
+            wl_proxy_marshal_flags(top, 13, null(), self.state.wm_version.get().max(1), 0);
         }
         Ok(())
     }

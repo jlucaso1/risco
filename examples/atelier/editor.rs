@@ -410,6 +410,30 @@ fn word_range_at(text: &str, at: usize) -> (usize, usize) {
     (prev_word_boundary(text, at), hi)
 }
 
+/// Byte range one Backspace or Delete removes at `caret`: a word
+/// with Ctrl, one character otherwise, empty at the text edge.
+/// Shared by inspector fields and canvas text editing.
+fn delete_range(content: &str, caret: usize, ctrl: bool, forward: bool) -> (usize, usize) {
+    let caret = caret.min(content.len());
+    match (ctrl, forward) {
+        (true, true) => (caret, next_word_boundary(content, caret)),
+        (true, false) => (prev_word_boundary(content, caret), caret),
+        (false, true) => (caret, Editor::next_char_boundary(content, caret)),
+        (false, false) => (Editor::prev_char_boundary(content, caret), caret),
+    }
+}
+
+/// Caret target for Left or Right: a word jump with Ctrl, one
+/// character otherwise.
+fn horizontal_target(content: &str, caret: usize, ctrl: bool, key: Key) -> usize {
+    match (ctrl, key == Key::LEFT) {
+        (true, true) => prev_word_boundary(content, caret),
+        (true, false) => next_word_boundary(content, caret),
+        (false, true) => Editor::prev_char_boundary(content, caret),
+        (false, false) => Editor::next_char_boundary(content, caret),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TextEdit {
     pub id: NodeId,
@@ -1244,6 +1268,15 @@ impl Editor {
         None
     }
 
+    fn set_rotation(&mut self, id: NodeId, rotation: f32) {
+        if let Some(node) = self.doc.get_mut(id)
+            && node.xform.rotation != rotation
+        {
+            node.xform.rotation = rotation;
+            self.doc.touch();
+        }
+    }
+
     fn select_only(&mut self, id: NodeId) {
         self.selection.clear();
         self.selection.push(id);
@@ -1370,12 +1403,7 @@ impl Editor {
             } if revert => {
                 let (id, rotation) = (*id, *start_rotation);
                 restore_subtree(&mut self.doc.nodes, subtree);
-                if let Some(node) = self.doc.get_mut(id)
-                    && node.xform.rotation != rotation
-                {
-                    node.xform.rotation = rotation;
-                    self.doc.touch();
-                }
+                self.set_rotation(id, rotation);
             }
             Drag::PenAnchor {
                 id,
@@ -2440,31 +2468,12 @@ impl Editor {
                 // insert_text consumes the selection, like typing.
                 self.insert_text("\n");
             }
-            Key::BACKSPACE => {
+            Key::BACKSPACE | Key::DELETE => {
                 if !self.delete_text_range() {
                     self.edit_text_mut(|content, state| {
-                        if ctrl {
-                            let target = prev_word_boundary(content, state.caret);
-                            content.replace_range(target..state.caret, "");
-                            state.caret = target;
-                        } else if state.caret > 0 {
-                            let prev = Self::prev_char_boundary(content, state.caret);
-                            content.replace_range(prev..state.caret, "");
-                            state.caret = prev;
-                        }
-                    });
-                }
-            }
-            Key::DELETE => {
-                if !self.delete_text_range() {
-                    self.edit_text_mut(|content, state| {
-                        if ctrl {
-                            let target = next_word_boundary(content, state.caret);
-                            content.replace_range(state.caret..target, "");
-                        } else if state.caret < content.len() {
-                            let next = Self::next_char_boundary(content, state.caret);
-                            content.replace_range(state.caret..next, "");
-                        }
+                        let (lo, hi) = delete_range(content, state.caret, ctrl, key == Key::DELETE);
+                        content.replace_range(lo..hi, "");
+                        state.caret = lo;
                     });
                 }
             }
@@ -2490,17 +2499,7 @@ impl Editor {
                     }
                     return;
                 }
-                let target = if key == Key::LEFT {
-                    if ctrl {
-                        prev_word_boundary(content, state.caret)
-                    } else {
-                        Self::prev_char_boundary(content, state.caret)
-                    }
-                } else if ctrl {
-                    next_word_boundary(content, state.caret)
-                } else {
-                    Self::next_char_boundary(content, state.caret)
-                };
+                let target = horizontal_target(content, state.caret, ctrl, key);
                 if let Some(edit) = &mut self.text_edit {
                     edit.edit.move_to(target, shift);
                 }
@@ -3044,31 +3043,12 @@ impl Editor {
                     self.start_field(next);
                 }
             }
-            Key::BACKSPACE => {
+            Key::BACKSPACE | Key::DELETE => {
                 if !self.field_delete_selection() {
                     let caret = self.field_edit.caret.min(self.edit_buffer.len());
-                    if ctrl {
-                        let target = prev_word_boundary(&self.edit_buffer, caret);
-                        if target != caret {
-                            self.field_replace_range(target, caret, "");
-                        }
-                    } else if caret > 0 {
-                        let prev = Self::prev_char_boundary(&self.edit_buffer, caret);
-                        self.field_replace_range(prev, caret, "");
-                    }
-                }
-            }
-            Key::DELETE => {
-                if !self.field_delete_selection() {
-                    let caret = self.field_edit.caret.min(self.edit_buffer.len());
-                    if ctrl {
-                        let target = next_word_boundary(&self.edit_buffer, caret);
-                        if target != caret {
-                            self.field_replace_range(caret, target, "");
-                        }
-                    } else if caret < self.edit_buffer.len() {
-                        let next = Self::next_char_boundary(&self.edit_buffer, caret);
-                        self.field_replace_range(caret, next, "");
+                    let (lo, hi) = delete_range(&self.edit_buffer, caret, ctrl, key == Key::DELETE);
+                    if lo != hi {
+                        self.field_replace_range(lo, hi, "");
                     }
                 }
             }
@@ -3081,17 +3061,7 @@ impl Editor {
                     return;
                 }
                 let caret = self.field_edit.caret.min(len);
-                let target = if key == Key::LEFT {
-                    if ctrl {
-                        prev_word_boundary(&self.edit_buffer, caret)
-                    } else {
-                        Self::prev_char_boundary(&self.edit_buffer, caret)
-                    }
-                } else if ctrl {
-                    next_word_boundary(&self.edit_buffer, caret)
-                } else {
-                    Self::next_char_boundary(&self.edit_buffer, caret)
-                };
+                let target = horizontal_target(&self.edit_buffer, caret, ctrl, key);
                 self.field_edit.move_to(target, shift);
             }
             Key::HOME | Key::END => {
@@ -3517,12 +3487,7 @@ impl Editor {
                         }
                         let (id, start) = (*id, *start);
                         let subtree = std::mem::take(subtree);
-                        if let Some(node) = self.doc.get_mut(id)
-                            && node.xform.rotation != rotation
-                        {
-                            node.xform.rotation = rotation;
-                            self.doc.touch();
-                        }
+                        self.set_rotation(id, rotation);
                         let delta = rotation - start.rotation;
                         {
                             // Rebuild even at delta zero so returning

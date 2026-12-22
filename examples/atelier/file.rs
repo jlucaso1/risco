@@ -771,12 +771,6 @@ mod tests {
     use super::*;
     use crate::model::demo_document;
 
-    fn add(doc: &mut Document, name: &str, kind: Kind, origin: Vec2, size: Vec2) -> NodeId {
-        let id = doc.mint().unwrap();
-        doc.add(None, Node::new(id, name, kind, Xform::new(origin, size)));
-        id
-    }
-
     #[test]
     fn demo_document_round_trips_exactly() {
         let doc = demo_document();
@@ -790,8 +784,7 @@ mod tests {
     #[test]
     fn text_with_spaces_and_newlines_round_trips() {
         let mut doc = Document::empty("a b");
-        let id = add(
-            &mut doc,
+        let id = doc.add_for_test(
             "my label",
             Kind::Text {
                 content: "hello world\nsecond line \\ tab\t".to_string(),
@@ -842,8 +835,7 @@ mod tests {
     #[test]
     fn duplicated_geometry_past_the_old_limit_round_trips_exactly() {
         let mut doc = Document::empty("t");
-        add(
-            &mut doc,
+        doc.add_for_test(
             "edge",
             Kind::Rect,
             Vec2::new(1_000_016., -1_000_016.),
@@ -856,8 +848,7 @@ mod tests {
     #[test]
     fn hidden_container_children_stay_out_of_svg_and_its_viewport() {
         let mut doc = Document::empty("t");
-        let group_id = add(
-            &mut doc,
+        let group_id = doc.add_for_test(
             "secret",
             Kind::Group,
             Vec2::new(5000., 5000.),
@@ -873,13 +864,8 @@ mod tests {
         );
         child.fill = Some([255, 0, 0, 255]);
         doc.add(Some(group_id), child).unwrap();
-        let visible_id = add(
-            &mut doc,
-            "shown",
-            Kind::Rect,
-            Vec2::new(0., 0.),
-            Vec2::new(10., 10.),
-        );
+        let visible_id =
+            doc.add_for_test("shown", Kind::Rect, Vec2::new(0., 0.), Vec2::new(10., 10.));
         doc.get_mut(visible_id).unwrap().fill = Some([0, 255, 0, 255]);
         let svg = export_svg(&doc);
         assert!(!svg.contains("5000"), "{svg}");
@@ -913,8 +899,7 @@ mod tests {
     #[test]
     fn svg_text_alignment_is_computed_per_line() {
         let mut doc = Document::empty("t");
-        add(
-            &mut doc,
+        doc.add_for_test(
             "label",
             Kind::Text {
                 content: "AAAAAAAAAA\nA".to_string(),
