@@ -87,6 +87,52 @@ pub(crate) fn stroke_segment(
     )
 }
 
+/// Inset a closed ring by `half` px along miter offsets toward
+/// its centroid. With reduced node opacity, filling only inside
+/// the stroke's inner edge keeps fill and stroke from applying
+/// the opacity twice in their overlap (SVG group opacity).
+fn inset_ring(points: &[Vec2], half: f32, out: &mut Vec<Vec2>) {
+    out.clear();
+    if points.len() < 3 || half <= 0. {
+        out.extend_from_slice(points);
+        return;
+    }
+    let centroid = points
+        .iter()
+        .fold(Vec2::new(0., 0.), |sum, point| sum + *point)
+        * (1. / points.len() as f32);
+    let dir = |from: Vec2, to: Vec2| -> Option<Vec2> {
+        let delta = to - from;
+        let len = delta.len();
+        (len > 0. && len.is_finite()).then(|| delta * (1. / len))
+    };
+    for index in 0..points.len() {
+        let point = points[index];
+        let prev = dir(points[(index + points.len() - 1) % points.len()], point);
+        let next = dir(point, points[(index + 1) % points.len()]);
+        let normal = |d: Vec2| Vec2::new(-d.y, d.x);
+        let offset = match (prev, next) {
+            (Some(prev), Some(next)) => {
+                let (np, nn) = (normal(prev), normal(next));
+                let mut miter = np + nn;
+                if (miter.x * (centroid.x - point.x) + miter.y * (centroid.y - point.y)) < 0. {
+                    miter = miter * -1.;
+                }
+                let len = miter.len();
+                if len <= 0.001 {
+                    Vec2::new(0., 0.)
+                } else {
+                    let miter = miter * (1. / len);
+                    let dot = (miter.x * nn.x + miter.y * nn.y).abs();
+                    miter * (half / dot.max(0.25)).min(half * 2.)
+                }
+            }
+            _ => Vec2::new(0., 0.),
+        };
+        out.push(point + offset);
+    }
+}
+
 pub(crate) fn stroke_outline(
     batch: &mut Batch,
     points: &[Vec2],
@@ -785,7 +831,15 @@ impl Painter {
                     // Ear clipping: a centroid fan spills outside
                     // concave paths.
                     let ring = &points[..points.len().saturating_sub(1)];
-                    triangulate(flat, ring, ear_indices, with_opacity(fill, opacity))?;
+                    if opacity < 255 && node.stroke.is_some() {
+                        let half = node.stroke.map_or(0., |stroke| stroke.width * zoom * 0.5);
+                        inset_ring(ring, half, scratch);
+                        let inset = std::mem::take(scratch);
+                        triangulate(flat, &inset, ear_indices, with_opacity(fill, opacity))?;
+                        *scratch = inset;
+                    } else {
+                        triangulate(flat, ring, ear_indices, with_opacity(fill, opacity))?;
+                    }
                 }
                 if let Some(stroke) = node.stroke {
                     // Closed paths pass the unique ring with the
@@ -826,9 +880,17 @@ impl Painter {
                 if let Some(fill) = node.fill {
                     let center = proj(camera, origin, node, node.xform.size * 0.5);
                     let color = with_opacity(fill, opacity);
-                    let points = std::mem::take(scratch);
-                    fan(flat, center, &points, color)?;
-                    *scratch = points;
+                    if opacity < 255 && node.stroke.is_some() {
+                        let half = node.stroke.map_or(0., |stroke| stroke.width * zoom * 0.5);
+                        inset_ring(scratch, half, path_points);
+                        let inset = std::mem::take(path_points);
+                        fan(flat, center, &inset, color)?;
+                        *path_points = inset;
+                    } else {
+                        let points = std::mem::take(scratch);
+                        fan(flat, center, &points, color)?;
+                        *scratch = points;
+                    }
                 }
                 if let Some(stroke) = node.stroke {
                     let color = with_opacity(stroke.color, opacity);

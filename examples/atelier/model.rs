@@ -803,11 +803,18 @@ impl Document {
     }
 
     /// Union of every node bounds in one pass over the slice.
+    /// Union of painted bounds (strokes, text overflow) over
+    /// effectively visible nodes, for fit-to-view: transform
+    /// boxes alone crop artwork that extends past them.
     pub fn union_all_aabb(&self) -> Option<(Vec2, Vec2)> {
+        let visible = self.effective_visible();
         let mut lo: Option<Vec2> = None;
         let mut hi: Option<Vec2> = None;
-        for node in &self.nodes {
-            let (node_lo, node_hi) = node.xform.aabb();
+        for (node, shown) in self.nodes.iter().zip(&visible) {
+            if !shown || matches!(node.kind, Kind::Group) {
+                continue;
+            }
+            let (node_lo, node_hi) = node.bounds();
             lo = Some(match lo {
                 Some(current) => Vec2::new(current.x.min(node_lo.x), current.y.min(node_lo.y)),
                 None => node_lo,

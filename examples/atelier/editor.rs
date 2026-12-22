@@ -3370,6 +3370,11 @@ impl Editor {
                     if self.text_edit.is_some() {
                         self.commit_text_edit();
                     }
+                    // Commit any active geometry drag first:
+                    // replacing it with a pan would strand its
+                    // snapshot, and Escape during the pan would
+                    // discard the snapshot without restoring.
+                    self.end_drag_for_structural_edit();
                     self.drag = Drag::Pan {
                         start_screen: self.pointer,
                         start_origin: self.camera.origin,
