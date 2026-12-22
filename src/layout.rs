@@ -803,7 +803,20 @@ const L_DIGITS: &[(u32, u32)] = &[
 #[cfg(any(feature = "vector-font", test))]
 fn bidi_class(ch: char) -> Bidi {
     let cp = ch as u32;
-    if matches!(cp, 0x200C | 0x200D | 0x200E | 0x200F | 0x00AD | 0xFEFF)
+    // Directional marks are strong characters, not neutrals: they
+    // set the preceding-strong context for W2/W7 and take implicit
+    // levels like any other strong character, even though shaping
+    // draws nothing for them.
+    if cp == 0x200E {
+        return Bidi::L;
+    }
+    if cp == 0x200F {
+        return Bidi::R;
+    }
+    if cp == 0x061C {
+        return Bidi::AL;
+    }
+    if matches!(cp, 0x200C | 0x200D | 0x00AD | 0xFEFF)
         || (0x202A..=0x202E).contains(&cp)
         || (0x2060..=0x2064).contains(&cp)
         || (0x2066..=0x206F).contains(&cp)
@@ -1254,6 +1267,15 @@ mod tests {
         // A BN joiner inherits its neighbours level without
         // splitting the run around it.
         assert_eq!(visual("a ב\u{200C}ג"), "a ג\u{200C}ב");
+        // Directional marks are strong: RLM makes following
+        // European numbers stay numbers (W7 sees R, not the Latin
+        // before it), and ALM turns them Arabic numbers (W2).
+        assert_eq!(visual("abc\u{200F} 123"), "abc123 \u{200F}");
+        assert_eq!(visual("abc\u{61C}123"), "abc123\u{61C}");
+        assert_eq!(
+            visual("\u{5D0}\u{5D1}\u{5D2}\u{200E} 123"),
+            "\u{200E} 123\u{5D2}\u{5D1}\u{5D0}"
+        );
         // Neutral runs at a paragraph edge take the embedding
         // direction on the missing side, not the final word's.
         assert_eq!(visual("אבג 1\u{200D}23"), "1\u{200D}23 גבא");
