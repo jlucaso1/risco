@@ -1,5 +1,6 @@
+use crate::layout::{self, InspectorButton, SliderKind, TopButton};
 use crate::model::*;
-use risco::{Color, InputEvent, Key, PointerAxis, PointerButton};
+use risco::{BitmapFont, Color, InputEvent, Key, PointerAxis, PointerButton};
 
 pub const PALETTE: [Color; 6] = [
     [87, 248, 206, 255],
@@ -10,6 +11,91 @@ pub const PALETTE: [Color; 6] = [
     [238, 245, 255, 255],
 ];
 
+const INK: Color = [24, 24, 28, 255];
+
+pub const SWATCHES: [Color; 12] = [
+    [255, 255, 255, 255],
+    [220, 220, 225, 255],
+    [160, 160, 165, 255],
+    [40, 40, 45, 255],
+    [255, 90, 80, 255],
+    [255, 170, 60, 255],
+    [87, 248, 206, 255],
+    [80, 200, 120, 255],
+    [37, 168, 229, 255],
+    [80, 120, 255, 255],
+    [163, 126, 248, 255],
+    [255, 110, 180, 255],
+];
+
+pub const INSPECTOR_BUTTONS: [InspectorButton; 19] = [
+    InspectorButton::BringForward,
+    InspectorButton::SendBackward,
+    InspectorButton::Duplicate,
+    InspectorButton::Group,
+    InspectorButton::Ungroup,
+    InspectorButton::Delete,
+    InspectorButton::Align(AlignMode::Left),
+    InspectorButton::Align(AlignMode::CenterX),
+    InspectorButton::Align(AlignMode::Right),
+    InspectorButton::Align(AlignMode::Top),
+    InspectorButton::Align(AlignMode::CenterY),
+    InspectorButton::Align(AlignMode::Bottom),
+    InspectorButton::DistributeH,
+    InspectorButton::DistributeV,
+    InspectorButton::TextLeft,
+    InspectorButton::TextCenter,
+    InspectorButton::TextRight,
+    InspectorButton::FillNone,
+    InspectorButton::StrokeNone,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldId {
+    DocName,
+    NodeName,
+    X,
+    Y,
+    W,
+    H,
+    Rotation,
+    Opacity,
+    Radius,
+    StrokeWidth,
+    FontSize,
+    TextContent,
+}
+
+impl FieldId {
+    pub const ORDER: [Self; 12] = [
+        Self::DocName,
+        Self::NodeName,
+        Self::X,
+        Self::Y,
+        Self::W,
+        Self::H,
+        Self::Rotation,
+        Self::Opacity,
+        Self::Radius,
+        Self::StrokeWidth,
+        Self::FontSize,
+        Self::TextContent,
+    ];
+
+    pub fn index(self) -> usize {
+        Self::ORDER
+            .iter()
+            .position(|candidate| *candidate == self)
+            .unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Canvas,
+    Field(FieldId),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Move,
@@ -17,12 +103,31 @@ pub enum Tool {
     Rect,
     Ellipse,
     Line,
+    Polygon,
+    Star,
+    Pen,
+    Image,
     Text,
     Hand,
     Zoom,
 }
 
 impl Tool {
+    pub const ORDER: [Self; 12] = [
+        Self::Move,
+        Self::Frame,
+        Self::Rect,
+        Self::Ellipse,
+        Self::Line,
+        Self::Polygon,
+        Self::Star,
+        Self::Pen,
+        Self::Image,
+        Self::Text,
+        Self::Hand,
+        Self::Zoom,
+    ];
+
     pub fn from_key(key: Key) -> Option<Self> {
         Some(match key {
             Key::V => Self::Move,
@@ -30,6 +135,7 @@ impl Tool {
             Key::R => Self::Rect,
             Key::O => Self::Ellipse,
             Key::L => Self::Line,
+            Key::P => Self::Pen,
             Key::T => Self::Text,
             Key::H => Self::Hand,
             Key::Z => Self::Zoom,
@@ -71,6 +177,26 @@ pub enum HitKind {
     Resize(Handle8),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlignMode {
+    Left,
+    CenterX,
+    Right,
+    Top,
+    CenterY,
+    Bottom,
+}
+
+/// Descendant state at handle-drag start. Group/frame handles move
+/// the whole subtree, and each motion rebuilds descendants from
+/// this snapshot so repeated motions do not compound.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubtreeStart {
+    index: usize,
+    xform: Xform,
+    anchors: Option<Vec<Anchor>>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Drag {
     None,
@@ -92,11 +218,14 @@ pub enum Drag {
         /// Path payload at drag start. Resizing scales anchors in
         /// place, so cancelling must restore them with the transform.
         start_anchors: Option<Vec<Anchor>>,
+        subtree: Vec<SubtreeStart>,
     },
     Rotate {
         id: NodeId,
         start_pointer_angle: f32,
         start_rotation: f32,
+        start: Xform,
+        subtree: Vec<SubtreeStart>,
     },
     Create {
         tool: Tool,
@@ -109,12 +238,46 @@ pub enum Drag {
         cur_world: Vec2,
         additive: bool,
     },
+    PenNew,
+    PenAnchor {
+        id: NodeId,
+        index: usize,
+        start_world: Vec2,
+        start_anchor: Anchor,
+        start: Xform,
+        /// Whole path at drag start. Refitting bounds rebases every
+        /// anchor, so each motion rebuilds from this snapshot and
+        /// cancelling restores it exactly.
+        start_anchors: Vec<Anchor>,
+    },
+    PenHandle {
+        id: NodeId,
+        index: usize,
+        out: bool,
+        start_world: Vec2,
+        start_anchor: Anchor,
+        start: Xform,
+        start_anchors: Vec<Anchor>,
+    },
 }
 
 impl Drag {
     pub fn is_active(&self) -> bool {
         !matches!(self, Self::None)
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct PenState {
+    pub anchors: Vec<Anchor>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TextEdit {
+    pub id: NodeId,
+    pub cursor: usize,
+    pub anchor: Option<usize>,
+    before: Document,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -126,6 +289,8 @@ enum DragSummary {
     Rotate(Vec2),
     Create { tool: Tool, start: Vec2, cur: Vec2 },
     Marquee { start: Vec2, cur: Vec2 },
+    PenNew(Vec2),
+    PenEdit(Vec2),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -137,6 +302,18 @@ struct Presented {
     selection: Vec<NodeId>,
     tool: Tool,
     drag: DragSummary,
+    pen: (usize, [u32; 2]),
+    text: (i64, i64, i64),
+    guides: usize,
+    focus: i64,
+    edit_buffer: String,
+    field_error: bool,
+    layer_scroll: usize,
+    slider: bool,
+    status: String,
+    dirty: bool,
+    snap: bool,
+    hover_row: i64,
 }
 
 pub struct Editor {
@@ -149,18 +326,58 @@ pub struct Editor {
     pub pointer: Vec2,
     pub fitted: bool,
     pub quit: bool,
+    pub pen: Option<PenState>,
+    pub text_edit: Option<TextEdit>,
+    pub snap_enabled: bool,
+    pub snap_guides: Vec<(bool, f32)>,
+    pub font: BitmapFont<'static>,
+    pub focus: Focus,
+    pub edit_buffer: String,
+    pub field_error: bool,
+    pub layer_scroll: usize,
+    last_layer_selection: Vec<NodeId>,
+    pub slider: Option<SliderKind>,
+    pub route: &'static str,
+    pub doc_path: Option<std::path::PathBuf>,
+    pub status: String,
+    saved_version: Option<u64>,
+    canvas_origin: Vec2,
+    last_size: [f32; 2],
     shift_l: bool,
     shift_r: bool,
+    alt_l: bool,
+    alt_r: bool,
     ctrl_l: bool,
     ctrl_r: bool,
     space: bool,
     next_color: usize,
     presented: Option<Presented>,
     scratch: Vec<usize>,
+    snap_scratch: SnapScratch,
+    undo: Vec<Document>,
+    redo: Vec<Document>,
+    drag_snapshot: Option<Document>,
+    clipboard: Vec<Vec<Node>>,
+    paste_count: u32,
+    last_press: Option<(Vec2, std::time::Instant)>,
+    version_counter: u64,
+}
+
+fn history_cap(nodes: usize) -> usize {
+    if nodes > 2000 {
+        8
+    } else if nodes > 200 {
+        32
+    } else {
+        100
+    }
 }
 
 impl Editor {
     pub fn new(doc: Document) -> Self {
+        let version_counter = doc.version;
+        let saved_version = Some(doc.version);
+        let font = BitmapFont::new(&crate::GLYPHS, Some('?')).expect("shared glyph table is valid");
         Self {
             doc,
             grid: SpatialGrid::default(),
@@ -171,14 +388,41 @@ impl Editor {
             pointer: Vec2::new(0., 0.),
             fitted: false,
             quit: false,
+            pen: None,
+            text_edit: None,
+            snap_enabled: true,
+            snap_guides: Vec::new(),
+            font,
+            focus: Focus::Canvas,
+            edit_buffer: String::with_capacity(48),
+            field_error: false,
+            layer_scroll: 0,
+            last_layer_selection: Vec::new(),
+            slider: None,
+            route: "Vulkan",
+            doc_path: None,
+            status: String::new(),
+            saved_version,
+            canvas_origin: Vec2::new(0., 0.),
+            last_size: [0., 0.],
             shift_l: false,
             shift_r: false,
+            alt_l: false,
+            alt_r: false,
             ctrl_l: false,
             ctrl_r: false,
             space: false,
             next_color: 0,
             presented: None,
             scratch: Vec::new(),
+            snap_scratch: SnapScratch::default(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            drag_snapshot: None,
+            clipboard: Vec::new(),
+            paste_count: 0,
+            last_press: None,
+            version_counter,
         }
     }
 
@@ -190,8 +434,12 @@ impl Editor {
         self.ctrl_l || self.ctrl_r
     }
 
+    pub fn alt_held(&self) -> bool {
+        self.alt_l || self.alt_r
+    }
+
     pub fn is_dragging(&self) -> bool {
-        self.drag.is_active()
+        self.drag.is_active() || self.pen.is_some() || self.text_edit.is_some()
     }
 
     pub fn single(&self) -> Option<&Node> {
@@ -201,20 +449,30 @@ impl Editor {
         }
     }
 
+    pub fn sync_layout(&mut self, size: [f32; 2]) {
+        self.last_size = size;
+        self.canvas_origin = layout::compute(size).canvas_origin();
+    }
+
+    pub fn canvas_origin(&self) -> Vec2 {
+        self.canvas_origin
+    }
+
     pub fn fit_all(&mut self, size: [f32; 2]) {
-        let canvas = Vec2::new(size[0], size[1]);
+        self.sync_layout(size);
+        let canvas = layout::compute(size).canvas_size();
         if let Some((lo, hi)) = self.doc.union_all_aabb() {
             self.camera.fit(lo, hi, canvas);
         }
         self.fitted = true;
     }
 
-    fn canvas_size_vec(size: [f32; 2]) -> Vec2 {
-        Vec2::new(size[0].max(0.), size[1].max(0.))
+    pub fn to_screen(&self, world: Vec2) -> Vec2 {
+        self.camera.to_screen(world, self.canvas_origin)
     }
 
-    pub fn to_screen(&self, world: Vec2) -> Vec2 {
-        self.camera.to_screen(world, Vec2::new(0., 0.))
+    fn pointer_world(&self) -> Vec2 {
+        self.camera.to_world(self.pointer, self.canvas_origin)
     }
 
     fn drag_summary(&self) -> DragSummary {
@@ -242,16 +500,41 @@ impl Editor {
                 start: *start_world,
                 cur: *cur_world,
             },
+            Drag::PenNew => DragSummary::PenNew(self.pointer_world()),
+            Drag::PenAnchor { .. } | Drag::PenHandle { .. } => {
+                DragSummary::PenEdit(self.pointer_world())
+            }
         }
     }
 
-    fn pointer_world(&self) -> Vec2 {
-        self.camera.to_world(self.pointer, Vec2::new(0., 0.))
+    fn pen_summary(&self) -> (usize, [u32; 2]) {
+        match &self.pen {
+            Some(pen) => {
+                let last = pen.anchors.last().map(|anchor| anchor.pos);
+                let out = pen.anchors.last().and_then(|anchor| anchor.out_handle);
+                match (last, out) {
+                    (Some(pos), Some(handle)) => {
+                        (pen.anchors.len(), [pos.x.to_bits(), handle.x.to_bits()])
+                    }
+                    (Some(pos), None) => (pen.anchors.len(), [pos.x.to_bits(), pos.y.to_bits()]),
+                    _ => (pen.anchors.len(), [0, 0]),
+                }
+            }
+            None => (0, [0, 0]),
+        }
     }
 
-    /// True when nothing visible changed since the last present. Pure
-    /// pointer motion over the canvas keeps the presented frame, so the
-    /// loop blocks instead of redrawing.
+    fn text_summary(&self) -> (i64, i64, i64) {
+        match &self.text_edit {
+            Some(edit) => (
+                i64::from(edit.id.get()),
+                edit.cursor as i64,
+                edit.anchor.map_or(-1, |anchor| anchor as i64),
+            ),
+            None => (-1, -1, -1),
+        }
+    }
+
     pub fn visual_dirty(&self, size: [f32; 2]) -> bool {
         let Some(presented) = &self.presented else {
             return true;
@@ -267,12 +550,41 @@ impl Editor {
             || presented.selection.as_slice() != self.selection.as_slice()
             || presented.tool != self.tool
             || presented.drag != self.drag_summary()
+            || presented.pen != self.pen_summary()
+            || presented.text != self.text_summary()
+            || presented.guides != self.snap_guides.len()
+            || presented.focus != self.focus_index()
+            || presented.edit_buffer != self.edit_buffer
+            || presented.field_error != self.field_error
+            || presented.layer_scroll != self.layer_scroll
+            || presented.slider != self.slider.is_some()
+            || presented.status != self.status
+            || presented.dirty != self.is_dirty()
+            || presented.snap != self.snap_enabled
+            || presented.hover_row != self.hover_row(size)
+    }
+
+    fn hover_row(&self, size: [f32; 2]) -> i64 {
+        let layout_now = layout::compute(size);
+        let Some(rows) = layout_now.layers_rows_rect() else {
+            return -1;
+        };
+        if !layout::rect_contains(rows, self.pointer) {
+            return -1;
+        }
+        ((self.pointer.y - rows.origin.y) / layout::ROW_H) as i64
     }
 
     pub fn mark_presented(&mut self, size: [f32; 2]) {
         // Reuse the snapshot storage so presenting with a selection
         // does not allocate a fresh vector every frame.
         let drag = self.drag_summary();
+        let pen = self.pen_summary();
+        let text = self.text_summary();
+        let guides = self.snap_guides.len();
+        let focus = self.focus_index();
+        let dirty = self.is_dirty();
+        let hover_row = self.hover_row(size);
         let presented = self.presented.get_or_insert_with(|| Presented {
             doc_version: 0,
             origin_bits: [0; 2],
@@ -281,6 +593,18 @@ impl Editor {
             selection: Vec::new(),
             tool: self.tool,
             drag: DragSummary::None,
+            pen: (0, [0, 0]),
+            text: (-1, -1, -1),
+            guides: 0,
+            focus: 0,
+            edit_buffer: String::new(),
+            field_error: false,
+            layer_scroll: 0,
+            slider: false,
+            status: String::new(),
+            dirty: false,
+            snap: false,
+            hover_row: -1,
         });
         presented.doc_version = self.doc.version;
         presented.origin_bits = [
@@ -293,6 +617,144 @@ impl Editor {
         presented.selection.extend_from_slice(&self.selection);
         presented.tool = self.tool;
         presented.drag = drag;
+        presented.pen = pen;
+        presented.text = text;
+        presented.guides = guides;
+        presented.focus = focus;
+        presented.edit_buffer.clone_from(&self.edit_buffer);
+        presented.field_error = self.field_error;
+        presented.layer_scroll = self.layer_scroll;
+        presented.slider = self.slider.is_some();
+        presented.snap = self.snap_enabled;
+        presented.hover_row = hover_row;
+        presented.status.clone_from(&self.status);
+        presented.dirty = dirty;
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.saved_version != Some(self.doc.version)
+    }
+
+    fn default_doc_path(&self) -> std::path::PathBuf {
+        self.doc_path
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("atelier.atelier"))
+    }
+
+    pub fn save_document(&mut self) {
+        let path = self.default_doc_path();
+        match std::fs::write(&path, crate::file::serialize(&self.doc)) {
+            Ok(()) => {
+                self.saved_version = Some(self.doc.version);
+                self.status = format!("Saved {}", path.display());
+                self.doc_path = Some(path);
+            }
+            Err(error) => self.status = format!("Save failed: {error}"),
+        }
+    }
+
+    pub fn open_document(&mut self) {
+        let path = self.default_doc_path();
+        let loaded = std::fs::read_to_string(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|text| crate::file::parse(&text).map_err(|error| error.to_string()));
+        match loaded {
+            Ok(doc) => {
+                self.doc = doc;
+                self.grid = crate::model::SpatialGrid::default();
+                self.version_counter = self.doc.version;
+                self.saved_version = Some(self.doc.version);
+                self.selection.clear();
+                self.undo.clear();
+                self.redo.clear();
+                self.drag = Drag::None;
+                self.drag_snapshot = None;
+                self.pen = None;
+                self.text_edit = None;
+                self.focus = Focus::Canvas;
+                self.fitted = false;
+                self.layer_scroll = 0;
+                self.status = format!("Opened {}", path.display());
+                self.doc_path = Some(path);
+            }
+            Err(error) => self.status = format!("Open failed: {error}"),
+        }
+    }
+
+    pub fn export_svg(&mut self) {
+        let path = self.default_doc_path().with_extension("svg");
+        match std::fs::write(&path, crate::file::export_svg(&self.doc)) {
+            Ok(()) => self.status = format!("Exported {}", path.display()),
+            Err(error) => self.status = format!("Export failed: {error}"),
+        }
+    }
+
+    fn push_history(&mut self, snapshot: Document) {
+        let cap = history_cap(self.doc.nodes.len());
+        self.undo.push(snapshot);
+        if self.undo.len() > cap {
+            // The cap shrinks as the document grows; trim all excess,
+            // not one snapshot per push.
+            let excess = self.undo.len() - cap;
+            self.undo.drain(..excess);
+        }
+        self.redo.clear();
+    }
+
+    fn push_undo_before(&mut self) {
+        let snapshot = self.doc.clone();
+        self.push_history(snapshot);
+    }
+
+    fn begin_drag_snapshot(&mut self) {
+        if self.drag_snapshot.is_none() {
+            self.drag_snapshot = Some(self.doc.clone());
+        }
+    }
+
+    fn commit_drag_snapshot(&mut self) {
+        if let Some(snapshot) = self.drag_snapshot.take()
+            && snapshot.version != self.doc.version
+        {
+            self.push_history(snapshot);
+        }
+    }
+
+    pub fn undo(&mut self) {
+        let Some(previous) = self.undo.pop() else {
+            return;
+        };
+        let current = std::mem::replace(&mut self.doc, previous);
+        self.redo.push(current);
+        self.after_history_jump();
+    }
+
+    pub fn redo(&mut self) {
+        let Some(next) = self.redo.pop() else {
+            return;
+        };
+        let current = std::mem::replace(&mut self.doc, next);
+        self.undo.push(current);
+        self.after_history_jump();
+    }
+
+    fn after_history_jump(&mut self) {
+        // Restored snapshots carry old versions. A fresh counter value
+        // keeps the presented key and the spatial grid from accepting
+        // a restored document as the one already on screen.
+        self.version_counter = self.version_counter.wrapping_add(1);
+        if self.version_counter == 0 {
+            self.version_counter = 1;
+        }
+        self.doc.version = self.version_counter;
+        self.drag = Drag::None;
+        self.drag_snapshot = None;
+        self.slider = None;
+        self.saved_version = None;
+        self.pen = None;
+        self.text_edit = None;
+        self.snap_guides.clear();
+        self.selection.retain(|id| self.doc.get(*id).is_some());
     }
 
     pub fn hit_node(&mut self, world: Vec2) -> Option<NodeId> {
@@ -310,12 +772,28 @@ impl Editor {
         for &index in candidates.iter().rev() {
             let node = &self.doc.nodes[index];
             if node.contains(world, tol) {
-                hit = Some(node.id);
+                hit = Some(index);
                 break;
             }
         }
         self.scratch = candidates;
-        hit
+        let index = hit?;
+        // A click on a group member selects the outermost group so
+        // the group stays reachable after deselection. Clicking
+        // again while the group is selected enters to the member.
+        let mut group = None;
+        let mut parent = self.doc.nodes[index].parent;
+        while let Some(id) = parent {
+            let Some(at) = self.doc.index(id) else { break };
+            if matches!(self.doc.nodes[at].kind, Kind::Group) {
+                group = Some(id);
+            }
+            parent = self.doc.nodes[at].parent;
+        }
+        match group {
+            Some(id) if !self.selection.contains(&id) => Some(id),
+            _ => Some(self.doc.nodes[index].id),
+        }
     }
 
     pub fn handle_points(&self, node: &Node) -> [(Handle8, Vec2); 8] {
@@ -426,6 +904,25 @@ impl Editor {
         }
     }
 
+    fn subtree_starts(&self, id: NodeId) -> Vec<SubtreeStart> {
+        let Some(index) = self.doc.index(id) else {
+            return Vec::new();
+        };
+        let (start, end) = self.doc.subtree_range(index);
+        self.doc.nodes[start + 1..end]
+            .iter()
+            .enumerate()
+            .map(|(offset, node)| SubtreeStart {
+                index: start + 1 + offset,
+                xform: node.xform,
+                anchors: match &node.kind {
+                    Kind::Path { anchors, .. } => Some(anchors.clone()),
+                    _ => None,
+                },
+            })
+            .collect()
+    }
+
     fn cancel_drag(&mut self, revert: bool) {
         match &self.drag {
             Drag::Move { starts, .. } if revert => {
@@ -448,9 +945,20 @@ impl Editor {
                 id,
                 start,
                 start_anchors,
+                subtree,
                 ..
             } if revert => {
                 let (id, start, anchors) = (*id, *start, start_anchors.clone());
+                for saved in subtree {
+                    if let Some(node) = self.doc.nodes.get_mut(saved.index) {
+                        node.xform = saved.xform;
+                        if let (Kind::Path { anchors, .. }, Some(kept)) =
+                            (&mut node.kind, &saved.anchors)
+                        {
+                            anchors.clone_from(kept);
+                        }
+                    }
+                }
                 if let Some(node) = self.doc.get_mut(id) {
                     let mut changed = node.xform != start;
                     node.xform = start;
@@ -467,9 +975,22 @@ impl Editor {
                 }
             }
             Drag::Rotate {
-                id, start_rotation, ..
+                id,
+                start_rotation,
+                subtree,
+                ..
             } if revert => {
                 let (id, rotation) = (*id, *start_rotation);
+                for saved in subtree {
+                    if let Some(node) = self.doc.nodes.get_mut(saved.index) {
+                        node.xform = saved.xform;
+                        if let (Kind::Path { anchors, .. }, Some(kept)) =
+                            (&mut node.kind, &saved.anchors)
+                        {
+                            anchors.clone_from(kept);
+                        }
+                    }
+                }
                 if let Some(node) = self.doc.get_mut(id)
                     && node.xform.rotation != rotation
                 {
@@ -477,12 +998,39 @@ impl Editor {
                     self.doc.touch();
                 }
             }
+            Drag::PenAnchor {
+                id,
+                start,
+                start_anchors,
+                ..
+            }
+            | Drag::PenHandle {
+                id,
+                start,
+                start_anchors,
+                ..
+            } if revert => {
+                let (id, start, saved) = (*id, *start, start_anchors.clone());
+                if let Some(node) = self.doc.get_mut(id) {
+                    node.xform = start;
+                    if let Kind::Path { anchors, .. } = &mut node.kind {
+                        *anchors = saved;
+                    }
+                    self.doc.touch();
+                }
+            }
             _ => {}
         }
         self.drag = Drag::None;
+        self.snap_guides.clear();
+        if revert {
+            self.drag_snapshot = None;
+        } else {
+            self.commit_drag_snapshot();
+        }
     }
 
-    fn resized(start: Xform, handle: Handle8, pointer: Vec2, start_pointer: Vec2) -> Xform {
+    pub fn resized(start: Xform, handle: Handle8, pointer: Vec2, start_pointer: Vec2) -> Xform {
         let delta_local = (pointer - start_pointer).rotate(-start.rotation);
         let mut size = start.size;
         if handle.east() {
@@ -538,14 +1086,33 @@ impl Editor {
         }
     }
 
-    fn create_kind(&mut self, tool: Tool) -> Kind {
+    fn frame_at(&mut self, world: Vec2) -> Option<NodeId> {
+        self.grid.ensure(&self.doc);
+        let mut query = Vec::new();
+        self.grid.query_rect(world, world, &mut query);
+        query.iter().rev().copied().find_map(|index| {
+            let candidate = &self.doc.nodes[index];
+            (matches!(candidate.kind, Kind::Frame) && candidate.contains(world, 0.))
+                .then_some(candidate.id)
+        })
+    }
+
+    fn create_kind(tool: Tool) -> Kind {
         match tool {
             Tool::Frame => Kind::Frame,
             Tool::Rect => Kind::Rect,
             Tool::Ellipse => Kind::Ellipse,
             Tool::Line => Kind::Line,
+            Tool::Polygon => Kind::Polygon {
+                sides: Sides::new(6),
+            },
+            Tool::Star => Kind::Star {
+                points: Sides::new(5),
+                inner_ratio: 0.45,
+            },
+            Tool::Image => Kind::Image,
             Tool::Text => Kind::Text {
-                content: "Text".to_string(),
+                content: String::new(),
                 size: 3.,
                 align: Align::Left,
             },
@@ -558,6 +1125,7 @@ impl Editor {
             Tool::Frame => Vec2::new(480., 320.),
             Tool::Line => Vec2::new(200., 4.),
             Tool::Text => Vec2::new(220., 36.),
+            Tool::Image => Vec2::new(220., 160.),
             Tool::Ellipse => Vec2::new(140., 140.),
             _ => Vec2::new(160., 110.),
         }
@@ -596,7 +1164,8 @@ impl Editor {
         size.x = size.x.max(MIN_SIZE);
         size.y = size.y.max(MIN_SIZE);
         let Some(id) = self.doc.mint() else { return };
-        let kind = self.create_kind(tool);
+        self.push_undo_before();
+        let kind = Self::create_kind(tool);
         let mut node = Node::new(id, kind.label(), kind, Xform::new(origin, size));
         node.xform.rotation = line_rotation;
         let color = PALETTE[self.next_color % PALETTE.len()];
@@ -611,25 +1180,18 @@ impl Editor {
             Kind::Text { .. } => {
                 node.fill = Some([238, 245, 255, 255]);
             }
+            Kind::Image => {
+                node.fill = Some([255, 255, 255, 255]);
+            }
             _ => {
                 node.fill = Some(color);
             }
         }
+        let is_text = matches!(node.kind, Kind::Text { .. });
         let parent = if matches!(tool, Tool::Frame) {
             None
         } else {
-            self.grid.ensure(&self.doc);
-            let mut query = Vec::new();
-            self.grid.query_rect(start, start, &mut query);
-            query
-                .iter()
-                .rev()
-                .copied()
-                .find(|&index| {
-                    let candidate = &self.doc.nodes[index];
-                    matches!(candidate.kind, Kind::Frame) && candidate.contains(start, 0.)
-                })
-                .map(|index| self.doc.nodes[index].id)
+            self.frame_at(start)
         };
         match parent {
             Some(parent) => {
@@ -641,6 +1203,9 @@ impl Editor {
         }
         self.select_only(id);
         self.tool = Tool::Move;
+        if is_text {
+            self.start_text_edit(id, 0);
+        }
     }
 
     fn finish_marquee(&mut self, start: Vec2, cur: Vec2, additive: bool) {
@@ -740,10 +1305,17 @@ impl Editor {
         }
     }
 
+    /// Selected roots: a selected container carries its descendants,
+    /// so a descendant that is also selected is not a root.
+    fn movers(&self) -> Vec<NodeId> {
+        self.covered_roots()
+    }
+
     pub fn delete_selection(&mut self) {
         if self.selection.is_empty() {
             return;
         }
+        self.push_undo_before();
         let ids = std::mem::take(&mut self.selection);
         self.doc.remove_many(&ids);
     }
@@ -773,12 +1345,1497 @@ impl Editor {
         self.select_only(next);
     }
 
+    pub fn duplicate_selection(&mut self) {
+        self.end_drag_for_structural_edit();
+        let roots = self.movers();
+        if roots.is_empty() {
+            return;
+        }
+        self.push_undo_before();
+        let mut indexed: Vec<(usize, NodeId)> = roots
+            .iter()
+            .filter_map(|id| self.doc.index(*id).map(|at| (at, *id)))
+            .collect();
+        indexed.sort_unstable_by_key(|(at, _)| std::cmp::Reverse(*at));
+        let mut fresh_roots: Vec<NodeId> = Vec::new();
+        for (_, id) in indexed {
+            let Some(index) = self.doc.index(id) else {
+                continue;
+            };
+            let (start, end) = self.doc.subtree_range(index);
+            let slice: Vec<Node> = self.doc.nodes[start..end].to_vec();
+            let mut map: Vec<(NodeId, NodeId)> = Vec::with_capacity(slice.len());
+            for old in &slice {
+                let Some(new) = self.doc.mint() else {
+                    return;
+                };
+                map.push((old.id, new));
+            }
+            let remap = |parent: Option<NodeId>| -> Option<NodeId> {
+                parent.and_then(|parent| {
+                    map.iter()
+                        .find(|(old, _)| *old == parent)
+                        .map(|(_, new)| *new)
+                        .or(Some(parent))
+                })
+            };
+            let mut clones: Vec<Node> = slice
+                .into_iter()
+                .map(|mut node| {
+                    node.id = map
+                        .iter()
+                        .find(|(old, _)| *old == node.id)
+                        .map(|(_, new)| *new)
+                        .expect("map covers the slice");
+                    node.parent = remap(node.parent);
+                    node.xform.origin = node.xform.origin + Vec2::new(16., 16.);
+                    node
+                })
+                .collect();
+            // Inserted after the original subtree. Reverse processing
+            // keeps earlier indices valid.
+            let (_, insert_at) = self.doc.subtree_range(index);
+            for (offset, clone) in clones.drain(..).enumerate() {
+                self.doc.nodes.insert(insert_at + offset, clone);
+            }
+            if let Some((_, new_root)) = map.first() {
+                fresh_roots.push(*new_root);
+            }
+        }
+        self.doc.touch();
+        fresh_roots.sort_by_key(|id| self.doc.index(*id).unwrap_or(usize::MAX));
+        self.selection = fresh_roots;
+    }
+
+    pub fn copy_selection(&mut self) {
+        let mut roots = self.movers();
+        roots.sort_by_key(|id| self.doc.index(*id).unwrap_or(usize::MAX));
+        self.clipboard.clear();
+        for id in roots {
+            let Some(index) = self.doc.index(id) else {
+                continue;
+            };
+            let (start, end) = self.doc.subtree_range(index);
+            self.clipboard.push(self.doc.nodes[start..end].to_vec());
+        }
+    }
+
+    pub fn cut_selection(&mut self) {
+        self.end_drag_for_structural_edit();
+        self.copy_selection();
+        self.delete_selection();
+    }
+
+    pub fn paste(&mut self) {
+        if self.clipboard.is_empty() {
+            return;
+        }
+        self.push_undo_before();
+        self.paste_count = self.paste_count.wrapping_add(1).max(1);
+        let offset = Vec2::new(16. * self.paste_count as f32, 16. * self.paste_count as f32);
+        let mut roots: Vec<NodeId> = Vec::new();
+        for blob in &self.clipboard {
+            let mut map: Vec<(NodeId, NodeId)> = Vec::with_capacity(blob.len());
+            for old in blob {
+                let Some(new) = self.doc.mint() else {
+                    return;
+                };
+                map.push((old.id, new));
+            }
+            for (slot, old) in blob.iter().enumerate() {
+                let mut node = old.clone();
+                node.id = map[slot].1;
+                node.parent = old.parent.and_then(|parent| {
+                    map.iter()
+                        .find(|(seen, _)| *seen == parent)
+                        .map(|(_, new)| *new)
+                });
+                node.xform.origin = node.xform.origin + offset;
+                self.doc.nodes.push(node);
+            }
+            if let Some((_, root)) = map.first() {
+                roots.push(*root);
+            }
+        }
+        self.doc.touch();
+        self.selection = roots;
+    }
+
+    pub fn group_selection(&mut self) {
+        self.end_drag_for_structural_edit();
+        let roots = self.movers();
+        if roots.len() < 2 {
+            return;
+        }
+        let parent = self.doc.get(roots[0]).map(|node| node.parent);
+        if roots.iter().any(|id| {
+            self.doc
+                .get(*id)
+                .is_none_or(|node| node.parent != parent.flatten())
+                && parent.is_some()
+        }) {
+            return;
+        }
+        let Some((lo, hi)) = self.doc.union_aabb(&roots) else {
+            return;
+        };
+        let Some(id) = self.doc.mint() else { return };
+        self.push_undo_before();
+        let group = Node::new(
+            id,
+            "Group",
+            Kind::Group,
+            Xform::new(
+                lo,
+                Vec2::new((hi.x - lo.x).max(MIN_SIZE), (hi.y - lo.y).max(MIN_SIZE)),
+            ),
+        );
+        if self.doc.group_nodes(&roots, group).is_some() {
+            self.select_only(id);
+        }
+    }
+
+    pub fn ungroup_selection(&mut self) {
+        self.end_drag_for_structural_edit();
+        let groups: Vec<NodeId> = self
+            .selection
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.doc
+                    .get(*id)
+                    .is_some_and(|node| matches!(node.kind, Kind::Group))
+            })
+            .collect();
+        if groups.is_empty() {
+            return;
+        }
+        self.push_undo_before();
+        let mut children: Vec<NodeId> = Vec::new();
+        for id in groups {
+            children.extend(self.doc.ungroup(id));
+        }
+        self.selection = children;
+    }
+
+    pub fn align(&mut self, mode: AlignMode) {
+        let roots = self.movers();
+        if roots.len() < 2 {
+            return;
+        }
+        let Some((lo, hi)) = self.doc.union_aabb(&roots) else {
+            return;
+        };
+        self.push_undo_before();
+        for id in &roots {
+            let Some(node) = self.doc.get(*id) else {
+                continue;
+            };
+            let (nlo, nhi) = node.xform.aabb();
+            let delta = match mode {
+                AlignMode::Left => Vec2::new(lo.x - nlo.x, 0.),
+                AlignMode::CenterX => Vec2::new((lo.x + hi.x) * 0.5 - (nlo.x + nhi.x) * 0.5, 0.),
+                AlignMode::Right => Vec2::new(hi.x - nhi.x, 0.),
+                AlignMode::Top => Vec2::new(0., lo.y - nlo.y),
+                AlignMode::CenterY => Vec2::new(0., (lo.y + hi.y) * 0.5 - (nlo.y + nhi.y) * 0.5),
+                AlignMode::Bottom => Vec2::new(0., hi.y - nhi.y),
+            };
+            self.shift_subtree(*id, delta);
+        }
+        self.doc.touch();
+    }
+
+    pub fn distribute(&mut self, horizontal: bool) {
+        let mut roots = self.movers();
+        if roots.len() < 3 {
+            return;
+        }
+        let center_of = |doc: &Document, id: NodeId| {
+            doc.get(id).map(|node| {
+                let (lo, hi) = node.xform.aabb();
+                if horizontal {
+                    (lo.x + hi.x) * 0.5
+                } else {
+                    (lo.y + hi.y) * 0.5
+                }
+            })
+        };
+        roots.sort_by(|a, b| {
+            center_of(&self.doc, *a)
+                .partial_cmp(&center_of(&self.doc, *b))
+                .unwrap_or(core::cmp::Ordering::Equal)
+        });
+        let Some(first) = center_of(&self.doc, roots[0]) else {
+            return;
+        };
+        let Some(last) = center_of(&self.doc, roots[roots.len() - 1]) else {
+            return;
+        };
+        let span = roots.len() - 1;
+        self.push_undo_before();
+        for (index, id) in roots.iter().enumerate().take(span).skip(1) {
+            let Some(current) = center_of(&self.doc, *id) else {
+                continue;
+            };
+            let target = first + (last - first) * (index as f32 / span as f32);
+            let delta = if horizontal {
+                Vec2::new(target - current, 0.)
+            } else {
+                Vec2::new(0., target - current)
+            };
+            self.shift_subtree(*id, delta);
+        }
+        self.doc.touch();
+    }
+
+    fn shift_subtree(&mut self, id: NodeId, delta: Vec2) {
+        let mut affected = vec![id];
+        affected.extend(self.doc.descendants(id));
+        for target in affected {
+            if let Some(node) = self.doc.get_mut(target) {
+                node.xform.origin = node.xform.origin + delta;
+            }
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        self.selection = self
+            .doc
+            .nodes
+            .iter()
+            .filter(|node| node.visible && !node.locked && !matches!(node.kind, Kind::Group))
+            .map(|node| node.id)
+            .collect();
+    }
+
+    /// Rebase a path onto the bounds enclosing its anchors and handles,
+    /// preserving every point in document coordinates. The spatial
+    /// grid and the painter both read candidates through xform bounds,
+    /// so edited geometry outside the old box would otherwise be
+    /// unselectable in its new cell and culled while visible.
+    fn refit_path_bounds(node: &mut Node) {
+        let (lo, hi) = {
+            let Kind::Path { anchors, .. } = &node.kind else {
+                return;
+            };
+            let Some(first) = anchors.first() else {
+                return;
+            };
+            let mut lo = first.pos;
+            let mut hi = first.pos;
+            for anchor in anchors {
+                for point in [
+                    anchor.pos,
+                    anchor.in_handle.unwrap_or(anchor.pos),
+                    anchor.out_handle.unwrap_or(anchor.pos),
+                ] {
+                    lo.x = lo.x.min(point.x);
+                    lo.y = lo.y.min(point.y);
+                    hi.x = hi.x.max(point.x);
+                    hi.y = hi.y.max(point.y);
+                }
+            }
+            (lo, hi)
+        };
+        let old = node.xform;
+        let new_size = Vec2::new((hi.x - lo.x).max(MIN_SIZE), (hi.y - lo.y).max(MIN_SIZE));
+        if lo == Vec2::new(0., 0.) && new_size == old.size {
+            return;
+        }
+        let center = old.center() + (lo + new_size * 0.5 - old.size * 0.5).rotate(old.rotation);
+        if let Kind::Path { anchors, .. } = &mut node.kind {
+            for anchor in anchors.iter_mut() {
+                anchor.pos = anchor.pos - lo;
+                if let Some(handle) = &mut anchor.in_handle {
+                    *handle = *handle - lo;
+                }
+                if let Some(handle) = &mut anchor.out_handle {
+                    *handle = *handle - lo;
+                }
+            }
+        }
+        node.xform = Xform {
+            origin: center - new_size * 0.5,
+            size: new_size,
+            rotation: old.rotation,
+        };
+    }
+
+    fn pen_anchor_at(&self, screen: Vec2) -> Option<(NodeId, usize, Anchor, Xform)> {
+        for node in self.doc.nodes.iter().rev() {
+            if !node.visible || node.locked {
+                continue;
+            }
+            let Kind::Path { anchors, .. } = &node.kind else {
+                continue;
+            };
+            for (index, anchor) in anchors.iter().enumerate() {
+                let at = self.to_screen(node.xform.to_world(anchor.pos));
+                if (screen - at).len() <= 10. {
+                    return Some((node.id, index, *anchor, node.xform));
+                }
+            }
+        }
+        None
+    }
+
+    fn pen_handle_at(&self, screen: Vec2) -> Option<(NodeId, usize, bool, Anchor, Xform)> {
+        for node in self.doc.nodes.iter().rev() {
+            if !node.visible || node.locked {
+                continue;
+            }
+            let Kind::Path { anchors, .. } = &node.kind else {
+                continue;
+            };
+            for (index, anchor) in anchors.iter().enumerate() {
+                for (out, handle) in [(true, anchor.out_handle), (false, anchor.in_handle)] {
+                    let Some(handle) = handle else { continue };
+                    let at = self.to_screen(node.xform.to_world(handle));
+                    if (screen - at).len() <= 10. {
+                        return Some((node.id, index, out, *anchor, node.xform));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn path_anchors(&self, id: NodeId) -> Vec<Anchor> {
+        match self.doc.get(id).map(|node| &node.kind) {
+            Some(Kind::Path { anchors, .. }) => anchors.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn pen_press(&mut self, world: Vec2) {
+        if self.pen.is_some() {
+            let (first, last) = {
+                let pen = self.pen.as_ref().expect("checked above");
+                let first = pen.anchors.first().map(|anchor| anchor.pos);
+                let last = pen.anchors.last().map(|anchor| anchor.pos);
+                (first, last)
+            };
+            let near = |point: Vec2| (self.pointer - self.to_screen(point)).len() <= 10.;
+            if first.is_some_and(near)
+                && self.pen.as_ref().is_some_and(|pen| pen.anchors.len() >= 3)
+            {
+                self.finish_pen(true);
+                return;
+            }
+            if last.is_some_and(near) {
+                self.finish_pen(false);
+                return;
+            }
+            if let Some(pen) = &mut self.pen {
+                pen.anchors.push(Anchor::plain(world));
+            }
+            self.drag = Drag::PenNew;
+            return;
+        }
+        if let Some((id, index, out, anchor, xform)) = self.pen_handle_at(self.pointer) {
+            self.select_only(id);
+            self.begin_drag_snapshot();
+            let start_anchors = self.path_anchors(id);
+            self.drag = Drag::PenHandle {
+                id,
+                index,
+                out,
+                start_world: world,
+                start_anchor: anchor,
+                start: xform,
+                start_anchors,
+            };
+            return;
+        }
+        if let Some((id, index, anchor, xform)) = self.pen_anchor_at(self.pointer) {
+            self.select_only(id);
+            self.begin_drag_snapshot();
+            let start_anchors = self.path_anchors(id);
+            self.drag = Drag::PenAnchor {
+                id,
+                index,
+                start_world: world,
+                start_anchor: anchor,
+                start: xform,
+                start_anchors,
+            };
+            return;
+        }
+        self.pen = Some(PenState {
+            anchors: vec![Anchor::plain(world)],
+        });
+        self.drag = Drag::PenNew;
+    }
+
+    fn finish_pen(&mut self, closed: bool) {
+        let Some(pen) = self.pen.take() else {
+            return;
+        };
+        self.drag = Drag::None;
+        let need = if closed { 3 } else { 2 };
+        if pen.anchors.len() < need {
+            return;
+        }
+        let mut lo = pen.anchors[0].pos;
+        let mut hi = lo;
+        for anchor in &pen.anchors {
+            for point in [
+                anchor.pos,
+                anchor.in_handle.unwrap_or(anchor.pos),
+                anchor.out_handle.unwrap_or(anchor.pos),
+            ] {
+                lo.x = lo.x.min(point.x);
+                lo.y = lo.y.min(point.y);
+                hi.x = hi.x.max(point.x);
+                hi.y = hi.y.max(point.y);
+            }
+        }
+        let Some(id) = self.doc.mint() else { return };
+        self.push_undo_before();
+        let local: Vec<Anchor> = pen
+            .anchors
+            .iter()
+            .map(|anchor| Anchor {
+                pos: anchor.pos - lo,
+                in_handle: anchor.in_handle.map(|point| point - lo),
+                out_handle: anchor.out_handle.map(|point| point - lo),
+            })
+            .collect();
+        let mut node = Node::new(
+            id,
+            "Path",
+            Kind::Path {
+                anchors: local,
+                closed,
+            },
+            Xform::new(
+                lo,
+                Vec2::new((hi.x - lo.x).max(MIN_SIZE), (hi.y - lo.y).max(MIN_SIZE)),
+            ),
+        );
+        if closed {
+            let color = PALETTE[self.next_color % PALETTE.len()];
+            self.next_color = self.next_color.wrapping_add(1);
+            node.fill = Some(color);
+        }
+        node.stroke = Some(Stroke {
+            color: INK,
+            width: 2.,
+        });
+        let parent = self.frame_at(pen.anchors[0].pos);
+        match parent {
+            Some(parent) => {
+                let _ = self.doc.add_child(parent, node);
+            }
+            None => {
+                self.doc.add_top(node);
+            }
+        }
+        self.select_only(id);
+    }
+
+    fn glyph_width(&self, ch: char) -> u32 {
+        crate::GLYPHS
+            .binary_search_by_key(&ch, |glyph| glyph.ch)
+            .map_or(5, |index| crate::GLYPHS[index].width)
+    }
+
+    fn update_text_size(&mut self, id: NodeId) {
+        let (size_now, measured) = {
+            let Some(node) = self.doc.get(id) else { return };
+            let Kind::Text { content, size, .. } = &node.kind else {
+                return;
+            };
+            match self.font.measure(content, *size) {
+                Ok(measured) => (*size, measured),
+                Err(_) => return,
+            }
+        };
+        let _ = size_now;
+        if let Some(node) = self.doc.get_mut(id) {
+            node.xform.size =
+                Vec2::new(measured.width.max(MIN_SIZE), measured.height.max(MIN_SIZE));
+        }
+    }
+
+    fn start_text_edit(&mut self, id: NodeId, cursor: usize) {
+        if self.text_edit.as_ref().is_some_and(|edit| edit.id != id) {
+            self.commit_text_edit();
+        }
+        let before = self.doc.clone();
+        let clamped = {
+            let len = self
+                .doc
+                .get(id)
+                .map(|node| match &node.kind {
+                    Kind::Text { content, .. } => content.len(),
+                    _ => 0,
+                })
+                .unwrap_or(0);
+            cursor.min(len)
+        };
+        self.text_edit = Some(TextEdit {
+            id,
+            cursor: clamped,
+            anchor: None,
+            before,
+        });
+        self.select_only(id);
+    }
+
+    fn commit_text_edit(&mut self) {
+        let Some(edit) = self.text_edit.take() else {
+            return;
+        };
+        let changed = match (self.doc.get(edit.id), edit.before.get(edit.id)) {
+            (Some(now), Some(before)) => match (&now.kind, &before.kind) {
+                (
+                    Kind::Text { content: now, .. },
+                    Kind::Text {
+                        content: before, ..
+                    },
+                ) => now != before,
+                _ => false,
+            },
+            _ => false,
+        };
+        if changed {
+            self.push_history(edit.before.clone());
+        }
+        if self.doc.get(edit.id).is_some() {
+            self.select_only(edit.id);
+        }
+    }
+
+    fn text_cursor_at(&mut self, id: NodeId, world: Vec2) -> usize {
+        let Some(node) = self.doc.get(id) else {
+            return 0;
+        };
+        let Kind::Text {
+            content,
+            size,
+            align,
+        } = &node.kind
+        else {
+            return 0;
+        };
+        let local = node.xform.to_local(world);
+        let scale = *size;
+        let line_h = (self.font.height() as f32 + 1.) * scale;
+        let line_index = if line_h > 0. {
+            (local.y / line_h).floor().max(0.) as usize
+        } else {
+            0
+        };
+        let mut offset = 0usize;
+        for (index, line) in content.split('\n').enumerate() {
+            if index == line_index {
+                // The renderer shifts each line by its alignment inside
+                // the box. Clicks compare against the shifted run.
+                let line_w = self.font.measure(line, scale).map_or(0., |m| m.width);
+                let box_w = node.xform.size.x;
+                let align_offset = match align {
+                    Align::Left => 0.,
+                    Align::Center => ((box_w - line_w) * 0.5).max(0.),
+                    Align::Right => (box_w - line_w).max(0.),
+                };
+                let local_x = local.x - align_offset;
+                let mut x = 0f32;
+                let mut best = offset;
+                let mut best_dist = f32::MAX;
+                for (at, ch) in line.char_indices() {
+                    let dist = (x - local_x).abs();
+                    if dist < best_dist {
+                        best_dist = dist;
+                        best = offset + at;
+                    }
+                    x += (self.glyph_width(ch) + 1) as f32 * scale;
+                }
+                if (x - local_x).abs() < best_dist {
+                    best = offset + line.len();
+                }
+                return best;
+            }
+            offset += line.len() + 1;
+        }
+        content.len()
+    }
+
+    fn text_range(edit: &TextEdit) -> (usize, usize) {
+        match edit.anchor {
+            Some(anchor) => (anchor.min(edit.cursor), anchor.max(edit.cursor)),
+            None => (edit.cursor, edit.cursor),
+        }
+    }
+
+    fn edit_text_mut(&mut self, f: impl FnOnce(&mut String, &mut usize)) {
+        let Some(edit) = &mut self.text_edit else {
+            return;
+        };
+        let id = edit.id;
+        let Some(node) = self.doc.get_mut(id) else {
+            return;
+        };
+        let Kind::Text { content, .. } = &mut node.kind else {
+            return;
+        };
+        fn fingerprint(text: &str) -> u64 {
+            text.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+            })
+        }
+        let before = fingerprint(content);
+        let cursor = &mut edit.cursor;
+        f(content, cursor);
+        if fingerprint(content) == before {
+            // Deleting at a boundary changed nothing; do not resize
+            // or invalidate the document.
+            return;
+        }
+        self.doc.touch();
+        self.update_text_size(id);
+    }
+
+    fn insert_text(&mut self, replacement: &str) {
+        // Borrow only the range: cloning TextEdit would clone its
+        // whole pre-edit document snapshot on every keystroke.
+        let Some((lo, hi)) = self.text_edit.as_ref().map(Self::text_range) else {
+            return;
+        };
+        let inserted = replacement.len();
+        self.edit_text_mut(|content, cursor| {
+            content.replace_range(lo..hi, replacement);
+            *cursor = lo + inserted;
+        });
+        if let Some(edit) = &mut self.text_edit {
+            edit.anchor = None;
+        }
+    }
+
+    fn delete_text_range(&mut self) -> bool {
+        let Some((lo, hi)) = self.text_edit.as_ref().map(Self::text_range) else {
+            return false;
+        };
+        if lo == hi {
+            // An empty selection anchor must not survive into the
+            // next deletion, where it would point past the cursor.
+            if let Some(edit) = &mut self.text_edit {
+                edit.anchor = None;
+            }
+            return false;
+        }
+        self.edit_text_mut(|content, cursor| {
+            content.replace_range(lo..hi, "");
+            *cursor = lo;
+        });
+        if let Some(edit) = &mut self.text_edit {
+            edit.anchor = None;
+        }
+        true
+    }
+
+    fn prev_char_boundary(content: &str, at: usize) -> usize {
+        content[..at.min(content.len())]
+            .char_indices()
+            .last()
+            .map(|(index, _)| index)
+            .unwrap_or(0)
+    }
+
+    fn next_char_boundary(content: &str, at: usize) -> usize {
+        content[at.min(content.len())..]
+            .char_indices()
+            .nth(1)
+            .map(|(index, _)| at + index)
+            .unwrap_or(content.len())
+    }
+
+    fn text_key(&mut self, key: Key) {
+        let shift = self.shift_held();
+        let ctrl = self.ctrl_held();
+        if ctrl {
+            match key {
+                Key::S => {
+                    self.commit_text_edit();
+                    self.save_document();
+                    return;
+                }
+                Key::O => {
+                    self.commit_text_edit();
+                    self.open_document();
+                    return;
+                }
+                Key::E => {
+                    self.commit_text_edit();
+                    self.export_svg();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if ctrl && key == Key::A {
+            if let Some(edit) = &mut self.text_edit {
+                let len = self
+                    .doc
+                    .get(edit.id)
+                    .map(|node| match &node.kind {
+                        Kind::Text { content, .. } => content.len(),
+                        _ => 0,
+                    })
+                    .unwrap_or(0);
+                edit.anchor = Some(0);
+                edit.cursor = len;
+            }
+            return;
+        }
+        match key {
+            Key::ESCAPE => self.commit_text_edit(),
+            Key::ENTER => {
+                // insert_text consumes the selection, like typing.
+                self.insert_text("\n");
+            }
+            Key::BACKSPACE => {
+                if !self.delete_text_range() {
+                    self.edit_text_mut(|content, cursor| {
+                        if *cursor > 0 {
+                            let prev = Self::prev_char_boundary(content, *cursor);
+                            content.replace_range(prev..*cursor, "");
+                            *cursor = prev;
+                        }
+                    });
+                }
+            }
+            Key::DELETE => {
+                if !self.delete_text_range() {
+                    self.edit_text_mut(|content, cursor| {
+                        if *cursor < content.len() {
+                            let next = Self::next_char_boundary(content, *cursor);
+                            content.replace_range(*cursor..next, "");
+                        }
+                    });
+                }
+            }
+            Key::LEFT | Key::RIGHT => {
+                if shift {
+                    if let Some(edit) = &mut self.text_edit {
+                        edit.anchor.get_or_insert(edit.cursor);
+                    }
+                } else if let Some(edit) = &mut self.text_edit {
+                    let (lo, hi) = Self::text_range(edit);
+                    if lo != hi {
+                        edit.cursor = if key == Key::LEFT { lo } else { hi };
+                        edit.anchor = None;
+                        return;
+                    }
+                    edit.anchor = None;
+                }
+                // Cursor motion alone must not touch the document or
+                // resize the text box to its measured size.
+                let Some(edit) = self.text_edit.clone() else {
+                    return;
+                };
+                let Some(node) = self.doc.get(edit.id) else {
+                    return;
+                };
+                let Kind::Text { content, .. } = &node.kind else {
+                    return;
+                };
+                let target = if key == Key::LEFT {
+                    Self::prev_char_boundary(content, edit.cursor)
+                } else {
+                    Self::next_char_boundary(content, edit.cursor)
+                };
+                if let Some(edit) = &mut self.text_edit {
+                    edit.cursor = target;
+                }
+            }
+            Key::UP | Key::DOWN => {
+                if shift && let Some(edit) = &mut self.text_edit {
+                    edit.anchor.get_or_insert(edit.cursor);
+                }
+                let Some(edit) = self.text_edit.clone() else {
+                    return;
+                };
+                let Some(node) = self.doc.get(edit.id) else {
+                    return;
+                };
+                let Kind::Text { content, .. } = &node.kind else {
+                    return;
+                };
+                let content = content.clone();
+                let (line_start, _) = line_bounds(&content, edit.cursor);
+                let column = content[line_start..edit.cursor].chars().count();
+                let target = if key == Key::UP {
+                    prev_line_cursor(&content, edit.cursor, column)
+                } else {
+                    next_line_cursor(&content, edit.cursor, column)
+                };
+                if let Some(edit) = &mut self.text_edit {
+                    edit.cursor = target;
+                    if !shift {
+                        edit.anchor = None;
+                    }
+                }
+            }
+            Key::HOME | Key::END => {
+                if shift && let Some(edit) = &mut self.text_edit {
+                    edit.anchor.get_or_insert(edit.cursor);
+                }
+                let Some(edit) = self.text_edit.clone() else {
+                    return;
+                };
+                let (start, end) = match self.doc.get(edit.id).map(|node| &node.kind) {
+                    Some(Kind::Text { content, .. }) => line_bounds(content, edit.cursor),
+                    _ => return,
+                };
+                if let Some(edit) = &mut self.text_edit {
+                    edit.cursor = if key == Key::HOME { start } else { end };
+                    if !shift {
+                        edit.anchor = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn set_tool(&mut self, tool: Tool) {
+        if self.text_edit.is_some() {
+            self.commit_text_edit();
+        }
+        if tool != Tool::Pen && self.pen.is_some() {
+            self.finish_pen(false);
+        }
+        self.tool = tool;
+    }
+
+    fn focus_index(&self) -> i64 {
+        match self.focus {
+            Focus::Canvas => -1,
+            Focus::Field(field) => field.index() as i64,
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub(crate) fn field_applicable(&self, field: FieldId) -> bool {
+        match field {
+            FieldId::DocName => true,
+            FieldId::FontSize | FieldId::TextContent => self
+                .single()
+                .is_some_and(|node| matches!(node.kind, Kind::Text { .. })),
+            _ => self.single().is_some(),
+        }
+    }
+
+    pub(crate) fn write_field_text(&self, field: FieldId, out: &mut String) {
+        out.clear();
+        match field {
+            FieldId::DocName => out.push_str(&self.doc.name),
+            FieldId::NodeName => {
+                if let Some(node) = self.single() {
+                    out.push_str(&node.name);
+                }
+            }
+            FieldId::TextContent => {
+                if let Some(Kind::Text { content, .. }) = self.single().map(|node| &node.kind) {
+                    out.push_str(content);
+                }
+            }
+            FieldId::FontSize => {
+                if let Some(Kind::Text { size, .. }) = self.single().map(|node| &node.kind) {
+                    write_num(out, *size);
+                }
+            }
+            _ => {
+                let Some(node) = self.single() else {
+                    return;
+                };
+                let value = match field {
+                    FieldId::X => node.xform.origin.x,
+                    FieldId::Y => node.xform.origin.y,
+                    FieldId::W => node.xform.size.x,
+                    FieldId::H => node.xform.size.y,
+                    FieldId::Rotation => node.xform.rotation.to_degrees(),
+                    FieldId::Opacity => f32::from(node.opacity) * 100. / 255.,
+                    FieldId::Radius => node.corner_radius,
+                    FieldId::StrokeWidth => node.stroke.map_or(0., |stroke| stroke.width),
+                    _ => 0.,
+                };
+                write_num(out, value);
+            }
+        }
+    }
+
+    pub(crate) fn current_field_text(&self, field: FieldId) -> String {
+        let mut out = String::new();
+        self.write_field_text(field, &mut out);
+        out
+    }
+
+    fn current_numeric(&self, field: FieldId) -> Option<f32> {
+        let text = self.current_field_text(field);
+        text.trim().parse().ok()
+    }
+
+    fn start_field(&mut self, field: FieldId) {
+        if !self.field_applicable(field) {
+            return;
+        }
+        if self.text_edit.is_some() {
+            self.commit_text_edit();
+        }
+        self.edit_buffer = self.current_field_text(field);
+        self.focus = Focus::Field(field);
+        self.field_error = false;
+    }
+
+    fn commit_field(&mut self) -> bool {
+        let Focus::Field(field) = self.focus else {
+            return true;
+        };
+        let text = if field == FieldId::TextContent {
+            self.edit_buffer.clone()
+        } else {
+            self.edit_buffer.trim().to_string()
+        };
+        match field {
+            FieldId::DocName => {
+                if text.is_empty() {
+                    self.field_error = true;
+                    return false;
+                }
+                if text != self.doc.name {
+                    self.push_undo_before();
+                    self.doc.name = text;
+                    self.doc.touch();
+                }
+            }
+            FieldId::NodeName => {
+                let Some(id) = self.single().map(|node| node.id) else {
+                    self.focus = Focus::Canvas;
+                    return true;
+                };
+                let value = if text.is_empty() {
+                    self.doc
+                        .get(id)
+                        .map(|node| node.kind.label().to_string())
+                        .unwrap_or_default()
+                } else {
+                    text
+                };
+                if self.doc.get(id).is_some_and(|node| node.name != value) {
+                    self.push_undo_before();
+                    if let Some(node) = self.doc.get_mut(id) {
+                        node.name = value;
+                    }
+                    self.doc.touch();
+                }
+            }
+            FieldId::TextContent => {
+                let Some(id) = self.single().map(|node| node.id) else {
+                    self.focus = Focus::Canvas;
+                    return true;
+                };
+                let changed = match self.doc.get(id).map(|node| &node.kind) {
+                    Some(Kind::Text { content, .. }) => *content != text,
+                    _ => false,
+                };
+                if changed {
+                    self.push_undo_before();
+                    if let Some(node) = self.doc.get_mut(id)
+                        && let Kind::Text { content, .. } = &mut node.kind
+                    {
+                        *content = text;
+                    }
+                    self.doc.touch();
+                    self.update_text_size(id);
+                }
+            }
+            _ => {
+                let Ok(value) = text.parse::<f32>() else {
+                    self.field_error = true;
+                    return false;
+                };
+                if !value.is_finite() {
+                    self.field_error = true;
+                    return false;
+                }
+                let Some(id) = self.single().map(|node| node.id) else {
+                    self.focus = Focus::Canvas;
+                    return true;
+                };
+                if self
+                    .current_numeric(field)
+                    .is_some_and(|current| (current - value).abs() < 0.001)
+                {
+                    self.focus = Focus::Canvas;
+                    self.field_error = false;
+                    self.edit_buffer.clear();
+                    return true;
+                }
+                self.push_undo_before();
+                let mut resize_text = false;
+                let old_xform = self.doc.get(id).map(|node| node.xform);
+                if let Some(node) = self.doc.get_mut(id) {
+                    match field {
+                        FieldId::X => node.xform.origin.x = value.clamp(-1e6, 1e6),
+                        FieldId::Y => node.xform.origin.y = value.clamp(-1e6, 1e6),
+                        FieldId::W => node.xform.size.x = value.clamp(MIN_SIZE, 1e5),
+                        FieldId::H => node.xform.size.y = value.clamp(MIN_SIZE, 1e5),
+                        FieldId::Rotation => node.xform.rotation = value.to_radians(),
+                        FieldId::Opacity => {
+                            node.opacity = (value.clamp(0., 100.) / 100. * 255.).round() as u8
+                        }
+                        FieldId::Radius => {
+                            let max_radius =
+                                (node.xform.size.x.min(node.xform.size.y) * 0.5).max(0.);
+                            node.corner_radius = value.clamp(0., max_radius);
+                        }
+                        FieldId::StrokeWidth => {
+                            let color = node.stroke.map_or(INK, |stroke| stroke.color);
+                            node.stroke = Some(Stroke {
+                                color,
+                                width: value.clamp(0.5, 512.),
+                            });
+                        }
+                        FieldId::FontSize => {
+                            if let Kind::Text { size, .. } = &mut node.kind {
+                                *size = value.clamp(0.5, 32.);
+                                resize_text = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(old) = old_xform {
+                    self.propagate_field_transform(id, field, old);
+                }
+                self.doc.touch();
+                if resize_text {
+                    self.update_text_size(id);
+                }
+            }
+        }
+        self.focus = Focus::Canvas;
+        self.field_error = false;
+        self.edit_buffer.clear();
+        true
+    }
+
+    /// Inspector transform fields act on the whole subtree like a
+    /// canvas drag does: moving or rotating a frame carries its
+    /// children, and resizing scales path anchors and child offsets.
+    fn propagate_field_transform(&mut self, id: NodeId, field: FieldId, old: Xform) {
+        let Some(index) = self.doc.index(id) else {
+            return;
+        };
+        let new = self.doc.nodes[index].xform;
+        match field {
+            FieldId::X | FieldId::Y => {
+                let delta = new.origin - old.origin;
+                if delta == Vec2::new(0., 0.) {
+                    return;
+                }
+                let (start, end) = self.doc.subtree_range(index);
+                for node in &mut self.doc.nodes[start + 1..end] {
+                    node.xform.origin = node.xform.origin + delta;
+                }
+            }
+            FieldId::Rotation => {
+                let delta = new.rotation - old.rotation;
+                if delta == 0. {
+                    return;
+                }
+                let center = old.center();
+                let (start, end) = self.doc.subtree_range(index);
+                for node in &mut self.doc.nodes[start + 1..end] {
+                    let node_center = node.xform.center();
+                    let turned = center + (node_center - center).rotate(delta);
+                    node.xform.origin = turned - node.xform.size * 0.5;
+                    node.xform.rotation += delta;
+                }
+            }
+            FieldId::W | FieldId::H => {
+                let ratio = Vec2::new(new.size.x / old.size.x, new.size.y / old.size.y);
+                if let Kind::Path { anchors, .. } = &mut self.doc.nodes[index].kind {
+                    for anchor in anchors.iter_mut() {
+                        anchor.pos = Vec2::new(anchor.pos.x * ratio.x, anchor.pos.y * ratio.y);
+                        if let Some(handle) = &mut anchor.in_handle {
+                            *handle = Vec2::new(handle.x * ratio.x, handle.y * ratio.y);
+                        }
+                        if let Some(handle) = &mut anchor.out_handle {
+                            *handle = Vec2::new(handle.x * ratio.x, handle.y * ratio.y);
+                        }
+                    }
+                }
+                let (start, end) = self.doc.subtree_range(index);
+                for node in &mut self.doc.nodes[start + 1..end] {
+                    if let Kind::Path { anchors, .. } = &mut node.kind {
+                        for anchor in anchors.iter_mut() {
+                            anchor.pos = Vec2::new(anchor.pos.x * ratio.x, anchor.pos.y * ratio.y);
+                            if let Some(handle) = &mut anchor.in_handle {
+                                *handle = Vec2::new(handle.x * ratio.x, handle.y * ratio.y);
+                            }
+                            if let Some(handle) = &mut anchor.out_handle {
+                                *handle = Vec2::new(handle.x * ratio.x, handle.y * ratio.y);
+                            }
+                        }
+                    }
+                    // Scale child offsets in the container local frame.
+                    let offset = (node.xform.center() - old.center()).rotate(-old.rotation);
+                    let scaled = Vec2::new(offset.x * ratio.x, offset.y * ratio.y);
+                    let center = new.center() + scaled.rotate(old.rotation);
+                    node.xform.size = Vec2::new(
+                        (node.xform.size.x * ratio.x).max(MIN_SIZE),
+                        (node.xform.size.y * ratio.y).max(MIN_SIZE),
+                    );
+                    node.xform.origin = center - node.xform.size * 0.5;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn field_key(&mut self, key: Key) {
+        if self.ctrl_held() {
+            match key {
+                Key::S | Key::O | Key::E => {
+                    if self.commit_field() {
+                        match key {
+                            Key::S => self.save_document(),
+                            Key::O => self.open_document(),
+                            _ => self.export_svg(),
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        match key {
+            Key::ENTER => {
+                self.commit_field();
+            }
+            Key::ESCAPE => {
+                self.focus = Focus::Canvas;
+                self.field_error = false;
+                self.edit_buffer.clear();
+            }
+            Key::TAB => {
+                let Focus::Field(current) = self.focus else {
+                    return;
+                };
+                let next = FieldId::ORDER[(current.index() + 1) % FieldId::ORDER.len()];
+                if self.commit_field() {
+                    self.start_field(next);
+                }
+            }
+            Key::BACKSPACE => {
+                self.edit_buffer.pop();
+                self.field_error = false;
+            }
+            Key::DELETE => {
+                self.edit_buffer.clear();
+                self.field_error = false;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn ensure_layer_visible(&mut self, layout_now: layout::Layout) {
+        if self.selection == self.last_layer_selection {
+            return;
+        }
+        self.last_layer_selection = self.selection.clone();
+        let visible = layout_now.layer_visible_rows();
+        if visible == 0 {
+            return;
+        }
+        let total = self.doc.nodes.len();
+        if let Some(row) = self
+            .doc
+            .nodes
+            .iter()
+            .rev()
+            .position(|node| self.selection.contains(&node.id))
+        {
+            if row < self.layer_scroll {
+                self.layer_scroll = row;
+            } else if row >= self.layer_scroll + visible {
+                self.layer_scroll = row + 1 - visible;
+            }
+        }
+        self.layer_scroll = self.layer_scroll.min(total.saturating_sub(visible));
+    }
+
+    fn apply_slider(&mut self, kind: SliderKind, layout_now: layout::Layout) {
+        let Some(track) = layout_now.inspector_slider_rect(kind) else {
+            return;
+        };
+        if track.size.width <= 0. {
+            return;
+        }
+        let frac = ((self.pointer.x - track.origin.x) / track.size.width).clamp(0., 1.);
+        let Some(id) = self.single().map(|node| node.id) else {
+            return;
+        };
+        if let Some(node) = self.doc.get_mut(id) {
+            match kind {
+                SliderKind::Opacity => node.opacity = (frac * 255.).round() as u8,
+                SliderKind::Radius => {
+                    let max_radius = (node.xform.size.x.min(node.xform.size.y) * 0.5).max(0.);
+                    node.corner_radius = frac * max_radius;
+                }
+            }
+        }
+        self.doc.touch();
+    }
+
+    fn top_button_action(&mut self, button: TopButton, size: [f32; 2]) {
+        match button {
+            TopButton::Undo => self.undo(),
+            TopButton::Redo => self.redo(),
+            TopButton::Snap => self.snap_enabled = !self.snap_enabled,
+            TopButton::Save => self.save_document(),
+            TopButton::Open => self.open_document(),
+            TopButton::Export => self.export_svg(),
+            TopButton::ZoomIn | TopButton::ZoomOut | TopButton::ZoomPct => {
+                let canvas = layout::compute(size).canvas_size();
+                let origin = self.canvas_origin;
+                let center = origin + canvas * 0.5;
+                let factor = match button {
+                    TopButton::ZoomIn => 1.25,
+                    TopButton::ZoomOut => 0.8,
+                    _ => 1. / self.camera.zoom,
+                };
+                self.camera.zoom_at(center, origin, canvas, factor);
+            }
+            TopButton::Fit => self.fit_all(size),
+        }
+    }
+
+    fn handle_topbar_press(&mut self, layout_now: layout::Layout, size: [f32; 2]) -> bool {
+        if layout_now.topbar.size.height <= 0. {
+            return false;
+        }
+        if layout::rect_contains(layout_now.doc_name_rect(), self.pointer) {
+            self.start_field(FieldId::DocName);
+            return true;
+        }
+        for button in [
+            TopButton::Undo,
+            TopButton::Redo,
+            TopButton::Snap,
+            TopButton::Save,
+            TopButton::Open,
+            TopButton::Export,
+            TopButton::ZoomOut,
+            TopButton::ZoomPct,
+            TopButton::ZoomIn,
+            TopButton::Fit,
+        ] {
+            if layout::rect_contains(layout_now.top_button_rect(button), self.pointer) {
+                self.top_button_action(button, size);
+                return true;
+            }
+        }
+        layout::rect_contains(layout_now.topbar, self.pointer)
+    }
+
+    fn handle_layers_press(&mut self, layout_now: layout::Layout) -> bool {
+        let Some(rows) = layout_now.layers_rows_rect() else {
+            return false;
+        };
+        if !layout::rect_contains(rows, self.pointer) {
+            return layout_now.in_layers(self.pointer);
+        }
+        let visible_index = ((self.pointer.y - rows.origin.y) / layout::ROW_H)
+            .floor()
+            .max(0.) as usize;
+        let row = self.layer_scroll + visible_index;
+        let total = self.doc.nodes.len();
+        if row >= total {
+            return true;
+        }
+        let doc_index = total - 1 - row;
+        let id = self.doc.nodes[doc_index].id;
+        if let Some(eye) = layout_now.layer_eye_rect(visible_index)
+            && layout::rect_contains(eye, self.pointer)
+        {
+            self.push_undo_before();
+            if let Some(node) = self.doc.get_mut(id) {
+                node.visible = !node.visible;
+            }
+            self.doc.touch();
+            return true;
+        }
+        if self.shift_held() {
+            self.toggle_select(id);
+        } else {
+            self.select_only(id);
+        }
+        true
+    }
+
+    fn inspector_button_action(&mut self, button: InspectorButton) {
+        match button {
+            InspectorButton::BringForward | InspectorButton::SendBackward => {
+                if self.selection.is_empty() {
+                    return;
+                }
+                self.push_undo_before();
+                self.step_selection(button == InspectorButton::BringForward);
+            }
+            InspectorButton::Duplicate => self.duplicate_selection(),
+            InspectorButton::Group => self.group_selection(),
+            InspectorButton::Ungroup => self.ungroup_selection(),
+            InspectorButton::Delete => self.delete_selection(),
+            InspectorButton::Align(mode) => self.align(mode),
+            InspectorButton::DistributeH => self.distribute(true),
+            InspectorButton::DistributeV => self.distribute(false),
+            InspectorButton::TextLeft
+            | InspectorButton::TextCenter
+            | InspectorButton::TextRight => {
+                let Some(id) = self
+                    .single()
+                    .filter(|node| matches!(node.kind, Kind::Text { .. }))
+                    .map(|node| node.id)
+                else {
+                    return;
+                };
+                let align = match button {
+                    InspectorButton::TextLeft => Align::Left,
+                    InspectorButton::TextCenter => Align::Center,
+                    _ => Align::Right,
+                };
+                self.push_undo_before();
+                if let Some(node) = self.doc.get_mut(id)
+                    && let Kind::Text { align: slot, .. } = &mut node.kind
+                {
+                    *slot = align;
+                }
+                self.doc.touch();
+            }
+            InspectorButton::FillNone => {
+                let Some(id) = self.single().map(|node| node.id) else {
+                    return;
+                };
+                self.push_undo_before();
+                if let Some(node) = self.doc.get_mut(id) {
+                    node.fill = None;
+                }
+                self.doc.touch();
+            }
+            InspectorButton::StrokeNone => {
+                let Some(id) = self.single().map(|node| node.id) else {
+                    return;
+                };
+                self.push_undo_before();
+                if let Some(node) = self.doc.get_mut(id) {
+                    node.stroke = None;
+                }
+                self.doc.touch();
+            }
+        }
+    }
+
+    fn handle_inspector_press(&mut self, layout_now: layout::Layout) -> bool {
+        let Some(panel) = layout_now.inspector else {
+            return false;
+        };
+        // Sections below the panel bottom are not drawn; their hit
+        // rects must not act either.
+        if self.pointer.y > panel.origin.y + panel.size.height {
+            return false;
+        }
+        for field in FieldId::ORDER {
+            // DocName lives in the top bar; its inspector rect alias
+            // would shadow the node name field.
+            if field == FieldId::DocName {
+                continue;
+            }
+            if layout_now
+                .inspector_field_rect(field)
+                .is_some_and(|rect| layout::rect_contains(rect, self.pointer))
+            {
+                self.start_field(field);
+                return true;
+            }
+        }
+        for kind in [SliderKind::Opacity, SliderKind::Radius] {
+            if layout_now
+                .inspector_slider_rect(kind)
+                .is_some_and(|rect| layout::rect_contains(rect, self.pointer))
+            {
+                if self.single().is_some() {
+                    self.push_undo_before();
+                    self.slider = Some(kind);
+                    self.apply_slider(kind, layout_now);
+                }
+                return true;
+            }
+        }
+        if self.single().is_some() {
+            for fill in [true, false] {
+                for (index, color) in SWATCHES.iter().enumerate() {
+                    if layout_now
+                        .swatch_rect(fill, index)
+                        .is_some_and(|rect| layout::rect_contains(rect, self.pointer))
+                    {
+                        let id = self.single().map(|node| node.id).expect("checked above");
+                        self.push_undo_before();
+                        if let Some(node) = self.doc.get_mut(id) {
+                            if fill {
+                                node.fill = Some(*color);
+                            } else {
+                                let width = node.stroke.map_or(2., |stroke| stroke.width);
+                                node.stroke = Some(Stroke {
+                                    color: *color,
+                                    width,
+                                });
+                            }
+                        }
+                        self.doc.touch();
+                        return true;
+                    }
+                }
+            }
+        }
+        for button in INSPECTOR_BUTTONS {
+            if layout_now
+                .inspector_button_rect(button)
+                .is_some_and(|rect| layout::rect_contains(rect, self.pointer))
+            {
+                self.inspector_button_action(button);
+                return true;
+            }
+        }
+        layout_now.in_inspector(self.pointer)
+    }
+
     pub fn input(&mut self, event: InputEvent, size: [f32; 2]) {
+        self.sync_layout(size);
+        let layout_now = layout::compute(size);
         match event {
             InputEvent::PointerEnter { position } | InputEvent::PointerMotion { position } => {
                 self.pointer = Vec2::new(position[0], position[1]);
                 let world = self.pointer_world();
                 let shift = self.shift_held();
+                if let Some(kind) = self.slider {
+                    self.apply_slider(kind, layout_now);
+                    return;
+                }
+                if matches!(self.drag, Drag::Move { .. }) {
+                    self.move_motion(world, size);
+                    return;
+                }
                 match &mut self.drag {
                     Drag::Pan {
                         start_screen,
@@ -790,34 +2847,23 @@ impl Editor {
                             - (self.pointer - *start_screen) * (1. / self.camera.zoom);
                         self.camera.clamp_zoom();
                     }
-                    Drag::Move {
-                        start_world,
-                        starts,
-                    } => {
-                        let delta = world - *start_world;
-                        let mut changed = false;
-                        for (index, origin) in starts.iter() {
-                            if let Some(node) = self.doc.nodes.get_mut(*index) {
-                                let next = *origin + delta;
-                                if node.xform.origin != next {
-                                    node.xform.origin = next;
-                                    changed = true;
-                                }
-                            }
-                        }
-                        if changed {
-                            self.doc.touch();
-                        }
-                    }
+                    Drag::Move { .. } => unreachable!("handled above"),
                     Drag::Resize {
                         id,
                         handle,
                         start_world,
                         start,
+                        subtree,
                         ..
                     } => {
-                        let next = Self::resized(*start, *handle, world, *start_world);
-                        if let Some(node) = self.doc.get_mut(*id)
+                        let mut pointer = world;
+                        if self.snap_enabled {
+                            pointer = snap_point_to_grid(pointer, 16., 6. / self.camera.zoom);
+                        }
+                        let next = Self::resized(*start, *handle, pointer, *start_world);
+                        let (id, start) = (*id, *start);
+                        let subtree = std::mem::take(subtree);
+                        if let Some(node) = self.doc.get_mut(id)
                             && node.xform != next
                         {
                             if let Kind::Path { anchors, .. } = &mut node.kind {
@@ -839,11 +2885,65 @@ impl Editor {
                             node.xform = next;
                             self.doc.touch();
                         }
+                        // Descendants follow the container: offsets
+                        // and sizes scale in its local frame, rebuilt
+                        // from the drag-start snapshot each motion.
+                        if !subtree.is_empty() {
+                            let ratio =
+                                Vec2::new(next.size.x / start.size.x, next.size.y / start.size.y);
+                            for saved in &subtree {
+                                if let Some(node) = self.doc.nodes.get_mut(saved.index) {
+                                    let offset = (saved.xform.center() - start.center())
+                                        .rotate(-start.rotation);
+                                    let scaled = Vec2::new(offset.x * ratio.x, offset.y * ratio.y);
+                                    let center = next.center() + scaled.rotate(start.rotation);
+                                    let relative = saved.xform.rotation - start.rotation;
+                                    let local_size = saved.xform.size.rotate(relative);
+                                    let scaled_size =
+                                        Vec2::new(local_size.x * ratio.x, local_size.y * ratio.y)
+                                            .rotate(-relative);
+                                    node.xform.size = Vec2::new(
+                                        scaled_size.x.abs().max(MIN_SIZE),
+                                        scaled_size.y.abs().max(MIN_SIZE),
+                                    );
+                                    node.xform.origin = center - node.xform.size * 0.5;
+                                    node.xform.rotation = saved.xform.rotation;
+                                    if let (Kind::Path { anchors, .. }, Some(kept)) =
+                                        (&mut node.kind, &saved.anchors)
+                                    {
+                                        anchors.clone_from(kept);
+                                        for anchor in anchors.iter_mut() {
+                                            anchor.pos = Vec2::new(
+                                                anchor.pos.x * ratio.x,
+                                                anchor.pos.y * ratio.y,
+                                            );
+                                            if let Some(handle) = &mut anchor.in_handle {
+                                                *handle = Vec2::new(
+                                                    handle.x * ratio.x,
+                                                    handle.y * ratio.y,
+                                                );
+                                            }
+                                            if let Some(handle) = &mut anchor.out_handle {
+                                                *handle = Vec2::new(
+                                                    handle.x * ratio.x,
+                                                    handle.y * ratio.y,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Drag::Resize { subtree: slot, .. } = &mut self.drag {
+                            *slot = subtree;
+                        }
                     }
                     Drag::Rotate {
                         id,
                         start_pointer_angle,
                         start_rotation,
+                        start,
+                        subtree,
                     } => {
                         let Some(node) = self.doc.get(*id).map(|node| node.xform.center()) else {
                             return;
@@ -854,15 +2954,103 @@ impl Editor {
                             let step = std::f32::consts::PI / 12.;
                             rotation = (rotation / step).round() * step;
                         }
-                        if let Some(node) = self.doc.get_mut(*id)
+                        let (id, start) = (*id, *start);
+                        let subtree = std::mem::take(subtree);
+                        if let Some(node) = self.doc.get_mut(id)
                             && node.xform.rotation != rotation
                         {
                             node.xform.rotation = rotation;
                             self.doc.touch();
                         }
+                        let delta = rotation - start.rotation;
+                        {
+                            // Rebuild even at delta zero so returning
+                            // to the start angle restores descendants.
+                            for saved in &subtree {
+                                if let Some(node) = self.doc.nodes.get_mut(saved.index) {
+                                    let turned = start.center()
+                                        + (saved.xform.center() - start.center()).rotate(delta);
+                                    node.xform.size = saved.xform.size;
+                                    node.xform.origin = turned - node.xform.size * 0.5;
+                                    node.xform.rotation = saved.xform.rotation + delta;
+                                }
+                            }
+                        }
+                        if let Drag::Rotate { subtree: slot, .. } = &mut self.drag {
+                            *slot = subtree;
+                        }
                     }
                     Drag::Create { cur_world, .. } => *cur_world = world,
                     Drag::Marquee { cur_world, .. } => *cur_world = world,
+                    Drag::PenNew => {
+                        if let Some(pen) = &mut self.pen
+                            && let Some(anchor) = pen.anchors.last_mut()
+                        {
+                            anchor.out_handle = Some(world);
+                            anchor.in_handle = Some(anchor.pos * 2. - world);
+                        }
+                    }
+                    Drag::PenAnchor {
+                        id,
+                        index,
+                        start_world,
+                        start_anchor,
+                        start,
+                        start_anchors,
+                    } => {
+                        // Rebuild from the drag-start snapshot: the
+                        // previous motion refit the bounds and rebased
+                        // every anchor, so start coordinates only mean
+                        // anything in the original frame.
+                        let delta_local = (world - *start_world).rotate(-start.rotation);
+                        if let Some(node) = self.doc.get_mut(*id) {
+                            node.xform = *start;
+                            if let Kind::Path { anchors, .. } = &mut node.kind
+                                && anchors.len() == start_anchors.len()
+                            {
+                                anchors.copy_from_slice(start_anchors);
+                                if let Some(slot) = anchors.get_mut(*index) {
+                                    slot.pos = start_anchor.pos + delta_local;
+                                    slot.in_handle =
+                                        start_anchor.in_handle.map(|point| point + delta_local);
+                                    slot.out_handle =
+                                        start_anchor.out_handle.map(|point| point + delta_local);
+                                }
+                            }
+                            Self::refit_path_bounds(node);
+                            self.doc.touch();
+                        }
+                    }
+                    Drag::PenHandle {
+                        id,
+                        index,
+                        out,
+                        start,
+                        start_anchors,
+                        ..
+                    } => {
+                        let local = start.to_local(world);
+                        if let Some(node) = self.doc.get_mut(*id) {
+                            node.xform = *start;
+                            if let Kind::Path { anchors, .. } = &mut node.kind
+                                && anchors.len() == start_anchors.len()
+                            {
+                                anchors.copy_from_slice(start_anchors);
+                                if let Some(slot) = anchors.get_mut(*index) {
+                                    let anchor_pos = slot.pos;
+                                    if *out {
+                                        slot.out_handle = Some(local);
+                                        slot.in_handle = Some(anchor_pos * 2. - local);
+                                    } else {
+                                        slot.in_handle = Some(local);
+                                        slot.out_handle = Some(anchor_pos * 2. - local);
+                                    }
+                                }
+                            }
+                            Self::refit_path_bounds(node);
+                            self.doc.touch();
+                        }
+                    }
                     Drag::None => {}
                 }
             }
@@ -873,12 +3061,55 @@ impl Editor {
                 button,
                 pressed: true,
             } => {
+                if button == PointerButton::LEFT {
+                    if let Focus::Field(active) = self.focus {
+                        let doc_rect = layout_now.doc_name_rect();
+                        let inside = if active == FieldId::DocName {
+                            layout::rect_contains(doc_rect, self.pointer)
+                        } else {
+                            layout_now
+                                .inspector_field_rect(active)
+                                .is_some_and(|rect| layout::rect_contains(rect, self.pointer))
+                        };
+                        if inside {
+                            return;
+                        }
+                        if !self.commit_field() {
+                            return;
+                        }
+                    }
+                    if layout_now.in_chrome(self.pointer) && self.text_edit.is_some() {
+                        self.commit_text_edit();
+                    }
+                    if self.handle_topbar_press(layout_now, size) {
+                        return;
+                    }
+                    if self.handle_layers_press(layout_now) {
+                        return;
+                    }
+                    if self.handle_inspector_press(layout_now) {
+                        return;
+                    }
+                }
+                if button == PointerButton::LEFT
+                    && let Some(tool) = layout_now.tool_at(self.pointer)
+                {
+                    self.set_tool(tool);
+                    self.drag = Drag::None;
+                    return;
+                }
+                if !layout_now.in_canvas(self.pointer) {
+                    return;
+                }
                 let world = self.pointer_world();
                 // Only buttons with a release handler may start a pan,
                 // or a right-button press would stick the drag.
                 if button == PointerButton::MIDDLE
                     || (button == PointerButton::LEFT && (self.space || self.tool == Tool::Hand))
                 {
+                    if self.text_edit.is_some() {
+                        self.commit_text_edit();
+                    }
                     self.drag = Drag::Pan {
                         start_screen: self.pointer,
                         start_origin: self.camera.origin,
@@ -888,17 +3119,49 @@ impl Editor {
                 if button != PointerButton::LEFT {
                     return;
                 }
+                if self.text_edit.is_some() {
+                    let edit_id = self.text_edit.as_ref().map(|edit| edit.id);
+                    let inside = edit_id.is_some_and(|id| {
+                        self.doc
+                            .get(id)
+                            .is_some_and(|node| node.contains(world, 0.))
+                    });
+                    if inside {
+                        let id = edit_id.expect("inside implies an edit");
+                        let cursor = self.text_cursor_at(id, world);
+                        let shift = self.shift_held();
+                        if let Some(edit) = &mut self.text_edit {
+                            if !shift {
+                                edit.anchor = None;
+                            } else if edit.anchor.is_none() {
+                                // Extend from where the cursor was,
+                                // not from the click itself.
+                                edit.anchor = Some(edit.cursor);
+                            }
+                            edit.cursor = cursor;
+                        }
+                        return;
+                    }
+                    self.commit_text_edit();
+                }
                 match self.tool {
                     Tool::Zoom => {
                         let factor = if self.shift_held() { 0.8 } else { 1.25 };
                         self.camera.zoom_at(
                             self.pointer,
-                            Vec2::new(0., 0.),
-                            Self::canvas_size_vec(size),
+                            self.canvas_origin,
+                            layout_now.canvas_size(),
                             factor,
                         );
                     }
-                    Tool::Frame | Tool::Rect | Tool::Ellipse | Tool::Line | Tool::Text => {
+                    Tool::Frame
+                    | Tool::Rect
+                    | Tool::Ellipse
+                    | Tool::Line
+                    | Tool::Polygon
+                    | Tool::Star
+                    | Tool::Text
+                    | Tool::Image => {
                         self.drag = Drag::Create {
                             tool: self.tool,
                             start_world: world,
@@ -906,7 +3169,18 @@ impl Editor {
                             square: self.shift_held(),
                         };
                     }
+                    Tool::Pen => self.pen_press(world),
                     Tool::Move | Tool::Hand => {
+                        let now = std::time::Instant::now();
+                        let is_double = self.last_press.is_some_and(|(previous, at)| {
+                            (previous - self.pointer).len() <= 6.
+                                && now.duration_since(at) <= std::time::Duration::from_millis(400)
+                        });
+                        self.last_press = if is_double {
+                            None
+                        } else {
+                            Some((self.pointer, now))
+                        };
                         if self.tool == Tool::Move
                             && let Some(hit) = self.handle_at(self.pointer)
                         {
@@ -915,6 +3189,17 @@ impl Editor {
                         }
                         match self.hit_node(world) {
                             Some(id) => {
+                                if is_double
+                                    && self
+                                        .doc
+                                        .get(id)
+                                        .is_some_and(|node| matches!(node.kind, Kind::Text { .. }))
+                                {
+                                    let cursor = self.text_cursor_at(id, world);
+                                    self.select_only(id);
+                                    self.start_text_edit(id, cursor);
+                                    return;
+                                }
                                 if self.shift_held() {
                                     self.toggle_select(id);
                                     if !self.selection.contains(&id) {
@@ -924,6 +3209,7 @@ impl Editor {
                                     self.select_only(id);
                                 }
                                 let starts = self.move_starts();
+                                self.begin_drag_snapshot();
                                 self.drag = Drag::Move {
                                     start_world: world,
                                     starts,
@@ -951,30 +3237,48 @@ impl Editor {
             InputEvent::PointerButton {
                 button: PointerButton::LEFT,
                 pressed: false,
-            } => match std::mem::replace(&mut self.drag, Drag::None) {
-                Drag::Create {
-                    tool,
-                    start_world,
-                    cur_world,
-                    square,
-                } => self.finish_create(tool, start_world, cur_world, square),
-                Drag::Marquee {
-                    start_world,
-                    cur_world,
-                    additive,
-                } => self.finish_marquee(start_world, cur_world, additive),
-                _ => {}
-            },
+            } => {
+                self.slider = None;
+                match std::mem::replace(&mut self.drag, Drag::None) {
+                    Drag::Create {
+                        tool,
+                        start_world,
+                        cur_world,
+                        square,
+                    } => self.finish_create(tool, start_world, cur_world, square),
+                    Drag::Marquee {
+                        start_world,
+                        cur_world,
+                        additive,
+                    } => self.finish_marquee(start_world, cur_world, additive),
+                    Drag::PenNew => {}
+                    _ => self.commit_drag_snapshot(),
+                }
+            }
             InputEvent::PointerButton { .. } => {}
             InputEvent::PointerAxis { axis, value } => {
                 if !value.is_finite() || value == 0. {
                     return;
                 }
-                let canvas = Self::canvas_size_vec(size);
+                if layout_now.in_layers(self.pointer) {
+                    let step = if value > 0. { 3 } else { -3 };
+                    let max = self
+                        .doc
+                        .nodes
+                        .len()
+                        .saturating_sub(layout_now.layer_visible_rows());
+                    let next = self.layer_scroll as i64 + step;
+                    self.layer_scroll = (next.max(0) as usize).min(max);
+                    return;
+                }
+                if layout_now.in_chrome(self.pointer) {
+                    return;
+                }
+                let canvas = layout_now.canvas_size();
                 if self.ctrl_held() {
                     let factor = 0.9f32.powf(value / 15.);
                     self.camera
-                        .zoom_at(self.pointer, Vec2::new(0., 0.), canvas, factor);
+                        .zoom_at(self.pointer, self.canvas_origin, canvas, factor);
                 } else {
                     let delta = Vec2::new(
                         if axis == PointerAxis::HORIZONTAL {
@@ -994,10 +3298,21 @@ impl Editor {
             }
             InputEvent::KeyboardLeave | InputEvent::Reset => {
                 self.cancel_drag(true);
+                self.slider = None;
+                if matches!(self.focus, Focus::Field(_)) {
+                    self.focus = Focus::Canvas;
+                    self.field_error = false;
+                    self.edit_buffer.clear();
+                }
+                if self.text_edit.is_some() {
+                    self.commit_text_edit();
+                }
                 self.shift_l = false;
                 self.shift_r = false;
                 self.ctrl_l = false;
                 self.ctrl_r = false;
+                self.alt_l = false;
+                self.alt_r = false;
                 self.space = false;
             }
             InputEvent::KeyboardEnter => {}
@@ -1005,10 +3320,72 @@ impl Editor {
             InputEvent::Key { key, pressed } => {
                 self.set_modifier(key, pressed);
                 if pressed {
-                    self.key_action(key, size);
+                    if matches!(self.focus, Focus::Field(_)) {
+                        self.field_key(key);
+                    } else if self.text_edit.is_some() {
+                        self.text_key(key);
+                    } else {
+                        self.key_action(key, size);
+                    }
                 }
             }
-            InputEvent::Text(_) => {}
+            InputEvent::Text(ch) => {
+                if matches!(self.focus, Focus::Field(_)) {
+                    if ch != '\n' && ch != '\r' {
+                        self.edit_buffer.push(ch);
+                        self.field_error = false;
+                    }
+                } else if self.text_edit.is_some() && ch != '\n' && ch != '\r' {
+                    // Enter arrives as both a key event and a committed
+                    // scalar on some platforms. The key path owns line
+                    // breaks, so committed line endings never double up.
+                    let replacement = if ch == '\t' {
+                        " ".to_string()
+                    } else {
+                        ch.to_string()
+                    };
+                    self.insert_text(&replacement);
+                }
+            }
+        }
+    }
+
+    fn move_motion(&mut self, world: Vec2, size: [f32; 2]) {
+        let _ = size;
+        let Drag::Move {
+            start_world,
+            starts,
+        } = &self.drag
+        else {
+            return;
+        };
+        let start_world = *start_world;
+        let mut delta = world - start_world;
+        self.snap_guides.clear();
+        if self.snap_enabled {
+            let tol = (6. / self.camera.zoom.max(0.01)).min(64.);
+            delta = snap_move(
+                &self.doc,
+                &self.grid,
+                starts,
+                delta,
+                tol,
+                &mut self.snap_scratch,
+                &mut self.snap_guides,
+            );
+        }
+        let mut changed = false;
+        for (index, origin) in starts.iter() {
+            if let Some(node) = self.doc.nodes.get_mut(*index) {
+                let next = *origin + delta;
+                if node.xform.origin != next {
+                    node.xform.origin = next;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.doc.touch();
         }
     }
 
@@ -1018,6 +3395,8 @@ impl Editor {
             Key::RIGHT_SHIFT => self.shift_r = down,
             Key::LEFT_CONTROL => self.ctrl_l = down,
             Key::RIGHT_CONTROL => self.ctrl_r = down,
+            Key::LEFT_ALT => self.alt_l = down,
+            Key::RIGHT_ALT => self.alt_r = down,
             Key::SPACE => self.space = down,
             _ => {}
         }
@@ -1034,6 +3413,8 @@ impl Editor {
             return;
         };
         let (id, xform, start_anchors) = node;
+        let subtree = self.subtree_starts(id);
+        self.begin_drag_snapshot();
         self.drag = match hit {
             HitKind::Resize(handle) => Drag::Resize {
                 id,
@@ -1041,6 +3422,7 @@ impl Editor {
                 start_world: world,
                 start: xform,
                 start_anchors,
+                subtree,
             },
             HitKind::Rotate => {
                 let center = xform.center();
@@ -1048,53 +3430,116 @@ impl Editor {
                     id,
                     start_pointer_angle: (world.y - center.y).atan2(world.x - center.x),
                     start_rotation: xform.rotation,
+                    start: xform,
+                    subtree,
                 }
             }
         };
     }
 
     fn key_action(&mut self, key: Key, size: [f32; 2]) {
+        let layout_now = layout::compute(size);
         if self.ctrl_held() {
             match key {
                 Key::Q => self.quit = true,
+                Key::S => self.save_document(),
+                Key::O => self.open_document(),
+                Key::E => self.export_svg(),
+                Key::Z => {
+                    if self.shift_held() {
+                        self.redo();
+                    } else {
+                        self.undo();
+                    }
+                }
+                Key::Y => self.redo(),
+                Key::D => self.duplicate_selection(),
+                Key::C => self.copy_selection(),
+                Key::X => self.cut_selection(),
+                Key::V => self.paste(),
+                Key::A => self.select_all(),
+                Key::G => {
+                    if self.shift_held() {
+                        self.ungroup_selection();
+                    } else {
+                        self.group_selection();
+                    }
+                }
                 Key::EQUAL => {
-                    let canvas = Self::canvas_size_vec(size);
-                    let center = canvas * 0.5;
-                    self.camera.zoom_at(center, Vec2::new(0., 0.), canvas, 1.2);
+                    let canvas = layout_now.canvas_size();
+                    self.camera.zoom_at(
+                        self.canvas_origin + canvas * 0.5,
+                        self.canvas_origin,
+                        canvas,
+                        1.2,
+                    );
                 }
                 Key::MINUS => {
-                    let canvas = Self::canvas_size_vec(size);
-                    let center = canvas * 0.5;
-                    self.camera
-                        .zoom_at(center, Vec2::new(0., 0.), canvas, 1. / 1.2);
+                    let canvas = layout_now.canvas_size();
+                    self.camera.zoom_at(
+                        self.canvas_origin + canvas * 0.5,
+                        self.canvas_origin,
+                        canvas,
+                        1. / 1.2,
+                    );
                 }
                 Key::DIGIT_0 => {
-                    let canvas = Self::canvas_size_vec(size);
-                    let center = canvas * 0.5;
+                    let canvas = layout_now.canvas_size();
                     let factor = 1. / self.camera.zoom;
-                    self.camera
-                        .zoom_at(center, Vec2::new(0., 0.), canvas, factor);
+                    self.camera.zoom_at(
+                        self.canvas_origin + canvas * 0.5,
+                        self.canvas_origin,
+                        canvas,
+                        factor,
+                    );
                 }
                 Key::DIGIT_1 if self.shift_held() => self.fit_all(size),
                 Key::RIGHT_BRACE => {
                     self.end_drag_for_structural_edit();
+                    if !self.selection.is_empty() {
+                        self.push_undo_before();
+                    }
                     self.step_selection(true);
                 }
                 Key::LEFT_BRACE => {
                     self.end_drag_for_structural_edit();
+                    if !self.selection.is_empty() {
+                        self.push_undo_before();
+                    }
                     self.step_selection(false);
                 }
                 _ => {}
             }
             return;
         }
+        if key == Key::ENTER && self.pen.is_some() {
+            self.finish_pen(false);
+            return;
+        }
+        if self.alt_held() {
+            let shift = self.shift_held();
+            match key {
+                Key::A if shift => self.align(AlignMode::CenterX),
+                Key::A => self.align(AlignMode::Left),
+                Key::D if shift => self.align(AlignMode::Bottom),
+                Key::D => self.align(AlignMode::Right),
+                Key::T if shift => self.align(AlignMode::CenterY),
+                Key::T => self.align(AlignMode::Top),
+                Key::W if shift => self.distribute(false),
+                Key::W => self.distribute(true),
+                _ => {}
+            }
+            return;
+        }
         if let Some(tool) = Tool::from_key(key) {
-            self.tool = tool;
+            self.set_tool(tool);
             return;
         }
         match key {
             Key::ESCAPE => {
-                if self.drag.is_active() {
+                if self.pen.is_some() {
+                    self.finish_pen(false);
+                } else if self.drag.is_active() {
                     self.cancel_drag(true);
                 } else {
                     self.selection.clear();
@@ -1107,6 +3552,9 @@ impl Editor {
                 self.delete_selection();
             }
             Key::LEFT | Key::RIGHT | Key::UP | Key::DOWN => {
+                if self.selection.is_empty() {
+                    return;
+                }
                 let step = if self.shift_held() { 10. } else { 1. };
                 let delta = match key {
                     Key::LEFT => Vec2::new(-step, 0.),
@@ -1114,22 +3562,231 @@ impl Editor {
                     Key::UP => Vec2::new(0., -step),
                     _ => Vec2::new(0., step),
                 };
+                self.push_undo_before();
                 let starts = self.move_starts();
                 self.apply_move_starts(&starts, delta);
             }
             Key::EQUAL => {
-                let canvas = Self::canvas_size_vec(size);
-                self.camera
-                    .zoom_at(canvas * 0.5, Vec2::new(0., 0.), canvas, 1.2);
+                let canvas = layout_now.canvas_size();
+                self.camera.zoom_at(
+                    self.canvas_origin + canvas * 0.5,
+                    self.canvas_origin,
+                    canvas,
+                    1.2,
+                );
             }
             Key::MINUS => {
-                let canvas = Self::canvas_size_vec(size);
-                self.camera
-                    .zoom_at(canvas * 0.5, Vec2::new(0., 0.), canvas, 1. / 1.2);
+                let canvas = layout_now.canvas_size();
+                self.camera.zoom_at(
+                    self.canvas_origin + canvas * 0.5,
+                    self.canvas_origin,
+                    canvas,
+                    1. / 1.2,
+                );
             }
             _ => {}
         }
     }
+}
+
+fn write_num(out: &mut String, value: f32) {
+    use std::fmt::Write as _;
+    if !value.is_finite() {
+        out.push('0');
+        return;
+    }
+    if (value - value.round()).abs() < 0.005 && value.abs() < 1_000_000. {
+        let _ = write!(out, "{}", value.round() as i64);
+        return;
+    }
+    let start = out.len();
+    let _ = write!(out, "{value:.2}");
+    while out[start..].ends_with('0') {
+        out.pop();
+    }
+    if out[start..].ends_with('.') {
+        out.pop();
+    }
+}
+
+fn line_bounds(content: &str, at: usize) -> (usize, usize) {
+    let at = at.min(content.len());
+    let start = content[..at].rfind('\n').map_or(0, |index| index + 1);
+    let end = content[at..]
+        .find('\n')
+        .map_or(content.len(), |index| at + index);
+    (start, end)
+}
+
+fn prev_line_cursor(content: &str, at: usize, column: usize) -> usize {
+    let (start, _) = line_bounds(content, at);
+    if start == 0 {
+        return at;
+    }
+    let prev_end = start - 1;
+    let (prev_start, _) = line_bounds(content, prev_end);
+    let mut cursor = prev_start;
+    for _ in 0..column {
+        let next = Editor::next_char_boundary(content, cursor);
+        if next >= prev_end {
+            return prev_end;
+        }
+        cursor = next;
+    }
+    cursor
+}
+
+fn next_line_cursor(content: &str, at: usize, column: usize) -> usize {
+    let (_, end) = line_bounds(content, at);
+    if end >= content.len() {
+        return at;
+    }
+    let next_start = end + 1;
+    let (_, next_end) = line_bounds(content, next_start);
+    let mut cursor = next_start;
+    for _ in 0..column {
+        if cursor >= next_end {
+            break;
+        }
+        cursor = Editor::next_char_boundary(content, cursor);
+    }
+    cursor.min(next_end)
+}
+
+pub fn snap_point_to_grid(point: Vec2, step: f32, tol: f32) -> Vec2 {
+    let snap_axis = |value: f32| {
+        let nearest = (value / step).round() * step;
+        if (value - nearest).abs() <= tol {
+            nearest
+        } else {
+            value
+        }
+    };
+    Vec2::new(snap_axis(point.x), snap_axis(point.y))
+}
+
+/// Reused snap candidate storage: motion events must not allocate.
+#[derive(Default)]
+struct SnapScratch {
+    candidates: Vec<usize>,
+    lines_x: Vec<f32>,
+    lines_y: Vec<f32>,
+}
+
+fn snap_move(
+    doc: &Document,
+    grid: &SpatialGrid,
+    starts: &[(usize, Vec2)],
+    delta: Vec2,
+    tol: f32,
+    scratch: &mut SnapScratch,
+    guides: &mut Vec<(bool, f32)>,
+) -> Vec2 {
+    let mut lo: Option<Vec2> = None;
+    let mut hi: Option<Vec2> = None;
+    for (index, origin) in starts {
+        let Some(node) = doc.nodes.get(*index) else {
+            continue;
+        };
+        let shift = *origin - node.xform.origin;
+        // Node origins in the live document already sit at starts plus
+        // the previous motion delta. shift is start minus live, which
+        // is the negative previous delta, so adding it to the live
+        // bounds recovers the drag start bounds.
+        let (live_lo, live_hi) = node.xform.aabb();
+        let start_lo = live_lo + shift;
+        let start_hi = live_hi + shift;
+        lo = Some(match lo {
+            Some(current) => Vec2::new(current.x.min(start_lo.x), current.y.min(start_lo.y)),
+            None => start_lo,
+        });
+        hi = Some(match hi {
+            Some(current) => Vec2::new(current.x.max(start_hi.x), current.y.max(start_hi.y)),
+            None => start_hi,
+        });
+    }
+    let (Some(lo), Some(hi)) = (lo, hi) else {
+        return delta;
+    };
+    let mut adjusted = delta;
+    let edges_x = [
+        lo.x + delta.x,
+        (lo.x + hi.x) * 0.5 + delta.x,
+        hi.x + delta.x,
+    ];
+    let edges_y = [
+        lo.y + delta.y,
+        (lo.y + hi.y) * 0.5 + delta.y,
+        hi.y + delta.y,
+    ];
+    // Object candidates first. They win over the coarse grid.
+    let search_lo = Vec2::new(lo.x + delta.x - tol * 4., lo.y + delta.y - tol * 4.);
+    let search_hi = Vec2::new(hi.x + delta.x + tol * 4., hi.y + delta.y + tol * 4.);
+    // The grid holds drag start positions. Movers are excluded below,
+    // so their stale entries never contribute a snap line. Starts are
+    // ascending indices, so exclusion is a binary search.
+    grid.query_rect(search_lo, search_hi, &mut scratch.candidates);
+    scratch.lines_x.clear();
+    scratch.lines_y.clear();
+    for &index in &scratch.candidates {
+        if starts.binary_search_by_key(&index, |(at, _)| *at).is_ok() {
+            continue;
+        }
+        let Some(node) = doc.nodes.get(index) else {
+            continue;
+        };
+        let (nlo, nhi) = node.xform.aabb();
+        scratch
+            .lines_x
+            .extend([nlo.x, (nlo.x + nhi.x) * 0.5, nhi.x]);
+        scratch
+            .lines_y
+            .extend([nlo.y, (nlo.y + nhi.y) * 0.5, nhi.y]);
+    }
+    for axis in 0..2 {
+        let (edges, lines) = if axis == 0 {
+            (edges_x, &scratch.lines_x)
+        } else {
+            (edges_y, &scratch.lines_y)
+        };
+        let mut best: Option<(f32, f32)> = None;
+        for edge in edges {
+            for line in lines.iter().copied() {
+                let diff = line - edge;
+                if diff.abs() <= tol && best.is_none_or(|(current, _)| diff.abs() < current.abs()) {
+                    best = Some((diff, line));
+                }
+            }
+        }
+        if best.is_none() && axis == 0 {
+            for edge in edges_x {
+                let nearest = (edge / 16.).round() * 16.;
+                let diff = nearest - edge;
+                if diff.abs() <= tol && best.is_none_or(|(current, _)| diff.abs() < current.abs()) {
+                    best = Some((diff, nearest));
+                }
+            }
+        }
+        if best.is_none() && axis == 1 {
+            for edge in edges_y {
+                let nearest = (edge / 16.).round() * 16.;
+                let diff = nearest - edge;
+                if diff.abs() <= tol && best.is_none_or(|(current, _)| diff.abs() < current.abs()) {
+                    best = Some((diff, nearest));
+                }
+            }
+        }
+        if let Some((diff, line)) = best {
+            if axis == 0 {
+                adjusted.x += diff;
+                guides.push((true, line));
+            } else {
+                adjusted.y += diff;
+                guides.push((false, line));
+            }
+        }
+    }
+    adjusted
 }
 
 #[cfg(test)]
@@ -1144,6 +3801,12 @@ mod tests {
     fn press(editor: &mut Editor, which: Key) {
         editor.input(key(which, true), SIZE);
         editor.input(key(which, false), SIZE);
+    }
+
+    fn ctrl_press(editor: &mut Editor, which: Key) {
+        editor.input(key(Key::LEFT_CONTROL, true), SIZE);
+        press(editor, which);
+        editor.input(key(Key::LEFT_CONTROL, false), SIZE);
     }
 
     fn at(editor: &mut Editor, position: [f32; 2]) {
@@ -1165,6 +3828,16 @@ mod tests {
         editor.doc.nodes.iter().find(|n| n.name == "Hero").unwrap()
     }
 
+    fn named_id(editor: &Editor, name: &str) -> NodeId {
+        editor
+            .doc
+            .nodes
+            .iter()
+            .find(|node| node.name == name)
+            .unwrap()
+            .id
+    }
+
     #[test]
     fn click_selects_topmost_and_empty_click_clears_via_marquee() {
         let mut editor = Editor::new(demo_document());
@@ -1173,9 +3846,8 @@ mod tests {
         click(&mut editor, point);
         let hero_id = hero(&editor).id;
         assert_eq!(editor.selection, vec![hero_id]);
-        // A fresh press on empty canvas starts a marquee that replaces
-        // the selection only on release.
-        at(&mut editor, [20., 20.]);
+        let empty = screen(&editor, Vec2::new(100., 900.));
+        at(&mut editor, empty);
         editor.input(button(PointerButton::LEFT, true), SIZE);
         assert_eq!(editor.selection.len(), 1);
         editor.input(button(PointerButton::LEFT, false), SIZE);
@@ -1185,6 +3857,7 @@ mod tests {
     #[test]
     fn drag_moves_frame_children_once() {
         let mut editor = Editor::new(demo_document());
+        editor.snap_enabled = false;
         editor.fit_all(SIZE);
         let home_id = editor
             .doc
@@ -1224,8 +3897,6 @@ mod tests {
         at(&mut editor, [se.x, se.y]);
         editor.input(button(PointerButton::LEFT, true), SIZE);
         assert!(matches!(editor.drag, Drag::Resize { .. }));
-        // Drag far past the north west corner. The size clamps and the
-        // north west corner stays fixed in world space.
         let past = editor.to_screen(Vec2::new(-5000., -5000.));
         editor.input(motion([past.x, past.y]), SIZE);
         editor.input(button(PointerButton::LEFT, false), SIZE);
@@ -1271,7 +3942,9 @@ mod tests {
         editor.input(button(PointerButton::LEFT, false), SIZE);
         assert_eq!(editor.doc.nodes.len(), 1);
         let first = &editor.doc.nodes[0];
-        assert_eq!(first.xform.origin, Vec2::new(100., 80.));
+        // Canvas starts right of the toolbar and below the topbar, so
+        // screen (100, 80) is world (44, 40).
+        assert_eq!(first.xform.origin, Vec2::new(44., 40.));
         assert_eq!(first.xform.size, Vec2::new(160., 110.));
         assert_eq!(editor.tool, Tool::Move);
         press(&mut editor, Key::O);
@@ -1283,18 +3956,23 @@ mod tests {
     #[test]
     fn wheel_pans_and_ctrl_wheel_zooms() {
         let mut editor = Editor::new(demo_document());
+        editor.sync_layout(SIZE);
         at(&mut editor, [450., 325.]);
         let before = editor.camera;
         editor.input(axis(PointerAxis::VERTICAL, 30.), SIZE);
         assert_eq!(editor.camera.origin.y, before.origin.y + 30. / before.zoom);
+        let anchored_before = editor
+            .camera
+            .to_world(Vec2::new(450., 325.), editor.canvas_origin());
         editor.input(key(Key::LEFT_CONTROL, true), SIZE);
         editor.input(axis(PointerAxis::VERTICAL, -15.), SIZE);
         editor.input(key(Key::LEFT_CONTROL, false), SIZE);
         assert!(editor.camera.zoom > before.zoom);
-        let anchored = editor
+        let anchored_after = editor
             .camera
-            .to_world(Vec2::new(450., 325.), Vec2::new(0., 0.));
-        assert!((anchored.x - 450.).abs() < 60.);
+            .to_world(Vec2::new(450., 325.), editor.canvas_origin());
+        assert!((anchored_after.x - anchored_before.x).abs() < 0.01);
+        assert!((anchored_after.y - anchored_before.y).abs() < 0.01);
     }
 
     #[test]
@@ -1363,7 +4041,8 @@ mod tests {
         editor.input(button(PointerButton::LEFT, false), SIZE);
         let line = &editor.doc.nodes[0];
         assert!(matches!(line.kind, Kind::Line));
-        assert_eq!(line.xform.center(), Vec2::new(300., 100.));
+        // Screen x is offset by the toolbar width.
+        assert_eq!(line.xform.center(), Vec2::new(244., 60.));
         assert_eq!(line.xform.size.x, 400.);
         assert_eq!(line.xform.rotation, 0.);
         press(&mut editor, Key::L);
@@ -1372,7 +4051,7 @@ mod tests {
         editor.input(motion([300., 300.]), SIZE);
         editor.input(button(PointerButton::LEFT, false), SIZE);
         let diagonal = &editor.doc.nodes[1];
-        assert_eq!(diagonal.xform.center(), Vec2::new(200., 200.));
+        assert_eq!(diagonal.xform.center(), Vec2::new(144., 160.));
         assert!((diagonal.xform.rotation - std::f32::consts::FRAC_PI_4).abs() < 1e-5);
         assert!((diagonal.xform.size.x - 282.84).abs() < 0.01);
     }
@@ -1431,18 +4110,575 @@ mod tests {
     }
 
     #[test]
+    fn pen_places_anchors_with_mirrored_handles_and_closes() {
+        let mut editor = Editor::new(Document::empty("t"));
+        editor.camera = Camera2 {
+            origin: Vec2::new(0., 0.),
+            zoom: 1.,
+        };
+        editor.sync_layout([200., 200.]);
+        press(&mut editor, Key::P);
+        assert_eq!(editor.tool, Tool::Pen);
+        let click_world = |editor: &mut Editor, world: Vec2| {
+            let point = editor.to_screen(world);
+            at(editor, [point.x, point.y]);
+            editor.input(button(PointerButton::LEFT, true), SIZE);
+            editor.input(button(PointerButton::LEFT, false), SIZE);
+        };
+        click_world(&mut editor, Vec2::new(100., 100.));
+        // Dragging from the second anchor pulls a mirrored handle pair.
+        let second = editor.to_screen(Vec2::new(200., 100.));
+        at(&mut editor, [second.x, second.y]);
+        editor.input(button(PointerButton::LEFT, true), SIZE);
+        let pulled = editor.to_screen(Vec2::new(240., 140.));
+        editor.input(motion([pulled.x, pulled.y]), SIZE);
+        editor.input(button(PointerButton::LEFT, false), SIZE);
+        click_world(&mut editor, Vec2::new(240., 220.));
+        // Pressing near the first anchor closes with three anchors.
+        click_world(&mut editor, Vec2::new(100., 100.));
+        let path = editor
+            .doc
+            .nodes
+            .iter()
+            .find(|node| matches!(node.kind, Kind::Path { .. }))
+            .expect("finished path node");
+        let Kind::Path { anchors, closed } = &path.kind else {
+            unreachable!()
+        };
+        assert_eq!(anchors.len(), 3);
+        assert!(*closed);
+        let pulled_anchor = &anchors[1];
+        let out = pulled_anchor.out_handle.expect("dragged handle");
+        let inn = pulled_anchor.in_handle.expect("mirrored handle");
+        assert!((out.x - (inn.x)).abs() > 1. || (out.y - inn.y).abs() > 1.);
+        assert!(editor.pen.is_none());
+    }
+
+    #[test]
+    fn pen_anchor_drag_moves_only_that_anchor() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE);
+        press(&mut editor, Key::P);
+        let blob = editor
+            .doc
+            .nodes
+            .iter()
+            .find(|n| n.name == "Blob path")
+            .unwrap()
+            .clone();
+        let Kind::Path { anchors, .. } = &blob.kind else {
+            unreachable!()
+        };
+        let first = anchors[0].pos;
+        let second_before = anchors[1].pos;
+        let at_first = editor.to_screen(blob.xform.to_world(first));
+        at(&mut editor, [at_first.x, at_first.y]);
+        editor.input(button(PointerButton::LEFT, true), SIZE);
+        assert!(matches!(editor.drag, Drag::PenAnchor { .. }));
+        let moved = editor.to_screen(blob.xform.to_world(first + Vec2::new(30., 10.)));
+        editor.input(motion([moved.x, moved.y]), SIZE);
+        editor.input(button(PointerButton::LEFT, false), SIZE);
+        let after = editor.doc.get(blob.id).unwrap().clone();
+        let Kind::Path { anchors, .. } = &after.kind else {
+            unreachable!()
+        };
+        // Bounds refit rebases local coordinates, so compare in world
+        // space. The untouched anchor keeps its world position too.
+        let expect_first = blob.xform.to_world(first + Vec2::new(30., 10.));
+        let landed = after.xform.to_world(anchors[0].pos);
+        assert!((landed.x - expect_first.x).abs() < 0.01);
+        assert!((landed.y - expect_first.y).abs() < 0.01);
+        let expect_second = blob.xform.to_world(second_before);
+        let landed_second = after.xform.to_world(anchors[1].pos);
+        assert!((landed_second.x - expect_second.x).abs() < 0.01);
+        assert!((landed_second.y - expect_second.y).abs() < 0.01);
+    }
+
+    #[test]
+    fn text_tool_creates_and_edits_with_cursor_and_selection() {
+        let mut editor = Editor::new(Document::empty("t"));
+        press(&mut editor, Key::T);
+        click(&mut editor, [200., 200.]);
+        assert!(editor.text_edit.is_some());
+        for ch in "hi".chars() {
+            editor.input(InputEvent::Text(ch), SIZE);
+        }
+        let id = editor.text_edit.as_ref().unwrap().id;
+        let content = |editor: &Editor| match &editor.doc.get(id).unwrap().kind {
+            Kind::Text { content, .. } => content.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(content(&editor), "hi");
+        press(&mut editor, Key::BACKSPACE);
+        assert_eq!(content(&editor), "h");
+        editor.input(InputEvent::Text('!'), SIZE);
+        assert_eq!(content(&editor), "h!");
+        // Shift+left selects "!", typing replaces it.
+        editor.input(key(Key::LEFT_SHIFT, true), SIZE);
+        press(&mut editor, Key::LEFT);
+        editor.input(key(Key::LEFT_SHIFT, false), SIZE);
+        editor.input(InputEvent::Text('?'), SIZE);
+        assert_eq!(content(&editor), "h?");
+        press(&mut editor, Key::ENTER);
+        editor.input(InputEvent::Text('x'), SIZE);
+        assert_eq!(content(&editor), "h?\nx");
+        press(&mut editor, Key::ESCAPE);
+        assert!(editor.text_edit.is_none());
+        assert_eq!(editor.selection, vec![id]);
+        // Undo returns to the pre-edit empty content document state.
+        editor.undo();
+        let restored = match &editor.doc.get(id).unwrap().kind {
+            Kind::Text { content, .. } => content.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(restored, "");
+    }
+
+    #[test]
+    fn group_ungroup_align_and_distribute_keep_order() {
+        let mut doc = Document::empty("t");
+        let add = |doc: &mut Document, name: &str, x: f32, y: f32| {
+            let id = doc.mint().unwrap();
+            let mut node = Node::new(
+                id,
+                name,
+                Kind::Rect,
+                Xform::new(Vec2::new(x, y), Vec2::new(50., 40.)),
+            );
+            node.fill = Some([255, 255, 255, 255]);
+            doc.add_top(node);
+            id
+        };
+        let a = add(&mut doc, "a", 0., 0.);
+        let b = add(&mut doc, "b", 100., 10.);
+        let c = add(&mut doc, "c", 300., 20.);
+        let mut editor = Editor::new(doc);
+        editor.selection = vec![a, b, c];
+        editor.align(AlignMode::Top);
+        for id in [a, b, c] {
+            assert_eq!(editor.doc.get(id).unwrap().xform.origin.y, 0.);
+        }
+        editor.selection = vec![a, b, c];
+        editor.distribute(true);
+        let centers: Vec<f32> = [a, b, c]
+            .iter()
+            .map(|id| editor.doc.get(*id).unwrap().xform.origin.x)
+            .collect();
+        assert!((centers[1] - (centers[0] + centers[2]) * 0.5).abs() < 0.01);
+        editor.selection = vec![a, b];
+        editor.group_selection();
+        let group_id = editor.selection[0];
+        assert!(matches!(
+            editor.doc.get(group_id).unwrap().kind,
+            Kind::Group
+        ));
+        assert_eq!(editor.doc.descendants(group_id).len(), 2);
+        editor.ungroup_selection();
+        assert_eq!(editor.selection.len(), 2);
+        assert!(editor.doc.get(group_id).is_none());
+        editor.undo();
+        assert!(editor.doc.get(group_id).is_some());
+    }
+
+    #[test]
+    fn duplicate_copy_paste_and_undo_redo() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE);
+        let hero_id = hero(&editor).id;
+        editor.selection = vec![hero_id];
+        editor.duplicate_selection();
+        assert_eq!(editor.selection.len(), 1);
+        let copy_id = editor.selection[0];
+        assert_ne!(copy_id, hero_id);
+        assert_eq!(
+            editor.doc.get(copy_id).unwrap().xform.origin,
+            hero(&editor).xform.origin + Vec2::new(16., 16.)
+        );
+        editor.copy_selection();
+        editor.paste();
+        let pasted = editor.selection[0];
+        assert_ne!(pasted, copy_id);
+        editor.undo();
+        assert!(editor.doc.get(pasted).is_none());
+        editor.redo();
+        assert!(editor.doc.get(pasted).is_some());
+        editor.selection = vec![pasted];
+        editor.delete_selection();
+        assert!(editor.doc.get(pasted).is_none());
+        editor.undo();
+        assert!(editor.doc.get(pasted).is_some());
+    }
+
+    #[test]
+    fn keyboard_undo_redo_shortcuts_round_trip() {
+        let mut editor = Editor::new(demo_document());
+        let hero_id = hero(&editor).id;
+        editor.selection = vec![hero_id];
+        let origin = hero(&editor).xform.origin;
+        press(&mut editor, Key::RIGHT);
+        assert_ne!(hero(&editor).xform.origin, origin);
+        ctrl_press(&mut editor, Key::Z);
+        assert_eq!(hero(&editor).xform.origin, origin);
+        ctrl_press(&mut editor, Key::Y);
+        assert_ne!(hero(&editor).xform.origin, origin);
+        ctrl_press(&mut editor, Key::Z);
+        assert_eq!(hero(&editor).xform.origin, origin);
+    }
+
+    #[test]
+    fn undo_after_cancelling_a_drag_records_nothing() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE);
+        let hero_id = hero(&editor).id;
+        editor.selection = vec![hero_id];
+        let origin = hero(&editor).xform.origin;
+        let start = screen(&editor, origin + Vec2::new(20., 20.));
+        at(&mut editor, start);
+        editor.input(button(PointerButton::LEFT, true), SIZE);
+        let moved = screen(&editor, origin + Vec2::new(120., 90.));
+        editor.input(motion(moved), SIZE);
+        press(&mut editor, Key::ESCAPE);
+        assert_eq!(hero(&editor).xform.origin, origin);
+        assert!(editor.undo.is_empty());
+    }
+
+    #[test]
+    fn move_drag_snaps_to_the_grid_with_a_guide() {
+        let mut editor = Editor::new(Document::empty("t"));
+        editor.camera = Camera2 {
+            origin: Vec2::new(0., 0.),
+            zoom: 1.,
+        };
+        let id = editor.doc.mint().unwrap();
+        let mut node = Node::new(
+            id,
+            "box",
+            Kind::Rect,
+            Xform::new(Vec2::new(10., 10.), Vec2::new(40., 40.)),
+        );
+        node.fill = Some([255, 255, 255, 255]);
+        editor.doc.add_top(node);
+        editor.selection = vec![id];
+        editor.sync_layout(SIZE);
+        let start = editor.to_screen(Vec2::new(20., 20.));
+        at(&mut editor, [start.x, start.y]);
+        editor.input(button(PointerButton::LEFT, true), SIZE);
+        // Aim the left edge at 47, just beside the 48 grid line.
+        let target = editor.to_screen(Vec2::new(57., 20.));
+        editor.input(motion([target.x, target.y]), SIZE);
+        let origin = editor.doc.get(id).unwrap().xform.origin;
+        assert!((origin.x - 48.).abs() < 0.01, "origin {origin:?}");
+        assert!(editor.snap_guides.contains(&(true, 48.)));
+        editor.input(button(PointerButton::LEFT, false), SIZE);
+    }
+
+    const SIZE2: [f32; 2] = [1440., 900.];
+
+    fn tap_rect(editor: &mut Editor, size: [f32; 2], rect: risco::Rect) {
+        let center = [
+            rect.origin.x + rect.size.width * 0.5,
+            rect.origin.y + rect.size.height * 0.5,
+        ];
+        editor.input(enter(center), size);
+        editor.input(button(PointerButton::LEFT, true), size);
+        editor.input(button(PointerButton::LEFT, false), size);
+    }
+
+    fn tap_key(editor: &mut Editor, size: [f32; 2], which: Key) {
+        editor.input(key(which, true), size);
+        editor.input(key(which, false), size);
+    }
+
+    #[test]
+    fn inspector_x_field_commits_rejects_and_cancels() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE2);
+        let hero_id = named_id(&editor, "Hero");
+        editor.selection = vec![hero_id];
+        let layout_now = crate::layout::compute(SIZE2);
+        let field = layout_now.inspector_field_rect(FieldId::X).unwrap();
+        tap_rect(&mut editor, SIZE2, field);
+        assert_eq!(editor.focus, Focus::Field(FieldId::X));
+        assert_eq!(editor.edit_buffer, "64");
+        for ch in "abc".chars() {
+            editor.input(InputEvent::Text(ch), SIZE2);
+        }
+        tap_key(&mut editor, SIZE2, Key::ENTER);
+        assert_eq!(editor.focus, Focus::Field(FieldId::X));
+        assert!(editor.field_error);
+        for _ in 0..5 {
+            tap_key(&mut editor, SIZE2, Key::BACKSPACE);
+        }
+        for ch in "120".chars() {
+            editor.input(InputEvent::Text(ch), SIZE2);
+        }
+        tap_key(&mut editor, SIZE2, Key::ENTER);
+        assert_eq!(editor.focus, Focus::Canvas);
+        assert_eq!(editor.doc.get(hero_id).unwrap().xform.origin.x, 120.);
+        editor.undo();
+        assert_eq!(editor.doc.get(hero_id).unwrap().xform.origin.x, 64.);
+        // Escape cancels without applying.
+        editor.selection = vec![hero_id];
+        tap_rect(&mut editor, SIZE2, field);
+        editor.input(InputEvent::Text('9'), SIZE2);
+        tap_key(&mut editor, SIZE2, Key::ESCAPE);
+        assert_eq!(editor.focus, Focus::Canvas);
+        assert_eq!(editor.doc.get(hero_id).unwrap().xform.origin.x, 64.);
+    }
+
+    #[test]
+    fn layers_panel_selects_toggles_eye_and_scrolls() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE2);
+        let layout_now = crate::layout::compute(SIZE2);
+        let total = editor.doc.nodes.len();
+        let hero_id = named_id(&editor, "Hero");
+        let hero_at = editor.doc.index(hero_id).unwrap();
+        let row = total - 1 - hero_at;
+        assert!(row < layout_now.layer_visible_rows());
+        let row_rect = layout_now.layer_row_rect(row).unwrap();
+        tap_rect(&mut editor, SIZE2, row_rect);
+        assert_eq!(editor.selection, vec![hero_id]);
+        let eye = layout_now.layer_eye_rect(row).unwrap();
+        tap_rect(&mut editor, SIZE2, eye);
+        assert!(!editor.doc.get(hero_id).unwrap().visible);
+        tap_rect(&mut editor, SIZE2, eye);
+        assert!(editor.doc.get(hero_id).unwrap().visible);
+        // Everything fits, so scrolling clamps at zero instead of
+        // pushing the list past its end.
+        editor.input(enter([120., 200.]), SIZE2);
+        editor.input(axis(PointerAxis::VERTICAL, 30.), SIZE2);
+        assert_eq!(editor.layer_scroll, 0);
+        // A short window hides rows; now the wheel scrolls, still
+        // clamped to the last full page.
+        let short = [SIZE2[0], 300.];
+        editor.input(enter([120., 200.]), short);
+        editor.input(axis(PointerAxis::VERTICAL, 30.), short);
+        let visible = crate::layout::compute(short).layer_visible_rows();
+        assert_eq!(editor.layer_scroll, (total - visible).min(3));
+        assert!(editor.layer_scroll > 0);
+    }
+
+    #[test]
+    fn opacity_slider_swatch_and_topbar_undo_work() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE2);
+        let hero_id = named_id(&editor, "Hero");
+        editor.selection = vec![hero_id];
+        let layout_now = crate::layout::compute(SIZE2);
+        let track = layout_now
+            .inspector_slider_rect(crate::layout::SliderKind::Opacity)
+            .unwrap();
+        let start = [track.origin.x + track.size.width * 0.1, track.origin.y + 3.];
+        editor.input(enter(start), SIZE2);
+        editor.input(button(PointerButton::LEFT, true), SIZE2);
+        let target = [track.origin.x + track.size.width * 0.8, track.origin.y + 3.];
+        editor.input(motion(target), SIZE2);
+        editor.input(button(PointerButton::LEFT, false), SIZE2);
+        let opacity = editor.doc.get(hero_id).unwrap().opacity;
+        assert!(opacity > 180, "opacity {opacity}");
+        let swatch = layout_now.swatch_rect(true, 4).unwrap();
+        tap_rect(&mut editor, SIZE2, swatch);
+        assert_eq!(editor.doc.get(hero_id).unwrap().fill, Some(SWATCHES[4]));
+        tap_key(&mut editor, SIZE2, Key::DELETE);
+        assert!(editor.doc.get(hero_id).is_none());
+        let undo = layout_now.top_button_rect(crate::layout::TopButton::Undo);
+        tap_rect(&mut editor, SIZE2, undo);
+        assert!(editor.doc.get(hero_id).is_some());
+    }
+
+    #[test]
+    fn align_button_aligns_the_selection() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE2);
+        let hero_id = named_id(&editor, "Hero");
+        let sun_id = named_id(&editor, "Sun");
+        editor.selection = vec![hero_id, sun_id];
+        let layout_now = crate::layout::compute(SIZE2);
+        let button = layout_now
+            .inspector_button_rect(InspectorButton::Align(AlignMode::Left))
+            .unwrap();
+        tap_rect(&mut editor, SIZE2, button);
+        assert_eq!(
+            editor.doc.get(sun_id).unwrap().xform.origin.x,
+            editor.doc.get(hero_id).unwrap().xform.origin.x
+        );
+    }
+
+    #[test]
+    fn snap_reconstructs_drag_start_bounds_on_later_motions() {
+        let mut editor = Editor::new(Document::empty("t"));
+        editor.camera = Camera2 {
+            origin: Vec2::new(0., 0.),
+            zoom: 1.,
+        };
+        let id = editor.doc.mint().unwrap();
+        let mut node = Node::new(
+            id,
+            "box",
+            Kind::Rect,
+            Xform::new(Vec2::new(10., 10.), Vec2::new(40., 40.)),
+        );
+        node.fill = Some([255, 255, 255, 255]);
+        editor.doc.add_top(node);
+        editor.selection = vec![id];
+        editor.sync_layout(SIZE);
+        let start = editor.to_screen(Vec2::new(20., 20.));
+        at(&mut editor, [start.x, start.y]);
+        editor.input(button(PointerButton::LEFT, true), SIZE);
+        let first = editor.to_screen(Vec2::new(77., 20.));
+        editor.input(motion([first.x, first.y]), SIZE);
+        let target = editor.to_screen(Vec2::new(57., 20.));
+        editor.input(motion([target.x, target.y]), SIZE);
+        let origin = editor.doc.get(id).unwrap().xform.origin;
+        assert!((origin.x - 48.).abs() < 0.01, "origin {origin:?}");
+        assert!(editor.snap_guides.contains(&(true, 48.)));
+        editor.input(button(PointerButton::LEFT, false), SIZE);
+    }
+
+    #[test]
+    fn undo_restores_a_fresh_version_so_the_frame_stays_dirty() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE);
+        let hero_id = hero(&editor).id;
+        editor.selection = vec![hero_id];
+        press(&mut editor, Key::RIGHT);
+        editor.mark_presented(SIZE);
+        assert!(!editor.visual_dirty(SIZE));
+        ctrl_press(&mut editor, Key::Z);
+        press(&mut editor, Key::RIGHT);
+        assert!(editor.visual_dirty(SIZE));
+    }
+
+    #[test]
+    fn pen_anchor_drag_refits_bounds_and_stays_hit_testable() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE);
+        press(&mut editor, Key::P);
+        let blob = editor
+            .doc
+            .nodes
+            .iter()
+            .find(|n| n.name == "Blob path")
+            .unwrap()
+            .clone();
+        let Kind::Path { anchors, .. } = &blob.kind else {
+            unreachable!()
+        };
+        let first_world = blob.xform.to_world(anchors[0].pos);
+        let at_first = editor.to_screen(first_world);
+        at(&mut editor, [at_first.x, at_first.y]);
+        editor.input(button(PointerButton::LEFT, true), SIZE);
+        let target_world = first_world + Vec2::new(-160., -90.);
+        let moved = editor.to_screen(target_world);
+        editor.input(motion([moved.x, moved.y]), SIZE);
+        editor.input(button(PointerButton::LEFT, false), SIZE);
+        let after = editor.doc.get(blob.id).unwrap().clone();
+        let Kind::Path { anchors, .. } = &after.kind else {
+            unreachable!()
+        };
+        let landed = after.xform.to_world(anchors[0].pos);
+        assert!((landed.x - target_world.x).abs() < 0.01);
+        assert!((landed.y - target_world.y).abs() < 0.01);
+        assert_eq!(editor.hit_node(target_world), Some(blob.id));
+    }
+
+    #[test]
+    fn cursor_navigation_never_resizes_the_text_box() {
+        let mut editor = Editor::new(demo_document());
+        let title_id = named_id(&editor, "Title");
+        let size_before = editor.doc.get(title_id).unwrap().xform.size;
+        editor.start_text_edit(title_id, 0);
+        press(&mut editor, Key::RIGHT);
+        assert_eq!(editor.text_edit.as_ref().unwrap().cursor, 1);
+        assert_eq!(editor.doc.get(title_id).unwrap().xform.size, size_before);
+        press(&mut editor, Key::LEFT);
+        assert_eq!(editor.doc.get(title_id).unwrap().xform.size, size_before);
+    }
+
+    #[test]
+    fn clicked_cursor_accounts_for_center_alignment() {
+        let mut editor = Editor::new(demo_document());
+        let title_id = named_id(&editor, "Title");
+        let node = editor.doc.get(title_id).unwrap().clone();
+        let Kind::Text { size, .. } = &node.kind else {
+            unreachable!()
+        };
+        let line_w = editor.font.measure("Atelier demo", *size).unwrap().width;
+        let offset = (node.xform.size.x - line_w) * 0.5;
+        let click = Vec2::new(node.xform.origin.x + offset + 2., node.xform.origin.y + 8.);
+        assert_eq!(editor.text_cursor_at(title_id, click), 0);
+    }
+
+    #[test]
+    fn down_cursor_clamps_to_the_short_line_end() {
+        assert_eq!(next_line_cursor("abcd\nx\nyz", 3, 3), 6);
+        assert_eq!(next_line_cursor("abcd\nxy\nyz", 3, 3), 7);
+    }
+
+    #[test]
+    fn committed_newlines_do_not_double_insert() {
+        let mut editor = Editor::new(Document::empty("t"));
+        press(&mut editor, Key::T);
+        click(&mut editor, [200., 200.]);
+        editor.input(InputEvent::Text('a'), SIZE);
+        editor.input(InputEvent::Text('\n'), SIZE);
+        editor.input(InputEvent::Text('\r'), SIZE);
+        let id = editor.text_edit.as_ref().unwrap().id;
+        let content = match &editor.doc.get(id).unwrap().kind {
+            Kind::Text { content, .. } => content.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(content, "a");
+        press(&mut editor, Key::ENTER);
+        let content = match &editor.doc.get(id).unwrap().kind {
+            Kind::Text { content, .. } => content.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(content, "a\n");
+    }
+
+    #[test]
+    fn clipboard_preserves_document_order_not_selection_order() {
+        let mut editor = Editor::new(demo_document());
+        let hero_id = named_id(&editor, "Hero");
+        let sun_id = named_id(&editor, "Sun");
+        // Sun stacks above Hero but is selected first.
+        editor.selection = vec![sun_id, hero_id];
+        editor.copy_selection();
+        editor.paste();
+        let tail: Vec<&str> = editor
+            .doc
+            .nodes
+            .iter()
+            .rev()
+            .take(2)
+            .map(|node| node.name.as_str())
+            .collect();
+        assert_eq!(tail, ["Sun", "Hero"]);
+    }
+
+    #[test]
+    fn toolbar_press_selects_the_tool() {
+        let mut editor = Editor::new(Document::empty("t"));
+        let layout_now = crate::layout::compute(SIZE);
+        let rect = layout_now.tool_button_rect(Tool::Ellipse).unwrap();
+        let center = [rect.origin.x + 20., rect.origin.y + 20.];
+        click(&mut editor, center);
+        assert_eq!(editor.tool, Tool::Ellipse);
+        assert!(editor.doc.nodes.is_empty());
+    }
+
+    #[test]
     fn pan_keeps_the_grabbed_point_under_the_pointer() {
         let mut editor = Editor::new(demo_document());
         editor.fit_all(SIZE);
         at(&mut editor, [450., 325.]);
-        let grabbed = editor
-            .camera
-            .to_world(Vec2::new(450., 325.), Vec2::new(0., 0.));
+        let origin = editor.canvas_origin();
+        let grabbed = editor.camera.to_world(Vec2::new(450., 325.), origin);
         editor.input(button(PointerButton::MIDDLE, true), SIZE);
         editor.input(motion([550., 375.]), SIZE);
-        let under = editor
-            .camera
-            .to_world(Vec2::new(550., 375.), Vec2::new(0., 0.));
+        let under = editor.camera.to_world(Vec2::new(550., 375.), origin);
         assert!((under.x - grabbed.x).abs() < 0.01 && (under.y - grabbed.y).abs() < 0.01);
         editor.input(button(PointerButton::MIDDLE, false), SIZE);
     }
@@ -1450,11 +4686,14 @@ mod tests {
     #[test]
     fn square_create_keeps_the_start_corner_fixed() {
         let mut editor = Editor::new(Document::empty("t"));
+        editor.sync_layout(SIZE);
         press(&mut editor, Key::R);
         editor.input(key(Key::LEFT_SHIFT, true), SIZE);
-        at(&mut editor, [100., 100.]);
+        let start = editor.to_screen(Vec2::new(100., 100.));
+        at(&mut editor, [start.x, start.y]);
         editor.input(button(PointerButton::LEFT, true), SIZE);
-        editor.input(motion([50., 20.]), SIZE);
+        let cur = editor.to_screen(Vec2::new(50., 20.));
+        editor.input(motion([cur.x, cur.y]), SIZE);
         editor.input(button(PointerButton::LEFT, false), SIZE);
         editor.input(key(Key::LEFT_SHIFT, false), SIZE);
         let node = &editor.doc.nodes[0];
@@ -1506,8 +4745,69 @@ mod tests {
             origin: Vec2::new(0., 0.),
             zoom: 0.5,
         };
-        // Pointer sits in the cell above the line, inside tolerance.
         assert_eq!(editor.hit_node(Vec2::new(200., 255.)), Some(id));
+    }
+
+    #[test]
+    fn pen_anchor_drag_beyond_bounds_tracks_the_pointer_and_cancels_clean() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE);
+        press(&mut editor, Key::P);
+        let blob = editor
+            .doc
+            .nodes
+            .iter()
+            .find(|n| n.name == "Blob path")
+            .unwrap()
+            .clone();
+        let Kind::Path { anchors, .. } = &blob.kind else {
+            unreachable!()
+        };
+        let first_world = blob.xform.to_world(anchors[0].pos);
+        let at_first = editor.to_screen(first_world);
+        at(&mut editor, [at_first.x, at_first.y]);
+        editor.input(button(PointerButton::LEFT, true), SIZE);
+        assert!(matches!(editor.drag, Drag::PenAnchor { .. }));
+        // Two motions past the original bounds: refit rebases anchors
+        // after the first, the second must not drift.
+        for step in [Vec2::new(-80., 0.), Vec2::new(-160., 0.)] {
+            let target = editor.to_screen(first_world + step);
+            editor.input(motion([target.x, target.y]), SIZE);
+            let node = editor.doc.get(blob.id).unwrap();
+            let Kind::Path { anchors, .. } = &node.kind else {
+                unreachable!()
+            };
+            let landed = node.xform.to_world(anchors[0].pos);
+            let expect = first_world + step;
+            assert!(
+                (landed.x - expect.x).abs() < 0.01 && (landed.y - expect.y).abs() < 0.01,
+                "landed {landed:?} expect {expect:?}"
+            );
+        }
+        press(&mut editor, Key::ESCAPE);
+        let after = editor.doc.get(blob.id).unwrap();
+        assert_eq!(after.kind, blob.kind);
+        assert_eq!(after.xform, blob.xform);
+    }
+
+    #[test]
+    fn enter_replaces_the_text_selection() {
+        let mut editor = Editor::new(Document::empty("t"));
+        press(&mut editor, Key::T);
+        click(&mut editor, [200., 200.]);
+        for ch in "hello".chars() {
+            editor.input(InputEvent::Text(ch), SIZE);
+        }
+        editor.input(key(Key::LEFT_CONTROL, true), SIZE);
+        press(&mut editor, Key::A);
+        editor.input(key(Key::LEFT_CONTROL, false), SIZE);
+        press(&mut editor, Key::ENTER);
+        let id = editor.text_edit.as_ref().unwrap().id;
+        let content = match &editor.doc.get(id).unwrap().kind {
+            Kind::Text { content, .. } => content.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(content, "\n");
     }
 
     #[test]
@@ -1567,5 +4867,32 @@ mod tests {
         editor.mark_presented(SIZE);
         assert_eq!(editor.presented.as_ref().unwrap().selection.as_ptr(), ptr);
         assert!(!editor.visual_dirty(SIZE));
+    }
+
+    #[test]
+    fn save_open_and_export_round_trip_through_disk() {
+        let dir = std::env::temp_dir().join(format!("atelier-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.atelier");
+        let mut editor = Editor::new(demo_document());
+        editor.doc_path = Some(path.clone());
+        assert!(!editor.is_dirty());
+        editor.selection = vec![editor.doc.nodes[1].id];
+        editor.delete_selection();
+        assert!(editor.is_dirty());
+        let saved_nodes = editor.doc.nodes.clone();
+        editor.save_document();
+        assert!(!editor.is_dirty());
+        assert!(editor.status.starts_with("Saved"));
+        editor.export_svg();
+        let svg = std::fs::read_to_string(dir.join("doc.svg")).unwrap();
+        assert!(svg.contains("<svg "));
+        let mut reopened = Editor::new(Document::empty("blank"));
+        reopened.doc_path = Some(path);
+        reopened.open_document();
+        assert_eq!(reopened.doc.nodes, saved_nodes);
+        assert!(!reopened.is_dirty());
+        assert!(reopened.status.starts_with("Opened"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

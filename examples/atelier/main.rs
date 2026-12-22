@@ -1,8 +1,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod editor;
+mod file;
+mod layout;
 mod model;
 mod render;
+mod ui;
 
 use editor::Editor;
 use model::{Document, Kind, Node, Sides, Vec2, Xform, demo_document};
@@ -15,18 +18,22 @@ use risco::{
 use risco::{Offscreen, SoftState, SurfaceMut, with_cpu_window};
 
 const PPM: &[u8] = include_bytes!("../vkcube-lunarg.ppm");
-const USAGE: &str = "Usage: atelier [--soft] [--stress <count>] [--frames <count>] [--width <px>] [--height <px>]\n\
+const USAGE: &str = "Usage: atelier [--soft] [--stress <count>] [--frames <count>] [--width <px>] [--height <px>] [--export-svg <path>] [file]\n\
                      \n\
-                     Opens the vector editor demo. --soft presents through the CPU rasterizer when built\n\
-                     with the soft and soft-present features. --stress replaces the demo with a deterministic\n\
-                     grid of shapes. --frames exits after that many presented frames and prints frame stats.";
+                     Opens the vector editor demo, or the given .atelier document. Ctrl+S saves, Ctrl+O\n\
+                     reopens, Ctrl+E exports SVG next to the document. --soft presents through the CPU\n\
+                     rasterizer when built with the soft and soft-present features. --stress replaces the\n\
+                     demo with a deterministic grid of shapes. --frames exits after that many presented\n\
+                     frames and prints frame stats. --export-svg writes the document as SVG and exits.";
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Options {
     size: [u16; 2],
     soft: bool,
     stress: Option<usize>,
     frames: Option<u32>,
+    file: Option<std::path::PathBuf>,
+    export_svg: Option<std::path::PathBuf>,
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
@@ -35,11 +42,17 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
         soft: false,
         stress: None,
         frames: None,
+        file: None,
+        export_svg: None,
     };
     let mut args = args;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--soft" => options.soft = true,
+            "--export-svg" => {
+                let text = args.next().ok_or_else(|| USAGE.to_string())?;
+                options.export_svg = Some(std::path::PathBuf::from(text));
+            }
             "--stress" | "--frames" | "--width" | "--height" => {
                 let text = args.next().ok_or_else(|| USAGE.to_string())?;
                 let parsed: u32 = text.parse().map_err(|_| USAGE.to_string())?;
@@ -51,6 +64,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
                     }
                     _ => options.size[1] = u16::try_from(parsed).map_err(|_| USAGE.to_string())?,
                 }
+            }
+            _ if !arg.starts_with('-') && options.file.is_none() => {
+                options.file = Some(std::path::PathBuf::from(arg));
             }
             _ => return Err(USAGE.to_string()),
         }
@@ -146,11 +162,24 @@ fn stress_document(count: usize) -> Document {
     doc
 }
 
-fn initial_document(options: Options) -> Document {
-    match options.stress {
-        Some(count) => stress_document(count),
-        None => demo_document(),
+fn initial_document(options: &Options) -> Result<Document, String> {
+    if let Some(count) = options.stress {
+        return Ok(stress_document(count));
     }
+    match &options.file {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+            file::parse(&text).map_err(|error| format!("{}: {error}", path.display()))
+        }
+        None => Ok(demo_document()),
+    }
+}
+
+fn initial_editor(options: &Options) -> Result<Editor, String> {
+    let mut editor = Editor::new(initial_document(options)?);
+    editor.doc_path = options.file.clone();
+    Ok(editor)
 }
 
 /// Shared play loop for both presentation routes. The presenter owns
@@ -206,6 +235,13 @@ where
             }
             present(window, &mut painter, &mut editor, size, font)?;
             editor.mark_presented(size);
+            if frame_limit_pending {
+                // Benchmark runs pan across the scene so culling and
+                // hit structures see a moving viewport, not one
+                // static frame repeated.
+                editor.camera.origin.x += 1.5 / editor.camera.zoom;
+                editor.camera.clamp_zoom();
+            }
             presented = presented.saturating_add(1);
             if options
                 .frames
@@ -224,7 +260,13 @@ where
 
 fn run_vulkan(options: Options) -> DrawResult<()> {
     let font = BitmapFont::new(&GLYPHS, Some('?'))?;
-    let editor = Editor::new(initial_document(options));
+    let editor = match initial_editor(&options) {
+        Ok(editor) => editor,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
     with_window::<LAYERS, _>(c"Atelier | Risco", options.size, |window, renderer| {
         window.set_close_on_escape(false);
         let mut texture: Option<Texture> = None;
@@ -256,7 +298,14 @@ fn run_vulkan(options: Options) -> DrawResult<()> {
 #[cfg(all(feature = "soft", feature = "soft-present"))]
 fn run_soft(options: Options) -> DrawResult<()> {
     let font = BitmapFont::new(&GLYPHS, Some('?'))?;
-    let editor = Editor::new(initial_document(options));
+    let mut editor = match initial_editor(&options) {
+        Ok(editor) => editor,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
+    editor.route = "Soft";
     with_cpu_window(c"Atelier | Risco (soft)", options.size, |window| {
         #[cfg(feature = "std")]
         let threads = std::thread::available_parallelism().map_or(1, |count| count.get().min(16));
@@ -348,6 +397,25 @@ fn main() -> DrawResult {
             std::process::exit(2);
         }
     };
+    if let Some(path) = &options.export_svg {
+        let document = match initial_document(&options) {
+            Ok(document) => document,
+            Err(message) => {
+                eprintln!("{message}");
+                std::process::exit(2);
+            }
+        };
+        if let Err(error) = std::fs::write(path, file::export_svg(&document)) {
+            eprintln!("cannot write {}: {error}", path.display());
+            std::process::exit(2);
+        }
+        eprintln!(
+            "atelier exported {} nodes to {}",
+            document.nodes.len(),
+            path.display()
+        );
+        return Ok(());
+    }
     if options.soft {
         #[cfg(all(feature = "soft", feature = "soft-present"))]
         return run_soft(options);
