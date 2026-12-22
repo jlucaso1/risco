@@ -7,10 +7,12 @@ use risco::{
 
 /// Flat/textured segment pairs. Document order interleaves images
 /// with untextured shapes, so the painter alternates segment kinds
-/// instead of painting every image over every shape. Alternations
-/// past the last pair reuse it and degrade order only there.
+/// instead of painting every image over every shape. A trailing
+/// flat segment after the last textured one keeps shapes above
+/// the sixth image run on top of it. Alternations past that reuse
+/// the last pair and degrade order only there.
 const SEGMENTS: usize = 6;
-pub const LAYERS: usize = SEGMENTS * 2 + 1;
+pub const LAYERS: usize = SEGMENTS * 2 + 2;
 
 const CLEAR: Color = [30, 30, 30, 255];
 const GRID: Color = [52, 52, 58, 255];
@@ -310,13 +312,13 @@ impl SegmentCursor {
                 self.tex_used += 1;
                 self.flat += 1;
             }
-            (false, self.flat.min(SEGMENTS - 1))
+            (false, self.flat.min(SEGMENTS))
         }
     }
 }
 
 pub struct Painter {
-    pub(crate) flat: [Batch; SEGMENTS],
+    pub(crate) flat: [Batch; SEGMENTS + 1],
     pub(crate) textured: [TexturedBatch; SEGMENTS],
     pub(crate) ui: Batch,
     pub stats: FrameStats,
@@ -1634,5 +1636,15 @@ mod tests {
                 .any(|v| (v.position[0] - 90.).abs() < 0.01 && (v.position[1] - 90.).abs() < 0.01),
             "no miter vertex at the corner"
         );
+    }
+
+    #[test]
+    fn sixth_image_run_still_has_a_flat_segment_above_it() {
+        let mut cursor = SegmentCursor::new();
+        for run in 0..SEGMENTS {
+            assert_eq!(cursor.next(false), (false, run));
+            assert_eq!(cursor.next(true), (true, run));
+        }
+        assert_eq!(cursor.next(false), (false, SEGMENTS));
     }
 }

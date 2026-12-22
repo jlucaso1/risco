@@ -1594,25 +1594,26 @@ impl Editor {
             if span_iter.peek().is_some_and(|(start, _)| *start == index) {
                 let (start, end) = *span_iter.next().expect("peeked");
                 let slice: Vec<Node> = self.doc.nodes[start..end].to_vec();
-                let mut map: Vec<(NodeId, NodeId)> = Vec::with_capacity(slice.len());
+                let mut map: std::collections::BTreeMap<NodeId, NodeId> =
+                    std::collections::BTreeMap::new();
+                let mut fresh_root = None;
                 for old in &slice {
                     let new = self.doc.mint().expect("capacity preflighted");
-                    map.push((old.id, new));
+                    fresh_root.get_or_insert(new);
+                    map.insert(old.id, new);
                 }
                 out.extend(slice.iter().cloned());
-                for (slot, old) in slice.iter().enumerate() {
+                for old in &slice {
                     let mut node = old.clone();
-                    node.id = map[slot].1;
-                    node.parent = old.parent.map(|parent| {
-                        map.iter()
-                            .find(|(seen, _)| *seen == parent)
-                            .map_or(parent, |(_, new)| *new)
-                    });
+                    node.id = map[&old.id];
+                    node.parent = old
+                        .parent
+                        .map(|parent| map.get(&parent).copied().unwrap_or(parent));
                     node.xform.origin = clamp_origin(node.xform.origin + Vec2::new(16., 16.));
                     out.push(node);
                 }
-                if let Some((_, root)) = map.first() {
-                    fresh_roots.push(*root);
+                if let Some(root) = fresh_root {
+                    fresh_roots.push(root);
                 }
                 index = end;
             } else {
@@ -1657,26 +1658,25 @@ impl Editor {
         let offset = Vec2::new(16. * self.paste_count as f32, 16. * self.paste_count as f32);
         let mut roots: Vec<NodeId> = Vec::new();
         for blob in &self.clipboard {
-            let mut map: Vec<(NodeId, NodeId)> = Vec::with_capacity(blob.len());
+            let mut map: std::collections::BTreeMap<NodeId, NodeId> =
+                std::collections::BTreeMap::new();
+            let mut root = None;
             for old in blob {
                 let Some(new) = self.doc.mint() else {
                     return;
                 };
-                map.push((old.id, new));
+                root.get_or_insert(new);
+                map.insert(old.id, new);
             }
-            for (slot, old) in blob.iter().enumerate() {
+            for old in blob {
                 let mut node = old.clone();
-                node.id = map[slot].1;
-                node.parent = old.parent.and_then(|parent| {
-                    map.iter()
-                        .find(|(seen, _)| *seen == parent)
-                        .map(|(_, new)| *new)
-                });
+                node.id = map[&old.id];
+                node.parent = old.parent.and_then(|parent| map.get(&parent).copied());
                 node.xform.origin = clamp_origin(node.xform.origin + offset);
                 self.doc.nodes.push(node);
             }
-            if let Some((_, root)) = map.first() {
-                roots.push(*root);
+            if let Some(root) = root {
+                roots.push(root);
             }
         }
         self.doc.touch();
