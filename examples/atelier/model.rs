@@ -820,7 +820,6 @@ impl Document {
 pub struct SpatialGrid {
     cells: BTreeMap<(i32, i32), Vec<usize>>,
     built_version: u64,
-    ancestor_stack: Vec<(NodeId, bool)>,
 }
 
 impl SpatialGrid {
