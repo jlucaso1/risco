@@ -294,6 +294,7 @@ const EXTEND: &[(u32, u32)] = &[
     (0xFB1E, 0xFB1E),
     (0xFE00, 0xFE0F),
     (0xFE20, 0xFE2F),
+    (0xFF9E, 0xFF9F),
     (0x101FD, 0x101FD),
     (0x102E0, 0x102E0),
     (0x10376, 0x1037A),
@@ -306,7 +307,7 @@ const EXTEND: &[(u32, u32)] = &[
     (0x10D24, 0x10D27),
     (0x10D69, 0x10D6D),
     (0x10EAB, 0x10EAC),
-    (0x10EFC, 0x10EFF),
+    (0x10EFA, 0x10EFF),
     (0x10F46, 0x10F50),
     (0x10F82, 0x10F85),
     (0x11001, 0x11001),
@@ -436,6 +437,10 @@ const EXTEND: &[(u32, u32)] = &[
     (0x1E2EC, 0x1E2EF),
     (0x1E4EC, 0x1E4EF),
     (0x1E5EE, 0x1E5EF),
+    (0x1E6E3, 0x1E6E3),
+    (0x1E6E6, 0x1E6E6),
+    (0x1E6EE, 0x1E6EF),
+    (0x1E6F5, 0x1E6F5),
     (0x1E8D0, 0x1E8D6),
     (0x1E944, 0x1E94A),
     (0xE0100, 0xE01EF),
@@ -487,6 +492,8 @@ const SPACING_MARK: &[(u32, u32)] = &[
     (0xDCF, 0xDD1),
     (0xDD8, 0xDDF),
     (0xDF2, 0xDF3),
+    (0xE33, 0xE33),
+    (0xEB3, 0xEB3),
     (0xF3E, 0xF3F),
     (0xF7F, 0xF7F),
     (0x1031, 0x1031),
@@ -506,6 +513,8 @@ const SPACING_MARK: &[(u32, u32)] = &[
     (0x1A55, 0x1A55),
     (0x1A57, 0x1A57),
     (0x1A6D, 0x1A72),
+    (0x1ACF, 0x1ADD),
+    (0x1AE0, 0x1AEB),
     (0x1B04, 0x1B04),
     (0x1B35, 0x1B35),
     (0x1B3B, 0x1B3B),
@@ -602,6 +611,7 @@ const SPACING_MARK: &[(u32, u32)] = &[
     (0x11A39, 0x11A39),
     (0x11A57, 0x11A58),
     (0x11A97, 0x11A97),
+    (0x11B60, 0x11B67),
     (0x11C2F, 0x11C2F),
     (0x11C3E, 0x11C3E),
     (0x11CA9, 0x11CA9),
@@ -623,17 +633,15 @@ const SPACING_MARK: &[(u32, u32)] = &[
 ];
 
 const PREPEND: &[(u32, u32)] = &[
-    (0x0600, 0x0605),
-    (0x06DD, 0x06DD),
-    (0x070F, 0x070F),
-    (0x0890, 0x0891),
-    (0x08E2, 0x08E2),
-    (0x0D4E, 0x0D4E),
+    (0x600, 0x605),
+    (0x6DD, 0x6DD),
+    (0x70F, 0x70F),
+    (0x890, 0x891),
+    (0x8E2, 0x8E2),
+    (0xD4E, 0xD4E),
     (0x110BD, 0x110BD),
     (0x110CD, 0x110CD),
     (0x111C2, 0x111C3),
-    (0x111C5, 0x111C5),
-    (0x111C9, 0x111C9),
 ];
 
 const PICTOGRAPHIC: &[(u32, u32)] = &[
@@ -799,21 +807,14 @@ pub(crate) fn is_pictographic(ch: char) -> bool {
     in_ranges(ch as u32, PICTOGRAPHIC)
 }
 
+/// Indic_Conjunct_Break=Linker codepoints. Not every virama is a
+/// linker: Tamil, Kannada, Gurmukhi and Sinhala viramas do not
+/// join conjuncts under GB9c (verified against Node Intl.Segmenter
+/// per script), so only these six carry linker state.
 fn is_linker(ch: char) -> bool {
     matches!(
         ch as u32,
-        0x094D
-            | 0x09CD
-            | 0x0ACD
-            | 0x0B4D
-            | 0x0BCD
-            | 0x0C4D
-            | 0x0CCD
-            | 0x0D4D
-            | 0x0DCA
-            | 0x17D1
-            | 0x17D3
-            | 0x1B45
+        0x094D | 0x09CD | 0x0ACD | 0x0B4D | 0x0C4D | 0x0D4D
     )
 }
 
@@ -874,14 +875,23 @@ fn is_control(ch: char) -> bool {
     let cp = ch as u32;
     (cp < 0x20 && cp != 0x0D && cp != 0x0A)
         || (0x7F..=0x9F).contains(&cp)
+        || cp == 0x00AD
+        || cp == 0x061C
+        || cp == 0x180E
+        || cp == 0x200B
         || cp == 0x200E
         || cp == 0x200F
         || (0x202A..=0x202E).contains(&cp)
-        || cp == 0x2060
+        || (0x2060..=0x2064).contains(&cp)
         || (0x2066..=0x206F).contains(&cp)
         || cp == 0xFEFF
         || cp == 0x2028
         || cp == 0x2029
+        || (0xFFF9..=0xFFFB).contains(&cp)
+        || (0x13430..=0x1343F).contains(&cp)
+        || (0x1BCA0..=0x1BCA3).contains(&cp)
+        || (0x1D173..=0x1D17A).contains(&cp)
+        || cp == 0xE0001
 }
 
 fn class_of(ch: char) -> Class {
@@ -2289,6 +2299,27 @@ mod tests {
         assert_eq!(clusters(conjunct), vec![conjunct]);
         // ZWJ preserves the conjunct (GB9c), ZWNJ breaks it.
         assert_eq!(clusters("\u{915}\u{94D}\u{200D}\u{937}").len(), 1);
+        // Tamil and Kannada viramas are not GB9c linkers: the
+        // second consonant keeps its own cluster boundary.
+        assert_eq!(
+            clusters("\u{B95}\u{BCD}\u{B95}"),
+            vec!["\u{B95}\u{BCD}", "\u{B95}"]
+        );
+        assert_eq!(
+            clusters("\u{C95}\u{CCD}\u{C95}"),
+            vec!["\u{C95}\u{CCD}", "\u{C95}"]
+        );
+        // Invisible format controls are grapheme Controls: a
+        // following combining mark never attaches to them.
+        assert_eq!(
+            clusters("a\u{200B}\u{301}"),
+            vec!["a", "\u{200B}", "\u{301}"]
+        );
+        assert_eq!(
+            clusters("a\u{00AD}\u{301}"),
+            vec!["a", "\u{00AD}", "\u{301}"]
+        );
+        assert_eq!(clusters("a\u{61C}\u{301}"), vec!["a", "\u{61C}", "\u{301}"]);
         assert_eq!(
             clusters("\u{915}\u{94D}\u{200C}\u{937}"),
             vec!["\u{915}\u{94D}\u{200C}", "\u{937}"]
