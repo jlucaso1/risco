@@ -38,7 +38,7 @@ use core::ops::Range;
 /// meaningful to the provider that minted it, for example as a face
 /// and glyph index packed together. It stays valid while the glyph
 /// stays in the provider's atlas; a provider that evicts glyphs may
-/// answer [`FontProvider::glyph`] with `None` for an evicted id.
+/// answer [`FontProvider::glyph_metrics`] with `None` for an evicted id.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GlyphId(pub u64);
 
@@ -131,7 +131,7 @@ pub trait FontProvider {
     /// does not hold that glyph, for example after eviction. This
     /// is a lookup for callers that cache or inspect glyphs; the
     /// draw path does not call it.
-    fn glyph(&mut self, id: GlyphId) -> Option<GlyphMetrics>;
+    fn glyph_metrics(&mut self, id: GlyphId) -> Option<GlyphMetrics>;
 
     /// Shape `text` with its first line top at `origin`, in visual
     /// order, replacing the contents of `out`, and return the
@@ -351,7 +351,7 @@ mod tests {
             }
         }
 
-        fn glyph(&mut self, id: GlyphId) -> Option<GlyphMetrics> {
+        fn glyph_metrics(&mut self, id: GlyphId) -> Option<GlyphMetrics> {
             self.cells
                 .iter()
                 .any(|(known, _)| *known == id)
@@ -476,16 +476,16 @@ mod tests {
         assert_eq!(out[6].dst.origin.y, 20. + 12., "second line");
         // Metrics and glyph lookup answer from the same provider.
         assert_eq!(font.metrics().line_height, 12.);
-        let a = font.glyph(GlyphId(65)).expect("A rasterized");
+        let a = font.glyph_metrics(GlyphId(65)).expect("A rasterized");
         assert_eq!(a.advance, ADVANCE);
         assert!(a.uv[2] > a.uv[0]);
-        assert_eq!(font.glyph(GlyphId(0x10ffff)), None);
+        assert_eq!(font.glyph_metrics(GlyphId(0x10ffff)), None);
         // The atlas revision moved once per rasterized glyph:
         // ligature, A, V and the shared fallback.
         let atlas = font.atlas().expect("page");
         assert_eq!(atlas.revision, 4);
         assert_eq!(atlas.pixels.len(), (PAGE * PAGE) as usize);
-        assert!(atlas.pixels.iter().any(|&byte| byte == 255));
+        assert!(atlas.pixels.contains(&255));
         // Measuring shapes through the same single call.
         let measured = font.measure_run("AV", &mut out).unwrap();
         assert_eq!(measured.width, 14., "kerned pair");
@@ -561,7 +561,7 @@ mod tests {
                     line_height: 12.,
                 }
             }
-            fn glyph(&mut self, _id: GlyphId) -> Option<GlyphMetrics> {
+            fn glyph_metrics(&mut self, _id: GlyphId) -> Option<GlyphMetrics> {
                 None
             }
             fn shape_run(
@@ -605,7 +605,7 @@ mod tests {
                 ..good.clone()
             },
             ProviderGlyph {
-                cluster: 1..0,
+                cluster: core::ops::Range { start: 1, end: 0 },
                 ..good.clone()
             },
         ];
@@ -685,5 +685,88 @@ mod tests {
         // The far corner stays clear.
         let corner = &pixels[(15 * 32 + 31) * 4..(15 * 32 + 31) * 4 + 4];
         assert_eq!(corner, [0, 0, 0, 255]);
+    }
+
+    #[cfg(all(
+        feature = "vector-font",
+        any(target_os = "linux", target_os = "windows")
+    ))]
+    #[test]
+    fn builtin_fonts_are_the_default_providers() {
+        use crate::{DynamicFont, Texture, TexturedBatch, VectorFont};
+        let Some(path) = crate::vector_font::system_font() else {
+            return;
+        };
+        let charset: Vec<char> = (32u8..127).map(char::from).collect();
+        let mut fixed = VectorFont::load(&path, 32, &charset, Some('?')).unwrap();
+        let mut out = Vec::new();
+        let text = "AV fi\nA\u{1f642}";
+        let size = fixed
+            .shape_run(text, Point { x: 3., y: 4. }, &mut out)
+            .unwrap();
+        assert_eq!(size, fixed.measure(text).unwrap());
+        let placements: Vec<_> = fixed
+            .placements(text, 3., 4.)
+            .collect::<DrawResult<Vec<_>>>()
+            .unwrap();
+        assert_eq!(out.len(), placements.len());
+        for (glyph, placement) in out.iter().zip(&placements) {
+            assert_eq!(glyph.dst, placement.dst);
+            assert_eq!(glyph.uv, placement.uv);
+            assert_eq!(glyph.id, GlyphId(u64::from(placement.glyph as u32)));
+            // The cluster is the source character, fallback included.
+            assert_eq!(text[glyph.cluster.clone()].chars().count(), 1, "{glyph:?}");
+            assert_eq!(
+                text[glyph.cluster.clone()].chars().next(),
+                Some(placement.ch)
+            );
+        }
+        assert_eq!(fixed.metrics().line_height, fixed.line_height());
+        assert_eq!(fixed.metrics().descent, fixed.descent());
+        let a = fixed.glyph_metrics(GlyphId(u64::from('A' as u32))).unwrap();
+        assert_eq!(a.advance, fixed.glyph('A').unwrap().advance);
+        assert_eq!(fixed.atlas().unwrap().revision, 0);
+        assert_eq!(fixed.atlas().unwrap().pixels, fixed.coverage().pixels());
+
+        let mut dynamic = DynamicFont::load(&path, 32, Some('?')).unwrap();
+        let shaped_size = dynamic
+            .shape_run("fi AV", Point { x: 1., y: 2. }, &mut out)
+            .unwrap();
+        assert_eq!(shaped_size, dynamic.measure("fi AV").unwrap());
+        assert!(!out.is_empty());
+        assert!(out.iter().all(|glyph| glyph.cluster.end <= 5));
+        let revision = dynamic.atlas().unwrap().revision;
+        assert!(revision > 0, "shaping rasterized into the page");
+        assert_eq!(
+            dynamic.atlas().unwrap().pixels.len(),
+            (dynamic.atlas_width() * dynamic.atlas_height()) as usize
+        );
+        assert_eq!(dynamic.metrics().descent, dynamic.descent());
+        assert!(dynamic.descent() > 0.);
+        let first = out[0].id;
+        assert!(dynamic.glyph_metrics(first).is_some());
+        assert_eq!(dynamic.glyph_metrics(GlyphId(u64::MAX)), None);
+
+        // Drawing through the boundary appends the same vertices
+        // as the direct dynamic draw.
+        let texture = Texture::new(1, 0, 0);
+        let mut direct = TexturedBatch::default();
+        dynamic
+            .draw(&mut direct, texture, "fi AV", 1., 2., [255; 4])
+            .unwrap();
+        let mut via_provider = TexturedBatch::default();
+        let mut scratch = Vec::new();
+        via_provider
+            .canvas()
+            .draw_provider_text(
+                &mut dynamic,
+                texture,
+                "fi AV",
+                Point { x: 1., y: 2. },
+                [255; 4],
+                &mut scratch,
+            )
+            .unwrap();
+        assert_eq!(via_provider.vertices(), direct.vertices());
     }
 }

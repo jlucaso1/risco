@@ -261,6 +261,7 @@ pub struct DynamicFont {
     font_id: u64,
     pixel_size: u32,
     ascent: f32,
+    descent: f32,
     line_height: f32,
     tick: u64,
     hits: u64,
@@ -271,6 +272,11 @@ pub struct DynamicFont {
     covered_from: u64,
     dirty_pending: Option<(u32, u32, u32, u32)>,
     scratch: Vec<ShapedGlyph>,
+    // Shaped glyphs staged for the FontProvider boundary, kept so
+    // steady provider shaping reuses the storage. Only the
+    // provider path reads it.
+    #[cfg(feature = "font-provider")]
+    provider_scratch: Vec<ShapedGlyph>,
     items: Vec<Item>,
     chars: Vec<char>,
     byte_starts: Vec<usize>,
@@ -388,6 +394,7 @@ impl DynamicFont {
             font_id,
             pixel_size,
             ascent,
+            descent: descent.max(0.),
             line_height,
             tick: 0,
             hits: 0,
@@ -398,6 +405,8 @@ impl DynamicFont {
             covered_from: 0,
             dirty_pending: None,
             scratch: Vec::new(),
+            #[cfg(feature = "font-provider")]
+            provider_scratch: Vec::new(),
             items: Vec::new(),
             chars: Vec::new(),
             byte_starts: Vec::new(),
@@ -443,6 +452,12 @@ impl DynamicFont {
     /// from the primary face. Every face shares this baseline.
     pub const fn ascent(&self) -> f32 {
         self.ascent
+    }
+
+    /// Distance from the baseline to the descender line of the
+    /// primary face. Positive.
+    pub const fn descent(&self) -> f32 {
+        self.descent
     }
 
     /// Baseline to baseline distance. One line measures this high.
@@ -1391,6 +1406,76 @@ impl DynamicFont {
                 Ok(Some(i + 1))
             }
         }
+    }
+}
+
+/// The built-in dynamic font as the default provider. Shaping,
+/// atlas revision and errors are exactly the direct
+/// [`DynamicFont::shape_into`] ones; the boundary only renames the
+/// glyph identity to an opaque id packing the face index and the
+/// rasterized character.
+#[cfg(feature = "font-provider")]
+impl crate::FontProvider for DynamicFont {
+    fn metrics(&self) -> crate::FontMetrics {
+        crate::FontMetrics {
+            ascent: self.ascent,
+            descent: self.descent,
+            line_height: self.line_height,
+        }
+    }
+
+    fn glyph_metrics(&mut self, id: crate::GlyphId) -> Option<crate::GlyphMetrics> {
+        let face = u32::try_from(id.0 >> 32).ok()?;
+        let ch = char::from_u32(u32::try_from(id.0 & 0xffff_ffff).ok()?)?;
+        let info = self.glyph_info(ch)?;
+        (info.face == face).then_some(crate::GlyphMetrics {
+            advance: info.advance,
+            bearing_x: info.bearing_x,
+            bearing_top: info.bearing_top,
+            bitmap_size: info.bitmap_size,
+            uv: info.uv,
+        })
+    }
+
+    fn shape_run(
+        &mut self,
+        text: &str,
+        origin: Point,
+        out: &mut Vec<crate::ProviderGlyph>,
+    ) -> DrawResult<Size> {
+        out.clear();
+        // Take the staging buffer out so shaping can borrow the
+        // font mutably; it goes back on every path, keeping its
+        // capacity for the next run.
+        let mut shaped = core::mem::take(&mut self.provider_scratch);
+        let size = match self.shape_into(&mut shaped, text, origin) {
+            Ok(size) => size,
+            Err(error) => {
+                self.provider_scratch = shaped;
+                return Err(error);
+            }
+        };
+        if out.try_reserve_exact(shaped.len()).is_err() {
+            self.provider_scratch = shaped;
+            return Err(Error::OutOfMemory);
+        }
+        out.extend(shaped.iter().map(|glyph| crate::ProviderGlyph {
+            id: crate::GlyphId((u64::from(glyph.face) << 32) | u64::from(glyph.glyph as u32)),
+            cluster: glyph.cluster.clone(),
+            dst: glyph.dst,
+            uv: glyph.uv,
+        }));
+        self.provider_scratch = shaped;
+        Ok(size)
+    }
+
+    fn atlas(&self) -> Option<crate::FontAtlas<'_>> {
+        Some(crate::FontAtlas {
+            width: self.atlas_width(),
+            height: self.atlas_height(),
+            pixels: self.atlas_pixels(),
+            revision: self.atlas_revision(),
+        })
     }
 }
 

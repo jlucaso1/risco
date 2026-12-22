@@ -539,6 +539,95 @@ impl VectorFont {
     }
 }
 
+/// The built-in fixed atlas font as a provider. Shaping is the
+/// direct [`VectorFont::placements`] walk with pair kerning; the
+/// atlas never changes, so its revision stays zero, and a glyph id
+/// is the atlas character itself.
+#[cfg(feature = "font-provider")]
+impl crate::FontProvider for VectorFont {
+    fn metrics(&self) -> crate::FontMetrics {
+        crate::FontMetrics {
+            ascent: self.ascent,
+            descent: self.descent,
+            line_height: self.line_height,
+        }
+    }
+
+    fn glyph_metrics(&mut self, id: crate::GlyphId) -> Option<crate::GlyphMetrics> {
+        let ch = char::from_u32(u32::try_from(id.0).ok()?)?;
+        let info = VectorFont::glyph(self, ch)?;
+        Some(crate::GlyphMetrics {
+            advance: info.advance,
+            bearing_x: info.bearing_x,
+            bearing_top: info.bearing_top,
+            bitmap_size: info.bitmap_size,
+            uv: info.uv,
+        })
+    }
+
+    fn shape_run(
+        &mut self,
+        text: &str,
+        origin: crate::Point,
+        out: &mut Vec<crate::ProviderGlyph>,
+    ) -> DrawResult<Size> {
+        out.clear();
+        let size = self.measure(text)?;
+        // Placements yield visible glyphs in text order and skip
+        // line breaks and zero-bitmap characters. Walking the text
+        // beside them recovers each cluster exactly: a skipped
+        // character can never equal the next placement character,
+        // because the same character always resolves to the same
+        // atlas record and so to the same bitmap.
+        let mut chars = text.char_indices().peekable();
+        for placement in self.placements(text, origin.x, origin.y) {
+            let placement = match placement {
+                Ok(placement) => placement,
+                Err(error) => {
+                    out.clear();
+                    return Err(error);
+                }
+            };
+            let cluster = loop {
+                let Some((start, ch)) = chars.next() else {
+                    out.clear();
+                    return Err(Error::InvalidFont);
+                };
+                if ch == '\n' {
+                    continue;
+                }
+                if ch == '\r' && chars.peek().is_some_and(|&(_, next)| next == '\n') {
+                    chars.next();
+                    continue;
+                }
+                if ch == placement.ch {
+                    break start..start + ch.len_utf8();
+                }
+            };
+            if out.try_reserve(1).is_err() {
+                out.clear();
+                return Err(Error::OutOfMemory);
+            }
+            out.push(crate::ProviderGlyph {
+                id: crate::GlyphId(u64::from(placement.glyph as u32)),
+                cluster,
+                dst: placement.dst,
+                uv: placement.uv,
+            });
+        }
+        Ok(size)
+    }
+
+    fn atlas(&self) -> Option<crate::FontAtlas<'_>> {
+        Some(crate::FontAtlas {
+            width: self.coverage.width(),
+            height: self.coverage.height(),
+            pixels: self.coverage.pixels(),
+            revision: 0,
+        })
+    }
+}
+
 impl crate::TextureCanvas<'_> {
     /// Draw glyphs from the uploaded font atlas with the current transform and clip.
     /// The returned size is in local pixels. A failed draw preserves prior geometry.
