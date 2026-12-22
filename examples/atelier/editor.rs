@@ -1258,6 +1258,13 @@ impl Editor {
 
     pub fn handle_at(&self, screen: Vec2) -> Option<HitKind> {
         let node = self.single()?;
+        // A locked node can still be selected through the Layers
+        // panel; its handles must not start a transform the lock
+        // forbids, same for a descendant of a locked container.
+        let index = self.doc.index(node.id)?;
+        if node.locked || self.has_locked_ancestor(index) {
+            return None;
+        }
         let rotate = self.rotate_handle_screen(node);
         if (screen - rotate).len() <= 9. {
             return Some(HitKind::Rotate);
@@ -4861,6 +4868,49 @@ mod tests {
         editor.input(motion(moved), SIZE);
         editor.input(button(PointerButton::LEFT, false), SIZE);
         assert_eq!(editor.doc.get(group_id).unwrap().xform.origin, group_origin);
+    }
+
+    #[test]
+    fn transform_handles_reject_locked_nodes_and_descendants() {
+        let mut doc = Document::empty("t");
+        let group = doc.mint().unwrap();
+        doc.add(
+            None,
+            Node::new(
+                group,
+                "group",
+                Kind::Group,
+                Xform::new(Vec2::new(0., 0.), Vec2::new(300., 300.)),
+            ),
+        );
+        let child = doc.mint().unwrap();
+        doc.add(
+            Some(group),
+            Node::new(
+                child,
+                "child",
+                Kind::Rect,
+                Xform::new(Vec2::new(100., 100.), Vec2::new(100., 100.)),
+            ),
+        );
+        let mut editor = Editor::new(doc);
+        editor.fit_all(SIZE);
+        editor.selection = vec![child];
+        let se = editor.to_screen(Vec2::new(200., 200.));
+        let rotate = editor.rotate_handle_screen(editor.single().unwrap());
+        assert!(editor.handle_at(se).is_some());
+        assert!(editor.handle_at(rotate).is_some());
+        // Locked ancestor: neither resize nor rotate handle hits.
+        editor.doc.get_mut(group).unwrap().locked = true;
+        editor.doc.touch();
+        assert!(editor.handle_at(se).is_none());
+        assert!(editor.handle_at(rotate).is_none());
+        // The node's own lock rejects them too.
+        editor.doc.get_mut(group).unwrap().locked = false;
+        editor.doc.get_mut(child).unwrap().locked = true;
+        editor.doc.touch();
+        assert!(editor.handle_at(se).is_none());
+        assert!(editor.handle_at(rotate).is_none());
     }
 
     #[test]
