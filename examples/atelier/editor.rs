@@ -401,21 +401,43 @@ fn scaled_child(size: Vec2, relative: f32, ratio: Vec2) -> (Vec2, f32) {
     )
 }
 
-fn write_tmp(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(contents.as_bytes())
+fn write_tmp(path: &std::path::Path, contents: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    // Exclusive creation keeps a precreated symlink at the
+    // predictable temp name from redirecting the write. Each
+    // collision retries under a suffixed name.
+    for attempt in 0..16_u32 {
+        let candidate = if attempt == 0 {
+            path.to_path_buf()
+        } else {
+            let mut name = path.as_os_str().to_owned();
+            name.push(format!(".{attempt}"));
+            std::path::PathBuf::from(name)
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(contents.as_bytes()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(error);
+                }
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
     }
-    #[cfg(not(unix))]
-    std::fs::write(path, contents)
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free temporary file name",
+    ))
 }
 
 /// Write via a same-directory temporary file and rename, so a
@@ -426,17 +448,19 @@ pub(crate) fn write_atomic(path: &std::path::Path, contents: &str) -> std::io::R
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "atelier".to_string());
     let tmp = path.with_file_name(format!(".{name}.tmp{}", std::process::id()));
-    let result = write_tmp(&tmp, contents).and_then(|()| {
+    let mut written = None;
+    let result = write_tmp(&tmp, contents).and_then(|candidate| {
+        written = Some(candidate.clone());
         // Preserve the destination's permissions across the
         // rename; a fresh temp file would otherwise widen a
         // mode-0600 document to the umask default.
         if let Ok(metadata) = std::fs::metadata(path) {
-            let _ = std::fs::set_permissions(&tmp, metadata.permissions());
+            let _ = std::fs::set_permissions(&candidate, metadata.permissions());
         }
-        std::fs::rename(&tmp, path)
+        std::fs::rename(&candidate, path)
     });
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    if result.is_err() && let Some(candidate) = written {
+        let _ = std::fs::remove_file(candidate);
     }
     result
 }
@@ -5568,6 +5592,23 @@ mod tests {
         assert_eq!(editor.doc.get(clone_id).unwrap().xform.origin, origin);
         editor.redo();
         assert_ne!(editor.doc.get(clone_id).unwrap().xform.origin, origin);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_never_follows_a_precreated_temp_symlink() {
+        let dir = std::env::temp_dir().join(format!("atelier-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep").unwrap();
+        let target = dir.join("doc.atelier");
+        let tmp = dir.join(format!(".doc.atelier.tmp{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+        write_atomic(&target, "saved").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "saved");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
