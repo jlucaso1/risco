@@ -459,7 +459,9 @@ pub(crate) fn write_atomic(path: &std::path::Path, contents: &str) -> std::io::R
         }
         std::fs::rename(&candidate, path)
     });
-    if result.is_err() && let Some(candidate) = written {
+    if result.is_err()
+        && let Some(candidate) = written
+    {
         let _ = std::fs::remove_file(candidate);
     }
     result

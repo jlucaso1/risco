@@ -786,10 +786,7 @@ pub fn export_svg(doc: &Document) -> String {
                             "middle",
                             x.origin.x + ((x.size.x - line_w) * 0.5).max(0.) + line_w * 0.5,
                         ),
-                        Align::Right => (
-                            "end",
-                            x.origin.x + (x.size.x - line_w).max(0.) + line_w,
-                        ),
+                        Align::Right => ("end", x.origin.x + (x.size.x - line_w).max(0.) + line_w),
                     }
                 };
                 let first = content.split('\n').next().unwrap_or_default();
