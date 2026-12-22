@@ -654,7 +654,7 @@ impl Editor {
             let Some(node) = self.doc.nodes.get(index) else {
                 continue;
             };
-            if matches!(node.kind, Kind::Group) {
+            if matches!(node.kind, Kind::Group) || node.locked || !node.visible {
                 continue;
             }
             let (nlo, nhi) = node.xform.aabb();
@@ -727,6 +727,15 @@ impl Editor {
             stack.push(node.id);
         }
         roots
+    }
+
+    /// Structural edits reorder or remove nodes; a live drag holds
+    /// node indices that would then point at unrelated nodes. End
+    /// the drag at its current position before editing structure.
+    fn end_drag_for_structural_edit(&mut self) {
+        if self.drag.is_active() {
+            self.cancel_drag(false);
+        }
     }
 
     pub fn delete_selection(&mut self) {
@@ -1065,8 +1074,14 @@ impl Editor {
                         .zoom_at(center, Vec2::new(0., 0.), canvas, factor);
                 }
                 Key::DIGIT_1 if self.shift_held() => self.fit_all(size),
-                Key::RIGHT_BRACE => self.step_selection(true),
-                Key::LEFT_BRACE => self.step_selection(false),
+                Key::RIGHT_BRACE => {
+                    self.end_drag_for_structural_edit();
+                    self.step_selection(true);
+                }
+                Key::LEFT_BRACE => {
+                    self.end_drag_for_structural_edit();
+                    self.step_selection(false);
+                }
                 _ => {}
             }
             return;
@@ -1085,7 +1100,10 @@ impl Editor {
                 }
             }
             Key::TAB => self.cycle_selection(self.shift_held()),
-            Key::DELETE | Key::BACKSPACE => self.delete_selection(),
+            Key::DELETE | Key::BACKSPACE => {
+                self.end_drag_for_structural_edit();
+                self.delete_selection();
+            }
             Key::LEFT | Key::RIGHT | Key::UP | Key::DOWN => {
                 let step = if self.shift_held() { 10. } else { 1. };
                 let delta = match key {
