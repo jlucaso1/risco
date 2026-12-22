@@ -1283,9 +1283,7 @@ mod keymap {
     }
 
     fn is_dead_sym(sym: u32) -> bool {
-        (0xfe50..=0xfe6f).contains(&sym)
-            || (0xfe80..=0xfe8e).contains(&sym)
-            || (0xfe90..=0xfe93).contains(&sym)
+        matches!(sym, 0xfe50..=0xfe6f | 0xfe80..=0xfe8e | 0xfe90..=0xfe93)
     }
 
     fn spacing_dead(dead: u32) -> Option<char> {
@@ -1417,8 +1415,7 @@ mod keymap {
         /// queued, and report whether it did. Any other commit ends
         /// client translation for this focus: an input method that
         /// commits once owns the text from then on.
-        pub(super) fn absorb_commit(&mut self, text: &CStr) -> bool {
-            let committed = text.to_str().unwrap_or_default();
+        pub(super) fn absorb_commit(&mut self, committed: &str) -> bool {
             if committed.is_empty() {
                 return false;
             }
@@ -1491,9 +1488,7 @@ mod keymap {
             // same way abandoning a composition does. Modifier-only
             // presses keep it, so Shift can still uppercase the
             // accented letter that follows the dead key.
-            if !is_modifier_sym(sym) {
-                self.pending_dead = None;
-            }
+            self.pending_dead = self.pending_dead.filter(|_| is_modifier_sym(sym));
             out
         }
     }
@@ -1550,13 +1545,10 @@ mod keymap {
     /// tens of kilobytes. Anything past the bound is rejected whole
     /// rather than allocated against, because the fd contents are
     /// compositor input, not a trusted local file.
-    pub(super) fn read_keymap(fd: i32, size: u32) -> Option<Vec<u8>> {
+    pub(super) fn read_keymap(fd: OwnedFd, size: u32) -> Option<Vec<u8>> {
         use std::io::{Read, Seek, SeekFrom};
         const MAX_KEYMAP: u64 = 1 << 20;
-        // SAFETY: The fd arrived owned by this event and has not been
-        // attached anywhere else. Taking it into a File closes it on
-        // every path out of this function, rejection included.
-        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let mut file = std::fs::File::from(fd);
         if size as u64 > MAX_KEYMAP {
             return None;
         }
@@ -1599,23 +1591,19 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
     unsafe {
         match op {
             0 if (*args.add(1)).int >= 0 => {
+                // SAFETY: The fd arrived owned by this event; the
+                // guard closes it on every path that does not hand
+                // it to read_keymap.
+                let _fd = OwnedFd::from_raw_fd((*args.add(1)).int);
                 #[cfg(feature = "input")]
                 {
-                    let fd = (*args.add(1)).int;
-                    let keys = if (*args).uint == 1 {
-                        read_keymap(fd, (*args.add(2)).uint)
+                    *s.keys.borrow_mut() = if (*args).uint == 1 {
+                        read_keymap(_fd, (*args.add(2)).uint)
                             .and_then(|text| KeymapState::new(&text))
                     } else {
-                        // SAFETY: The fd arrived owned by this
-                        // event. Closing it matches the non-input
-                        // build, which drops every keymap fd.
-                        drop(OwnedFd::from_raw_fd(fd));
                         None
                     };
-                    *s.keys.borrow_mut() = keys;
                 }
-                #[cfg(not(feature = "input"))]
-                drop(OwnedFd::from_raw_fd((*args.add(1)).int));
             }
             #[cfg(feature = "input")]
             1 if (*args.add(1)).object == s.surface.get() => {
@@ -1905,7 +1893,7 @@ unsafe extern "C" fn event(
                     if !text.is_null() {
                         // SAFETY: The string belongs to this event
                         // and stays valid for the call.
-                        let committed = CStr::from_ptr(text);
+                        let committed = CStr::from_ptr(text).to_str().unwrap_or_default();
                         let duplicate = s
                             .keys
                             .borrow_mut()
@@ -1914,7 +1902,6 @@ unsafe extern "C" fn event(
                         if duplicate {
                             return 0;
                         }
-                        let committed = committed.to_str().unwrap_or_default();
                         for scalar in committed.chars() {
                             s.input.borrow_mut().queue_text(scalar);
                         }
