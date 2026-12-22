@@ -364,17 +364,16 @@ impl Painter {
         // stress document. Selection membership binary-searches a
         // sorted copy in reused storage.
         self.depths.clear();
-        {
-            let mut stack: Vec<crate::model::NodeId> = Vec::new();
-            for node in &editor.doc.nodes {
-                while stack.last().copied() != node.parent {
-                    if stack.pop().is_none() {
-                        break;
-                    }
+        self.ancestor_stack.clear();
+        for node in &editor.doc.nodes {
+            while self.ancestor_stack.last().copied() != node.parent {
+                if self.ancestor_stack.pop().is_none() {
+                    break;
                 }
-                self.depths.push(stack.len().min(u16::MAX as usize) as u16);
-                stack.push(node.id);
             }
+            self.depths
+                .push(self.ancestor_stack.len().min(u16::MAX as usize) as u16);
+            self.ancestor_stack.push(node.id);
         }
         self.sorted_selection.clear();
         self.sorted_selection.extend_from_slice(&editor.selection);

@@ -182,6 +182,7 @@ pub struct Painter {
     pub(crate) text_buf: String,
     pub(crate) depths: Vec<u16>,
     pub(crate) sorted_selection: Vec<crate::model::NodeId>,
+    pub(crate) ancestor_stack: Vec<crate::model::NodeId>,
     indices: Vec<usize>,
     image: Image,
 }
@@ -199,6 +200,7 @@ impl Painter {
             text_buf: String::with_capacity(64),
             depths: Vec::new(),
             sorted_selection: Vec::new(),
+            ancestor_stack: Vec::new(),
             indices: Vec::new(),
             image,
         }
@@ -573,12 +575,16 @@ impl Painter {
                 }
                 if *closed {
                     points.push(proj(camera, origin, node, anchors[0].pos));
-                    if let Some(fill) = node.fill {
-                        let centroid = (0..points.len())
-                            .fold(Vec2::new(0., 0.), |acc, at| acc + points[at])
-                            * (1. / points.len().max(1) as f32);
-                        fan(flat, centroid, points, with_opacity(fill, opacity))?;
-                    }
+                } else if let Some(last) = anchors.last() {
+                    // Flattening samples t in [0, 1) per segment, so
+                    // the open end needs its exact final anchor.
+                    points.push(proj(camera, origin, node, last.pos));
+                }
+                if *closed && let Some(fill) = node.fill {
+                    let centroid = (0..points.len())
+                        .fold(Vec2::new(0., 0.), |acc, at| acc + points[at])
+                        * (1. / points.len().max(1) as f32);
+                    fan(flat, centroid, points, with_opacity(fill, opacity))?;
                 }
                 if let Some(stroke) = node.stroke {
                     stroke_outline(
@@ -672,11 +678,10 @@ impl Painter {
                     (node.xform.corners()[0] + node.xform.corners()[1]) * 0.5,
                 );
                 stroke_segment(&mut self.ui, top, rotate, 1.5, SELECT)?;
-                let mut points = Vec::with_capacity(8);
-                for i in 0..8 {
+                let points: [Vec2; 8] = std::array::from_fn(|i| {
                     let angle = (i as f32 / 8.) * std::f32::consts::TAU;
-                    points.push(rotate + Vec2::new(angle.cos(), angle.sin()) * 6.);
-                }
+                    rotate + Vec2::new(angle.cos(), angle.sin()) * 6.
+                });
                 fan(&mut self.ui, rotate, &points, WHITE)?;
                 stroke_outline(&mut self.ui, &points, 1.5, SELECT, true)?;
             }
