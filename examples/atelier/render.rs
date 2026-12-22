@@ -138,33 +138,26 @@ fn stroke_offset(points: &[Vec2], index: usize, half: f32, closed: bool) -> Vec2
 /// self-intersect in a way that fools the area and reversal
 /// tests, so detection must not depend on the sample count.
 fn collapsed_outward(points: &[Vec2], half: f32) -> Option<bool> {
-    let kept: Vec<usize> = (0..points.len())
-        .filter(|&index| {
-            let (prev, next) = edge_dirs(points, index, true);
-            match (prev, next) {
-                (Some(prev), Some(next)) => {
-                    (prev.x * next.y - prev.y * next.x).abs() > 1e-6
-                        || prev.x * next.x + prev.y * next.y < 0.
-                }
-                _ => true,
+    // Allocation-free: corners are visited in place, twice at
+    // most, so steady-state redraws never allocate here.
+    let is_corner = |index: usize| {
+        let (prev, next) = edge_dirs(points, index, true);
+        match (prev, next) {
+            (Some(prev), Some(next)) => {
+                (prev.x * next.y - prev.y * next.x).abs() > 1e-6
+                    || prev.x * next.x + prev.y * next.y < 0.
             }
-        })
-        .collect();
-    let ring: &[usize] = if kept.len() >= 3 { &kept } else { &[] };
-    let count = if ring.is_empty() {
-        points.len()
-    } else {
-        ring.len()
+            _ => true,
+        }
     };
-    let at = |slot: usize| -> usize { if ring.is_empty() { slot } else { ring[slot] } };
+    let corners_only = (0..points.len()).filter(|&index| is_corner(index)).count() >= 3;
     let mut orig2 = 0f32;
     let mut plus2 = 0f32;
     let mut minus2 = 0f32;
     let mut perimeter = 0f32;
     let mut reversed_plus = 0f32;
     let mut reversed_minus = 0f32;
-    for slot in 0..count {
-        let (i, j) = (at(slot), at((slot + 1) % count));
+    let mut edge = |i: usize, j: usize| {
         orig2 += points[i].x * points[j].y - points[j].x * points[i].y;
         let (oi, oj) = (
             stroke_offset(points, i, half, true),
@@ -186,6 +179,23 @@ fn collapsed_outward(points: &[Vec2], half: f32) -> Option<bool> {
                 reversed_minus += edge_len;
             }
         }
+    };
+    let mut first = None;
+    let mut prev = None;
+    for index in 0..points.len() {
+        if corners_only && !is_corner(index) {
+            continue;
+        }
+        match prev {
+            Some(prev) => edge(prev, index),
+            None => first = Some(index),
+        }
+        prev = Some(index);
+    }
+    if let (Some(prev), Some(first)) = (prev, first)
+        && prev != first
+    {
+        edge(prev, first);
     }
     let (inward2, reversed_inward) = if plus2.abs() <= minus2.abs() {
         (plus2, reversed_plus)
