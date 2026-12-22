@@ -1440,12 +1440,15 @@ fn is_zero_width(ch: char) -> bool {
     // show. Explicit embedding and isolate controls (202A-202E,
     // 2066-206F) are likewise invisible here: the bidi subset does
     // not honor them, so they must never consume a glyph slot or
-    // trigger the fallback character.
+    // trigger the fallback character. Line and paragraph
+    // separators (2028/2029) are suppressed the same way: lines
+    // split only on LF here, and treating them as line breaks
+    // would change measured heights for text that never asked.
     let cp = ch as u32;
     matches!(
         ch as u32,
         0x00AD | 0x061C | 0x200B | 0x200C | 0x200D | 0x200E | 0x200F | 0xFEFF
-    ) || (0x202A..=0x202E).contains(&(ch as u32))
+    ) || (0x2028..=0x202E).contains(&(ch as u32))
         || (0x2060..=0x2064).contains(&(ch as u32))
         || (0x2066..=0x206F).contains(&(ch as u32))
         // Variation selectors only choose a presentation the
@@ -2259,6 +2262,16 @@ mod tests {
         let out = shaped(&mut font, "a\u{202A}b");
         assert_eq!(glyphs(&out), vec!['a', 'b']);
         assert_eq!(font.stats().glyphs, 2);
+        // Line and paragraph separators are suppressed the same
+        // way, each in a fresh two-slot strict font.
+        for sep in ["\u{2028}", "\u{2029}"] {
+            let mut font = DynamicFont::with_budget(&path, 20, None, budget).unwrap();
+            let text = format!("a{sep}b");
+            let out = shaped(&mut font, &text);
+            assert_eq!(glyphs(&out), vec!['a', 'b'], "{text:?}");
+            assert_eq!(font.stats().glyphs, 2, "{text:?}");
+            assert_eq!(font.measure(&text).unwrap(), font.measure("ab").unwrap());
+        }
     }
 
     #[test]
