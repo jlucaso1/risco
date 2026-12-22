@@ -610,29 +610,38 @@ impl Document {
         self.nodes.iter_mut().find(|node| node.id == id)
     }
 
-    pub fn depth(&self, index: usize) -> usize {
-        let mut depth = 0;
-        let mut parent = self.nodes[index].parent;
-        let mut guard = 0;
-        while let Some(id) = parent {
-            depth += 1;
-            guard += 1;
-            if guard > self.nodes.len() + 1 {
-                break;
+    /// Subtree spans for the given sorted ids in one ancestor-stack
+    /// traversal. Resolving each boundary through depth() searched
+    /// the document for every ancestor of every descendant, which
+    /// is quadratic for a late container with many children.
+    pub fn subtree_spans(&self, sorted_ids: &[NodeId]) -> Vec<(usize, usize)> {
+        let mut spans = Vec::new();
+        let mut stack: Vec<(NodeId, Option<usize>)> = Vec::new();
+        for (index, node) in self.nodes.iter().enumerate() {
+            while stack.last().is_some_and(|(id, _)| Some(*id) != node.parent) {
+                if let Some((_, Some(start))) = stack.pop() {
+                    spans.push((start, index));
+                }
             }
-            parent = self.index(id).and_then(|at| self.nodes[at].parent);
+            let selected = sorted_ids.binary_search(&node.id).is_ok();
+            stack.push((node.id, selected.then_some(index)));
         }
-        depth
+        while let Some((_, start)) = stack.pop() {
+            if let Some(start) = start {
+                spans.push((start, self.nodes.len()));
+            }
+        }
+        spans.sort_unstable();
+        spans
     }
 
     /// Slice holding `index` and its descendants in draw order.
     pub fn subtree_range(&self, index: usize) -> (usize, usize) {
-        let depth = self.depth(index);
-        let mut end = index + 1;
-        while end < self.nodes.len() && self.depth(end) > depth {
-            end += 1;
-        }
-        (index, end)
+        let id = self.nodes[index].id;
+        self.subtree_spans(&[id])
+            .into_iter()
+            .next()
+            .unwrap_or((index, index + 1))
     }
 
     #[cfg(test)]
@@ -776,8 +785,7 @@ impl Document {
         // roots would leave descendants behind and break the
         // contiguous subtree invariant.
         let mut moving: Vec<usize> = Vec::new();
-        for &index in &roots {
-            let (start, end) = self.subtree_range(index);
+        for (start, end) in self.subtree_spans(&sorted) {
             moving.extend(start..end);
         }
         moving.sort_unstable();

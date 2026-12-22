@@ -833,6 +833,12 @@ impl Editor {
     }
 
     fn push_undo_before(&mut self) {
+        // Any edit recorded while a drag is active must commit
+        // the gesture first, or releasing the drag later pushes
+        // its older snapshot above this one and reverses their
+        // undo order. Centralized here so every edit path
+        // (nudge, paste, inspector, structural) is covered.
+        self.end_drag_for_structural_edit();
         let snapshot = self.doc.clone();
         self.push_history(snapshot);
     }
@@ -1759,13 +1765,7 @@ impl Editor {
         let mut sorted = roots.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
-        let mut spans = Vec::with_capacity(sorted.len());
-        for (index, node) in self.doc.nodes.iter().enumerate() {
-            if sorted.binary_search(&node.id).is_ok() {
-                spans.push(self.doc.subtree_range(index));
-            }
-        }
-        spans
+        self.doc.subtree_spans(&sorted)
     }
 
     fn shift_span(&mut self, span: (usize, usize), delta: Vec2) {
