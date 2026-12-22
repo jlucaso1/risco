@@ -493,7 +493,6 @@ pub struct Editor {
     pub status: String,
     saved_version: Option<u64>,
     canvas_origin: Vec2,
-    last_size: [f32; 2],
     shift_l: bool,
     shift_r: bool,
     alt_l: bool,
@@ -673,16 +672,6 @@ fn restore_subtree(nodes: &mut [Node], subtree: &[SubtreeStart]) {
     }
 }
 
-fn history_cap(nodes: usize) -> usize {
-    if nodes > 2000 {
-        8
-    } else if nodes > 200 {
-        32
-    } else {
-        100
-    }
-}
-
 impl Editor {
     pub fn new(doc: Document) -> Self {
         let version_counter = doc.version;
@@ -719,7 +708,6 @@ impl Editor {
             status: String::new(),
             saved_version,
             canvas_origin: Vec2::new(0., 0.),
-            last_size: [0., 0.],
             shift_l: false,
             shift_r: false,
             alt_l: false,
@@ -765,7 +753,6 @@ impl Editor {
     }
 
     pub fn sync_layout(&mut self, size: [f32; 2]) {
-        self.last_size = size;
         self.canvas_origin = layout::compute(size).canvas_origin();
     }
 
@@ -1066,7 +1053,11 @@ impl Editor {
     }
 
     fn push_history(&mut self, snapshot: Document) {
-        let cap = history_cap(self.doc.nodes.len());
+        let cap = match self.doc.nodes.len() {
+            2001.. => 8,
+            201.. => 32,
+            _ => 100,
+        };
         self.undo.push(snapshot);
         if self.undo.len() > cap {
             // The cap shrinks as the document grows; trim all excess,
@@ -2243,24 +2234,17 @@ impl Editor {
         self.select_only(id);
     }
 
-    fn glyph_width(&self, ch: char) -> u32 {
-        crate::GLYPHS
-            .binary_search_by_key(&ch, |glyph| glyph.ch)
-            .map_or(5, |index| crate::GLYPHS[index].width)
-    }
-
     fn update_text_size(&mut self, id: NodeId) {
-        let (size_now, measured) = {
+        let measured = {
             let Some(node) = self.doc.get(id) else { return };
             let Kind::Text { content, size, .. } = &node.kind else {
                 return;
             };
             match self.font.measure(content, *size) {
-                Ok(measured) => (*size, measured),
+                Ok(measured) => measured,
                 Err(_) => return,
             }
         };
-        let _ = size_now;
         if let Some(node) = self.doc.get_mut(id) {
             node.xform.size = clamp_size(Vec2::new(measured.width, measured.height));
         }
@@ -2363,7 +2347,10 @@ impl Editor {
                         best_dist = dist;
                         best = offset + at;
                     }
-                    x += (self.glyph_width(ch) + 1) as f32 * scale;
+                    let width = crate::GLYPHS
+                        .binary_search_by_key(&ch, |glyph| glyph.ch)
+                        .map_or(5, |index| crate::GLYPHS[index].width);
+                    x += (width + 1) as f32 * scale;
                 }
                 if (x - local_x).abs() < best_dist {
                     best = offset + line.len();
@@ -2694,11 +2681,6 @@ impl Editor {
         out
     }
 
-    fn current_numeric(&self, field: FieldId) -> Option<f32> {
-        let text = self.current_field_text(field);
-        text.trim().parse().ok()
-    }
-
     fn start_field(&mut self, field: FieldId) {
         if !self.field_applicable(field) {
             return;
@@ -2929,8 +2911,10 @@ impl Editor {
                     return true;
                 };
                 if self
-                    .current_numeric(field)
-                    .is_some_and(|current| (current - value).abs() < 0.001)
+                    .current_field_text(field)
+                    .trim()
+                    .parse::<f32>()
+                    .is_ok_and(|current| (current - value).abs() < 0.001)
                 {
                     self.end_field_edit();
                     return true;
@@ -3497,7 +3481,7 @@ impl Editor {
                     return;
                 }
                 if matches!(self.drag, Drag::Move { .. }) {
-                    self.move_motion(world, size);
+                    self.move_motion(world);
                     return;
                 }
                 match &mut self.drag {
@@ -4036,8 +4020,7 @@ impl Editor {
         }
     }
 
-    fn move_motion(&mut self, world: Vec2, size: [f32; 2]) {
-        let _ = size;
+    fn move_motion(&mut self, world: Vec2) {
         let Drag::Move {
             start_world,
             starts,
@@ -4404,17 +4387,8 @@ fn snap_move(
                 }
             }
         }
-        if best.is_none() && axis == 0 {
-            for edge in edges_x {
-                let nearest = (edge / 16.).round() * 16.;
-                let diff = nearest - edge;
-                if diff.abs() <= tol && best.is_none_or(|(current, _)| diff.abs() < current.abs()) {
-                    best = Some((diff, nearest));
-                }
-            }
-        }
-        if best.is_none() && axis == 1 {
-            for edge in edges_y {
+        if best.is_none() {
+            for edge in edges {
                 let nearest = (edge / 16.).round() * 16.;
                 let diff = nearest - edge;
                 if diff.abs() <= tol && best.is_none_or(|(current, _)| diff.abs() < current.abs()) {
