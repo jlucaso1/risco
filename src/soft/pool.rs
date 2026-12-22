@@ -314,7 +314,10 @@ impl WorkerPool {
         {
             state = self.shared.done.wait(state).unwrap();
         }
-        state.phase = Phase::Idle { generation };
+        if matches!(state.phase, Phase::Running { generation: running, .. } if running == generation)
+        {
+            state.phase = Phase::Idle { generation };
+        }
         state.last_done = Some(std::time::Instant::now());
     }
 }
