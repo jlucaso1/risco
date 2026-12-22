@@ -1348,7 +1348,7 @@ mod keymap {
             // library handle behind the pointers is never closed.
             let mut keys = Self {
                 fns,
-                context: unsafe { (fns.context_new)(0) },
+                context: null_mut(),
                 keymap: null_mut(),
                 state: null_mut(),
                 pending_dead: None,
@@ -1357,6 +1357,7 @@ mod keymap {
                 ime_commits: false,
             };
             unsafe {
+                keys.context = (fns.context_new)(0);
                 if !keys.context.is_null() {
                     keys.keymap = (fns.keymap_new_from_string)(keys.context, text.as_ptr(), 1, 0);
                 }
