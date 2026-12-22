@@ -736,6 +736,14 @@ impl DynamicFont {
             self.free_cell((slot.x, slot.y, slot.cell_w, slot.cell_h));
         }
         self.free_slots.push(id);
+        // With nothing cached, edge coalescing alone may leave the
+        // empty page fragmented into slivers no glyph fits. The
+        // whole page is free by construction, so say so directly.
+        if self.cache.is_empty() {
+            self.free_rects.clear();
+            self.free_rects
+                .push((0, 0, self.budget.atlas_width, self.budget.atlas_height));
+        }
     }
 
     fn ensure(&mut self, face: u32, index: u32, glyph: char) -> Result<usize, EnsureFail> {
@@ -1051,8 +1059,16 @@ impl DynamicFont {
                     return Err(Error::InvalidFont);
                 };
                 let uv = self.slot_uv(slot);
+                // Marks draw at the pen after their base advance,
+                // not at the base origin: rasterized combining
+                // glyphs carry a negative bearing relative to that
+                // pen (DejaVu's acute sits at x=-8..0 from the base
+                // origin but over the base from the advanced pen).
+                // The pen here is still exactly the base end state,
+                // before any kerning for the next base glyph.
+                let glyph_origin = if item.mark { pen } else { anchor };
                 let dst = Rect::new(
-                    origin.x + anchor + item.bearing_x as f32 - GLYPH_MARGIN as f32,
+                    origin.x + glyph_origin + item.bearing_x as f32 - GLYPH_MARGIN as f32,
                     origin.y + line_no * self.line_height + self.ascent
                         - item.bearing_top as f32
                         - GLYPH_MARGIN as f32,
@@ -1363,12 +1379,16 @@ fn is_zero_width(ch: char) -> bool {
     // Soft hyphen (00AD) is suppressed rather than drawn: this
     // shaper never takes a discretionary hyphenation break, and
     // 200B / 061C are invisible format characters with no glyph to
-    // show. None of them may fall through to the fallback glyph.
+    // show. Explicit embedding and isolate controls (202A-202E,
+    // 2066-206F) are likewise invisible here: the bidi subset does
+    // not honor them, so they must never consume a glyph slot or
+    // trigger the fallback character.
     matches!(
         ch as u32,
         0x00AD | 0x061C | 0x200B | 0x200C | 0x200D | 0x200E | 0x200F | 0xFEFF
-    ) || (0x2060..=0x2064).contains(&(ch as u32))
-        || (0x2066..=0x2069).contains(&(ch as u32))
+    ) || (0x202A..=0x202E).contains(&(ch as u32))
+        || (0x2060..=0x2064).contains(&(ch as u32))
+        || (0x2066..=0x206F).contains(&(ch as u32))
         || (0xE0020..=0xE007F).contains(&(ch as u32))
 }
 
@@ -1567,6 +1587,29 @@ mod tests {
             mark.dst.origin.x < base.dst.origin.x + base.advance,
             "mark anchored past its base: {mark:?}"
         );
+        // The accent lands over its base, not before it: rasterized
+        // combining glyphs bear negatively against the pen after
+        // the base advance, so placement must start there.
+        assert!(
+            mark.dst.origin.x >= base.dst.origin.x - 1.,
+            "mark starts before its base: {mark:?} base {base:?}"
+        );
+        assert!(
+            mark.dst.origin.x < base.dst.origin.x + base.dst.size.width
+                && base.dst.origin.x < mark.dst.origin.x + mark.dst.size.width,
+            "mark does not overlap its base: {mark:?} base {base:?}"
+        );
+        // After another letter, the accent belongs to the e.
+        let out = shaped(&mut font, "xe\u{301}");
+        let (x_glyph, e_glyph, accent) = (&out[0], &out[1], &out[2]);
+        assert_eq!(
+            (x_glyph.glyph, e_glyph.glyph, accent.glyph),
+            ('x', 'e', '\u{301}')
+        );
+        assert!(
+            accent.dst.origin.x >= e_glyph.dst.origin.x - 1.,
+            "accent over the wrong base: {accent:?} e {e_glyph:?}"
+        );
         // The mark contributes no pen advance: widths with and
         // without it are identical, kerning included.
         assert_eq!(mark.advance, 0.);
@@ -1577,8 +1620,20 @@ mod tests {
         let _ = after;
         // Invisible format characters never take a discretionary
         // break here and never draw or fall back: the soft hyphen,
-        // zero-width space and Arabic letter mark shape as nothing.
-        for text in ["a\u{00AD}b", "a\u{200B}b", "a\u{61C}b"] {
+        // zero-width space, Arabic letter mark and every explicit
+        // embedding or isolate control shape as nothing.
+        for text in [
+            "a\u{00AD}b",
+            "a\u{200B}b",
+            "a\u{61C}b",
+            "a\u{202A}b",
+            "a\u{202B}b",
+            "a\u{202C}b",
+            "a\u{202D}b",
+            "a\u{202E}b",
+            "a\u{2066}b",
+            "a\u{2069}b",
+        ] {
             assert_eq!(
                 font.measure(text).unwrap(),
                 font.measure("ab").unwrap(),
@@ -1923,6 +1978,49 @@ mod tests {
         assert!(font.glyph_info('c').is_some());
         assert!(font.glyph_info('a').is_none());
         assert_eq!(font.trim_idle(), 0);
+    }
+
+    #[test]
+    fn bidi_controls_do_not_consume_glyph_slots() {
+        let Some(path) = dejavu() else { return };
+        // Two slots and no fallback: an embedding control that
+        // reached resolution would take the second slot and fail
+        // the line. Suppressed controls leave room for both letters.
+        let budget = FontBudget {
+            atlas_width: 256,
+            atlas_height: 256,
+            max_glyphs: 2,
+            max_idle: 0,
+        };
+        let mut font = DynamicFont::with_budget(&path, 20, None, budget).unwrap();
+        let out = shaped(&mut font, "a\u{202A}b");
+        assert_eq!(glyphs(&out), vec!['a', 'b']);
+        assert_eq!(font.stats().glyphs, 2);
+    }
+
+    #[test]
+    fn emptying_the_cache_restores_the_whole_page() {
+        let Some(path) = dejavu() else { return };
+        let budget = FontBudget {
+            atlas_width: 64,
+            atlas_height: 64,
+            max_glyphs: 64,
+            max_idle: 0,
+        };
+        let mut font = DynamicFont::with_budget(&path, 32, Some('?'), budget).unwrap();
+        for ch in "NQ\\EB1".chars() {
+            font.measure(&ch.to_string()).unwrap();
+        }
+        font.measure("").unwrap();
+        let cached = font.stats().glyphs;
+        assert!(cached > 0);
+        assert_eq!(font.trim_idle(), cached);
+        assert_eq!(font.stats().glyphs, 0);
+        // The freed page must accept a glyph that fits a fresh
+        // page of the same size, not a pile of edge slivers.
+        font.measure("@").unwrap();
+        let mut fresh = DynamicFont::with_budget(&path, 32, Some('?'), budget).unwrap();
+        fresh.measure("@").unwrap();
     }
 
     #[test]
