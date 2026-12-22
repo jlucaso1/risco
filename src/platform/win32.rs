@@ -698,6 +698,14 @@ const fn key_code(vk: u32, scan: u32, extended: bool) -> Option<u32> {
     })
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum FramePhase {
+    #[default]
+    Idle,
+    Pending,
+    Presented,
+}
+
 #[derive(Default)]
 struct State {
     #[cfg(feature = "wake")]
@@ -710,8 +718,7 @@ struct State {
     dirty: Cell<bool>,
     close: Cell<bool>,
     space: Cell<bool>,
-    frame_pending: Cell<bool>,
-    presented: Cell<bool>,
+    frame: Cell<FramePhase>,
     frame_deadline: Cell<u64>,
     style: Cell<u32>,
     decorations: Cell<Decorations>,
@@ -1526,7 +1533,7 @@ impl Connection {
         ];
         if self.state.pixels.get() == wanted {
             self.fit_client(size);
-            let _ = self.pump(false);
+            let _ = self.drain_messages(None);
             self.sync_client();
             self.state.logical.set(size);
             return;
@@ -1558,7 +1565,7 @@ impl Connection {
                 quiet += 1;
             } else {
                 quiet = 0;
-                let _ = self.pump(false);
+                let _ = self.drain_messages(None);
             }
         }
         assert_eq!(
@@ -1582,31 +1589,41 @@ impl Connection {
     // nominal deadline or a DwmFlush for a frame already on screen.
     pending_method!(|s: &State| {
         let size = s.pixels.get();
-        if s.frame_pending.get() && s.presented.get() && size[0] > 0 && size[1] > 0 {
-            s.frame_pending.set(false);
-            s.presented.set(false);
+        if s.frame.get() == FramePhase::Presented && size[0] > 0 && size[1] > 0 {
+            s.frame.set(FramePhase::Idle);
             false
         } else {
             size[0] <= 0
                 || size[1] <= 0
-                || s.frame_pending.get()
+                || s.frame.get() != FramePhase::Idle
                 || !(s.space.get() || s.dirty.get())
         }
     });
 
     pub(super) fn note_presented(&self) {
-        self.state.presented.set(true);
+        // Only a pending request can complete at presentation pace.
+        // A present with no request outstanding leaves the phase
+        // idle, so the next consultation still blocks instead of
+        // reporting a redraw nobody asked for.
+        if self.state.frame.get() == FramePhase::Pending {
+            self.state.frame.set(FramePhase::Presented);
+        }
     }
 
-    /// Dispatch at most `limit` queued messages without blocking.
-    /// The timed wait bounds each consultation this way, so a flood
-    /// of messages cannot extend it past its deadline; the rest of
-    /// the queue dispatches on the next turn or the next call.
-    fn drain_messages(&self, limit: usize) -> DrawResult {
+    /// Dispatch queued messages without blocking, at most `limit`
+    /// of them when bounded. The timed wait bounds each consultation
+    /// this way, so a flood of messages cannot extend it past its
+    /// deadline; the rest of the queue dispatches on the next turn
+    /// or the next call.
+    fn drain_messages(&self, limit: Option<usize>) -> DrawResult {
         // SAFETY: Messages dispatch on the thread that created the
         // window, which is the only thread that pumps here.
         unsafe {
-            for _ in 0..limit {
+            let mut left = limit;
+            loop {
+                if left == Some(0) {
+                    break;
+                }
                 let mut msg: Msg = std::mem::zeroed();
                 if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE | PM_NOYIELD) == 0 {
                     break;
@@ -1615,18 +1632,12 @@ impl Connection {
                     self.state.close.set(true);
                     break;
                 }
+                left = left.map(|n| n - 1);
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
         Ok(())
-    }
-
-    fn pump(&self, block: bool) -> DrawResult {
-        if block {
-            self.msg_wait(INFINITE, true)?;
-        }
-        self.drain_messages(usize::MAX)
     }
 
     /// One native wait of at most `timeout_ms` for a message or,
@@ -1681,13 +1692,14 @@ impl Connection {
     // Nominal frame completion, then wake delivery. Both callers
     // run this after draining messages, in this order.
     fn complete_frame_and_wake(&self) -> DrawResult {
-        if self.state.frame_pending.get() && tick_ms() >= self.state.frame_deadline.get() {
-            self.state.frame_pending.set(false);
-            self.state.presented.set(false);
+        if self.state.frame.get() != FramePhase::Idle
+            && tick_ms() >= self.state.frame_deadline.get()
+        {
+            self.state.frame.set(FramePhase::Idle);
             self.state.dirty.set(true);
         }
         #[cfg(feature = "wake")]
-        if !self.state.frame_pending.get()
+        if self.state.frame.get() == FramePhase::Idle
             && self.size().iter().all(|&d| d > 0)
             && self.state.wake.poll()?
         {
@@ -1701,7 +1713,7 @@ impl Connection {
     /// in the same order `poll` uses, so close dispatched here
     /// precedes any redraw the same consultation makes eligible.
     fn consult(&self) -> DrawResult {
-        self.drain_messages(256)?;
+        self.drain_messages(Some(256))?;
         self.complete_frame_and_wake()
     }
 
@@ -1710,8 +1722,7 @@ impl Connection {
         // It is the Windows counterpart of a Wayland frame callback.
         // SAFETY: No arguments, documented to block until flush.
         if unsafe { DwmFlush() } == 0 {
-            self.state.frame_pending.set(false);
-            self.state.presented.set(false);
+            self.state.frame.set(FramePhase::Idle);
             self.state.dirty.set(true);
             return Ok(());
         }
@@ -1731,14 +1742,13 @@ impl Connection {
             if waited == WAIT_OBJECT_0 {
                 // A message arrived. Pump it, then keep waiting out the
                 // remainder so pacing still holds without busy waiting.
-                self.pump(false)?;
+                self.drain_messages(None)?;
                 if self.state.close.get() {
                     break;
                 }
             }
         }
-        self.state.frame_pending.set(false);
-        self.state.presented.set(false);
+        self.state.frame.set(FramePhase::Idle);
         self.state.dirty.set(true);
         Ok(())
     }
@@ -1748,19 +1758,20 @@ impl Connection {
             // Drain queued messages before consulting pending, so
             // a presented frame completing its request at
             // presentation pace cannot starve input behind a fast
-            // loop. The blocking pump below still parks the loop
+            // loop. The blocking wait below still parks the loop
             // when nothing is pending.
-            self.pump(false)?;
+            self.drain_messages(None)?;
             match self.pending() {
                 Event::Idle => {
-                    if self.state.frame_pending.get() {
+                    if self.state.frame.get() != FramePhase::Idle {
                         self.pace()?;
                         // Messages queued during the flush block must
                         // dispatch before the redraw they may cancel,
                         // or an animated loop would starve input forever.
-                        self.pump(false)?;
+                        self.drain_messages(None)?;
                     } else {
-                        self.pump(true)?;
+                        self.msg_wait(INFINITE, true)?;
+                        self.drain_messages(None)?;
                     }
                 }
                 event => {
@@ -1795,7 +1806,7 @@ impl Connection {
             let Some(left) = remaining(deadline, Instant::now()) else {
                 return Ok(Event::Idle);
             };
-            if self.state.frame_pending.get() {
+            if self.state.frame.get() != FramePhase::Idle {
                 // The compositor flush has no timeout, so it is
                 // never the timed wait. Bound the native wait by
                 // the earlier of the caller's deadline and the
@@ -1821,7 +1832,7 @@ impl Connection {
     }
 
     pub fn poll(&self) -> DrawResult<Event> {
-        self.pump(false)?;
+        self.drain_messages(None)?;
         // Poll never blocks on the compositor. A frame request whose
         // nominal period has passed completes here, so a poll-only
         // loop still receives redraws at frame cadence.
@@ -2010,9 +2021,8 @@ impl Connection {
     }
 
     pub fn request_frame(&self) -> DrawResult {
-        if !self.state.frame_pending.get() {
-            self.state.frame_pending.set(true);
-            self.state.presented.set(false);
+        if self.state.frame.get() == FramePhase::Idle {
+            self.state.frame.set(FramePhase::Pending);
             let now = tick_ms();
             self.state
                 .frame_deadline
@@ -2852,6 +2862,10 @@ mod tests {
                 SAW_MESSAGE.load(std::sync::atomic::Ordering::SeqCst),
                 "poll loop dispatched the posted message"
             );
+            // A present with no frame request outstanding must not
+            // make the next poll report a redraw nobody asked for.
+            window.note_presented();
+            assert_eq!(window.poll()?, Event::Idle);
             // Minimized recovery. A zero size reports Idle, never a
             // zero redraw, and restoring the size redraws again.
             let hwnd = window.hwnd;

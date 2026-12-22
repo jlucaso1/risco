@@ -3507,4 +3507,29 @@ mod tests {
         };
         assert_eq!(content, "\n");
     }
+
+    #[test]
+    fn hand_pan_follows_the_pointer_and_right_button_never_pans() {
+        let mut editor = Editor::new(Document::empty("t"));
+        press(&mut editor, Key::H);
+        at(&mut editor, [100., 100.]);
+        editor.input(button(PointerButton::RIGHT, true), SIZE);
+        assert!(matches!(editor.drag, Drag::None));
+        editor.input(button(PointerButton::LEFT, true), SIZE);
+        editor.input(motion([150., 130.]), SIZE);
+        assert_eq!(editor.camera.origin, Vec2::new(-50., -30.));
+        editor.input(button(PointerButton::LEFT, false), SIZE);
+        assert!(matches!(editor.drag, Drag::None));
+    }
+
+    #[test]
+    fn presented_snapshot_reuses_its_selection_storage() {
+        let mut editor = Editor::new(demo_document());
+        editor.selection = editor.doc.nodes.iter().take(3).map(|n| n.id).collect();
+        editor.mark_presented(SIZE);
+        let ptr = editor.presented.as_ref().unwrap().selection.as_ptr();
+        editor.mark_presented(SIZE);
+        assert_eq!(editor.presented.as_ref().unwrap().selection.as_ptr(), ptr);
+        assert!(!editor.visual_dirty(SIZE));
+    }
 }

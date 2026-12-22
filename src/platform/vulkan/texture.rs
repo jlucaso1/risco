@@ -14,18 +14,51 @@ use std::ptr::null;
 struct SlotSpec {
     width: u32,
     height: u32,
-    // Zero marks a font slot with no image source. Real image ids
-    // start at 1, so updates against a font slot fail the id check.
-    image_id: u64,
+    identity: SlotIdentity,
     revision: u64,
-    // Owning dynamic font identity, zero for image and fixed-font
-    // slots. A slot revision is meaningless against another font.
-    // Only vector-font builds create and update dynamic font slots,
-    // so only they carry the identity.
-    #[cfg(feature = "vector-font")]
-    font_id: u64,
     format: u32,
     components: vk::ComponentMapping,
+}
+
+/// What a slot holds. An image slot tracks the image id. A font slot
+/// tracks its owning dynamic font, and only vector-font builds can
+/// create one. A fixed font slot owns neither and never updates. The
+/// revision last uploaded sits beside the identity.
+#[derive(Clone, Copy, Default)]
+enum SlotIdentity {
+    Image {
+        id: u64,
+    },
+    #[cfg(feature = "vector-font")]
+    Font {
+        font_id: u64,
+    },
+    #[default]
+    FixedFont,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum UploadKind {
+    Fresh,
+    Update,
+}
+
+impl UploadKind {
+    /// Opening barrier layout, source access and source stage.
+    fn opening(self) -> (u32, u32, u32) {
+        match self {
+            Self::Fresh => (
+                vk::IMAGE_LAYOUT_UNDEFINED,
+                0,
+                vk::PIPELINE_STAGE_TRANSFER_BIT,
+            ),
+            Self::Update => (
+                vk::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                vk::ACCESS_SHADER_READ_BIT,
+                vk::PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            ),
+        }
+    }
 }
 
 struct UploadSpec<'a> {
@@ -33,19 +66,15 @@ struct UploadSpec<'a> {
     source_width: u32,
     bytes_per_texel: usize,
     rect: ImageRect,
-    fresh: bool,
+    kind: UploadKind,
 }
 
 #[derive(Default)]
-pub(super) struct VkSlot {
-    pub generation: u32,
-    image_id: u64,
+pub(super) struct LiveSlot {
+    identity: SlotIdentity,
     revision: u64,
-    #[cfg(feature = "vector-font")]
-    font_id: u64,
     width: u32,
     height: u32,
-    alive: bool,
     device: vk::Device,
     image: vk::Image,
     memory: vk::DeviceMemory,
@@ -54,23 +83,39 @@ pub(super) struct VkSlot {
     pub set: vk::DescriptorSet,
 }
 
-impl VkSlot {
-    fn dead(device: vk::Device, generation: u32) -> Self {
-        Self {
-            device,
-            generation,
-            ..Self::default()
-        }
-    }
-}
-
-impl Drop for VkSlot {
+impl Drop for LiveSlot {
     drop_on_device!(self, device, {
         destroy_if_present(self.device, self.pool, vk::destroy_descriptor_pool);
         destroy_if_present(self.device, self.view, vk::destroy_image_view);
         destroy_if_present(self.device, self.image, vk::destroy_image);
         destroy_if_present(self.device, self.memory, vk::free_memory);
     });
+}
+
+enum SlotState {
+    Dead,
+    Live(LiveSlot),
+}
+
+pub(super) struct VkSlot {
+    pub generation: u32,
+    state: SlotState,
+}
+
+impl VkSlot {
+    fn dead(generation: u32) -> Self {
+        Self {
+            generation,
+            state: SlotState::Dead,
+        }
+    }
+
+    fn live(&self) -> Option<&LiveSlot> {
+        match &self.state {
+            SlotState::Live(slot) => Some(slot),
+            SlotState::Dead => None,
+        }
+    }
 }
 
 /// Device-owned texture storage. It outlives swapchain rebuilds, unlike the
@@ -199,13 +244,14 @@ impl TextureStore {
         self.handles.set_layout
     }
 
-    pub(super) fn slot(&self, texture: Texture) -> Result<&VkSlot> {
+    pub(super) fn slot(&self, texture: Texture) -> Result<&LiveSlot> {
         if texture.session != self.session {
             return Err(Error::InvalidTexture);
         }
         self.slots
             .get(texture.slot as usize)
-            .filter(|slot| slot.alive && slot.generation == texture.generation)
+            .filter(|slot| slot.generation == texture.generation)
+            .and_then(|slot| slot.live())
             .ok_or(Error::InvalidTexture)
     }
 
@@ -220,17 +266,14 @@ impl TextureStore {
         properties.optimal_tiling_features & needed == needed
     }
 
-    fn create_slot(&self, ctx: &Context, spec: SlotSpec) -> Result<VkSlot> {
-        #[cfg(feature = "vector-font")]
-        let font_id = spec.font_id;
+    fn create_slot(&self, ctx: &Context, spec: SlotSpec) -> Result<LiveSlot> {
         let SlotSpec {
             width,
             height,
-            image_id,
+            identity,
             revision,
             format,
             components,
-            ..
         } = spec;
         if width > self.max_dimension || height > self.max_dimension {
             return Err(Error::InvalidImage);
@@ -239,16 +282,13 @@ impl TextureStore {
             return Err(Error::UnsupportedFormat);
         }
         let device = ctx.device;
-        let mut slot = VkSlot {
-            device,
-            image_id,
+        let mut slot = LiveSlot {
+            identity,
             revision,
-            #[cfg(feature = "vector-font")]
-            font_id,
             width,
             height,
-            alive: true,
-            ..VkSlot::default()
+            device,
+            ..LiveSlot::default()
         };
         let info = vk::ImageCreateInfo {
             image_type: vk::IMAGE_TYPE_2D,
@@ -331,7 +371,7 @@ impl TextureStore {
             source_width,
             bytes_per_texel,
             rect,
-            fresh,
+            kind,
         } = spec;
         let bytes = (rect.width as usize)
             .checked_mul(rect.height as usize)
@@ -365,7 +405,7 @@ impl TextureStore {
             // Creation uploads never pin the retained buffer. A texture
             // that is created once and never updated leaves staging empty,
             // and only updates grow it, up to MAX_STAGING.
-            if !fresh && bytes <= MAX_STAGING {
+            if kind == UploadKind::Update && bytes <= MAX_STAGING {
                 self.staging = Buffer::new(ctx, bytes, vk::BUFFER_USAGE_TRANSFER_SRC_BIT)?;
             } else {
                 temp = Buffer::new(ctx, bytes, vk::BUFFER_USAGE_TRANSFER_SRC_BIT)?;
@@ -409,14 +449,11 @@ impl TextureStore {
         let cmd = self.handles.upload_command;
         let fence = self.handles.upload_fence;
         let subresource = memory::subresource_range(vk::IMAGE_ASPECT_COLOR_BIT);
+        let (old_layout, src_access, src_stage) = kind.opening();
         let to_transfer = vk::ImageMemoryBarrier {
-            old_layout: if fresh {
-                vk::IMAGE_LAYOUT_UNDEFINED
-            } else {
-                vk::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-            },
+            old_layout,
             new_layout: vk::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            src_access_mask: if fresh { 0 } else { vk::ACCESS_SHADER_READ_BIT },
+            src_access_mask: src_access,
             dst_access_mask: vk::ACCESS_TRANSFER_WRITE_BIT,
             src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
             dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
@@ -432,11 +469,6 @@ impl TextureStore {
             ..to_transfer
         };
         let region = memory::image_copy(rect.width, rect.height, offset_x, offset_y);
-        let src_stage = if fresh {
-            vk::PIPELINE_STAGE_TRANSFER_BIT
-        } else {
-            vk::PIPELINE_STAGE_FRAGMENT_SHADER_BIT
-        };
         let recorded = (|| -> Result<()> {
             unsafe {
                 check(vk::reset_command_buffer(cmd, 0))?;
@@ -497,11 +529,10 @@ impl TextureStore {
 
 impl<const N: usize> super::Gpu<'_, N> {
     fn reuse_slot(&mut self) -> DrawResult<Option<usize>> {
-        let reuse = self
-            .textures
-            .slots
-            .iter()
-            .position(|slot| !slot.alive && slot.generation != u32::MAX);
+        let reuse =
+            self.textures.slots.iter().position(|slot| {
+                matches!(slot.state, SlotState::Dead) && slot.generation != u32::MAX
+            });
         if reuse.is_none() {
             self.textures
                 .slots
@@ -511,23 +542,24 @@ impl<const N: usize> super::Gpu<'_, N> {
         Ok(reuse)
     }
 
-    fn install_slot(&mut self, mut slot: VkSlot, reuse: Option<usize>) -> DrawResult<Texture> {
+    fn install_slot(&mut self, slot: LiveSlot, reuse: Option<usize>) -> DrawResult<Texture> {
         // Build the handle before mutating the store. A failed conversion
         // must not leave a live but unreachable slot installed.
         let (index, generation) = match reuse {
             Some(index) => (index, self.textures.slots[index].generation + 1),
-            None => (self.textures.slots.len(), slot.generation),
+            None => (self.textures.slots.len(), 0),
         };
         let texture = Texture::new(
             self.textures.session,
             u32::try_from(index).map_err(|_| Error::CapacityOverflow)?,
             generation,
         );
+        let slot = VkSlot {
+            generation,
+            state: SlotState::Live(slot),
+        };
         match reuse {
-            Some(index) => {
-                slot.generation = generation;
-                self.textures.slots[index] = slot;
-            }
+            Some(index) => self.textures.slots[index] = slot,
             None => self.textures.slots.push(slot),
         }
         Ok(texture)
@@ -535,23 +567,22 @@ impl<const N: usize> super::Gpu<'_, N> {
 
     fn upload_and_install(
         &mut self,
-        slot: VkSlot,
+        slot: LiveSlot,
         reuse: Option<usize>,
         source: &[u8],
         source_width: u32,
         bytes_per_texel: usize,
     ) -> DrawResult<Texture> {
         let full = ImageRect::new(0, 0, slot.width, slot.height);
-        let slot_image = slot.image;
         self.textures.upload(
             &self.ctx,
-            slot_image,
+            slot.image,
             UploadSpec {
                 source,
                 source_width,
                 bytes_per_texel,
                 rect: full,
-                fresh: true,
+                kind: UploadKind::Fresh,
             },
         )?;
         self.install_slot(slot, reuse)
@@ -568,10 +599,8 @@ impl<const N: usize> super::Gpu<'_, N> {
             SlotSpec {
                 width: image.width(),
                 height: image.height(),
-                image_id: image.id,
+                identity: SlotIdentity::Image { id: image.id },
                 revision: image.revision,
-                #[cfg(feature = "vector-font")]
-                font_id: 0,
                 format: vk::FORMAT_R8G8B8A8_UNORM,
                 components: vk::ComponentMapping::default(),
             },
@@ -584,7 +613,13 @@ impl<const N: usize> super::Gpu<'_, N> {
         &mut self,
         coverage: &crate::FontCoverage,
     ) -> DrawResult<Texture> {
-        self.create_coverage_texture(coverage.width(), coverage.height(), coverage.pixels(), 0, 0)
+        self.create_coverage_texture(
+            coverage.width(),
+            coverage.height(),
+            coverage.pixels(),
+            SlotIdentity::FixedFont,
+            0,
+        )
     }
 
     /// Upload a dynamic atlas page. The slot records the font
@@ -599,8 +634,10 @@ impl<const N: usize> super::Gpu<'_, N> {
             font.atlas_width(),
             font.atlas_height(),
             font.atlas_pixels(),
+            SlotIdentity::Font {
+                font_id: font.font_id(),
+            },
             font.atlas_revision(),
-            font.font_id(),
         )
     }
 
@@ -610,8 +647,8 @@ impl<const N: usize> super::Gpu<'_, N> {
         width: u32,
         height: u32,
         pixels: &[u8],
+        identity: SlotIdentity,
         revision: u64,
-        font_id: u64,
     ) -> DrawResult<Texture> {
         #[cfg(test)]
         if let Some(error) = self.fail_next.take() {
@@ -650,9 +687,8 @@ impl<const N: usize> super::Gpu<'_, N> {
             SlotSpec {
                 width,
                 height,
-                image_id: 0,
+                identity,
                 revision,
-                font_id,
                 format,
                 components,
             },
@@ -678,16 +714,21 @@ impl<const N: usize> super::Gpu<'_, N> {
         }
         let (image_handle, revision) = {
             let slot = self.textures.slot(texture)?;
-            if slot.image_id != 0 {
-                return Err(Error::InvalidTexture);
+            match slot.identity {
+                SlotIdentity::Image { .. } => return Err(Error::InvalidTexture),
+                // A fixed font slot owns no dynamic font id, so it fails
+                // the font check the zero id used to fail.
+                SlotIdentity::FixedFont => return Err(Error::InvalidFont),
+                SlotIdentity::Font { font_id } => {
+                    if font_id != font.font_id() {
+                        return Err(Error::InvalidFont);
+                    }
+                    if slot.width != font.atlas_width() || slot.height != font.atlas_height() {
+                        return Err(Error::InvalidFont);
+                    }
+                    (slot.image, slot.revision)
+                }
             }
-            if slot.font_id != font.font_id() {
-                return Err(Error::InvalidFont);
-            }
-            if slot.width != font.atlas_width() || slot.height != font.atlas_height() {
-                return Err(Error::InvalidFont);
-            }
-            (slot.image, slot.revision)
         };
         let rect = match font.atlas_upload_since(revision) {
             crate::vector_font::AtlasUpload::Unchanged => return Ok(()),
@@ -715,10 +756,12 @@ impl<const N: usize> super::Gpu<'_, N> {
                 source_width: font.atlas_width(),
                 bytes_per_texel,
                 rect,
-                fresh: false,
+                kind: UploadKind::Update,
             },
         )?;
-        self.textures.slots[texture.slot as usize].revision = font.atlas_revision();
+        if let SlotState::Live(slot) = &mut self.textures.slots[texture.slot as usize].state {
+            slot.revision = font.atlas_revision();
+        }
         Ok(())
     }
 
@@ -729,10 +772,10 @@ impl<const N: usize> super::Gpu<'_, N> {
         }
         let (image_handle, revision) = {
             let slot = self.textures.slot(texture)?;
-            if slot.image_id != image.id {
-                return Err(Error::InvalidImage);
+            match slot.identity {
+                SlotIdentity::Image { id } if id == image.id => (slot.image, slot.revision),
+                _ => return Err(Error::InvalidImage),
             }
-            (slot.image, slot.revision)
         };
         // The opening barrier orders the copy after fragment reads from
         // earlier submissions on this queue. Its fence protects staging.
@@ -749,10 +792,12 @@ impl<const N: usize> super::Gpu<'_, N> {
                 source_width: image.width(),
                 bytes_per_texel: 4,
                 rect,
-                fresh: false,
+                kind: UploadKind::Update,
             },
         )?;
-        self.textures.slots[texture.slot as usize].revision = image.revision;
+        if let SlotState::Live(slot) = &mut self.textures.slots[texture.slot as usize].state {
+            slot.revision = image.revision;
+        }
         Ok(())
     }
 
@@ -771,7 +816,7 @@ impl<const N: usize> super::Gpu<'_, N> {
         check(unsafe { vk::device_wait_idle(self.ctx.device) })?;
         let index = texture.slot as usize;
         let generation = self.textures.slots[index].generation;
-        let dead = VkSlot::dead(self.ctx.device, generation);
+        let dead = VkSlot::dead(generation);
         let old = std::mem::replace(&mut self.textures.slots[index], dead);
         drop(old);
         Ok(())

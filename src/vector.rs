@@ -401,14 +401,12 @@ struct Stroke<'a> {
     core_scale: f64,
     caps: usize,
     dot_segments: usize,
-    first: Option<Pt>,
     pending: Option<Pt>,
     pending_in: Option<Pt>,
     prev_cross: Option<Cross>,
     // Colour and scales are fixed for one stroke, so this cache matches
     // prev_cross until the next joint replaces both.
     prev_cross_v: Option<[Vertex; 4]>,
-    count: usize,
 }
 
 impl<'a> Stroke<'a> {
@@ -429,12 +427,10 @@ impl<'a> Stroke<'a> {
             core_scale: if width >= 1. { 1. } else { width },
             caps,
             dot_segments,
-            first: None,
             pending: None,
             pending_in: None,
             prev_cross: None,
             prev_cross_v: None,
-            count: 0,
         }
     }
 
@@ -539,9 +535,7 @@ impl<'a> Stroke<'a> {
 
     fn feed(&mut self, point: Pt) -> DrawResult {
         let Some(pending) = self.pending else {
-            self.first = Some(point);
             self.pending = Some(point);
-            self.count = 1;
             return Ok(());
         };
         if point == pending {
@@ -550,7 +544,8 @@ impl<'a> Stroke<'a> {
         let Some(dir_out) = point.sub(pending).unit() else {
             return Ok(());
         };
-        if self.count == 1 {
+        // No incoming direction yet means pending is the only point fed.
+        if self.pending_in.is_none() {
             self.emit_cap(pending, dir_out, true)?;
             let cross = self.joint(pending, None, Some(dir_out));
             self.prev_cross = Some(cross);
@@ -564,20 +559,21 @@ impl<'a> Stroke<'a> {
         }
         self.pending = Some(point);
         self.pending_in = Some(dir_out);
-        self.count += 1;
         Ok(())
     }
 
     fn finish(&mut self) -> DrawResult {
-        if self.count == 1 {
-            let centre = self.first.expect("one accepted point");
-            return emit_filled_circle(
-                self.batch,
-                centre,
-                self.half,
-                self.color,
-                self.dot_segments,
-            );
+        if self.pending_in.is_none() {
+            if let Some(centre) = self.pending {
+                return emit_filled_circle(
+                    self.batch,
+                    centre,
+                    self.half,
+                    self.color,
+                    self.dot_segments,
+                );
+            }
+            return Ok(());
         }
         if let (Some(last), Some(dir_in)) = (self.pending, self.pending_in) {
             let cross = self.joint(last, Some(dir_in), None);

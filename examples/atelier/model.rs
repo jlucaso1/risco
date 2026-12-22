@@ -312,6 +312,50 @@ impl Node {
         }
     }
 
+    /// Bounds covering everything the painter can emit for this node.
+    /// Text glyphs overflow a shrunken box, so the grid indexes the
+    /// rendered extent: the embedded font advances at most six units
+    /// per glyph and nine per line at the node text size.
+    pub fn bounds(&self) -> (Vec2, Vec2) {
+        let (lo, hi) = self.xform.aabb();
+        let Kind::Text { content, size, .. } = &self.kind else {
+            return (lo, hi);
+        };
+        let mut widest = 0usize;
+        let mut lines = 1usize;
+        let mut current = 0usize;
+        for ch in content.chars() {
+            if ch == '\n' {
+                widest = widest.max(current);
+                current = 0;
+                lines += 1;
+            } else {
+                current += 1;
+            }
+        }
+        widest = widest.max(current);
+        let extent = Vec2::new(
+            (widest as f32 * 6. * size).max(self.xform.size.x),
+            (lines as f32 * 9. * size).max(self.xform.size.y),
+        );
+        let corners = [
+            Vec2::new(0., 0.),
+            Vec2::new(extent.x, 0.),
+            extent,
+            Vec2::new(0., extent.y),
+        ]
+        .map(|local| self.xform.to_world(local));
+        let mut lo = lo;
+        let mut hi = hi;
+        for corner in corners {
+            lo.x = lo.x.min(corner.x);
+            lo.y = lo.y.min(corner.y);
+            hi.x = hi.x.max(corner.x);
+            hi.y = hi.y.max(corner.y);
+        }
+        (lo, hi)
+    }
+
     /// Boundary points in local coordinates written into `out`, which
     /// keeps its allocation. `segments` only scales the ellipse fan.
     /// Path flattening lives in the renderer.
@@ -694,22 +738,7 @@ impl SpatialGrid {
             if !node.visible || matches!(node.kind, Kind::Group) {
                 continue;
             }
-            let (mut lo, mut hi) = node.xform.aabb();
-            if let Kind::Text { content, size, .. } = &node.kind {
-                // Glyphs can overflow the node box. Index a
-                // conservative rendered bound so culling and hit
-                // tests keep text whose box left the view; exact
-                // metrics live in the font, over-inclusion is safe.
-                let chars = content
-                    .split('\n')
-                    .map(|line| line.chars().count())
-                    .max()
-                    .unwrap_or(0) as f32;
-                let lines = content.split('\n').count() as f32;
-                let grow = Vec2::new(chars * 6. * size, lines * 8. * size);
-                lo = lo - grow;
-                hi = hi + grow;
-            }
+            let (lo, hi) = node.bounds();
             let (x0, y0) = cell_of(lo);
             let (x1, y1) = cell_of(hi);
             for cy in y0..=y1 {
@@ -1321,5 +1350,29 @@ mod tests {
         // tolerance of the edge but outside the filled interior.
         assert!(node.contains(Vec2::new(45., 52.), 6.));
         assert!(!node.contains(Vec2::new(20., 80.), 6.));
+    }
+
+    #[test]
+    fn text_bounds_cover_glyphs_past_a_shrunken_box() {
+        let mut doc = Document::empty("t");
+        let id = doc.mint().unwrap();
+        doc.add_top(Node::new(
+            id,
+            "label",
+            Kind::Text {
+                content: "abcdefghij".to_string(),
+                size: 2.,
+                align: Align::Left,
+            },
+            Xform::new(Vec2::new(64., 0.), Vec2::new(1., 10.)),
+        ));
+        let (lo, hi) = doc.get(id).unwrap().bounds();
+        assert_eq!(lo.x, 64.);
+        assert!(hi.x >= 64. + 10. * 6. * 2., "hi.x {}", hi.x);
+        let mut grid = SpatialGrid::default();
+        grid.ensure(&doc);
+        let mut found = Vec::new();
+        grid.query_rect(Vec2::new(180., 0.), Vec2::new(190., 10.), &mut found);
+        assert_eq!(found, vec![0]);
     }
 }

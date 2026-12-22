@@ -181,16 +181,24 @@ where
         if !editor.fitted {
             editor.fit_all(size);
         }
-        for &event in window.drain_input(&mut events) {
+        let drained = window.drain_input(&mut events);
+        let had_input = !drained.is_empty();
+        for &event in drained {
             editor.input(event, size);
         }
         if editor.quit {
             break;
         }
-        // A frame limit is a benchmark run: keep presenting until it
-        // is reached instead of blocking on input with a static scene.
-        if editor.visual_dirty(size) || options.frames.is_some() {
-            if editor.is_dragging() || options.frames.is_some() {
+        // A redraw with no queued input is native damage, a resize or
+        // a frame callback: the surface needs a present even when the
+        // visual key is unchanged. A frame limit is a benchmark run
+        // and also keeps presenting until it is reached.
+        let frame_limit_pending = options
+            .frames
+            .is_some_and(|limit| limit > 0 && presented < limit);
+        let dirty = editor.visual_dirty(size);
+        if dirty || !had_input || frame_limit_pending {
+            if dirty && editor.is_dragging() || frame_limit_pending {
                 // Paced by the compositor. The request precedes
                 // presentation so its callback completes on this
                 // surface commit. The next redraw drains the latest

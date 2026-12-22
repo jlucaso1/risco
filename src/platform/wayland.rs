@@ -531,6 +531,16 @@ fn after_done(presents: u64, stamp: u64) -> u32 {
     u32::try_from(presents.saturating_sub(stamp)).unwrap_or(u32::MAX)
 }
 
+/// Output binding decision, taken once after the first registry
+/// roundtrip. `Pending` records outputs without binding them.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum OutputMode {
+    #[default]
+    Pending,
+    Fallback,
+    NoFallback,
+}
+
 #[derive(Clone, Copy, Default)]
 struct OutputSlot {
     present: bool,
@@ -652,8 +662,7 @@ struct State {
     scale120: Cell<Scale120>,
     fractional_active: Cell<bool>,
     outputs: RefCell<Outputs>,
-    output_fallback: Cell<bool>,
-    output_decided: Cell<bool>,
+    output_mode: Cell<OutputMode>,
     ready: Cell<bool>,
     close: Cell<bool>,
     space: Cell<bool>,
@@ -757,13 +766,17 @@ impl State {
         self.set_scale120(scale120 as u64)
     }
 
+    fn output_fallback(&self) -> bool {
+        matches!(self.output_mode.get(), OutputMode::Fallback)
+    }
+
     /// Record one output global without binding it yet. Returns the
     /// slot index when the caller must bind it now, which is only the
     /// case after the fallback decision. Before the decision the
     /// caller binds recorded outputs, and after a negative decision
     /// outputs stay unbound for the life of the connection.
     fn note_output(&self, name: u32, version: u32) -> Option<usize> {
-        if self.output_decided.get() && !self.output_fallback.get() {
+        if matches!(self.output_mode.get(), OutputMode::NoFallback) {
             return None;
         }
         let (idx, bind_now) = {
@@ -783,7 +796,7 @@ impl State {
                 version,
                 scale: 1,
             };
-            (idx, self.output_fallback.get())
+            (idx, self.output_fallback())
         };
         bind_now.then_some(idx)
     }
@@ -820,14 +833,14 @@ impl State {
     /// Apply one legacy output scale factor. Returns the factor when
     /// the caller must send `wl_surface.set_buffer_scale`.
     fn apply_output_scale(&self, factor: i32) -> Option<i32> {
-        if factor <= 0 || !self.output_fallback.get() || self.fractional_active.get() {
+        if factor <= 0 || !self.output_fallback() || self.fractional_active.get() {
             return None;
         }
         self.set_scale120(factor as u64 * 120).then_some(factor)
     }
 
     fn output_crossing(&self, proxy: Ptr, entering: bool) -> Option<i32> {
-        if !self.output_fallback.get() {
+        if !self.output_fallback() {
             return None;
         }
         let effective = {
@@ -844,7 +857,7 @@ impl State {
     }
 
     fn output_scale_changed(&self, idx: usize, factor: i32) -> Option<i32> {
-        if !self.output_fallback.get() || factor <= 0 {
+        if !self.output_fallback() || factor <= 0 {
             return None;
         }
         let effective = {
@@ -1445,7 +1458,7 @@ unsafe extern "C" fn event(
         // wl_output.scale is opcode 3. Frame callbacks and input events
         // need no output lookup.
         if op == 3
-            && s.output_fallback.get()
+            && s.output_fallback()
             && let Some(idx) = s.output_index(object)
         {
             if let Some(factor) = s.output_scale_changed(idx, (*args).int) {
@@ -1925,9 +1938,14 @@ impl Connection {
             // to enter one of them.
             let fractional_ready =
                 !s.fractional_manager.get().is_null() && !s.viewporter.get().is_null();
-            s.output_decided.set(true);
-            if output_fallback_needed(s.compositor_version.get(), fractional_ready) {
-                s.output_fallback.set(true);
+            s.output_mode.set(
+                if output_fallback_needed(s.compositor_version.get(), fractional_ready) {
+                    OutputMode::Fallback
+                } else {
+                    OutputMode::NoFallback
+                },
+            );
+            if s.output_fallback() {
                 for idx in 0..MAX_OUTPUTS {
                     bind_pending_output(s, s.registry.get(), idx);
                 }
@@ -4571,7 +4589,7 @@ mod tests {
     }
 
     fn bound_output(s: &State, name: u32, scale: i32, offset: usize) -> (usize, Ptr) {
-        s.output_fallback.set(true);
+        s.output_mode.set(OutputMode::Fallback);
         let idx = s.note_output(name, 4).expect("output slot recorded");
         let proxy = fake(s, offset);
         let mut outputs = s.outputs.borrow_mut();
@@ -4589,7 +4607,7 @@ mod tests {
         assert_eq!(s.pending_output(0), Some((7, 4)));
         assert_eq!(s.note_output(7, 4), None);
         // After a negative decision later outputs are never recorded.
-        s.output_decided.set(true);
+        s.output_mode.set(OutputMode::NoFallback);
         assert_eq!(s.note_output(8, 4), None);
         assert_eq!(
             s.outputs
@@ -4603,8 +4621,7 @@ mod tests {
         // With the fallback active a late output binds at once, and a
         // duplicate announcement of the same name does not rebind.
         let active = State::default();
-        active.output_fallback.set(true);
-        active.output_decided.set(true);
+        active.output_mode.set(OutputMode::Fallback);
         assert_eq!(active.note_output(9, 4), Some(0));
         assert_eq!(active.note_output(9, 4), None);
         // The table is bounded. A ninth output has nowhere to go.
@@ -4661,10 +4678,10 @@ mod tests {
     fn output_fallback_stays_off_without_the_decision_or_with_fractional() {
         let s = scaled_state();
         let (_ia, pa) = bound_output(&s, 31, 2, 8);
-        s.output_fallback.set(false);
+        s.output_mode.set(OutputMode::Pending);
         assert_eq!(s.output_crossing(pa, true), None);
         assert_eq!(s.scale120.get().0, 120);
-        s.output_fallback.set(true);
+        s.output_mode.set(OutputMode::Fallback);
         s.fractional_active.set(true);
         assert_eq!(s.output_crossing(pa, true), None);
         assert_eq!(s.scale120.get().0, 120);
