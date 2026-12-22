@@ -397,7 +397,42 @@ impl Node {
                 }));
             }
             Kind::Line => out.extend([Vec2::new(0., h * 0.5), Vec2::new(w, h * 0.5)]),
-            Kind::Path { anchors, .. } => out.extend(anchors.iter().map(|anchor| anchor.pos)),
+            Kind::Path { anchors, closed } => {
+                // Flatten the rendered cubic segments, not the anchor
+                // chords, so hit testing follows the visible curve.
+                if anchors.len() < 2 {
+                    out.extend(anchors.iter().map(|anchor| anchor.pos));
+                } else {
+                    let count = if *closed {
+                        anchors.len()
+                    } else {
+                        anchors.len() - 1
+                    };
+                    for i in 0..count {
+                        let a = &anchors[i];
+                        let b = &anchors[(i + 1) % anchors.len()];
+                        let c1 = a.out_handle.unwrap_or(a.pos);
+                        let c2 = b.in_handle.unwrap_or(b.pos);
+                        for step in 0..12 {
+                            let t = step as f32 / 12.;
+                            let u = 1. - t;
+                            out.push(Vec2::new(
+                                u * u * u * a.pos.x
+                                    + 3. * u * u * t * c1.x
+                                    + 3. * u * t * t * c2.x
+                                    + t * t * t * b.pos.x,
+                                u * u * u * a.pos.y
+                                    + 3. * u * u * t * c1.y
+                                    + 3. * u * t * t * c2.y
+                                    + t * t * t * b.pos.y,
+                            ));
+                        }
+                    }
+                    if !closed {
+                        out.push(anchors[anchors.len() - 1].pos);
+                    }
+                }
+            }
             Kind::Rect | Kind::Text { .. } | Kind::Image | Kind::Frame | Kind::Group => {
                 out.extend([
                     Vec2::new(0., 0.),
