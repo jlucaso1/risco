@@ -1326,6 +1326,7 @@ impl Editor {
     }
 
     pub fn cut_selection(&mut self) {
+        self.end_drag_for_structural_edit();
         self.copy_selection();
         self.delete_selection();
     }
@@ -1881,8 +1882,14 @@ impl Editor {
         let Kind::Text { content, .. } = &mut node.kind else {
             return;
         };
+        let before = (content.len(), content.matches('\n').count());
         let cursor = &mut edit.cursor;
         f(content, cursor);
+        if (content.len(), content.matches('\n').count()) == before {
+            // Deleting at a boundary changed nothing; do not resize
+            // or invalidate the document.
+            return;
+        }
         self.doc.touch();
         self.update_text_size(id);
     }
@@ -2698,7 +2705,8 @@ impl Editor {
                             pointer = snap_point_to_grid(pointer, 16., 6. / self.camera.zoom);
                         }
                         let next = Self::resized(*start, *handle, pointer, *start_world);
-                        let (id, start, subtree) = (*id, *start, subtree.clone());
+                        let (id, start) = (*id, *start);
+                        let subtree = std::mem::take(subtree);
                         if let Some(node) = self.doc.get_mut(id)
                             && node.xform != next
                         {
@@ -2733,9 +2741,14 @@ impl Editor {
                                         .rotate(-start.rotation);
                                     let scaled = Vec2::new(offset.x * ratio.x, offset.y * ratio.y);
                                     let center = next.center() + scaled.rotate(start.rotation);
+                                    let relative = saved.xform.rotation - start.rotation;
+                                    let local_size = saved.xform.size.rotate(relative);
+                                    let scaled_size =
+                                        Vec2::new(local_size.x * ratio.x, local_size.y * ratio.y)
+                                            .rotate(-relative);
                                     node.xform.size = Vec2::new(
-                                        (saved.xform.size.x * ratio.x).max(MIN_SIZE),
-                                        (saved.xform.size.y * ratio.y).max(MIN_SIZE),
+                                        scaled_size.x.abs().max(MIN_SIZE),
+                                        scaled_size.y.abs().max(MIN_SIZE),
                                     );
                                     node.xform.origin = center - node.xform.size * 0.5;
                                     node.xform.rotation = saved.xform.rotation;
@@ -2765,6 +2778,9 @@ impl Editor {
                                 }
                             }
                         }
+                        if let Drag::Resize { subtree: slot, .. } = &mut self.drag {
+                            *slot = subtree;
+                        }
                     }
                     Drag::Rotate {
                         id,
@@ -2782,7 +2798,8 @@ impl Editor {
                             let step = std::f32::consts::PI / 12.;
                             rotation = (rotation / step).round() * step;
                         }
-                        let (id, start, subtree) = (*id, *start, subtree.clone());
+                        let (id, start) = (*id, *start);
+                        let subtree = std::mem::take(subtree);
                         if let Some(node) = self.doc.get_mut(id)
                             && node.xform.rotation != rotation
                         {
@@ -2790,7 +2807,9 @@ impl Editor {
                             self.doc.touch();
                         }
                         let delta = rotation - start.rotation;
-                        if delta != 0. {
+                        {
+                            // Rebuild even at delta zero so returning
+                            // to the start angle restores descendants.
                             for saved in &subtree {
                                 if let Some(node) = self.doc.nodes.get_mut(saved.index) {
                                     let turned = start.center()
@@ -2800,6 +2819,9 @@ impl Editor {
                                     node.xform.rotation = saved.xform.rotation + delta;
                                 }
                             }
+                        }
+                        if let Drag::Rotate { subtree: slot, .. } = &mut self.drag {
+                            *slot = subtree;
                         }
                     }
                     Drag::Create { cur_world, .. } => *cur_world = world,

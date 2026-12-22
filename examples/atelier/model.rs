@@ -306,6 +306,31 @@ impl Node {
                 point_in_polygon(local, &self.outline_points(0))
             }
             Kind::Group => false,
+            Kind::Text { content, size, .. } => {
+                // Glyphs overflow a shrunken box; hit the rendered
+                // extent, matching bounds().
+                let mut widest = 0usize;
+                let mut lines = 1usize;
+                let mut current = 0usize;
+                for ch in content.chars() {
+                    if ch == '\n' {
+                        widest = widest.max(current);
+                        current = 0;
+                        lines += 1;
+                    } else {
+                        current += 1;
+                    }
+                }
+                widest = widest.max(current);
+                let extent = Vec2::new(
+                    (widest as f32 * 6. * size).max(self.xform.size.x),
+                    (lines as f32 * 9. * size).max(self.xform.size.y),
+                );
+                local.x >= -hit_tol
+                    && local.y >= -hit_tol
+                    && local.x <= extent.x + hit_tol
+                    && local.y <= extent.y + hit_tol
+            }
             _ => {
                 local.x >= 0.
                     && local.y >= 0.
@@ -321,6 +346,11 @@ impl Node {
     /// per glyph and nine per line at the node text size.
     pub fn bounds(&self) -> (Vec2, Vec2) {
         let (lo, hi) = self.xform.aabb();
+        // Painted strokes extend past the geometry box; the grid and
+        // culling must index that extent or thick strokes vanish at
+        // cell and viewport edges.
+        let pad = self.stroke.map_or(0., |stroke| stroke.width * 0.5);
+        let (lo, hi) = (lo - Vec2::new(pad, pad), hi + Vec2::new(pad, pad));
         let Kind::Text { content, size, .. } = &self.kind else {
             return (lo, hi);
         };
