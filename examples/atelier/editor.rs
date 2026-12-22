@@ -423,13 +423,18 @@ fn scale_descendant_anchors(
     anchors: &mut [Anchor],
     old_size: Vec2,
     new_size: Vec2,
-    relative_rotation: f32,
+    old_relative: f32,
+    new_relative: f32,
     ratio: Vec2,
 ) {
+    // Into the container frame with the old rotation, scale,
+    // then back into the child's frame with its new rotation:
+    // scaled_child may have turned the child, and converting
+    // back with the old angle would rotate the curve twice.
     let map = |point: Vec2| {
-        let offset = (point - old_size * 0.5).rotate(relative_rotation);
+        let offset = (point - old_size * 0.5).rotate(old_relative);
         let scaled = Vec2::new(offset.x * ratio.x, offset.y * ratio.y);
-        new_size * 0.5 + scaled.rotate(-relative_rotation)
+        new_size * 0.5 + scaled.rotate(-new_relative)
     };
     for anchor in anchors.iter_mut() {
         anchor.pos = map(anchor.pos);
@@ -2703,6 +2708,7 @@ impl Editor {
                             old_child_size,
                             node.xform.size,
                             relative,
+                            new_relative,
                             ratio,
                         );
                     }
@@ -3132,6 +3138,7 @@ impl Editor {
                                             saved.xform.size,
                                             node.xform.size,
                                             relative,
+                                            new_relative,
                                             ratio,
                                         );
                                     }
@@ -5425,5 +5432,49 @@ mod tests {
         editor.input(motion(far), SIZE);
         editor.input(button(PointerButton::LEFT, false), SIZE);
         assert_eq!(editor.selection, [id]);
+    }
+
+    #[test]
+    fn container_resize_maps_anchors_into_the_new_rotation_frame() {
+        let mut doc = Document::empty("t");
+        let frame_id = doc.mint().unwrap();
+        doc.add_top(Node::new(
+            frame_id,
+            "frame",
+            Kind::Frame,
+            Xform::new(Vec2::new(0., 0.), Vec2::new(200., 200.)),
+        ));
+        let path_id = doc.mint().unwrap();
+        let mut path = Node::new(
+            path_id,
+            "curve",
+            Kind::Path {
+                anchors: vec![
+                    Anchor::plain(Vec2::new(0., 50.)),
+                    Anchor::plain(Vec2::new(100., 50.)),
+                ],
+                closed: false,
+            },
+            Xform::new(Vec2::new(50., 50.), Vec2::new(100., 100.)),
+        );
+        path.xform.rotation = std::f32::consts::FRAC_PI_4;
+        doc.add_child(frame_id, path).unwrap();
+        let mut editor = Editor::new(doc);
+        editor.selection = vec![frame_id];
+        editor.start_field(FieldId::W);
+        editor.edit_buffer = "600".to_string();
+        assert!(editor.commit_field());
+        let node = editor.doc.get(path_id).unwrap();
+        let Kind::Path { anchors, .. } = &node.kind else {
+            unreachable!()
+        };
+        // Anchor (100,50) sat at center-relative (50,0); rotated
+        // 45deg and scaled 3x in container x it must land at
+        // (106.07, 35.36) from the child center in world space.
+        let offset = (anchors[1].pos - node.xform.size * 0.5).rotate(node.xform.rotation);
+        assert!(
+            (offset.x - 106.07).abs() < 0.5 && (offset.y - 35.36).abs() < 0.5,
+            "{offset:?}"
+        );
     }
 }
