@@ -308,6 +308,7 @@ struct Presented {
     focus: i64,
     edit_buffer: String,
     field_error: bool,
+    field_select_all: bool,
     layer_scroll: usize,
     slider: bool,
     status: String,
@@ -333,6 +334,10 @@ pub struct Editor {
     pub font: BitmapFont<'static>,
     pub focus: Focus,
     pub edit_buffer: String,
+    /// True right after a field gains focus: its whole value is
+    /// selected, so the first typed scalar replaces it instead
+    /// of appending to the old number.
+    pub field_select_all: bool,
     pub field_error: bool,
     pub layer_scroll: usize,
     last_layer_selection: Vec<NodeId>,
@@ -437,6 +442,7 @@ impl Editor {
             font,
             focus: Focus::Canvas,
             edit_buffer: String::with_capacity(48),
+            field_select_all: false,
             field_error: false,
             layer_scroll: 0,
             last_layer_selection: Vec::new(),
@@ -598,6 +604,7 @@ impl Editor {
             || presented.focus != self.focus_index()
             || presented.edit_buffer != self.edit_buffer
             || presented.field_error != self.field_error
+            || presented.field_select_all != self.field_select_all
             || presented.layer_scroll != self.layer_scroll
             || presented.slider != self.slider.is_some()
             || presented.status != self.status
@@ -641,6 +648,7 @@ impl Editor {
             focus: 0,
             edit_buffer: String::new(),
             field_error: false,
+            field_select_all: false,
             layer_scroll: 0,
             slider: false,
             status: String::new(),
@@ -665,6 +673,7 @@ impl Editor {
         presented.focus = focus;
         presented.edit_buffer.clone_from(&self.edit_buffer);
         presented.field_error = self.field_error;
+        presented.field_select_all = self.field_select_all;
         presented.layer_scroll = self.layer_scroll;
         presented.slider = self.slider.is_some();
         presented.snap = self.snap_enabled;
@@ -2416,6 +2425,7 @@ impl Editor {
         }
         self.edit_buffer = self.current_field_text(field);
         self.focus = Focus::Field(field);
+        self.field_select_all = true;
         self.field_error = false;
     }
 
@@ -2423,6 +2433,7 @@ impl Editor {
         let Focus::Field(field) = self.focus else {
             return true;
         };
+        self.field_select_all = false;
         let text = if field == FieldId::TextContent {
             self.edit_buffer.clone()
         } else {
@@ -2650,6 +2661,7 @@ impl Editor {
             Key::ESCAPE => {
                 self.focus = Focus::Canvas;
                 self.field_error = false;
+                self.field_select_all = false;
                 self.edit_buffer.clear();
             }
             Key::TAB => {
@@ -2662,11 +2674,17 @@ impl Editor {
                 }
             }
             Key::BACKSPACE => {
-                self.edit_buffer.pop();
+                if self.field_select_all {
+                    self.edit_buffer.clear();
+                    self.field_select_all = false;
+                } else {
+                    self.edit_buffer.pop();
+                }
                 self.field_error = false;
             }
             Key::DELETE => {
                 self.edit_buffer.clear();
+                self.field_select_all = false;
                 self.field_error = false;
             }
             _ => {}
@@ -3446,6 +3464,10 @@ impl Editor {
             InputEvent::Text(ch) => {
                 if matches!(self.focus, Focus::Field(_)) {
                     if ch != '\n' && ch != '\r' {
+                        if self.field_select_all {
+                            self.edit_buffer.clear();
+                            self.field_select_all = false;
+                        }
                         self.edit_buffer.push(ch);
                         self.field_error = false;
                     }

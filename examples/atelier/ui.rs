@@ -103,6 +103,7 @@ fn draw_field(
     rect: Rect,
     value: &str,
     focused: bool,
+    selected: bool,
     error: bool,
     enabled: bool,
 ) -> DrawResult {
@@ -120,6 +121,19 @@ fn draw_field(
         PANEL_EDGE
     };
     border(batch, rect, edge)?;
+    if selected && !value.is_empty() {
+        // Select-all on focus: highlight the value the first
+        // typed scalar will replace.
+        batch.canvas().rect(
+            Rect::new(
+                rect.origin.x + 3.,
+                rect.origin.y + 4.,
+                (rect.size.width - 6.).max(0.),
+                (rect.size.height - 8.).max(0.),
+            ),
+            [13, 153, 255, 90],
+        )?;
+    }
     let (shown, color) = if value.is_empty() && !focused {
         ("-", TEXT_DIM)
     } else if enabled {
@@ -258,6 +272,7 @@ impl Painter {
             doc_rect,
             &doc_value,
             doc_focused,
+            doc_focused && editor.field_select_all,
             false,
             true,
         )?;
@@ -550,6 +565,7 @@ impl Painter {
                 rect,
                 &editor.edit_buffer,
                 true,
+                editor.field_select_all,
                 editor.field_error,
                 enabled,
             )?;
@@ -557,7 +573,16 @@ impl Painter {
         }
         self.field_value(editor, field);
         let value = std::mem::take(&mut self.text_buf);
-        draw_field(&mut self.ui, font, rect, &value, false, false, enabled)?;
+        draw_field(
+            &mut self.ui,
+            font,
+            rect,
+            &value,
+            false,
+            false,
+            false,
+            enabled,
+        )?;
         self.text_buf = value;
         Ok(())
     }

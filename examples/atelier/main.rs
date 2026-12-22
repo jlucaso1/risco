@@ -14,6 +14,37 @@ use risco::{
     BitmapFont, DrawResult, Error, Event, Glyph, INPUT_QUEUE_CAPACITY, Image, InputEvent, Texture,
     Window, with_window,
 };
+
+/// Buffer pixels per logical unit, sanitized: a non-finite or
+/// non-positive report means scale 1, never a collapsed layout.
+fn sane_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0. {
+        scale
+    } else {
+        1.
+    }
+}
+
+/// Convert one platform event from buffer pixels to the logical
+/// units the editor lays out and hit-tests in. Pointer positions
+/// and scroll deltas arrive in buffer pixels; dividing by the
+/// same scale the renderer multiplies vertices by keeps the
+/// pointer over the pixel it visually covers at any DPI.
+fn logical_event(event: InputEvent, scale: f32) -> InputEvent {
+    match event {
+        InputEvent::PointerEnter { position } => InputEvent::PointerEnter {
+            position: [position[0] / scale, position[1] / scale],
+        },
+        InputEvent::PointerMotion { position } => InputEvent::PointerMotion {
+            position: [position[0] / scale, position[1] / scale],
+        },
+        InputEvent::PointerAxis { axis, value } => InputEvent::PointerAxis {
+            axis,
+            value: value / scale,
+        },
+        other => other,
+    }
+}
 #[cfg(all(feature = "soft", feature = "soft-present"))]
 use risco::{Offscreen, SoftState, SurfaceMut, with_cpu_window};
 
@@ -198,6 +229,7 @@ where
         &mut Painter,
         &mut Editor,
         [f32; 2],
+        f32,
         BitmapFont<'static>,
     ) -> DrawResult<()>,
 {
@@ -205,13 +237,18 @@ where
     let mut events = [InputEvent::Reset; INPUT_QUEUE_CAPACITY];
     let mut presented = 0u32;
     while let Event::Redraw { size, .. } = window.wait()? {
-        let size = size.map(|d| d as f32);
+        // The platform reports buffer pixels and delivers pointer
+        // input in buffer pixels. The editor works in logical
+        // units, so divide once here and let the renderer scale
+        // vertices back up; at scale 1 both are the same numbers.
+        let scale = sane_scale(window.buffer_scale());
+        let size = size.map(|d| d as f32 / scale);
         if !editor.fitted {
             editor.fit_all(size);
         }
         let drained = window.drain_input(&mut events);
         for &event in drained {
-            editor.input(event, size);
+            editor.input(logical_event(event, scale), size);
         }
         if editor.quit {
             break;
@@ -234,7 +271,7 @@ where
             // motion, and an unchanged frame blocks again.
             window.request_frame()?;
         }
-        present(window, &mut painter, &mut editor, size, font)?;
+        present(window, &mut painter, &mut editor, size, scale, font)?;
         editor.mark_presented(size);
         if frame_limit_pending {
             // Benchmark runs pan across the scene so culling and
@@ -272,7 +309,7 @@ fn run_vulkan(options: Options) -> DrawResult<()> {
         let mut texture: Option<Texture> = None;
         let result = play(
             window,
-            |_window, painter, editor, size, font| {
+            |_window, painter, editor, size, scale, font| {
                 let slot = match texture {
                     Some(slot) => slot,
                     None => {
@@ -281,7 +318,7 @@ fn run_vulkan(options: Options) -> DrawResult<()> {
                         slot
                     }
                 };
-                let frame = painter.render(editor, size, Some(slot), font)?;
+                let frame = painter.render(editor, size, scale, Some(slot), font)?;
                 renderer.present(&frame)
             },
             editor,
@@ -317,8 +354,13 @@ fn run_soft(options: Options) -> DrawResult<()> {
         let mut target_texture: Option<Texture> = None;
         play(
             window,
-            |window, painter, editor, size, font| {
-                let (width, height) = (size[0].max(1.) as u32, size[1].max(1.) as u32);
+            |window, painter, editor, size, scale, font| {
+                // The CPU surface is buffer pixels; the editor
+                // size is logical, so scale back up for the target.
+                let (width, height) = (
+                    (size[0] * scale).round().max(1.) as u32,
+                    (size[1] * scale).round().max(1.) as u32,
+                );
                 match window.begin_cpu_frame(width, height)? {
                     Some(mut cpu) => {
                         let slot = match state_texture {
@@ -329,7 +371,7 @@ fn run_soft(options: Options) -> DrawResult<()> {
                                 slot
                             }
                         };
-                        let frame = painter.render(editor, size, Some(slot), font)?;
+                        let frame = painter.render(editor, size, scale, Some(slot), font)?;
                         {
                             let stride = cpu.stride();
                             let mut surface = SurfaceMut::new_with_state(
@@ -371,7 +413,7 @@ fn run_soft(options: Options) -> DrawResult<()> {
                                 slot
                             }
                         };
-                        let frame = painter.render(editor, size, Some(slot), font)?;
+                        let frame = painter.render(editor, size, scale, Some(slot), font)?;
                         target.draw_composition(&frame)?;
                         window.present_premultiplied(target.pixels(), width, height)
                     }
@@ -474,5 +516,190 @@ mod tests {
             image.pixels().len(),
             (image.width() as usize) * (image.height() as usize) * 4
         );
+    }
+
+    #[test]
+    fn input_simulation_selects_drags_wheels_and_types_at_every_scale() {
+        use risco::{Key, PointerAxis, PointerButton};
+        // The platform delivers buffer pixels; the same physical
+        // gesture at scale 1, 1.5 and 2 must select, drag, pan
+        // and type identically in logical units.
+        for scale in [1., 1.5, 2.] {
+            let size = [1280., 800.];
+            let mut editor = Editor::new(demo_document());
+            editor.fit_all(size);
+            editor.snap_enabled = false;
+            let hero = editor
+                .doc
+                .nodes
+                .iter()
+                .find(|node| node.name == "Hero")
+                .unwrap();
+            let (hero_id, hero_origin) = (hero.id, hero.xform.origin);
+            let point = editor.to_screen(hero.xform.center());
+            let feed = |editor: &mut Editor, event: InputEvent| {
+                editor.input(logical_event(event, scale), size);
+            };
+            let buffer = |logical: [f32; 2]| [logical[0] * scale, logical[1] * scale];
+            feed(
+                &mut editor,
+                InputEvent::PointerEnter {
+                    position: buffer([point.x, point.y]),
+                },
+            );
+            feed(
+                &mut editor,
+                InputEvent::PointerButton {
+                    button: PointerButton::LEFT,
+                    pressed: true,
+                },
+            );
+            assert_eq!(
+                editor.selection,
+                [hero_id],
+                "press selects at scale {scale}"
+            );
+            feed(
+                &mut editor,
+                InputEvent::PointerMotion {
+                    position: buffer([point.x + 40., point.y + 10.]),
+                },
+            );
+            feed(
+                &mut editor,
+                InputEvent::PointerButton {
+                    button: PointerButton::LEFT,
+                    pressed: false,
+                },
+            );
+            let moved = editor.doc.get(hero_id).unwrap().xform.origin - hero_origin;
+            let zoom = editor.camera.zoom;
+            assert!(
+                (moved.x - 40. / zoom).abs() < 2. / zoom
+                    && (moved.y - 10. / zoom).abs() < 2. / zoom,
+                "drag moves by the logical delta at scale {scale}: {moved:?}"
+            );
+            // Wheel pans by logical pixels at every scale.
+            let before = editor.camera.origin;
+            feed(
+                &mut editor,
+                InputEvent::PointerAxis {
+                    axis: PointerAxis::VERTICAL,
+                    value: 30. * scale,
+                },
+            );
+            assert!(
+                (editor.camera.origin.y - before.y - 30. / zoom).abs() < 0.01,
+                "wheel pans logically at scale {scale}"
+            );
+            // Inspector field: click W, type a replacement
+            // (select-all on focus), Enter commits it.
+            let rect = layout::compute(size)
+                .inspector_field_rect(editor::FieldId::W)
+                .expect("W field visible at 1280x800");
+            let center = [
+                rect.origin.x + rect.size.width / 2.,
+                rect.origin.y + rect.size.height / 2.,
+            ];
+            feed(
+                &mut editor,
+                InputEvent::PointerMotion {
+                    position: buffer(center),
+                },
+            );
+            feed(
+                &mut editor,
+                InputEvent::PointerButton {
+                    button: PointerButton::LEFT,
+                    pressed: true,
+                },
+            );
+            feed(
+                &mut editor,
+                InputEvent::PointerButton {
+                    button: PointerButton::LEFT,
+                    pressed: false,
+                },
+            );
+            assert_eq!(
+                editor.focus,
+                editor::Focus::Field(editor::FieldId::W),
+                "field click focuses at scale {scale}"
+            );
+            for ch in "321".chars() {
+                feed(&mut editor, InputEvent::Text(ch));
+            }
+            assert_eq!(
+                editor.edit_buffer, "321",
+                "typing replaces at scale {scale}"
+            );
+            feed(
+                &mut editor,
+                InputEvent::Key {
+                    key: Key::ENTER,
+                    pressed: true,
+                },
+            );
+            assert_eq!(
+                editor.doc.get(hero_id).unwrap().xform.size.x,
+                321.,
+                "Enter commits the field at scale {scale}"
+            );
+            // Keyboard tool switch and text tool typing.
+            feed(
+                &mut editor,
+                InputEvent::Key {
+                    key: Key::T,
+                    pressed: true,
+                },
+            );
+            feed(
+                &mut editor,
+                InputEvent::Key {
+                    key: Key::T,
+                    pressed: false,
+                },
+            );
+            assert_eq!(editor.tool, editor::Tool::Text, "key T at scale {scale}");
+            feed(
+                &mut editor,
+                InputEvent::PointerMotion {
+                    position: buffer([700., 500.]),
+                },
+            );
+            feed(
+                &mut editor,
+                InputEvent::PointerButton {
+                    button: PointerButton::LEFT,
+                    pressed: true,
+                },
+            );
+            feed(
+                &mut editor,
+                InputEvent::PointerButton {
+                    button: PointerButton::LEFT,
+                    pressed: false,
+                },
+            );
+            feed(&mut editor, InputEvent::Text('O'));
+            feed(&mut editor, InputEvent::Text('i'));
+            feed(
+                &mut editor,
+                InputEvent::Key {
+                    key: Key::ESCAPE,
+                    pressed: true,
+                },
+            );
+            assert!(
+                editor.doc.nodes.iter().any(|node| matches!(
+                    &node.kind,
+                    Kind::Text { content, .. } if content == "Oi"
+                )),
+                "typed text lands at scale {scale}"
+            );
+        }
+        assert_eq!(sane_scale(0.), 1.);
+        assert_eq!(sane_scale(f32::NAN), 1.);
+        assert_eq!(sane_scale(1.5), 1.5);
     }
 }

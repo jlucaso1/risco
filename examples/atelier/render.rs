@@ -297,10 +297,16 @@ impl Painter {
         &self.image
     }
 
+    /// Render one frame. `size` is the logical window size the
+    /// editor laid out in; `scale` is buffer pixels per logical
+    /// unit, applied to every emitted vertex so chrome, canvas
+    /// and text keep their logical size on HiDPI displays instead
+    /// of shrinking by the scale factor.
     pub fn render(
         &mut self,
         editor: &mut Editor,
         size: [f32; 2],
+        scale: f32,
         texture: Option<Texture>,
         font: BitmapFont<'_>,
     ) -> DrawResult<Composition<'_, LAYERS>> {
@@ -395,6 +401,24 @@ impl Painter {
             triangles: vertices / 3,
         };
         self.indices = indices;
+        if scale != 1. {
+            for batch in &mut self.flat {
+                for vertex in batch.vertices_mut() {
+                    vertex.position[0] *= scale;
+                    vertex.position[1] *= scale;
+                }
+            }
+            for batch in &mut self.textured {
+                for vertex in batch.vertices_mut() {
+                    vertex.position[0] *= scale;
+                    vertex.position[1] *= scale;
+                }
+            }
+            for vertex in self.ui.vertices_mut() {
+                vertex.position[0] *= scale;
+                vertex.position[1] *= scale;
+            }
+        }
         Ok(Composition {
             clear: CLEAR,
             camera: Camera::default(),
@@ -1240,7 +1264,7 @@ mod tests {
         let mut painter = Painter::new(test_image());
         {
             let first = painter
-                .render(&mut editor, [900., 650.], None, font)
+                .render(&mut editor, [900., 650.], 1., None, font)
                 .unwrap();
             assert_eq!(first.layers.len(), LAYERS);
         }
@@ -1250,7 +1274,7 @@ mod tests {
         assert!(painter.stats.visible > 0);
         {
             let _again = painter
-                .render(&mut editor, [900., 650.], None, font)
+                .render(&mut editor, [900., 650.], 1., None, font)
                 .unwrap();
             let _ = &_again;
         }
@@ -1284,7 +1308,7 @@ mod tests {
         let mut painter = Painter::new(test_image());
         {
             let _frame = painter
-                .render(&mut editor, [800., 600.], None, font)
+                .render(&mut editor, [800., 600.], 1., None, font)
                 .unwrap();
         }
         let straight: Vec<_> = painter.flat[0].vertices().to_vec();
@@ -1293,7 +1317,7 @@ mod tests {
         editor.doc.touch();
         {
             let _frame = painter
-                .render(&mut editor, [800., 600.], None, font)
+                .render(&mut editor, [800., 600.], 1., None, font)
                 .unwrap();
         }
         let turned: Vec<_> = painter.flat[0].vertices().to_vec();
@@ -1344,7 +1368,7 @@ mod tests {
         let font = BitmapFont::new(&GLYPHS_FOR_TEST, Some('?')).unwrap();
         let mut painter = Painter::new(test_image());
         painter
-            .render(&mut editor, [800., 600.], None, font)
+            .render(&mut editor, [800., 600.], 1., None, font)
             .unwrap();
         assert_eq!(painter.stats.visible, 0);
         assert_eq!(painter.stats.culled, 1);
@@ -1380,7 +1404,7 @@ mod tests {
         let mut offscreen = risco::Offscreen::new(64, 64).unwrap();
         let texture = offscreen.create_texture(painter.image()).unwrap();
         painter
-            .render(&mut editor, [400., 300.], Some(texture), font)
+            .render(&mut editor, [400., 300.], 1., Some(texture), font)
             .unwrap();
         assert!(!painter.textured[0].vertices().is_empty());
         // The cover rect sits above the image in document order, so
@@ -1452,7 +1476,7 @@ mod tests {
         let mut offscreen = risco::Offscreen::new(64, 64).unwrap();
         let texture = offscreen.create_texture(painter.image()).unwrap();
         painter
-            .render(&mut editor, [400., 300.], Some(texture), font)
+            .render(&mut editor, [400., 300.], 1., Some(texture), font)
             .unwrap();
         let red = |batch: &Batch| {
             batch
@@ -1462,5 +1486,47 @@ mod tests {
         };
         assert!(red(&painter.flat[1]), "cover must sit in segment 1");
         assert!(!red(&painter.flat[5]));
+    }
+
+    #[test]
+    fn render_scales_vertices_by_buffer_scale() {
+        // Same logical layout at scale 1, 1.5 and 2: identical
+        // vertex counts, bounds multiplied by the scale, so the
+        // chrome keeps its logical size instead of shrinking.
+        let font = BitmapFont::new(&GLYPHS_FOR_TEST, Some('?')).unwrap();
+        let mut bounds = Vec::new();
+        for scale in [1., 1.5, 2.] {
+            let mut editor = Editor::new(demo_document());
+            editor.fit_all([900., 650.]);
+            let mut painter = Painter::new(test_image());
+            {
+                let _frame = painter
+                    .render(&mut editor, [900., 650.], scale, None, font)
+                    .unwrap();
+            }
+            let mut count = 0usize;
+            let mut max = [0f32; 2];
+            for batch in painter.flat.iter().chain([&painter.ui]) {
+                for vertex in batch.vertices() {
+                    count += 1;
+                    max[0] = max[0].max(vertex.position[0]);
+                    max[1] = max[1].max(vertex.position[1]);
+                }
+            }
+            bounds.push((count, max));
+        }
+        assert_eq!(bounds[0].0, bounds[1].0);
+        assert_eq!(bounds[0].0, bounds[2].0);
+        for (scale, (_, max)) in [1.5, 2.].iter().zip(&bounds[1..]) {
+            assert!(
+                (max[0] - bounds[0].1[0] * scale).abs() < 0.01
+                    && (max[1] - bounds[0].1[1] * scale).abs() < 0.01,
+                "bounds scale by {scale}: {max:?} vs {:?}",
+                bounds[0].1
+            );
+        }
+        // The logical window edge is covered at scale 2: chrome
+        // reaches the 1800px buffer edge, not the 900px mark.
+        assert!(bounds[2].1[0] > 1700., "scale 2 bounds {:?}", bounds[2].1);
     }
 }
