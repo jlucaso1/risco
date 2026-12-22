@@ -2516,25 +2516,10 @@ impl Editor {
     fn text_key(&mut self, key: Key) {
         let shift = self.shift_held();
         let ctrl = self.ctrl_held();
-        if ctrl {
-            match key {
-                Key::S => {
-                    self.commit_text_edit();
-                    self.save_document();
-                    return;
-                }
-                Key::O => {
-                    self.commit_text_edit();
-                    self.open_document();
-                    return;
-                }
-                Key::E => {
-                    self.commit_text_edit();
-                    self.export_svg();
-                    return;
-                }
-                _ => {}
-            }
+        if ctrl && matches!(key, Key::S | Key::O | Key::E) {
+            self.commit_text_edit();
+            self.file_action(key);
+            return;
         }
         if ctrl && key == Key::A {
             if let Some(edit) = &mut self.text_edit {
@@ -3130,11 +3115,7 @@ impl Editor {
             match key {
                 Key::S | Key::O | Key::E => {
                     if self.commit_field() {
-                        match key {
-                            Key::S => self.save_document(),
-                            Key::O => self.open_document(),
-                            _ => self.export_svg(),
-                        }
+                        self.file_action(key);
                     }
                     return;
                 }
@@ -3300,6 +3281,26 @@ impl Editor {
         self.doc.touch();
     }
 
+    fn zoom_center(&mut self, factor: f32, size: [f32; 2]) {
+        let canvas = layout::compute(size).canvas_size();
+        self.camera.zoom_at(
+            self.canvas_origin + canvas * 0.5,
+            self.canvas_origin,
+            canvas,
+            factor,
+        );
+    }
+
+    /// Ctrl+S/O/E file action shared by canvas, text and field keys.
+    /// Callers keep their own commit step before invoking this.
+    fn file_action(&mut self, key: Key) {
+        match key {
+            Key::S => self.save_document(),
+            Key::O => self.open_document(),
+            _ => self.export_svg(),
+        }
+    }
+
     fn top_button_action(&mut self, button: TopButton, size: [f32; 2]) {
         match button {
             TopButton::Undo => self.undo(),
@@ -3308,17 +3309,9 @@ impl Editor {
             TopButton::Save => self.save_document(),
             TopButton::Open => self.open_document(),
             TopButton::Export => self.export_svg(),
-            TopButton::ZoomIn | TopButton::ZoomOut | TopButton::ZoomPct => {
-                let canvas = layout::compute(size).canvas_size();
-                let origin = self.canvas_origin;
-                let center = origin + canvas * 0.5;
-                let factor = match button {
-                    TopButton::ZoomIn => 1.25,
-                    TopButton::ZoomOut => 0.8,
-                    _ => 1. / self.camera.zoom,
-                };
-                self.camera.zoom_at(center, origin, canvas, factor);
-            }
+            TopButton::ZoomIn => self.zoom_center(1.25, size),
+            TopButton::ZoomOut => self.zoom_center(0.8, size),
+            TopButton::ZoomPct => self.zoom_center(1. / self.camera.zoom, size),
             TopButton::Fit => self.fit_all(size),
         }
     }
@@ -4196,13 +4189,10 @@ impl Editor {
     }
 
     fn key_action(&mut self, key: Key, size: [f32; 2]) {
-        let layout_now = layout::compute(size);
         if self.ctrl_held() {
             match key {
                 Key::Q => self.quit = true,
-                Key::S => self.save_document(),
-                Key::O => self.open_document(),
-                Key::E => self.export_svg(),
+                Key::S | Key::O | Key::E => self.file_action(key),
                 Key::Z => {
                     if self.shift_held() {
                         self.redo();
@@ -4223,48 +4213,16 @@ impl Editor {
                         self.group_selection();
                     }
                 }
-                Key::EQUAL => {
-                    let canvas = layout_now.canvas_size();
-                    self.camera.zoom_at(
-                        self.canvas_origin + canvas * 0.5,
-                        self.canvas_origin,
-                        canvas,
-                        1.2,
-                    );
-                }
-                Key::MINUS => {
-                    let canvas = layout_now.canvas_size();
-                    self.camera.zoom_at(
-                        self.canvas_origin + canvas * 0.5,
-                        self.canvas_origin,
-                        canvas,
-                        1. / 1.2,
-                    );
-                }
-                Key::DIGIT_0 => {
-                    let canvas = layout_now.canvas_size();
-                    let factor = 1. / self.camera.zoom;
-                    self.camera.zoom_at(
-                        self.canvas_origin + canvas * 0.5,
-                        self.canvas_origin,
-                        canvas,
-                        factor,
-                    );
-                }
+                Key::EQUAL => self.zoom_center(1.2, size),
+                Key::MINUS => self.zoom_center(1. / 1.2, size),
+                Key::DIGIT_0 => self.zoom_center(1. / self.camera.zoom, size),
                 Key::DIGIT_1 if self.shift_held() => self.fit_all(size),
-                Key::RIGHT_BRACE => {
+                Key::RIGHT_BRACE | Key::LEFT_BRACE => {
                     self.end_drag_for_structural_edit();
                     if !self.selection.is_empty() {
                         self.push_undo_before();
                     }
-                    self.step_selection(true);
-                }
-                Key::LEFT_BRACE => {
-                    self.end_drag_for_structural_edit();
-                    if !self.selection.is_empty() {
-                        self.push_undo_before();
-                    }
-                    self.step_selection(false);
+                    self.step_selection(key == Key::RIGHT_BRACE);
                 }
                 _ => {}
             }
@@ -4335,24 +4293,8 @@ impl Editor {
                 let starts = self.move_starts();
                 self.apply_move_starts(&starts, delta);
             }
-            Key::EQUAL => {
-                let canvas = layout_now.canvas_size();
-                self.camera.zoom_at(
-                    self.canvas_origin + canvas * 0.5,
-                    self.canvas_origin,
-                    canvas,
-                    1.2,
-                );
-            }
-            Key::MINUS => {
-                let canvas = layout_now.canvas_size();
-                self.camera.zoom_at(
-                    self.canvas_origin + canvas * 0.5,
-                    self.canvas_origin,
-                    canvas,
-                    1. / 1.2,
-                );
-            }
+            Key::EQUAL => self.zoom_center(1.2, size),
+            Key::MINUS => self.zoom_center(1. / 1.2, size),
             _ => {}
         }
     }
