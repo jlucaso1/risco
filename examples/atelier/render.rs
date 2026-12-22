@@ -170,30 +170,41 @@ pub(crate) fn stroke_outline(
         // When the stroke is wider than the shape, the inward
         // offsets cross the middle and the strip quads stack
         // there, multiplying translucent alpha. A valid inward
-        // contour always shrinks the signed area; once its
-        // magnitude reaches the shape's own, it has collapsed.
-        // Fill the outward contour alone then, at single
-        // coverage. Which side is inward depends on the point
-        // winding, so compare both offset rings by area.
+        // contour always shrinks the signed area and keeps every
+        // edge pointing along its original edge; once either
+        // fails, it has collapsed (the area test alone misses
+        // widths just past the middle, where the crossed contour
+        // shrinks again with reversed edges). Fill the outward
+        // contour alone then, at single coverage. Which side is
+        // inward depends on the point winding, so compare both
+        // offset rings.
         let mut orig2 = 0f32;
         let mut plus2 = 0f32;
         let mut minus2 = 0f32;
+        let mut reversed_edge = false;
         for i in 0..points.len() {
             let j = (i + 1) % points.len();
             orig2 += points[i].x * points[j].y - points[j].x * points[i].y;
             let (oi, oj) = (offset_at(i), offset_at(j));
             let (a, b) = (points[i] + oi, points[j] + oj);
             plus2 += a.x * b.y - b.x * a.y;
-            let (a, b) = (points[i] - oi, points[j] - oj);
-            minus2 += a.x * b.y - b.x * a.y;
+            let (c, d) = (points[i] - oi, points[j] - oj);
+            minus2 += c.x * d.y - d.x * c.y;
+            let edge = points[j] - points[i];
+            let dot = |v: Vec2| v.x * edge.x + v.y * edge.y;
+            if edge.x * edge.x + edge.y * edge.y > 0. && (dot(b - a) <= 0. || dot(d - c) <= 0.) {
+                reversed_edge = true;
+            }
         }
         let inward2 = if plus2.abs() <= minus2.abs() {
             plus2
         } else {
             minus2
         };
-        let collapsed =
-            orig2 == 0. || inward2.signum() != orig2.signum() || inward2.abs() >= orig2.abs();
+        let collapsed = reversed_edge
+            || orig2 == 0.
+            || inward2.signum() != orig2.signum()
+            || inward2.abs() >= orig2.abs();
         if collapsed {
             let outward_plus = plus2.abs() >= minus2.abs();
             let outer: Vec<Vec2> = (0..points.len())
@@ -1406,6 +1417,55 @@ mod tests {
                 hi_s.y
             );
         }
+    }
+
+    #[test]
+    fn stroke_wider_than_half_the_shape_paints_once() {
+        let mut doc = Document::empty("t");
+        let id = doc.mint().unwrap();
+        let mut node = Node::new(
+            id,
+            "box",
+            Kind::Rect,
+            Xform::new(Vec2::new(100., 100.), Vec2::new(100., 100.)),
+        );
+        node.stroke = Some(Stroke {
+            color: [255, 255, 255, 128],
+            width: 120.,
+        });
+        doc.add_top(node);
+        let mut editor = Editor::new(doc);
+        let font = BitmapFont::new(&GLYPHS_FOR_TEST, Some('?')).unwrap();
+        let mut painter = Painter::new(test_image());
+        let _frame = painter
+            .render(&mut editor, [800., 600.], 1., None, font)
+            .unwrap();
+        let stroke: Color = [255, 255, 255, 128];
+        let point = editor.to_screen(Vec2::new(145., 151.));
+        let inside = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
+            let barycentric = |p: [f32; 2], u: [f32; 2], v: [f32; 2], w: [f32; 2]| {
+                let area = (v[1] - w[1]) * (u[0] - w[0]) + (w[0] - v[0]) * (u[1] - w[1]);
+                ((v[1] - w[1]) * (p[0] - w[0]) + (w[0] - v[0]) * (p[1] - w[1])) / area
+            };
+            let p = [point.x, point.y];
+            let alpha = barycentric(p, a, b, c);
+            let beta = barycentric(p, b, a, c);
+            let gamma = 1. - alpha - beta;
+            alpha >= -0.01 && beta >= -0.01 && gamma >= -0.01
+        };
+        let covered = painter.flat[0]
+            .vertices()
+            .chunks(3)
+            .filter(|triangle| triangle.iter().all(|vertex| vertex.color == stroke))
+            .filter(|triangle| {
+                inside(
+                    [triangle[0].position[0], triangle[0].position[1]],
+                    [triangle[1].position[0], triangle[1].position[1]],
+                    [triangle[2].position[0], triangle[2].position[1]],
+                )
+            })
+            .count();
+        assert_eq!(covered, 1);
     }
 
     #[test]
