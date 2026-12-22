@@ -1319,6 +1319,16 @@ impl Editor {
     }
 
     fn finish_marquee(&mut self, start: Vec2, cur: Vec2, additive: bool) {
+        // A press-release without a real drag is an empty click,
+        // not a marquee: bounding-box intersection would select
+        // shapes the precise hit test just missed (an ellipse's
+        // transparent corner) instead of clearing the selection.
+        if (cur - start).len() * self.camera.zoom < 3. {
+            if !additive {
+                self.selection.clear();
+            }
+            return;
+        }
         let lo = Vec2::new(start.x.min(cur.x), start.y.min(cur.y));
         let hi = Vec2::new(start.x.max(cur.x), start.y.max(cur.y));
         self.grid.ensure(&self.doc);
@@ -5390,5 +5400,30 @@ mod tests {
         let layout_now = layout::compute([1600., 1400.]);
         editor.ensure_layer_visible(layout_now);
         assert_eq!(editor.layer_scroll, 0);
+    }
+
+    #[test]
+    fn empty_click_in_an_ellipse_corner_clears_instead_of_selecting() {
+        let mut doc = Document::empty("t");
+        let id = doc.mint().unwrap();
+        doc.add_top(Node::new(
+            id,
+            "ellipse",
+            Kind::Ellipse,
+            Xform::new(Vec2::new(100., 100.), Vec2::new(100., 100.)),
+        ));
+        let mut editor = Editor::new(doc);
+        editor.fit_all(SIZE);
+        editor.selection = vec![id];
+        let corner = screen(&editor, Vec2::new(102., 102.));
+        click(&mut editor, corner);
+        assert!(editor.selection.is_empty(), "{:?}", editor.selection);
+        // A real marquee drag over the same corner still selects.
+        at(&mut editor, corner);
+        editor.input(button(PointerButton::LEFT, true), SIZE);
+        let far = screen(&editor, Vec2::new(160., 160.));
+        editor.input(motion(far), SIZE);
+        editor.input(button(PointerButton::LEFT, false), SIZE);
+        assert_eq!(editor.selection, [id]);
     }
 }

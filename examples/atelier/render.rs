@@ -726,7 +726,7 @@ impl Painter {
                 let radius_px = node.xform.size.x.max(node.xform.size.y) * 0.5 * zoom;
                 let segments = ((radius_px / 5.).ceil() as usize).clamp(12, 64);
                 match &node.kind {
-                    Kind::Rect => rounded_rect_into(
+                    Kind::Rect | Kind::Frame => rounded_rect_into(
                         node.xform.size.x,
                         node.xform.size.y,
                         node.corner_radius,

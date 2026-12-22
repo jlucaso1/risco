@@ -858,12 +858,9 @@ impl SpatialGrid {
         }
         // Keep cell storage: dragging touches the version on every
         // motion event, and dropping every cell vector would
-        // reallocate the whole index each time.
-        if self.cells.len() > 8192 {
-            // Retained empty cells are bounded; a document that once
-            // spanned the map does not pin it forever.
-            self.cells.clear();
-        }
+        // reallocate the whole index each time. Retained storage
+        // is bounded after the rebuild below by pruning empty
+        // cells, never by discarding active ones.
         for cell in self.cells.values_mut() {
             cell.clear();
         }
@@ -900,6 +897,20 @@ impl SpatialGrid {
                     self.cells.entry((cx, cy)).or_default().push(index);
                 }
             }
+        }
+        if self.cells.len() > 8192 {
+            // Bound retained storage without sacrificing reuse:
+            // keep every active cell plus a small spare pool, drop
+            // the rest of the empty cells a formerly larger
+            // document left behind.
+            let mut spare = 0usize;
+            self.cells.retain(|_, cell| {
+                if !cell.is_empty() {
+                    return true;
+                }
+                spare += 1;
+                spare <= 1024
+            });
         }
         self.built_version = doc.version;
     }
