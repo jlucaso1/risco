@@ -12,9 +12,9 @@ use super::ResizeEdge;
 #[cfg(feature = "input")]
 use super::input::{InputEvent, InputTracker, PointerAxis, PointerButton};
 use super::{
-    Decorations, Event, FramePacing, NOMINAL_FRAME_MS, NativeHandle, WindowCapabilities,
+    Decorations, Event, FramePacing, NOMINAL_FRAME_MS, NativeHandle, Pacing, WindowCapabilities,
     WindowOptions, WindowState, check_bound, check_bound_pair, check_title, frame_pacing,
-    options_bounds, pixel_dimension, remaining, wait_timeout_ms,
+    frame_request_due, options_bounds, pixel_dimension, remaining, wait_timeout_ms,
 };
 use crate::{DrawResult, Error};
 #[cfg(feature = "input")]
@@ -719,6 +719,7 @@ struct State {
     close: Cell<bool>,
     space: Cell<bool>,
     frame: Cell<FramePhase>,
+    pacing: Cell<Pacing>,
     frame_deadline: Cell<u64>,
     style: Cell<u32>,
     decorations: Cell<Decorations>,
@@ -1023,6 +1024,7 @@ impl Connection {
             .style
             .set(style_for(options.decorations, options.resizable));
         state.decorations.set(options.decorations);
+        state.pacing.set(options.pacing);
         state.resizable.set(options.resizable);
         let (min_size, max_size) = options_bounds(options);
         state.min_size.set(min_size);
@@ -1583,13 +1585,19 @@ impl Connection {
 
     // A minimized or zero-sized window never reports a redraw.
     // The dirty flag survives, so restoring the size redraws at once.
-    // A frame presented since the request completes it like the
-    // Wayland callback path: presentation backpressure already paced
-    // the present, so the continuous loop need not wait out the
-    // nominal deadline or a DwmFlush for a frame already on screen.
+    // Compositor pacing completes a request only in pace (the
+    // DwmFlush block in wait) or at the nominal deadline in the
+    // timed consultations, so presents track the refresh rate. A
+    // frame presented since the request completes it at once only
+    // under unlocked pacing, where presentation backpressure in
+    // that present already paced the loop.
     pending_method!(|s: &State| {
         let size = s.pixels.get();
-        if s.frame.get() == FramePhase::Presented && size[0] > 0 && size[1] > 0 {
+        if s.frame.get() == FramePhase::Presented
+            && s.pacing.get() == Pacing::Unlocked
+            && size[0] > 0
+            && size[1] > 0
+        {
             s.frame.set(FramePhase::Idle);
             false
         } else {
@@ -1608,6 +1616,10 @@ impl Connection {
         if self.state.frame.get() == FramePhase::Pending {
             self.state.frame.set(FramePhase::Presented);
         }
+    }
+
+    pub(super) fn pacing(&self) -> Pacing {
+        self.state.pacing.get()
     }
 
     /// Dispatch queued messages without blocking, at most `limit`
@@ -1693,7 +1705,11 @@ impl Connection {
     // run this after draining messages, in this order.
     fn complete_frame_and_wake(&self) -> DrawResult {
         if self.state.frame.get() != FramePhase::Idle
-            && tick_ms() >= self.state.frame_deadline.get()
+            && frame_request_due(
+                self.state.pacing.get() == Pacing::Unlocked,
+                tick_ms(),
+                self.state.frame_deadline.get(),
+            )
         {
             self.state.frame.set(FramePhase::Idle);
             self.state.dirty.set(true);
@@ -1718,6 +1734,15 @@ impl Connection {
     }
 
     fn pace(&self) -> DrawResult {
+        // Unlocked pacing completes the request at once instead of
+        // blocking in the compositor flush: the present that follows
+        // the request already applied presentation backpressure on
+        // the GPU route, and the soft route asked for render pace.
+        if self.state.pacing.get() == Pacing::Unlocked {
+            self.state.frame.set(FramePhase::Idle);
+            self.state.dirty.set(true);
+            return Ok(());
+        }
         // DwmFlush blocks until the compositor presents the next frame.
         // It is the Windows counterpart of a Wayland frame callback.
         // SAFETY: No arguments, documented to block until flush.

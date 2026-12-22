@@ -48,6 +48,7 @@ pub(super) struct Gpu<'a, const N: usize = 3> {
     #[cfg(feature = "textures")]
     textures: texture::TextureStore,
     ctx: Context,
+    unlocked: bool,
     window: &'a Connection,
     #[cfg(test)]
     fail_next: Option<Error>,
@@ -84,7 +85,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
         ctx.surface = create_surface(&ctx, window)?;
         for physical in ctx.devices()? {
             if ctx.connect(physical)? {
-                return Self::finish(window, ctx);
+                return Self::finish(window, ctx, window.pacing() == super::Pacing::Unlocked);
             }
         }
         Err(Error::NoDevice)
@@ -106,10 +107,10 @@ impl<'a, const N: usize> Gpu<'a, N> {
             vulkan.queue_family,
             vk::Queue(vulkan.queue),
         )?;
-        Self::finish(window, ctx)
+        Self::finish(window, ctx, false)
     }
 
-    fn finish(window: &'a Connection, ctx: Context) -> Result<Self> {
+    fn finish(window: &'a Connection, ctx: Context, unlocked: bool) -> Result<Self> {
         #[cfg(feature = "textures")]
         let textures = texture::TextureStore::new(&ctx)?;
         let mut pipes = Pipelines::default();
@@ -119,6 +120,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
             Default::default(),
             &mut pipes,
             &mut [],
+            unlocked,
             #[cfg(feature = "textures")]
             textures.set_layout(),
         )?;
@@ -128,6 +130,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
             #[cfg(feature = "textures")]
             textures,
             ctx,
+            unlocked,
             window,
             #[cfg(test)]
             fail_next: None,
@@ -177,6 +180,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
                     self.chain.swapchain,
                     &mut self.pipes,
                     &mut self.chain.frames,
+                    self.unlocked,
                     #[cfg(feature = "textures")]
                     self.textures.set_layout(),
                 )?;
@@ -276,6 +280,25 @@ pub(super) fn lender(window: &Connection) -> Result<Lender> {
     Err(Error::NoDevice)
 }
 
+/// Present mode for one window. Mailbox wins in both pacings: it
+/// shows the newest finished frame and never tears. Unlocked
+/// pacing, whose whole point is running ahead of refresh, falls
+/// back to immediate presentation when mailbox is not offered,
+/// because FIFO there would pace acquisition at refresh and
+/// defeat the choice. Immediate can tear. Compositor pacing never
+/// selects it, so a tearing mode is always an explicit opt-in.
+/// FIFO is guaranteed by the specification, so it stays the last
+/// resort even for a mode list that omits it.
+fn choose_present_mode(modes: &[u32], unlocked: bool) -> u32 {
+    if modes.contains(&vk::PRESENT_MODE_MAILBOX) {
+        vk::PRESENT_MODE_MAILBOX
+    } else if unlocked && modes.contains(&vk::PRESENT_MODE_IMMEDIATE) {
+        vk::PRESENT_MODE_IMMEDIATE
+    } else {
+        vk::PRESENT_MODE_FIFO
+    }
+}
+
 fn choose_format(formats: &[vk::SurfaceFormat], software: bool) -> Result<u32> {
     // A CPU rasterizer packs and blends every fragment itself, so the
     // smoother 10-bit gradient costs real time there. Hardware stores
@@ -348,6 +371,7 @@ fn config(
     ctx: &Context,
     size: [i32; 2],
     old_swapchain: vk::Swapchain,
+    unlocked: bool,
 ) -> Result<vk::SwapchainCreateInfo> {
     let physical = ctx.physical;
     let surface = ctx.surface;
@@ -385,11 +409,7 @@ fn config(
     if caps.supported_usage_flags & image_usage != image_usage {
         return Err(Error::UnsupportedFormat);
     }
-    let present_mode = if modes.contains(&vk::PRESENT_MODE_MAILBOX) {
-        vk::PRESENT_MODE_MAILBOX
-    } else {
-        vk::PRESENT_MODE_FIFO
-    };
+    let present_mode = choose_present_mode(&modes, unlocked);
     Ok(vk::SwapchainCreateInfo {
         surface,
         min_image_count: image_count(caps.min_image_count, caps.max_image_count),
@@ -430,9 +450,10 @@ impl<const N: usize> Chain<N> {
         old: vk::Swapchain,
         pipes: &mut Pipelines,
         reused: &mut [Frame<N>],
+        unlocked: bool,
         #[cfg(feature = "textures")] set_layout: vk::DescriptorSetLayout,
     ) -> Result<Self> {
-        let info = config(ctx, size, old)?;
+        let info = config(ctx, size, old, unlocked)?;
         let extent = info.image_extent;
         let device = ctx.device;
         let mut chain = Self {
@@ -632,6 +653,34 @@ mod tests {
 
     fn size_of(e: Option<vk::Extent2D>) -> Option<(u32, u32)> {
         e.map(|e| (e.width, e.height))
+    }
+
+    #[test]
+    fn present_mode_prefers_mailbox_and_gates_immediate_behind_unlocked() {
+        let (fifo, mailbox, immediate) = (
+            vk::PRESENT_MODE_FIFO,
+            vk::PRESENT_MODE_MAILBOX,
+            vk::PRESENT_MODE_IMMEDIATE,
+        );
+        // Mailbox wins in both pacings, tear-free.
+        assert_eq!(
+            choose_present_mode(&[fifo, mailbox, immediate], false),
+            mailbox
+        );
+        assert_eq!(
+            choose_present_mode(&[fifo, mailbox, immediate], true),
+            mailbox
+        );
+        assert_eq!(choose_present_mode(&[mailbox], true), mailbox);
+        // Without mailbox, immediate is unlocked-only: compositor
+        // pacing keeps FIFO rather than ever tearing unasked.
+        assert_eq!(choose_present_mode(&[fifo, immediate], true), immediate);
+        assert_eq!(choose_present_mode(&[fifo, immediate], false), fifo);
+        // FIFO alone, or an empty list, falls back in both pacings.
+        assert_eq!(choose_present_mode(&[fifo], true), fifo);
+        assert_eq!(choose_present_mode(&[fifo], false), fifo);
+        assert_eq!(choose_present_mode(&[], true), fifo);
+        assert_eq!(choose_present_mode(&[], false), fifo);
     }
 
     #[test]
