@@ -2134,6 +2134,7 @@ impl Editor {
                 }
                 self.push_undo_before();
                 let mut resize_text = false;
+                let old_xform = self.doc.get(id).map(|node| node.xform);
                 if let Some(node) = self.doc.get_mut(id) {
                     match field {
                         FieldId::X => node.xform.origin.x = value,
@@ -2165,6 +2166,9 @@ impl Editor {
                         _ => {}
                     }
                 }
+                if let Some(old) = old_xform {
+                    self.propagate_field_transform(id, field, old);
+                }
                 self.doc.touch();
                 if resize_text {
                     self.update_text_size(id);
@@ -2175,6 +2179,69 @@ impl Editor {
         self.field_error = false;
         self.edit_buffer.clear();
         true
+    }
+
+    /// Inspector transform fields act on the whole subtree like a
+    /// canvas drag does: moving or rotating a frame carries its
+    /// children, and resizing scales path anchors and child offsets.
+    fn propagate_field_transform(&mut self, id: NodeId, field: FieldId, old: Xform) {
+        let Some(index) = self.doc.index(id) else {
+            return;
+        };
+        let new = self.doc.nodes[index].xform;
+        match field {
+            FieldId::X | FieldId::Y => {
+                let delta = new.origin - old.origin;
+                if delta == Vec2::new(0., 0.) {
+                    return;
+                }
+                let (start, end) = self.doc.subtree_range(index);
+                for node in &mut self.doc.nodes[start + 1..end] {
+                    node.xform.origin = node.xform.origin + delta;
+                }
+            }
+            FieldId::Rotation => {
+                let delta = new.rotation - old.rotation;
+                if delta == 0. {
+                    return;
+                }
+                let center = old.center();
+                let (start, end) = self.doc.subtree_range(index);
+                for node in &mut self.doc.nodes[start + 1..end] {
+                    let node_center = node.xform.center();
+                    let turned = center + (node_center - center).rotate(delta);
+                    node.xform.origin = turned - node.xform.size * 0.5;
+                    node.xform.rotation += delta;
+                }
+            }
+            FieldId::W | FieldId::H => {
+                let ratio = Vec2::new(new.size.x / old.size.x, new.size.y / old.size.y);
+                if let Kind::Path { anchors, .. } = &mut self.doc.nodes[index].kind {
+                    for anchor in anchors.iter_mut() {
+                        anchor.pos = Vec2::new(anchor.pos.x * ratio.x, anchor.pos.y * ratio.y);
+                        if let Some(handle) = &mut anchor.in_handle {
+                            *handle = Vec2::new(handle.x * ratio.x, handle.y * ratio.y);
+                        }
+                        if let Some(handle) = &mut anchor.out_handle {
+                            *handle = Vec2::new(handle.x * ratio.x, handle.y * ratio.y);
+                        }
+                    }
+                }
+                let (start, end) = self.doc.subtree_range(index);
+                for node in &mut self.doc.nodes[start + 1..end] {
+                    // Scale child offsets in the container local frame.
+                    let offset = (node.xform.center() - old.center()).rotate(-old.rotation);
+                    let scaled = Vec2::new(offset.x * ratio.x, offset.y * ratio.y);
+                    let center = new.center() + scaled.rotate(old.rotation);
+                    node.xform.size = Vec2::new(
+                        (node.xform.size.x * ratio.x).max(MIN_SIZE),
+                        (node.xform.size.y * ratio.y).max(MIN_SIZE),
+                    );
+                    node.xform.origin = center - node.xform.size * 0.5;
+                }
+            }
+            _ => {}
+        }
     }
 
     fn field_key(&mut self, key: Key) {
@@ -2344,10 +2411,7 @@ impl Editor {
                     return;
                 }
                 self.push_undo_before();
-                let forward = button == InspectorButton::BringForward;
-                for id in self.selection.clone() {
-                    self.doc.step_layer(id, forward);
-                }
+                self.step_selection(button == InspectorButton::BringForward);
             }
             InspectorButton::Duplicate => self.duplicate_selection(),
             InspectorButton::Group => self.group_selection(),

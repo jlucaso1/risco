@@ -136,8 +136,8 @@ fn rounded_rect_into(width: f32, height: f32, radius: f32, out: &mut Vec<Vec2>) 
 }
 
 /// Walks document order assigning flat and textured segments. The
-/// composition alternates four flat and four textured layers, so up to
-/// four image groups keep their exact place among shapes. Further
+/// composition alternates flat and textured layers, so up to
+/// SEGMENTS image groups keep their exact place among shapes. Further
 /// groups reuse the last textured layer and lose exact interleaving
 /// against later shapes.
 pub(crate) struct SegmentCursor {
@@ -159,14 +159,14 @@ impl SegmentCursor {
     fn next(&mut self, is_image: bool) -> (bool, usize) {
         if is_image {
             self.in_textured = true;
-            (true, self.tex_used.min(3))
+            (true, self.tex_used.min(SEGMENTS - 1))
         } else {
             if self.in_textured {
                 self.in_textured = false;
                 self.tex_used += 1;
                 self.flat += 1;
             }
-            (false, self.flat.min(3))
+            (false, self.flat.min(SEGMENTS - 1))
         }
     }
 }
@@ -180,6 +180,8 @@ pub struct Painter {
     pub(crate) path_points: Vec<Vec2>,
     pub(crate) text_scratch: Batch,
     pub(crate) text_buf: String,
+    pub(crate) depths: Vec<u16>,
+    pub(crate) sorted_selection: Vec<crate::model::NodeId>,
     indices: Vec<usize>,
     image: Image,
 }
@@ -195,6 +197,8 @@ impl Painter {
             path_points: Vec::new(),
             text_scratch: Batch::default(),
             text_buf: String::with_capacity(64),
+            depths: Vec::new(),
+            sorted_selection: Vec::new(),
             indices: Vec::new(),
             image,
         }
@@ -243,20 +247,25 @@ impl Painter {
         // Layers run flat[0], textured[0], flat[1], textured[1]...
         // Switching back to flat advances the pair so document order
         // survives image/shape interleaving.
-        let mut segment = 0usize;
-        let mut textured_active = false;
+        let mut cursor = SegmentCursor::new();
         for &index in &indices {
             let Some(node) = editor.doc.nodes.get(index) else {
                 continue;
             };
-            let want_textured = matches!(node.kind, Kind::Image) && texture.is_some();
-            if want_textured && !textured_active {
-                textured_active = true;
-            } else if !want_textured && textured_active {
-                textured_active = false;
-                segment = (segment + 1).min(SEGMENTS - 1);
-            }
-            let drawn = self.draw_node(node, camera, origin, texture, font, segment)?;
+            let is_image = matches!(node.kind, Kind::Image) && texture.is_some();
+            let (_, segment) = cursor.next(is_image);
+            let drawn = Self::draw_node(
+                &mut self.flat[segment],
+                &mut self.textured[segment],
+                &mut self.scratch,
+                &mut self.path_points,
+                &mut self.text_scratch,
+                node,
+                camera,
+                origin,
+                texture,
+                font,
+            )?;
             if drawn {
                 visible += 1;
             }
@@ -414,7 +423,6 @@ impl Painter {
         origin: Vec2,
         texture: Option<Texture>,
         font: BitmapFont<'_>,
-        segment: usize,
     ) -> DrawResult<bool> {
         let zoom = camera.zoom;
         let opacity = node.opacity;
@@ -454,11 +462,7 @@ impl Painter {
                         Align::Right => (box_w - line_w).max(0.),
                     };
                     if !line.is_empty() {
-                        let target: &mut Batch = if rotated {
-                            &mut text_scratch
-                        } else {
-                            &mut self.flat[segment]
-                        };
+                        let target: &mut Batch = if rotated { text_scratch } else { flat };
                         font.draw(
                             target,
                             line,
@@ -482,8 +486,8 @@ impl Painter {
                         vertex.position[0] = turned.x;
                         vertex.position[1] = turned.y;
                     }
-                    for tri in self.text_scratch.vertices().as_chunks::<3>().0 {
-                        self.flat[segment].triangle([tri[0], tri[1], tri[2]])?;
+                    for tri in text_scratch.vertices().as_chunks::<3>().0 {
+                        flat.triangle([tri[0], tri[1], tri[2]])?;
                     }
                     text_scratch.clear();
                 }
@@ -502,7 +506,7 @@ impl Painter {
                 let vertices: [TexturedVertex; 4] = core::array::from_fn(|i| {
                     TexturedVertex::new([corners[i].x, corners[i].y, 0.], tint, uvs[i])
                 });
-                self.textured[segment].quad(texture, vertices)?;
+                textured.quad(texture, vertices)?;
                 Ok(true)
             }
             Kind::Line => {
@@ -524,25 +528,14 @@ impl Painter {
                     node,
                     Vec2::new(node.xform.size.x, node.xform.size.y * 0.5),
                 );
-                stroke_segment(
-                    &mut self.flat[segment],
-                    a,
-                    b,
-                    width,
-                    with_opacity(color, opacity),
-                )?;
+                stroke_segment(flat, a, b, width, with_opacity(color, opacity))?;
                 for cap in [a, b] {
                     let mut points = [Vec2::new(0., 0.); 12];
                     for (i, point) in points.iter_mut().enumerate() {
                         let angle = (i as f32 / 12.) * std::f32::consts::TAU;
                         *point = cap + Vec2::new(angle.cos(), angle.sin()) * (width * 0.5);
                     }
-                    fan(
-                        &mut self.flat[segment],
-                        cap,
-                        &points,
-                        with_opacity(color, opacity),
-                    )?;
+                    fan(flat, cap, &points, with_opacity(color, opacity))?;
                 }
                 Ok(true)
             }
@@ -550,7 +543,7 @@ impl Painter {
                 if anchors.len() < 2 {
                     return Ok(false);
                 }
-                let points = &mut path_points;
+                let points = path_points;
                 points.clear();
                 let segments = if *closed {
                     anchors.len()
@@ -584,17 +577,12 @@ impl Painter {
                         let centroid = (0..points.len())
                             .fold(Vec2::new(0., 0.), |acc, at| acc + points[at])
                             * (1. / points.len().max(1) as f32);
-                        fan(
-                            &mut self.flat[segment],
-                            centroid,
-                            points,
-                            with_opacity(fill, opacity),
-                        )?;
+                        fan(flat, centroid, points, with_opacity(fill, opacity))?;
                     }
                 }
                 if let Some(stroke) = node.stroke {
                     stroke_outline(
-                        &mut self.flat[segment],
+                        flat,
                         points,
                         (stroke.width * zoom).max(1.),
                         with_opacity(stroke.color, opacity),
@@ -613,9 +601,9 @@ impl Painter {
                         node.xform.size.x,
                         node.xform.size.y,
                         node.corner_radius,
-                        &mut scratch,
+                        scratch,
                     ),
-                    _ => node.outline_points_into(segments, &mut scratch),
+                    _ => node.outline_points_into(segments, scratch),
                 }
                 for point in scratch.iter_mut() {
                     *point = proj(camera, origin, node, *point);
@@ -623,19 +611,13 @@ impl Painter {
                 if let Some(fill) = node.fill {
                     let center = proj(camera, origin, node, node.xform.size * 0.5);
                     let color = with_opacity(fill, opacity);
-                    let points = std::mem::take(&mut self.scratch);
-                    fan(&mut self.flat[segment], center, &points, color)?;
-                    self.scratch = points;
+                    let points = std::mem::take(scratch);
+                    fan(flat, center, &points, color)?;
+                    *scratch = points;
                 }
                 if let Some(stroke) = node.stroke {
                     let color = with_opacity(stroke.color, opacity);
-                    stroke_outline(
-                        &mut self.flat[segment],
-                        &self.scratch,
-                        (stroke.width * zoom).max(1.),
-                        color,
-                        true,
-                    )?;
+                    stroke_outline(flat, scratch, (stroke.width * zoom).max(1.), color, true)?;
                 }
                 Ok(true)
             }

@@ -37,14 +37,28 @@ fn draw_fitted(
         return Ok(full);
     }
     let dot_w = font.measure(".", scale)?.width;
-    let mut end = text.len();
-    while end > 0 {
-        let candidate = &text[..end];
-        if font.measure(candidate, scale)?.width + dot_w <= max_width {
+    // Binary search the longest fitting prefix instead of measuring
+    // every suffix of a long name each frame.
+    let mut lo = 0usize;
+    let mut hi = text.len();
+    while lo < hi {
+        let mut mid = (lo + hi).div_ceil(2);
+        while mid > lo && !text.is_char_boundary(mid) {
+            mid -= 1;
+        }
+        if mid == lo {
             break;
         }
-        end = text[..end].char_indices().last().map_or(0, |(at, _)| at);
+        if font.measure(&text[..mid], scale)?.width + dot_w <= max_width {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+            while hi > lo && !text.is_char_boundary(hi) {
+                hi -= 1;
+            }
+        }
     }
+    let end = lo;
     let prefix_w = font.measure(&text[..end], scale)?.width;
     if end > 0 {
         font.draw(batch, &text[..end], x, y, scale, color)?;
@@ -345,6 +359,26 @@ impl Painter {
             TEXT_DIM,
         )?;
         self.text_buf.clear();
+        // Depths for every row in one pass: Document::depth walks
+        // parents with linear id lookups, which is quadratic on a
+        // stress document. Selection membership binary-searches a
+        // sorted copy in reused storage.
+        self.depths.clear();
+        {
+            let mut stack: Vec<crate::model::NodeId> = Vec::new();
+            for node in &editor.doc.nodes {
+                while stack.last().copied() != node.parent {
+                    if stack.pop().is_none() {
+                        break;
+                    }
+                }
+                self.depths.push(stack.len().min(u16::MAX as usize) as u16);
+                stack.push(node.id);
+            }
+        }
+        self.sorted_selection.clear();
+        self.sorted_selection.extend_from_slice(&editor.selection);
+        self.sorted_selection.sort_unstable();
         let total = editor.doc.nodes.len();
         let visible_rows = layout_now.layer_visible_rows();
         for visible_index in 0..visible_rows {
@@ -359,14 +393,14 @@ impl Painter {
             let Some(row_rect) = layout_now.layer_row_rect(visible_index) else {
                 continue;
             };
-            let selected = editor.selection.contains(&node.id);
+            let selected = self.sorted_selection.binary_search(&node.id).is_ok();
             let hovered = rect_contains(row_rect, editor.pointer);
             if selected {
                 self.ui.canvas().rect(row_rect, ROW_SELECTED)?;
             } else if hovered {
                 self.ui.canvas().rect(row_rect, ROW_HOVER)?;
             }
-            let depth = editor.doc.depth(doc_index);
+            let depth = usize::from(self.depths.get(doc_index).copied().unwrap_or(0));
             let indent = depth as f32 * 14.;
             // Eye toggle.
             if let Some(eye) = layout_now.layer_eye_rect(visible_index) {
@@ -623,10 +657,16 @@ impl Painter {
         for field in [FieldId::W, FieldId::H] {
             self.draw_inspector_field(editor, layout_now, field, font)?;
         }
+        if y + 228. > panel.origin.y + panel.size.height {
+            return Ok(());
+        }
         // Opacity.
         section_label(&mut self.ui, font, "Opacity", x, y + 184., TEXT_DIM)?;
         self.draw_slider(editor, layout_now, SliderKind::Opacity, font)?;
         self.draw_inspector_field(editor, layout_now, FieldId::Opacity, font)?;
+        if y + 320. > panel.origin.y + panel.size.height {
+            return Ok(());
+        }
         // Fill.
         section_label(&mut self.ui, font, "Fill", x, y + 232., TEXT_DIM)?;
         if let Some(rect) = layout_now.fill_preview_rect() {
@@ -644,6 +684,9 @@ impl Painter {
             )?;
         }
         self.draw_swatch_grid(editor, layout_now, true, font)?;
+        if y + 410. > panel.origin.y + panel.size.height {
+            return Ok(());
+        }
         // Stroke.
         section_label(&mut self.ui, font, "Stroke", x, y + 322., TEXT_DIM)?;
         if let Some(rect) = layout_now.stroke_preview_rect() {
@@ -665,10 +708,16 @@ impl Painter {
             )?;
         }
         self.draw_swatch_grid(editor, layout_now, false, font)?;
+        if y + 456. > panel.origin.y + panel.size.height {
+            return Ok(());
+        }
         // Radius.
         section_label(&mut self.ui, font, "Corner radius", x, y + 412., TEXT_DIM)?;
         self.draw_slider(editor, layout_now, SliderKind::Radius, font)?;
         self.draw_inspector_field(editor, layout_now, FieldId::Radius, font)?;
+        if y + 532. > panel.origin.y + panel.size.height {
+            return Ok(());
+        }
         // Text.
         section_label(&mut self.ui, font, "Text", x, y + 460., TEXT_DIM)?;
         font.draw(&mut self.ui, "Size", x, y + 482., 1., TEXT_DIM)?;
@@ -698,6 +747,9 @@ impl Painter {
             }
         }
         self.draw_inspector_field(editor, layout_now, FieldId::TextContent, font)?;
+        if y + 610. > panel.origin.y + panel.size.height {
+            return Ok(());
+        }
         // Arrange.
         section_label(&mut self.ui, font, "Arrange", x, y + 538., TEXT_DIM)?;
         let single = editor.single().is_some();
@@ -713,14 +765,6 @@ impl Painter {
             (InspectorButton::Ungroup, "Ungroup", single),
             (InspectorButton::Delete, "Del", !editor.selection.is_empty()),
         ] {
-            if matches!(button, InspectorButton::Ungroup)
-                && !editor
-                    .single()
-                    .is_some_and(|node| matches!(node.kind, Kind::Group))
-            {
-                // Drawn disabled below through enabled=false from the
-                // single check plus this group check.
-            }
             let enabled = enabled
                 && (button != InspectorButton::Ungroup
                     || editor
@@ -729,6 +773,9 @@ impl Painter {
             if let Some(rect) = layout_now.inspector_button_rect(button) {
                 draw_button(&mut self.ui, font, rect, label, enabled, false)?;
             }
+        }
+        if y + 688. > panel.origin.y + panel.size.height {
+            return Ok(());
         }
         // Align and distribute.
         section_label(&mut self.ui, font, "Align", x, y + 614., TEXT_DIM)?;
