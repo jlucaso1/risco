@@ -1025,6 +1025,7 @@ impl DynamicFont {
         let mut pen = 0f32;
         let mut prev_nonmark: Option<(u32, u32, u32)> = None;
         let mut anchor = 0f32;
+        let mut last_base_rect: Option<Rect> = None;
         for idx in 0..self.visual_clusters.len() {
             let cid = self.visual_clusters[idx];
             let start = self.item_offsets[cid];
@@ -1059,14 +1060,36 @@ impl DynamicFont {
                     return Err(Error::InvalidFont);
                 };
                 let uv = self.slot_uv(slot);
-                // Marks draw at the pen after their base advance,
-                // not at the base origin: rasterized combining
-                // glyphs carry a negative bearing relative to that
-                // pen (DejaVu's acute sits at x=-8..0 from the base
-                // origin but over the base from the advanced pen).
-                // The pen here is still exactly the base end state,
-                // before any kerning for the next base glyph.
-                let glyph_origin = if item.mark { pen } else { anchor };
+                // Without GPOS anchors, mark glyphs from different
+                // scripts are authored against different origins:
+                // Latin accents bear negatively from the pen after
+                // the base advance, while Arabic and Hebrew vowel
+                // marks in DejaVu bear positively from the base
+                // origin. Choose whichever origin puts the mark
+                // centre closer to the base centre; the pen here is
+                // still exactly the base end state, before any
+                // kerning for the next base glyph.
+                let glyph_origin = if item.mark {
+                    match last_base_rect {
+                        Some(base_rect) => {
+                            let centre = base_rect.origin.x + base_rect.size.width * 0.5;
+                            let half = item.cell_w as f32 * 0.5;
+                            let at_anchor = origin.x + anchor + item.bearing_x as f32
+                                - GLYPH_MARGIN as f32
+                                + half;
+                            let at_pen =
+                                origin.x + pen + item.bearing_x as f32 - GLYPH_MARGIN as f32 + half;
+                            if (at_pen - centre).abs() <= (at_anchor - centre).abs() {
+                                pen
+                            } else {
+                                anchor
+                            }
+                        }
+                        None => pen,
+                    }
+                } else {
+                    anchor
+                };
                 let dst = Rect::new(
                     origin.x + glyph_origin + item.bearing_x as f32 - GLYPH_MARGIN as f32,
                     origin.y + line_no * self.line_height + self.ascent
@@ -1077,6 +1100,9 @@ impl DynamicFont {
                 );
                 if !dst.origin.x.is_finite() || !dst.origin.y.is_finite() {
                     return Err(Error::CapacityOverflow);
+                }
+                if !item.mark {
+                    last_base_rect = Some(dst);
                 }
                 self.scratch.push(ShapedGlyph {
                     ch: item.src,
@@ -1429,15 +1455,12 @@ fn arabic_joining(ch: char) -> Joining {
     if matches!(cp, 0x0640 | 0x200D) {
         return Joining::Causing;
     }
-    if (0x064B..=0x065F).contains(&cp)
-        || cp == 0x0670
-        || (0x06D6..=0x06DC).contains(&cp)
-        || (0x06DF..=0x06E4).contains(&cp)
-        || (0x06E7..=0x06E8).contains(&cp)
-        || (0x06EA..=0x06ED).contains(&cp)
-        || (0x0610..=0x061A).contains(&cp)
-        || (0x08D3..=0x08E1).contains(&cp)
-    {
+    // Every combining mark is transparent for joining, whether or
+    // not a face can render it: ArabicShaping assigns Joining_Type
+    // Transparent to the mark ranges, and hand-listed ranges kept
+    // missing blocks (0859 marks, Latin accents between Arabic
+    // letters). ZWNJ is the exception: it breaks joining.
+    if cp != 0x200C && is_extend(ch) {
         return Joining::Transparent;
     }
     if let Ok(idx) = ARABIC_PF.binary_search_by_key(&ch, |&(base, _)| base) {
@@ -1696,6 +1719,29 @@ mod tests {
         assert_eq!(out[1].glyph, '\u{64B}');
         assert_eq!(out[1].advance, 0.);
         assert_eq!(out[0].cluster, out[1].cluster);
+        // Arabic vowel marks bear positively from the base origin
+        // in DejaVu, so the fatha must land over the beh, not
+        // beside it at the advanced pen.
+        let (beh, fatha) = (&out[0], &out[1]);
+        assert!(
+            fatha.dst.origin.x < beh.dst.origin.x + beh.dst.size.width
+                && beh.dst.origin.x < fatha.dst.origin.x + fatha.dst.size.width,
+            "fatha beside its base: {fatha:?} beh {beh:?}"
+        );
+        // Transparent marks never interrupt Arabic joining, even
+        // marks no face can render or Latin accents between
+        // Arabic letters: the behs keep initial/final forms.
+        for text in ["\u{628}\u{8F0}\u{628}", "\u{628}\u{301}\u{628}"] {
+            let out = shaped(&mut font, text);
+            assert!(
+                out.iter().any(|g| g.glyph == '\u{FE91}'),
+                "initial beh missing in {text:?}: {out:?}"
+            );
+            assert!(
+                out.iter().any(|g| g.glyph == '\u{FE90}'),
+                "final beh missing in {text:?}: {out:?}"
+            );
+        }
     }
 
     #[test]
@@ -1712,6 +1758,16 @@ mod tests {
         assert_eq!(
             glyphs(&out),
             vec!['\u{5DD}', '\u{5D5}', '\u{5DC}', '\u{5E9}']
+        );
+        // Sheva bears positively in DejaVu: it lands over its bet
+        // from the base origin, not after the advanced pen.
+        let out = shaped(&mut font, "\u{5D1}\u{5B0}");
+        assert_eq!(glyphs(&out), vec!['\u{5D1}', '\u{5B0}']);
+        let (bet, sheva) = (&out[0], &out[1]);
+        assert!(
+            sheva.dst.origin.x < bet.dst.origin.x + bet.dst.size.width
+                && bet.dst.origin.x < sheva.dst.origin.x + sheva.dst.size.width,
+            "sheva beside its base: {sheva:?} bet {bet:?}"
         );
         // Numbers keep their internal order inside RTL runs.
         let text = "אבג 123 דה";
