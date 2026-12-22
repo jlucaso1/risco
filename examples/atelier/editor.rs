@@ -2568,6 +2568,25 @@ impl Editor {
             }
             return;
         }
+        if key == Key::ENTER && self.pen.is_some() {
+            self.finish_pen(false);
+            return;
+        }
+        if self.alt_held() {
+            let shift = self.shift_held();
+            match key {
+                Key::A if shift => self.align(AlignMode::CenterX),
+                Key::A => self.align(AlignMode::Left),
+                Key::D if shift => self.align(AlignMode::Bottom),
+                Key::D => self.align(AlignMode::Right),
+                Key::T if shift => self.align(AlignMode::CenterY),
+                Key::T => self.align(AlignMode::Top),
+                Key::W if shift => self.distribute(false),
+                Key::W => self.distribute(true),
+                _ => {}
+            }
+            return;
+        }
         if let Some(tool) = Tool::from_key(key) {
             self.set_tool(tool);
             return;
