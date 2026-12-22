@@ -543,6 +543,9 @@ pub struct Editor {
     saved_version: Option<u64>,
     canvas_origin: Vec2,
     keys: Keys,
+    /// An Enter key already inserted its newline; swallow the
+    /// one committed scalar that may follow it.
+    enter_scalar_pending: bool,
     next_color: usize,
     presented: Option<Presented>,
     presented_scratch: Presented,
@@ -806,6 +809,7 @@ impl Editor {
             saved_version,
             canvas_origin: Vec2::new(0., 0.),
             keys: Keys::default(),
+            enter_scalar_pending: false,
             next_color: 0,
             presented: None,
             presented_scratch: Presented::default(),
@@ -828,6 +832,13 @@ impl Editor {
 
     pub fn ctrl_held(&self) -> bool {
         self.keys.ctrl_l || self.keys.ctrl_r
+    }
+
+    /// Ctrl for shortcuts: Windows reports AltGr as Left Ctrl +
+    /// Right Alt, and that combination types text instead of
+    /// invoking shortcuts.
+    fn shortcut_ctrl(&self) -> bool {
+        self.ctrl_held() && !(self.keys.ctrl_l && self.keys.alt_r && !self.keys.ctrl_r)
     }
 
     pub fn alt_held(&self) -> bool {
@@ -2702,7 +2713,18 @@ impl Editor {
 
     fn text_key(&mut self, key: Key) {
         let shift = self.shift_held();
-        let ctrl = self.ctrl_held();
+        let ctrl = self.shortcut_ctrl();
+        if ctrl && matches!(key, Key::Z | Key::Y) {
+            // Like the toolbar: record the pending edit, then
+            // navigate document history.
+            self.commit_text_edit();
+            if key == Key::Y || shift {
+                self.redo();
+            } else {
+                self.undo();
+            }
+            return;
+        }
         if ctrl && matches!(key, Key::S | Key::O | Key::E) {
             self.commit_text_edit();
             self.file_action(key);
@@ -2724,6 +2746,7 @@ impl Editor {
             Key::ENTER => {
                 // insert_text consumes the selection, like typing.
                 self.insert_text("\n");
+                self.enter_scalar_pending = true;
             }
             Key::BACKSPACE | Key::DELETE => {
                 if !self.delete_text_range() {
@@ -3198,7 +3221,7 @@ impl Editor {
     }
 
     fn field_key(&mut self, key: Key) {
-        let ctrl = self.ctrl_held();
+        let ctrl = self.shortcut_ctrl();
         let shift = self.shift_held();
         if ctrl {
             match key {
@@ -4000,6 +4023,9 @@ impl Editor {
             InputEvent::HeldKey { key } => self.set_modifier(key, true),
             InputEvent::Key { key, pressed } => {
                 self.set_modifier(key, pressed);
+                if pressed && key != Key::ENTER {
+                    self.enter_scalar_pending = false;
+                }
                 if pressed {
                     self.hide_tooltip(std::time::Instant::now());
                     if matches!(self.focus, Focus::Field(_)) {
@@ -4022,17 +4048,29 @@ impl Editor {
                         let text = ch.encode_utf8(&mut text);
                         self.field_replace_range(lo, hi, text);
                     }
-                } else if self.text_edit.is_some() && ch != '\n' && ch != '\r' {
-                    // Enter arrives as both a key event and a committed
-                    // scalar on some platforms. The key path owns line
-                    // breaks, so committed line endings never double up.
-                    let mut text = [0u8; 4];
-                    let replacement = if ch == '\t' {
-                        " "
+                } else if self.text_edit.is_some() {
+                    // A committed newline is real text (IME
+                    // multiline commits have no Enter key), except
+                    // the one scalar that may follow an Enter key
+                    // which already inserted its break. A CR also
+                    // swallows a following LF.
+                    if ch == '\n' || ch == '\r' {
+                        if self.enter_scalar_pending {
+                            self.enter_scalar_pending = false;
+                        } else {
+                            self.insert_text("\n");
+                            self.enter_scalar_pending = ch == '\r';
+                        }
                     } else {
-                        ch.encode_utf8(&mut text)
-                    };
-                    self.insert_text(replacement);
+                        self.enter_scalar_pending = false;
+                        let mut text = [0u8; 4];
+                        let replacement = if ch == '\t' {
+                            " "
+                        } else {
+                            ch.encode_utf8(&mut text)
+                        };
+                        self.insert_text(replacement);
+                    }
                 }
             }
         }
@@ -4113,7 +4151,7 @@ impl Editor {
     }
 
     fn key_action(&mut self, key: Key, size: [f32; 2]) {
-        if self.ctrl_held() {
+        if self.shortcut_ctrl() {
             match key {
                 Key::Q => self.quit = true,
                 Key::S | Key::O | Key::E => self.file_action(key),
@@ -5594,18 +5632,19 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_z_is_inert_while_editing_canvas_text() {
+    fn ctrl_z_undoes_while_editing_canvas_text() {
         let mut editor = Editor::new(Document::empty("t"));
         press(&mut editor, Key::T);
         click(&mut editor, [200., 200.]);
         type_text(&mut editor, SIZE, "hi");
         let id = editor.text_edit.as_ref().unwrap().id;
         ctrl_tap(&mut editor, SIZE, Key::Z);
-        // The edit session owns the text until it commits; the
-        // document undo stack is untouched mid-edit.
-        assert!(editor.text_edit.is_some());
+        // Like the toolbar Undo: the pending edit is recorded,
+        // then history reverts it.
+        assert!(editor.text_edit.is_none());
+        assert_eq!(text_content(&editor, id), "");
+        ctrl_tap(&mut editor, SIZE, Key::Y);
         assert_eq!(text_content(&editor, id), "hi");
-        press(&mut editor, Key::ESCAPE);
     }
 
     #[test]
@@ -5766,13 +5805,39 @@ mod tests {
         let mut editor = empty_editor();
         press(&mut editor, Key::T);
         click(&mut editor, [200., 200.]);
-        editor.input(InputEvent::Text('a'), SIZE);
-        editor.input(InputEvent::Text('\n'), SIZE);
-        editor.input(InputEvent::Text('\r'), SIZE);
+        // IME multiline commit: no Enter key, breaks are text.
+        for ch in ['a', '\n', 'b', '\r', '\n', 'c'] {
+            editor.input(InputEvent::Text(ch), SIZE);
+        }
         let id = editor.text_edit.as_ref().unwrap().id;
-        assert_eq!(text_content(&editor, id), "a");
+        assert_eq!(text_content(&editor, id), "a\nb\nc");
+        // Enter key plus its committed scalar inserts one break.
         press(&mut editor, Key::ENTER);
-        assert_eq!(text_content(&editor, id), "a\n");
+        editor.input(InputEvent::Text('\n'), SIZE);
+        assert_eq!(text_content(&editor, id), "a\nb\nc\n");
+    }
+
+    #[test]
+    fn altgr_types_text_instead_of_ctrl_shortcuts() {
+        let mut editor = empty_editor();
+        press(&mut editor, Key::T);
+        click(&mut editor, [200., 200.]);
+        type_text(&mut editor, SIZE, "hi");
+        // Windows AltGr: Left Ctrl + Right Alt + A types ą; it
+        // must not select all and replace the content.
+        for (key, pressed) in [
+            (Key::LEFT_CONTROL, true),
+            (Key::RIGHT_ALT, true),
+            (Key::A, true),
+            (Key::A, false),
+            (Key::RIGHT_ALT, false),
+            (Key::LEFT_CONTROL, false),
+        ] {
+            editor.input(InputEvent::Key { key, pressed }, SIZE);
+        }
+        editor.input(InputEvent::Text('ą'), SIZE);
+        let id = editor.text_edit.as_ref().unwrap().id;
+        assert_eq!(text_content(&editor, id), "hią");
     }
 
     #[test]
