@@ -2438,7 +2438,9 @@ impl Connection {
     // compositor backpressure, so a continuous loop runs at presentation
     // pace with more than one frame in flight, and a callback the
     // compositor drops (gamescope drops the first frame's callback in
-    // roughly half of headless runs) cannot wedge the window. Queued
+    // roughly half of headless runs) cannot wedge the window: past
+    // WITHHOLD_GRACE pending synthesizes the lost allowance, so
+    // poll and wait_until recover the same way wait does. Queued
     // input sets dirty like a configure, so it waits for that
     // completion instead of forcing a redraw on its own.
     fn pending(&self) -> Event {
@@ -2450,6 +2452,22 @@ impl Connection {
         }
         #[cfg(feature = "input")]
         s.sync_input_dirty();
+        // Fail a withheld request open once its grace expires, in
+        // the one consultation every wait flavor shares: poll and
+        // wait_until loops recover from a lost done here exactly
+        // like wait, instead of pending forever above the bound.
+        if self.withheld_left() == Some(Duration::ZERO) {
+            for proxy in self.synthesize_done() {
+                if !proxy.is_null() {
+                    // SAFETY: Retired callback proxies of this
+                    // connection whose dones never arrived within
+                    // the grace bound. The synthesized allowance
+                    // stands in for them; a late done for a destroyed
+                    // proxy is discarded by libwayland.
+                    unsafe { wl_proxy_destroy(proxy) };
+                }
+            }
+        }
         if let Some(superseded) = self.complete_presented() {
             // The presented frame completed the request. Destroy
             // the oldest retired proxy only when the queue grew
@@ -2579,25 +2597,12 @@ impl Connection {
             match self.pending() {
                 Event::Idle => {
                     // Withheld past the ahead bound: wait only for
-                    // the grace remainder, then synthesize the lost
-                    // done allowance instead of blocking forever.
-                    // Any other idle wait parks indefinitely as before.
+                    // the grace remainder, when pending synthesizes
+                    // the lost done allowance, instead of blocking
+                    // forever. Any other idle wait parks indefinitely
+                    // as before.
                     if let Some(left) = self.withheld_left() {
-                        if left.is_zero() {
-                            for proxy in self.synthesize_done() {
-                                if !proxy.is_null() {
-                                    // SAFETY: Retired callback proxies of
-                                    // this connection whose dones never
-                                    // arrived within the grace bound. The
-                                    // synthesized allowance stands in for
-                                    // them; a late done for a destroyed
-                                    // proxy is discarded by libwayland.
-                                    unsafe { wl_proxy_destroy(proxy) };
-                                }
-                            }
-                        } else {
-                            self.dispatch_timed(Some(left), self.wake_fd())?;
-                        }
+                        self.dispatch_timed(Some(left), self.wake_fd())?;
                     } else {
                         self.dispatch()?;
                     }
@@ -2631,10 +2636,18 @@ impl Connection {
             // Recompute the remainder from the same absolute
             // deadline after every interruption, irrelevant event
             // batch or capped native wait. Nothing here extends it.
+            // A withheld request caps the native wait at its grace
+            // remainder too, so the next consultation synthesizes
+            // the lost allowance at expiry instead of sleeping
+            // until the caller's deadline on a done never coming.
             let Some(left) = remaining(deadline, Instant::now()) else {
                 return Ok(Event::Idle);
             };
-            self.dispatch_timed(Some(capped_wait(left)), self.wake_fd())?;
+            let wait_dur = match self.withheld_left() {
+                Some(grace_left) => capped_wait(left).min(grace_left),
+                None => capped_wait(left),
+            };
+            self.dispatch_timed(Some(wait_dur), self.wake_fd())?;
         }
     }
 }
@@ -4254,6 +4267,22 @@ mod tests {
         assert_eq!(connection.synthesize_done(), [fake(s, 120)]);
         assert_eq!(s.since_done.get(), 0);
         assert!(s.withheld_since.borrow().is_none());
+        // The same synthesis fires inside pending, the consultation
+        // poll and wait_until share with wait: an expired withhold
+        // completes the outstanding request there too, with an
+        // empty retired queue leaving nothing to destroy.
+        s.callback.set(fake(s, 128));
+        s.presented.set(true);
+        s.since_done.set(MAX_AHEAD + 1);
+        *s.withheld_since.borrow_mut() = Some(
+            Instant::now()
+                .checked_sub(WITHHOLD_GRACE + Duration::from_millis(1))
+                .unwrap_or_else(Instant::now),
+        );
+        assert!(matches!(connection.pending(), Event::Redraw { .. }));
+        assert!(s.callback.get().is_null(), "request consumed by synthesis");
+        assert!(s.withheld_since.borrow().is_none());
+        assert_eq!(s.since_done.get(), 0);
         std::mem::forget(connection);
     }
 
