@@ -582,6 +582,29 @@ impl Document {
         true
     }
 
+    /// Adjacent sibling of `index` toward the front or back.
+    pub fn sibling(&self, index: usize, forward: bool) -> Option<usize> {
+        let parent = self.nodes.get(index)?.parent;
+        let depth = self.depth(index);
+        if forward {
+            let (_, end) = self.subtree_range(index);
+            (end < self.nodes.len() && self.nodes[end].parent == parent && self.depth(end) == depth)
+                .then_some(end)
+        } else {
+            let mut at = index;
+            while at > 0 {
+                at -= 1;
+                if self.depth(at) == depth && self.nodes[at].parent == parent {
+                    return Some(at);
+                }
+                if self.depth(at) < depth {
+                    return None;
+                }
+            }
+            None
+        }
+    }
+
     /// Union of every node bounds in one pass over the slice.
     pub fn union_all_aabb(&self) -> Option<(Vec2, Vec2)> {
         let mut lo: Option<Vec2> = None;
@@ -617,7 +640,12 @@ impl SpatialGrid {
         if self.built_version == doc.version {
             return;
         }
-        self.cells.clear();
+        // Keep cell storage: dragging touches the version on every
+        // motion event, and dropping every cell vector would
+        // reallocate the whole index each time.
+        for cell in self.cells.values_mut() {
+            cell.clear();
+        }
         for (index, node) in doc.nodes.iter().enumerate() {
             if !node.visible || matches!(node.kind, Kind::Group) {
                 continue;

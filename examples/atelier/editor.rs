@@ -80,7 +80,9 @@ pub enum Drag {
     },
     Move {
         start_world: Vec2,
-        starts: Vec<(NodeId, Vec2)>,
+        /// Node indices, not ids: order cannot change during a move
+        /// drag, and id lookups are linear per node per motion event.
+        starts: Vec<(usize, Vec2)>,
     },
     Resize {
         id: NodeId,
@@ -401,20 +403,17 @@ impl Editor {
         covered
     }
 
-    fn move_starts(&self) -> Vec<(NodeId, Vec2)> {
+    fn move_starts(&self) -> Vec<(usize, Vec2)> {
         self.covered_indices()
             .into_iter()
-            .map(|index| {
-                let node = &self.doc.nodes[index];
-                (node.id, node.xform.origin)
-            })
+            .map(|index| (index, self.doc.nodes[index].xform.origin))
             .collect()
     }
 
-    fn apply_move_starts(&mut self, starts: &[(NodeId, Vec2)], delta: Vec2) {
+    fn apply_move_starts(&mut self, starts: &[(usize, Vec2)], delta: Vec2) {
         let mut changed = false;
-        for &(id, origin) in starts {
-            if let Some(node) = self.doc.get_mut(id) {
+        for &(index, origin) in starts {
+            if let Some(node) = self.doc.nodes.get_mut(index) {
                 let next = origin + delta;
                 if node.xform.origin != next {
                     node.xform.origin = next;
@@ -433,8 +432,8 @@ impl Editor {
                 // Restoring goes through absolute origins stored at drag
                 // start. Sizes and rotations never changed under Move.
                 let mut touched = false;
-                for (id, origin) in starts.clone() {
-                    if let Some(node) = self.doc.get_mut(id)
+                for (index, origin) in starts.clone() {
+                    if let Some(node) = self.doc.nodes.get_mut(index)
                         && node.xform.origin != origin
                     {
                         node.xform.origin = origin;
@@ -683,8 +682,23 @@ impl Editor {
         if forward {
             ids.reverse();
         }
+        // A run at the sibling boundary stays together: when the
+        // leading root cannot step, roots behind it whose next
+        // sibling is blocked must not swap past it.
+        let mut blocked: Vec<NodeId> = Vec::new();
         for id in ids {
-            self.doc.step_layer(id, forward);
+            let Some(index) = self.doc.index(id) else {
+                continue;
+            };
+            let next_sibling = self
+                .doc
+                .sibling(index, forward)
+                .map(|at| self.doc.nodes[at].id);
+            if next_sibling.is_some_and(|sibling| blocked.contains(&sibling))
+                || !self.doc.step_layer(id, forward)
+            {
+                blocked.push(id);
+            }
         }
     }
 
@@ -771,8 +785,8 @@ impl Editor {
                     } => {
                         let delta = world - *start_world;
                         let mut changed = false;
-                        for (id, origin) in starts.iter() {
-                            if let Some(node) = self.doc.get_mut(*id) {
+                        for (index, origin) in starts.iter() {
+                            if let Some(node) = self.doc.nodes.get_mut(*index) {
                                 let next = *origin + delta;
                                 if node.xform.origin != next {
                                     node.xform.origin = next;
@@ -1495,6 +1509,16 @@ mod tests {
         editor.step_selection(true);
         let names: Vec<&str> = editor.doc.nodes.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, ["c", "a", "b", "d"]);
+        editor.step_selection(false);
+        let names: Vec<&str> = editor.doc.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c", "d"]);
+        // A run against the boundary stays together instead of
+        // swapping its trailing member past the blocked leader.
+        editor.selection = vec![ids[2], ids[3]];
+        editor.step_selection(true);
+        let names: Vec<&str> = editor.doc.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c", "d"]);
+        editor.selection = vec![ids[0], ids[1]];
         editor.step_selection(false);
         let names: Vec<&str> = editor.doc.nodes.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, ["a", "b", "c", "d"]);
