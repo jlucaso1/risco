@@ -126,7 +126,9 @@ impl Layout {
     pub fn doc_name_rect(&self) -> Rect {
         let x = self.topbar.origin.x + PAD;
         let y = self.topbar.origin.y + (self.topbar.size.height - 26.) * 0.5;
-        Rect::new(x, y.max(self.topbar.origin.y), 180., 26.)
+        let zoom_left = self.topbar.origin.x + self.topbar.size.width - PAD - 190.;
+        let width = if x + 180. > zoom_left { 0. } else { 180. };
+        Rect::new(x, y.max(self.topbar.origin.y), width, 26.)
     }
 
     pub fn top_button_rect(&self, button: TopButton) -> Rect {
@@ -148,8 +150,15 @@ impl Layout {
         // zoom cluster hide instead of overlapping it. A zero-width
         // rect draws nothing and never contains the pointer.
         let zoom_left = right - PAD - 190.;
-        let hidden = matches!(button, TopButton::Undo | TopButton::Redo | TopButton::Snap)
-            && x + w > zoom_left;
+        let hidden = matches!(
+            button,
+            TopButton::Undo
+                | TopButton::Redo
+                | TopButton::Snap
+                | TopButton::Save
+                | TopButton::Open
+                | TopButton::Export
+        ) && x + w > zoom_left;
         Rect::new(
             x,
             y.max(self.topbar.origin.y),
@@ -188,10 +197,28 @@ impl Layout {
             .map_or(0, |rows| (rows.size.height / ROW_H) as usize)
     }
 
+    /// Panel height a section needs before `draw_inspector` paints
+    /// it. Hit rects use the same gates, so a control hidden by a
+    /// short window cannot act from blank panel space.
+    fn section_visible(&self, needed: f32) -> bool {
+        self.inspector
+            .is_some_and(|panel| panel.size.height >= needed)
+    }
+
     /// Fixed inspector geometry. Sections always occupy the same rows
     /// whether or not the selection can use them, so hit rects stay
     /// stable while the selection changes.
     pub fn inspector_field_rect(&self, field: FieldId) -> Option<Rect> {
+        let needed = match field {
+            FieldId::Opacity => 228.,
+            FieldId::StrokeWidth => 410.,
+            FieldId::Radius => 456.,
+            FieldId::FontSize | FieldId::TextContent => 532.,
+            _ => 0.,
+        };
+        if !self.section_visible(needed) {
+            return None;
+        }
         let panel = self.inspector?;
         let x = panel.origin.x + PAD;
         let w = panel.size.width - PAD * 2.;
@@ -222,6 +249,13 @@ impl Layout {
     }
 
     pub fn inspector_slider_rect(&self, kind: SliderKind) -> Option<Rect> {
+        let needed = match kind {
+            SliderKind::Opacity => 228.,
+            SliderKind::Radius => 456.,
+        };
+        if !self.section_visible(needed) {
+            return None;
+        }
         let panel = self.inspector?;
         let x = panel.origin.x + PAD;
         let w = panel.size.width - PAD * 2.;
@@ -233,6 +267,9 @@ impl Layout {
     }
 
     pub fn swatch_rect(&self, fill: bool, index: usize) -> Option<Rect> {
+        if !self.section_visible(if fill { 320. } else { 410. }) {
+            return None;
+        }
         let panel = self.inspector?;
         let x = panel.origin.x + PAD;
         let w = panel.size.width - PAD * 2.;
@@ -253,6 +290,25 @@ impl Layout {
     }
 
     pub fn inspector_button_rect(&self, button: InspectorButton) -> Option<Rect> {
+        let needed = match button {
+            InspectorButton::FillNone => 320.,
+            InspectorButton::StrokeNone => 410.,
+            InspectorButton::TextLeft
+            | InspectorButton::TextCenter
+            | InspectorButton::TextRight => 532.,
+            InspectorButton::BringForward
+            | InspectorButton::SendBackward
+            | InspectorButton::Duplicate
+            | InspectorButton::Group
+            | InspectorButton::Ungroup
+            | InspectorButton::Delete => 656.,
+            InspectorButton::Align(_)
+            | InspectorButton::DistributeH
+            | InspectorButton::DistributeV => 734.,
+        };
+        if !self.section_visible(needed) {
+            return None;
+        }
         let panel = self.inspector?;
         let x = panel.origin.x + PAD;
         let w = panel.size.width - PAD * 2.;
@@ -265,30 +321,30 @@ impl Layout {
             InspectorButton::TextLeft => (x + 142., panel.origin.y + 476., 30.),
             InspectorButton::TextCenter => (x + 176., panel.origin.y + 476., 30.),
             InspectorButton::TextRight => (x + 210., panel.origin.y + 476., 30.),
-            InspectorButton::BringForward => (x, panel.origin.y + 552., third),
-            InspectorButton::SendBackward => (x + third + 6., panel.origin.y + 552., third),
-            InspectorButton::Duplicate => (x + (third + 6.) * 2., panel.origin.y + 552., third),
-            InspectorButton::Group => (x, panel.origin.y + 582., third),
-            InspectorButton::Ungroup => (x + third + 6., panel.origin.y + 582., third),
-            InspectorButton::Delete => (x + (third + 6.) * 2., panel.origin.y + 582., third),
-            InspectorButton::Align(AlignMode::Left) => (x, panel.origin.y + 630., six),
+            InspectorButton::BringForward => (x, panel.origin.y + 598., third),
+            InspectorButton::SendBackward => (x + third + 6., panel.origin.y + 598., third),
+            InspectorButton::Duplicate => (x + (third + 6.) * 2., panel.origin.y + 598., third),
+            InspectorButton::Group => (x, panel.origin.y + 628., third),
+            InspectorButton::Ungroup => (x + third + 6., panel.origin.y + 628., third),
+            InspectorButton::Delete => (x + (third + 6.) * 2., panel.origin.y + 628., third),
+            InspectorButton::Align(AlignMode::Left) => (x, panel.origin.y + 676., six),
             InspectorButton::Align(AlignMode::CenterX) => {
-                (x + (six + 5.), panel.origin.y + 630., six)
+                (x + (six + 5.), panel.origin.y + 676., six)
             }
             InspectorButton::Align(AlignMode::Right) => {
-                (x + (six + 5.) * 2., panel.origin.y + 630., six)
+                (x + (six + 5.) * 2., panel.origin.y + 676., six)
             }
             InspectorButton::Align(AlignMode::Top) => {
-                (x + (six + 5.) * 3., panel.origin.y + 630., six)
+                (x + (six + 5.) * 3., panel.origin.y + 676., six)
             }
             InspectorButton::Align(AlignMode::CenterY) => {
-                (x + (six + 5.) * 4., panel.origin.y + 630., six)
+                (x + (six + 5.) * 4., panel.origin.y + 676., six)
             }
             InspectorButton::Align(AlignMode::Bottom) => {
-                (x + (six + 5.) * 5., panel.origin.y + 630., six)
+                (x + (six + 5.) * 5., panel.origin.y + 676., six)
             }
-            InspectorButton::DistributeH => (x, panel.origin.y + 660., half),
-            InspectorButton::DistributeV => (x + half + 6., panel.origin.y + 660., half),
+            InspectorButton::DistributeH => (x, panel.origin.y + 706., half),
+            InspectorButton::DistributeV => (x + half + 6., panel.origin.y + 706., half),
         };
         if by + FIELD_H > panel.origin.y + panel.size.height {
             return None;
@@ -297,6 +353,9 @@ impl Layout {
     }
 
     pub fn fill_preview_rect(&self) -> Option<Rect> {
+        if !self.section_visible(320.) {
+            return None;
+        }
         let panel = self.inspector?;
         Some(Rect::new(
             panel.origin.x + PAD,
@@ -307,6 +366,9 @@ impl Layout {
     }
 
     pub fn stroke_preview_rect(&self) -> Option<Rect> {
+        if !self.section_visible(410.) {
+            return None;
+        }
         let panel = self.inspector?;
         Some(Rect::new(
             panel.origin.x + PAD,
@@ -407,5 +469,63 @@ mod tests {
         let tiny = compute([200., 120.]);
         assert_eq!(tiny.toolbar.size.width, 0.);
         assert_eq!(tiny.canvas_size(), Vec2::new(200., 120.));
+    }
+
+    #[test]
+    fn narrow_topbar_hides_left_controls_instead_of_overlapping_zoom() {
+        for width in [320., 500., 700., 900.] {
+            let layout = compute([width, 600.]);
+            let zoom = layout.top_button_rect(TopButton::ZoomOut);
+            for button in [
+                TopButton::Undo,
+                TopButton::Redo,
+                TopButton::Snap,
+                TopButton::Save,
+                TopButton::Open,
+                TopButton::Export,
+            ] {
+                let rect = layout.top_button_rect(button);
+                assert!(
+                    rect.size.width == 0. || rect.origin.x + rect.size.width <= zoom.origin.x,
+                    "{button:?} at width {width} overlaps zoom"
+                );
+            }
+            let doc = layout.doc_name_rect();
+            assert!(
+                doc.size.width == 0. || doc.origin.x + doc.size.width <= zoom.origin.x,
+                "doc name at width {width} overlaps zoom"
+            );
+        }
+    }
+
+    #[test]
+    fn arrange_controls_sit_below_the_expanded_text_field() {
+        let layout = compute([1440., 900.]);
+        let text = layout.inspector_field_rect(FieldId::TextContent).unwrap();
+        let fwd = layout
+            .inspector_button_rect(InspectorButton::BringForward)
+            .unwrap();
+        assert!(fwd.origin.y >= text.origin.y + text.size.height);
+    }
+
+    #[test]
+    fn inspector_sections_hidden_by_height_have_no_hit_rects() {
+        // 648 tall: panel body 608, Arrange (needs 656) not drawn.
+        let layout = compute([1440., 648.]);
+        assert!(
+            layout
+                .inspector_button_rect(InspectorButton::Delete)
+                .is_none()
+        );
+        assert!(
+            layout
+                .inspector_button_rect(InspectorButton::Align(AlignMode::Left))
+                .is_none()
+        );
+        // Shorter still: Fill and Stroke sections hidden too.
+        let short = compute([1440., 340.]);
+        assert!(short.swatch_rect(true, 0).is_none());
+        assert!(short.inspector_slider_rect(SliderKind::Radius).is_none());
+        assert!(short.inspector_field_rect(FieldId::StrokeWidth).is_none());
     }
 }

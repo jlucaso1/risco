@@ -117,14 +117,13 @@ pub fn serialize(doc: &Document) -> String {
             }
         }
         let x = node.xform;
+        // Exact values, never clamped: editor mutations keep live
+        // geometry inside the parser's accepted range, so a save
+        // that reports success reopens with identical geometry.
         let _ = write!(
             out,
             " {:?} {:?} {:?} {:?} {:?} ",
-            x.origin.x.clamp(-1e6, 1e6),
-            x.origin.y.clamp(-1e6, 1e6),
-            x.size.x.clamp(0., 1e5),
-            x.size.y.clamp(0., 1e5),
-            x.rotation
+            x.origin.x, x.origin.y, x.size.x, x.size.y, x.rotation
         );
         match node.fill {
             Some(color) => out.push_str(&color_text(color)),
@@ -133,12 +132,7 @@ pub fn serialize(doc: &Document) -> String {
         out.push(' ');
         match node.stroke {
             Some(stroke) => {
-                let _ = write!(
-                    out,
-                    "{}:{:?}",
-                    color_text(stroke.color),
-                    stroke.width.clamp(0.5, 512.)
-                );
+                let _ = write!(out, "{}:{:?}", color_text(stroke.color), stroke.width);
             }
             None => out.push('-'),
         }
@@ -361,11 +355,19 @@ fn parse_node(rest: &str, line_no: usize, lines: &mut Lines<'_>) -> Result<Node,
                         None => Err(anchor_err("missing handle")),
                     }
                 };
-                anchors.push(Anchor {
+                let anchor = Anchor {
                     pos: Vec2::new(x, y),
                     in_handle: parse_handle(parts.next())?,
                     out_handle: parse_handle(parts.next())?,
-                });
+                };
+                let bounded = [Some(anchor.pos), anchor.in_handle, anchor.out_handle]
+                    .into_iter()
+                    .flatten()
+                    .all(|point| point.x.abs() <= 1e8 && point.y.abs() <= 1e8);
+                if !bounded {
+                    return Err(anchor_err("anchor out of bounds"));
+                }
+                anchors.push(anchor);
             }
             (
                 Kind::Path {
@@ -437,8 +439,8 @@ fn parse_geometry(
             Some(Stroke {
                 color: parse_color(color).ok_or(err("bad stroke color"))?,
                 width: finite(width)
-                    .ok_or(err("bad stroke width"))?
-                    .clamp(0.5, 512.),
+                    .filter(|width| (0. ..=1e6).contains(width))
+                    .ok_or(err("bad stroke width"))?,
             })
         }
     };
@@ -449,7 +451,11 @@ fn parse_geometry(
     let visible = next("missing visible")? == "1";
     let locked = next("missing locked")? == "1";
     let name = unescape(parts.next().unwrap_or("")).ok_or(err("bad node name"))?;
-    if x.abs() > 1e6 || y.abs() > 1e6 || !(0. ..=1e5).contains(&w) || !(0. ..=1e5).contains(&h) {
+    // Generous finite bounds: the spatial grid indexes oversized
+    // nodes through its overflow list instead of enumerating cells,
+    // so accepted geometry cannot exhaust memory there. The editor
+    // clamps live origins and sizes well inside this range.
+    if x.abs() > 1e8 || y.abs() > 1e8 || !(0. ..=1e8).contains(&w) || !(0. ..=1e8).contains(&h) {
         return Err(err("geometry out of bounds"));
     }
     let mut xform = Xform::new(Vec2::new(x, y), Vec2::new(w, h));
@@ -571,10 +577,23 @@ fn paint_attrs_fill(node: &Node, fill: Option<Color>, out: &mut String) {
 /// have no embeddable source in the example, so they export as a
 /// labeled placeholder rectangle.
 pub fn export_svg(doc: &Document) -> String {
+    // Effective visibility: descendants of a hidden container are
+    // neither emitted nor counted in the viewport, matching canvas.
+    let mut bounds_stack: Vec<(NodeId, bool)> = Vec::new();
     let (lo, hi) = doc
         .nodes
         .iter()
-        .filter(|node| node.visible)
+        .filter(|node| {
+            while bounds_stack
+                .last()
+                .is_some_and(|(id, _)| Some(*id) != node.parent)
+            {
+                bounds_stack.pop();
+            }
+            let ancestor_hidden = bounds_stack.last().is_some_and(|(_, hidden)| *hidden);
+            bounds_stack.push((node.id, ancestor_hidden || !node.visible));
+            !ancestor_hidden && node.visible && !matches!(node.kind, Kind::Group)
+        })
         .map(|node| node.bounds())
         .fold(None, |acc: Option<(Vec2, Vec2)>, (nlo, nhi)| match acc {
             None => Some((nlo, nhi)),
@@ -849,5 +868,63 @@ mod tests {
         assert!(svg.contains("<text"));
         assert!(svg.contains("Atelier demo"));
         assert!(svg.ends_with("</svg>\n"));
+    }
+
+    #[test]
+    fn duplicated_geometry_past_the_old_limit_round_trips_exactly() {
+        let mut doc = Document::empty("t");
+        let id = doc.mint().unwrap();
+        doc.add_top(Node::new(
+            id,
+            "edge",
+            Kind::Rect,
+            Xform::new(Vec2::new(1_000_016., -1_000_016.), Vec2::new(200_000., 50.)),
+        ));
+        let back = parse(&serialize(&doc)).unwrap();
+        assert_eq!(back.nodes, doc.nodes);
+    }
+
+    #[test]
+    fn hidden_container_children_stay_out_of_svg_and_its_viewport() {
+        let mut doc = Document::empty("t");
+        let group_id = doc.mint().unwrap();
+        let mut group = Node::new(
+            group_id,
+            "secret",
+            Kind::Group,
+            Xform::new(Vec2::new(5000., 5000.), Vec2::new(100., 100.)),
+        );
+        group.visible = false;
+        doc.add_top(group);
+        let child_id = doc.mint().unwrap();
+        let mut child = Node::new(
+            child_id,
+            "hidden child",
+            Kind::Rect,
+            Xform::new(Vec2::new(5000., 5000.), Vec2::new(100., 100.)),
+        );
+        child.fill = Some([255, 0, 0, 255]);
+        doc.add_child(group_id, child).unwrap();
+        let visible_id = doc.mint().unwrap();
+        let mut visible = Node::new(
+            visible_id,
+            "shown",
+            Kind::Rect,
+            Xform::new(Vec2::new(0., 0.), Vec2::new(10., 10.)),
+        );
+        visible.fill = Some([0, 255, 0, 255]);
+        doc.add_top(visible);
+        let svg = export_svg(&doc);
+        assert!(!svg.contains("5000"), "{svg}");
+        assert!(svg.contains("#00ff00"), "{svg}");
+    }
+
+    #[test]
+    fn non_contiguous_parent_is_rejected() {
+        let text = "atelier 1\n\
+            node 1 0 group 0 0 10 10 0 - - 255 0 1 0 a\n\
+            node 2 0 group 0 0 10 10 0 - - 255 0 1 0 b\n\
+            node 3 1 rect 0 0 5 5 0 - - 255 0 1 0 c\n";
+        assert!(parse(text).is_err());
     }
 }

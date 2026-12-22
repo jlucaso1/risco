@@ -210,45 +210,45 @@ where
             editor.fit_all(size);
         }
         let drained = window.drain_input(&mut events);
-        let had_input = !drained.is_empty();
         for &event in drained {
             editor.input(event, size);
         }
         if editor.quit {
             break;
         }
-        // A redraw with no queued input is native damage, a resize or
-        // a frame callback: the surface needs a present even when the
-        // visual key is unchanged. A frame limit is a benchmark run
-        // and also keeps presenting until it is reached.
+        // Event::Redraw means present one frame. Native damage can
+        // arrive in the same wait cycle as pointer motion, and the
+        // platform gives no separate damage signal to tell that
+        // apart from input-only redraws, so skipping on an unchanged
+        // visual key would leave damaged pixels stale with no
+        // second repaint coming. Present every redraw; the visual
+        // key still decides frame-request pacing below.
         let frame_limit_pending = options
             .frames
             .is_some_and(|limit| limit > 0 && presented < limit);
         let dirty = editor.visual_dirty(size);
-        if dirty || !had_input || frame_limit_pending {
-            if dirty && editor.is_dragging() || frame_limit_pending {
-                // Paced by the compositor. The request precedes
-                // presentation so its callback completes on this
-                // surface commit. The next redraw drains the latest
-                // motion, and an unchanged frame blocks again.
-                window.request_frame()?;
-            }
-            present(window, &mut painter, &mut editor, size, font)?;
-            editor.mark_presented(size);
-            if frame_limit_pending {
-                // Benchmark runs pan across the scene so culling and
-                // hit structures see a moving viewport, not one
-                // static frame repeated.
-                editor.camera.origin.x += 1.5 / editor.camera.zoom;
-                editor.camera.clamp_zoom();
-            }
-            presented = presented.saturating_add(1);
-            if options
-                .frames
-                .is_some_and(|limit| limit > 0 && presented >= limit)
-            {
-                break;
-            }
+        if dirty && editor.is_dragging() || frame_limit_pending {
+            // Paced by the compositor. The request precedes
+            // presentation so its callback completes on this
+            // surface commit. The next redraw drains the latest
+            // motion, and an unchanged frame blocks again.
+            window.request_frame()?;
+        }
+        present(window, &mut painter, &mut editor, size, font)?;
+        editor.mark_presented(size);
+        if frame_limit_pending {
+            // Benchmark runs pan across the scene so culling and
+            // hit structures see a moving viewport, not one
+            // static frame repeated.
+            editor.camera.origin.x += 1.5 / editor.camera.zoom;
+            editor.camera.clamp_zoom();
+        }
+        presented = presented.saturating_add(1);
+        if options
+            .frames
+            .is_some_and(|limit| limit > 0 && presented >= limit)
+        {
+            break;
         }
     }
     eprintln!(
@@ -420,12 +420,10 @@ fn main() -> DrawResult {
         #[cfg(all(feature = "soft", feature = "soft-present"))]
         return run_soft(options);
         #[cfg(not(all(feature = "soft", feature = "soft-present")))]
-        {
-            eprintln!(
-                "--soft needs the soft and soft-present features (build with --features soft,soft-present)"
-            );
-            std::process::exit(2);
-        }
+        eprintln!(
+            "--soft needs the soft and soft-present features (build with --features soft,soft-present)"
+        );
+        std::process::exit(2);
     }
     run_vulkan(options)
 }

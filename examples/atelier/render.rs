@@ -38,6 +38,21 @@ fn with_opacity(color: Color, opacity: u8) -> Color {
     [color[0], color[1], color[2], alpha.min(255) as u8]
 }
 
+/// Whether `draw_node` emits anything for this node. Mirrors its
+/// early returns so segment assignment only counts drawn nodes.
+fn draws_geometry(node: &Node, has_texture: bool) -> bool {
+    match &node.kind {
+        Kind::Group => false,
+        Kind::Text { .. } => node.fill.is_some(),
+        Kind::Path { anchors, closed } => {
+            anchors.len() >= 2 && (*closed && node.fill.is_some() || node.stroke.is_some())
+        }
+        Kind::Image => has_texture,
+        Kind::Line => true,
+        _ => node.fill.is_some() || node.stroke.is_some(),
+    }
+}
+
 fn proj(camera: Camera2, origin: Vec2, node: &Node, local: Vec2) -> Vec2 {
     camera.to_screen(node.xform.to_world(local), origin)
 }
@@ -119,14 +134,19 @@ pub(crate) fn triangulate(
             if cross(prev, here, next) * sign <= 0. {
                 continue;
             }
+            // A vertex on the ear diagonal blocks the ear: clipping
+            // past it emits overlapping triangles. Vertices merely
+            // collinear with an ear edge do not block, or sampled
+            // curves with straight runs would stall untriangulated.
             let contains = indices.iter().any(|&other| {
                 let point = points[other];
-                point != prev
-                    && point != here
-                    && point != next
-                    && cross(prev, here, point) * sign > 0.
-                    && cross(here, next, point) * sign > 0.
-                    && cross(next, prev, point) * sign > 0.
+                if point == prev || point == here || point == next {
+                    return false;
+                }
+                let a = cross(prev, here, point) * sign;
+                let b = cross(here, next, point) * sign;
+                let c = cross(next, prev, point) * sign;
+                a > 0. && b > 0. && c >= 0.
             });
             if contains {
                 continue;
@@ -321,6 +341,12 @@ impl Painter {
             let Some(node) = editor.doc.nodes.get(index) else {
                 continue;
             };
+            // Nodes that emit no geometry must not advance the
+            // segment cursor: five fill-less texts after an image
+            // would push a later shape below that image's layer.
+            if !draws_geometry(node, texture.is_some()) {
+                continue;
+            }
             let is_image = matches!(node.kind, Kind::Image) && texture.is_some();
             let (_, segment) = cursor.next(is_image);
             let drawn = Self::draw_node(
@@ -1367,5 +1393,74 @@ mod tests {
         };
         assert!(!red(&painter.flat[0]));
         assert!(red(&painter.flat[1]));
+    }
+
+    #[test]
+    fn triangulate_treats_vertices_on_the_ear_diagonal_as_blocking() {
+        // CodeRabbit's ring: strict containment emitted overlapping
+        // triangles totalling area 5 for a polygon of area 3.
+        let points = [
+            Vec2::new(0., 0.),
+            Vec2::new(2., 0.),
+            Vec2::new(2., 2.),
+            Vec2::new(1., 1.),
+            Vec2::new(0., 2.),
+        ];
+        let mut batch = Batch::default();
+        let mut indices = Vec::new();
+        triangulate(&mut batch, &points, &mut indices, WHITE).unwrap();
+        let mut area = 0f32;
+        for tri in batch.vertices().as_chunks::<3>().0 {
+            let (a, b, c) = (tri[0].position, tri[1].position, tri[2].position);
+            area += ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() * 0.5;
+        }
+        assert!((area - 3.).abs() < 1e-6, "area {area}");
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn non_drawing_nodes_do_not_advance_the_segment_cursor() {
+        let mut doc = Document::empty("t");
+        let add = |doc: &mut Document, name: &str, kind: Kind, fill: Option<Color>| {
+            let id = doc.mint().unwrap();
+            let mut node = Node::new(
+                id,
+                name,
+                kind,
+                Xform::new(Vec2::new(0., 0.), Vec2::new(100., 100.)),
+            );
+            node.fill = fill;
+            doc.add_top(node);
+        };
+        add(&mut doc, "photo", Kind::Image, Some(WHITE));
+        for _ in 0..5 {
+            add(
+                &mut doc,
+                "ghost",
+                Kind::Text {
+                    content: "x".to_string(),
+                    size: 2.,
+                    align: Align::Left,
+                },
+                None,
+            );
+        }
+        add(&mut doc, "cover", Kind::Rect, Some([255, 0, 0, 255]));
+        let mut editor = Editor::new(doc);
+        let font = BitmapFont::new(&GLYPHS_FOR_TEST, Some('?')).unwrap();
+        let mut painter = Painter::new(test_image());
+        let mut offscreen = risco::Offscreen::new(64, 64).unwrap();
+        let texture = offscreen.create_texture(painter.image()).unwrap();
+        painter
+            .render(&mut editor, [400., 300.], Some(texture), font)
+            .unwrap();
+        let red = |batch: &Batch| {
+            batch
+                .vertices()
+                .iter()
+                .any(|vertex| vertex.color == [255, 0, 0, 255])
+        };
+        assert!(red(&painter.flat[1]), "cover must sit in segment 1");
+        assert!(!red(&painter.flat[5]));
     }
 }

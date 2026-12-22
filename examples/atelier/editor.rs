@@ -336,7 +336,7 @@ pub struct Editor {
     pub field_error: bool,
     pub layer_scroll: usize,
     last_layer_selection: Vec<NodeId>,
-    pub slider: Option<SliderKind>,
+    pub slider: Option<(SliderKind, NodeId)>,
     pub route: &'static str,
     pub doc_path: Option<std::path::PathBuf>,
     pub status: String,
@@ -361,6 +361,48 @@ pub struct Editor {
     paste_count: u32,
     last_press: Option<(Vec2, std::time::Instant)>,
     version_counter: u64,
+}
+
+fn clamp_origin(origin: Vec2) -> Vec2 {
+    Vec2::new(
+        origin.x.clamp(-ORIGIN_LIMIT, ORIGIN_LIMIT),
+        origin.y.clamp(-ORIGIN_LIMIT, ORIGIN_LIMIT),
+    )
+}
+
+fn clamp_size(size: Vec2) -> Vec2 {
+    Vec2::new(
+        size.x.clamp(MIN_SIZE, SIZE_LIMIT),
+        size.y.clamp(MIN_SIZE, SIZE_LIMIT),
+    )
+}
+
+/// Scale a descendant path's anchors by a container resize. Anchor
+/// coordinates live in the child's own frame, so the container-axis
+/// ratios apply between rotations by the child's relative angle;
+/// scaling the local axes directly stretches a rotated child's
+/// curve along the wrong axis.
+fn scale_descendant_anchors(
+    anchors: &mut [Anchor],
+    old_size: Vec2,
+    new_size: Vec2,
+    relative_rotation: f32,
+    ratio: Vec2,
+) {
+    let map = |point: Vec2| {
+        let offset = (point - old_size * 0.5).rotate(relative_rotation);
+        let scaled = Vec2::new(offset.x * ratio.x, offset.y * ratio.y);
+        new_size * 0.5 + scaled.rotate(-relative_rotation)
+    };
+    for anchor in anchors.iter_mut() {
+        anchor.pos = map(anchor.pos);
+        if let Some(handle) = &mut anchor.in_handle {
+            *handle = map(*handle);
+        }
+        if let Some(handle) = &mut anchor.out_handle {
+            *handle = map(*handle);
+        }
+    }
 }
 
 fn history_cap(nodes: usize) -> usize {
@@ -662,8 +704,19 @@ impl Editor {
             Ok(doc) => {
                 self.doc = doc;
                 self.grid = crate::model::SpatialGrid::default();
-                self.version_counter = self.doc.version;
+                // A reopened file parses to the same version every
+                // time. Assign a revision fresher than anything
+                // presented so far and drop the presented key, or
+                // an externally changed file can look unchanged.
+                self.version_counter = self
+                    .version_counter
+                    .max(self.doc.version)
+                    .wrapping_add(1)
+                    .max(1);
+                self.doc.version = self.version_counter;
                 self.saved_version = Some(self.doc.version);
+                self.presented = None;
+                self.slider = None;
                 self.selection.clear();
                 self.undo.clear();
                 self.redo.clear();
@@ -725,8 +778,9 @@ impl Editor {
             return;
         };
         let current = std::mem::replace(&mut self.doc, previous);
+        let replaced_version = current.version;
         self.redo.push(current);
-        self.after_history_jump();
+        self.after_history_jump(replaced_version);
     }
 
     pub fn redo(&mut self) {
@@ -734,18 +788,23 @@ impl Editor {
             return;
         };
         let current = std::mem::replace(&mut self.doc, next);
+        let replaced_version = current.version;
         self.undo.push(current);
-        self.after_history_jump();
+        self.after_history_jump(replaced_version);
     }
 
-    fn after_history_jump(&mut self) {
-        // Restored snapshots carry old versions. A fresh counter value
-        // keeps the presented key and the spatial grid from accepting
-        // a restored document as the one already on screen.
-        self.version_counter = self.version_counter.wrapping_add(1);
-        if self.version_counter == 0 {
-            self.version_counter = 1;
-        }
+    fn after_history_jump(&mut self, replaced_version: u64) {
+        // Restored snapshots carry old versions, and ordinary edits
+        // advance doc.version past version_counter. The fresh
+        // revision must clear both, or undo plus a new edit drained
+        // in one redraw can land back on the presented version and
+        // leave the frame and the spatial grid stale.
+        self.version_counter = self
+            .version_counter
+            .max(replaced_version)
+            .max(self.doc.version)
+            .wrapping_add(1)
+            .max(1);
         self.doc.version = self.version_counter;
         self.drag = Drag::None;
         self.drag_snapshot = None;
@@ -892,7 +951,7 @@ impl Editor {
         let mut changed = false;
         for &(index, origin) in starts {
             if let Some(node) = self.doc.nodes.get_mut(index) {
-                let next = origin + delta;
+                let next = clamp_origin(origin + delta);
                 if node.xform.origin != next {
                     node.xform.origin = next;
                     changed = true;
@@ -1079,8 +1138,9 @@ impl Editor {
             },
         );
         let center = anchor_world - anchor_new.rotate(start.rotation);
+        let size = clamp_size(size);
         Xform {
-            origin: center - size * 0.5,
+            origin: clamp_origin(center - size * 0.5),
             size,
             rotation: start.rotation,
         }
@@ -1161,8 +1221,8 @@ impl Editor {
             size = Self::default_size(tool);
             origin = start;
         }
-        size.x = size.x.max(MIN_SIZE);
-        size.y = size.y.max(MIN_SIZE);
+        size = clamp_size(size);
+        origin = clamp_origin(origin);
         let Some(id) = self.doc.mint() else { return };
         self.push_undo_before();
         let kind = Self::create_kind(tool);
@@ -1242,30 +1302,82 @@ impl Editor {
     }
 
     /// Step every selected subtree one sibling toward the front or
-    /// back. Processing in document order against the step direction
-    /// keeps selected siblings from swapping with each other.
+    /// back. Maximal runs of adjacent selected siblings move as one
+    /// block past the next sibling subtree; a run already at the
+    /// boundary stays put instead of swapping its own members.
+    /// One document pass finds the runs, so stepping a stress
+    /// selection is linear, not a search per selected root.
     pub fn step_selection(&mut self, forward: bool) {
-        let mut ids = self.covered_roots();
-        if forward {
-            ids.reverse();
-        }
-        // A run at the sibling boundary stays together: when the
-        // leading root cannot step, roots behind it whose next
-        // sibling is blocked must not swap past it.
-        let mut blocked: Vec<NodeId> = Vec::new();
-        for id in ids {
-            let Some(index) = self.doc.index(id) else {
-                continue;
-            };
-            let next_sibling = self
-                .doc
-                .sibling(index, forward)
-                .map(|at| self.doc.nodes[at].id);
-            if next_sibling.is_some_and(|sibling| blocked.contains(&sibling))
-                || !self.doc.step_layer(id, forward)
-            {
-                blocked.push(id);
+        // Root indices, subtree ends and previous-sibling starts,
+        // all from one traversal with an ancestor stack.
+        let mut selected: Vec<NodeId> = self.selection.clone();
+        selected.sort_unstable();
+        selected.dedup();
+        let total = self.doc.nodes.len();
+        let mut ends = vec![0usize; total];
+        let mut prev_sibling: Vec<Option<usize>> = vec![None; total];
+        let mut last_child: Vec<Option<usize>> = vec![None; total + 1];
+        let mut roots: Vec<usize> = Vec::new();
+        let mut stack: Vec<(NodeId, usize)> = Vec::new();
+        let mut covered_depth: Option<usize> = None;
+        for (index, node) in self.doc.nodes.iter().enumerate() {
+            while stack.last().is_some_and(|(id, _)| Some(*id) != node.parent) {
+                let (_, at) = stack.pop().expect("checked above");
+                ends[at] = index;
             }
+            let depth = stack.len();
+            if covered_depth.is_some_and(|root| depth <= root) {
+                covered_depth = None;
+            }
+            if covered_depth.is_none() && selected.binary_search(&node.id).is_ok() {
+                roots.push(index);
+                covered_depth = Some(depth);
+            }
+            let parent_slot = stack.last().map_or(total, |(_, at)| *at);
+            prev_sibling[index] = last_child[parent_slot];
+            last_child[parent_slot] = Some(index);
+            stack.push((node.id, index));
+        }
+        while let Some((_, at)) = stack.pop() {
+            ends[at] = total;
+        }
+        // Group roots into runs of adjacent selected siblings.
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut run_parent: Option<Option<NodeId>> = None;
+        for &root in &roots {
+            let parent = self.doc.nodes[root].parent;
+            match runs.last_mut() {
+                Some((_, run_end)) if *run_end == root && run_parent == Some(parent) => {
+                    *run_end = ends[root];
+                }
+                _ => {
+                    runs.push((root, ends[root]));
+                    run_parent = Some(parent);
+                }
+            }
+        }
+        let mut changed = false;
+        if forward {
+            // Reverse order: a run nested inside the sibling another
+            // run swaps past must move before that swap shifts it.
+            for (start, end) in runs.into_iter().rev() {
+                let parent = self.doc.nodes[start].parent;
+                if end < total && self.doc.nodes[end].parent == parent {
+                    let sibling_end = ends[end];
+                    self.doc.nodes[start..sibling_end].rotate_left(end - start);
+                    changed = true;
+                }
+            }
+        } else {
+            for (start, end) in runs {
+                if let Some(sibling) = prev_sibling[start] {
+                    self.doc.nodes[sibling..end].rotate_right(end - start);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.doc.touch();
         }
     }
 
@@ -1388,7 +1500,7 @@ impl Editor {
                         .map(|(_, new)| *new)
                         .expect("map covers the slice");
                     node.parent = remap(node.parent);
-                    node.xform.origin = node.xform.origin + Vec2::new(16., 16.);
+                    node.xform.origin = clamp_origin(node.xform.origin + Vec2::new(16., 16.));
                     node
                 })
                 .collect();
@@ -1450,7 +1562,7 @@ impl Editor {
                         .find(|(seen, _)| *seen == parent)
                         .map(|(_, new)| *new)
                 });
-                node.xform.origin = node.xform.origin + offset;
+                node.xform.origin = clamp_origin(node.xform.origin + offset);
                 self.doc.nodes.push(node);
             }
             if let Some((_, root)) = map.first() {
@@ -1486,8 +1598,8 @@ impl Editor {
             "Group",
             Kind::Group,
             Xform::new(
-                lo,
-                Vec2::new((hi.x - lo.x).max(MIN_SIZE), (hi.y - lo.y).max(MIN_SIZE)),
+                clamp_origin(lo),
+                clamp_size(Vec2::new(hi.x - lo.x, hi.y - lo.y)),
             ),
         );
         if self.doc.group_nodes(&roots, group).is_some() {
@@ -1593,7 +1705,7 @@ impl Editor {
         affected.extend(self.doc.descendants(id));
         for target in affected {
             if let Some(node) = self.doc.get_mut(target) {
-                node.xform.origin = node.xform.origin + delta;
+                node.xform.origin = clamp_origin(node.xform.origin + delta);
             }
         }
     }
@@ -1638,7 +1750,7 @@ impl Editor {
             (lo, hi)
         };
         let old = node.xform;
-        let new_size = Vec2::new((hi.x - lo.x).max(MIN_SIZE), (hi.y - lo.y).max(MIN_SIZE));
+        let new_size = clamp_size(Vec2::new(hi.x - lo.x, hi.y - lo.y));
         if lo == Vec2::new(0., 0.) && new_size == old.size {
             return;
         }
@@ -1809,8 +1921,8 @@ impl Editor {
                 closed,
             },
             Xform::new(
-                lo,
-                Vec2::new((hi.x - lo.x).max(MIN_SIZE), (hi.y - lo.y).max(MIN_SIZE)),
+                clamp_origin(lo),
+                clamp_size(Vec2::new(hi.x - lo.x, hi.y - lo.y)),
             ),
         );
         if closed {
@@ -1853,8 +1965,7 @@ impl Editor {
         };
         let _ = size_now;
         if let Some(node) = self.doc.get_mut(id) {
-            node.xform.size =
-                Vec2::new(measured.width.max(MIN_SIZE), measured.height.max(MIN_SIZE));
+            node.xform.size = clamp_size(Vec2::new(measured.width, measured.height));
         }
     }
 
@@ -1887,23 +1998,30 @@ impl Editor {
         let Some(edit) = self.text_edit.take() else {
             return;
         };
-        let changed = match (self.doc.get(edit.id), edit.before.get(edit.id)) {
+        let id = edit.id;
+        // Content and box geometry both count: typing and deleting
+        // back to the original text still auto-sizes the box, and
+        // that move needs an undo entry too.
+        let changed = match (self.doc.get(id), edit.before.get(id)) {
             (Some(now), Some(before)) => match (&now.kind, &before.kind) {
                 (
-                    Kind::Text { content: now, .. },
                     Kind::Text {
-                        content: before, ..
+                        content: now_text, ..
                     },
-                ) => now != before,
+                    Kind::Text {
+                        content: before_text,
+                        ..
+                    },
+                ) => now_text != before_text || now.xform != before.xform,
                 _ => false,
             },
             _ => false,
         };
         if changed {
-            self.push_history(edit.before.clone());
+            self.push_history(edit.before);
         }
-        if self.doc.get(edit.id).is_some() {
-            self.select_only(edit.id);
+        if self.doc.get(id).is_some() {
+            self.select_only(id);
         }
     }
 
@@ -2131,19 +2249,21 @@ impl Editor {
                 }
                 // Cursor motion alone must not touch the document or
                 // resize the text box to its measured size.
-                let Some(edit) = self.text_edit.clone() else {
+                let Some((edit_id, edit_cursor)) =
+                    self.text_edit.as_ref().map(|edit| (edit.id, edit.cursor))
+                else {
                     return;
                 };
-                let Some(node) = self.doc.get(edit.id) else {
+                let Some(node) = self.doc.get(edit_id) else {
                     return;
                 };
                 let Kind::Text { content, .. } = &node.kind else {
                     return;
                 };
                 let target = if key == Key::LEFT {
-                    Self::prev_char_boundary(content, edit.cursor)
+                    Self::prev_char_boundary(content, edit_cursor)
                 } else {
-                    Self::next_char_boundary(content, edit.cursor)
+                    Self::next_char_boundary(content, edit_cursor)
                 };
                 if let Some(edit) = &mut self.text_edit {
                     edit.cursor = target;
@@ -2153,22 +2273,23 @@ impl Editor {
                 if shift && let Some(edit) = &mut self.text_edit {
                     edit.anchor.get_or_insert(edit.cursor);
                 }
-                let Some(edit) = self.text_edit.clone() else {
+                let Some((edit_id, edit_cursor)) =
+                    self.text_edit.as_ref().map(|edit| (edit.id, edit.cursor))
+                else {
                     return;
                 };
-                let Some(node) = self.doc.get(edit.id) else {
+                let Some(node) = self.doc.get(edit_id) else {
                     return;
                 };
                 let Kind::Text { content, .. } = &node.kind else {
                     return;
                 };
-                let content = content.clone();
-                let (line_start, _) = line_bounds(&content, edit.cursor);
-                let column = content[line_start..edit.cursor].chars().count();
+                let (line_start, _) = line_bounds(content, edit_cursor);
+                let column = content[line_start..edit_cursor].chars().count();
                 let target = if key == Key::UP {
-                    prev_line_cursor(&content, edit.cursor, column)
+                    prev_line_cursor(content, edit_cursor, column)
                 } else {
-                    next_line_cursor(&content, edit.cursor, column)
+                    next_line_cursor(content, edit_cursor, column)
                 };
                 if let Some(edit) = &mut self.text_edit {
                     edit.cursor = target;
@@ -2181,11 +2302,13 @@ impl Editor {
                 if shift && let Some(edit) = &mut self.text_edit {
                     edit.anchor.get_or_insert(edit.cursor);
                 }
-                let Some(edit) = self.text_edit.clone() else {
+                let Some((edit_id, edit_cursor)) =
+                    self.text_edit.as_ref().map(|edit| (edit.id, edit.cursor))
+                else {
                     return;
                 };
-                let (start, end) = match self.doc.get(edit.id).map(|node| &node.kind) {
-                    Some(Kind::Text { content, .. }) => line_bounds(content, edit.cursor),
+                let (start, end) = match self.doc.get(edit_id).map(|node| &node.kind) {
+                    Some(Kind::Text { content, .. }) => line_bounds(content, edit_cursor),
                     _ => return,
                 };
                 if let Some(edit) = &mut self.text_edit {
@@ -2445,7 +2568,7 @@ impl Editor {
                 }
                 let (start, end) = self.doc.subtree_range(index);
                 for node in &mut self.doc.nodes[start + 1..end] {
-                    node.xform.origin = node.xform.origin + delta;
+                    node.xform.origin = clamp_origin(node.xform.origin + delta);
                 }
             }
             FieldId::Rotation => {
@@ -2458,7 +2581,7 @@ impl Editor {
                 for node in &mut self.doc.nodes[start + 1..end] {
                     let node_center = node.xform.center();
                     let turned = center + (node_center - center).rotate(delta);
-                    node.xform.origin = turned - node.xform.size * 0.5;
+                    node.xform.origin = clamp_origin(turned - node.xform.size * 0.5);
                     node.xform.rotation += delta;
                 }
             }
@@ -2477,26 +2600,27 @@ impl Editor {
                 }
                 let (start, end) = self.doc.subtree_range(index);
                 for node in &mut self.doc.nodes[start + 1..end] {
-                    if let Kind::Path { anchors, .. } = &mut node.kind {
-                        for anchor in anchors.iter_mut() {
-                            anchor.pos = Vec2::new(anchor.pos.x * ratio.x, anchor.pos.y * ratio.y);
-                            if let Some(handle) = &mut anchor.in_handle {
-                                *handle = Vec2::new(handle.x * ratio.x, handle.y * ratio.y);
-                            }
-                            if let Some(handle) = &mut anchor.out_handle {
-                                *handle = Vec2::new(handle.x * ratio.x, handle.y * ratio.y);
-                            }
-                        }
-                    }
                     // Scale child offsets in the container local frame.
                     let offset = (node.xform.center() - old.center()).rotate(-old.rotation);
                     let scaled = Vec2::new(offset.x * ratio.x, offset.y * ratio.y);
                     let center = new.center() + scaled.rotate(old.rotation);
-                    node.xform.size = Vec2::new(
-                        (node.xform.size.x * ratio.x).max(MIN_SIZE),
-                        (node.xform.size.y * ratio.y).max(MIN_SIZE),
-                    );
-                    node.xform.origin = center - node.xform.size * 0.5;
+                    let old_child_size = node.xform.size;
+                    let relative = node.xform.rotation - old.rotation;
+                    let local_size = old_child_size.rotate(relative);
+                    let scaled_size =
+                        Vec2::new(local_size.x * ratio.x, local_size.y * ratio.y).rotate(-relative);
+                    node.xform.size =
+                        clamp_size(Vec2::new(scaled_size.x.abs(), scaled_size.y.abs()));
+                    node.xform.origin = clamp_origin(center - node.xform.size * 0.5);
+                    if let Kind::Path { anchors, .. } = &mut node.kind {
+                        scale_descendant_anchors(
+                            anchors,
+                            old_child_size,
+                            node.xform.size,
+                            relative,
+                            ratio,
+                        );
+                    }
                 }
             }
             _ => {}
@@ -2575,7 +2699,7 @@ impl Editor {
         self.layer_scroll = self.layer_scroll.min(total.saturating_sub(visible));
     }
 
-    fn apply_slider(&mut self, kind: SliderKind, layout_now: layout::Layout) {
+    fn apply_slider(&mut self, kind: SliderKind, id: NodeId, layout_now: layout::Layout) {
         let Some(track) = layout_now.inspector_slider_rect(kind) else {
             return;
         };
@@ -2583,9 +2707,6 @@ impl Editor {
             return;
         }
         let frac = ((self.pointer.x - track.origin.x) / track.size.width).clamp(0., 1.);
-        let Some(id) = self.single().map(|node| node.id) else {
-            return;
-        };
         if let Some(node) = self.doc.get_mut(id) {
             match kind {
                 SliderKind::Opacity => node.opacity = (frac * 255.).round() as u8,
@@ -2774,10 +2895,12 @@ impl Editor {
                 .inspector_slider_rect(kind)
                 .is_some_and(|rect| layout::rect_contains(rect, self.pointer))
             {
-                if self.single().is_some() {
+                if let Some(id) = self.single().map(|node| node.id) {
                     self.push_undo_before();
-                    self.slider = Some(kind);
-                    self.apply_slider(kind, layout_now);
+                    // The gesture stays bound to the node it started
+                    // on, even if Tab changes the selection mid-drag.
+                    self.slider = Some((kind, id));
+                    self.apply_slider(kind, id, layout_now);
                 }
                 return true;
             }
@@ -2828,8 +2951,8 @@ impl Editor {
                 self.pointer = Vec2::new(position[0], position[1]);
                 let world = self.pointer_world();
                 let shift = self.shift_held();
-                if let Some(kind) = self.slider {
-                    self.apply_slider(kind, layout_now);
+                if let Some((kind, id)) = self.slider {
+                    self.apply_slider(kind, id, layout_now);
                     return;
                 }
                 if matches!(self.drag, Drag::Move { .. }) {
@@ -2902,34 +3025,24 @@ impl Editor {
                                     let scaled_size =
                                         Vec2::new(local_size.x * ratio.x, local_size.y * ratio.y)
                                             .rotate(-relative);
-                                    node.xform.size = Vec2::new(
-                                        scaled_size.x.abs().max(MIN_SIZE),
-                                        scaled_size.y.abs().max(MIN_SIZE),
-                                    );
-                                    node.xform.origin = center - node.xform.size * 0.5;
+                                    node.xform.size = clamp_size(Vec2::new(
+                                        scaled_size.x.abs(),
+                                        scaled_size.y.abs(),
+                                    ));
+                                    node.xform.origin =
+                                        clamp_origin(center - node.xform.size * 0.5);
                                     node.xform.rotation = saved.xform.rotation;
                                     if let (Kind::Path { anchors, .. }, Some(kept)) =
                                         (&mut node.kind, &saved.anchors)
                                     {
                                         anchors.clone_from(kept);
-                                        for anchor in anchors.iter_mut() {
-                                            anchor.pos = Vec2::new(
-                                                anchor.pos.x * ratio.x,
-                                                anchor.pos.y * ratio.y,
-                                            );
-                                            if let Some(handle) = &mut anchor.in_handle {
-                                                *handle = Vec2::new(
-                                                    handle.x * ratio.x,
-                                                    handle.y * ratio.y,
-                                                );
-                                            }
-                                            if let Some(handle) = &mut anchor.out_handle {
-                                                *handle = Vec2::new(
-                                                    handle.x * ratio.x,
-                                                    handle.y * ratio.y,
-                                                );
-                                            }
-                                        }
+                                        scale_descendant_anchors(
+                                            anchors,
+                                            saved.xform.size,
+                                            node.xform.size,
+                                            relative,
+                                            ratio,
+                                        );
                                     }
                                 }
                             }
@@ -2971,7 +3084,8 @@ impl Editor {
                                     let turned = start.center()
                                         + (saved.xform.center() - start.center()).rotate(delta);
                                     node.xform.size = saved.xform.size;
-                                    node.xform.origin = turned - node.xform.size * 0.5;
+                                    node.xform.origin =
+                                        clamp_origin(turned - node.xform.size * 0.5);
                                     node.xform.rotation = saved.xform.rotation + delta;
                                 }
                             }
@@ -3377,7 +3491,7 @@ impl Editor {
         let mut changed = false;
         for (index, origin) in starts.iter() {
             if let Some(node) = self.doc.nodes.get_mut(*index) {
-                let next = *origin + delta;
+                let next = clamp_origin(*origin + delta);
                 if node.xform.origin != next {
                     node.xform.origin = next;
                     changed = true;
@@ -4842,6 +4956,19 @@ mod tests {
         editor.step_selection(false);
         let names: Vec<&str> = editor.doc.nodes.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, ["a", "b", "c", "d"]);
+        // Unequal subtrees swap intact: Loose steps behind Board
+        // without splitting Board's children from their parent.
+        let mut editor = Editor::new(demo_document());
+        let loose = named_id(&editor, "Loose");
+        editor.selection = vec![loose];
+        editor.step_selection(false);
+        let board_at = editor.doc.index(named_id(&editor, "Board")).unwrap();
+        assert_eq!(editor.doc.index(loose).unwrap() + 1, board_at);
+        assert_eq!(editor.doc.nodes[board_at + 1].name, "Hexagon");
+        assert_eq!(editor.doc.nodes[board_at + 3].name, "Photo");
+        editor.step_selection(true);
+        let board_at = editor.doc.index(named_id(&editor, "Board")).unwrap();
+        assert_eq!(editor.doc.nodes[board_at + 4].name, "Loose");
     }
 
     #[test]
@@ -4894,5 +5021,127 @@ mod tests {
         assert!(!reopened.is_dirty());
         assert!(reopened.status.starts_with("Opened"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slider_gesture_stays_on_its_starting_node_after_tab() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE2);
+        let hero_id = named_id(&editor, "Hero");
+        editor.selection = vec![hero_id];
+        let layout_now = crate::layout::compute(SIZE2);
+        let track = layout_now
+            .inspector_slider_rect(crate::layout::SliderKind::Opacity)
+            .unwrap();
+        let start = [track.origin.x + track.size.width * 0.9, track.origin.y + 3.];
+        editor.input(enter(start), SIZE2);
+        editor.input(button(PointerButton::LEFT, true), SIZE2);
+        // Tab moves the selection while the slider is held; motion
+        // must keep editing Hero, not the newly selected node.
+        press(&mut editor, Key::TAB);
+        let other_id = editor.selection[0];
+        assert_ne!(other_id, hero_id);
+        let other_opacity = editor.doc.get(other_id).unwrap().opacity;
+        let target = [track.origin.x + track.size.width * 0.1, track.origin.y + 3.];
+        editor.input(motion(target), SIZE2);
+        editor.input(button(PointerButton::LEFT, false), SIZE2);
+        assert!(editor.doc.get(hero_id).unwrap().opacity < 60);
+        assert_eq!(editor.doc.get(other_id).unwrap().opacity, other_opacity);
+    }
+
+    #[test]
+    fn text_session_that_only_moves_the_box_records_history() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE);
+        let title_id = named_id(&editor, "Title");
+        let before = editor.doc.get(title_id).unwrap().xform;
+        editor.start_text_edit(title_id, 0);
+        editor.input(InputEvent::Text('x'), SIZE);
+        press(&mut editor, Key::BACKSPACE);
+        editor.commit_text_edit();
+        let after = editor.doc.get(title_id).unwrap().xform;
+        assert_ne!(after, before, "auto-size moved the box");
+        assert!(editor.can_undo(), "geometry change needs history");
+        editor.undo();
+        assert_eq!(editor.doc.get(title_id).unwrap().xform, before);
+    }
+
+    #[test]
+    fn reopening_assigns_a_fresh_presented_revision() {
+        let dir = std::env::temp_dir().join(format!("atelier-reopen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.atelier");
+        let mut editor = Editor::new(demo_document());
+        editor.doc_path = Some(path.clone());
+        editor.save_document();
+        editor.mark_presented(SIZE);
+        assert!(!editor.visual_dirty(SIZE));
+        // External change to the same path, then reopen: the parsed
+        // version repeats, so the editor must freshen it.
+        let mut changed = demo_document();
+        changed.nodes[1].fill = Some([1, 2, 3, 255]);
+        std::fs::write(&path, crate::file::serialize(&changed)).unwrap();
+        editor.open_document();
+        assert!(editor.visual_dirty(SIZE));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn container_resize_scales_rotated_descendant_path_in_container_frame() {
+        let mut doc = Document::empty("t");
+        let frame_id = doc.mint().unwrap();
+        doc.add_top(Node::new(
+            frame_id,
+            "frame",
+            Kind::Frame,
+            Xform::new(Vec2::new(0., 0.), Vec2::new(200., 200.)),
+        ));
+        let path_id = doc.mint().unwrap();
+        let mut path = Node::new(
+            path_id,
+            "curve",
+            Kind::Path {
+                anchors: vec![
+                    Anchor::plain(Vec2::new(10., 0.)),
+                    Anchor::plain(Vec2::new(90., 10.)),
+                ],
+                closed: false,
+            },
+            Xform::new(Vec2::new(50., 95.), Vec2::new(100., 10.)),
+        );
+        path.xform.rotation = std::f32::consts::FRAC_PI_2;
+        doc.add_child(frame_id, path).unwrap();
+        let mut editor = Editor::new(doc);
+        editor.selection = vec![frame_id];
+        // Double the frame width through the inspector W field.
+        editor.start_field(FieldId::W);
+        editor.edit_buffer = "400".to_string();
+        assert!(editor.commit_field());
+        let node = editor.doc.get(path_id).unwrap();
+        // The child's local x axis runs along container y, whose
+        // ratio is 1: anchor x stays, size x stays, size y doubles.
+        assert!(
+            (node.xform.size.x - 100.).abs() < 0.01,
+            "{:?}",
+            node.xform.size
+        );
+        assert!(
+            (node.xform.size.y - 20.).abs() < 0.01,
+            "{:?}",
+            node.xform.size
+        );
+        let Kind::Path { anchors, .. } = &node.kind else {
+            unreachable!()
+        };
+        assert!(
+            (anchors[0].pos.x - 10.).abs() < 0.01,
+            "{:?}",
+            anchors[0].pos
+        );
+        assert!(
+            (anchors[1].pos.x - 90.).abs() < 0.01,
+            "{:?}",
+            anchors[1].pos
+        );
     }
 }

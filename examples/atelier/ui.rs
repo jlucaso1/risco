@@ -106,6 +106,9 @@ fn draw_field(
     error: bool,
     enabled: bool,
 ) -> DrawResult {
+    if rect.size.width <= 0. || rect.size.height <= 0. {
+        return Ok(());
+    }
     batch
         .canvas()
         .rect(rect, if enabled { FIELD_BG } else { BUTTON_OFF })?;
@@ -161,6 +164,9 @@ fn draw_button(
     enabled: bool,
     active: bool,
 ) -> DrawResult {
+    if rect.size.width <= 0. || rect.size.height <= 0. {
+        return Ok(());
+    }
     batch.canvas().rect(
         rect,
         if active {
@@ -233,26 +239,29 @@ impl Painter {
             PANEL_EDGE,
         )?;
         let doc_focused = editor.focus == Focus::Field(FieldId::DocName);
-        let doc_value_owned;
-        let doc_value: &str = if doc_focused {
-            &editor.edit_buffer
-        } else if editor.is_dirty() {
-            doc_value_owned = format!("{} *", editor.doc.name);
-            &doc_value_owned
+        // Reuse the painter buffer for the dirty marker instead of
+        // allocating a fresh string every frame.
+        self.text_buf.clear();
+        if doc_focused {
+            self.text_buf.push_str(&editor.edit_buffer);
         } else {
-            &editor.doc.name
-        };
-        // Borrow split: doc_value borrows editor, batch is self.ui.
+            self.text_buf.push_str(&editor.doc.name);
+            if editor.is_dirty() {
+                self.text_buf.push_str(" *");
+            }
+        }
+        let doc_value = std::mem::take(&mut self.text_buf);
         let doc_rect = layout_now.doc_name_rect();
         draw_field(
             &mut self.ui,
             font,
             doc_rect,
-            doc_value,
+            &doc_value,
             doc_focused,
             false,
             true,
         )?;
+        self.text_buf = doc_value;
         draw_button(
             &mut self.ui,
             font,
@@ -397,7 +406,7 @@ impl Painter {
             1.,
             TEXT_DIM,
         )?;
-        self.text_buf.clear();
+        self.text_buf = count_text;
         // Depths for every row in one pass: Document::depth walks
         // parents with linear id lookups, which is quadratic on a
         // stress document. Selection membership binary-searches a
@@ -785,11 +794,11 @@ impl Painter {
             }
         }
         self.draw_inspector_field(editor, layout_now, FieldId::TextContent, font)?;
-        if y + 610. > panel.origin.y + panel.size.height {
+        if y + 656. > panel.origin.y + panel.size.height {
             return Ok(());
         }
-        // Arrange.
-        section_label(&mut self.ui, font, "Arrange", x, y + 538., TEXT_DIM)?;
+        // Arrange sits below the expanded text field (504..576).
+        section_label(&mut self.ui, font, "Arrange", x, y + 584., TEXT_DIM)?;
         let single = editor.single().is_some();
         for (button, label, enabled) in [
             (InspectorButton::BringForward, "Fwd", single),
@@ -812,11 +821,11 @@ impl Painter {
                 draw_button(&mut self.ui, font, rect, label, enabled, false)?;
             }
         }
-        if y + 688. > panel.origin.y + panel.size.height {
+        if y + 734. > panel.origin.y + panel.size.height {
             return Ok(());
         }
         // Align and distribute.
-        section_label(&mut self.ui, font, "Align", x, y + 614., TEXT_DIM)?;
+        section_label(&mut self.ui, font, "Align", x, y + 660., TEXT_DIM)?;
         let multi = editor.selection.len() >= 2;
         for (mode, label) in [
             (crate::editor::AlignMode::Left, "L"),

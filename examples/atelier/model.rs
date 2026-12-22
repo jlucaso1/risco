@@ -3,6 +3,10 @@ use std::collections::BTreeMap;
 
 pub const MIN_SIZE: f32 = 1.0;
 pub const GRID_CELL: f32 = 256.0;
+/// Live geometry stays inside the range the file parser accepts, so
+/// a successful save always reopens with the same geometry.
+pub const ORIGIN_LIMIT: f32 = 10_000_000.0;
+pub const SIZE_LIMIT: f32 = 10_000_000.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vec2 {
@@ -348,8 +352,17 @@ impl Node {
         let (lo, hi) = self.xform.aabb();
         // Painted strokes extend past the geometry box; the grid and
         // culling must index that extent or thick strokes vanish at
-        // cell and viewport edges.
-        let pad = self.stroke.map_or(0., |stroke| stroke.width * 0.5);
+        // cell and viewport edges. Most kinds paint at least one
+        // screen pixel wide, which is 1 / MIN_ZOOM document units at
+        // the lowest zoom, so the pad covers that minimum too. A
+        // line without a stroke still paints its two-unit fallback.
+        let min_pad = 0.5 / Camera2::MIN_ZOOM;
+        let pad = match (&self.kind, self.stroke) {
+            (Kind::Line, None) => 1.,
+            (Kind::Line, Some(stroke)) => stroke.width * 0.5,
+            (_, Some(stroke)) => (stroke.width * 0.5).max(min_pad),
+            (_, None) => 0.,
+        };
         let (lo, hi) = (lo - Vec2::new(pad, pad), hi + Vec2::new(pad, pad));
         if let Kind::Path { anchors, .. } = &self.kind {
             let mut lo = lo;
@@ -668,48 +681,6 @@ impl Document {
         }
     }
 
-    /// Move a subtree one step toward the front or back among siblings.
-    pub fn step_layer(&mut self, id: NodeId, forward: bool) -> bool {
-        let Some(index) = self.index(id) else {
-            return false;
-        };
-        let Some(sibling) = self.sibling(index, forward) else {
-            return false;
-        };
-        let (start, end) = self.subtree_range(index);
-        if forward {
-            let (_, sibling_end) = self.subtree_range(sibling);
-            self.nodes[start..sibling_end].rotate_left(end - start);
-        } else {
-            self.nodes[sibling..end].rotate_right(end - start);
-        }
-        self.touch();
-        true
-    }
-
-    /// Adjacent sibling of `index` toward the front or back.
-    pub fn sibling(&self, index: usize, forward: bool) -> Option<usize> {
-        let parent = self.nodes.get(index)?.parent;
-        let depth = self.depth(index);
-        if forward {
-            let (_, end) = self.subtree_range(index);
-            (end < self.nodes.len() && self.nodes[end].parent == parent && self.depth(end) == depth)
-                .then_some(end)
-        } else {
-            let mut at = index;
-            while at > 0 {
-                at -= 1;
-                if self.depth(at) == depth && self.nodes[at].parent == parent {
-                    return Some(at);
-                }
-                if self.depth(at) < depth {
-                    return None;
-                }
-            }
-            None
-        }
-    }
-
     /// Union of every node bounds in one pass over the slice.
     pub fn union_all_aabb(&self) -> Option<(Vec2, Vec2)> {
         let mut lo: Option<Vec2> = None;
@@ -836,6 +807,11 @@ impl Document {
 #[derive(Default)]
 pub struct SpatialGrid {
     cells: BTreeMap<(i32, i32), Vec<usize>>,
+    /// Nodes whose bounds cover too many cells to index one by one.
+    /// They join every query and the caller's exact test filters
+    /// them, so oversized geometry cannot exhaust memory here.
+    overflow: Vec<usize>,
+    stack: Vec<(NodeId, bool)>,
     built_version: u64,
 }
 
@@ -855,21 +831,34 @@ impl SpatialGrid {
         for cell in self.cells.values_mut() {
             cell.clear();
         }
+        self.overflow.clear();
         // Container visibility hides the whole subtree from render
-        // culling and hit testing alike.
-        let mut stack: Vec<(NodeId, bool)> = Vec::new();
+        // culling and hit testing alike. The ancestor stack is
+        // retained scratch: rebuilding on every drag motion must not
+        // allocate it again.
+        self.stack.clear();
         for (index, node) in doc.nodes.iter().enumerate() {
-            while stack.last().is_some_and(|(id, _)| Some(*id) != node.parent) {
-                stack.pop();
+            while self
+                .stack
+                .last()
+                .is_some_and(|(id, _)| Some(*id) != node.parent)
+            {
+                self.stack.pop();
             }
-            let ancestor_hidden = stack.last().is_some_and(|(_, hidden)| *hidden);
-            stack.push((node.id, ancestor_hidden || !node.visible));
+            let ancestor_hidden = self.stack.last().is_some_and(|(_, hidden)| *hidden);
+            self.stack.push((node.id, ancestor_hidden || !node.visible));
             if ancestor_hidden || !node.visible || matches!(node.kind, Kind::Group) {
                 continue;
             }
             let (lo, hi) = node.bounds();
             let (x0, y0) = cell_of(lo);
             let (x1, y1) = cell_of(hi);
+            let span_x = i64::from(x1) - i64::from(x0) + 1;
+            let span_y = i64::from(y1) - i64::from(y0) + 1;
+            if span_x > 512 || span_y > 512 || span_x * span_y > 16_384 {
+                self.overflow.push(index);
+                continue;
+            }
             for cy in y0..=y1 {
                 for cx in x0..=x1 {
                     self.cells.entry((cx, cy)).or_default().push(index);
@@ -883,13 +872,27 @@ impl SpatialGrid {
         out.clear();
         let (x0, y0) = cell_of(lo);
         let (x1, y1) = cell_of(hi);
-        for cy in y0..=y1 {
-            for cx in x0..=x1 {
-                if let Some(cell) = self.cells.get(&(cx, cy)) {
+        // A query spanning the whole map (fit-all marquee over a
+        // huge document) must not walk billions of empty cells:
+        // past a bounded span, scan the populated cells instead.
+        let span_x = i64::from(x1) - i64::from(x0) + 1;
+        let span_y = i64::from(y1) - i64::from(y0) + 1;
+        if span_x > 1024 || span_y > 1024 || span_x * span_y > 262_144 {
+            for ((cx, cy), cell) in &self.cells {
+                if *cx >= x0 && *cx <= x1 && *cy >= y0 && *cy <= y1 {
                     out.extend_from_slice(cell);
                 }
             }
+        } else {
+            for cy in y0..=y1 {
+                for cx in x0..=x1 {
+                    if let Some(cell) = self.cells.get(&(cx, cy)) {
+                        out.extend_from_slice(cell);
+                    }
+                }
+            }
         }
+        out.extend_from_slice(&self.overflow);
         out.sort_unstable();
         out.dedup();
     }
@@ -1365,49 +1368,14 @@ mod tests {
     }
 
     #[test]
-    fn subtree_remove_and_layer_step_keep_siblings_together() {
-        let doc0 = demo_document();
-        let mut doc = doc0;
+    fn subtree_remove_keeps_siblings_together() {
+        let mut doc = demo_document();
         let hero = node(&doc, "Hero").id;
-        let card = node(&doc, "Card").id;
-        assert!(doc.step_layer(hero, true));
-        let home_children: Vec<&str> = doc
-            .nodes
-            .iter()
-            .filter(|n| n.name != "Home")
-            .take_while(|n| {
-                n.parent
-                    == doc
-                        .get(node(&doc, "Home").id)
-                        .map(|_| node(&doc, "Home").id)
-            })
-            .map(|n| n.name.as_str())
-            .collect();
-        assert!(home_children.contains(&"Hero"));
-        assert!(doc.step_layer(card, false));
         let removed_before = doc.nodes.len();
         doc.remove_many(&[node(&doc, "Home").id]);
         assert!(doc.nodes.len() < removed_before);
         assert!(doc.get(hero).is_none());
         assert!(doc.get(node(&doc, "Board").id).is_some());
-    }
-
-    #[test]
-    fn step_layer_backward_swaps_unequal_subtrees_intact() {
-        let mut doc = demo_document();
-        let loose = node(&doc, "Loose").id;
-        assert!(doc.step_layer(loose, false));
-        let board_at = doc.index(node(&doc, "Board").id).unwrap();
-        let loose_at = doc.index(loose).unwrap();
-        assert_eq!(loose_at + 1, board_at);
-        // Board children still sit directly after Board.
-        assert_eq!(doc.nodes[board_at + 1].name, "Hexagon");
-        assert_eq!(doc.nodes[board_at + 2].name, "Dot");
-        assert_eq!(doc.nodes[board_at + 3].name, "Photo");
-        // Moving Loose forward again restores the original order tail.
-        assert!(doc.step_layer(loose, true));
-        let board_at = doc.index(node(&doc, "Board").id).unwrap();
-        assert_eq!(doc.nodes[board_at + 4].name, "Loose");
     }
 
     #[test]
@@ -1503,5 +1471,53 @@ mod tests {
         let mut found = Vec::new();
         grid.query_rect(Vec2::new(180., 0.), Vec2::new(190., 10.), &mut found);
         assert_eq!(found, vec![0]);
+    }
+
+    #[test]
+    fn oversized_bounds_use_the_overflow_list_not_billions_of_cells() {
+        let mut doc = Document::empty("t");
+        let id = doc.mint().unwrap();
+        let mut node = Node::new(
+            id,
+            "huge",
+            Kind::Rect,
+            Xform::new(Vec2::new(0., 0.), Vec2::new(1e9, 1e9)),
+        );
+        node.fill = Some([1, 1, 1, 255]);
+        doc.add_top(node);
+        let mut grid = SpatialGrid::default();
+        grid.ensure(&doc);
+        assert!(grid.cells.len() < 1024, "cells {}", grid.cells.len());
+        let mut found = Vec::new();
+        grid.query_rect(
+            Vec2::new(5e8, 5e8),
+            Vec2::new(5e8 + 10., 5e8 + 10.),
+            &mut found,
+        );
+        assert_eq!(found, vec![0]);
+        // A whole-map query stays bounded too.
+        grid.query_rect(Vec2::new(-1e9, -1e9), Vec2::new(1e9, 1e9), &mut found);
+        assert_eq!(found, vec![0]);
+    }
+
+    #[test]
+    fn stroke_bounds_cover_the_minimum_painted_width() {
+        let mut doc = Document::empty("t");
+        let id = doc.mint().unwrap();
+        let mut node = Node::new(
+            id,
+            "card",
+            Kind::Rect,
+            Xform::new(Vec2::new(100., 100.), Vec2::new(50., 50.)),
+        );
+        node.stroke = Some(Stroke {
+            color: [0, 0, 0, 255],
+            width: 3.,
+        });
+        doc.add_top(node);
+        let (lo, hi) = doc.get(id).unwrap().bounds();
+        // One screen pixel at MIN_ZOOM is 20 units, half is 10.
+        assert!(lo.x <= 90. && lo.y <= 90., "lo {lo:?}");
+        assert!(hi.x >= 160. && hi.y >= 160., "hi {hi:?}");
     }
 }
