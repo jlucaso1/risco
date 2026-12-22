@@ -502,6 +502,10 @@ fn output_fallback_needed(compositor_version: u32, fractional_ready: bool) -> bo
 
 const MAX_OUTPUTS: usize = 8;
 
+/// Frames that may be presented ahead of the last callback done
+/// before presented completion stops applying (see take_presented).
+const MAX_AHEAD: u32 = 3;
+
 #[derive(Clone, Copy, Default)]
 struct OutputSlot {
     present: bool,
@@ -576,6 +580,9 @@ struct State {
     xdg: Cell<Ptr>,
     top: Cell<Ptr>,
     callback: Cell<Ptr>,
+    presented: Cell<bool>,
+    retired_callback: Cell<Ptr>,
+    since_done: Cell<u32>,
     surface: Cell<Ptr>,
     fractional_manager: Cell<Ptr>,
     viewporter: Cell<Ptr>,
@@ -1458,8 +1465,17 @@ unsafe extern "C" fn event(
         }
         if object == s.callback.get() {
             s.callback.set(null_mut());
+            s.presented.set(false);
+            s.since_done.set(0);
             s.dirty.set(true);
             wl_proxy_destroy(object);
+        } else if object == s.retired_callback.get() {
+            // Done for a request a present already completed. The
+            // compositor has now presented everything queued up to
+            // that request, so the ahead-of-callback count restarts.
+            // A newer request keeps its own presented flag.
+            s.retired_callback.set(null_mut());
+            s.since_done.set(0);
         } else if object == s.registry.get() {
             if op == 1 {
                 // global_remove. Losing the seat global ends pointer and
@@ -2365,13 +2381,81 @@ impl Connection {
         self.state.set_logical(size);
     }
 
-    // An outstanding frame callback keeps the throttle in both feature builds.
-    // Queued input sets dirty like a configure, so it waits for that
-    // callback instead of forcing a redraw.
-    pending_method!(|s: &State| !s.callback.get().is_null() || !(s.space.get() || s.dirty.get()));
+    // An outstanding frame callback keeps the throttle in both feature
+    // builds until it completes, or until a frame presented since the
+    // request returns: the acquire in that present already applied the
+    // compositor backpressure, so a continuous loop runs at presentation
+    // pace with more than one frame in flight, and a callback the
+    // compositor drops (gamescope drops the first frame's callback in
+    // roughly half of headless runs) cannot wedge the window. Queued
+    // input sets dirty like a configure, so it waits for that
+    // completion instead of forcing a redraw on its own.
+    fn pending(&self) -> Event {
+        let s = &self.state;
+        if s.close.get() {
+            #[cfg(feature = "wake")]
+            s.wake.close();
+            return Event::Close;
+        }
+        #[cfg(feature = "input")]
+        s.sync_input_dirty();
+        if self.take_presented() {
+            // The presented frame completed the request. The callback
+            // proxy stays alive for libwayland to free when its done
+            // event and delete_id arrive; events for it no longer
+            // match the callback cell, so a late done is ignored.
+        } else if !s.callback.get().is_null() || !(s.space.get() || s.dirty.get()) {
+            return Event::Idle;
+        }
+        s.dirty.set(false);
+        Event::Redraw {
+            size: self.size(),
+            space_pressed: s.space.replace(false),
+        }
+    }
+
+    // Complete an outstanding frame request from a presented frame:
+    // clear the request and report the completion. A present with no
+    // request outstanding changes nothing, so idle presents never
+    // manufacture a redraw.
+    //
+    // The completion is withheld once more than MAX_AHEAD frames
+    // have been presented since the last callback done arrived:
+    // the compositor applies commits lazily at its own pace, and
+    // letting the backlog grow without bound crashes gamescope
+    // (std::bad_variant_access in its explicit-sync handling,
+    // reproduced by short-lived windows presenting at full rate
+    // under a 60/240 Hz compositor). Withholding falls back to
+    // waiting for the done, which resets the count.
+    fn take_presented(&self) -> bool {
+        let s = &self.state;
+        if s.presented.get() && !s.callback.get().is_null() && s.since_done.get() <= MAX_AHEAD {
+            s.presented.set(false);
+            s.retired_callback.set(s.callback.replace(null_mut()));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn note_presented(&self) {
+        let s = &self.state;
+        s.presented.set(true);
+        if !s.callback.get().is_null() || !s.retired_callback.get().is_null() {
+            s.since_done.set(s.since_done.get().saturating_add(1));
+        }
+    }
 
     pub fn wait(&self) -> DrawResult<Event> {
         loop {
+            // Drain whatever already arrived before consulting
+            // pending, so a presented frame completing its request
+            // at presentation pace cannot leave the default queue
+            // unread behind a fast loop: gamescope aborts a client
+            // whose socket queue backs up that far. The blocking
+            // dispatch below still parks the loop when nothing is
+            // pending, so an idle window never spins on this.
+            self.dispatch_timed(Some(Duration::ZERO), self.wake_fd())?;
             match self.pending() {
                 Event::Idle => self.dispatch()?,
                 event => {
@@ -2423,6 +2507,7 @@ impl Connection {
     /// redraw behind it can proceed. Used when a present is
     /// skipped: no commit remains to complete the callback.
     fn retire_frame_callback(&self) {
+        self.state.presented.set(false);
         let callback = self.state.callback.replace(null_mut());
         if !callback.is_null() {
             // SAFETY: The callback proxy belongs to this
@@ -2537,6 +2622,7 @@ impl Connection {
             pool.next = 1 - index;
             drop(slot);
             self.finish_retired_if_released();
+            self.state.presented.set(true);
             Ok(())
         }
     }
@@ -3030,6 +3116,7 @@ impl Connection {
         if self.state.failed.get() {
             return Err(Error::FrameCallback);
         }
+        self.state.presented.set(false);
         Ok(())
     }
 }
@@ -3916,6 +4003,56 @@ mod tests {
         assert!(s.input.borrow().keyboard_focused());
         assert!(!s.input.borrow().held_keys().contains(0));
         assert!(!s.input.borrow().held_keys().contains(32));
+    }
+
+    #[test]
+    fn presented_frame_completes_the_outstanding_request() {
+        // Gamescope headless drops the first frame callback in about
+        // half of runs, which wedged wait() forever when the callback
+        // was the only completion. A present recorded after the
+        // request completes it instead, exactly once.
+        let connection = fake_connection();
+        let s = &connection.state;
+        s.set_logical([320, 240]);
+        assert_eq!(connection.pending(), Event::Idle);
+        s.presented.set(true);
+        assert_eq!(
+            connection.pending(),
+            Event::Idle,
+            "a present with no request outstanding manufactures no redraw"
+        );
+        s.callback.set(fake(s, 8));
+        s.presented.set(false);
+        assert_eq!(connection.pending(), Event::Idle);
+        s.dirty.set(true);
+        assert_eq!(connection.pending(), Event::Idle);
+        connection.note_presented();
+        assert!(matches!(connection.pending(), Event::Redraw { .. }));
+        assert!(s.callback.get().is_null(), "request consumed");
+        assert!(!s.presented.get(), "completion delivered once");
+        assert!(!s.dirty.get());
+        assert_eq!(connection.pending(), Event::Idle);
+        // Past MAX_AHEAD frames ahead of the last done, presented
+        // completion is withheld until a done resets the count.
+        s.callback.set(fake(s, 24));
+        s.presented.set(true);
+        s.since_done.set(MAX_AHEAD + 1);
+        assert_eq!(connection.pending(), Event::Idle);
+        s.since_done.set(0);
+        assert!(matches!(connection.pending(), Event::Redraw { .. }));
+        // The done for the request the first present completed
+        // resets the count without touching a newer request.
+        s.callback.set(fake(s, 32));
+        s.presented.set(true);
+        s.since_done.set(2);
+        let retired = s.retired_callback.get();
+        assert!(!retired.is_null());
+        // SAFETY: op 0 is wl_callback.done, which takes one uint.
+        unsafe { send(s, retired, 0, &[uint(1)]) };
+        assert_eq!(s.since_done.get(), 0);
+        assert!(s.retired_callback.get().is_null());
+        assert!(s.presented.get(), "newer request keeps its flag");
+        std::mem::forget(connection);
     }
 
     #[cfg(feature = "input")]

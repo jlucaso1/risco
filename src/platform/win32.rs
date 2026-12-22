@@ -711,6 +711,7 @@ struct State {
     close: Cell<bool>,
     space: Cell<bool>,
     frame_pending: Cell<bool>,
+    presented: Cell<bool>,
     frame_deadline: Cell<u64>,
     style: Cell<u32>,
     decorations: Cell<Decorations>,
@@ -1575,10 +1576,27 @@ impl Connection {
 
     // A minimized or zero-sized window never reports a redraw.
     // The dirty flag survives, so restoring the size redraws at once.
+    // A frame presented since the request completes it like the
+    // Wayland callback path: presentation backpressure already paced
+    // the present, so the continuous loop need not wait out the
+    // nominal deadline or a DwmFlush for a frame already on screen.
     pending_method!(|s: &State| {
         let size = s.pixels.get();
-        size[0] <= 0 || size[1] <= 0 || s.frame_pending.get() || !(s.space.get() || s.dirty.get())
+        if s.frame_pending.get() && s.presented.get() && size[0] > 0 && size[1] > 0 {
+            s.frame_pending.set(false);
+            s.presented.set(false);
+            false
+        } else {
+            size[0] <= 0
+                || size[1] <= 0
+                || s.frame_pending.get()
+                || !(s.space.get() || s.dirty.get())
+        }
     });
+
+    pub(super) fn note_presented(&self) {
+        self.state.presented.set(true);
+    }
 
     /// Dispatch at most `limit` queued messages without blocking.
     /// The timed wait bounds each consultation this way, so a flood
@@ -1665,6 +1683,7 @@ impl Connection {
     fn complete_frame_and_wake(&self) -> DrawResult {
         if self.state.frame_pending.get() && tick_ms() >= self.state.frame_deadline.get() {
             self.state.frame_pending.set(false);
+            self.state.presented.set(false);
             self.state.dirty.set(true);
         }
         #[cfg(feature = "wake")]
@@ -1692,6 +1711,7 @@ impl Connection {
         // SAFETY: No arguments, documented to block until flush.
         if unsafe { DwmFlush() } == 0 {
             self.state.frame_pending.set(false);
+            self.state.presented.set(false);
             self.state.dirty.set(true);
             return Ok(());
         }
@@ -1718,12 +1738,19 @@ impl Connection {
             }
         }
         self.state.frame_pending.set(false);
+        self.state.presented.set(false);
         self.state.dirty.set(true);
         Ok(())
     }
 
     pub fn wait(&self) -> DrawResult<Event> {
         loop {
+            // Drain queued messages before consulting pending, so
+            // a presented frame completing its request at
+            // presentation pace cannot starve input behind a fast
+            // loop. The blocking pump below still parks the loop
+            // when nothing is pending.
+            self.pump(false)?;
             match self.pending() {
                 Event::Idle => {
                     if self.state.frame_pending.get() {
@@ -1944,6 +1971,7 @@ impl Connection {
             if ok == 0 {
                 return Err(Error::SurfaceCreation);
             }
+            self.state.presented.set(true);
             Ok(())
         }
     }
@@ -1977,6 +2005,7 @@ impl Connection {
     pub fn request_frame(&self) -> DrawResult {
         if !self.state.frame_pending.get() {
             self.state.frame_pending.set(true);
+            self.state.presented.set(false);
             let now = tick_ms();
             self.state
                 .frame_deadline
