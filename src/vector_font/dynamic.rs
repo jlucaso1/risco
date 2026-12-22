@@ -1206,10 +1206,12 @@ impl DynamicFont {
                 i = chi;
                 continue;
             }
-            if is_extend(ch) && i > clo {
-                // Combining mark: attach at the base pen, or drop
-                // when no face holds it. Marks are never drawn
-                // through the fallback character.
+            if is_extend(ch) {
+                // Combining mark, with or without a base in its
+                // cluster: attach at the base pen, or drop when
+                // no face holds it. Marks are never drawn through
+                // the fallback character, and a cluster-leading
+                // mark fails no harder than a trailing one.
                 if let Some((slot_id, _, _)) = self.resolve_and_ensure(ch, None)? {
                     self.push_item(slot_id, ch, i, i, true, seq);
                 }
@@ -2095,6 +2097,25 @@ mod tests {
         assert!(font.glyph_info('c').is_some());
         assert!(font.glyph_info('a').is_none());
         assert_eq!(font.trim_idle(), 0);
+    }
+
+    #[test]
+    fn cluster_leading_marks_follow_the_missing_mark_policy() {
+        let Some(path) = dejavu() else { return };
+        // Unavailable mark with no base: dropped, never the
+        // fallback glyph and never a failure, strict or not.
+        let mut font = DynamicFont::load(&path, 20, Some('?')).unwrap();
+        let out = shaped(&mut font, "\u{08F0}");
+        assert!(out.is_empty(), "orphan unavailable mark drew: {out:?}");
+        assert_eq!(font.measure("\u{08F0}").unwrap().width, 0.);
+        let mut strict = DynamicFont::load(&path, 20, None).unwrap();
+        let out = shaped(&mut strict, "\u{08F0}a");
+        assert_eq!(glyphs(&out), vec!['a']);
+        // An available orphan mark still draws, at zero advance.
+        let out = shaped(&mut font, "\u{301}a");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].glyph, '\u{301}');
+        assert_eq!(out[0].advance, 0.);
     }
 
     #[test]
