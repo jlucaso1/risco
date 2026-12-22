@@ -13,11 +13,16 @@ use std::{
     str::Chars,
 };
 
+mod arabic_pf;
 mod atlas;
+mod dynamic;
 mod ft;
 
 use atlas::{cell_size, pack};
 use ft::{Face, Library, StagedGlyph};
+
+pub(crate) use dynamic::AtlasUpload;
+pub use dynamic::{CacheStats, DynGlyphInfo, DynamicFont, FontBudget, ShapedGlyph};
 
 const MAX_PIXEL_SIZE: u32 = 256;
 const MAX_ATLAS_DIMENSION: u32 = 4096;
