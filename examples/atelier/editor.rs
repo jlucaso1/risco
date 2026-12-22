@@ -1132,6 +1132,7 @@ impl Editor {
     }
 
     pub fn duplicate_selection(&mut self) {
+        self.end_drag_for_structural_edit();
         let roots = self.movers();
         if roots.is_empty() {
             return;
