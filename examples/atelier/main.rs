@@ -188,8 +188,10 @@ where
         if editor.quit {
             break;
         }
-        if editor.visual_dirty(size) {
-            if editor.is_dragging() {
+        // A frame limit is a benchmark run: keep presenting until it
+        // is reached instead of blocking on input with a static scene.
+        if editor.visual_dirty(size) || options.frames.is_some() {
+            if editor.is_dragging() || options.frames.is_some() {
                 // Paced by the compositor. The request precedes
                 // presentation so its callback completes on this
                 // surface commit. The next redraw drains the latest
@@ -302,9 +304,9 @@ fn run_soft(options: Options) -> DrawResult<()> {
                             }
                         };
                         if target.width() != width || target.height() != height {
-                            // Offscreen resize keeps its texture store,
-                            // so the cached handle stays valid. Dropping
-                            // it here would leak one image copy per resize.
+                            // Resize preserves the texture store, so the
+                            // existing handle stays valid. Dropping it
+                            // would retain another image copy per resize.
                             target.resize(width, height)?;
                         }
                         let slot = match target_texture {
