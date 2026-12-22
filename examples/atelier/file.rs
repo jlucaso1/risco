@@ -560,7 +560,7 @@ fn paint_attrs(node: &Node, fill: Option<Color>, opacity: u8, out: &mut String) 
     if let Some(stroke) = node.stroke {
         let _ = write!(
             out,
-            " stroke=\"{}\" stroke-width=\"{:?}\" stroke-linejoin=\"round\"",
+            " stroke=\"{}\" stroke-width=\"{:?}\" stroke-linejoin=\"miter\" stroke-miterlimit=\"2\"",
             hex(stroke.color),
             stroke.width
         );
@@ -834,7 +834,10 @@ mod tests {
         assert!(svg.contains("<path"));
         assert!(svg.contains("<text"));
         assert!(svg.contains("Atelier demo"));
-        assert!(svg.contains("stroke-linejoin=\"round\""), "{svg}");
+        assert!(
+            svg.contains("stroke-linejoin=\"miter\" stroke-miterlimit=\"2\""),
+            "{svg}"
+        );
         assert!(svg.ends_with("</svg>\n"));
     }
 
