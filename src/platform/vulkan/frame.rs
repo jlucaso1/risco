@@ -1205,11 +1205,11 @@ impl<const N: usize> Frame<N> {
         }
         let opaque =
             std::array::from_fn(|i| layer_opaque(&scene.layers[i], &mut self.buffers.opacity[i]));
-        let clear_plan = ClearPlan {
-            color: !(first_flat_covers(scene, &opaque, &draws, extent)
+        let clear_plan = ClearPlan::new(
+            !(first_flat_covers(scene, &opaque, &draws, extent)
                 || backdrop_covers(scene, &opaque, &draws, extent)),
-            depth: needs_depth(&space, &draws),
-        };
+            needs_depth(&space, &draws),
+        );
         let key = DrawKey {
             counts: counts.map(|n| n as u32),
             #[cfg(feature = "mesh3d")]
