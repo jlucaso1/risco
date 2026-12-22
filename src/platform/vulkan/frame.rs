@@ -13,6 +13,8 @@ use crate::TexturedVertex;
 #[cfg(test)]
 use crate::platform::checks::profile::Phase;
 use crate::{Batch, Color, Composition, Error, Layer, Vertex};
+#[cfg(any(feature = "textures", feature = "mesh3d"))]
+use std::num::NonZeroU64;
 use std::{mem::MaybeUninit, num::NonZeroUsize, ptr::null};
 
 /// Which matrix and depth state a plain layer records with. Part
@@ -49,13 +51,12 @@ struct DrawKey<const N: usize> {
 }
 
 #[cfg(feature = "textures")]
-#[derive(Default, Clone, Copy)]
+#[derive(Clone, Copy)]
 struct TexSlot {
-    batch_id: u64,
+    batch_id: NonZeroU64,
     revision: u64,
     offset: u32,
     len: u32,
-    uploaded: bool,
 }
 
 #[derive(Default)]
@@ -146,9 +147,9 @@ impl RetainedUpload {
 }
 
 #[cfg(feature = "mesh3d")]
-#[derive(Default, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 struct MeshSlot {
-    id: u64,
+    id: NonZeroU64,
     vertex_offset: u32,
     index_offset: u32,
 }
@@ -761,13 +762,13 @@ pub(super) struct FrameBuffers<const N: usize> {
     #[cfg(feature = "mesh3d")]
     mesh_index: Buffer,
     #[cfg(feature = "mesh3d")]
-    mesh_slots: [MeshSlot; N],
+    mesh_slots: [Option<MeshSlot>; N],
     #[cfg(feature = "mesh3d")]
     instance_upload: Buffer,
     #[cfg(feature = "textures")]
     tex_upload: Buffer,
     #[cfg(feature = "textures")]
-    tex_uploaded: [TexSlot; N],
+    tex_uploaded: [Option<TexSlot>; N],
     #[cfg(test)]
     readback: Buffer,
 }
@@ -783,13 +784,13 @@ impl<const N: usize> Default for FrameBuffers<N> {
             #[cfg(feature = "mesh3d")]
             mesh_index: Default::default(),
             #[cfg(feature = "mesh3d")]
-            mesh_slots: std::array::from_fn(|_| MeshSlot::default()),
+            mesh_slots: [None; N],
             #[cfg(feature = "mesh3d")]
             instance_upload: Default::default(),
             #[cfg(feature = "textures")]
             tex_upload: Default::default(),
             #[cfg(feature = "textures")]
-            tex_uploaded: std::array::from_fn(|_| TexSlot::default()),
+            tex_uploaded: [None; N],
             #[cfg(test)]
             readback: Default::default(),
         }
@@ -945,7 +946,7 @@ impl<const N: usize> Frame<N> {
                     })
                 })?;
         if total_vertices == 0 {
-            self.buffers.mesh_slots = std::array::from_fn(|_| MeshSlot::default());
+            self.buffers.mesh_slots = [None; N];
         } else {
             let vertex_bytes = total_vertices
                 .checked_mul(size_of::<Vertex>())
@@ -957,7 +958,7 @@ impl<const N: usize> Frame<N> {
                 BufferKind::Vertex,
             )? {
                 self.recorded = None;
-                self.buffers.mesh_slots = std::array::from_fn(|_| MeshSlot::default());
+                self.buffers.mesh_slots = [None; N];
             }
             let index_bytes = total_indices
                 .checked_mul(size_of::<u32>())
@@ -969,7 +970,7 @@ impl<const N: usize> Frame<N> {
                 BufferKind::Index,
             )? {
                 self.recorded = None;
-                self.buffers.mesh_slots = std::array::from_fn(|_| MeshSlot::default());
+                self.buffers.mesh_slots = [None; N];
             }
             // SAFETY: The fence completed in prepare's wait(), and the
             // grow calls above made both capacities cover the totals.
@@ -985,12 +986,15 @@ impl<const N: usize> Frame<N> {
             for (slot, layer) in self.buffers.mesh_slots.iter_mut().zip(scene.layers.iter()) {
                 match drawing_mesh(layer) {
                     Some(mesh) => {
-                        let want = MeshSlot {
-                            id: mesh.id,
+                        // Mesh ids come from mint_id and never read zero. A
+                        // zero id here would break that invariant, so it
+                        // falls back to copying on every frame.
+                        let want = NonZeroU64::new(mesh.id).map(|id| MeshSlot {
+                            id,
                             vertex_offset: voff as u32,
                             index_offset: ioff as u32,
-                        };
-                        if *slot != want {
+                        });
+                        if want.is_none() || *slot != want {
                             // Immutable mesh ids also identify the vertex and index counts.
                             self.recorded = None;
                             #[cfg(test)]
@@ -1004,7 +1008,7 @@ impl<const N: usize> Frame<N> {
                         voff += mesh.vertices().len();
                         ioff += mesh.indices().len();
                     }
-                    None => *slot = MeshSlot::default(),
+                    None => *slot = None,
                 }
             }
         }
@@ -1121,7 +1125,7 @@ impl<const N: usize> Frame<N> {
             let bytes = total_tex * size_of::<TexturedVertex>();
             if grow(&mut self.buffers.tex_upload, ctx, bytes, BufferKind::Vertex)? {
                 self.recorded = None;
-                self.buffers.tex_uploaded = std::array::from_fn(|_| TexSlot::default());
+                self.buffers.tex_uploaded = [None; N];
             }
             if total_tex != 0 {
                 // SAFETY: The fence completed in prepare's wait(), and the
@@ -1132,19 +1136,28 @@ impl<const N: usize> Frame<N> {
                     match layer.textured() {
                         Some(batch) => {
                             let len = batch.vertices().len();
-                            let same_shape = slot.uploaded
-                                && slot.batch_id == batch.id
-                                && slot.offset as usize == offset
-                                && slot.len as usize == len;
-                            let fresh = same_shape
-                                && slot.revision == batch.revision
-                                && batch.revision != u64::MAX;
+                            // A batch id is minted on first append. A zero
+                            // id means an empty batch, which holds no slot.
+                            let batch_id = NonZeroU64::new(batch.id);
+                            let held = match (*slot, batch_id) {
+                                (Some(held), Some(id))
+                                    if held.batch_id == id
+                                        && held.offset as usize == offset
+                                        && held.len as usize == len =>
+                                {
+                                    Some(held)
+                                }
+                                _ => None,
+                            };
+                            let fresh = held.is_some_and(|held| {
+                                held.revision == batch.revision && batch.revision != u64::MAX
+                            });
                             if !fresh {
                                 // A same-shape slot at an older revision
                                 // copies only the journaled dirty ranges;
                                 // anything else copies the whole batch.
-                                let plan = if same_shape && batch.revision != u64::MAX {
-                                    batch.upload_plan(slot.revision)
+                                let plan = if batch.revision != u64::MAX {
+                                    held.and_then(|held| batch.upload_plan(held.revision))
                                 } else {
                                     None
                                 };
@@ -1165,17 +1178,16 @@ impl<const N: usize> Frame<N> {
                                             .write_copy_of_slice(batch.vertices());
                                     }
                                 }
-                                *slot = TexSlot {
-                                    batch_id: batch.id,
+                                *slot = batch_id.map(|batch_id| TexSlot {
+                                    batch_id,
                                     revision: batch.revision,
                                     offset: offset as u32,
                                     len: len as u32,
-                                    uploaded: true,
-                                };
+                                });
                             }
                             offset += len;
                         }
-                        None => *slot = TexSlot::default(),
+                        None => *slot = None,
                     }
                 }
             }
