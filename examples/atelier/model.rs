@@ -847,8 +847,16 @@ impl Document {
     /// ancestor's, so a group's opacity control fades its members
     /// on canvas and in SVG export alike.
     pub fn effective_opacity(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.nodes.len());
-        let mut stack: Vec<(NodeId, u8)> = Vec::new();
+        let mut out = Vec::new();
+        self.effective_opacity_into(&mut out, &mut Vec::new());
+        out
+    }
+
+    /// Fill `out` with effective opacities reusing both storages,
+    /// so steady redraws allocate nothing after warmup.
+    pub fn effective_opacity_into(&self, out: &mut Vec<u8>, stack: &mut Vec<(NodeId, u8)>) {
+        out.clear();
+        stack.clear();
         for node in &self.nodes {
             while stack.last().is_some_and(|(id, _)| Some(*id) != node.parent) {
                 stack.pop();
@@ -858,7 +866,6 @@ impl Document {
             stack.push((node.id, opacity));
             out.push(opacity);
         }
-        out
     }
 
     /// Wrap nodes that share a parent in a new group inserted at the

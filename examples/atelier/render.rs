@@ -443,6 +443,11 @@ pub struct Painter {
     /// camera-only redraws until the geometry fingerprint moves.
     pub(crate) tess_cache:
         std::collections::HashMap<crate::model::NodeId, (u64, usize, Vec<[usize; 3]>)>,
+    /// Effective opacities cached by document version, with the
+    /// traversal stack retained: camera-only redraws reuse both.
+    opacities: Vec<u8>,
+    opacity_stack: Vec<(crate::model::NodeId, u8)>,
+    opacity_version: u64,
     image: Image,
 }
 
@@ -463,6 +468,9 @@ impl Painter {
             ancestor_stack: Vec::new(),
             indices: Vec::new(),
             tess_cache: std::collections::HashMap::new(),
+            opacities: Vec::new(),
+            opacity_stack: Vec::new(),
+            opacity_version: 0,
             image,
         }
     }
@@ -521,7 +529,12 @@ impl Painter {
             self.textured[0].reserve_triangles(indices.len().max(1))?;
         }
 
-        let opacities = editor.doc.effective_opacity();
+        if self.opacity_version != editor.doc.version {
+            editor
+                .doc
+                .effective_opacity_into(&mut self.opacities, &mut self.opacity_stack);
+            self.opacity_version = editor.doc.version;
+        }
         let mut visible = 0usize;
         Self::draw_grid(&mut self.flat[0], camera, layout_now, lo, hi)?;
         let mut cursor = SegmentCursor::default();
@@ -549,7 +562,7 @@ impl Painter {
                 &mut self.ear_indices,
                 &mut self.tess_cache,
                 node,
-                opacities.get(index).copied().unwrap_or(node.opacity),
+                self.opacities.get(index).copied().unwrap_or(node.opacity),
                 camera,
                 origin,
                 texture,
