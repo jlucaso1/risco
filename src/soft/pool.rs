@@ -39,10 +39,19 @@ unsafe impl Send for Job {}
 unsafe impl Sync for Job {}
 
 struct PoolState {
-    generation: u64,
-    job: Option<Job>,
-    shutdown: bool,
+    phase: Phase,
     last_done: Option<std::time::Instant>,
+}
+
+/// Pool lifecycle for one generation. A job exists only while
+/// its generation runs, and shutdown replaces both, so no state
+/// pairs a live job with a stale generation or a shutdown flag
+/// with work still published.
+#[derive(Clone, Copy)]
+enum Phase {
+    Idle { generation: u64 },
+    Running { generation: u64, job: Job },
+    Shutdown,
 }
 
 struct Shared {
@@ -134,9 +143,7 @@ impl WorkerPool {
         };
         let shared = Arc::new(Shared {
             state: Mutex::new(PoolState {
-                generation: 0,
-                job: None,
-                shutdown: false,
+                phase: Phase::Idle { generation: 0 },
                 last_done: None,
             }),
             work: Condvar::new(),
@@ -175,7 +182,7 @@ impl WorkerPool {
     fn shutdown_and_join(&mut self) {
         {
             let mut state = self.shared.state.lock().unwrap();
-            state.shutdown = true;
+            state.phase = Phase::Shutdown;
             self.shared.work.notify_all();
         }
         for handle in self.workers.drain(..) {
@@ -260,21 +267,29 @@ impl WorkerPool {
         }
         let generation = {
             let mut state = self.shared.state.lock().unwrap();
+            let Phase::Idle {
+                generation: current,
+            } = state.phase
+            else {
+                unreachable!("publish requires an idle pool: the previous join closed its job")
+            };
             // Zero means no job published yet to a spinning
             // worker, so the sequence skips it. No worker can
             // lag a cycle: publish waits for the previous join.
-            let next = state.generation.wrapping_add(1);
-            state.generation = if next == 0 { 1 } else { next };
-            state.job = Some(Job {
-                run,
-                ctx,
-                y0,
-                y1,
-                chunk,
-            });
+            let next = current.wrapping_add(1);
+            let generation = if next == 0 { 1 } else { next };
+            state.phase = Phase::Running {
+                generation,
+                job: Job {
+                    run,
+                    ctx,
+                    y0,
+                    y1,
+                    chunk,
+                },
+            };
             self.shared.next.store(0, Ordering::SeqCst);
             self.shared.done_count.store(0, Ordering::Release);
-            let generation = state.generation;
             self.shared.generation.store(generation, Ordering::Release);
             self.shared.work.notify_all();
             generation
@@ -294,13 +309,12 @@ impl WorkerPool {
             JOIN_SPIN_BUDGET,
         );
         let mut state = self.shared.state.lock().unwrap();
-        while state.generation == generation
+        while matches!(state.phase, Phase::Running { generation: running, .. } if running == generation)
             && self.shared.done_count.load(Ordering::Acquire) < self.threads - 1
         {
             state = self.shared.done.wait(state).unwrap();
         }
-        debug_assert!(state.job.is_some());
-        state.job = None;
+        state.phase = Phase::Idle { generation };
         state.last_done = Some(std::time::Instant::now());
     }
 }
@@ -324,14 +338,14 @@ fn worker_loop(shared: Arc<Shared>, id: usize) {
         let (job, generation) = {
             let mut state = shared.state.lock().unwrap();
             loop {
-                if state.shutdown {
-                    return;
+                match state.phase {
+                    Phase::Shutdown => return,
+                    Phase::Running {
+                        generation: running,
+                        job,
+                    } if running != seen => break (job, running),
+                    _ => state = shared.work.wait(state).unwrap(),
                 }
-                if state.generation != seen {
-                    let job = state.job.expect("generation bump publishes a job");
-                    break (job, state.generation);
-                }
-                state = shared.work.wait(state).unwrap();
             }
         };
         seen = generation;
