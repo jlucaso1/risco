@@ -1389,6 +1389,12 @@ fn is_zero_width(ch: char) -> bool {
     ) || (0x202A..=0x202E).contains(&(ch as u32))
         || (0x2060..=0x2064).contains(&(ch as u32))
         || (0x2066..=0x206F).contains(&(ch as u32))
+        // Variation selectors only choose a presentation the
+        // coverage atlas cannot show. Suppress them before mark
+        // resolution so they never consume a glyph slot, while
+        // grapheme clustering keeps them attached to their base.
+        || (0xFE00..=0xFE0F).contains(&(ch as u32))
+        || (0xE0100..=0xE01EF).contains(&(ch as u32))
         || (0xE0020..=0xE007F).contains(&(ch as u32))
 }
 
@@ -1978,6 +1984,26 @@ mod tests {
         assert!(font.glyph_info('c').is_some());
         assert!(font.glyph_info('a').is_none());
         assert_eq!(font.trim_idle(), 0);
+    }
+
+    #[test]
+    fn variation_selectors_do_not_consume_glyph_slots() {
+        let Some(path) = dejavu() else { return };
+        // One slot total: the sun fits, and its emoji presentation
+        // selector must not need a second slot or fail the line.
+        let budget = FontBudget {
+            atlas_width: 256,
+            atlas_height: 256,
+            max_glyphs: 1,
+            max_idle: 0,
+        };
+        let mut font = DynamicFont::with_budget(&path, 20, Some('?'), budget).unwrap();
+        let out = shaped(&mut font, "\u{2600}");
+        assert_eq!(glyphs(&out), vec!['\u{2600}']);
+        let out = shaped(&mut font, "\u{2600}\u{FE0F}");
+        assert_eq!(glyphs(&out), vec!['\u{2600}']);
+        assert_eq!(out[0].cluster, 0..6);
+        assert_eq!(font.stats().glyphs, 1);
     }
 
     #[test]
