@@ -204,9 +204,22 @@ struct Slot {
     height: u32,
     x: u32,
     y: u32,
-    cell_w: u32,
-    cell_h: u32,
     last_used: u64,
+}
+
+impl Slot {
+    // The cell is the bitmap plus its margin, so its size follows
+    // from the bitmap size instead of being stored beside it.
+    fn cell_size(&self) -> (u32, u32) {
+        if self.width == 0 {
+            (0, 0)
+        } else {
+            (
+                self.width + 2 * GLYPH_MARGIN,
+                self.height + 2 * GLYPH_MARGIN,
+            )
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -256,15 +269,14 @@ pub struct DynamicFont {
     revision: u64,
     dirty: [(u64, (u32, u32, u32, u32)); 2],
     covered_from: u64,
-    dirty_pending: (u32, u32, u32, u32),
-    has_pending: bool,
+    dirty_pending: Option<(u32, u32, u32, u32)>,
     scratch: Vec<ShapedGlyph>,
     items: Vec<Item>,
     chars: Vec<char>,
     byte_starts: Vec<usize>,
     clusters: Vec<(usize, usize)>,
     cluster_of: Vec<usize>,
-    forms: Vec<u8>,
+    forms: Vec<ArabicForm>,
     bidi_levels: Vec<u8>,
     bidi_class: Vec<crate::layout::Bidi>,
     bidi_visual: Vec<usize>,
@@ -285,6 +297,16 @@ const MAX_KERN_ENTRIES: usize = 8192;
 /// from a different font never reads one font's journal against
 /// another's revision.
 static NEXT_FONT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+type AtlasRect = (u32, u32, u32, u32);
+
+fn rect_union(a: AtlasRect, b: AtlasRect) -> AtlasRect {
+    let x0 = a.0.min(b.0);
+    let y0 = a.1.min(b.1);
+    let x1 = (a.0 + a.2).max(b.0 + b.2);
+    let y1 = (a.1 + a.3).max(b.1 + b.3);
+    (x0, y0, x1 - x0, y1 - y0)
+}
 
 fn mint_font_id() -> DrawResult<u64> {
     use std::sync::atomic::Ordering;
@@ -374,8 +396,7 @@ impl DynamicFont {
             revision: 0,
             dirty: [(0, (0, 0, 0, 0)), (0, (0, 0, 0, 0))],
             covered_from: 0,
-            dirty_pending: (0, 0, 0, 0),
-            has_pending: false,
+            dirty_pending: None,
             scratch: Vec::new(),
             items: Vec::new(),
             chars: Vec::new(),
@@ -475,13 +496,7 @@ impl DynamicFont {
             if rev > since && rect.2 > 0 && rect.3 > 0 {
                 union = Some(match union {
                     None => rect,
-                    Some((x, y, w, h)) => {
-                        let x0 = x.min(rect.0);
-                        let y0 = y.min(rect.1);
-                        let x1 = (x + w).max(rect.0 + rect.2);
-                        let y1 = (y + h).max(rect.1 + rect.3);
-                        (x0, y0, x1 - x0, y1 - y0)
-                    }
+                    Some(known) => rect_union(known, rect),
                 });
             }
         }
@@ -517,14 +532,15 @@ impl DynamicFont {
     }
 
     fn slot_uv(&self, slot: &Slot) -> [f32; 4] {
-        if slot.cell_w == 0 || slot.cell_h == 0 {
+        let (cell_w, cell_h) = slot.cell_size();
+        if cell_w == 0 {
             return [0.; 4];
         }
         [
             slot.x as f32 / self.budget.atlas_width as f32,
             slot.y as f32 / self.budget.atlas_height as f32,
-            (slot.x + slot.cell_w) as f32 / self.budget.atlas_width as f32,
-            (slot.y + slot.cell_h) as f32 / self.budget.atlas_height as f32,
+            (slot.x + cell_w) as f32 / self.budget.atlas_width as f32,
+            (slot.y + cell_h) as f32 / self.budget.atlas_height as f32,
         ]
     }
 
@@ -601,37 +617,21 @@ impl DynamicFont {
     /// journal once per shape call (see `flush_dirty`), because one
     /// wave of new glyphs would otherwise push its own sync point
     /// out of the two-entry journal and force a full upload.
-    fn note_dirty(&mut self, rect: (u32, u32, u32, u32)) {
-        if self.has_pending {
-            let cur = &mut self.dirty_pending;
-            let x1 = cur.0 + cur.2;
-            let y1 = cur.1 + cur.3;
-            cur.0 = cur.0.min(rect.0);
-            cur.1 = cur.1.min(rect.1);
-            cur.2 = x1.max(rect.0 + rect.2) - cur.0;
-            cur.3 = y1.max(rect.1 + rect.3) - cur.1;
-        } else {
-            self.dirty_pending = rect;
-            self.has_pending = true;
-        }
+    fn note_dirty(&mut self, rect: AtlasRect) {
+        self.dirty_pending = Some(match self.dirty_pending {
+            Some(cur) => rect_union(cur, rect),
+            None => rect,
+        });
     }
 
     fn flush_dirty(&mut self) {
-        if !self.has_pending {
+        let Some(rect) = self.dirty_pending.take() else {
             return;
-        }
-        self.has_pending = false;
+        };
         self.revision = self.revision.saturating_add(1);
         let revision = self.revision;
-        let rect = self.dirty_pending;
         if self.dirty[0].0 == revision {
-            let cur = &mut self.dirty[0].1;
-            let x1 = cur.0 + cur.2;
-            let y1 = cur.1 + cur.3;
-            cur.0 = cur.0.min(rect.0);
-            cur.1 = cur.1.min(rect.1);
-            cur.2 = x1.max(rect.0 + rect.2) - cur.0;
-            cur.3 = y1.max(rect.1 + rect.3) - cur.1;
+            self.dirty[0].1 = rect_union(self.dirty[0].1, rect);
             return;
         }
         let previous = core::mem::replace(&mut self.dirty[0], (revision, rect));
@@ -732,11 +732,12 @@ impl DynamicFont {
         };
         self.cache.remove(&(slot.face, slot.index));
         self.evictions += 1;
-        if slot.cell_w > 0 {
+        let (cell_w, cell_h) = slot.cell_size();
+        if cell_w > 0 {
             self.bitmap_glyphs = self.bitmap_glyphs.saturating_sub(1);
-            self.zero_rect(slot.x, slot.y, slot.cell_w, slot.cell_h);
-            self.note_dirty((slot.x, slot.y, slot.cell_w, slot.cell_h));
-            self.free_cell((slot.x, slot.y, slot.cell_w, slot.cell_h));
+            self.zero_rect(slot.x, slot.y, cell_w, cell_h);
+            self.note_dirty((slot.x, slot.y, cell_w, cell_h));
+            self.free_cell((slot.x, slot.y, cell_w, cell_h));
         }
         self.free_slots.push(id);
         // With no bitmap glyphs left, edge coalescing alone may
@@ -826,8 +827,6 @@ impl DynamicFont {
             height: staged.height,
             x: cell.0,
             y: cell.1,
-            cell_w,
-            cell_h,
             last_used: self.tick,
         };
         let id = match self.free_slots.pop() {
@@ -1005,7 +1004,7 @@ impl DynamicFont {
             }
         }
         self.forms.clear();
-        self.forms.resize(n, 0);
+        self.forms.resize(n, ArabicForm::Isolated);
         compute_arabic_forms(&self.chars, &mut self.forms);
         self.items.clear();
         // Levels come first: glyph selection at odd levels mirrors
@@ -1254,6 +1253,7 @@ impl DynamicFont {
         seq: u32,
     ) {
         let slot = self.slots[slot_id].as_ref().expect("resolved slot");
+        let (cell_w, cell_h) = slot.cell_size();
         self.items.push(Item {
             slot: slot_id,
             face: slot.face,
@@ -1263,8 +1263,8 @@ impl DynamicFont {
             advance: slot.advance,
             bearing_x: slot.bearing_x,
             bearing_top: slot.bearing_top,
-            cell_w: slot.cell_w,
-            cell_h: slot.cell_h,
+            cell_w,
+            cell_h,
             mark,
             seq,
             first,
@@ -1370,8 +1370,7 @@ impl DynamicFont {
                 return Ok(Some(alef_idx + 1));
             }
         }
-        let form = self.forms[i] as usize;
-        let pf = forms[form.min(3)];
+        let pf = forms[self.forms[i] as usize];
         let preferred = self.first_face(ch);
         let mut resolved = if pf != '\0' {
             self.resolve_and_ensure(pf, preferred)?
@@ -1635,9 +1634,21 @@ fn scan_joining(chars: &[char], start: usize, step: isize) -> Option<Joining> {
     None
 }
 
-/// Presentation form index per char: 0 isolated, 1 initial, 2 medial,
-/// 3 final. Non-Arabic chars keep 0 and never read the entry.
-fn compute_arabic_forms(chars: &[char], out: &mut [u8]) {
+// Variant order matches the ARABIC_PF columns, so a form indexes
+// its entry directly and no out-of-range form is representable.
+#[derive(Clone, Copy, Default)]
+#[repr(u8)]
+enum ArabicForm {
+    #[default]
+    Isolated,
+    Initial,
+    Medial,
+    Final,
+}
+
+/// Presentation form per char. Non-Arabic chars keep the isolated
+/// form and never read the entry.
+fn compute_arabic_forms(chars: &[char], out: &mut [ArabicForm]) {
     for i in 0..chars.len() {
         let own = arabic_joining(chars[i]);
         if !matches!(own, Joining::Dual | Joining::Right | Joining::Non) {
@@ -1656,10 +1667,10 @@ fn compute_arabic_forms(chars: &[char], out: &mut [u8]) {
         let to_prev = prev.is_some_and(|p| joins_backward(p, own));
         let to_next = next.is_some_and(|nx| joins_backward(own, nx));
         out[i] = match (to_prev, to_next) {
-            (true, true) => 2,
-            (false, true) => 1,
-            (true, false) => 3,
-            (false, false) => 0,
+            (true, true) => ArabicForm::Medial,
+            (false, true) => ArabicForm::Initial,
+            (true, false) => ArabicForm::Final,
+            (false, false) => ArabicForm::Isolated,
         };
     }
 }
@@ -2429,11 +2440,12 @@ mod tests {
             shaped(&mut font, texts[round % texts.len()]);
             let mut rects: Vec<(u32, u32, u32, u32)> = Vec::new();
             for slot in font.slots.iter().flatten() {
-                if slot.cell_w == 0 {
+                let (cell_w, cell_h) = slot.cell_size();
+                if cell_w == 0 {
                     continue;
                 }
-                assert!(slot.x + slot.cell_w <= 128 && slot.y + slot.cell_h <= 128);
-                rects.push((slot.x, slot.y, slot.cell_w, slot.cell_h));
+                assert!(slot.x + cell_w <= 128 && slot.y + cell_h <= 128);
+                rects.push((slot.x, slot.y, cell_w, cell_h));
             }
             let disjoint = |a: &(u32, u32, u32, u32), b: &(u32, u32, u32, u32)| {
                 a.0 + a.2 <= b.0 || b.0 + b.2 <= a.0 || a.1 + a.3 <= b.1 || b.1 + b.3 <= a.1
