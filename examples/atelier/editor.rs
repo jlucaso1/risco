@@ -1565,13 +1565,7 @@ impl Editor {
             return;
         }
         // Resolve root subtrees once, in document order.
-        let mut spans: Vec<(usize, usize)> = roots
-            .iter()
-            .filter_map(|id| self.doc.index(*id))
-            .map(|index| self.doc.subtree_range(index))
-            .collect();
-        spans.sort_unstable();
-        spans.dedup();
+        let spans = self.root_spans(&roots);
         let clones_needed: usize = spans.iter().map(|(start, end)| end - start).sum();
         // Preflight ID capacity: a partial duplicate inserted
         // before mint() fails would leave the document changed
@@ -1626,14 +1620,10 @@ impl Editor {
     }
 
     pub fn copy_selection(&mut self) {
-        let mut roots = self.movers();
-        roots.sort_by_key(|id| self.doc.index(*id).unwrap_or(usize::MAX));
+        let roots = self.movers();
+        let spans = self.root_spans(&roots);
         self.clipboard.clear();
-        for id in roots {
-            let Some(index) = self.doc.index(id) else {
-                continue;
-            };
-            let (start, end) = self.doc.subtree_range(index);
+        for (start, end) in spans {
             self.clipboard.push(self.doc.nodes[start..end].to_vec());
         }
     }
@@ -1648,6 +1638,10 @@ impl Editor {
         if self.clipboard.is_empty() {
             return;
         }
+        // Commit an active drag first, or releasing it later
+        // pushes the drag-start snapshot above the paste and
+        // reverses their undo order.
+        self.end_drag_for_structural_edit();
         let clones_needed: usize = self.clipboard.iter().map(Vec::len).sum();
         if u64::from(self.doc.next_id) + clones_needed as u64 > u64::from(u32::MAX) {
             return;
