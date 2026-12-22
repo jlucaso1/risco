@@ -910,8 +910,15 @@ impl Painter {
                     if let Some((_, _, triangles)) = hit {
                         emit_triangles(flat, ring, triangles, color)?;
                     } else {
+                        // Clip in local coordinates: screen-space
+                        // points at tiny zoom lose the winding to
+                        // float cancellation, and the empty result
+                        // would stay cached at every zoom. Local
+                        // ring indices match the screen ring.
+                        scratch.clear();
+                        flatten_path_into(anchors, true, scratch, |point| point);
                         let mut triangles = Vec::new();
-                        triangulate_clip(ring, ear_indices, &mut triangles);
+                        triangulate_clip(scratch, ear_indices, &mut triangles);
                         // Bounded admission: once full, keep the
                         // retained entries instead of flushing them
                         // all, which would make every retained path
@@ -949,8 +956,20 @@ impl Painter {
                         if let Some((_, _, triangles)) = hit {
                             emit_triangles(flat, stroke_outer, triangles, color)?;
                         } else {
+                            // Same local-space clip as the fill:
+                            // the outward contour in local units
+                            // keeps its winding at any zoom.
+                            scratch.clear();
+                            flatten_path_into(anchors, true, scratch, |point| point);
+                            let mut local_outer = Vec::new();
+                            outer_ring_into(
+                                scratch,
+                                stroke.width * 0.5,
+                                outward_plus,
+                                &mut local_outer,
+                            );
                             let mut triangles = Vec::new();
-                            triangulate_clip(stroke_outer, ear_indices, &mut triangles);
+                            triangulate_clip(&local_outer, ear_indices, &mut triangles);
                             if stroke_cache.len() < 64 || stroke_cache.contains_key(&node.id) {
                                 stroke_cache
                                     .insert(node.id, (fingerprint, ring.len(), triangles.clone()));
@@ -1755,6 +1774,48 @@ mod tests {
         render_frame(&mut painter, &mut editor, [800., 600.]);
         let recached = painter.tess_cache.get(&id).expect("cache kept");
         assert_ne!(recached.0, fingerprint);
+    }
+
+    #[test]
+    fn tiny_path_fill_tessellates_at_any_zoom() {
+        // First rendered zoomed out, the cached fill must not
+        // be the empty screen-space clip: zooming in reuses it.
+        let mut doc = Document::empty("t");
+        let id = doc.mint().unwrap();
+        let mut node = Node::new(
+            id,
+            "path",
+            Kind::Path {
+                anchors: vec![
+                    Anchor::plain(Vec2::new(0., 0.)),
+                    Anchor::plain(Vec2::new(1., 0.)),
+                    Anchor::plain(Vec2::new(1., 1.)),
+                    Anchor::plain(Vec2::new(0., 1.)),
+                ],
+                closed: true,
+            },
+            Xform::new(Vec2::new(300., 300.), Vec2::new(1., 1.)),
+        );
+        node.fill = Some(WHITE);
+        doc.add(None, node);
+        let (mut editor, mut painter) = harness(doc);
+        editor.sync_layout([800., 600.]);
+        editor.camera.zoom = 0.05;
+        render_frame(&mut painter, &mut editor, [800., 600.]);
+        assert!(
+            painter
+                .tess_cache
+                .get(&id)
+                .is_some_and(|(_, _, triangles)| !triangles.is_empty()),
+            "zoomed-out clip must not cache empty"
+        );
+        editor.camera.zoom = 16.;
+        editor.camera.origin = Vec2::new(290., 290.);
+        render_frame(&mut painter, &mut editor, [800., 600.]);
+        assert_eq!(
+            coverage(&painter, WHITE, editor.to_screen(Vec2::new(300.4, 300.6))),
+            1
+        );
     }
 
     #[test]

@@ -1894,7 +1894,24 @@ impl Editor {
             }
             let (nlo, nhi) = node.xform.aabb();
             if nhi.x >= lo.x && nhi.y >= lo.y && nlo.x <= hi.x && nlo.y <= hi.y {
-                found.push(node.id);
+                // Promote to the outermost group, like canvas
+                // picking: selecting members individually would
+                // lose the grouping on copy and leave an empty
+                // group on delete.
+                let mut id = node.id;
+                let mut parent = node.parent;
+                while let Some(parent_id) = parent {
+                    let Some(at) = self.doc.index(parent_id) else {
+                        break;
+                    };
+                    if matches!(self.doc.nodes[at].kind, Kind::Group) {
+                        id = parent_id;
+                    }
+                    parent = self.doc.nodes[at].parent;
+                }
+                if !found.contains(&id) {
+                    found.push(id);
+                }
             }
         }
         self.scratch = candidates;
@@ -4989,6 +5006,32 @@ mod tests {
         editor.select_all();
         editor.delete_selection();
         assert!(editor.doc.nodes.is_empty(), "delete leaves no empty group");
+    }
+
+    #[test]
+    fn marquee_selects_group_root_for_copy_and_delete() {
+        let mut doc = Document::empty("t");
+        let a = add(&mut doc, None, "a", Kind::Rect, [100., 100.], [40., 40.]);
+        let b = add(&mut doc, None, "b", Kind::Rect, [160., 100.], [40., 40.]);
+        let mut editor = Editor::new(doc);
+        editor.selection = vec![a, b];
+        editor.group_selection();
+        let group_id = editor.selection[0];
+        editor.fit_all(SIZE);
+        editor.finish_marquee(Vec2::new(90., 90.), Vec2::new(210., 150.), false);
+        assert_eq!(editor.selection, [group_id]);
+        editor.copy_selection();
+        editor.paste();
+        assert_eq!(
+            editor
+                .doc
+                .nodes
+                .iter()
+                .filter(|node| matches!(node.kind, Kind::Group))
+                .count(),
+            2,
+            "paste must keep the grouping"
+        );
     }
 
     #[test]
