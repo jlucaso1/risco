@@ -1015,8 +1015,10 @@ impl Editor {
         }
         self.scratch = candidates;
         if additive {
+            let mut existing = self.selection.clone();
+            existing.sort_unstable();
             for id in found {
-                if !self.selection.contains(&id) {
+                if existing.binary_search(&id).is_err() {
                     self.selection.push(id);
                 }
             }
