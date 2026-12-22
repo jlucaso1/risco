@@ -85,8 +85,9 @@ pub enum Focus {
     Field(FieldId),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tool {
+    #[default]
     Move,
     Frame,
     Rect,
@@ -307,6 +308,16 @@ impl EditState {
         self.caret = at;
     }
 
+    /// Move the caret, extending the selection when `extend` is
+    /// set (Shift held) and collapsing it otherwise.
+    pub fn move_to(&mut self, at: usize, extend: bool) {
+        if extend {
+            self.extend_to(at);
+        } else {
+            self.collapse(at);
+        }
+    }
+
     pub fn select_range(&mut self, lo: usize, hi: usize) {
         self.anchor = Some(lo);
         self.caret = hi;
@@ -406,20 +417,28 @@ pub struct TextEdit {
     before: Document,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 enum DragSummary {
+    #[default]
     None,
     Pan,
     Move(Vec2),
     Resize(Vec2),
     Rotate(Vec2),
-    Create { tool: Tool, start: Vec2, cur: Vec2 },
-    Marquee { start: Vec2, cur: Vec2 },
+    Create {
+        tool: Tool,
+        start: Vec2,
+        cur: Vec2,
+    },
+    Marquee {
+        start: Vec2,
+        cur: Vec2,
+    },
     PenNew(Vec2),
     PenEdit(Vec2),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Presented {
     doc_version: u64,
     origin_bits: [u32; 2],
@@ -500,6 +519,24 @@ pub struct Editor {
     paste_count: u32,
     last_press: Option<(Vec2, std::time::Instant)>,
     version_counter: u64,
+}
+
+/// Place every moved node at its drag-start origin plus `delta`,
+/// touching the document only when a position actually changes.
+fn apply_move_starts(doc: &mut Document, starts: &[(usize, Vec2)], delta: Vec2) {
+    let mut changed = false;
+    for &(index, origin) in starts {
+        if let Some(node) = doc.nodes.get_mut(index) {
+            let next = clamp_origin(origin + delta);
+            if node.xform.origin != next {
+                node.xform.origin = next;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        doc.touch();
+    }
 }
 
 fn clamp_origin(origin: Vec2) -> Vec2 {
@@ -875,12 +912,7 @@ impl Editor {
         }
         let layout_now = layout::compute(size);
         for field in FieldId::ORDER {
-            let rect = if field == FieldId::DocName {
-                let rect = layout_now.doc_name_rect();
-                (rect.size.width > 0.).then_some(rect)
-            } else {
-                layout_now.inspector_field_rect(field)
-            };
+            let rect = self.field_rect(field, layout_now);
             if rect.is_some_and(|rect| {
                 layout::rect_contains(rect, self.pointer) && self.field_applicable(field)
             }) {
@@ -917,28 +949,9 @@ impl Editor {
         let focus = self.focus_index();
         let dirty = self.is_dirty();
         let hover_row = self.hover_row(size);
-        let presented = self.presented.get_or_insert_with(|| Presented {
-            doc_version: 0,
-            origin_bits: [0; 2],
-            zoom_bits: 0,
-            size_bits: [0; 2],
-            selection: Vec::new(),
-            tool: self.tool,
-            drag: DragSummary::None,
-            pen: (0, [0, 0]),
-            text: (-1, -1, -1),
-            guides: 0,
-            focus: 0,
-            edit_buffer: String::new(),
-            field_error: false,
-            field_edit: EditState::default(),
-            layer_scroll: 0,
-            slider: false,
-            status: String::new(),
-            dirty: false,
-            snap: false,
-            hover_row: -1,
-        });
+        // Every field is overwritten below before the snapshot
+        // is read, so the default placeholder never presents.
+        let presented = self.presented.get_or_insert_with(Presented::default);
         presented.doc_version = self.doc.version;
         presented.origin_bits = [
             self.camera.origin.x.to_bits(),
@@ -1288,22 +1301,6 @@ impl Editor {
             .collect()
     }
 
-    fn apply_move_starts(&mut self, starts: &[(usize, Vec2)], delta: Vec2) {
-        let mut changed = false;
-        for &(index, origin) in starts {
-            if let Some(node) = self.doc.nodes.get_mut(index) {
-                let next = clamp_origin(origin + delta);
-                if node.xform.origin != next {
-                    node.xform.origin = next;
-                    changed = true;
-                }
-            }
-        }
-        if changed {
-            self.doc.touch();
-        }
-    }
-
     fn subtree_starts(&self, id: NodeId) -> Vec<SubtreeStart> {
         let Some(index) = self.doc.index(id) else {
             return Vec::new();
@@ -1540,21 +1537,10 @@ impl Editor {
         let color = PALETTE[self.next_color % PALETTE.len()];
         self.next_color = self.next_color.wrapping_add(1);
         match &node.kind {
-            Kind::Frame => {
-                node.fill = Some([255, 255, 255, 255]);
-            }
-            Kind::Line => {
-                node.stroke = Some(Stroke { color, width: 4. });
-            }
-            Kind::Text { .. } => {
-                node.fill = Some([238, 245, 255, 255]);
-            }
-            Kind::Image => {
-                node.fill = Some([255, 255, 255, 255]);
-            }
-            _ => {
-                node.fill = Some(color);
-            }
+            Kind::Frame | Kind::Image => node.fill = Some(WHITE),
+            Kind::Line => node.stroke = Some(Stroke { color, width: 4. }),
+            Kind::Text { .. } => node.fill = Some([238, 245, 255, 255]),
+            _ => node.fill = Some(color),
         }
         let is_text = matches!(node.kind, Kind::Text { .. });
         let parent = if matches!(tool, Tool::Frame) {
@@ -2288,6 +2274,15 @@ impl Editor {
         }
     }
 
+    /// Word range at a byte cursor in a text node, for double-click
+    /// selection inside and outside an active edit.
+    fn word_at(&self, id: NodeId, cursor: usize) -> Option<(usize, usize)> {
+        self.doc.get(id).and_then(|node| match &node.kind {
+            Kind::Text { content, .. } => Some(word_range_at(content, cursor)),
+            _ => None,
+        })
+    }
+
     fn text_cursor_at(&mut self, id: NodeId, world: Vec2) -> usize {
         let Some(node) = self.doc.get(id) else {
             return 0;
@@ -2314,12 +2309,7 @@ impl Editor {
                 // The renderer shifts each line by its alignment inside
                 // the box. Clicks compare against the shifted run.
                 let line_w = self.font.measure(line, scale).map_or(0., |m| m.width);
-                let box_w = node.xform.size.x;
-                let align_offset = match align {
-                    Align::Left => 0.,
-                    Align::Center => ((box_w - line_w) * 0.5).max(0.),
-                    Align::Right => (box_w - line_w).max(0.),
-                };
+                let align_offset = align.offset(node.xform.size.x, line_w);
                 let local_x = local.x - align_offset;
                 let mut x = 0f32;
                 let mut best = offset;
@@ -2330,10 +2320,7 @@ impl Editor {
                         best_dist = dist;
                         best = offset + at;
                     }
-                    let width = crate::GLYPHS
-                        .binary_search_by_key(&ch, |glyph| glyph.ch)
-                        .map_or(5, |index| crate::GLYPHS[index].width);
-                    x += (width + 1) as f32 * scale;
+                    x += (self.glyph_width(ch) + 1) as f32 * scale;
                 }
                 if (x - local_x).abs() < best_dist {
                     best = offset + line.len();
@@ -2386,11 +2373,8 @@ impl Editor {
         let inserted = replacement.len();
         self.edit_text_mut(|content, state| {
             content.replace_range(lo..hi, replacement);
-            state.caret = lo + inserted;
+            state.collapse(lo + inserted);
         });
-        if let Some(edit) = &mut self.text_edit {
-            edit.edit.anchor = None;
-        }
     }
 
     fn delete_text_range(&mut self) -> bool {
@@ -2407,11 +2391,8 @@ impl Editor {
         }
         self.edit_text_mut(|content, state| {
             content.replace_range(lo..hi, "");
-            state.caret = lo;
+            state.collapse(lo);
         });
-        if let Some(edit) = &mut self.text_edit {
-            edit.edit.anchor = None;
-        }
         true
     }
 
@@ -2521,11 +2502,7 @@ impl Editor {
                     Self::next_char_boundary(content, state.caret)
                 };
                 if let Some(edit) = &mut self.text_edit {
-                    if shift {
-                        edit.edit.extend_to(target);
-                    } else {
-                        edit.edit.collapse(target);
-                    }
+                    edit.edit.move_to(target, shift);
                 }
             }
             Key::UP | Key::DOWN => {
@@ -2542,17 +2519,9 @@ impl Editor {
                 };
                 let (line_start, _) = line_bounds(content, state.caret);
                 let column = content[line_start..state.caret].chars().count();
-                let target = if key == Key::UP {
-                    prev_line_cursor(content, state.caret, column)
-                } else {
-                    next_line_cursor(content, state.caret, column)
-                };
+                let target = line_cursor(content, state.caret, column, key == Key::DOWN);
                 if let Some(edit) = &mut self.text_edit {
-                    if shift {
-                        edit.edit.extend_to(target);
-                    } else {
-                        edit.edit.collapse(target);
-                    }
+                    edit.edit.move_to(target, shift);
                 }
             }
             Key::HOME | Key::END => {
@@ -2573,11 +2542,7 @@ impl Editor {
                 };
                 if let Some(edit) = &mut self.text_edit {
                     let target = if key == Key::HOME { start } else { end };
-                    if shift {
-                        edit.edit.extend_to(target);
-                    } else {
-                        edit.edit.collapse(target);
-                    }
+                    edit.edit.move_to(target, shift);
                 }
             }
             _ => {}
@@ -2722,23 +2687,21 @@ impl Editor {
         true
     }
 
-    fn field_undo_once(&mut self) {
-        let Some((buffer, state)) = self.field_undo.pop() else {
+    fn field_history_jump(&mut self, undo: bool) {
+        let Some((buffer, state)) = if undo {
+            &mut self.field_undo
+        } else {
+            &mut self.field_redo
+        }
+        .pop() else {
             return;
         };
-        self.field_redo
-            .push((self.edit_buffer.clone(), self.field_edit));
-        self.edit_buffer = buffer;
-        self.field_edit = state;
-        self.field_error = false;
-    }
-
-    fn field_redo_once(&mut self) {
-        let Some((buffer, state)) = self.field_redo.pop() else {
-            return;
-        };
-        self.field_undo
-            .push((self.edit_buffer.clone(), self.field_edit));
+        if undo {
+            &mut self.field_redo
+        } else {
+            &mut self.field_undo
+        }
+        .push((self.edit_buffer.clone(), self.field_edit));
         self.edit_buffer = buffer;
         self.field_edit = state;
         self.field_error = false;
@@ -2802,8 +2765,9 @@ impl Editor {
 
     /// A press on a field places the caret, anchors a possible
     /// drag selection, and a second quick press selects the word.
-    fn field_press(&mut self, field: FieldId, layout_now: layout::Layout) {
-        let at = self.field_caret_at(field, layout_now);
+    /// Whether this press is the second of a double press at the
+    /// pointer, consuming the pair so a third press starts fresh.
+    fn take_double_press(&mut self) -> bool {
         let now = std::time::Instant::now();
         let is_double = self.last_press.is_some_and(|(previous, when)| {
             (previous - self.pointer).len() <= 6.
@@ -2814,6 +2778,12 @@ impl Editor {
         } else {
             Some((self.pointer, now))
         };
+        is_double
+    }
+
+    fn field_press(&mut self, field: FieldId, layout_now: layout::Layout) {
+        let at = self.field_caret_at(field, layout_now);
+        let is_double = self.take_double_press();
         if is_double {
             let (lo, hi) = word_range_at(&self.edit_buffer, at);
             self.field_edit.select_range(lo, hi);
@@ -3040,14 +3010,14 @@ impl Editor {
                 }
                 Key::Z => {
                     if shift {
-                        self.field_redo_once();
+                        self.field_history_jump(false);
                     } else {
-                        self.field_undo_once();
+                        self.field_history_jump(true);
                     }
                     return;
                 }
                 Key::Y => {
-                    self.field_redo_once();
+                    self.field_history_jump(false);
                     return;
                 }
                 _ => {}
@@ -3122,11 +3092,7 @@ impl Editor {
                 } else {
                     Self::next_char_boundary(&self.edit_buffer, caret)
                 };
-                if shift {
-                    self.field_edit.extend_to(target);
-                } else {
-                    self.field_edit.collapse(target);
-                }
+                self.field_edit.move_to(target, shift);
             }
             Key::HOME | Key::END => {
                 let target = if key == Key::HOME {
@@ -3134,11 +3100,7 @@ impl Editor {
                 } else {
                     self.edit_buffer.len()
                 };
-                if shift {
-                    self.field_edit.extend_to(target);
-                } else {
-                    self.field_edit.collapse(target);
-                }
+                self.field_edit.move_to(target, shift);
             }
             _ => {}
         }
@@ -3334,23 +3296,17 @@ impl Editor {
                 }
                 self.doc.touch();
             }
-            InspectorButton::FillNone => {
+            InspectorButton::FillNone | InspectorButton::StrokeNone => {
                 let Some(id) = self.single().map(|node| node.id) else {
                     return;
                 };
                 self.push_undo_before();
                 if let Some(node) = self.doc.get_mut(id) {
-                    node.fill = None;
-                }
-                self.doc.touch();
-            }
-            InspectorButton::StrokeNone => {
-                let Some(id) = self.single().map(|node| node.id) else {
-                    return;
-                };
-                self.push_undo_before();
-                if let Some(node) = self.doc.get_mut(id) {
-                    node.stroke = None;
+                    if button == InspectorButton::FillNone {
+                        node.fill = None;
+                    } else {
+                        node.stroke = None;
+                    }
                 }
                 self.doc.touch();
             }
@@ -3597,8 +3553,9 @@ impl Editor {
                             *slot = subtree;
                         }
                     }
-                    Drag::Create { cur_world, .. } => *cur_world = world,
-                    Drag::Marquee { cur_world, .. } => *cur_world = world,
+                    Drag::Create { cur_world, .. } | Drag::Marquee { cur_world, .. } => {
+                        *cur_world = world
+                    }
                     Drag::PenNew => {
                         if let Some(pen) = &mut self.pen
                             && let Some(anchor) = pen.anchors.last_mut()
@@ -3680,14 +3637,9 @@ impl Editor {
             } => {
                 if button == PointerButton::LEFT {
                     if let Focus::Field(active) = self.focus {
-                        let doc_rect = layout_now.doc_name_rect();
-                        let inside = if active == FieldId::DocName {
-                            layout::rect_contains(doc_rect, self.pointer)
-                        } else {
-                            layout_now
-                                .inspector_field_rect(active)
-                                .is_some_and(|rect| layout::rect_contains(rect, self.pointer))
-                        };
+                        let inside = self
+                            .field_rect(active, layout_now)
+                            .is_some_and(|rect| layout::rect_contains(rect, self.pointer));
                         if inside {
                             self.field_press(active, layout_now);
                             return;
@@ -3752,22 +3704,8 @@ impl Editor {
                     if inside {
                         let id = edit_id.expect("inside implies an edit");
                         let cursor = self.text_cursor_at(id, world);
-                        let now = std::time::Instant::now();
-                        let is_double = self.last_press.is_some_and(|(previous, when)| {
-                            (previous - self.pointer).len() <= 6.
-                                && now.duration_since(when) <= std::time::Duration::from_millis(400)
-                        });
-                        self.last_press = if is_double {
-                            None
-                        } else {
-                            Some((self.pointer, now))
-                        };
-                        let word = is_double.then(|| {
-                            self.doc.get(id).and_then(|node| match &node.kind {
-                                Kind::Text { content, .. } => Some(word_range_at(content, cursor)),
-                                _ => None,
-                            })
-                        });
+                        let is_double = self.take_double_press();
+                        let word = is_double.then(|| self.word_at(id, cursor));
                         let shift = self.shift_held();
                         if let Some(edit) = &mut self.text_edit {
                             if let Some(Some((lo, hi))) = word {
@@ -3813,16 +3751,7 @@ impl Editor {
                     }
                     Tool::Pen => self.pen_press(world),
                     Tool::Move | Tool::Hand => {
-                        let now = std::time::Instant::now();
-                        let is_double = self.last_press.is_some_and(|(previous, at)| {
-                            (previous - self.pointer).len() <= 6.
-                                && now.duration_since(at) <= std::time::Duration::from_millis(400)
-                        });
-                        self.last_press = if is_double {
-                            None
-                        } else {
-                            Some((self.pointer, now))
-                        };
+                        let is_double = self.take_double_press();
                         if self.tool == Tool::Move
                             && let Some(hit) = self.handle_at(self.pointer)
                         {
@@ -3838,12 +3767,7 @@ impl Editor {
                                         .is_some_and(|node| matches!(node.kind, Kind::Text { .. }))
                                 {
                                     let cursor = self.text_cursor_at(id, world);
-                                    let word = self.doc.get(id).and_then(|node| match &node.kind {
-                                        Kind::Text { content, .. } => {
-                                            Some(word_range_at(content, cursor))
-                                        }
-                                        _ => None,
-                                    });
+                                    let word = self.word_at(id, cursor);
                                     self.select_only(id);
                                     self.start_text_edit(id, cursor);
                                     if let (Some(edit), Some((lo, hi))) =
@@ -4032,19 +3956,7 @@ impl Editor {
                 &mut self.snap_guides,
             );
         }
-        let mut changed = false;
-        for (index, origin) in starts.iter() {
-            if let Some(node) = self.doc.nodes.get_mut(*index) {
-                let next = clamp_origin(*origin + delta);
-                if node.xform.origin != next {
-                    node.xform.origin = next;
-                    changed = true;
-                }
-            }
-        }
-        if changed {
-            self.doc.touch();
-        }
+        apply_move_starts(&mut self.doc, starts, delta);
     }
 
     fn set_modifier(&mut self, key: Key, down: bool) {
@@ -4198,7 +4110,7 @@ impl Editor {
                 };
                 self.push_undo_before();
                 let starts = self.move_starts();
-                self.apply_move_starts(&starts, delta);
+                apply_move_starts(&mut self.doc, &starts, delta);
             }
             Key::EQUAL => self.zoom_center(1.2, size),
             Key::MINUS => self.zoom_center(1. / 1.2, size),
@@ -4257,14 +4169,6 @@ fn line_cursor(content: &str, at: usize, column: usize, forward: bool) -> usize 
         cursor = Editor::next_char_boundary(content, cursor).min(target_end);
     }
     cursor
-}
-
-fn prev_line_cursor(content: &str, at: usize, column: usize) -> usize {
-    line_cursor(content, at, column, false)
-}
-
-fn next_line_cursor(content: &str, at: usize, column: usize) -> usize {
-    line_cursor(content, at, column, true)
 }
 
 pub fn snap_point_to_grid(point: Vec2, step: f32, tol: f32) -> Vec2 {
@@ -4472,6 +4376,12 @@ mod tests {
         let mut editor = demo();
         editor.fit_all(SIZE2);
         editor
+    }
+
+    fn hero_fit2() -> (Editor, NodeId) {
+        let mut editor = demo_fit2();
+        let hero_id = select_named(&mut editor, "Hero");
+        (editor, hero_id)
     }
 
     fn empty_editor() -> Editor {
@@ -5129,8 +5039,7 @@ mod tests {
 
     #[test]
     fn inspector_x_field_commits_rejects_and_cancels() {
-        let mut editor = demo_fit2();
-        let hero_id = select_named(&mut editor, "Hero");
+        let (mut editor, hero_id) = hero_fit2();
         let layout_now = crate::layout::compute(SIZE2);
         let field = layout_now.inspector_field_rect(FieldId::X).unwrap();
         tap_rect(&mut editor, SIZE2, field);
@@ -5172,10 +5081,7 @@ mod tests {
 
     #[test]
     fn field_typing_inserts_at_the_caret_instead_of_replacing() {
-        let mut editor = Editor::new(demo_document());
-        editor.fit_all(SIZE2);
-        let hero_id = named(&editor, "Hero").id;
-        editor.selection = vec![hero_id];
+        let (mut editor, _) = hero_fit2();
         let layout_now = crate::layout::compute(SIZE2);
         let field = layout_now.inspector_field_rect(FieldId::X).unwrap();
         tap_rect(&mut editor, SIZE2, field);
@@ -5201,10 +5107,7 @@ mod tests {
 
     #[test]
     fn field_ctrl_a_selects_all_and_selection_edits_replace() {
-        let mut editor = Editor::new(demo_document());
-        editor.fit_all(SIZE2);
-        let hero_id = named(&editor, "Hero").id;
-        editor.selection = vec![hero_id];
+        let (mut editor, _) = hero_fit2();
         let layout_now = crate::layout::compute(SIZE2);
         let field = layout_now.inspector_field_rect(FieldId::X).unwrap();
         tap_rect(&mut editor, SIZE2, field);
@@ -5225,8 +5128,7 @@ mod tests {
 
     #[test]
     fn field_word_jump_and_ctrl_z_edit_the_buffer() {
-        let mut editor = Editor::new(demo_document());
-        editor.fit_all(SIZE2);
+        let mut editor = demo_fit2();
         editor.doc.name = "hello world demo".to_string();
         let layout_now = crate::layout::compute(SIZE2);
         tap_rect(&mut editor, SIZE2, layout_now.doc_name_rect());
@@ -5248,10 +5150,7 @@ mod tests {
 
     #[test]
     fn field_click_positions_caret_and_drag_selects() {
-        let mut editor = Editor::new(demo_document());
-        editor.fit_all(SIZE2);
-        let hero_id = named(&editor, "Hero").id;
-        editor.selection = vec![hero_id];
+        let (mut editor, _) = hero_fit2();
         let layout_now = crate::layout::compute(SIZE2);
         let rect = layout_now.inspector_field_rect(FieldId::X).unwrap();
         let one = editor.font.measure("6", 1.).unwrap().width;
@@ -5309,10 +5208,7 @@ mod tests {
 
     #[test]
     fn hover_cursor_matches_the_region_under_the_pointer() {
-        let mut editor = Editor::new(demo_document());
-        editor.fit_all(SIZE2);
-        let hero_id = named(&editor, "Hero").id;
-        editor.selection = vec![hero_id];
+        let (mut editor, _) = hero_fit2();
         let layout_now = crate::layout::compute(SIZE2);
         let field = layout_now.inspector_field_rect(FieldId::X).unwrap();
         editor.input(enter([field.origin.x + 10., field.origin.y + 10.]), SIZE2);
@@ -5327,10 +5223,7 @@ mod tests {
 
     #[test]
     fn typing_in_a_field_never_fires_tool_shortcuts() {
-        let mut editor = Editor::new(demo_document());
-        editor.fit_all(SIZE2);
-        let hero_id = named(&editor, "Hero").id;
-        editor.selection = vec![hero_id];
+        let (mut editor, _) = hero_fit2();
         editor.tool = Tool::Rect;
         let layout_now = crate::layout::compute(SIZE2);
         let field = layout_now.inspector_field_rect(FieldId::X).unwrap();
@@ -5402,8 +5295,7 @@ mod tests {
 
     #[test]
     fn opacity_slider_swatch_and_topbar_undo_work() {
-        let mut editor = demo_fit2();
-        let hero_id = select_named(&mut editor, "Hero");
+        let (mut editor, hero_id) = hero_fit2();
         let layout_now = crate::layout::compute(SIZE2);
         let track = layout_now
             .inspector_slider_rect(crate::layout::SliderKind::Opacity)
@@ -5520,8 +5412,8 @@ mod tests {
 
     #[test]
     fn down_cursor_clamps_to_the_short_line_end() {
-        assert_eq!(next_line_cursor("abcd\nx\nyz", 3, 3), 6);
-        assert_eq!(next_line_cursor("abcd\nxy\nyz", 3, 3), 7);
+        assert_eq!(line_cursor("abcd\nx\nyz", 3, 3, true), 6);
+        assert_eq!(line_cursor("abcd\nxy\nyz", 3, 3, true), 7);
     }
 
     #[test]
@@ -5763,8 +5655,7 @@ mod tests {
 
     #[test]
     fn slider_gesture_stays_on_its_starting_node_after_tab() {
-        let mut editor = demo_fit2();
-        let hero_id = select_named(&mut editor, "Hero");
+        let (mut editor, hero_id) = hero_fit2();
         let layout_now = crate::layout::compute(SIZE2);
         let track = layout_now
             .inspector_slider_rect(crate::layout::SliderKind::Opacity)
