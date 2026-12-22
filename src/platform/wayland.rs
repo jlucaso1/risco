@@ -2071,7 +2071,9 @@ impl Connection {
     /// Unlocked pacing has no proxy, so the flag is the request.
     /// Every site that waits beside the display consults this one
     /// predicate, so a signaled wake descriptor can neither spin
-    /// a blocking wait nor pierce pacing in either pacing.
+    /// a blocking wait nor pierce pacing in either pacing. Only
+    /// the wake-gated waits and the tests consult it.
+    #[cfg(any(feature = "wake", test))]
     fn frame_outstanding(&self) -> bool {
         !self.state.callback.get().is_null()
             || (self.state.pacing.get() == Pacing::Unlocked && self.state.frame_requested.get())
