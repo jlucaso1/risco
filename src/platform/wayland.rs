@@ -1278,52 +1278,49 @@ impl SynthText {
     }
 
     fn matches(&self, text: &str) -> bool {
-        self.len > 0
-            && text.chars().count() == self.len
-            && text
-                .chars()
-                .zip(self.chars.iter().copied())
-                .all(|(committed, synthesized)| committed == synthesized)
+        self.len > 0 && text.chars().eq(self.chars[..self.len].iter().copied())
+    }
+
+    /// Push one character, composing it with a pending dead key
+    /// when there is one. A pair that does not compose keeps the
+    /// dead key's spacing form ahead of the character.
+    fn push_with_dead(&mut self, dead: Option<u32>, ch: char) {
+        if let Some(dead) = dead {
+            if let Some(composed) = compose_dead(dead, ch) {
+                self.push(composed);
+                return;
+            }
+            if let Some(spacing) = spacing_dead(dead) {
+                self.push(spacing);
+            }
+        }
+        self.push(ch);
     }
 }
 
 #[cfg(feature = "input")]
-const DEAD_GRAVE: u32 = 0xfe50;
-#[cfg(feature = "input")]
-const DEAD_ACUTE: u32 = 0xfe51;
-#[cfg(feature = "input")]
-const DEAD_CIRCUMFLEX: u32 = 0xfe52;
-#[cfg(feature = "input")]
-const DEAD_TILDE: u32 = 0xfe53;
-#[cfg(feature = "input")]
-const DEAD_MACRON: u32 = 0xfe54;
-#[cfg(feature = "input")]
-const DEAD_BREVE: u32 = 0xfe55;
-#[cfg(feature = "input")]
-const DEAD_ABOVEDOT: u32 = 0xfe56;
-#[cfg(feature = "input")]
-const DEAD_DIAERESIS: u32 = 0xfe57;
-#[cfg(feature = "input")]
-const DEAD_ABOVERING: u32 = 0xfe58;
-#[cfg(feature = "input")]
-const DEAD_DOUBLEACUTE: u32 = 0xfe59;
-#[cfg(feature = "input")]
-const DEAD_CARON: u32 = 0xfe5a;
-#[cfg(feature = "input")]
-const DEAD_CEDILLA: u32 = 0xfe5b;
-#[cfg(feature = "input")]
-const DEAD_OGONEK: u32 = 0xfe5c;
-#[cfg(feature = "input")]
-const DEAD_BELOWDOT: u32 = 0xfe60;
-#[cfg(feature = "input")]
-const DEAD_STROKE: u32 = 0xfe63;
-#[cfg(feature = "input")]
-const DEAD_DOUBLEGRAVE: u32 = 0xfe66;
-#[cfg(feature = "input")]
-const DEAD_INVERTEDBREVE: u32 = 0xfe6d;
-#[cfg(feature = "input")]
-const DEAD_LOWLINE: u32 = 0xfe90;
-
+/// Dead keysyms with their spacing form and the base and
+/// composed letters they pair, in the same order.
+const DEAD_KEYS: &[(u32, Option<char>, &str, &str)] = &[
+    (0xfe50, Some('`'), "aeiou", "àèìòù"),
+    (0xfe51, Some('´'), "aceilnorsuyz", "áćéíĺńóŕśúýź"),
+    (0xfe52, Some('^'), "aeiouy", "âêîôûŷ"),
+    (0xfe53, Some('˜'), "ainou", "ãĩñõũ"),
+    (0xfe54, Some('¯'), "aeiouy", "āēīōūȳ"),
+    (0xfe55, Some('˘'), "aegiou", "ăĕğĭŏŭ"),
+    (0xfe56, Some('˙'), "cegz", "ċėġż"),
+    (0xfe57, Some('¨'), "aeiouy", "äëïöüÿ"),
+    (0xfe58, Some('˚'), "au", "åů"),
+    (0xfe59, Some('˝'), "ou", "őű"),
+    (0xfe5a, Some('ˇ'), "cdelnrstz", "čďěľňřšťž"),
+    (0xfe5b, Some('¸'), "cgklnrst", "çģķļņŗşţ"),
+    (0xfe5c, Some('˛'), "aeiou", "ąęįǫų"),
+    (0xfe63, None, "dho", "đħø"),
+    (0xfe60, None, "adeiostuy", "ạḍẹịọṣṭụỵ"),
+    (0xfe66, None, "aeiou", "ȁȅȉȍȕ"),
+    (0xfe6d, None, "aeiou", "ȃȇȋȏȗ"),
+    (0xfe90, Some('_'), "", ""),
+];
 #[cfg(feature = "input")]
 /// Modifier keysyms whose press alone must not cancel a pending
 /// dead-key composition: users press Shift after the dead key to
@@ -1361,23 +1358,10 @@ fn is_dead_sym(sym: u32) -> bool {
 
 #[cfg(feature = "input")]
 fn spacing_dead(dead: u32) -> Option<char> {
-    Some(match dead {
-        DEAD_GRAVE => '`',
-        DEAD_ACUTE => '´',
-        DEAD_CIRCUMFLEX => '^',
-        DEAD_TILDE => '˜',
-        DEAD_MACRON => '¯',
-        DEAD_BREVE => '˘',
-        DEAD_ABOVEDOT => '˙',
-        DEAD_DIAERESIS => '¨',
-        DEAD_ABOVERING => '˚',
-        DEAD_DOUBLEACUTE => '˝',
-        DEAD_CARON => 'ˇ',
-        DEAD_CEDILLA => '¸',
-        DEAD_OGONEK => '˛',
-        DEAD_LOWLINE => '_',
-        _ => return None,
-    })
+    DEAD_KEYS
+        .iter()
+        .find(|&&(sym, ..)| sym == dead)
+        .and_then(|&(_, spacing, ..)| spacing)
 }
 
 /// Compose one dead keysym with the following character over the
@@ -1393,107 +1377,11 @@ fn compose_dead(dead: u32, base: char) -> Option<char> {
     if iter.next().is_some() {
         return None;
     }
-    let composed = match (dead, lower) {
-        (DEAD_GRAVE, 'a') => 'à',
-        (DEAD_GRAVE, 'e') => 'è',
-        (DEAD_GRAVE, 'i') => 'ì',
-        (DEAD_GRAVE, 'o') => 'ò',
-        (DEAD_GRAVE, 'u') => 'ù',
-        (DEAD_ACUTE, 'a') => 'á',
-        (DEAD_ACUTE, 'c') => 'ć',
-        (DEAD_ACUTE, 'e') => 'é',
-        (DEAD_ACUTE, 'i') => 'í',
-        (DEAD_ACUTE, 'l') => 'ĺ',
-        (DEAD_ACUTE, 'n') => 'ń',
-        (DEAD_ACUTE, 'o') => 'ó',
-        (DEAD_ACUTE, 'r') => 'ŕ',
-        (DEAD_ACUTE, 's') => 'ś',
-        (DEAD_ACUTE, 'u') => 'ú',
-        (DEAD_ACUTE, 'y') => 'ý',
-        (DEAD_ACUTE, 'z') => 'ź',
-        (DEAD_CIRCUMFLEX, 'a') => 'â',
-        (DEAD_CIRCUMFLEX, 'e') => 'ê',
-        (DEAD_CIRCUMFLEX, 'i') => 'î',
-        (DEAD_CIRCUMFLEX, 'o') => 'ô',
-        (DEAD_CIRCUMFLEX, 'u') => 'û',
-        (DEAD_CIRCUMFLEX, 'y') => 'ŷ',
-        (DEAD_TILDE, 'a') => 'ã',
-        (DEAD_TILDE, 'i') => 'ĩ',
-        (DEAD_TILDE, 'n') => 'ñ',
-        (DEAD_TILDE, 'o') => 'õ',
-        (DEAD_TILDE, 'u') => 'ũ',
-        (DEAD_MACRON, 'a') => 'ā',
-        (DEAD_MACRON, 'e') => 'ē',
-        (DEAD_MACRON, 'i') => 'ī',
-        (DEAD_MACRON, 'o') => 'ō',
-        (DEAD_MACRON, 'u') => 'ū',
-        (DEAD_MACRON, 'y') => 'ȳ',
-        (DEAD_BREVE, 'a') => 'ă',
-        (DEAD_BREVE, 'e') => 'ĕ',
-        (DEAD_BREVE, 'g') => 'ğ',
-        (DEAD_BREVE, 'i') => 'ĭ',
-        (DEAD_BREVE, 'o') => 'ŏ',
-        (DEAD_BREVE, 'u') => 'ŭ',
-        (DEAD_ABOVEDOT, 'c') => 'ċ',
-        (DEAD_ABOVEDOT, 'e') => 'ė',
-        (DEAD_ABOVEDOT, 'g') => 'ġ',
-        (DEAD_ABOVEDOT, 'z') => 'ż',
-        (DEAD_DIAERESIS, 'a') => 'ä',
-        (DEAD_DIAERESIS, 'e') => 'ë',
-        (DEAD_DIAERESIS, 'i') => 'ï',
-        (DEAD_DIAERESIS, 'o') => 'ö',
-        (DEAD_DIAERESIS, 'u') => 'ü',
-        (DEAD_DIAERESIS, 'y') => 'ÿ',
-        (DEAD_ABOVERING, 'a') => 'å',
-        (DEAD_ABOVERING, 'u') => 'ů',
-        (DEAD_DOUBLEACUTE, 'o') => 'ő',
-        (DEAD_DOUBLEACUTE, 'u') => 'ű',
-        (DEAD_CARON, 'c') => 'č',
-        (DEAD_CARON, 'd') => 'ď',
-        (DEAD_CARON, 'e') => 'ě',
-        (DEAD_CARON, 'l') => 'ľ',
-        (DEAD_CARON, 'n') => 'ň',
-        (DEAD_CARON, 'r') => 'ř',
-        (DEAD_CARON, 's') => 'š',
-        (DEAD_CARON, 't') => 'ť',
-        (DEAD_CARON, 'z') => 'ž',
-        (DEAD_CEDILLA, 'c') => 'ç',
-        (DEAD_CEDILLA, 'g') => 'ģ',
-        (DEAD_CEDILLA, 'k') => 'ķ',
-        (DEAD_CEDILLA, 'l') => 'ļ',
-        (DEAD_CEDILLA, 'n') => 'ņ',
-        (DEAD_CEDILLA, 'r') => 'ŗ',
-        (DEAD_CEDILLA, 's') => 'ş',
-        (DEAD_CEDILLA, 't') => 'ţ',
-        (DEAD_OGONEK, 'a') => 'ą',
-        (DEAD_OGONEK, 'e') => 'ę',
-        (DEAD_OGONEK, 'i') => 'į',
-        (DEAD_OGONEK, 'o') => 'ǫ',
-        (DEAD_OGONEK, 'u') => 'ų',
-        (DEAD_STROKE, 'd') => 'đ',
-        (DEAD_STROKE, 'h') => 'ħ',
-        (DEAD_STROKE, 'o') => 'ø',
-        (DEAD_BELOWDOT, 'a') => 'ạ',
-        (DEAD_BELOWDOT, 'd') => 'ḍ',
-        (DEAD_BELOWDOT, 'e') => 'ẹ',
-        (DEAD_BELOWDOT, 'i') => 'ị',
-        (DEAD_BELOWDOT, 'o') => 'ọ',
-        (DEAD_BELOWDOT, 's') => 'ṣ',
-        (DEAD_BELOWDOT, 't') => 'ṭ',
-        (DEAD_BELOWDOT, 'u') => 'ụ',
-        (DEAD_BELOWDOT, 'y') => 'ỵ',
-        (DEAD_DOUBLEGRAVE, 'a') => 'ȁ',
-        (DEAD_DOUBLEGRAVE, 'e') => 'ȅ',
-        (DEAD_DOUBLEGRAVE, 'i') => 'ȉ',
-        (DEAD_DOUBLEGRAVE, 'o') => 'ȍ',
-        (DEAD_DOUBLEGRAVE, 'u') => 'ȕ',
-        (DEAD_INVERTEDBREVE, 'a') => 'ȃ',
-        (DEAD_INVERTEDBREVE, 'e') => 'ȇ',
-        (DEAD_INVERTEDBREVE, 'i') => 'ȋ',
-        (DEAD_INVERTEDBREVE, 'o') => 'ȏ',
-        (DEAD_INVERTEDBREVE, 'u') => 'ȗ',
-        _ => return None,
-    };
+    let &(_, _, bases, composed) = DEAD_KEYS.iter().find(|&&(sym, ..)| sym == dead)?;
+    let composed = bases
+        .chars()
+        .position(|candidate| candidate == lower)
+        .and_then(|index| composed.chars().nth(index))?;
     if base.is_uppercase() {
         let mut upper = composed.to_uppercase();
         if let Some(first) = upper.next()
@@ -1653,19 +1541,7 @@ impl KeymapState {
             if code != 0
                 && let Some(ch) = char::from_u32(code)
             {
-                if let Some(dead) = self.pending_dead.take() {
-                    match compose_dead(dead, ch) {
-                        Some(composed) => out.push(composed),
-                        None => {
-                            if let Some(spacing) = spacing_dead(dead) {
-                                out.push(spacing);
-                            }
-                            out.push(ch);
-                        }
-                    }
-                } else {
-                    out.push(ch);
-                }
+                out.push_with_dead(self.pending_dead.take(), ch);
                 return out;
             }
             if code == 0 {
@@ -1682,23 +1558,9 @@ impl KeymapState {
                 if count > 0 {
                     let count = (count as usize).min(buffer.len());
                     if let Ok(text) = std::str::from_utf8(&buffer[..count]) {
-                        let pending = self.pending_dead.take();
-                        let mut first = true;
+                        let mut pending = self.pending_dead.take();
                         for ch in text.chars() {
-                            if first && let Some(dead) = pending {
-                                if let Some(composed) = compose_dead(dead, ch) {
-                                    out.push(composed);
-                                } else {
-                                    if let Some(spacing) = spacing_dead(dead) {
-                                        out.push(spacing);
-                                    }
-                                    out.push(ch);
-                                }
-                                first = false;
-                                continue;
-                            }
-                            out.push(ch);
-                            first = false;
+                            out.push_with_dead(pending.take(), ch);
                         }
                         return out;
                     }
