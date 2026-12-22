@@ -2601,7 +2601,14 @@ pub(crate) fn bidi_visual_into(
             continue;
         }
         let start = i;
-        while i < n && is_neutral(class[i]) {
+        // BN characters inside a neutral stretch do not split
+        // the run: the run ends at its last neutral character,
+        // and only neutral slots take the resolved direction.
+        let mut last_neutral = i;
+        while i < n && (is_neutral(class[i]) || class[i] == Bidi::BN) {
+            if is_neutral(class[i]) {
+                last_neutral = i;
+            }
             i += 1;
         }
         // A missing side of the paragraph counts as the embedding
@@ -2627,8 +2634,10 @@ pub(crate) fn bidi_visual_into(
             k += 1;
         }
         let resolved = if before == after { before } else { embed };
-        for c in &mut class[start..i] {
-            *c = resolved;
+        for c in &mut class[start..=last_neutral] {
+            if is_neutral(*c) {
+                *c = resolved;
+            }
         }
     }
     // I1 and I2: implicit levels from the embedding level.
@@ -3140,6 +3149,9 @@ mod tests {
         // European numbers stay numbers (W7 sees R, not the Latin
         // before it), and ALM turns them Arabic numbers (W2).
         assert_eq!(visual("abc אבג\tדהו"), "abc גבא\tוהד");
+        // A joiner inside neutral punctuation does not split
+        // the N1/N2 run around it.
+        assert_eq!(visual("a א!\u{200D}?ב"), "a ב?\u{200D}!א");
         // BN inside a terminator run does not split it for W5.
         assert_eq!(
             visual("\u{5D0}\u{5D1}\u{5D2} $\u{200D}$12 abc"),
