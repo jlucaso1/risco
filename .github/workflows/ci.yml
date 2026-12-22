@@ -44,7 +44,7 @@ jobs:
           persist-credentials: false
       - name: Install native libraries (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libwayland-dev libvulkan-dev libfreetype-dev fonts-dejavu-core glslc spirv-tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libwayland-dev libvulkan-dev libfreetype-dev libxkbcommon0 fonts-dejavu-core glslc spirv-tools
       - name: Install the pinned nightly toolchain
         run: rustup toolchain install nightly-2026-11-13 --profile minimal --component clippy --component rustfmt
       - name: Add portable check targets (Linux)
@@ -77,7 +77,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Install native libraries
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libwayland-dev libvulkan-dev libfreetype-dev fonts-dejavu-core valgrind jq
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libwayland-dev libvulkan-dev libfreetype-dev libxkbcommon0 fonts-dejavu-core valgrind jq
       - name: Install the pinned nightly toolchain
         run: rustup toolchain install nightly-2026-11-13 --profile minimal --component clippy --component rustfmt
       - name: Run deterministic budget gate

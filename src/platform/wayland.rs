@@ -649,6 +649,8 @@ struct State {
     #[cfg(feature = "input")]
     text_input_version: Cell<u32>,
     #[cfg(feature = "input")]
+    keys: RefCell<Option<KeymapState>>,
+    #[cfg(feature = "input")]
     cursor_manager: Cell<Ptr>,
     #[cfg(feature = "input")]
     cursor_device: Cell<Ptr>,
@@ -1170,6 +1172,604 @@ unsafe fn pointer_event(s: &State, op: u32, args: *const Argument) {
     }
 }
 
+#[cfg(feature = "input")]
+type XkbContextNew = unsafe extern "C" fn(u32) -> Ptr;
+#[cfg(feature = "input")]
+type XkbContextUnref = unsafe extern "C" fn(Ptr);
+#[cfg(feature = "input")]
+type XkbKeymapNewFromString = unsafe extern "C" fn(Ptr, *const c_char, u32, u32) -> Ptr;
+#[cfg(feature = "input")]
+type XkbKeymapUnref = unsafe extern "C" fn(Ptr);
+#[cfg(feature = "input")]
+type XkbStateNew = unsafe extern "C" fn(Ptr) -> Ptr;
+#[cfg(feature = "input")]
+type XkbStateUnref = unsafe extern "C" fn(Ptr);
+#[cfg(feature = "input")]
+type XkbStateUpdateMask = unsafe extern "C" fn(Ptr, u32, u32, u32, u32, u32, u32);
+#[cfg(feature = "input")]
+type XkbStateKeyGetUtf32 = unsafe extern "C" fn(Ptr, u32) -> u32;
+#[cfg(feature = "input")]
+type XkbStateKeyGetUtf8 = unsafe extern "C" fn(Ptr, u32, *mut c_char, usize) -> i32;
+#[cfg(feature = "input")]
+type XkbStateKeyGetOneSym = unsafe extern "C" fn(Ptr, u32) -> u32;
+#[cfg(feature = "input")]
+type XkbStateModNameIsActive = unsafe extern "C" fn(Ptr, *const c_char, u32) -> i32;
+
+#[cfg(feature = "input")]
+unsafe extern "C" {
+    // dlopen and dlsym come from libc on current glibc and musl.
+    fn dlopen(filename: *const c_char, flags: i32) -> Ptr;
+    fn dlsym(handle: Ptr, symbol: *const c_char) -> Ptr;
+}
+
+/// Function pointers resolved once from the system keymap library.
+/// The library handle itself is deliberately never closed, so the
+/// pointers stay valid for the life of the process.
+#[cfg(feature = "input")]
+#[derive(Clone, Copy)]
+struct XkbFns {
+    context_new: XkbContextNew,
+    context_unref: XkbContextUnref,
+    keymap_new_from_string: XkbKeymapNewFromString,
+    keymap_unref: XkbKeymapUnref,
+    state_new: XkbStateNew,
+    state_unref: XkbStateUnref,
+    state_update_mask: XkbStateUpdateMask,
+    state_key_get_utf32: XkbStateKeyGetUtf32,
+    state_key_get_utf8: XkbStateKeyGetUtf8,
+    state_key_get_one_sym: XkbStateKeyGetOneSym,
+    state_mod_name_is_active: XkbStateModNameIsActive,
+}
+
+#[cfg(feature = "input")]
+static XKB_FNS: std::sync::OnceLock<Option<XkbFns>> = std::sync::OnceLock::new();
+
+/// Resolve the keymap library entry points, or none when the
+/// library is absent. Absence keeps the pre-existing behavior:
+/// key events still flow and text arrives only from the input
+/// method, so a missing library loses typing without losing the
+/// window.
+///
+/// # Safety
+/// Called once through the `OnceLock` initializer on the first
+/// keymap arrival.
+#[cfg(feature = "input")]
+unsafe fn load_xkb_fns() -> Option<XkbFns> {
+    // SAFETY: The names are static C strings and the flags ask for
+    // immediate binding. A failed open returns null here; a handle
+    // that succeeds is leaked on purpose so the resolved pointers
+    // outlive every keymap state built from them.
+    unsafe {
+        let mut handle = dlopen(c"libxkbcommon.so.0".as_ptr(), 2);
+        if handle.is_null() {
+            handle = dlopen(c"libxkbcommon.so".as_ptr(), 2);
+        }
+        if handle.is_null() {
+            return None;
+        }
+        macro_rules! resolve {
+            ($name:literal, $ty:ty) => {{
+                let ptr = dlsym(handle, $name.as_ptr().cast());
+                if ptr.is_null() {
+                    return None;
+                }
+                std::mem::transmute::<Ptr, $ty>(ptr)
+            }};
+        }
+        Some(XkbFns {
+            context_new: resolve!(c"xkb_context_new", XkbContextNew),
+            context_unref: resolve!(c"xkb_context_unref", XkbContextUnref),
+            keymap_new_from_string: resolve!(c"xkb_keymap_new_from_string", XkbKeymapNewFromString),
+            keymap_unref: resolve!(c"xkb_keymap_unref", XkbKeymapUnref),
+            state_new: resolve!(c"xkb_state_new", XkbStateNew),
+            state_unref: resolve!(c"xkb_state_unref", XkbStateUnref),
+            state_update_mask: resolve!(c"xkb_state_update_mask", XkbStateUpdateMask),
+            state_key_get_utf32: resolve!(c"xkb_state_key_get_utf32", XkbStateKeyGetUtf32),
+            state_key_get_utf8: resolve!(c"xkb_state_key_get_utf8", XkbStateKeyGetUtf8),
+            state_key_get_one_sym: resolve!(c"xkb_state_key_get_one_sym", XkbStateKeyGetOneSym),
+            state_mod_name_is_active: resolve!(
+                c"xkb_state_mod_name_is_active",
+                XkbStateModNameIsActive
+            ),
+        })
+    }
+}
+
+#[cfg(feature = "input")]
+fn xkb_fns() -> Option<XkbFns> {
+    *XKB_FNS.get_or_init(|| unsafe { load_xkb_fns() })
+}
+
+/// The scalars one key press produced. Sixteen scalars cover the
+/// multi-character strings rare keys emit while staying a stack
+/// value with no allocation on the dispatch path.
+#[cfg(feature = "input")]
+#[derive(Clone, Copy, Default)]
+struct SynthText {
+    chars: [char; 16],
+    len: usize,
+}
+
+#[cfg(feature = "input")]
+impl SynthText {
+    fn push(&mut self, ch: char) {
+        if self.len < self.chars.len() && !(ch.is_control() && !matches!(ch, '\r' | '\n' | '\t')) {
+            self.chars[self.len] = ch;
+            self.len += 1;
+        }
+    }
+
+    fn matches(&self, text: &str) -> bool {
+        self.len > 0
+            && text.chars().count() == self.len
+            && text
+                .chars()
+                .zip(self.chars.iter().copied())
+                .all(|(committed, synthesized)| committed == synthesized)
+    }
+}
+
+#[cfg(feature = "input")]
+const DEAD_GRAVE: u32 = 0xfe50;
+#[cfg(feature = "input")]
+const DEAD_ACUTE: u32 = 0xfe51;
+#[cfg(feature = "input")]
+const DEAD_CIRCUMFLEX: u32 = 0xfe52;
+#[cfg(feature = "input")]
+const DEAD_TILDE: u32 = 0xfe53;
+#[cfg(feature = "input")]
+const DEAD_MACRON: u32 = 0xfe54;
+#[cfg(feature = "input")]
+const DEAD_BREVE: u32 = 0xfe55;
+#[cfg(feature = "input")]
+const DEAD_ABOVEDOT: u32 = 0xfe56;
+#[cfg(feature = "input")]
+const DEAD_DIAERESIS: u32 = 0xfe57;
+#[cfg(feature = "input")]
+const DEAD_ABOVERING: u32 = 0xfe58;
+#[cfg(feature = "input")]
+const DEAD_DOUBLEACUTE: u32 = 0xfe59;
+#[cfg(feature = "input")]
+const DEAD_CARON: u32 = 0xfe5a;
+#[cfg(feature = "input")]
+const DEAD_CEDILLA: u32 = 0xfe5b;
+#[cfg(feature = "input")]
+const DEAD_OGONEK: u32 = 0xfe5c;
+#[cfg(feature = "input")]
+const DEAD_BELOWDOT: u32 = 0xfe60;
+#[cfg(feature = "input")]
+const DEAD_STROKE: u32 = 0xfe63;
+#[cfg(feature = "input")]
+const DEAD_DOUBLEGRAVE: u32 = 0xfe66;
+#[cfg(feature = "input")]
+const DEAD_INVERTEDBREVE: u32 = 0xfe6d;
+#[cfg(feature = "input")]
+const DEAD_LOWLINE: u32 = 0xfe90;
+
+#[cfg(feature = "input")]
+fn is_dead_sym(sym: u32) -> bool {
+    (0xfe50..=0xfe6f).contains(&sym)
+        || (0xfe80..=0xfe8e).contains(&sym)
+        || (0xfe90..=0xfe93).contains(&sym)
+}
+
+#[cfg(feature = "input")]
+fn spacing_dead(dead: u32) -> Option<char> {
+    Some(match dead {
+        DEAD_GRAVE => '`',
+        DEAD_ACUTE => '´',
+        DEAD_CIRCUMFLEX => '^',
+        DEAD_TILDE => '˜',
+        DEAD_MACRON => '¯',
+        DEAD_BREVE => '˘',
+        DEAD_ABOVEDOT => '˙',
+        DEAD_DIAERESIS => '¨',
+        DEAD_ABOVERING => '˚',
+        DEAD_DOUBLEACUTE => '˝',
+        DEAD_CARON => 'ˇ',
+        DEAD_CEDILLA => '¸',
+        DEAD_OGONEK => '˛',
+        DEAD_LOWLINE => '_',
+        _ => return None,
+    })
+}
+
+/// Compose one dead keysym with the following character over the
+/// Latin letters the common layouts accent. Uppercase input keeps
+/// the composed letter uppercase when that stays one scalar.
+#[cfg(feature = "input")]
+fn compose_dead(dead: u32, base: char) -> Option<char> {
+    if base == ' ' {
+        return spacing_dead(dead);
+    }
+    let mut iter = base.to_lowercase();
+    let lower = iter.next()?;
+    if iter.next().is_some() {
+        return None;
+    }
+    let composed = match (dead, lower) {
+        (DEAD_GRAVE, 'a') => 'à',
+        (DEAD_GRAVE, 'e') => 'è',
+        (DEAD_GRAVE, 'i') => 'ì',
+        (DEAD_GRAVE, 'o') => 'ò',
+        (DEAD_GRAVE, 'u') => 'ù',
+        (DEAD_ACUTE, 'a') => 'á',
+        (DEAD_ACUTE, 'c') => 'ć',
+        (DEAD_ACUTE, 'e') => 'é',
+        (DEAD_ACUTE, 'i') => 'í',
+        (DEAD_ACUTE, 'l') => 'ĺ',
+        (DEAD_ACUTE, 'n') => 'ń',
+        (DEAD_ACUTE, 'o') => 'ó',
+        (DEAD_ACUTE, 'r') => 'ŕ',
+        (DEAD_ACUTE, 's') => 'ś',
+        (DEAD_ACUTE, 'u') => 'ú',
+        (DEAD_ACUTE, 'y') => 'ý',
+        (DEAD_ACUTE, 'z') => 'ź',
+        (DEAD_CIRCUMFLEX, 'a') => 'â',
+        (DEAD_CIRCUMFLEX, 'e') => 'ê',
+        (DEAD_CIRCUMFLEX, 'i') => 'î',
+        (DEAD_CIRCUMFLEX, 'o') => 'ô',
+        (DEAD_CIRCUMFLEX, 'u') => 'û',
+        (DEAD_CIRCUMFLEX, 'y') => 'ŷ',
+        (DEAD_TILDE, 'a') => 'ã',
+        (DEAD_TILDE, 'i') => 'ĩ',
+        (DEAD_TILDE, 'n') => 'ñ',
+        (DEAD_TILDE, 'o') => 'õ',
+        (DEAD_TILDE, 'u') => 'ũ',
+        (DEAD_MACRON, 'a') => 'ā',
+        (DEAD_MACRON, 'e') => 'ē',
+        (DEAD_MACRON, 'i') => 'ī',
+        (DEAD_MACRON, 'o') => 'ō',
+        (DEAD_MACRON, 'u') => 'ū',
+        (DEAD_MACRON, 'y') => 'ȳ',
+        (DEAD_BREVE, 'a') => 'ă',
+        (DEAD_BREVE, 'e') => 'ĕ',
+        (DEAD_BREVE, 'g') => 'ğ',
+        (DEAD_BREVE, 'i') => 'ĭ',
+        (DEAD_BREVE, 'o') => 'ŏ',
+        (DEAD_BREVE, 'u') => 'ŭ',
+        (DEAD_ABOVEDOT, 'c') => 'ċ',
+        (DEAD_ABOVEDOT, 'e') => 'ė',
+        (DEAD_ABOVEDOT, 'g') => 'ġ',
+        (DEAD_ABOVEDOT, 'z') => 'ż',
+        (DEAD_DIAERESIS, 'a') => 'ä',
+        (DEAD_DIAERESIS, 'e') => 'ë',
+        (DEAD_DIAERESIS, 'i') => 'ï',
+        (DEAD_DIAERESIS, 'o') => 'ö',
+        (DEAD_DIAERESIS, 'u') => 'ü',
+        (DEAD_DIAERESIS, 'y') => 'ÿ',
+        (DEAD_ABOVERING, 'a') => 'å',
+        (DEAD_ABOVERING, 'u') => 'ů',
+        (DEAD_DOUBLEACUTE, 'o') => 'ő',
+        (DEAD_DOUBLEACUTE, 'u') => 'ű',
+        (DEAD_CARON, 'c') => 'č',
+        (DEAD_CARON, 'd') => 'ď',
+        (DEAD_CARON, 'e') => 'ě',
+        (DEAD_CARON, 'l') => 'ľ',
+        (DEAD_CARON, 'n') => 'ň',
+        (DEAD_CARON, 'r') => 'ř',
+        (DEAD_CARON, 's') => 'š',
+        (DEAD_CARON, 't') => 'ť',
+        (DEAD_CARON, 'z') => 'ž',
+        (DEAD_CEDILLA, 'c') => 'ç',
+        (DEAD_CEDILLA, 'g') => 'ģ',
+        (DEAD_CEDILLA, 'k') => 'ķ',
+        (DEAD_CEDILLA, 'l') => 'ļ',
+        (DEAD_CEDILLA, 'n') => 'ņ',
+        (DEAD_CEDILLA, 'r') => 'ŗ',
+        (DEAD_CEDILLA, 's') => 'ş',
+        (DEAD_CEDILLA, 't') => 'ţ',
+        (DEAD_OGONEK, 'a') => 'ą',
+        (DEAD_OGONEK, 'e') => 'ę',
+        (DEAD_OGONEK, 'i') => 'į',
+        (DEAD_OGONEK, 'o') => 'ǫ',
+        (DEAD_OGONEK, 'u') => 'ų',
+        (DEAD_STROKE, 'd') => 'đ',
+        (DEAD_STROKE, 'h') => 'ħ',
+        (DEAD_STROKE, 'o') => 'ø',
+        (DEAD_BELOWDOT, 'a') => 'ạ',
+        (DEAD_BELOWDOT, 'd') => 'ḍ',
+        (DEAD_BELOWDOT, 'e') => 'ẹ',
+        (DEAD_BELOWDOT, 'i') => 'ị',
+        (DEAD_BELOWDOT, 'o') => 'ọ',
+        (DEAD_BELOWDOT, 's') => 'ṣ',
+        (DEAD_BELOWDOT, 't') => 'ṭ',
+        (DEAD_BELOWDOT, 'u') => 'ụ',
+        (DEAD_BELOWDOT, 'y') => 'ỵ',
+        (DEAD_DOUBLEGRAVE, 'a') => 'ȁ',
+        (DEAD_DOUBLEGRAVE, 'e') => 'ȅ',
+        (DEAD_DOUBLEGRAVE, 'i') => 'ȉ',
+        (DEAD_DOUBLEGRAVE, 'o') => 'ȍ',
+        (DEAD_DOUBLEGRAVE, 'u') => 'ȕ',
+        (DEAD_INVERTEDBREVE, 'a') => 'ȃ',
+        (DEAD_INVERTEDBREVE, 'e') => 'ȇ',
+        (DEAD_INVERTEDBREVE, 'i') => 'ȋ',
+        (DEAD_INVERTEDBREVE, 'o') => 'ȏ',
+        (DEAD_INVERTEDBREVE, 'u') => 'ȗ',
+        _ => return None,
+    };
+    if base.is_uppercase() {
+        let mut upper = composed.to_uppercase();
+        if let Some(first) = upper.next()
+            && upper.next().is_none()
+        {
+            return Some(first);
+        }
+    }
+    Some(composed)
+}
+
+/// Client keymap state fed by the compositor keymap string and
+/// modifier masks. The linked library owns layout groups, levels,
+/// capitalization and the LevelThree virtual modifier, so ABNT2
+/// and every other layout follow the compositor's own rules
+/// instead of a table kept here. Dead keys never produce a scalar
+/// in the library, so composing them stays with this layer.
+#[cfg(feature = "input")]
+struct KeymapState {
+    fns: XkbFns,
+    context: Ptr,
+    keymap: Ptr,
+    state: Ptr,
+    pending_dead: Option<u32>,
+    pending_synth: SynthText,
+    ime_commits: bool,
+}
+
+#[cfg(feature = "input")]
+impl KeymapState {
+    /// Build a state from one compositor keymap string in text
+    /// format 1. Malformed or unsupported input yields none and
+    /// the window keeps receiving key events without text, as
+    /// before this translation existed.
+    fn new(text: &[u8]) -> Option<Self> {
+        let fns = xkb_fns()?;
+        let text = std::ffi::CString::new(text).ok()?;
+        // SAFETY: Every pointer handed to the library below comes
+        // from its own constructors in this function. The state
+        // references the keymap and the keymap references the
+        // context, and Drop releases them in that order. The
+        // library handle behind the function pointers is loaded
+        // once and never closed.
+        unsafe {
+            let context = (fns.context_new)(0);
+            if context.is_null() {
+                return None;
+            }
+            let keymap = (fns.keymap_new_from_string)(context, text.as_ptr(), 1, 0);
+            if keymap.is_null() {
+                (fns.context_unref)(context);
+                return None;
+            }
+            let state = (fns.state_new)(keymap);
+            if state.is_null() {
+                (fns.keymap_unref)(keymap);
+                (fns.context_unref)(context);
+                return None;
+            }
+            Some(Self {
+                fns,
+                context,
+                keymap,
+                state,
+                pending_dead: None,
+                pending_synth: SynthText::default(),
+                ime_commits: false,
+            })
+        }
+    }
+
+    fn update_mask(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) {
+        // SAFETY: The state pointer comes from this type's own
+        // construction and outlives every call here.
+        unsafe {
+            (self.fns.state_update_mask)(
+                self.state, depressed, latched, locked, group, group, group,
+            )
+        };
+    }
+
+    fn mod_active(&self, name: &CStr) -> bool {
+        // SAFETY: The state pointer is owned by this value and the
+        // name is a static string. Component 8 is the effective
+        // mask, depressed, latched and locked combined.
+        unsafe { (self.fns.state_mod_name_is_active)(self.state, name.as_ptr(), 8) == 1 }
+    }
+
+    /// Whether the effective modifiers turn this press into a
+    /// chord instead of typing. AltGr reaches its level through
+    /// Mod3 or the LevelThree virtual modifier, never Mod1, so
+    /// Mod1 stays Alt here.
+    fn chord_active(&self) -> bool {
+        self.mod_active(c"Control") || self.mod_active(c"Mod1") || self.mod_active(c"Mod4")
+    }
+
+    fn forget_session(&mut self) {
+        self.pending_dead = None;
+        self.pending_synth = SynthText::default();
+        self.ime_commits = false;
+    }
+
+    /// Drop a commit string that repeats what the last translated
+    /// press already queued, and report whether it did. Any other
+    /// commit ends client-side translation for this focus
+    /// session, because an input method that commits once owns
+    /// the text from then on.
+    fn absorb_commit(&mut self, text: &CStr) -> bool {
+        let committed = text.to_str().unwrap_or_default();
+        if committed.is_empty() {
+            return false;
+        }
+        let duplicate = self.pending_synth.matches(committed);
+        self.pending_synth = SynthText::default();
+        self.ime_commits = true;
+        duplicate
+    }
+
+    /// Translate one press or repeat by evdev code. The library
+    /// reads the state fed by modifier events, which the protocol
+    /// sends after the key that changed them, so a letter press
+    /// already sees held Shift and locked Caps.
+    fn translate(&mut self, evdev: u32) -> SynthText {
+        let mut out = SynthText::default();
+        let Some(keycode) = evdev.checked_add(8) else {
+            return out;
+        };
+        // SAFETY: The state pointer is owned by this value. The
+        // library only reads its own state and keymap through it.
+        unsafe {
+            let sym = (self.fns.state_key_get_one_sym)(self.state, keycode);
+            if is_dead_sym(sym) {
+                // A held dead key repeats without flushing the
+                // spacing form it would emit on a second press.
+                if self.pending_dead == Some(sym) {
+                    return out;
+                }
+                if let Some(previous) = self.pending_dead.take()
+                    && let Some(spacing) = spacing_dead(previous)
+                {
+                    out.push(spacing);
+                }
+                self.pending_dead = Some(sym);
+                return out;
+            }
+            let code = (self.fns.state_key_get_utf32)(self.state, keycode);
+            if code != 0
+                && let Some(ch) = char::from_u32(code)
+            {
+                if let Some(dead) = self.pending_dead.take() {
+                    match compose_dead(dead, ch) {
+                        Some(composed) => out.push(composed),
+                        None => {
+                            if let Some(spacing) = spacing_dead(dead) {
+                                out.push(spacing);
+                            }
+                            out.push(ch);
+                        }
+                    }
+                } else {
+                    out.push(ch);
+                }
+                return out;
+            }
+            if code == 0 {
+                // Keys that yield several keysyms report no single
+                // scalar above. Their UTF-8 form still carries the
+                // text, which the single-scalar call cannot.
+                let mut buffer = [0u8; 24];
+                let count = (self.fns.state_key_get_utf8)(
+                    self.state,
+                    keycode,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                );
+                if count > 0 {
+                    let count = (count as usize).min(buffer.len());
+                    if let Ok(text) = std::str::from_utf8(&buffer[..count]) {
+                        let pending = self.pending_dead.take();
+                        let mut first = true;
+                        for ch in text.chars() {
+                            if first && let Some(dead) = pending {
+                                if let Some(composed) = compose_dead(dead, ch) {
+                                    out.push(composed);
+                                } else {
+                                    if let Some(spacing) = spacing_dead(dead) {
+                                        out.push(spacing);
+                                    }
+                                    out.push(ch);
+                                }
+                                first = false;
+                                continue;
+                            }
+                            out.push(ch);
+                            first = false;
+                        }
+                        return out;
+                    }
+                }
+            }
+        }
+        // A press with no text cancels a pending dead key, the
+        // same way abandoning a composition does.
+        self.pending_dead = None;
+        out
+    }
+}
+
+#[cfg(feature = "input")]
+impl Drop for KeymapState {
+    fn drop(&mut self) {
+        // SAFETY: The pointers came from the matching constructors
+        // in new and are released here exactly once, innermost
+        // first.
+        unsafe {
+            (self.fns.state_unref)(self.state);
+            (self.fns.keymap_unref)(self.keymap);
+            (self.fns.context_unref)(self.context);
+        }
+    }
+}
+
+/// Queue the text one translated press produced, unless an input
+/// method already owns text for this focus session or the press
+/// is a chord. The last synthesized scalars stay recorded so a
+/// matching `commit_string` right behind the press is dropped
+/// instead of doubling the character.
+#[cfg(feature = "input")]
+fn synthesize_key_text(s: &State, evdev: u32) {
+    let text = {
+        let mut keys = s.keys.borrow_mut();
+        let Some(keys) = keys.as_mut() else {
+            return;
+        };
+        if keys.ime_commits {
+            keys.pending_synth = SynthText::default();
+            return;
+        }
+        if keys.chord_active() {
+            keys.pending_dead = None;
+            keys.pending_synth = SynthText::default();
+            return;
+        }
+        let text = keys.translate(evdev);
+        keys.pending_synth = text;
+        text
+    };
+    for &ch in &text.chars[..text.len] {
+        s.input.borrow_mut().queue_text(ch);
+    }
+}
+
+/// Forget per-focus translation state at a keyboard enter or
+/// leave boundary.
+#[cfg(feature = "input")]
+fn reset_key_session(s: &State) {
+    if let Some(keys) = s.keys.borrow_mut().as_mut() {
+        keys.forget_session();
+    }
+}
+
+/// Read a keymap fd with a hard bound. Compositor dumps run to
+/// tens of kilobytes. Anything past the bound is rejected whole
+/// rather than allocated against, because the fd contents are
+/// compositor input, not a trusted local file.
+#[cfg(feature = "input")]
+fn read_keymap(fd: i32, size: u32) -> Option<Vec<u8>> {
+    use std::io::Read;
+    const MAX_KEYMAP: u64 = 1 << 20;
+    // SAFETY: The fd arrived owned by this event and has not been
+    // attached anywhere else. Taking it into a File closes it on
+    // every path out of this function, rejection included.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    if size as u64 > MAX_KEYMAP {
+        return None;
+    }
+    let mut text = Vec::with_capacity((size as usize).min(1 << 16));
+    let mut read = file.by_ref().take(MAX_KEYMAP + 1);
+    read.read_to_end(&mut text).ok()?;
+    (text.len() as u64 <= MAX_KEYMAP).then_some(text)
+}
+
 /// Handles one `wl_keyboard` event. Keymap file descriptors are closed in
 /// both feature builds. A fresh Escape press closes subject to the
 /// per-window policy and Space sets the legacy flag in both feature
@@ -1183,6 +1783,22 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
     unsafe {
         match op {
             0 if (*args.add(1)).int >= 0 => {
+                #[cfg(feature = "input")]
+                {
+                    let fd = (*args.add(1)).int;
+                    let keys = if (*args).uint == 1 {
+                        read_keymap(fd, (*args.add(2)).uint)
+                            .and_then(|text| KeymapState::new(&text))
+                    } else {
+                        // SAFETY: The fd arrived owned by this
+                        // event. Closing it matches the non-input
+                        // build, which drops every keymap fd.
+                        drop(OwnedFd::from_raw_fd(fd));
+                        None
+                    };
+                    *s.keys.borrow_mut() = keys;
+                }
+                #[cfg(not(feature = "input"))]
                 drop(OwnedFd::from_raw_fd((*args.add(1)).int));
             }
             #[cfg(feature = "input")]
@@ -1213,6 +1829,7 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
                     std::slice::from_raw_parts(data, total)
                 };
                 s.input.borrow_mut().seed_keyboard(held.iter().copied());
+                reset_key_session(s);
                 // The manager and seat proxies, when present, belong
                 // to this connection on this thread. Enabling waits
                 // for the text input enter event below.
@@ -1221,6 +1838,18 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
             #[cfg(feature = "input")]
             2 if (*args.add(1)).object == s.surface.get() => {
                 s.input.borrow_mut().lose_keyboard();
+                reset_key_session(s);
+            }
+            #[cfg(feature = "input")]
+            4 => {
+                if let Some(keys) = s.keys.borrow_mut().as_mut() {
+                    keys.update_mask(
+                        (*args.add(1)).uint,
+                        (*args.add(2)).uint,
+                        (*args.add(3)).uint,
+                        (*args.add(4)).uint,
+                    );
+                }
             }
             3 => {
                 #[cfg(feature = "input")]
@@ -1247,6 +1876,7 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
                 match action {
                     1 | 2 => {
                         s.input.borrow_mut().press_key_event(code);
+                        synthesize_key_text(s, code);
                     }
                     0 => {
                         s.input.borrow_mut().release_key(code);
@@ -1444,17 +2074,32 @@ unsafe extern "C" fn event(
         #[cfg(feature = "input")]
         if !s.text_input.get().is_null() && object == s.text_input.get() {
             // Enter and leave drive enable and disable, each
-            // followed by commit. Only commit_string reaches the
-            // queue. Preedit previews and surrounding-text edits
-            // stay with the compositor and the input method, by
-            // design.
+            // followed by commit. commit_string reaches the queue
+            // unless it repeats the text the matching key press
+            // already synthesized from the keymap. Preedit previews
+            // and surrounding-text edits stay with the compositor
+            // and the input method, by design.
             match op {
                 0 => set_text_input_enabled(s, true),
-                1 => set_text_input_enabled(s, false),
+                1 => {
+                    set_text_input_enabled(s, false);
+                    reset_key_session(s);
+                }
                 3 if s.input.borrow().keyboard_focused() => {
                     let text = (*args).string;
                     if !text.is_null() {
-                        let committed = CStr::from_ptr(text).to_str().unwrap_or_default();
+                        // SAFETY: The string belongs to this event
+                        // and stays valid for the call.
+                        let committed = CStr::from_ptr(text);
+                        let duplicate = s
+                            .keys
+                            .borrow_mut()
+                            .as_mut()
+                            .is_some_and(|keys| keys.absorb_commit(committed));
+                        if duplicate {
+                            return 0;
+                        }
+                        let committed = committed.to_str().unwrap_or_default();
                         for scalar in committed.chars() {
                             s.input.borrow_mut().queue_text(scalar);
                         }
@@ -3875,6 +4520,204 @@ mod tests {
         // SAFETY: This mirrors preedit_string with string and two ints.
         unsafe { send(&s, text_input, 2, &preedit) };
         assert!(queued(&s).is_empty());
+    }
+
+    // Minimal dump-format keymap in the shape a compositor sends:
+    // evdev keycodes, ALPHABETIC and FOUR_LEVEL types, a dead
+    // acute key and ISO Level3 on Mod3 through the compat mapping
+    // that binds it to the LevelThree virtual modifier.
+    #[cfg(feature = "input")]
+    const TEST_KEYMAP: &[u8] = br##"xkb_keymap {
+xkb_keycodes "evdev" {
+		minimum = 8;
+		maximum = 255;
+		<ESC> = 9;
+		<AE01> = 10;
+		<AD01> = 24;
+		<AD11> = 34;
+		<AC01> = 38;
+		<AC02> = 39;
+		<AB08> = 59;
+		<LFSH> = 50;
+		<CAPS> = 66;
+		<LVL3> = 92;
+};
+xkb_types "complete" {
+virtual_modifiers NumLock,Alt,LevelThree,Super,LevelFive,Meta,Hyper=0x4000,ScrollLock=0x8000;
+	type "ONE_LEVEL" { modifiers= none; level_name[1]= "Any"; };
+	type "TWO_LEVEL" { modifiers= Shift; map[Shift]= 2; level_name[1]= "Base"; level_name[2]= "Shift"; };
+	type "ALPHABETIC" { modifiers= Shift+Lock; map[Shift]= 2; map[Lock]= 2; level_name[1]= "Base"; level_name[2]= "Caps"; };
+	type "FOUR_LEVEL" { modifiers= Shift+LevelThree; map[Shift]= 2; map[LevelThree]= 3; map[Shift+LevelThree]= 4; level_name[1]= "Base"; level_name[2]= "Shift"; level_name[3]= "AltGr"; level_name[4]= "ShiftAltGr"; };
+};
+xkb_symbols "test" {
+	key <ESC> { [ Escape ] };
+	key <AE01> { [ 1, exclam ] };
+	key <AD01> { [ q, Q ] };
+	key <AD11> { [ dead_acute, dead_grave ] };
+	key <AC01> { [ a, A ] };
+	key <AC02> { [ s, S ] };
+	key <AB08> { [ comma, less, degree, paragraph ] };
+	key <LFSH> { [ Shift_L ] };
+	key <CAPS> { [ Caps_Lock ] };
+	key <LVL3> { [ ISO_Level3_Shift ] };
+modifier_map Shift { <LFSH> };
+modifier_map Lock { <CAPS> };
+modifier_map Mod3 { <LVL3> };
+};
+xkb_compat "complete" {
+	interpret ISO_Level3_Shift+Mod3 { virtualModifier = LevelThree; action = SetMods(modifiers = LevelThree); };
+};
+};
+"##;
+
+    #[cfg(feature = "input")]
+    fn send_keymap(s: &State, keyboard: Ptr, keymap: &[u8]) {
+        use std::io::Write;
+        use std::os::unix::io::IntoRawFd;
+        let (mut write, read) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        write.write_all(keymap).expect("keymap write");
+        drop(write);
+        let args = [uint(1), int(read.into_raw_fd()), uint(keymap.len() as u32)];
+        // SAFETY: This mirrors wl_keyboard.keymap with format 1.
+        unsafe { send(s, keyboard, 0, &args) };
+    }
+
+    #[cfg(feature = "input")]
+    fn send_modifiers(s: &State, keyboard: Ptr, depressed: u32, latched: u32, locked: u32) {
+        let args = [
+            uint(0),
+            uint(depressed),
+            uint(latched),
+            uint(locked),
+            uint(0),
+        ];
+        // SAFETY: This mirrors wl_keyboard.modifiers.
+        unsafe { send(s, keyboard, 4, &args) };
+    }
+
+    #[cfg(feature = "input")]
+    fn send_commit(s: &State, text_input: Ptr, text: &CStr) {
+        let args = [Argument {
+            string: text.as_ptr(),
+        }];
+        // SAFETY: This mirrors commit_string with one string argument.
+        unsafe { send(s, text_input, 3, &args) };
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn key_press_types_through_keymap_without_text_input() {
+        fn key_ev(code: Key, pressed: bool) -> InputEvent {
+            InputEvent::Key { key: code, pressed }
+        }
+        let s = State::default();
+        let keyboard = focused_keyboard(&s);
+        send_keymap(&s, keyboard, TEST_KEYMAP);
+        // Plain press: the evdev code alone queues Key and Text.
+        key(&s, keyboard, Key::A.0, 1);
+        assert_eq!(queued(&s), [key_ev(Key::A, true), InputEvent::Text('a')]);
+        key(&s, keyboard, Key::A.0, 0);
+        assert_eq!(queued(&s), [key_ev(Key::A, false)]);
+        // Shift comes through the modifiers event that follows the
+        // shift key event, as the protocol orders them.
+        key(&s, keyboard, Key::LEFT_SHIFT.0, 1);
+        assert_eq!(queued(&s), [key_ev(Key::LEFT_SHIFT, true)]);
+        send_modifiers(&s, keyboard, 1, 0, 0);
+        key(&s, keyboard, Key::A.0, 1);
+        assert_eq!(queued(&s), [key_ev(Key::A, true), InputEvent::Text('A')]);
+        key(&s, keyboard, Key::A.0, 0);
+        assert_eq!(queued(&s), [key_ev(Key::A, false)]);
+        send_modifiers(&s, keyboard, 0, 0, 0);
+        key(&s, keyboard, Key::LEFT_SHIFT.0, 0);
+        assert_eq!(queued(&s), [key_ev(Key::LEFT_SHIFT, false)]);
+        // Caps Lock arrives as a locked mask and capitalizes letters
+        // without turning digits into their shifted symbols.
+        send_modifiers(&s, keyboard, 0, 0, 2);
+        key(&s, keyboard, Key::A.0, 1);
+        assert_eq!(queued(&s), [key_ev(Key::A, true), InputEvent::Text('A')]);
+        key(&s, keyboard, Key::A.0, 0);
+        assert_eq!(queued(&s), [key_ev(Key::A, false)]);
+        send_modifiers(&s, keyboard, 0, 0, 0);
+        // AltGr is Mod3 in this keymap and reaches level three.
+        send_modifiers(&s, keyboard, 32, 0, 0);
+        key(&s, keyboard, Key::COMMA.0, 1);
+        assert_eq!(
+            queued(&s),
+            [key_ev(Key::COMMA, true), InputEvent::Text('°')]
+        );
+        key(&s, keyboard, Key::COMMA.0, 0);
+        assert_eq!(queued(&s), [key_ev(Key::COMMA, false)]);
+        send_modifiers(&s, keyboard, 0, 0, 0);
+        // A dead key queues nothing alone. The next letter comes
+        // out composed.
+        key(&s, keyboard, Key::LEFT_BRACE.0, 1);
+        assert_eq!(queued(&s), [key_ev(Key::LEFT_BRACE, true)]);
+        key(&s, keyboard, Key::LEFT_BRACE.0, 0);
+        assert_eq!(queued(&s), [key_ev(Key::LEFT_BRACE, false)]);
+        key(&s, keyboard, Key::A.0, 1);
+        assert_eq!(queued(&s), [key_ev(Key::A, true), InputEvent::Text('á')]);
+        key(&s, keyboard, Key::A.0, 0);
+        assert_eq!(queued(&s), [key_ev(Key::A, false)]);
+        // Control held turns the same press into a shortcut chord
+        // with no text.
+        send_modifiers(&s, keyboard, 4, 0, 0);
+        key(&s, keyboard, Key::A.0, 1);
+        assert_eq!(queued(&s), [key_ev(Key::A, true)]);
+        key(&s, keyboard, Key::A.0, 0);
+        assert_eq!(queued(&s), [key_ev(Key::A, false)]);
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn commit_string_matching_synthesized_text_is_not_duplicated() {
+        let s = State::default();
+        let keyboard = focused_keyboard(&s);
+        let text_input = fake(&s, 24);
+        s.text_input.set(text_input);
+        send_keymap(&s, keyboard, TEST_KEYMAP);
+        key(&s, keyboard, Key::A.0, 1);
+        assert_eq!(
+            queued(&s),
+            [
+                InputEvent::Key {
+                    key: Key::A,
+                    pressed: true
+                },
+                InputEvent::Text('a'),
+            ]
+        );
+        // The input method commits the same character the key press
+        // already produced. It must not be queued a second time.
+        send_commit(&s, text_input, c"a");
+        assert!(queued(&s).is_empty());
+        key(&s, keyboard, Key::A.0, 0);
+        assert_eq!(
+            queued(&s),
+            [InputEvent::Key {
+                key: Key::A,
+                pressed: false
+            }]
+        );
+        // Once a commit has been seen the input method owns text:
+        // later presses synthesize nothing and their commits queue.
+        key(&s, keyboard, Key::S.0, 1);
+        assert_eq!(
+            queued(&s),
+            [InputEvent::Key {
+                key: Key::S,
+                pressed: true
+            }]
+        );
+        send_commit(&s, text_input, c"s");
+        assert_eq!(queued(&s), [InputEvent::Text('s')]);
+        key(&s, keyboard, Key::S.0, 0);
+        assert_eq!(
+            queued(&s),
+            [InputEvent::Key {
+                key: Key::S,
+                pressed: false
+            }]
+        );
     }
 
     #[cfg(feature = "input")]

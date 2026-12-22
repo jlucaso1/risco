@@ -223,14 +223,23 @@ pub enum InputEvent {
         pressed: bool,
     },
     /// One committed text scalar. Wayland delivers these from
-    /// `zwp_text_input_v3.commit_string`, split per scalar, while
-    /// Windows delivers them from `WM_CHAR`. Composition previews
-    /// are not delivered on either platform. Control scalars other
-    /// than `'\r'`, `'\n'` and `'\t'` are dropped, and the physical
-    /// key that produced the text still arrives as its own `Key`
-    /// event, so handle one or the other per key, not both. Under
-    /// queue pressure excess scalars drop and count as dropped
-    /// instead of resetting queued key and button state.
+    /// `zwp_text_input_v3.commit_string`, split per scalar, and
+    /// also translates key presses through the compositor keymap
+    /// when no input method commit has arrived, so plain typing
+    /// works on a session without an input method. A commit that
+    /// repeats the scalar a press already produced is dropped
+    /// instead of delivered twice, and once a commit has been
+    /// accepted the input method owns text for that focus. When
+    /// the system keymap library that powers the translation is
+    /// unavailable at runtime, Wayland falls back to commits
+    /// alone. Windows delivers these from `WM_CHAR`. Composition
+    /// previews are not delivered on either platform. Control
+    /// scalars other than `'\r'`, `'\n'` and `'\t'` are dropped,
+    /// and the physical key that produced the text still arrives
+    /// as its own `Key` event, so handle one or the other per
+    /// key, not both. Under queue pressure excess scalars drop
+    /// and count as dropped instead of resetting queued key and
+    /// button state.
     Text(char),
     /// Input state became unknowable, through queue overflow or a held set
     /// overflow. Clear drags, held keys and pressed buttons on receipt.
