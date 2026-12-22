@@ -1500,7 +1500,7 @@ mod tests {
             color: [255, 255, 255, 128],
             width: 120.,
         });
-        doc.add_top(node);
+        doc.add(None, node);
         let mut editor = Editor::new(doc);
         let font = BitmapFont::new(&GLYPHS_FOR_TEST, Some('?')).unwrap();
         let mut painter = Painter::new(test_image());
@@ -1549,7 +1549,7 @@ mod tests {
             color: [255, 255, 255, 128],
             width: 200.,
         });
-        doc.add_top(node);
+        doc.add(None, node);
         let mut editor = Editor::new(doc);
         let font = BitmapFont::new(&GLYPHS_FOR_TEST, Some('?')).unwrap();
         let mut painter = Painter::new(test_image());
@@ -1607,7 +1607,7 @@ mod tests {
             Xform::new(Vec2::new(0., 0.), Vec2::new(300., 300.)),
         );
         node.fill = Some(WHITE);
-        doc.add_top(node);
+        doc.add(None, node);
         let mut editor = Editor::new(doc);
         let font = BitmapFont::new(&GLYPHS_FOR_TEST, Some('?')).unwrap();
         let mut painter = Painter::new(test_image());

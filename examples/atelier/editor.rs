@@ -4807,12 +4807,15 @@ mod tests {
     fn locked_group_child_hit_cannot_drag_the_group() {
         let mut doc = Document::empty("t");
         let under = doc.mint().unwrap();
-        doc.add_top(Node::new(
-            under,
-            "under",
-            Kind::Rect,
-            Xform::new(Vec2::new(90., 90.), Vec2::new(140., 80.)),
-        ));
+        doc.add(
+            None,
+            Node::new(
+                under,
+                "under",
+                Kind::Rect,
+                Xform::new(Vec2::new(90., 90.), Vec2::new(140., 80.)),
+            ),
+        );
         let a = doc.mint().unwrap();
         doc.add(
             None,
@@ -4859,19 +4862,25 @@ mod tests {
     fn select_all_and_marquee_skip_locked_subtrees() {
         let mut doc = Document::empty("t");
         let a = doc.mint().unwrap();
-        doc.add_top(Node::new(
-            a,
-            "a",
-            Kind::Rect,
-            Xform::new(Vec2::new(100., 100.), Vec2::new(40., 40.)),
-        ));
+        doc.add(
+            None,
+            Node::new(
+                a,
+                "a",
+                Kind::Rect,
+                Xform::new(Vec2::new(100., 100.), Vec2::new(40., 40.)),
+            ),
+        );
         let b = doc.mint().unwrap();
-        doc.add_top(Node::new(
-            b,
-            "b",
-            Kind::Rect,
-            Xform::new(Vec2::new(160., 100.), Vec2::new(40., 40.)),
-        ));
+        doc.add(
+            None,
+            Node::new(
+                b,
+                "b",
+                Kind::Rect,
+                Xform::new(Vec2::new(160., 100.), Vec2::new(40., 40.)),
+            ),
+        );
         let mut editor = Editor::new(doc);
         editor.selection = vec![a, b];
         editor.group_selection();
