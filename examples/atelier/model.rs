@@ -281,15 +281,19 @@ impl Node {
             return false;
         }
         let local = self.xform.to_local(world);
+        // Painted strokes extend half their width past the
+        // geometry; closed-shape hit tests include that extent
+        // plus the picking tolerance, like the line branch.
+        let pad = hit_tol + self.stroke.map_or(0., |stroke| stroke.width * 0.5);
         match &self.kind {
             Kind::Ellipse => {
-                let rx = self.xform.size.x * 0.5;
-                let ry = self.xform.size.y * 0.5;
+                let rx = self.xform.size.x * 0.5 + pad;
+                let ry = self.xform.size.y * 0.5 + pad;
                 if rx <= 0. || ry <= 0. {
                     return false;
                 }
-                let nx = (local.x - rx) / rx;
-                let ny = (local.y - ry) / ry;
+                let nx = (local.x - self.xform.size.x * 0.5) / rx;
+                let ny = (local.y - self.xform.size.y * 0.5) / ry;
                 nx * nx + ny * ny <= 1.
             }
             Kind::Line | Kind::Path { .. } => {
@@ -307,7 +311,13 @@ impl Node {
                             || point_in_polygon(local, &points))
             }
             Kind::Polygon { .. } | Kind::Star { .. } => {
-                point_in_polygon(local, &self.outline_points(0))
+                let points = self.outline_points(0);
+                point_in_polygon(local, &points)
+                    || points
+                        .windows(2)
+                        .any(|pair| segment_distance(local, pair[0], pair[1]) <= pad)
+                    || points.len() > 2
+                        && segment_distance(local, points[points.len() - 1], points[0]) <= pad
             }
             Kind::Group => false,
             Kind::Text { content, size, .. } => {
@@ -336,21 +346,16 @@ impl Node {
                     && local.y <= extent.y + hit_tol
             }
             Kind::Rect | Kind::Frame => {
-                // Rounded corners are transparent: exclude the
-                // corner squares outside the radius arc, matching
-                // the renderer's rounded_rect_into.
+                // Signed distance to the rounded rectangle:
+                // transparent corners stay excluded while the
+                // painted stroke extent (pad) is included.
                 let size = self.xform.size;
-                if local.x < 0. || local.y < 0. || local.x > size.x || local.y > size.y {
-                    return false;
-                }
                 let r = self.corner_radius.clamp(0., size.x.min(size.y) * 0.5);
-                if r <= 0. {
-                    return true;
-                }
-                let cx = local.x.clamp(r, size.x - r);
-                let cy = local.y.clamp(r, size.y - r);
-                let (dx, dy) = (local.x - cx, local.y - cy);
-                dx * dx + dy * dy <= r * r
+                let qx = (local.x - size.x * 0.5).abs() - (size.x * 0.5 - r);
+                let qy = (local.y - size.y * 0.5).abs() - (size.y * 0.5 - r);
+                let outside = Vec2::new(qx.max(0.), qy.max(0.)).len();
+                let inside = qx.max(qy).min(0.);
+                outside + inside - r <= pad
             }
             _ => {
                 local.x >= 0.
