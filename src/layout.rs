@@ -621,7 +621,7 @@ fn class_of(ch: char) -> Class {
         0x200D => return Class::Zwj,
         0x1100..=0x115F | 0xA960..=0xA97C => return Class::HangulL,
         0x1160..=0x11A7 | 0xD7B0..=0xD7C6 => return Class::HangulV,
-        0x11A8..=0x11FF | 0xD7FB..=0xD7FF => return Class::HangulT,
+        0x11A8..=0x11FF | 0xD7CB..=0xD7FB => return Class::HangulT,
         0xAC00..=0xD7A3 => {
             return if (cp - 0xAC00) % 28 == 0 {
                 Class::HangulLv
@@ -817,7 +817,10 @@ fn bidi_class(ch: char) -> Bidi {
     if ch.is_ascii_digit() || (0xFF10..=0xFF19).contains(&cp) || (0x06F0..=0x06F9).contains(&cp) {
         return Bidi::EN;
     }
-    if (0x0660..=0x0669).contains(&cp) {
+    // Arabic decimal and thousands separators carry the AN class
+    // with their digits, so they join the number run instead of
+    // splitting it as neutrals.
+    if (0x0660..=0x0669).contains(&cp) || cp == 0x066B || cp == 0x066C {
         return Bidi::AN;
     }
     if in_ranges(cp, L_DIGITS) {
@@ -1148,6 +1151,11 @@ mod tests {
         // Hangul jamo sequences and syllables do not split.
         assert_eq!(clusters("\u{1100}\u{1161}\u{11A8}").len(), 1);
         assert_eq!(clusters("\u{AC00}\u{11A8}").len(), 1);
+        // Extended-B trailing jamo (U+D7CB..U+D7FB) join the
+        // syllable; the unassigned U+D7FC..U+D7FF do not.
+        assert_eq!(clusters("\u{AC00}\u{D7CB}").len(), 1);
+        assert_eq!(clusters("\u{1100}\u{1161}\u{D7CB}").len(), 1);
+        assert_eq!(clusters("\u{AC00}\u{D7FC}").len(), 2);
         assert_eq!(clusters("\u{AC00}\u{1100}").len(), 2);
         // Arabic harakat and Hebrew points attach to their letter.
         assert_eq!(clusters("\u{628}\u{64B}"), vec!["\u{628}\u{64B}"]);
@@ -1224,6 +1232,16 @@ mod tests {
         assert_eq!(visual("abc אבג +12 def"), "abc 12+ גבא def");
         assert_eq!(visual("אבג $12"), "$12 גבא");
         assert_eq!(visual("abc 1,000 def"), "abc 1,000 def");
+        // Arabic decimal and thousands separators are AN with
+        // their digits, so the whole number keeps its order.
+        assert_eq!(
+            visual("\u{627} \u{661}\u{662}\u{66B}\u{663}\u{664}"),
+            "\u{661}\u{662}\u{66B}\u{663}\u{664} \u{627}"
+        );
+        assert_eq!(
+            visual("\u{627} \u{661}\u{66C}\u{662}\u{663}\u{664}"),
+            "\u{661}\u{66C}\u{662}\u{663}\u{664} \u{627}"
+        );
         // Extended Arabic-Indic digits are EN (W7 turns them L
         // after Latin strong), not AN, so their order survives.
         assert_eq!(visual("a \u{6F1} \u{6F2}"), "a \u{6F1} \u{6F2}");
