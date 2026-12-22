@@ -660,7 +660,10 @@ impl Graphemes<'_> {
             }
         } else if is_indic_consonant(ch) {
             self.indic = Indic::Consonant;
-        } else if !is_extend(ch) {
+        } else if ch == '\u{200C}' || (!is_extend(ch) && class_of(ch) != Class::Zwj) {
+            // ZWNJ breaks the conjunct even though it is a grapheme
+            // Extend, while ZWJ has Indic_Conjunct_Break=Extend and
+            // preserves the linker state (GB9c).
             self.indic = Indic::None;
         }
     }
@@ -1019,6 +1022,24 @@ pub(crate) fn bidi_visual_into(
             _ => para_level,
         };
     }
+    // BN characters inherit the nearest preceding level (the first
+    // following level when leading), so an invisible joiner inside a
+    // number run does not split the run during L2 reversal.
+    let mut first_level = para_level;
+    for i in 0..n {
+        if class[i] != Bidi::BN {
+            first_level = levels_out[i];
+            break;
+        }
+    }
+    let mut prev_level = first_level;
+    for i in 0..n {
+        if class[i] == Bidi::BN {
+            levels_out[i] = prev_level;
+        } else {
+            prev_level = levels_out[i];
+        }
+    }
     // L1: trailing whitespace and separators sit at the paragraph level.
     for i in (0..n).rev() {
         if chars[i] == ' ' || chars[i] == '\t' {
@@ -1111,6 +1132,12 @@ mod tests {
         // A Devanagari conjunct with virama stays one cluster.
         let conjunct = "\u{915}\u{94D}\u{937}";
         assert_eq!(clusters(conjunct), vec![conjunct]);
+        // ZWJ preserves the conjunct (GB9c), ZWNJ breaks it.
+        assert_eq!(clusters("\u{915}\u{94D}\u{200D}\u{937}").len(), 1);
+        assert_eq!(
+            clusters("\u{915}\u{94D}\u{200C}\u{937}"),
+            vec!["\u{915}\u{94D}\u{200C}", "\u{937}"]
+        );
         // Tai Tham decimal digits are ordinary characters with
         // their own boundaries, never combining marks.
         assert_eq!(
@@ -1176,6 +1203,7 @@ mod tests {
         assert_eq!(visual("abc 1,000 def"), "abc 1,000 def");
         // Neutral runs at a paragraph edge take the embedding
         // direction on the missing side, not the final word's.
+        assert_eq!(visual("אבג 1\u{200D}23"), "1\u{200D}23 גבא");
         assert_eq!(visual("abc אבג!"), "abc גבא!");
         assert_eq!(visual("אבג abc!"), "!abc גבא");
         assert_eq!(visual("אבג!"), "!גבא");

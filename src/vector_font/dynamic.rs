@@ -270,6 +270,9 @@ pub struct DynamicFont {
     visual_clusters: Vec<usize>,
     seen: Vec<bool>,
     placed: Vec<bool>,
+    item_offsets: Vec<usize>,
+    item_ids: Vec<usize>,
+    item_cursor: Vec<usize>,
     line_ranges: Vec<(usize, usize)>,
 }
 
@@ -384,6 +387,9 @@ impl DynamicFont {
             visual_clusters: Vec::new(),
             seen: Vec::new(),
             placed: Vec::new(),
+            item_offsets: Vec::new(),
+            item_ids: Vec::new(),
+            item_cursor: Vec::new(),
             line_ranges: Vec::new(),
         })
     }
@@ -996,20 +1002,20 @@ impl DynamicFont {
         }
         self.placed.clear();
         self.placed.resize(self.items.len(), false);
+        self.build_item_index();
         let mut pen = 0f32;
         let mut prev_nonmark: Option<(u32, u32, u32)> = None;
         let mut anchor = 0f32;
         for idx in 0..self.visual_clusters.len() {
             let cid = self.visual_clusters[idx];
-            let (clo, chi) = self.clusters[cid];
-            for item_idx in 0..self.items.len() {
+            let start = self.item_offsets[cid];
+            let end = self.item_offsets[cid + 1];
+            for pos in start..end {
+                let item_idx = self.item_ids[pos];
                 if self.placed[item_idx] {
                     continue;
                 }
                 let item = self.items[item_idx];
-                if item.last < clo || item.first >= chi {
-                    continue;
-                }
                 self.placed[item_idx] = true;
                 if !item.mark {
                     if let Some((pseq, pface, pindex)) = prev_nonmark
@@ -1060,6 +1066,43 @@ impl DynamicFont {
             return Err(Error::CapacityOverflow);
         }
         Ok(pen.max(0.))
+    }
+
+    /// Index items by the clusters they touch, in logical item
+    /// order within each cluster. Placement then visits each item
+    /// once instead of rescanning the whole line per cluster.
+    /// Items spanning merged clusters (ligatures, lam-alef) appear
+    /// under every touched cluster and place at the first visit.
+    fn build_item_index(&mut self) {
+        let clusters = self.clusters.len();
+        self.item_offsets.clear();
+        self.item_offsets.resize(clusters + 1, 0);
+        for item in &self.items {
+            let first = self.cluster_of[item.first];
+            let last = self.cluster_of[item.last];
+            for cid in first..=last {
+                self.item_offsets[cid + 1] += 1;
+            }
+        }
+        for i in 1..self.item_offsets.len() {
+            let prev = self.item_offsets[i - 1];
+            self.item_offsets[i] += prev;
+        }
+        let total = self.item_offsets.last().copied().unwrap_or(0);
+        self.item_ids.clear();
+        self.item_ids.resize(total, 0);
+        self.item_cursor.clear();
+        self.item_cursor
+            .extend_from_slice(&self.item_offsets[..clusters]);
+        for (idx, item) in self.items.iter().enumerate() {
+            let first = self.cluster_of[item.first];
+            let last = self.cluster_of[item.last];
+            for cid in first..=last {
+                let slot = self.item_cursor[cid];
+                self.item_ids[slot] = idx;
+                self.item_cursor[cid] += 1;
+            }
+        }
     }
 
     fn item_cluster(&self, item_idx: usize) -> Range<usize> {
@@ -1306,8 +1349,14 @@ impl crate::TextureCanvas<'_> {
 }
 
 fn is_zero_width(ch: char) -> bool {
-    matches!(ch as u32, 0x200C | 0x200D | 0x200E | 0x200F | 0xFEFF)
-        || (0x2060..=0x2064).contains(&(ch as u32))
+    // Soft hyphen (00AD) is suppressed rather than drawn: this
+    // shaper never takes a discretionary hyphenation break, and
+    // 200B / 061C are invisible format characters with no glyph to
+    // show. None of them may fall through to the fallback glyph.
+    matches!(
+        ch as u32,
+        0x00AD | 0x061C | 0x200B | 0x200C | 0x200D | 0x200E | 0x200F | 0xFEFF
+    ) || (0x2060..=0x2064).contains(&(ch as u32))
         || (0x2066..=0x2069).contains(&(ch as u32))
         || (0xE0020..=0xE007F).contains(&(ch as u32))
 }
@@ -1515,6 +1564,17 @@ mod tests {
             font.measure("ex").unwrap()
         );
         let _ = after;
+        // Invisible format characters never take a discretionary
+        // break here and never draw or fall back: the soft hyphen,
+        // zero-width space and Arabic letter mark shape as nothing.
+        for text in ["a\u{00AD}b", "a\u{200B}b", "a\u{61C}b"] {
+            assert_eq!(
+                font.measure(text).unwrap(),
+                font.measure("ab").unwrap(),
+                "{text:?}"
+            );
+            assert_eq!(shaped(&mut font, text).len(), 2, "{text:?}");
+        }
         // Kerning narrows at least one classic pair below the sum
         // of advances, as with the fixed font.
         shaped(&mut font, "AV To");
@@ -1552,6 +1612,12 @@ mod tests {
         // and the beh its initial form.
         let out = shaped(&mut font, "\u{628}\u{644}\u{0627}");
         assert_eq!(glyphs(&out), vec!['\u{FEFC}', '\u{FE91}']);
+        // Alef maksura is dual-joining: initial and medial forms
+        // connect on both sides (U+FBE8/FBE9 decompose to U+0649).
+        let out = shaped(&mut font, "\u{649}\u{628}");
+        assert_eq!(glyphs(&out), vec!['\u{FE90}', '\u{FBE8}']);
+        let out = shaped(&mut font, "\u{628}\u{649}\u{628}");
+        assert_eq!(glyphs(&out), vec!['\u{FE90}', '\u{FBE9}', '\u{FE91}']);
         // Fatha is a combining mark with zero advance.
         let out = shaped(&mut font, "\u{628}\u{64B}");
         assert_eq!(out.len(), 2);
@@ -1785,6 +1851,9 @@ mod tests {
             font.visual_clusters.capacity(),
             font.cache.capacity(),
             font.kern_cache.capacity(),
+            font.item_offsets.capacity(),
+            font.item_ids.capacity(),
+            font.item_cursor.capacity(),
         ];
         for _ in 0..16 {
             font.shape_into(&mut out, "banana", Point { x: 0., y: 0. })
@@ -1806,6 +1875,9 @@ mod tests {
                 font.visual_clusters.capacity(),
                 font.cache.capacity(),
                 font.kern_cache.capacity(),
+                font.item_offsets.capacity(),
+                font.item_ids.capacity(),
+                font.item_cursor.capacity(),
             ],
             "steady shaping grew a buffer"
         );
