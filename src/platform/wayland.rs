@@ -720,18 +720,13 @@ impl State {
             return false;
         }
         #[cfg(feature = "input")]
-        let old_factors = [
+        let old_factors = [0, 1].map(|axis| {
             axis_factor(
-                self.logical.get()[0],
-                self.pixels.get()[0],
+                self.logical.get()[axis],
+                self.pixels.get()[axis],
                 self.scale120.get().0,
-            ),
-            axis_factor(
-                self.logical.get()[1],
-                self.pixels.get()[1],
-                self.scale120.get().0,
-            ),
-        ];
+            )
+        });
         self.scale120.set(scale);
         self.pixels.set(pixel_size(self.logical.get(), scale120));
         #[cfg(feature = "input")]
@@ -739,10 +734,10 @@ impl State {
             // Events queued before this change carry old-scale
             // buffer pixels. Rescale them so every queued event
             // means the same logical point at the new scale.
-            let factor = [
-                axis_factor(self.logical.get()[0], self.pixels.get()[0], scale120) / old_factors[0],
-                axis_factor(self.logical.get()[1], self.pixels.get()[1], scale120) / old_factors[1],
-            ];
+            let factor = [0, 1].map(|axis| {
+                axis_factor(self.logical.get()[axis], self.pixels.get()[axis], scale120)
+                    / old_factors[axis]
+            });
             if factor != [1., 1.] {
                 self.input.borrow_mut().rescale_queued(factor);
             }
@@ -1032,10 +1027,10 @@ fn capped_bind_version(advertised: u32, descriptor_version: i32) -> u32 {
     advertised.clamp(1, descriptor_version.max(1) as u32)
 }
 
-/// Binds pointer and keyboard objects for the reported seat capabilities.
-/// The keyboard binding and the Space and Escape key actions are common to
-/// both feature builds. Pointer binding and the focus loss handling for a removed
-/// capability exist only with the `input` feature.
+/// Binds pointer and keyboard objects for the reported seat
+/// capabilities. Keyboard binding and the Space and Escape actions
+/// are common to both builds; pointer binding and focus loss on a
+/// removed capability exist only with the `input` feature.
 ///
 /// # Safety
 /// `object` must be this connection's `wl_seat` proxy, and the caller must
@@ -1180,11 +1175,9 @@ mod keymap {
 
     static XKB_FNS: std::sync::OnceLock<Option<XkbFns>> = std::sync::OnceLock::new();
 
-    /// Resolve the keymap library entry points, or none when the
-    /// library is absent. Absence keeps the pre-existing behavior:
-    /// key events still flow and text arrives only from the input
-    /// method, so a missing library loses typing without losing the
-    /// window.
+    /// Resolve the keymap library entry points, or none when it is
+    /// absent: key events still flow and text arrives only from the
+    /// input method, losing typing without losing the window.
     ///
     /// # Safety
     /// Called once through the `OnceLock` initializer on the first
@@ -1353,11 +1346,9 @@ mod keymap {
     }
 
     /// Client keymap state fed by the compositor keymap string and
-    /// modifier masks. The linked library owns layout groups, levels,
-    /// capitalization and the LevelThree virtual modifier, so ABNT2
-    /// and every other layout follow the compositor's own rules
-    /// instead of a table kept here. Dead keys never produce a scalar
-    /// in the library, so composing them stays with this layer.
+    /// modifier masks. The library owns groups, levels, capitalization
+    /// and LevelThree, so every layout follows the compositor's rules.
+    /// Dead keys produce no scalar there, so composing them stays here.
     pub(super) struct KeymapState {
         fns: XkbFns,
         context: Ptr,
@@ -1449,11 +1440,10 @@ mod keymap {
             self.ime_commits = false;
         }
 
-        /// Drop a commit string that repeats what the last translated
-        /// press already queued, and report whether it did. Any other
-        /// commit ends client-side translation for this focus
-        /// session, because an input method that commits once owns
-        /// the text from then on.
+        /// Drop a commit repeating what the last translated press
+        /// queued, and report whether it did. Any other commit ends
+        /// client translation for this focus: an input method that
+        /// commits once owns the text from then on.
         pub(super) fn absorb_commit(&mut self, text: &CStr) -> bool {
             let committed = text.to_str().unwrap_or_default();
             if committed.is_empty() {
@@ -1542,11 +1532,9 @@ mod keymap {
         }
     }
 
-    /// Queue the text one translated press produced, unless an input
-    /// method already owns text for this focus session or the press
-    /// is a chord. The last synthesized scalars stay recorded so a
-    /// matching `commit_string` right behind the press is dropped
-    /// instead of doubling the character.
+    /// Queue one translated press's text, unless an input method owns
+    /// text for this focus or the press is a chord. The scalars stay
+    /// recorded so a matching `commit_string` is dropped, not doubled.
     pub(super) fn synthesize_key_text(s: &State, evdev: u32) {
         let text = {
             let mut keys = s.keys.borrow_mut();
@@ -1624,11 +1612,9 @@ mod keymap {
 #[cfg(feature = "input")]
 use keymap::{KeymapState, read_keymap, reset_key_session, synthesize_key_text};
 
-/// Handles one `wl_keyboard` event. Keymap file descriptors are closed in
-/// both feature builds. A fresh Escape press closes subject to the
-/// per-window policy and Space sets the legacy flag in both feature
-/// builds. Focus tracking, enter seeding and queued key events exist only
-/// with the `input` feature.
+/// Handles one `wl_keyboard` event. Keymap fds close in both builds;
+/// a fresh Escape closes per the window policy and Space sets the
+/// legacy flag. Focus tracking, seeding and queued keys need `input`.
 ///
 /// # Safety
 /// `args` must point to the v1 argument array libwayland built for a
@@ -1755,10 +1741,8 @@ unsafe fn marshal_buffer_scale(s: &State, factor: i32) {
     }
 }
 
-/// Create the text input object once both its manager and the
-/// seat exist, in whichever order the compositor advertised them.
-/// Enabling waits for the text input enter event, which sets the
-/// current surface the enable request refers to.
+/// Create the text input object once manager and seat both exist,
+/// in either advertisement order. Enabling waits for its enter event.
 ///
 /// # Safety
 /// The manager and seat proxies, when present, belong to this
@@ -1817,12 +1801,10 @@ unsafe fn maybe_create_cursor_device(s: &State) {
     }
 }
 
-/// Send `zwp_text_input_v3.enable` or `disable` followed by
-/// `commit`. Both requests are double-buffered and apply only on
-/// the commit. Neither request constructs a new object, so the
-/// interface argument stays null. Passing one would make
-/// libwayland look for a new-id argument, find none, and drop
-/// the request without sending it.
+/// Send `zwp_text_input_v3.enable` or `disable`, then `commit`:
+/// both are double-buffered and apply only on the commit. Neither
+/// constructs an object, so the interface argument stays null;
+/// passing one makes libwayland drop the request unsent.
 ///
 /// # Safety
 /// The text input proxy, when present, belongs to this connection.
