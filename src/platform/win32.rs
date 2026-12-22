@@ -1971,7 +1971,14 @@ impl Connection {
             if ok == 0 {
                 return Err(Error::SurfaceCreation);
             }
-            self.state.presented.set(true);
+            // No presented note here: a GDI blit has no compositor
+            // backpressure behind it (BitBlt plus GdiFlush complete
+            // without waiting for a refresh), so completing a frame
+            // request on this present would spin a CPU animation
+            // loop at render speed. Pacing stays with the nominal
+            // deadline and DwmFlush like before. Only the Vulkan
+            // route, whose acquire blocks when no swapchain image
+            // is free, records a presented frame on Win32.
             Ok(())
         }
     }

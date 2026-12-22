@@ -503,8 +503,14 @@ fn output_fallback_needed(compositor_version: u32, fractional_ready: bool) -> bo
 const MAX_OUTPUTS: usize = 8;
 
 /// Frames that may be presented ahead of the last callback done
-/// before presented completion stops applying (see take_presented).
+/// before presented completion stops applying (see complete_presented).
 const MAX_AHEAD: u32 = 3;
+
+/// Retired callback proxies kept alive for their done events.
+/// Draining on each done bounds this by the frames in flight; the
+/// cap only binds when a compositor drops dones, where destroying
+/// the oldest bounds the leak a lost done would otherwise leave.
+const MAX_RETIRED: usize = 8;
 
 #[derive(Clone, Copy, Default)]
 struct OutputSlot {
@@ -581,7 +587,7 @@ struct State {
     top: Cell<Ptr>,
     callback: Cell<Ptr>,
     presented: Cell<bool>,
-    retired_callback: Cell<Ptr>,
+    retired_callbacks: RefCell<Vec<Ptr>>,
     since_done: Cell<u32>,
     surface: Cell<Ptr>,
     fractional_manager: Cell<Ptr>,
@@ -1469,13 +1475,18 @@ unsafe extern "C" fn event(
             s.since_done.set(0);
             s.dirty.set(true);
             wl_proxy_destroy(object);
-        } else if object == s.retired_callback.get() {
+        } else if s.retired_callbacks.borrow().contains(&object) {
             // Done for a request a present already completed. The
             // compositor has now presented everything queued up to
             // that request, so the ahead-of-callback count restarts.
-            // A newer request keeps its own presented flag.
-            s.retired_callback.set(null_mut());
+            // A newer request keeps its own presented flag. Destroy
+            // the proxy like the active-callback branch: the server
+            // delete_id that follows does not free the client proxy.
+            s.retired_callbacks
+                .borrow_mut()
+                .retain(|&proxy| proxy != object);
             s.since_done.set(0);
+            wl_proxy_destroy(object);
         } else if object == s.registry.get() {
             if op == 1 {
                 // global_remove. Losing the seat global ends pointer and
@@ -2399,11 +2410,20 @@ impl Connection {
         }
         #[cfg(feature = "input")]
         s.sync_input_dirty();
-        if self.take_presented() {
-            // The presented frame completed the request. The callback
-            // proxy stays alive for libwayland to free when its done
-            // event and delete_id arrive; events for it no longer
-            // match the callback cell, so a late done is ignored.
+        if let Some(superseded) = self.complete_presented() {
+            // The presented frame completed the request. Destroy
+            // the oldest retired proxy only when the queue grew
+            // past its cap (lost dones); ordinary retirements leave
+            // through their done event in the dispatcher.
+            if !superseded.is_null() {
+                // SAFETY: The superseded proxy is a retired callback
+                // of this connection that the queue no longer
+                // references. Its done may still arrive and will be
+                // discarded for the destroyed proxy; the count it
+                // would have reset is already past the ahead bound,
+                // and the cap only binds when dones are being lost.
+                unsafe { wl_proxy_destroy(superseded) };
+            }
         } else if !s.callback.get().is_null() || !(s.space.get() || s.dirty.get()) {
             return Event::Idle;
         }
@@ -2427,21 +2447,37 @@ impl Connection {
     // reproduced by short-lived windows presenting at full rate
     // under a 60/240 Hz compositor). Withholding falls back to
     // waiting for the done, which resets the count.
-    fn take_presented(&self) -> bool {
+    // The state-only half of the completion: retire the outstanding
+    // callback into the retired queue and hand back the oldest
+    // queued proxy only when the queue exceeds MAX_RETIRED, for the
+    // caller to destroy. Proxies normally leave the queue through
+    // their done event (see the dispatcher), never before it:
+    // destroying one early makes libwayland discard its done, and
+    // the count reset that done carries would be lost with it, so
+    // a fast loop can wedge on the ahead bound even though the
+    // compositor presented everything. Splitting the transition
+    // from the destroy keeps the ownership cycle testable without
+    // a display, like the CPU pool rollback.
+    fn complete_presented(&self) -> Option<Ptr> {
         let s = &self.state;
         if s.presented.get() && !s.callback.get().is_null() && s.since_done.get() <= MAX_AHEAD {
             s.presented.set(false);
-            s.retired_callback.set(s.callback.replace(null_mut()));
-            true
+            let mut queue = s.retired_callbacks.borrow_mut();
+            queue.push(s.callback.replace(null_mut()));
+            if queue.len() > MAX_RETIRED {
+                Some(queue.remove(0))
+            } else {
+                Some(null_mut())
+            }
         } else {
-            false
+            None
         }
     }
 
     pub(super) fn note_presented(&self) {
         let s = &self.state;
         s.presented.set(true);
-        if !s.callback.get().is_null() || !s.retired_callback.get().is_null() {
+        if !s.callback.get().is_null() || !s.retired_callbacks.borrow().is_empty() {
             s.since_done.set(s.since_done.get().saturating_add(1));
         }
     }
@@ -3178,6 +3214,9 @@ impl Drop for Connection {
             }
         }
         unsafe {
+            for proxy in s.retired_callbacks.borrow_mut().drain(..) {
+                wl_proxy_destroy(proxy);
+            }
             for slot in &s.outputs.borrow().slots {
                 if !slot.proxy.is_null() {
                     wl_proxy_destroy(slot.proxy);
@@ -4040,18 +4079,29 @@ mod tests {
         assert_eq!(connection.pending(), Event::Idle);
         s.since_done.set(0);
         assert!(matches!(connection.pending(), Event::Redraw { .. }));
-        // The done for the request the first present completed
-        // resets the count without touching a newer request.
-        s.callback.set(fake(s, 32));
+        // The transition queues the callback for its done and
+        // hands back nothing until the queue passes its cap, where
+        // the oldest proxy comes back for the caller to destroy.
+        // The count a done would reset stays untouched.
+        s.retired_callbacks.borrow_mut().clear();
+        s.retired_callbacks.borrow_mut().push(fake(s, 16));
+        s.callback.set(fake(s, 24));
         s.presented.set(true);
         s.since_done.set(2);
-        let retired = s.retired_callback.get();
-        assert!(!retired.is_null());
-        // SAFETY: op 0 is wl_callback.done, which takes one uint.
-        unsafe { send(s, retired, 0, &[uint(1)]) };
-        assert_eq!(s.since_done.get(), 0);
-        assert!(s.retired_callback.get().is_null());
-        assert!(s.presented.get(), "newer request keeps its flag");
+        assert_eq!(connection.complete_presented(), Some(null_mut()));
+        assert_eq!(
+            s.retired_callbacks.borrow().as_slice(),
+            &[fake(s, 16), fake(s, 24)]
+        );
+        assert!(!s.presented.get());
+        assert_eq!(s.since_done.get(), 2);
+        for i in 0..MAX_RETIRED - 2 {
+            s.retired_callbacks.borrow_mut().push(fake(s, 40 + i * 8));
+        }
+        s.callback.set(fake(s, 104));
+        s.presented.set(true);
+        assert_eq!(connection.complete_presented(), Some(fake(s, 16)));
+        assert_eq!(s.retired_callbacks.borrow().len(), MAX_RETIRED);
         std::mem::forget(connection);
     }
 
