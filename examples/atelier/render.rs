@@ -5,7 +5,12 @@ use risco::{
     TexturedBatch, TexturedVertex,
 };
 
-pub const LAYERS: usize = 3;
+/// Flat/textured segment pairs. Document order interleaves images
+/// with untextured shapes, so the painter alternates segment kinds
+/// instead of painting every image over every shape. Alternations
+/// past the last pair reuse it and degrade order only there.
+const SEGMENTS: usize = 6;
+pub const LAYERS: usize = SEGMENTS * 2 + 1;
 
 const CLEAR: Color = [30, 30, 30, 255];
 const GRID: Color = [52, 52, 58, 255];
@@ -125,8 +130,8 @@ fn rounded_rect_into(width: f32, height: f32, radius: f32, out: &mut Vec<Vec2>) 
 }
 
 pub struct Painter {
-    canvas: Batch,
-    textured: TexturedBatch,
+    flat: [Batch; SEGMENTS],
+    textured: [TexturedBatch; SEGMENTS],
     ui: Batch,
     pub stats: FrameStats,
     scratch: Vec<Vec2>,
@@ -139,8 +144,8 @@ pub struct Painter {
 impl Painter {
     pub fn new(image: Image) -> Self {
         Self {
-            canvas: Batch::default(),
-            textured: TexturedBatch::default(),
+            flat: std::array::from_fn(|_| Batch::default()),
+            textured: std::array::from_fn(|_| TexturedBatch::default()),
             ui: Batch::default(),
             stats: FrameStats::default(),
             scratch: Vec::new(),
@@ -174,37 +179,43 @@ impl Painter {
         let mut indices = std::mem::take(&mut self.indices);
         editor.grid.query_rect(lo, hi, &mut indices);
 
-        self.canvas.clear();
-        self.textured.clear();
+        for batch in &mut self.flat {
+            batch.clear();
+        }
+        for batch in &mut self.textured {
+            batch.clear();
+        }
         self.ui.clear();
         let estimate = indices.len().saturating_mul(32).saturating_add(1024);
-        self.canvas.reserve_triangles(estimate)?;
+        self.flat[0].reserve_triangles(estimate)?;
         self.ui.reserve_triangles(1024)?;
         if texture.is_some() {
-            self.textured.reserve_triangles(indices.len().max(1))?;
+            self.textured[0].reserve_triangles(indices.len().max(1))?;
         }
 
         let mut visible = 0usize;
-        Self::draw_grid(&mut self.canvas, camera, layout_now, lo, hi)?;
+        Self::draw_grid(&mut self.flat[0], camera, layout_now, lo, hi)?;
+        // Layers run flat[0], textured[0], flat[1], textured[1]...
+        // Switching back to flat advances the pair so document order
+        // survives image/shape interleaving.
+        let mut segment = 0usize;
+        let mut textured_active = false;
         for &index in &indices {
             let Some(node) = editor.doc.nodes.get(index) else {
                 continue;
             };
-            let drawn = self.draw_node(node, camera, origin, texture, font)?;
+            let want_textured = matches!(node.kind, Kind::Image) && texture.is_some();
+            if want_textured && !textured_active {
+                textured_active = true;
+            } else if !want_textured && textured_active {
+                textured_active = false;
+                segment = (segment + 1).min(SEGMENTS - 1);
+            }
+            let drawn = self.draw_node(node, camera, origin, texture, font, segment)?;
             if drawn {
                 visible += 1;
             }
         }
-        let total = editor.doc.nodes.len();
-        let hidden = editor.doc.nodes.iter().filter(|node| !node.visible).count();
-        self.stats = FrameStats {
-            visible,
-            culled: total.saturating_sub(visible + hidden),
-            triangles: (self.canvas.vertices().len()
-                + self.ui.vertices().len()
-                + self.textured.vertices().len())
-                / 3,
-        };
         Self::draw_rulers(&mut self.ui, camera, layout_now)?;
         self.draw_frame_labels(editor, font, &indices)?;
         self.draw_selection(editor, font)?;
@@ -214,15 +225,37 @@ impl Painter {
         self.draw_pen_overlay(editor)?;
         self.draw_text_overlay(editor, font)?;
         self.draw_hint(layout_now, font)?;
+        let total = editor.doc.nodes.len();
+        let hidden = editor.doc.nodes.iter().filter(|node| !node.visible).count();
+        let vertices: usize = self
+            .flat
+            .iter()
+            .map(|batch| batch.vertices().len())
+            .sum::<usize>()
+            + self
+                .textured
+                .iter()
+                .map(|batch| batch.vertices().len())
+                .sum::<usize>()
+            + self.ui.vertices().len();
+        self.stats = FrameStats {
+            visible,
+            culled: total.saturating_sub(visible + hidden),
+            triangles: vertices / 3,
+        };
         self.indices = indices;
         Ok(Composition {
             clear: CLEAR,
             camera: Camera::default(),
-            layers: [
-                Layer::Flat(&self.canvas),
-                Layer::TexturedFlat(&self.textured),
-                Layer::Flat(&self.ui),
-            ],
+            layers: std::array::from_fn(|at| {
+                if at == LAYERS - 1 {
+                    Layer::Flat(&self.ui)
+                } else if at % 2 == 0 {
+                    Layer::Flat(&self.flat[at / 2])
+                } else {
+                    Layer::TexturedFlat(&self.textured[at / 2])
+                }
+            }),
         })
     }
 
@@ -330,6 +363,7 @@ impl Painter {
         origin: Vec2,
         texture: Option<Texture>,
         font: BitmapFont<'_>,
+        segment: usize,
     ) -> DrawResult<bool> {
         let zoom = camera.zoom;
         let opacity = node.opacity;
@@ -372,7 +406,7 @@ impl Painter {
                         let target: &mut Batch = if rotated {
                             &mut self.text_scratch
                         } else {
-                            &mut self.canvas
+                            &mut self.flat[segment]
                         };
                         font.draw(
                             target,
@@ -398,7 +432,7 @@ impl Painter {
                         vertex.position[1] = turned.y;
                     }
                     for tri in self.text_scratch.vertices().as_chunks::<3>().0 {
-                        self.canvas.triangle([tri[0], tri[1], tri[2]])?;
+                        self.flat[segment].triangle([tri[0], tri[1], tri[2]])?;
                     }
                     self.text_scratch.clear();
                 }
@@ -417,7 +451,7 @@ impl Painter {
                 let vertices: [TexturedVertex; 4] = core::array::from_fn(|i| {
                     TexturedVertex::new([corners[i].x, corners[i].y, 0.], tint, uvs[i])
                 });
-                self.textured.quad(texture, vertices)?;
+                self.textured[segment].quad(texture, vertices)?;
                 Ok(true)
             }
             Kind::Line => {
@@ -439,14 +473,25 @@ impl Painter {
                     node,
                     Vec2::new(node.xform.size.x, node.xform.size.y * 0.5),
                 );
-                stroke_segment(&mut self.canvas, a, b, width, with_opacity(color, opacity))?;
+                stroke_segment(
+                    &mut self.flat[segment],
+                    a,
+                    b,
+                    width,
+                    with_opacity(color, opacity),
+                )?;
                 for cap in [a, b] {
                     let mut points = [Vec2::new(0., 0.); 12];
                     for (i, point) in points.iter_mut().enumerate() {
                         let angle = (i as f32 / 12.) * std::f32::consts::TAU;
                         *point = cap + Vec2::new(angle.cos(), angle.sin()) * (width * 0.5);
                     }
-                    fan(&mut self.canvas, cap, &points, with_opacity(color, opacity))?;
+                    fan(
+                        &mut self.flat[segment],
+                        cap,
+                        &points,
+                        with_opacity(color, opacity),
+                    )?;
                 }
                 Ok(true)
             }
@@ -489,7 +534,7 @@ impl Painter {
                             .fold(Vec2::new(0., 0.), |acc, at| acc + points[at])
                             * (1. / points.len().max(1) as f32);
                         fan(
-                            &mut self.canvas,
+                            &mut self.flat[segment],
                             centroid,
                             points,
                             with_opacity(fill, opacity),
@@ -498,7 +543,7 @@ impl Painter {
                 }
                 if let Some(stroke) = node.stroke {
                     stroke_outline(
-                        &mut self.canvas,
+                        &mut self.flat[segment],
                         points,
                         (stroke.width * zoom).max(1.),
                         with_opacity(stroke.color, opacity),
@@ -528,13 +573,13 @@ impl Painter {
                     let center = proj(camera, origin, node, node.xform.size * 0.5);
                     let color = with_opacity(fill, opacity);
                     let points = std::mem::take(&mut self.scratch);
-                    fan(&mut self.canvas, center, &points, color)?;
+                    fan(&mut self.flat[segment], center, &points, color)?;
                     self.scratch = points;
                 }
                 if let Some(stroke) = node.stroke {
                     let color = with_opacity(stroke.color, opacity);
                     stroke_outline(
-                        &mut self.canvas,
+                        &mut self.flat[segment],
                         &self.scratch,
                         (stroke.width * zoom).max(1.),
                         color,
@@ -624,17 +669,29 @@ impl Painter {
                 tool,
                 start_world,
                 cur_world,
-                ..
+                square,
             } => {
                 let a = screen_point(camera, editor.canvas_origin(), *start_world);
-                let b = screen_point(camera, editor.canvas_origin(), *cur_world);
+                let mut b = screen_point(camera, editor.canvas_origin(), *cur_world);
+                if *tool == crate::editor::Tool::Line {
+                    stroke_segment(&mut self.ui, a, b, 2., SELECT)?;
+                    return Ok(());
+                }
+                if *square {
+                    // Mirror finish_create: the start corner stays
+                    // fixed and the side expands along the drag.
+                    let side = (b.x - a.x).abs().max((b.y - a.y).abs());
+                    b = Vec2::new(
+                        a.x + side * if b.x >= a.x { 1. } else { -1. },
+                        a.y + side * if b.y >= a.y { 1. } else { -1. },
+                    );
+                }
                 let rect = Rect::new(
                     a.x.min(b.x),
                     a.y.min(b.y),
                     (b.x - a.x).abs(),
                     (b.y - a.y).abs(),
                 );
-                let _ = tool;
                 self.ui.canvas().rect(rect, SELECT_FILL)?;
                 stroke_outline(
                     &mut self.ui,
@@ -744,27 +801,35 @@ impl Painter {
         color: Color,
         font: BitmapFont<'_>,
     ) -> DrawResult {
-        let rel = |points: &[(f32, f32)]| -> Vec<Vec2> {
-            points
-                .iter()
-                .map(|(x, y)| center + Vec2::new(*x, *y))
-                .collect()
-        };
+        // Fixed-size icons stay on the stack: steady redraws must
+        // not allocate per tool.
+        fn rel<const N: usize>(center: Vec2, points: [(f32, f32); N]) -> [Vec2; N] {
+            points.map(|(x, y)| center + Vec2::new(x, y))
+        }
+        fn ring<const N: usize>(center: Vec2, radius: f32) -> [Vec2; N] {
+            std::array::from_fn(|i| {
+                let angle = (i as f32 / N as f32) * std::f32::consts::TAU;
+                center + Vec2::new(angle.cos() * radius, angle.sin() * radius)
+            })
+        }
         match tool {
             Tool::Move => {
-                let points = rel(&[
-                    (-8., -9.),
-                    (7., 2.),
-                    (1., 3.),
-                    (4., 9.),
-                    (1., 10.),
-                    (-2., 4.),
-                    (-7., 7.),
-                ]);
+                let points = rel(
+                    center,
+                    [
+                        (-8., -9.),
+                        (7., 2.),
+                        (1., 3.),
+                        (4., 9.),
+                        (1., 10.),
+                        (-2., 4.),
+                        (-7., 7.),
+                    ],
+                );
                 fan(&mut self.ui, center, &points, color)?;
             }
             Tool::Frame => {
-                let points = rel(&[(-10., -8.), (10., -8.), (10., 8.), (-10., 8.)]);
+                let points = rel(center, [(-10., -8.), (10., -8.), (10., 8.), (-10., 8.)]);
                 stroke_outline(&mut self.ui, &points, 2., color, true)?;
             }
             Tool::Rect => {
@@ -773,12 +838,7 @@ impl Painter {
                     .rect(Rect::new(center.x - 10., center.y - 7., 20., 14.), color)?;
             }
             Tool::Ellipse => {
-                let points: Vec<Vec2> = (0..16)
-                    .map(|i| {
-                        let angle = (i as f32 / 16.) * std::f32::consts::TAU;
-                        center + Vec2::new(angle.cos() * 10., angle.sin() * 10.)
-                    })
-                    .collect();
+                let points = ring::<16>(center, 10.);
                 fan(&mut self.ui, center, &points, color)?;
             }
             Tool::Line => {
@@ -791,27 +851,20 @@ impl Painter {
                 )?;
             }
             Tool::Polygon => {
-                let points: Vec<Vec2> = (0..6)
-                    .map(|i| {
-                        let angle = (i as f32 / 6.) * std::f32::consts::TAU;
-                        center + Vec2::new(angle.cos() * 10., angle.sin() * 10.)
-                    })
-                    .collect();
+                let points = ring::<6>(center, 10.);
                 fan(&mut self.ui, center, &points, color)?;
             }
             Tool::Star => {
-                let points: Vec<Vec2> = (0..10)
-                    .map(|i| {
-                        let angle =
-                            (i as f32 / 10.) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-                        let radius = if i % 2 == 0 { 11. } else { 5. };
-                        center + Vec2::new(angle.cos() * radius, angle.sin() * radius)
-                    })
-                    .collect();
+                let points: [Vec2; 10] = std::array::from_fn(|i| {
+                    let angle =
+                        (i as f32 / 10.) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                    let radius = if i % 2 == 0 { 11. } else { 5. };
+                    center + Vec2::new(angle.cos() * radius, angle.sin() * radius)
+                });
                 fan(&mut self.ui, center, &points, color)?;
             }
             Tool::Pen => {
-                let points = rel(&[(-7., -9.), (7., -9.), (0., 10.)]);
+                let points = rel(center, [(-7., -9.), (7., -9.), (0., 10.)]);
                 fan(&mut self.ui, center, &points, color)?;
                 stroke_segment(
                     &mut self.ui,
@@ -822,7 +875,7 @@ impl Painter {
                 )?;
             }
             Tool::Image => {
-                let points = rel(&[(-10., -8.), (10., -8.), (10., 8.), (-10., 8.)]);
+                let points = rel(center, [(-10., -8.), (10., -8.), (10., 8.), (-10., 8.)]);
                 stroke_outline(&mut self.ui, &points, 2., color, true)?;
                 stroke_segment(
                     &mut self.ui,
@@ -869,12 +922,7 @@ impl Painter {
                 }
             }
             Tool::Zoom => {
-                let points: Vec<Vec2> = (0..16)
-                    .map(|i| {
-                        let angle = (i as f32 / 16.) * std::f32::consts::TAU;
-                        center + Vec2::new(-2., -2.) + Vec2::new(angle.cos() * 7., angle.sin() * 7.)
-                    })
-                    .collect();
+                let points = ring::<16>(center + Vec2::new(-2., -2.), 7.);
                 stroke_outline(&mut self.ui, &points, 2.5, color, true)?;
                 stroke_segment(
                     &mut self.ui,
@@ -946,8 +994,7 @@ impl Painter {
         let Kind::Path { anchors, .. } = &node.kind else {
             return Ok(());
         };
-        let anchors = anchors.clone();
-        for anchor in &anchors {
+        for anchor in anchors {
             let at = screen_point(camera, origin, node.xform.to_world(anchor.pos));
             self.handle_square(at)?;
             for handle in [anchor.out_handle, anchor.in_handle].into_iter().flatten() {
@@ -977,17 +1024,31 @@ impl Painter {
         let camera = editor.camera;
         let origin = editor.canvas_origin();
         let scale = (*size * camera.zoom).max(0.01);
-        let line_h = (font.height() as f32 + 1.) * scale;
-        let top_left = proj(camera, origin, node, Vec2::new(0., 0.));
         let box_w = node.xform.size.x * camera.zoom;
         let (range_lo, range_hi) = match edit.anchor {
             Some(anchor) => (anchor.min(edit.cursor), anchor.max(edit.cursor)),
             None => (edit.cursor, edit.cursor),
         };
+        // Overlay rectangles are built in node-local coordinates and
+        // projected through the node transform, so caret and
+        // selection follow rotated glyph runs instead of staying
+        // axis aligned.
+        let zoom = camera.zoom.max(0.01);
+        let local_rect = |x_px: f32, line: usize, w_px: f32| -> [Vec2; 4] {
+            let x = x_px / zoom;
+            let y = line as f32 * (font.height() as f32 + 1.) * size;
+            let w = w_px / zoom;
+            let h = font.height() as f32 * size;
+            [
+                proj(camera, origin, node, Vec2::new(x, y)),
+                proj(camera, origin, node, Vec2::new(x + w, y)),
+                proj(camera, origin, node, Vec2::new(x + w, y + h)),
+                proj(camera, origin, node, Vec2::new(x, y + h)),
+            ]
+        };
         let mut line_start = 0usize;
         for (line_index, line) in content.split('\n').enumerate() {
             let line_end = line_start + line.len();
-            let y = top_left.y + line_index as f32 * line_h;
             let line_w = font.measure(line, scale)?.width;
             let offset = match align {
                 Align::Left => 0.,
@@ -1000,13 +1061,9 @@ impl Painter {
                 if seg_hi > seg_lo {
                     let before_w = font.measure(&content[line_start..seg_lo], scale)?.width;
                     let seg_w = font.measure(&content[seg_lo..seg_hi], scale)?.width;
-                    self.ui.canvas().rect(
-                        Rect::new(
-                            top_left.x + offset + before_w,
-                            y,
-                            seg_w.max(1.),
-                            font.height() as f32 * scale,
-                        ),
+                    quad(
+                        &mut self.ui,
+                        local_rect(offset + before_w, line_index, seg_w.max(1.)),
                         SELECT_FILL,
                     )?;
                 }
@@ -1015,9 +1072,9 @@ impl Painter {
                 let before_w = font
                     .measure(&content[line_start..edit.cursor], scale)?
                     .width;
-                let x = top_left.x + offset + before_w;
-                self.ui.canvas().rect(
-                    Rect::new(x - 0.75, y, 1.5, font.height() as f32 * scale),
+                quad(
+                    &mut self.ui,
+                    local_rect(offset + before_w - 0.75, line_index, 1.5),
                     WHITE,
                 )?;
             }
@@ -1049,8 +1106,8 @@ mod tests {
                 .unwrap();
             assert_eq!(first.layers.len(), LAYERS);
         }
-        let vertices: Vec<_> = painter.canvas.vertices().to_vec();
-        let ptr = painter.canvas.vertices().as_ptr();
+        let vertices: Vec<_> = painter.flat[0].vertices().to_vec();
+        let ptr = painter.flat[0].vertices().as_ptr();
         assert!(!vertices.is_empty());
         assert!(painter.stats.visible > 0);
         {
@@ -1059,8 +1116,8 @@ mod tests {
                 .unwrap();
             let _ = &_again;
         }
-        assert_eq!(painter.canvas.vertices(), vertices.as_slice());
-        assert_eq!(ptr, painter.canvas.vertices().as_ptr());
+        assert_eq!(painter.flat[0].vertices(), vertices.as_slice());
+        assert_eq!(ptr, painter.flat[0].vertices().as_ptr());
     }
 
     static GLYPHS_FOR_TEST: [risco::Glyph<'static>; 2] = [
@@ -1092,7 +1149,7 @@ mod tests {
                 .render(&mut editor, [800., 600.], None, font)
                 .unwrap();
         }
-        let straight: Vec<_> = painter.canvas.vertices().to_vec();
+        let straight: Vec<_> = painter.flat[0].vertices().to_vec();
         assert!(!straight.is_empty());
         editor.doc.get_mut(id).unwrap().xform.rotation = 0.6;
         editor.doc.touch();
@@ -1101,7 +1158,7 @@ mod tests {
                 .render(&mut editor, [800., 600.], None, font)
                 .unwrap();
         }
-        let turned: Vec<_> = painter.canvas.vertices().to_vec();
+        let turned: Vec<_> = painter.flat[0].vertices().to_vec();
         assert_ne!(straight, turned);
         // Every turned vertex stays inside the rotated bounds aabb,
         // expanded by the camera projection of the node center extents.
@@ -1155,5 +1212,48 @@ mod tests {
         assert_eq!(painter.stats.culled, 1);
         let batch = Batch::default();
         assert!(batch.vertices().is_empty());
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn shapes_after_an_image_paint_in_a_later_segment() {
+        let mut doc = Document::empty("t");
+        let image_id = doc.mint().unwrap();
+        let mut image = Node::new(
+            image_id,
+            "photo",
+            Kind::Image,
+            Xform::new(Vec2::new(0., 0.), Vec2::new(100., 100.)),
+        );
+        image.fill = Some(WHITE);
+        doc.add_top(image);
+        let rect_id = doc.mint().unwrap();
+        let mut rect = Node::new(
+            rect_id,
+            "cover",
+            Kind::Rect,
+            Xform::new(Vec2::new(10., 10.), Vec2::new(50., 50.)),
+        );
+        rect.fill = Some([255, 0, 0, 255]);
+        doc.add_top(rect);
+        let mut editor = Editor::new(doc);
+        let font = BitmapFont::new(&GLYPHS_FOR_TEST, Some('?')).unwrap();
+        let mut painter = Painter::new(test_image());
+        let mut offscreen = risco::Offscreen::new(64, 64).unwrap();
+        let texture = offscreen.create_texture(painter.image()).unwrap();
+        painter
+            .render(&mut editor, [400., 300.], Some(texture), font)
+            .unwrap();
+        assert!(!painter.textured[0].vertices().is_empty());
+        // The cover rect sits above the image in document order, so
+        // its vertices land in the flat segment after textured[0].
+        let red = |batch: &Batch| {
+            batch
+                .vertices()
+                .iter()
+                .any(|vertex| vertex.color == [255, 0, 0, 255])
+        };
+        assert!(!red(&painter.flat[0]));
+        assert!(red(&painter.flat[1]));
     }
 }
