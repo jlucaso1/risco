@@ -56,7 +56,7 @@
 use super::GLYPH_MARGIN;
 use super::arabic_pf::ARABIC_PF;
 use super::ft::{Face, Library};
-use crate::layout::{bidi_visual_into, graphemes, is_extend, is_pictographic};
+use crate::layout::{bidi_visual_into, graphemes, in_ranges, is_extend, is_pictographic};
 use crate::{Color, DrawResult, Error, Point, Rect, Size, Texture, TexturedBatch};
 use std::{collections::HashMap, marker::PhantomData, ops::Range, path::Path, rc::Rc};
 
@@ -1492,6 +1492,86 @@ enum Joining {
     None,
 }
 
+/// Joining classes from the FriBidi joining table (Unicode
+/// ArabicShaping), independent of presentation-form availability:
+/// a letter can be dual-joining even when no initial/medial
+/// presentation codepoints exist for it.
+const JOIN_DUAL_RANGES: &[(u32, u32)] = &[
+    (0x620, 0x620),
+    (0x626, 0x626),
+    (0x628, 0x628),
+    (0x62A, 0x62E),
+    (0x633, 0x647),
+    (0x649, 0x64A),
+    (0x66E, 0x66F),
+    (0x678, 0x687),
+    (0x69A, 0x6BF),
+    (0x6C1, 0x6C2),
+    (0x6CC, 0x6CC),
+    (0x6CE, 0x6CE),
+    (0x6D0, 0x6D1),
+    (0x6FA, 0x6FC),
+    (0x6FF, 0x6FF),
+    (0x750, 0x758),
+    (0x75C, 0x76A),
+    (0x76D, 0x770),
+    (0x772, 0x772),
+    (0x775, 0x777),
+    (0x77A, 0x77F),
+    (0x8A0, 0x8A9),
+    (0x8AF, 0x8B0),
+    (0x8B3, 0x8B8),
+    (0x8BA, 0x8C8),
+    (0x10D01, 0x10D21),
+    (0x10D23, 0x10D23),
+];
+
+const JOIN_RIGHT_RANGES: &[(u32, u32)] = &[
+    (0x622, 0x625),
+    (0x627, 0x627),
+    (0x629, 0x629),
+    (0x62F, 0x632),
+    (0x648, 0x648),
+    (0x671, 0x673),
+    (0x675, 0x677),
+    (0x688, 0x699),
+    (0x6C0, 0x6C0),
+    (0x6C3, 0x6CB),
+    (0x6CD, 0x6CD),
+    (0x6CF, 0x6CF),
+    (0x6D2, 0x6D3),
+    (0x6D5, 0x6D5),
+    (0x6EE, 0x6EF),
+    (0x759, 0x75B),
+    (0x76B, 0x76C),
+    (0x771, 0x771),
+    (0x773, 0x774),
+    (0x778, 0x779),
+    (0x8AA, 0x8AC),
+    (0x8AE, 0x8AE),
+    (0x8B1, 0x8B2),
+    (0x8B9, 0x8B9),
+    (0x10D22, 0x10D22),
+];
+
+const JOIN_TRANSPARENT_FORMAT_RANGES: &[(u32, u32)] = &[
+    (0xAD, 0xAD),
+    (0x61C, 0x61C),
+    (0x70F, 0x70F),
+    (0x200B, 0x200B),
+    (0x200E, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x2064),
+    (0x206A, 0x206F),
+    (0xFEFF, 0xFEFF),
+    (0xFFF9, 0xFFFB),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0001, 0xE0001),
+    (0xE0020, 0xE007F),
+];
+
 fn arabic_joining(ch: char) -> Joining {
     let cp = ch as u32;
     if matches!(cp, 0x0640 | 0x200D) {
@@ -1501,9 +1581,21 @@ fn arabic_joining(ch: char) -> Joining {
     // not a face can render it: ArabicShaping assigns Joining_Type
     // Transparent to the mark ranges, and hand-listed ranges kept
     // missing blocks (0859 marks, Latin accents between Arabic
-    // letters). ZWNJ is the exception: it breaks joining.
-    if cp != 0x200C && is_extend(ch) {
+    // letters). Invisible format controls the FriBidi table marks
+    // transparent (soft hyphen, word joiner, directional marks,
+    // interlinear annotation) are transparent too, even though
+    // they are not grapheme Extend. ZWNJ and U+180E are the
+    // exceptions: both break joining.
+    if (cp != 0x200C && cp != 0x180E && is_extend(ch))
+        || in_ranges(cp, JOIN_TRANSPARENT_FORMAT_RANGES)
+    {
         return Joining::Transparent;
+    }
+    if in_ranges(cp, JOIN_DUAL_RANGES) {
+        return Joining::Dual;
+    }
+    if in_ranges(cp, JOIN_RIGHT_RANGES) {
+        return Joining::Right;
     }
     if let Ok(idx) = ARABIC_PF.binary_search_by_key(&ch, |&(base, _)| base) {
         let forms = ARABIC_PF[idx].1;
@@ -1771,10 +1863,23 @@ mod tests {
                 && beh.dst.origin.x < fatha.dst.origin.x + fatha.dst.size.width,
             "fatha beside its base: {fatha:?} beh {beh:?}"
         );
+        // Noon ghunna is dual-joining even though it has no
+        // initial/medial presentation forms: the first beh takes
+        // its initial form toward it.
+        let out = shaped(&mut font, "\u{628}\u{6BA}\u{628}");
+        assert!(
+            out.iter().any(|g| g.glyph == '\u{FE91}'),
+            "initial beh missing before noon ghunna: {out:?}"
+        );
         // Transparent marks never interrupt Arabic joining, even
         // marks no face can render or Latin accents between
         // Arabic letters: the behs keep initial/final forms.
-        for text in ["\u{628}\u{8F0}\u{628}", "\u{628}\u{301}\u{628}"] {
+        for text in [
+            "\u{628}\u{8F0}\u{628}",
+            "\u{628}\u{301}\u{628}",
+            "\u{628}\u{00AD}\u{628}",
+            "\u{628}\u{2060}\u{628}",
+        ] {
             let out = shaped(&mut font, text);
             assert!(
                 out.iter().any(|g| g.glyph == '\u{FE91}'),
