@@ -1247,11 +1247,10 @@ impl Editor {
     /// selected node plus the descendants a selected container
     /// carries. Children follow their parent contiguously, so an
     /// ancestor stack tracks coverage without pairwise searches.
-    fn covered_indices(&self) -> Vec<usize> {
+    fn walk_covered(&self, mut visit: impl FnMut(usize, &Node, bool)) {
         let mut selected: Vec<NodeId> = self.selection.clone();
         selected.sort_unstable();
         selected.dedup();
-        let mut covered = Vec::new();
         // Ancestor ids of the current node, root first.
         let mut stack: Vec<NodeId> = Vec::new();
         let mut covered_depth: Option<usize> = None;
@@ -1266,13 +1265,18 @@ impl Editor {
                 covered_depth = None;
             }
             if covered_depth.is_some() {
-                covered.push(index);
+                visit(index, node, false);
             } else if selected.binary_search(&node.id).is_ok() {
-                covered.push(index);
+                visit(index, node, true);
                 covered_depth = Some(depth);
             }
             stack.push(node.id);
         }
+    }
+
+    fn covered_indices(&self) -> Vec<usize> {
+        let mut covered = Vec::new();
+        self.walk_covered(|index, _, _| covered.push(index));
         covered
     }
 
@@ -1697,28 +1701,12 @@ impl Editor {
 
     /// Selected nodes with no selected ancestor, in document order.
     fn covered_roots(&self) -> Vec<NodeId> {
-        let mut selected: Vec<NodeId> = self.selection.clone();
-        selected.sort_unstable();
-        selected.dedup();
         let mut roots = Vec::new();
-        let mut stack: Vec<NodeId> = Vec::new();
-        let mut covered_depth: Option<usize> = None;
-        for node in &self.doc.nodes {
-            while stack.last().copied() != node.parent {
-                if stack.pop().is_none() {
-                    break;
-                }
-            }
-            let depth = stack.len();
-            if covered_depth.is_some_and(|root| depth <= root) {
-                covered_depth = None;
-            }
-            if covered_depth.is_none() && selected.binary_search(&node.id).is_ok() {
+        self.walk_covered(|_, node, is_root| {
+            if is_root {
                 roots.push(node.id);
-                covered_depth = Some(depth);
             }
-            stack.push(node.id);
-        }
+        });
         roots
     }
 
@@ -1729,12 +1717,6 @@ impl Editor {
         if self.drag.is_active() {
             self.cancel_drag(false);
         }
-    }
-
-    /// Selected roots: a selected container carries its descendants,
-    /// so a descendant that is also selected is not a root.
-    fn movers(&self) -> Vec<NodeId> {
-        self.covered_roots()
     }
 
     pub fn delete_selection(&mut self) {
@@ -1778,7 +1760,7 @@ impl Editor {
 
     pub fn duplicate_selection(&mut self) {
         self.end_drag_for_structural_edit();
-        let roots = self.movers();
+        let roots = self.covered_roots();
         if roots.is_empty() {
             return;
         }
@@ -1839,7 +1821,7 @@ impl Editor {
     }
 
     pub fn copy_selection(&mut self) {
-        let roots = self.movers();
+        let roots = self.covered_roots();
         let spans = self.root_spans(&roots);
         self.clipboard.clear();
         for (start, end) in spans {
@@ -1897,7 +1879,7 @@ impl Editor {
 
     pub fn group_selection(&mut self) {
         self.end_drag_for_structural_edit();
-        let roots = self.movers();
+        let roots = self.covered_roots();
         if roots.len() < 2 {
             return;
         }
@@ -1978,7 +1960,7 @@ impl Editor {
     }
 
     pub fn align(&mut self, mode: AlignMode) {
-        let roots = self.movers();
+        let roots = self.covered_roots();
         if roots.len() < 2 {
             return;
         }
@@ -2003,7 +1985,7 @@ impl Editor {
     }
 
     pub fn distribute(&mut self, horizontal: bool) {
-        let roots = self.movers();
+        let roots = self.covered_roots();
         if roots.len() < 3 {
             return;
         }
