@@ -21,6 +21,12 @@ pub struct ParseError {
     pub message: &'static str,
 }
 
+impl ParseError {
+    fn at(line: usize, message: &'static str) -> Self {
+        Self { line, message }
+    }
+}
+
 impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "line {}: {}", self.line, self.message)
@@ -228,13 +234,12 @@ impl<'a> Lines<'a> {
 }
 
 pub fn parse(text: &str) -> Result<Document, ParseError> {
-    let err = |line: usize, message: &'static str| ParseError { line, message };
     let mut lines = Lines {
         iter: text.lines().enumerate(),
     };
-    let (line_no, header) = lines.next().ok_or(err(1, "empty file"))?;
+    let (line_no, header) = lines.next().ok_or(ParseError::at(1, "empty file"))?;
     if header != "atelier 1" {
-        return Err(err(line_no, "expected atelier 1 header"));
+        return Err(ParseError::at(line_no, "expected atelier 1 header"));
     }
     let mut name = String::from("Untitled");
     let mut next_id: Option<u32> = None;
@@ -246,38 +251,38 @@ pub fn parse(text: &str) -> Result<Document, ParseError> {
             continue;
         }
         if let Some(rest) = line.strip_prefix("name ") {
-            name = unescape(rest).ok_or(err(line_no, "bad document name"))?;
+            name = unescape(rest).ok_or(ParseError::at(line_no, "bad document name"))?;
             continue;
         }
         if let Some(rest) = line.strip_prefix("next ") {
             next_id = Some(
                 rest.trim()
                     .parse()
-                    .map_err(|_| err(line_no, "bad next id"))?,
+                    .map_err(|_| ParseError::at(line_no, "bad next id"))?,
             );
             continue;
         }
         let Some(rest) = line.strip_prefix("node ") else {
-            return Err(err(line_no, "unknown record"));
+            return Err(ParseError::at(line_no, "unknown record"));
         };
         if nodes.len() >= MAX_NODES {
-            return Err(err(line_no, "too many nodes"));
+            return Err(ParseError::at(line_no, "too many nodes"));
         }
         let node = parse_node(rest, line_no, &mut lines)?;
         if seen.contains_key(&node.id) {
-            return Err(err(line_no, "duplicate node id"));
+            return Err(ParseError::at(line_no, "duplicate node id"));
         }
         if let Some(parent) = node.parent {
             match seen.get(&parent) {
-                None => return Err(err(line_no, "parent must appear before child")),
-                Some(false) => return Err(err(line_no, "parent is not a container")),
+                None => return Err(ParseError::at(line_no, "parent must appear before child")),
+                Some(false) => return Err(ParseError::at(line_no, "parent is not a container")),
                 Some(true) => {}
             }
             // Subtrees are contiguous: the parent must still be an
             // open ancestor, not a container that already ended.
             while ancestors.last().copied() != Some(parent) {
                 if ancestors.pop().is_none() {
-                    return Err(err(line_no, "parent subtree already ended"));
+                    return Err(ParseError::at(line_no, "parent subtree already ended"));
                 }
             }
         } else {
@@ -294,10 +299,10 @@ pub fn parse(text: &str) -> Result<Document, ParseError> {
         Some(next) => next,
         None => max_id
             .checked_add(1)
-            .ok_or(err(1, "node id space exhausted"))?,
+            .ok_or(ParseError::at(1, "node id space exhausted"))?,
     };
     if next_id <= max_id {
-        return Err(err(1, "next id collides with a node id"));
+        return Err(ParseError::at(1, "next id collides with a node id"));
     }
     let mut doc = Document::empty(name);
     doc.nodes = nodes;
@@ -307,10 +312,7 @@ pub fn parse(text: &str) -> Result<Document, ParseError> {
 }
 
 fn parse_node(rest: &str, line_no: usize, lines: &mut Lines<'_>) -> Result<Node, ParseError> {
-    let err = |message: &'static str| ParseError {
-        line: line_no,
-        message,
-    };
+    let err = |message: &'static str| ParseError::at(line_no, message);
     let mut fields = rest.splitn(4, ' ');
     let id_raw: u32 = fields
         .next()
@@ -373,10 +375,7 @@ fn parse_node(rest: &str, line_no: usize, lines: &mut Lines<'_>) -> Result<Node,
             let mut anchors = Vec::with_capacity(count);
             for _ in 0..count {
                 let (anchor_line, text) = lines.next().ok_or(err("missing anchor record"))?;
-                let anchor_err = |message: &'static str| ParseError {
-                    line: anchor_line,
-                    message,
-                };
+                let anchor_err = |message: &'static str| ParseError::at(anchor_line, message);
                 let rest = text
                     .strip_prefix("anchor ")
                     .ok_or(anchor_err("expected anchor record"))?;
@@ -440,10 +439,7 @@ fn parse_geometry(
     geo: &str,
     line_no: usize,
 ) -> Result<Node, ParseError> {
-    let err = |message: &'static str| ParseError {
-        line: line_no,
-        message,
-    };
+    let err = |message: &'static str| ParseError::at(line_no, message);
     let mut parts = geo.splitn(12, ' ');
     let mut next = |message: &'static str| parts.next().ok_or(err(message));
     let x = finite(next("missing x")?).ok_or(err("bad x"))?;
@@ -500,10 +496,7 @@ fn parse_text_node(
     tail: &str,
     line_no: usize,
 ) -> Result<Node, ParseError> {
-    let err = |message: &'static str| ParseError {
-        line: line_no,
-        message,
-    };
+    let err = |message: &'static str| ParseError::at(line_no, message);
     // tail: <size> <align> <content-length> <content> <geometry...>
     let (size, rest) = tail.split_once(' ').ok_or(err("missing text size"))?;
     let size = finite(size).ok_or(err("bad text size"))?.clamp(0.5, 32.);

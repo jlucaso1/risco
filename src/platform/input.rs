@@ -695,9 +695,12 @@ mod tests {
     }
 
     fn key(code: u32) -> InputEvent {
-        InputEvent::Key {
-            key: Key(code),
-            pressed: true,
+        key_ctor(code, true)
+    }
+
+    fn fill(mut push: impl FnMut(InputEvent) -> bool, count: usize) {
+        for i in 0..count {
+            assert!(push(key(30 + i as u32)));
         }
     }
 
@@ -755,9 +758,7 @@ mod tests {
     #[test]
     fn queue_preserves_arrival_order_across_wrap() {
         let mut queue = InputQueue::default();
-        for i in 0..INPUT_QUEUE_CAPACITY {
-            assert!(queue.push(key(i as u32 + 30)));
-        }
+        fill(|event| queue.push(event), INPUT_QUEUE_CAPACITY);
         for i in 0..10 {
             assert_eq!(queue.pop(), Some(key(i + 30)));
         }
@@ -807,9 +808,7 @@ mod tests {
     fn full_queue_drops_motion_and_scroll_before_keys() {
         let mut queue = InputQueue::default();
         assert!(queue.push(motion(1.)));
-        for i in 0..INPUT_QUEUE_CAPACITY - 1 {
-            assert!(queue.push(key(30 + i as u32)));
-        }
+        fill(|event| queue.push(event), INPUT_QUEUE_CAPACITY - 1);
         assert!(!queue.push(motion(9.)));
         assert!(!queue.push(InputEvent::PointerAxis {
             axis: PointerAxis::VERTICAL,
@@ -824,9 +823,7 @@ mod tests {
     #[test]
     fn full_queue_of_keys_resets_instead_of_dropping_a_release() {
         let mut queue = InputQueue::default();
-        for i in 0..INPUT_QUEUE_CAPACITY {
-            assert!(queue.push(key(30 + i as u32)));
-        }
+        fill(|event| queue.push(event), INPUT_QUEUE_CAPACITY);
         let release = InputEvent::Key {
             key: Key::A,
             pressed: false,
@@ -850,9 +847,7 @@ mod tests {
 
         let mut queue = InputQueue::default();
         assert!(queue.push(motion(1.)));
-        for i in 0..INPUT_QUEUE_CAPACITY - 1 {
-            assert!(queue.push(key(30 + i as u32)));
-        }
+        fill(|event| queue.push(event), INPUT_QUEUE_CAPACITY - 1);
         assert!(queue.push(InputEvent::Reset));
         assert_eq!(queue.dropped(), 1);
         assert_eq!(queue.pop(), Some(key(30)));
@@ -1034,9 +1029,7 @@ mod tests {
     fn text_evicts_motion_instead_of_dropping() {
         let mut tracker = InputTracker::default();
         assert!(tracker.queue(motion(1.)));
-        for i in 0..INPUT_QUEUE_CAPACITY - 1 {
-            assert!(tracker.queue(key(30 + i as u32)));
-        }
+        fill(|event| tracker.queue(event), INPUT_QUEUE_CAPACITY - 1);
         assert!(tracker.queue_text('x'));
         let mut events = drained(&mut tracker);
         assert_eq!(events.len(), INPUT_QUEUE_CAPACITY);
@@ -1047,9 +1040,7 @@ mod tests {
     #[test]
     fn excess_text_drops_without_resetting_a_full_queue() {
         let mut queue = InputQueue::default();
-        for i in 0..INPUT_QUEUE_CAPACITY {
-            assert!(queue.push(key(30 + i as u32)));
-        }
+        fill(|event| queue.push(event), INPUT_QUEUE_CAPACITY);
         assert!(!queue.push(InputEvent::Text('x')));
         assert_eq!(queue.dropped(), 1);
         assert_eq!(queue.pop(), Some(key(30)));

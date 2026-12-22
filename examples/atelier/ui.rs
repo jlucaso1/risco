@@ -241,6 +241,18 @@ fn draw_button(
     Ok(())
 }
 
+/// Current fill or stroke color of the single selection, shared
+/// by the preview box and the swatch grid highlight.
+fn section_color(editor: &Editor, fill: bool) -> Option<Color> {
+    editor.single().and_then(|node| {
+        if fill {
+            node.fill
+        } else {
+            node.stroke.map(|stroke| stroke.color)
+        }
+    })
+}
+
 impl Painter {
     pub(crate) fn draw_chrome(
         &mut self,
@@ -602,13 +614,7 @@ impl Painter {
     }
 
     fn draw_swatch_grid(&mut self, editor: &Editor, layout_now: Layout, fill: bool) -> DrawResult {
-        let current = editor.single().and_then(|node| {
-            if fill {
-                node.fill
-            } else {
-                node.stroke.map(|stroke| stroke.color)
-            }
-        });
+        let current = section_color(editor, fill);
         for (index, color) in SWATCHES.iter().enumerate() {
             let Some(rect) = layout_now.swatch_rect(fill, index) else {
                 continue;
@@ -666,14 +672,7 @@ impl Painter {
         };
         font.draw(&mut self.ui, label, x, label_y, 1., TEXT_DIM)?;
         if let Some(rect) = layout_now.preview_rect(fill) {
-            let color = editor.single().and_then(|node| {
-                if fill {
-                    node.fill
-                } else {
-                    node.stroke.map(|stroke| stroke.color)
-                }
-            });
-            self.draw_preview_box(rect, color)?;
+            self.draw_preview_box(rect, section_color(editor, fill))?;
         }
         if !fill {
             font.draw(&mut self.ui, "W", x + 92., y + 346., 1., TEXT_DIM)?;

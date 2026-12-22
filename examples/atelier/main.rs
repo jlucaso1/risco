@@ -530,37 +530,40 @@ mod tests {
                 editor.input(logical_event(event, scale), size);
             };
             let buffer = |logical: [f32; 2]| [logical[0] * scale, logical[1] * scale];
+            let button = |editor: &mut Editor, pressed: bool| {
+                feed(
+                    editor,
+                    InputEvent::PointerButton {
+                        button: PointerButton::LEFT,
+                        pressed,
+                    },
+                );
+            };
+            let key = |editor: &mut Editor, key: Key, pressed: bool| {
+                feed(editor, InputEvent::Key { key, pressed });
+            };
+            let motion = |editor: &mut Editor, logical: [f32; 2]| {
+                feed(
+                    editor,
+                    InputEvent::PointerMotion {
+                        position: buffer(logical),
+                    },
+                );
+            };
             feed(
                 &mut editor,
                 InputEvent::PointerEnter {
                     position: buffer([point.x, point.y]),
                 },
             );
-            feed(
-                &mut editor,
-                InputEvent::PointerButton {
-                    button: PointerButton::LEFT,
-                    pressed: true,
-                },
-            );
+            button(&mut editor, true);
             assert_eq!(
                 editor.selection,
                 [hero_id],
                 "press selects at scale {scale}"
             );
-            feed(
-                &mut editor,
-                InputEvent::PointerMotion {
-                    position: buffer([point.x + 40., point.y + 10.]),
-                },
-            );
-            feed(
-                &mut editor,
-                InputEvent::PointerButton {
-                    button: PointerButton::LEFT,
-                    pressed: false,
-                },
-            );
+            motion(&mut editor, [point.x + 40., point.y + 10.]);
+            button(&mut editor, false);
             let moved = editor.doc.get(hero_id).unwrap().xform.origin - hero_origin;
             let zoom = editor.camera.zoom;
             assert!(
@@ -590,26 +593,9 @@ mod tests {
                 rect.origin.x + rect.size.width / 2.,
                 rect.origin.y + rect.size.height / 2.,
             ];
-            feed(
-                &mut editor,
-                InputEvent::PointerMotion {
-                    position: buffer(center),
-                },
-            );
-            feed(
-                &mut editor,
-                InputEvent::PointerButton {
-                    button: PointerButton::LEFT,
-                    pressed: true,
-                },
-            );
-            feed(
-                &mut editor,
-                InputEvent::PointerButton {
-                    button: PointerButton::LEFT,
-                    pressed: false,
-                },
-            );
+            motion(&mut editor, center);
+            button(&mut editor, true);
+            button(&mut editor, false);
             assert_eq!(
                 editor.focus,
                 editor::Focus::Field(editor::FieldId::W),
@@ -617,34 +603,10 @@ mod tests {
             );
             // Clicking only places the caret. Selecting the whole
             // value is explicit now: Ctrl+A, then type over it.
-            feed(
-                &mut editor,
-                InputEvent::Key {
-                    key: Key::LEFT_CONTROL,
-                    pressed: true,
-                },
-            );
-            feed(
-                &mut editor,
-                InputEvent::Key {
-                    key: Key::A,
-                    pressed: true,
-                },
-            );
-            feed(
-                &mut editor,
-                InputEvent::Key {
-                    key: Key::A,
-                    pressed: false,
-                },
-            );
-            feed(
-                &mut editor,
-                InputEvent::Key {
-                    key: Key::LEFT_CONTROL,
-                    pressed: false,
-                },
-            );
+            key(&mut editor, Key::LEFT_CONTROL, true);
+            key(&mut editor, Key::A, true);
+            key(&mut editor, Key::A, false);
+            key(&mut editor, Key::LEFT_CONTROL, false);
             for ch in "321".chars() {
                 feed(&mut editor, InputEvent::Text(ch));
             }
@@ -652,63 +614,22 @@ mod tests {
                 editor.edit_buffer, "321",
                 "typing replaces at scale {scale}"
             );
-            feed(
-                &mut editor,
-                InputEvent::Key {
-                    key: Key::ENTER,
-                    pressed: true,
-                },
-            );
+            key(&mut editor, Key::ENTER, true);
             assert_eq!(
                 editor.doc.get(hero_id).unwrap().xform.size.x,
                 321.,
                 "Enter commits the field at scale {scale}"
             );
             // Keyboard tool switch and text tool typing.
-            feed(
-                &mut editor,
-                InputEvent::Key {
-                    key: Key::T,
-                    pressed: true,
-                },
-            );
-            feed(
-                &mut editor,
-                InputEvent::Key {
-                    key: Key::T,
-                    pressed: false,
-                },
-            );
+            key(&mut editor, Key::T, true);
+            key(&mut editor, Key::T, false);
             assert_eq!(editor.tool, editor::Tool::Text, "key T at scale {scale}");
-            feed(
-                &mut editor,
-                InputEvent::PointerMotion {
-                    position: buffer([700., 500.]),
-                },
-            );
-            feed(
-                &mut editor,
-                InputEvent::PointerButton {
-                    button: PointerButton::LEFT,
-                    pressed: true,
-                },
-            );
-            feed(
-                &mut editor,
-                InputEvent::PointerButton {
-                    button: PointerButton::LEFT,
-                    pressed: false,
-                },
-            );
+            motion(&mut editor, [700., 500.]);
+            button(&mut editor, true);
+            button(&mut editor, false);
             feed(&mut editor, InputEvent::Text('O'));
             feed(&mut editor, InputEvent::Text('i'));
-            feed(
-                &mut editor,
-                InputEvent::Key {
-                    key: Key::ESCAPE,
-                    pressed: true,
-                },
-            );
+            key(&mut editor, Key::ESCAPE, true);
             assert!(
                 editor.doc.nodes.iter().any(|node| matches!(
                     &node.kind,

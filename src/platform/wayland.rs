@@ -1195,45 +1195,29 @@ mod keymap {
             if handle.is_null() {
                 return None;
             }
+            // The field types in XkbFns pin each transmute target,
+            // so the symbol name alone identifies the entry point.
             macro_rules! resolve {
-                ($name:literal, $ty:ty) => {{
+                ($name:literal) => {{
                     let ptr = dlsym(handle, $name.as_ptr().cast());
                     if ptr.is_null() {
                         return None;
                     }
-                    std::mem::transmute::<Ptr, $ty>(ptr)
+                    std::mem::transmute(ptr)
                 }};
             }
             Some(XkbFns {
-                context_new: resolve!(c"xkb_context_new", unsafe extern "C" fn(u32) -> Ptr),
-                context_unref: resolve!(c"xkb_context_unref", unsafe extern "C" fn(Ptr)),
-                keymap_new_from_string: resolve!(
-                    c"xkb_keymap_new_from_string",
-                    unsafe extern "C" fn(Ptr, *const c_char, u32, u32) -> Ptr
-                ),
-                keymap_unref: resolve!(c"xkb_keymap_unref", unsafe extern "C" fn(Ptr)),
-                state_new: resolve!(c"xkb_state_new", unsafe extern "C" fn(Ptr) -> Ptr),
-                state_unref: resolve!(c"xkb_state_unref", unsafe extern "C" fn(Ptr)),
-                state_update_mask: resolve!(
-                    c"xkb_state_update_mask",
-                    unsafe extern "C" fn(Ptr, u32, u32, u32, u32, u32, u32)
-                ),
-                state_key_get_utf32: resolve!(
-                    c"xkb_state_key_get_utf32",
-                    unsafe extern "C" fn(Ptr, u32) -> u32
-                ),
-                state_key_get_utf8: resolve!(
-                    c"xkb_state_key_get_utf8",
-                    unsafe extern "C" fn(Ptr, u32, *mut c_char, usize) -> i32
-                ),
-                state_key_get_one_sym: resolve!(
-                    c"xkb_state_key_get_one_sym",
-                    unsafe extern "C" fn(Ptr, u32) -> u32
-                ),
-                state_mod_name_is_active: resolve!(
-                    c"xkb_state_mod_name_is_active",
-                    unsafe extern "C" fn(Ptr, *const c_char, u32) -> i32
-                ),
+                context_new: resolve!(c"xkb_context_new"),
+                context_unref: resolve!(c"xkb_context_unref"),
+                keymap_new_from_string: resolve!(c"xkb_keymap_new_from_string"),
+                keymap_unref: resolve!(c"xkb_keymap_unref"),
+                state_new: resolve!(c"xkb_state_new"),
+                state_unref: resolve!(c"xkb_state_unref"),
+                state_update_mask: resolve!(c"xkb_state_update_mask"),
+                state_key_get_utf32: resolve!(c"xkb_state_key_get_utf32"),
+                state_key_get_utf8: resolve!(c"xkb_state_key_get_utf8"),
+                state_key_get_one_sym: resolve!(c"xkb_state_key_get_one_sym"),
+                state_mod_name_is_active: resolve!(c"xkb_state_mod_name_is_active"),
             })
         }
     }
@@ -1308,26 +1292,9 @@ mod keymap {
     /// dead-key composition: users press Shift after the dead key to
     /// uppercase the accented letter that follows.
     fn is_modifier_sym(sym: u32) -> bool {
-        matches!(
-            sym,
-            0xfe03 // ISO_Level3_Shift
-                | 0xfe11 // ISO_Level5_Shift
-                | 0xff7f // Num_Lock
-                | 0xffe1 // Shift_L
-                | 0xffe2 // Shift_R
-                | 0xffe3 // Control_L
-                | 0xffe4 // Control_R
-                | 0xffe5 // Caps_Lock
-                | 0xffe6 // Shift_Lock
-                | 0xffe7 // Meta_L
-                | 0xffe8 // Meta_R
-                | 0xffe9 // Alt_L
-                | 0xffea // Alt_R
-                | 0xffeb // Super_L
-                | 0xffec // Super_R
-                | 0xffed // Hyper_L
-                | 0xffee // Hyper_R
-        )
+        // ISO_Level3_Shift, ISO_Level5_Shift, Num_Lock, and the
+        // contiguous Shift_L..Hyper_R block.
+        matches!(sym, 0xfe03 | 0xfe11 | 0xff7f | 0xffe1..=0xffee)
     }
 
     fn is_dead_sym(sym: u32) -> bool {
@@ -1507,10 +1474,10 @@ mod keymap {
             let Some(keycode) = evdev.checked_add(8) else {
                 return out;
             };
+            let sym = self.pressed_sym(evdev);
             // SAFETY: The state pointer is owned by this value. The
             // library only reads its own state and keymap through it.
             unsafe {
-                let sym = (self.fns.state_key_get_one_sym)(self.state, keycode);
                 if is_dead_sym(sym) {
                     // An autorepeat of the *held* dead key must not
                     // flush its spacing form. A fresh press after
@@ -1561,7 +1528,7 @@ mod keymap {
             // same way abandoning a composition does. Modifier-only
             // presses keep it, so Shift can still uppercase the
             // accented letter that follows the dead key.
-            if !is_modifier_sym(self.pressed_sym(evdev)) {
+            if !is_modifier_sym(sym) {
                 self.pending_dead = None;
             }
             out
@@ -4184,11 +4151,18 @@ mod tests {
     }
 
     #[cfg(feature = "input")]
+    fn key_ev(code: Key, pressed: bool) -> InputEvent {
+        InputEvent::Key { key: code, pressed }
+    }
+
+    #[cfg(feature = "input")]
+    fn btn(button: PointerButton, pressed: bool) -> InputEvent {
+        InputEvent::PointerButton { button, pressed }
+    }
+
+    #[cfg(feature = "input")]
     fn escape(pressed: bool) -> InputEvent {
-        InputEvent::Key {
-            key: Key::ESCAPE,
-            pressed,
-        }
+        key_ev(Key::ESCAPE, pressed)
     }
 
     #[test]
@@ -4206,13 +4180,7 @@ mod tests {
         key(57, 0);
         assert!(!s.space.get());
         #[cfg(feature = "input")]
-        assert_eq!(
-            queued(&s),
-            [InputEvent::Key {
-                key: Key::SPACE,
-                pressed: false
-            }]
-        );
+        assert_eq!(queued(&s), [key_ev(Key::SPACE, false)]);
         key(57, 1);
         assert!(s.space.get());
         assert!(!s.close.get());
@@ -4224,18 +4192,9 @@ mod tests {
         assert_eq!(
             queued(&s),
             [
-                InputEvent::Key {
-                    key: Key::SPACE,
-                    pressed: true
-                },
-                InputEvent::Key {
-                    key: Key::SPACE,
-                    pressed: true
-                },
-                InputEvent::Key {
-                    key: Key::ESCAPE,
-                    pressed: true
-                },
+                key_ev(Key::SPACE, true),
+                key_ev(Key::SPACE, true),
+                key_ev(Key::ESCAPE, true),
             ]
         );
         key(57, 0);
@@ -4243,16 +4202,7 @@ mod tests {
         #[cfg(feature = "input")]
         assert_eq!(
             queued(&s),
-            [
-                InputEvent::Key {
-                    key: Key::SPACE,
-                    pressed: false
-                },
-                InputEvent::Key {
-                    key: Key::ESCAPE,
-                    pressed: false
-                },
-            ]
+            [key_ev(Key::SPACE, false), key_ev(Key::ESCAPE, false),]
         );
     }
 
@@ -4273,13 +4223,7 @@ mod tests {
             key(&s, keyboard, 57, 1);
             assert!(s.space.get());
             assert!(!s.close.get());
-            assert_eq!(
-                queued(&s),
-                [InputEvent::Key {
-                    key: Key::SPACE,
-                    pressed: true
-                }]
-            );
+            assert_eq!(queued(&s), [key_ev(Key::SPACE, true)]);
         }
 
         #[test]
@@ -4428,10 +4372,6 @@ xkb_compat "complete" {
 };
 };
 "##;
-
-        fn key_ev(code: Key, pressed: bool) -> InputEvent {
-            InputEvent::Key { key: code, pressed }
-        }
 
         /// Press and release one key, expecting the press to queue
         /// its key event plus `text` when it types, and the release
@@ -4781,14 +4721,8 @@ xkb_compat "complete" {
             assert_eq!(
                 queued(&s),
                 [
-                    InputEvent::Key {
-                        key: Key::SPACE,
-                        pressed: false
-                    },
-                    InputEvent::Key {
-                        key: Key::A,
-                        pressed: false
-                    },
+                    key_ev(Key::SPACE, false),
+                    key_ev(Key::A, false),
                     InputEvent::KeyboardLeave,
                 ]
             );
@@ -4804,10 +4738,7 @@ xkb_compat "complete" {
             assert_eq!(
                 queued(&s),
                 [
-                    InputEvent::Key {
-                        key: Key::LEFT_SHIFT,
-                        pressed: false
-                    },
+                    key_ev(Key::LEFT_SHIFT, false),
                     InputEvent::HeldKey { key: Key::SPACE },
                     InputEvent::KeyboardEnter,
                 ]
@@ -4847,18 +4778,12 @@ xkb_compat "complete" {
                     InputEvent::PointerMotion {
                         position: [12., 21.]
                     },
-                    InputEvent::PointerButton {
-                        button: PointerButton::LEFT,
-                        pressed: true
-                    },
+                    btn(PointerButton::LEFT, true),
                     InputEvent::PointerAxis {
                         axis: PointerAxis::VERTICAL,
                         value: 15.
                     },
-                    InputEvent::PointerButton {
-                        button: PointerButton::LEFT,
-                        pressed: false
-                    },
+                    btn(PointerButton::LEFT, false),
                     InputEvent::PointerLeave,
                 ]
             );
@@ -4913,23 +4838,11 @@ xkb_compat "complete" {
             assert_eq!(
                 queued(&s),
                 [
-                    InputEvent::PointerButton {
-                        button: PointerButton::LEFT,
-                        pressed: false
-                    },
-                    InputEvent::PointerButton {
-                        button: PointerButton::MIDDLE,
-                        pressed: false
-                    },
+                    btn(PointerButton::LEFT, false),
+                    btn(PointerButton::MIDDLE, false),
                     InputEvent::PointerLeave,
-                    InputEvent::Key {
-                        key: Key::LEFT_SHIFT,
-                        pressed: false
-                    },
-                    InputEvent::Key {
-                        key: Key::A,
-                        pressed: false
-                    },
+                    key_ev(Key::LEFT_SHIFT, false),
+                    key_ev(Key::A, false),
                     InputEvent::KeyboardLeave,
                 ]
             );
@@ -4958,13 +4871,7 @@ xkb_compat "complete" {
             let release = [uint(0), uint(0), uint(999), uint(0)];
             // SAFETY: This mirrors the release arriving after the reset.
             unsafe { send(&s, keyboard, 3, &release) };
-            assert_eq!(
-                queued(&s),
-                [InputEvent::Key {
-                    key: Key(999),
-                    pressed: false
-                }]
-            );
+            assert_eq!(queued(&s), [key_ev(Key(999), false)]);
         }
 
         #[test]
@@ -5372,14 +5279,8 @@ xkb_compat "complete" {
                 InputEvent::PointerEnter {
                     position: [20., 20.]
                 },
-                InputEvent::PointerButton {
-                    button: PointerButton::LEFT,
-                    pressed: true
-                },
-                InputEvent::PointerButton {
-                    button: PointerButton::LEFT,
-                    pressed: false
-                },
+                btn(PointerButton::LEFT, true),
+                btn(PointerButton::LEFT, false),
                 InputEvent::PointerAxis {
                     axis: PointerAxis::VERTICAL,
                     value: 1.

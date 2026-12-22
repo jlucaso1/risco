@@ -3202,18 +3202,7 @@ impl Editor {
             self.field_press(FieldId::DocName, layout_now);
             return true;
         }
-        for button in [
-            TopButton::Undo,
-            TopButton::Redo,
-            TopButton::Snap,
-            TopButton::Save,
-            TopButton::Open,
-            TopButton::Export,
-            TopButton::ZoomOut,
-            TopButton::ZoomPct,
-            TopButton::ZoomIn,
-            TopButton::Fit,
-        ] {
+        for button in TopButton::ORDER {
             if layout::rect_contains(layout_now.top_button_rect(button), self.pointer) {
                 self.top_button_action(button, size);
                 return true;
@@ -5023,10 +5012,8 @@ mod tests {
     const SIZE2: [f32; 2] = [1440., 900.];
 
     fn tap_rect(editor: &mut Editor, size: [f32; 2], rect: risco::Rect) {
-        let center = [
-            rect.origin.x + rect.size.width * 0.5,
-            rect.origin.y + rect.size.height * 0.5,
-        ];
+        let center = layout::rect_center(rect);
+        let center = [center.x, center.y];
         editor.input(enter(center), size);
         editor.input(button(PointerButton::LEFT, true), size);
         editor.input(button(PointerButton::LEFT, false), size);

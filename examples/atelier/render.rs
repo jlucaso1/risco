@@ -388,6 +388,7 @@ fn rounded_rect_into(width: f32, height: f32, radius: f32, out: &mut Vec<Vec2>) 
 }
 
 /// Assigns flat/textured segments in document order (see SEGMENTS).
+#[derive(Default)]
 pub(crate) struct SegmentCursor {
     flat: usize,
     tex_used: usize,
@@ -395,14 +396,6 @@ pub(crate) struct SegmentCursor {
 }
 
 impl SegmentCursor {
-    fn new() -> Self {
-        Self {
-            flat: 0,
-            tex_used: 0,
-            in_textured: false,
-        }
-    }
-
     fn next(&mut self, is_image: bool) -> (bool, usize) {
         if is_image {
             self.in_textured = true;
@@ -517,7 +510,7 @@ impl Painter {
 
         let mut visible = 0usize;
         Self::draw_grid(&mut self.flat[0], camera, layout_now, lo, hi)?;
-        let mut cursor = SegmentCursor::new();
+        let mut cursor = SegmentCursor::default();
         for &index in &indices {
             let Some(node) = editor.doc.nodes.get(index) else {
                 continue;
@@ -884,7 +877,6 @@ impl Painter {
             }
             Kind::Rect | Kind::Ellipse | Kind::Polygon { .. } | Kind::Star { .. } | Kind::Frame => {
                 scratch.clear();
-                let zoom = camera.zoom;
                 let radius_px = node.xform.size.x.max(node.xform.size.y) * 0.5 * zoom;
                 let segments = ((radius_px / 5.).ceil() as usize).clamp(12, 64);
                 match &node.kind {
@@ -1077,10 +1069,7 @@ impl Painter {
             if tool == active {
                 self.ui.canvas().rect(rect, [62, 62, 72, 255])?;
             }
-            let center = Vec2::new(
-                rect.origin.x + rect.size.width * 0.5,
-                rect.origin.y + rect.size.height * 0.5,
-            );
+            let center = crate::layout::rect_center(rect);
             let color = if tool == active {
                 WHITE
             } else {
@@ -1404,6 +1393,23 @@ mod tests {
 
     fn render_frame(painter: &mut Painter, editor: &mut Editor, size: [f32; 2]) {
         painter.render(editor, size, 1., None, test_font()).unwrap();
+    }
+
+    #[cfg(feature = "soft")]
+    fn render_textured(painter: &mut Painter, editor: &mut Editor) {
+        let mut offscreen = risco::Offscreen::new(64, 64).unwrap();
+        let texture = offscreen.create_texture(painter.image()).unwrap();
+        painter
+            .render(editor, [400., 300.], 1., Some(texture), test_font())
+            .unwrap();
+    }
+
+    #[cfg(feature = "soft")]
+    fn has_red(batch: &Batch) -> bool {
+        batch
+            .vertices()
+            .iter()
+            .any(|vertex| vertex.color == [255, 0, 0, 255])
     }
 
     #[test]
@@ -1750,22 +1756,12 @@ mod tests {
             Some([255, 0, 0, 255]),
         );
         let (mut editor, mut painter) = harness(doc);
-        let mut offscreen = risco::Offscreen::new(64, 64).unwrap();
-        let texture = offscreen.create_texture(painter.image()).unwrap();
-        painter
-            .render(&mut editor, [400., 300.], 1., Some(texture), test_font())
-            .unwrap();
+        render_textured(&mut painter, &mut editor);
         assert!(!painter.textured[0].vertices().is_empty());
         // The cover rect sits above the image in document order, so
         // its vertices land in the flat segment after textured[0].
-        let red = |batch: &Batch| {
-            batch
-                .vertices()
-                .iter()
-                .any(|vertex| vertex.color == [255, 0, 0, 255])
-        };
-        assert!(!red(&painter.flat[0]));
-        assert!(red(&painter.flat[1]));
+        assert!(!has_red(&painter.flat[0]));
+        assert!(has_red(&painter.flat[1]));
     }
 
     #[test]
@@ -1820,19 +1816,9 @@ mod tests {
             Some([255, 0, 0, 255]),
         );
         let (mut editor, mut painter) = harness(doc);
-        let mut offscreen = risco::Offscreen::new(64, 64).unwrap();
-        let texture = offscreen.create_texture(painter.image()).unwrap();
-        painter
-            .render(&mut editor, [400., 300.], 1., Some(texture), test_font())
-            .unwrap();
-        let red = |batch: &Batch| {
-            batch
-                .vertices()
-                .iter()
-                .any(|vertex| vertex.color == [255, 0, 0, 255])
-        };
-        assert!(red(&painter.flat[1]), "cover must sit in segment 1");
-        assert!(!red(&painter.flat[5]));
+        render_textured(&mut painter, &mut editor);
+        assert!(has_red(&painter.flat[1]), "cover must sit in segment 1");
+        assert!(!has_red(&painter.flat[5]));
     }
 
     #[test]
@@ -1896,7 +1882,7 @@ mod tests {
 
     #[test]
     fn sixth_image_run_still_has_a_flat_segment_above_it() {
-        let mut cursor = SegmentCursor::new();
+        let mut cursor = SegmentCursor::default();
         for run in 0..SEGMENTS {
             assert_eq!(cursor.next(false), (false, run));
             assert_eq!(cursor.next(true), (true, run));

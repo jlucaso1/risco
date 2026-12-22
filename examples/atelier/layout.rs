@@ -37,6 +37,23 @@ pub enum TopButton {
     Fit,
 }
 
+impl TopButton {
+    /// Hit-test order; the first six are the left cluster that
+    /// hides on narrow windows instead of overlapping zoom.
+    pub const ORDER: [Self; 10] = [
+        Self::Undo,
+        Self::Redo,
+        Self::Snap,
+        Self::Save,
+        Self::Open,
+        Self::Export,
+        Self::ZoomOut,
+        Self::ZoomPct,
+        Self::ZoomIn,
+        Self::Fit,
+    ];
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SliderKind {
     Opacity,
@@ -139,15 +156,7 @@ impl Layout {
         // zoom cluster hide instead of overlapping it. A zero-width
         // rect draws nothing and never contains the pointer.
         let zoom_left = right - PAD - 190.;
-        let hidden = matches!(
-            button,
-            TopButton::Undo
-                | TopButton::Redo
-                | TopButton::Snap
-                | TopButton::Save
-                | TopButton::Open
-                | TopButton::Export
-        ) && x + w > zoom_left;
+        let hidden = TopButton::ORDER[..6].contains(&button) && x + w > zoom_left;
         Rect::new(
             x,
             y.max(self.topbar.origin.y),
@@ -354,6 +363,13 @@ impl Layout {
     }
 }
 
+pub fn rect_center(rect: Rect) -> Vec2 {
+    Vec2::new(
+        rect.origin.x + rect.size.width * 0.5,
+        rect.origin.y + rect.size.height * 0.5,
+    )
+}
+
 pub fn rect_contains(rect: Rect, point: Vec2) -> bool {
     point.x >= rect.origin.x
         && point.y >= rect.origin.y
@@ -418,11 +434,7 @@ mod tests {
         assert!(rect_contains(layout.topbar, Vec2::new(700., 10.)));
         assert!(layout.in_canvas(Vec2::new(400., 100.)));
         let rect = layout.tool_button_rect(Tool::Rect).unwrap();
-        let center = Vec2::new(
-            rect.origin.x + rect.size.width * 0.5,
-            rect.origin.y + rect.size.height * 0.5,
-        );
-        assert_eq!(layout.tool_at(center), Some(Tool::Rect));
+        assert_eq!(layout.tool_at(rect_center(rect)), Some(Tool::Rect));
         assert!(layout.inspector_field_rect(FieldId::X).is_some());
         assert!(layout.swatch_rect(true, 5).is_some());
         assert!(
@@ -457,14 +469,7 @@ mod tests {
         for width in [320., 500., 700., 900.] {
             let layout = compute([width, 600.]);
             let zoom = layout.top_button_rect(TopButton::ZoomOut);
-            for button in [
-                TopButton::Undo,
-                TopButton::Redo,
-                TopButton::Snap,
-                TopButton::Save,
-                TopButton::Open,
-                TopButton::Export,
-            ] {
+            for button in TopButton::ORDER[..6].iter().copied() {
                 let rect = layout.top_button_rect(button);
                 assert!(
                     rect.size.width == 0. || rect.origin.x + rect.size.width <= zoom.origin.x,
