@@ -92,15 +92,74 @@ pub(crate) fn stroke_outline(
     color: Color,
     closed: bool,
 ) -> DrawResult {
+    if points.len() < 2 || width_px <= 0. || !width_px.is_finite() {
+        return Ok(());
+    }
+    // One strip of quads between miter offsets at each vertex.
+    // Independent per-edge quads leave the outside of every
+    // corner unpainted; overlapping join discs would double-paint
+    // translucent strokes. The miter is clamped so sharp corners
+    // bevel instead of spiking past the bounds pad.
+    let half = width_px * 0.5;
+    let offset_at = |index: usize| -> Vec2 {
+        let point = points[index];
+        let dir = |from: Vec2, to: Vec2| -> Option<Vec2> {
+            let delta = to - from;
+            let len = delta.len();
+            (len > 0. && len.is_finite()).then(|| delta * (1. / len))
+        };
+        let prev = if index > 0 {
+            dir(points[index - 1], point)
+        } else if closed {
+            dir(points[points.len() - 1], point)
+        } else {
+            None
+        };
+        let next = if index + 1 < points.len() {
+            dir(point, points[index + 1])
+        } else if closed {
+            dir(point, points[0])
+        } else {
+            None
+        };
+        let normal = |dir: Vec2| Vec2::new(-dir.y, dir.x);
+        match (prev, next) {
+            (Some(prev), Some(next)) => {
+                let (np, nn) = (normal(prev), normal(next));
+                let miter = np + nn;
+                let len = miter.len();
+                if len <= 0.001 {
+                    return nn * half;
+                }
+                let miter = miter * (1. / len);
+                let scale = (half / (miter.x * nn.x + miter.y * nn.y).max(0.25)).min(half * 2.);
+                miter * scale
+            }
+            (Some(dir), None) | (None, Some(dir)) => normal(dir) * half,
+            (None, None) => Vec2::new(0., 0.),
+        }
+    };
     let segments = if closed {
         points.len()
     } else {
-        points.len().saturating_sub(1)
+        points.len() - 1
     };
     for i in 0..segments {
-        let a = points[i];
-        let b = points[(i + 1) % points.len()];
-        stroke_segment(batch, a, b, width_px, color)?;
+        let j = (i + 1) % points.len();
+        if points[i] == points[j] {
+            continue;
+        }
+        let (oi, oj) = (offset_at(i), offset_at(j));
+        quad(
+            batch,
+            [
+                points[i] + oi,
+                points[j] + oj,
+                points[j] - oj,
+                points[i] - oi,
+            ],
+            color,
+        )?;
     }
     Ok(())
 }
@@ -654,13 +713,27 @@ impl Painter {
                     Vec2::new(node.xform.size.x, node.xform.size.y * 0.5),
                 );
                 stroke_segment(flat, a, b, width, with_opacity(color, opacity))?;
-                for cap in [a, b] {
-                    let mut points = [Vec2::new(0., 0.); 12];
-                    for (i, point) in points.iter_mut().enumerate() {
-                        let angle = (i as f32 / 12.) * std::f32::consts::TAU;
-                        *point = cap + Vec2::new(angle.cos(), angle.sin()) * (width * 0.5);
+                // Outward semicircles only: a full disc overlaps
+                // the shaft and double-paints translucent lines.
+                for (cap, other) in [(a, b), (b, a)] {
+                    let delta = cap - other;
+                    let len = delta.len();
+                    if len <= 0. || !len.is_finite() {
+                        continue;
                     }
-                    fan(flat, cap, &points, with_opacity(color, opacity))?;
+                    let outward = delta * (1. / len);
+                    let normal = Vec2::new(-outward.y, outward.x);
+                    let mut prev = cap + normal * (width * 0.5);
+                    for step in 1..=6 {
+                        let angle = step as f32 / 6. * std::f32::consts::PI;
+                        let dir = normal * angle.cos() + outward * angle.sin();
+                        let point = cap + dir * (width * 0.5);
+                        flat.canvas().triangle(
+                            [cap.into(), prev.into(), point.into()],
+                            with_opacity(color, opacity),
+                        )?;
+                        prev = point;
+                    }
                 }
                 Ok(true)
             }
@@ -1532,5 +1605,26 @@ mod tests {
         // The logical window edge is covered at scale 2: chrome
         // reaches the 1800px buffer edge, not the 900px mark.
         assert!(bounds[2].1[0] > 1700., "scale 2 bounds {:?}", bounds[2].1);
+    }
+
+    #[test]
+    fn stroke_outline_covers_closed_corners() {
+        // A 20px stroke on a rect corner at (100,100) must reach
+        // the miter point (90,90); per-edge quads left it clear.
+        let mut batch = Batch::default();
+        let corners = [
+            Vec2::new(100., 100.),
+            Vec2::new(200., 100.),
+            Vec2::new(200., 200.),
+            Vec2::new(100., 200.),
+        ];
+        stroke_outline(&mut batch, &corners, 20., WHITE, true).unwrap();
+        assert!(
+            batch
+                .vertices()
+                .iter()
+                .any(|v| (v.position[0] - 90.).abs() < 0.01 && (v.position[1] - 90.).abs() < 0.01),
+            "no miter vertex at the corner"
+        );
     }
 }

@@ -739,8 +739,34 @@ impl State {
         if self.scale120.get() == scale {
             return false;
         }
+        #[cfg(feature = "input")]
+        let old_factors = [
+            axis_factor(
+                self.logical.get()[0],
+                self.pixels.get()[0],
+                self.scale120.get().0,
+            ),
+            axis_factor(
+                self.logical.get()[1],
+                self.pixels.get()[1],
+                self.scale120.get().0,
+            ),
+        ];
         self.scale120.set(scale);
         self.pixels.set(pixel_size(self.logical.get(), scale120));
+        #[cfg(feature = "input")]
+        {
+            // Events queued before this change carry old-scale
+            // buffer pixels. Rescale them so every queued event
+            // means the same logical point at the new scale.
+            let factor = [
+                axis_factor(self.logical.get()[0], self.pixels.get()[0], scale120) / old_factors[0],
+                axis_factor(self.logical.get()[1], self.pixels.get()[1], scale120) / old_factors[1],
+            ];
+            if factor != [1., 1.] {
+                self.input.borrow_mut().rescale_queued(factor);
+            }
+        }
         // The scale itself is observable in a frame even when rounding
         // keeps the pixel size unchanged, so every change redraws.
         self.dirty.set(true);

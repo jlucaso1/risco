@@ -399,6 +399,23 @@ fn scaled_child(size: Vec2, relative: f32, ratio: Vec2) -> (Vec2, f32) {
     )
 }
 
+fn write_tmp(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(contents.as_bytes())
+    }
+    #[cfg(not(unix))]
+    std::fs::write(path, contents)
+}
+
 /// Write via a same-directory temporary file and rename, so a
 /// failed write never truncates the previous document.
 pub(crate) fn write_atomic(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
@@ -407,7 +424,15 @@ pub(crate) fn write_atomic(path: &std::path::Path, contents: &str) -> std::io::R
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "atelier".to_string());
     let tmp = path.with_file_name(format!(".{name}.tmp{}", std::process::id()));
-    let result = std::fs::write(&tmp, contents).and_then(|()| std::fs::rename(&tmp, path));
+    let result = write_tmp(&tmp, contents).and_then(|()| {
+        // Preserve the destination's permissions across the
+        // rename; a fresh temp file would otherwise widen a
+        // mode-0600 document to the umask default.
+        if let Ok(metadata) = std::fs::metadata(path) {
+            let _ = std::fs::set_permissions(&tmp, metadata.permissions());
+        }
+        std::fs::rename(&tmp, path)
+    });
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }

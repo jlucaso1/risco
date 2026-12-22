@@ -357,6 +357,37 @@ impl InputQueue {
 
     /// Copy up to `out.len()` events in arrival order and remove them.
     /// Events beyond the capacity of `out` stay queued.
+    /// Multiply queued pointer positions and scroll deltas by a
+    /// per-axis factor. A buffer-scale change converts later
+    /// events at the new scale; without this, events queued at
+    /// the old scale would be read as new-scale buffer pixels
+    /// and land at the wrong logical point.
+    pub fn rescale_positions(&mut self, factor: [f32; 2]) {
+        for index in 0..self.len {
+            let event = match self.at(index) {
+                Some(InputEvent::PointerEnter { position }) => Some(InputEvent::PointerEnter {
+                    position: [position[0] * factor[0], position[1] * factor[1]],
+                }),
+                Some(InputEvent::PointerMotion { position }) => Some(InputEvent::PointerMotion {
+                    position: [position[0] * factor[0], position[1] * factor[1]],
+                }),
+                Some(InputEvent::PointerAxis { axis, value }) => Some(InputEvent::PointerAxis {
+                    axis,
+                    value: value
+                        * if axis == PointerAxis::HORIZONTAL {
+                            factor[0]
+                        } else {
+                            factor[1]
+                        },
+                }),
+                _ => None,
+            };
+            if let Some(event) = event {
+                self.put_at(index, Some(event));
+            }
+        }
+    }
+
     pub fn drain_into(&mut self, out: &mut [InputEvent]) -> usize {
         let count = out.len().min(self.len);
         for slot in out.iter_mut().take(count) {
@@ -490,6 +521,10 @@ impl InputTracker {
 
     pub(crate) fn drain_into(&mut self, out: &mut [InputEvent]) -> usize {
         self.queue.drain_into(out)
+    }
+
+    pub(crate) fn rescale_queued(&mut self, factor: [f32; 2]) {
+        self.queue.rescale_positions(factor);
     }
 
     pub(crate) fn pointer_focused(&self) -> bool {
@@ -1151,5 +1186,40 @@ mod tests {
         assert!(held.contains(129));
         assert!(!held.contains(130));
         assert!(!held.press(200));
+    }
+
+    #[test]
+    fn rescale_positions_rewrites_queued_pointer_events() {
+        let mut queue = InputQueue::default();
+        queue.push(InputEvent::PointerEnter {
+            position: [600., 400.],
+        });
+        queue.push(InputEvent::PointerAxis {
+            axis: PointerAxis::VERTICAL,
+            value: 30.,
+        });
+        queue.push(InputEvent::PointerAxis {
+            axis: PointerAxis::HORIZONTAL,
+            value: 10.,
+        });
+        queue.rescale_positions([2., 0.5]);
+        let mut out = [InputEvent::Reset; 4];
+        let count = queue.drain_into(&mut out);
+        assert_eq!(
+            &out[..count],
+            [
+                InputEvent::PointerEnter {
+                    position: [1200., 200.],
+                },
+                InputEvent::PointerAxis {
+                    axis: PointerAxis::VERTICAL,
+                    value: 15.,
+                },
+                InputEvent::PointerAxis {
+                    axis: PointerAxis::HORIZONTAL,
+                    value: 20.,
+                },
+            ]
+        );
     }
 }
