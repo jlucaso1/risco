@@ -97,16 +97,27 @@ fn border(batch: &mut Batch, rect: Rect, color: Color) -> DrawResult {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct FieldState {
+    focused: bool,
+    selected: bool,
+    error: bool,
+    enabled: bool,
+}
+
 fn draw_field(
     batch: &mut Batch,
     font: BitmapFont<'_>,
     rect: Rect,
     value: &str,
-    focused: bool,
-    selected: bool,
-    error: bool,
-    enabled: bool,
+    state: FieldState,
 ) -> DrawResult {
+    let FieldState {
+        focused,
+        selected,
+        error,
+        enabled,
+    } = state;
     if rect.size.width <= 0. || rect.size.height <= 0. {
         return Ok(());
     }
@@ -271,10 +282,12 @@ impl Painter {
             font,
             doc_rect,
             &doc_value,
-            doc_focused,
-            doc_focused && editor.field_select_all,
-            false,
-            true,
+            FieldState {
+                focused: doc_focused,
+                selected: doc_focused && editor.field_select_all,
+                error: false,
+                enabled: true,
+            },
         )?;
         self.text_buf = doc_value;
         draw_button(
@@ -564,10 +577,12 @@ impl Painter {
                 font,
                 rect,
                 &editor.edit_buffer,
-                true,
-                editor.field_select_all,
-                editor.field_error,
-                enabled,
+                FieldState {
+                    focused: true,
+                    selected: editor.field_select_all,
+                    error: editor.field_error,
+                    enabled,
+                },
             )?;
             return Ok(());
         }
@@ -578,10 +593,12 @@ impl Painter {
             font,
             rect,
             &value,
-            false,
-            false,
-            false,
-            enabled,
+            FieldState {
+                focused: false,
+                selected: false,
+                error: false,
+                enabled,
+            },
         )?;
         self.text_buf = value;
         Ok(())
