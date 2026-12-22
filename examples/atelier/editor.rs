@@ -1605,12 +1605,16 @@ impl Editor {
         self.grid.ensure(&self.doc);
         let mut candidates = std::mem::take(&mut self.scratch);
         self.grid.query_rect(lo, hi, &mut candidates);
+        let locked = self.locked_subtrees();
         let mut found: Vec<NodeId> = Vec::new();
         for &index in &candidates {
             let Some(node) = self.doc.nodes.get(index) else {
                 continue;
             };
-            if matches!(node.kind, Kind::Group) || node.locked || !node.visible {
+            if matches!(node.kind, Kind::Group)
+                || locked.get(index).copied().unwrap_or(false)
+                || !node.visible
+            {
                 continue;
             }
             let (nlo, nhi) = node.xform.aabb();
@@ -1765,13 +1769,17 @@ impl Editor {
 
     fn cycle_selection(&mut self, reverse: bool) {
         let visible = self.doc.effective_visible();
+        let locked = self.locked_subtrees();
         let ids: Vec<NodeId> = self
             .doc
             .nodes
             .iter()
             .zip(&visible)
-            .filter(|(node, shown)| **shown && !node.locked && !matches!(node.kind, Kind::Group))
-            .map(|(node, _)| node.id)
+            .zip(&locked)
+            .filter(|((node, shown), subtree_locked)| {
+                **shown && !**subtree_locked && !matches!(node.kind, Kind::Group)
+            })
+            .map(|((node, _), _)| node.id)
             .collect();
         if ids.is_empty() {
             self.selection.clear();
@@ -2055,15 +2063,35 @@ impl Editor {
         self.doc.touch();
     }
 
+    /// Per-node lock state including ancestors: a locked
+    /// container freezes its whole subtree for selection entry
+    /// points, matching the canvas hit test.
+    fn locked_subtrees(&self) -> Vec<bool> {
+        let mut out = Vec::with_capacity(self.doc.nodes.len());
+        let mut stack: Vec<(NodeId, bool)> = Vec::new();
+        for node in &self.doc.nodes {
+            while stack.last().is_some_and(|(id, _)| Some(*id) != node.parent) {
+                stack.pop();
+            }
+            let inherited = stack.last().is_some_and(|(_, locked)| *locked);
+            let locked = inherited || node.locked;
+            out.push(locked);
+            stack.push((node.id, locked));
+        }
+        out
+    }
+
     pub fn select_all(&mut self) {
         let visible = self.doc.effective_visible();
+        let locked = self.locked_subtrees();
         self.selection = self
             .doc
             .nodes
             .iter()
             .zip(&visible)
-            .filter(|(node, shown)| **shown && !node.locked)
-            .map(|(node, _)| node.id)
+            .zip(&locked)
+            .filter(|((_, shown), subtree_locked)| **shown && !**subtree_locked)
+            .map(|((node, _), _)| node.id)
             .collect();
     }
 
@@ -5134,6 +5162,55 @@ mod tests {
         editor.input(motion(moved), SIZE);
         editor.input(button(PointerButton::LEFT, false), SIZE);
         assert_eq!(editor.doc.get(group_id).unwrap().xform.origin, group_origin);
+    }
+
+    #[test]
+    fn select_all_and_marquee_skip_locked_subtrees() {
+        let mut doc = Document::empty("t");
+        let a = doc.mint().unwrap();
+        doc.add_top(Node::new(
+            a,
+            "a",
+            Kind::Rect,
+            Xform::new(Vec2::new(100., 100.), Vec2::new(40., 40.)),
+        ));
+        let b = doc.mint().unwrap();
+        doc.add_top(Node::new(
+            b,
+            "b",
+            Kind::Rect,
+            Xform::new(Vec2::new(160., 100.), Vec2::new(40., 40.)),
+        ));
+        let mut editor = Editor::new(doc);
+        editor.selection = vec![a, b];
+        editor.group_selection();
+        let group_id = editor.selection[0];
+        editor.doc.get_mut(group_id).unwrap().locked = true;
+        editor.doc.touch();
+        editor.fit_all(SIZE);
+        // Ctrl+A path: neither the locked group nor its unlocked
+        // children are eligible, so nudging cannot move them.
+        editor.select_all();
+        assert!(
+            editor.selection.is_empty(),
+            "selection: {:?}",
+            editor.selection
+        );
+        press(&mut editor, Key::RIGHT);
+        assert_eq!(editor.doc.get(a).unwrap().xform.origin.x, 100.);
+        // Marquee path: dragging a box over the locked subtree
+        // selects nothing inside it.
+        let start = screen(&editor, Vec2::new(90., 90.));
+        let end = screen(&editor, Vec2::new(210., 150.));
+        at(&mut editor, start);
+        editor.input(button(PointerButton::LEFT, true), SIZE);
+        editor.input(motion(end), SIZE);
+        editor.input(button(PointerButton::LEFT, false), SIZE);
+        assert!(
+            editor.selection.is_empty(),
+            "selection: {:?}",
+            editor.selection
+        );
     }
 
     #[test]
