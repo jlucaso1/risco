@@ -286,7 +286,6 @@ pub enum Drag {
         id: NodeId,
         index: usize,
         out: bool,
-        start_world: Vec2,
         start_anchor: Anchor,
         start: Xform,
         start_anchors: Vec<Anchor>,
@@ -1479,6 +1478,19 @@ impl Editor {
         false
     }
 
+    fn outermost_group(&self, index: usize) -> Option<NodeId> {
+        let mut group = None;
+        let mut parent = self.doc.nodes[index].parent;
+        while let Some(id) = parent {
+            let Some(at) = self.doc.index(id) else { break };
+            if matches!(self.doc.nodes[at].kind, Kind::Group) {
+                group = Some(id);
+            }
+            parent = self.doc.nodes[at].parent;
+        }
+        group
+    }
+
     pub fn hit_node(&mut self, world: Vec2) -> Option<NodeId> {
         self.grid.ensure(&self.doc);
         let tol = 6. / self.camera.zoom.max(0.01);
@@ -1507,16 +1519,7 @@ impl Editor {
         // A click on a group member selects the outermost group so
         // the group stays reachable after deselection. Clicking
         // again while the group is selected enters to the member.
-        let mut group = None;
-        let mut parent = self.doc.nodes[index].parent;
-        while let Some(id) = parent {
-            let Some(at) = self.doc.index(id) else { break };
-            if matches!(self.doc.nodes[at].kind, Kind::Group) {
-                group = Some(id);
-            }
-            parent = self.doc.nodes[at].parent;
-        }
-        match group {
+        match self.outermost_group(index) {
             Some(id) if !self.selection.contains(&id) => Some(id),
             _ => Some(self.doc.nodes[index].id),
         }
@@ -1899,17 +1902,7 @@ impl Editor {
                 // picking: selecting members individually would
                 // lose the grouping on copy and leave an empty
                 // group on delete.
-                let mut id = node.id;
-                let mut parent = node.parent;
-                while let Some(parent_id) = parent {
-                    let Some(at) = self.doc.index(parent_id) else {
-                        break;
-                    };
-                    if matches!(self.doc.nodes[at].kind, Kind::Group) {
-                        id = parent_id;
-                    }
-                    parent = self.doc.nodes[at].parent;
-                }
+                let id = self.outermost_group(index).unwrap_or(node.id);
                 if !found.contains(&id) {
                     found.push(id);
                 }
@@ -2481,7 +2474,6 @@ impl Editor {
                     id,
                     index,
                     out,
-                    start_world: world,
                     start_anchor: anchor,
                     start: xform,
                     start_anchors,
@@ -3504,7 +3496,11 @@ impl Editor {
         };
         // Sections below the panel bottom are not drawn; their hit
         // rects must not act either.
-        if self.pointer.y > panel.origin.y + panel.size.height {
+        let pointer = self.pointer;
+        let hit = move |rect: Option<risco::Rect>| {
+            rect.is_some_and(|rect| layout::rect_contains(rect, pointer))
+        };
+        if pointer.y > panel.origin.y + panel.size.height {
             return false;
         }
         for field in FieldId::ORDER {
@@ -3513,20 +3509,14 @@ impl Editor {
             if field == FieldId::DocName {
                 continue;
             }
-            if layout_now
-                .inspector_field_rect(field)
-                .is_some_and(|rect| layout::rect_contains(rect, self.pointer))
-            {
+            if hit(layout_now.inspector_field_rect(field)) {
                 self.start_field(field);
                 self.field_press(field, layout_now);
                 return true;
             }
         }
         for kind in [SliderKind::Opacity, SliderKind::Radius] {
-            if layout_now
-                .inspector_slider_rect(kind)
-                .is_some_and(|rect| layout::rect_contains(rect, self.pointer))
-            {
+            if hit(layout_now.inspector_slider_rect(kind)) {
                 if let Some(node) = self.single().filter(|node| !self.effective_locked(node.id)) {
                     let (id, start) = (
                         node.id,
@@ -3547,10 +3537,7 @@ impl Editor {
         if let Some(id) = self.single().map(|node| node.id) {
             for fill in [true, false] {
                 for (index, color) in SWATCHES.iter().enumerate() {
-                    if layout_now
-                        .swatch_rect(fill, index)
-                        .is_some_and(|rect| layout::rect_contains(rect, self.pointer))
-                    {
+                    if hit(layout_now.swatch_rect(fill, index)) {
                         self.edit_node(id, |node| {
                             if fill {
                                 node.fill = Some(*color);
@@ -3568,15 +3555,12 @@ impl Editor {
             }
         }
         for button in INSPECTOR_BUTTONS {
-            if layout_now
-                .inspector_button_rect(button)
-                .is_some_and(|rect| layout::rect_contains(rect, self.pointer))
-            {
+            if hit(layout_now.inspector_button_rect(button)) {
                 self.inspector_button_action(button);
                 return true;
             }
         }
-        layout_now.in_inspector(self.pointer)
+        layout_now.in_inspector(pointer)
     }
 
     pub fn input(&mut self, event: InputEvent, size: [f32; 2]) {

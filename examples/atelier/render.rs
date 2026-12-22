@@ -443,6 +443,8 @@ impl SegmentCursor {
     }
 }
 
+type TessCache = std::collections::HashMap<NodeId, (u64, usize, Vec<[usize; 3]>)>;
+
 pub struct Painter {
     pub(crate) flat: [Batch; SEGMENTS + 1],
     pub(crate) textured: [TexturedBatch; SEGMENTS],
@@ -460,14 +462,13 @@ pub struct Painter {
     /// Closed-path tessellation by node id: anchors fingerprint,
     /// flattened ring length, clipped triangles. Reused across
     /// camera-only redraws until the geometry fingerprint moves.
-    pub(crate) tess_cache:
-        std::collections::HashMap<crate::model::NodeId, (u64, usize, Vec<[usize; 3]>)>,
+    pub(crate) tess_cache: TessCache,
     /// Collapsed closed-stroke tessellation by node id, keyed
     /// like `tess_cache` plus stroke width and node size in the
     /// fingerprint. Ear clipping the outward contour is
     /// quadratic and must not repeat on camera-only redraws;
     /// the contour scratch is retained alongside it.
-    stroke_cache: std::collections::HashMap<crate::model::NodeId, (u64, usize, Vec<[usize; 3]>)>,
+    stroke_cache: TessCache,
     stroke_outer: Vec<Vec2>,
     /// Effective opacities cached by document version, with the
     /// traversal stack retained: camera-only redraws reuse both.
@@ -493,8 +494,8 @@ impl Painter {
             ear_indices: Vec::new(),
             ancestor_stack: Vec::new(),
             indices: Vec::new(),
-            tess_cache: std::collections::HashMap::new(),
-            stroke_cache: std::collections::HashMap::new(),
+            tess_cache: TessCache::default(),
+            stroke_cache: TessCache::default(),
             stroke_outer: Vec::new(),
             opacities: Vec::new(),
             opacity_stack: Vec::new(),
@@ -744,14 +745,8 @@ impl Painter {
         path_points: &mut Vec<Vec2>,
         text_scratch: &mut Batch,
         ear_indices: &mut Vec<usize>,
-        tess_cache: &mut std::collections::HashMap<
-            crate::model::NodeId,
-            (u64, usize, Vec<[usize; 3]>),
-        >,
-        stroke_cache: &mut std::collections::HashMap<
-            crate::model::NodeId,
-            (u64, usize, Vec<[usize; 3]>),
-        >,
+        tess_cache: &mut TessCache,
+        stroke_cache: &mut TessCache,
         stroke_outer: &mut Vec<Vec2>,
         node: &Node,
         opacity: u8,
@@ -1373,17 +1368,13 @@ impl Painter {
         // selection follow rotated glyph runs instead of staying
         // axis aligned.
         let zoom = camera.zoom.max(0.01);
-        let local_rect = |x_px: f32, line: usize, w_px: f32| -> [Vec2; 4] {
-            let x = x_px / zoom;
-            let y = line as f32 * (font.height() as f32 + 1.) * size;
-            let w = w_px / zoom;
-            let h = font.height() as f32 * size;
-            [
-                proj(camera, origin, node, Vec2::new(x, y)),
-                proj(camera, origin, node, Vec2::new(x + w, y)),
-                proj(camera, origin, node, Vec2::new(x + w, y + h)),
-                proj(camera, origin, node, Vec2::new(x, y + h)),
-            ]
+        let local_rect = |x_px: f32, line: usize, w_px: f32| {
+            let at = Vec2::new(
+                x_px / zoom,
+                line as f32 * (font.height() as f32 + 1.) * size,
+            );
+            let rect = Vec2::new(w_px / zoom, font.height() as f32 * size);
+            rect_corners(rect).map(|corner| proj(camera, origin, node, at + corner))
         };
         let mut line_start = 0usize;
         for (line_index, line) in content.split('\n').enumerate() {
@@ -1577,6 +1568,23 @@ mod tests {
 
     const STROKE: Color = [255, 255, 255, 128];
 
+    fn closed_path(points: [(f32, f32); 4], origin: Vec2, size: Vec2) -> (Document, NodeId) {
+        let mut doc = Document::empty("t");
+        let id = doc.mint().unwrap();
+        let anchors = points.map(|(x, y)| Anchor::plain(Vec2::new(x, y))).into();
+        let node = Node::new(
+            id,
+            "path",
+            Kind::Path {
+                anchors,
+                closed: true,
+            },
+            Xform::new(origin, size),
+        );
+        doc.add(None, node);
+        (doc, id)
+    }
+
     fn stroked_box(width: f32, radius: f32) -> (Editor, Painter) {
         let mut doc = Document::empty("t");
         let id = doc.mint().unwrap();
@@ -1631,28 +1639,15 @@ mod tests {
         // detection must not depend on the sample count: a
         // 100x100 square path with a 120-wide translucent stroke
         // covers its center exactly once.
-        let mut doc = Document::empty("t");
-        let id = doc.mint().unwrap();
-        let mut node = Node::new(
-            id,
-            "path",
-            Kind::Path {
-                anchors: vec![
-                    Anchor::plain(Vec2::new(100., 100.)),
-                    Anchor::plain(Vec2::new(200., 100.)),
-                    Anchor::plain(Vec2::new(200., 200.)),
-                    Anchor::plain(Vec2::new(100., 200.)),
-                ],
-                closed: true,
-            },
-            Xform::new(Vec2::new(0., 0.), Vec2::new(300., 300.)),
+        let (mut doc, id) = closed_path(
+            [(100., 100.), (200., 100.), (200., 200.), (100., 200.)],
+            Vec2::new(0., 0.),
+            Vec2::new(300., 300.),
         );
-        node.fill = None;
-        node.stroke = Some(Stroke {
+        doc.get_mut(id).unwrap().stroke = Some(Stroke {
             color: STROKE,
             width: 120.,
         });
-        doc.add(None, node);
         let (mut editor, mut painter) = harness(doc);
         render_frame(&mut painter, &mut editor, [800., 600.]);
         for world in [Vec2::new(145., 151.), Vec2::new(50., 151.)] {
@@ -1677,24 +1672,12 @@ mod tests {
 
     #[test]
     fn closed_path_tessellation_is_cached_until_geometry_changes() {
-        let mut doc = Document::empty("t");
-        let id = doc.mint().unwrap();
-        let mut node = Node::new(
-            id,
-            "path",
-            Kind::Path {
-                anchors: vec![
-                    Anchor::plain(Vec2::new(100., 100.)),
-                    Anchor::plain(Vec2::new(200., 100.)),
-                    Anchor::plain(Vec2::new(200., 200.)),
-                    Anchor::plain(Vec2::new(100., 200.)),
-                ],
-                closed: true,
-            },
-            Xform::new(Vec2::new(0., 0.), Vec2::new(300., 300.)),
+        let (mut doc, id) = closed_path(
+            [(100., 100.), (200., 100.), (200., 200.), (100., 200.)],
+            Vec2::new(0., 0.),
+            Vec2::new(300., 300.),
         );
-        node.fill = Some(WHITE);
-        doc.add(None, node);
+        doc.get_mut(id).unwrap().fill = Some(WHITE);
         let (mut editor, mut painter) = harness(doc);
         render_frame(&mut painter, &mut editor, [800., 600.]);
         let (fingerprint, _, triangles) = painter
@@ -1734,24 +1717,12 @@ mod tests {
     fn tiny_path_fill_tessellates_at_any_zoom() {
         // First rendered zoomed out, the cached fill must not
         // be the empty screen-space clip: zooming in reuses it.
-        let mut doc = Document::empty("t");
-        let id = doc.mint().unwrap();
-        let mut node = Node::new(
-            id,
-            "path",
-            Kind::Path {
-                anchors: vec![
-                    Anchor::plain(Vec2::new(0., 0.)),
-                    Anchor::plain(Vec2::new(1., 0.)),
-                    Anchor::plain(Vec2::new(1., 1.)),
-                    Anchor::plain(Vec2::new(0., 1.)),
-                ],
-                closed: true,
-            },
-            Xform::new(Vec2::new(300., 300.), Vec2::new(1., 1.)),
+        let (mut doc, id) = closed_path(
+            [(0., 0.), (1., 0.), (1., 1.), (0., 1.)],
+            Vec2::new(300., 300.),
+            Vec2::new(1., 1.),
         );
-        node.fill = Some(WHITE);
-        doc.add(None, node);
+        doc.get_mut(id).unwrap().fill = Some(WHITE);
         let (mut editor, mut painter) = harness(doc);
         editor.sync_layout([800., 600.]);
         editor.camera.zoom = 0.05;

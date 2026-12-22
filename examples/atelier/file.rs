@@ -372,14 +372,9 @@ fn parse_node<'a>(
                     .strip_prefix("anchor ")
                     .ok_or(anchor_err("expected anchor record"))?;
                 let mut parts = rest.split(' ');
-                let x = parts
-                    .next()
-                    .and_then(finite)
-                    .ok_or(anchor_err("bad anchor x"))?;
-                let y = parts
-                    .next()
-                    .and_then(finite)
-                    .ok_or(anchor_err("bad anchor y"))?;
+                let mut coord = |message| parts.next().and_then(finite).ok_or(anchor_err(message));
+                let x = coord("bad anchor x")?;
+                let y = coord("bad anchor y")?;
                 let parse_handle = |text: Option<&str>| -> Result<Option<Vec2>, ParseError> {
                     match text {
                         Some("-") => Ok(None),

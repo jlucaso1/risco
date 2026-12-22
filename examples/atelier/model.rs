@@ -292,11 +292,7 @@ pub fn flatten_path_into(
     out: &mut Vec<Vec2>,
     mut map: impl FnMut(Vec2) -> Vec2,
 ) {
-    let segments = if closed {
-        anchors.len()
-    } else {
-        anchors.len().saturating_sub(1)
-    };
+    let segments = anchors.len().saturating_sub(usize::from(!closed));
     for i in 0..segments {
         let (a, b) = (&anchors[i], &anchors[(i + 1) % anchors.len()]);
         let (c1, c2) = (a.out_handle.unwrap_or(a.pos), b.in_handle.unwrap_or(b.pos));
@@ -1189,6 +1185,9 @@ fn demo_node(
 /// free path inside, plus one shape outside any frame.
 pub fn demo_document() -> Document {
     let mut doc = Document::empty("Atelier demo");
+    let set_stroke = |doc: &mut Document, id, color, width| {
+        doc.get_mut(id).unwrap().stroke = Some(Stroke { color, width });
+    };
     let home = demo_node(
         &mut doc,
         None,
@@ -1198,11 +1197,7 @@ pub fn demo_document() -> Document {
         Vec2::new(1100., 760.),
         WHITE,
     );
-    let node = doc.get_mut(home).unwrap();
-    node.stroke = Some(Stroke {
-        color: [160, 160, 165, 255],
-        width: 1.,
-    });
+    set_stroke(&mut doc, home, [160, 160, 165, 255], 1.);
     let hero = demo_node(
         &mut doc,
         Some(home),
@@ -1270,12 +1265,8 @@ pub fn demo_document() -> Document {
         Vec2::new(300., 140.),
         PALETTE[0],
     );
-    let node = doc.get_mut(card).unwrap();
-    node.corner_radius = 16.;
-    node.stroke = Some(Stroke {
-        color: INK,
-        width: 3.,
-    });
+    doc.get_mut(card).unwrap().corner_radius = 16.;
+    set_stroke(&mut doc, card, INK, 3.);
     let rule = demo_node(
         &mut doc,
         Some(home),
@@ -1285,12 +1276,8 @@ pub fn demo_document() -> Document {
         Vec2::new(520., 4.),
         PALETTE[3],
     );
-    let node = doc.get_mut(rule).unwrap();
-    node.fill = None;
-    node.stroke = Some(Stroke {
-        color: PALETTE[3],
-        width: 4.,
-    });
+    doc.get_mut(rule).unwrap().fill = None;
+    set_stroke(&mut doc, rule, PALETTE[3], 4.);
     let anchors = [
         (60., 140.),
         (210., 30.),
@@ -1312,11 +1299,7 @@ pub fn demo_document() -> Document {
         Vec2::new(390., 270.),
         [52, 204, 168, 255],
     );
-    let node = doc.get_mut(blob).unwrap();
-    node.stroke = Some(Stroke {
-        color: INK,
-        width: 3.,
-    });
+    set_stroke(&mut doc, blob, INK, 3.);
 
     let board = demo_node(
         &mut doc,

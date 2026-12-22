@@ -104,34 +104,27 @@ fn draw_field(
     value: &str,
     state: FieldState,
 ) -> DrawResult {
-    let FieldState {
-        focused,
-        selection,
-        caret,
-        error,
-        enabled,
-    } = state;
     if rect.size.width <= 0. || rect.size.height <= 0. {
         return Ok(());
     }
     batch
         .canvas()
-        .rect(rect, if enabled { FIELD_BG } else { BUTTON_OFF })?;
-    let edge = if error {
+        .rect(rect, if state.enabled { FIELD_BG } else { BUTTON_OFF })?;
+    let edge = if state.error {
         ERROR
-    } else if focused {
+    } else if state.focused {
         SELECT
     } else {
         PANEL_EDGE
     };
     border(batch, rect, edge)?;
     let width_of = |text: &str| font.measure(text, 1.).map_or(0., |measured| measured.width);
-    if focused && selection.1 > selection.0 {
+    if state.focused && state.selection.1 > state.selection.0 {
         let mut line_start = 0usize;
         for (row, line) in value.split('\n').enumerate() {
             let line_end = line_start + line.len();
-            let seg_lo = selection.0.max(line_start);
-            let seg_hi = selection.1.min(line_end);
+            let seg_lo = state.selection.0.max(line_start);
+            let seg_hi = state.selection.1.min(line_end);
             if seg_hi > seg_lo {
                 let before_w = width_of(&value[line_start..seg_lo]);
                 let seg_w = width_of(&value[seg_lo..seg_hi]);
@@ -148,9 +141,9 @@ fn draw_field(
             line_start = line_end + 1;
         }
     }
-    let (shown, color) = if value.is_empty() && !focused {
+    let (shown, color) = if value.is_empty() && !state.focused {
         ("-", TEXT_DIM)
-    } else if enabled {
+    } else if state.enabled {
         (value, TEXT)
     } else {
         (value, TEXT_DIM)
@@ -173,7 +166,9 @@ fn draw_field(
             color,
         )?;
     }
-    if focused && let Some(caret) = caret {
+    if state.focused
+        && let Some(caret) = state.caret
+    {
         let caret = caret.min(value.len());
         let mut line_start = 0usize;
         let mut cursor_x = rect.origin.x + 7.;
