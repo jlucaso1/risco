@@ -241,6 +241,7 @@ pub struct DynamicFont {
     free_rects: Vec<(u32, u32, u32, u32)>,
     slots: Vec<Option<Slot>>,
     free_slots: Vec<usize>,
+    bitmap_glyphs: usize,
     cache: HashMap<(u32, u32), usize>,
     kern_cache: HashMap<(u32, u32, u32), f32>,
     fallback: Option<char>,
@@ -358,6 +359,7 @@ impl DynamicFont {
             free_rects: vec![(0, 0, budget.atlas_width, budget.atlas_height)],
             slots: Vec::new(),
             free_slots: Vec::new(),
+            bitmap_glyphs: 0,
             cache: HashMap::new(),
             kern_cache: HashMap::new(),
             fallback,
@@ -731,15 +733,17 @@ impl DynamicFont {
         self.cache.remove(&(slot.face, slot.index));
         self.evictions += 1;
         if slot.cell_w > 0 {
+            self.bitmap_glyphs = self.bitmap_glyphs.saturating_sub(1);
             self.zero_rect(slot.x, slot.y, slot.cell_w, slot.cell_h);
             self.note_dirty((slot.x, slot.y, slot.cell_w, slot.cell_h));
             self.free_cell((slot.x, slot.y, slot.cell_w, slot.cell_h));
         }
         self.free_slots.push(id);
-        // With nothing cached, edge coalescing alone may leave the
-        // empty page fragmented into slivers no glyph fits. The
-        // whole page is free by construction, so say so directly.
-        if self.cache.is_empty() {
+        // With no bitmap glyphs left, edge coalescing alone may
+        // leave the empty page fragmented into slivers no glyph
+        // fits (bitmapless survivors like spaces hold no cells).
+        // The whole page is free by construction, so say so.
+        if self.bitmap_glyphs == 0 {
             self.free_rects.clear();
             self.free_rects
                 .push((0, 0, self.budget.atlas_width, self.budget.atlas_height));
@@ -836,6 +840,9 @@ impl DynamicFont {
                 self.slots.len() - 1
             }
         };
+        if cell_w > 0 {
+            self.bitmap_glyphs += 1;
+        }
         self.cache.insert((face, index), id);
         Ok(id)
     }
@@ -1266,28 +1273,37 @@ impl DynamicFont {
     /// Resolve `ch` through the chain (then the fallback character)
     /// and push one base item covering chars `first..=last`.
     fn push_resolved(&mut self, ch: char, first: usize, last: usize, seq: &mut u32) -> DrawResult {
-        let mut resolved = self.resolve_and_ensure(ch, None)?;
+        // Rule L4 selects the mirrored glyph before anything is
+        // rasterized: caching the unmirrored glyph first would
+        // spend a slot the pair then cannot claim, and silently
+        // keeping the wrong glyph under exhaustion would corrupt
+        // the text. Exhaustion therefore propagates from the
+        // mirrored resolution just like any other glyph.
+        let mirror = if self
+            .bidi_levels
+            .get(first)
+            .is_some_and(|level| level % 2 == 1)
+        {
+            crate::layout::mirrored_pair(ch)
+        } else {
+            None
+        };
+        let mut resolved = match mirror {
+            Some(mirror) => match self.resolve_and_ensure(mirror, self.first_face(ch))? {
+                found @ Some(_) => found,
+                None => self.resolve_and_ensure(ch, None)?,
+            },
+            None => self.resolve_and_ensure(ch, None)?,
+        };
         if resolved.is_none()
             && let Some(fb) = self.fallback
             && fb != ch
         {
             resolved = self.resolve_and_ensure(fb, None)?;
         }
-        let Some((mut slot_id, face, _)) = resolved else {
+        let Some((slot_id, _, _)) = resolved else {
             return Err(Error::InvalidFont);
         };
-        // Rule L4: at an odd embedding level a mirrored character
-        // draws with its pair glyph when a face holds it. The
-        // source character and cluster stay unchanged.
-        if let Some(mirror) = crate::layout::mirrored_pair(ch)
-            && self
-                .bidi_levels
-                .get(first)
-                .is_some_and(|level| level % 2 == 1)
-            && let Ok(Some((mirrored_slot, _, _))) = self.resolve_and_ensure(mirror, Some(face))
-        {
-            slot_id = mirrored_slot;
-        }
         self.push_item(slot_id, ch, first, last, false, *seq);
         *seq += 1;
         if let Some(item) = self.items.last_mut() {
@@ -2117,6 +2133,57 @@ mod tests {
         let out = shaped(&mut font, "a\u{202A}b");
         assert_eq!(glyphs(&out), vec!['a', 'b']);
         assert_eq!(font.stats().glyphs, 2);
+    }
+
+    #[test]
+    fn mirrored_glyphs_select_before_spending_capacity() {
+        let Some(path) = dejavu() else { return };
+        // Exactly two slots for the two visible glyphs: the
+        // mirrored paren must be selected first, not after caching
+        // the unmirrored one.
+        let budget = FontBudget {
+            max_glyphs: 2,
+            ..FontBudget::default()
+        };
+        let mut font = DynamicFont::with_budget(&path, 20, Some('?'), budget).unwrap();
+        let out = shaped(&mut font, "\u{5D0}(");
+        assert_eq!(glyphs(&out), vec![')', '\u{5D0}']);
+        // With a single slot the mirror cannot fit beside the
+        // letter: exhaustion propagates instead of silently
+        // emitting the unmirrored glyph.
+        let budget = FontBudget {
+            max_glyphs: 1,
+            ..FontBudget::default()
+        };
+        let mut font = DynamicFont::with_budget(&path, 20, Some('?'), budget).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(
+            font.shape_into(&mut out, "\u{5D0}(", Point { x: 0., y: 0. }),
+            Err(Error::InvalidFont)
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn empty_atlas_restores_with_only_bitmapless_glyphs_left() {
+        let Some(path) = dejavu() else { return };
+        let budget = FontBudget {
+            atlas_width: 64,
+            atlas_height: 64,
+            max_glyphs: 64,
+            max_idle: 0,
+        };
+        let mut font = DynamicFont::with_budget(&path, 32, Some('?'), budget).unwrap();
+        for ch in "NQ\\EB1".chars() {
+            font.measure(&ch.to_string()).unwrap();
+        }
+        font.measure(" ").unwrap();
+        font.trim_idle();
+        assert_eq!(font.stats().glyphs, 1, "only the space survives");
+        // No bitmap allocations remain: the page is whole again
+        // even though the bitmapless space is still cached.
+        font.measure(" @").unwrap();
+        assert!(font.glyph_info('@').is_some());
     }
 
     #[test]
