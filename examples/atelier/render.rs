@@ -184,7 +184,6 @@ pub struct Painter {
     pub(crate) sorted_selection: Vec<crate::model::NodeId>,
     pub(crate) ancestor_stack: Vec<crate::model::NodeId>,
     indices: Vec<usize>,
-    sorted_selection: Vec<crate::model::NodeId>,
     image: Image,
 }
 
@@ -203,7 +202,6 @@ impl Painter {
             sorted_selection: Vec::new(),
             ancestor_stack: Vec::new(),
             indices: Vec::new(),
-            sorted_selection: Vec::new(),
             image,
         }
     }
