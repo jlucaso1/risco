@@ -521,6 +521,7 @@ impl Painter {
             self.textured[0].reserve_triangles(indices.len().max(1))?;
         }
 
+        let opacities = editor.doc.effective_opacity();
         let mut visible = 0usize;
         Self::draw_grid(&mut self.flat[0], camera, layout_now, lo, hi)?;
         let mut cursor = SegmentCursor::default();
@@ -548,6 +549,7 @@ impl Painter {
                 &mut self.ear_indices,
                 &mut self.tess_cache,
                 node,
+                opacities.get(index).copied().unwrap_or(node.opacity),
                 camera,
                 origin,
                 texture,
@@ -704,13 +706,13 @@ impl Painter {
             (u64, usize, Vec<[usize; 3]>),
         >,
         node: &Node,
+        opacity: u8,
         camera: Camera2,
         origin: Vec2,
         texture: Option<Texture>,
         font: BitmapFont<'_>,
     ) -> DrawResult<bool> {
         let zoom = camera.zoom;
-        let opacity = node.opacity;
         match &node.kind {
             Kind::Group => Ok(false),
             Kind::Text {

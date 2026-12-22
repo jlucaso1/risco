@@ -843,6 +843,24 @@ impl Document {
         out
     }
 
+    /// Per-node effective opacity: own opacity multiplied by every
+    /// ancestor's, so a group's opacity control fades its members
+    /// on canvas and in SVG export alike.
+    pub fn effective_opacity(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.nodes.len());
+        let mut stack: Vec<(NodeId, u8)> = Vec::new();
+        for node in &self.nodes {
+            while stack.last().is_some_and(|(id, _)| Some(*id) != node.parent) {
+                stack.pop();
+            }
+            let parent = stack.last().map_or(255, |(_, opacity)| *opacity);
+            let opacity = ((u16::from(parent) * u16::from(node.opacity) + 127) / 255) as u8;
+            stack.push((node.id, opacity));
+            out.push(opacity);
+        }
+        out
+    }
+
     /// Wrap nodes that share a parent in a new group inserted at the
     /// first selected position. Returns the group id. The caller picks
     /// the group bounds and rotation.
@@ -1411,6 +1429,30 @@ mod tests {
         assert!((zoomed.zoom - 3.4).abs() < 1e-6);
         let back = zoomed.to_world(screen, origin);
         assert!((back.x - world.x).abs() < 1e-3 && (back.y - world.y).abs() < 1e-3);
+    }
+
+    #[test]
+    fn group_opacity_multiplies_into_members() {
+        let mut doc = Document::empty("t");
+        let group = doc.mint().unwrap();
+        let mut group_node = Node::new(
+            group,
+            "group",
+            Kind::Group,
+            Xform::new(Vec2::new(0., 0.), Vec2::new(100., 100.)),
+        );
+        group_node.opacity = 128;
+        doc.add(None, group_node);
+        let child = doc.mint().unwrap();
+        let mut child_node = Node::new(
+            child,
+            "child",
+            Kind::Rect,
+            Xform::new(Vec2::new(0., 0.), Vec2::new(10., 10.)),
+        );
+        child_node.opacity = 128;
+        doc.add(Some(group), child_node);
+        assert_eq!(doc.effective_opacity(), [128, 64]);
     }
 
     #[test]

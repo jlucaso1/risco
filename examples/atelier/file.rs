@@ -549,7 +549,7 @@ fn hex(color: Color) -> String {
     format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2])
 }
 
-fn paint_attrs(node: &Node, fill: Option<Color>, out: &mut String) {
+fn paint_attrs(node: &Node, fill: Option<Color>, opacity: u8, out: &mut String) {
     match fill {
         Some(color) => {
             let _ = write!(out, " fill=\"{}\"", hex(color));
@@ -566,7 +566,7 @@ fn paint_attrs(node: &Node, fill: Option<Color>, out: &mut String) {
         );
         opacity_attr(out, "stroke-opacity", stroke.color[3]);
     }
-    opacity_attr(out, "opacity", node.opacity);
+    opacity_attr(out, "opacity", opacity);
 }
 
 /// Export the document as standalone SVG in document order. Images
@@ -576,6 +576,7 @@ pub fn export_svg(doc: &Document) -> String {
     // Effective visibility: descendants of a hidden container are
     // neither emitted nor counted in the viewport, matching canvas.
     let visible = doc.effective_visible();
+    let opacities = doc.effective_opacity();
     let (lo, hi) = doc
         .union_all_aabb()
         .unwrap_or((Vec2::new(0., 0.), Vec2::new(100., 100.)));
@@ -590,7 +591,7 @@ pub fn export_svg(doc: &Document) -> String {
     out.push_str("<title>");
     xml_escape(&doc.name, &mut out);
     out.push_str("</title>\n");
-    for (node, shown) in doc.nodes.iter().zip(&visible) {
+    for ((node, shown), opacity) in doc.nodes.iter().zip(&visible).zip(&opacities) {
         if !shown || matches!(node.kind, Kind::Group) {
             continue;
         }
@@ -621,7 +622,7 @@ pub fn export_svg(doc: &Document) -> String {
                     "<rect x=\"{:?}\" y=\"{:?}\" width=\"{:?}\" height=\"{:?}\" rx=\"{:?}\"",
                     x.origin.x, x.origin.y, x.size.x, x.size.y, node.corner_radius
                 );
-                paint_attrs(node, node.fill, &mut out);
+                paint_attrs(node, node.fill, *opacity, &mut out);
                 out.push_str("/>");
             }
             Kind::Ellipse => {
@@ -633,7 +634,7 @@ pub fn export_svg(doc: &Document) -> String {
                     x.size.x * 0.5,
                     x.size.y * 0.5
                 );
-                paint_attrs(node, node.fill, &mut out);
+                paint_attrs(node, node.fill, *opacity, &mut out);
                 out.push_str("/>");
             }
             Kind::Line => {
@@ -644,7 +645,7 @@ pub fn export_svg(doc: &Document) -> String {
                     "<line x1=\"{:?}\" y1=\"{:?}\" x2=\"{:?}\" y2=\"{:?}\" stroke-linecap=\"round\"",
                     a.x, a.y, b.x, b.y
                 );
-                paint_attrs(node, node.fill, &mut out);
+                paint_attrs(node, node.fill, *opacity, &mut out);
                 if node.stroke.is_none() {
                     let color = node.fill.unwrap_or(WHITE);
                     let _ = write!(out, " stroke=\"{}\" stroke-width=\"2\"", hex(color));
@@ -659,7 +660,7 @@ pub fn export_svg(doc: &Document) -> String {
                     let _ = write!(out, "{:?},{:?} ", world.x, world.y);
                 }
                 out.push('"');
-                paint_attrs(node, node.fill, &mut out);
+                paint_attrs(node, node.fill, *opacity, &mut out);
                 out.push_str("/>");
             }
             Kind::Path { anchors, closed } => {
@@ -688,7 +689,12 @@ pub fn export_svg(doc: &Document) -> String {
                         out.push_str(" Z");
                     }
                     out.push('"');
-                    paint_attrs(node, (*closed).then_some(node.fill).flatten(), &mut out);
+                    paint_attrs(
+                        node,
+                        (*closed).then_some(node.fill).flatten(),
+                        *opacity,
+                        &mut out,
+                    );
                     out.push_str("/>");
                 }
             }
@@ -728,7 +734,7 @@ pub fn export_svg(doc: &Document) -> String {
                     }
                     None => out.push_str(" fill=\"none\""),
                 }
-                opacity_attr(&mut out, "opacity", node.opacity);
+                opacity_attr(&mut out, "opacity", *opacity);
                 out.push('>');
                 for (index, line) in content.split('\n').enumerate() {
                     if index == 0 {
@@ -748,7 +754,7 @@ pub fn export_svg(doc: &Document) -> String {
                     "<rect x=\"{:?}\" y=\"{:?}\" width=\"{:?}\" height=\"{:?}\" fill=\"#888\"",
                     x.origin.x, x.origin.y, x.size.x, x.size.y
                 );
-                opacity_attr(&mut out, "opacity", node.opacity);
+                opacity_attr(&mut out, "opacity", *opacity);
                 out.push_str("/><text x=\"");
                 let _ = write!(
                     out,
