@@ -198,8 +198,7 @@ impl Editor {
 
     pub fn fit_all(&mut self, size: [f32; 2]) {
         let canvas = Vec2::new(size[0], size[1]);
-        let ids: Vec<NodeId> = self.doc.nodes.iter().map(|node| node.id).collect();
-        if let Some((lo, hi)) = self.doc.union_aabb(&ids) {
+        if let Some((lo, hi)) = self.doc.union_all_aabb() {
             self.camera.fit(lo, hi, canvas);
         }
         self.fitted = true;
@@ -518,6 +517,18 @@ impl Editor {
     fn finish_create(&mut self, tool: Tool, start: Vec2, cur: Vec2, square: bool) {
         let mut size = Vec2::new((cur.x - start.x).abs(), (cur.y - start.y).abs());
         let mut origin = Vec2::new(start.x.min(cur.x), start.y.min(cur.y));
+        let mut line_rotation = 0f32;
+        if tool == Tool::Line {
+            let delta = cur - start;
+            let len = delta.len();
+            if len >= 2. {
+                // A line node runs through its center at its rotation,
+                // so the drag endpoints become center, length and angle.
+                size = Vec2::new(len.max(MIN_SIZE), 4.);
+                origin = (start + cur) * 0.5 - Vec2::new(len * 0.5, 2.);
+                line_rotation = delta.y.atan2(delta.x);
+            }
+        }
         if square {
             let side = size.x.max(size.y);
             size = Vec2::new(side, side);
@@ -531,6 +542,7 @@ impl Editor {
         let Some(id) = self.doc.mint() else { return };
         let kind = self.create_kind(tool);
         let mut node = Node::new(id, kind.label(), kind, Xform::new(origin, size));
+        node.xform.rotation = line_rotation;
         let color = PALETTE[self.next_color % PALETTE.len()];
         self.next_color = self.next_color.wrapping_add(1);
         match &node.kind {
@@ -683,6 +695,22 @@ impl Editor {
                         if let Some(node) = self.doc.get_mut(*id)
                             && node.xform != next
                         {
+                            if let Kind::Path { anchors, .. } = &mut node.kind {
+                                let ratio = Vec2::new(
+                                    next.size.x / node.xform.size.x,
+                                    next.size.y / node.xform.size.y,
+                                );
+                                for anchor in anchors.iter_mut() {
+                                    anchor.pos =
+                                        Vec2::new(anchor.pos.x * ratio.x, anchor.pos.y * ratio.y);
+                                    if let Some(handle) = &mut anchor.in_handle {
+                                        *handle = Vec2::new(handle.x * ratio.x, handle.y * ratio.y);
+                                    }
+                                    if let Some(handle) = &mut anchor.out_handle {
+                                        *handle = Vec2::new(handle.x * ratio.x, handle.y * ratio.y);
+                                    }
+                                }
+                            }
                             node.xform = next;
                             self.doc.touch();
                         }
@@ -781,6 +809,14 @@ impl Editor {
                             }
                         }
                     }
+                }
+            }
+            InputEvent::PointerButton {
+                button: PointerButton::MIDDLE,
+                pressed: false,
+            } => {
+                if matches!(self.drag, Drag::Pan { .. }) {
+                    self.drag = Drag::None;
                 }
             }
             InputEvent::PointerButton {
@@ -1164,6 +1200,81 @@ mod tests {
         press(&mut editor, Key::ESCAPE);
         assert_eq!(hero(&editor).xform.origin, origin);
         assert!(matches!(editor.drag, Drag::None));
+    }
+
+    #[test]
+    fn middle_button_pan_ends_on_middle_release() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE);
+        at(&mut editor, [450., 325.]);
+        editor.input(button(PointerButton::MIDDLE, true), SIZE);
+        editor.input(motion([500., 350.]), SIZE);
+        let moved_origin = editor.camera.origin;
+        editor.input(button(PointerButton::MIDDLE, false), SIZE);
+        editor.input(motion([650., 450.]), SIZE);
+        assert_eq!(editor.camera.origin, moved_origin);
+        assert!(matches!(editor.drag, Drag::None));
+    }
+
+    #[test]
+    fn line_drag_builds_the_node_from_its_endpoints() {
+        let mut editor = Editor::new(Document::empty("t"));
+        press(&mut editor, Key::L);
+        at(&mut editor, [100., 100.]);
+        editor.input(button(PointerButton::LEFT, true), SIZE);
+        editor.input(motion([500., 100.]), SIZE);
+        editor.input(button(PointerButton::LEFT, false), SIZE);
+        let line = &editor.doc.nodes[0];
+        assert!(matches!(line.kind, Kind::Line));
+        assert_eq!(line.xform.center(), Vec2::new(300., 100.));
+        assert_eq!(line.xform.size.x, 400.);
+        assert_eq!(line.xform.rotation, 0.);
+        press(&mut editor, Key::L);
+        at(&mut editor, [100., 100.]);
+        editor.input(button(PointerButton::LEFT, true), SIZE);
+        editor.input(motion([300., 300.]), SIZE);
+        editor.input(button(PointerButton::LEFT, false), SIZE);
+        let diagonal = &editor.doc.nodes[1];
+        assert_eq!(diagonal.xform.center(), Vec2::new(200., 200.));
+        assert!((diagonal.xform.rotation - std::f32::consts::FRAC_PI_4).abs() < 1e-5);
+        assert!((diagonal.xform.size.x - 282.84).abs() < 0.01);
+    }
+
+    #[test]
+    fn resizing_a_path_scales_its_anchors() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE);
+        let blob = editor
+            .doc
+            .nodes
+            .iter()
+            .find(|node| node.name == "Blob path")
+            .unwrap()
+            .clone();
+        let Kind::Path { anchors, .. } = &blob.kind else {
+            unreachable!()
+        };
+        let first_before = anchors[0].pos;
+        let old_size = blob.xform.size;
+        editor.selection = vec![blob.id];
+        let corner = blob.xform.corners()[2];
+        let at_corner = editor.to_screen(corner);
+        at(&mut editor, [at_corner.x, at_corner.y]);
+        editor.input(button(PointerButton::LEFT, true), SIZE);
+        let target = editor.to_screen(corner + Vec2::new(100., 50.));
+        editor.input(motion([target.x, target.y]), SIZE);
+        editor.input(button(PointerButton::LEFT, false), SIZE);
+        let after = editor.doc.get(blob.id).unwrap();
+        let Kind::Path { anchors, .. } = &after.kind else {
+            unreachable!()
+        };
+        let expect = Vec2::new(
+            first_before.x * after.xform.size.x / old_size.x,
+            first_before.y * after.xform.size.y / old_size.y,
+        );
+        assert!((anchors[0].pos.x - expect.x).abs() < 0.01);
+        assert!((anchors[0].pos.y - expect.y).abs() < 0.01);
+        assert!(anchors[0].pos.x > first_before.x);
     }
 
     #[test]

@@ -187,15 +187,16 @@ where
             break;
         }
         if editor.visual_dirty(size) {
+            if editor.is_dragging() {
+                // Paced by the compositor. The request precedes
+                // presentation so its callback completes on this
+                // surface commit. The next redraw drains the latest
+                // motion, and an unchanged frame blocks again.
+                window.request_frame()?;
+            }
             present(window, &mut painter, &mut editor, size, font)?;
             editor.mark_presented(size);
             presented = presented.saturating_add(1);
-            if editor.is_dragging() {
-                // Paced by the compositor. The next redraw drains the
-                // latest motion, and an unchanged frame skips present
-                // and blocks again.
-                window.request_frame()?;
-            }
             if options
                 .frames
                 .is_some_and(|limit| limit > 0 && presented >= limit)

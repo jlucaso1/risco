@@ -304,61 +304,65 @@ impl Node {
         }
     }
 
-    /// Boundary points in local coordinates. `segments` only scales the
-    /// ellipse fan for rendering. Path flattening lives in the renderer.
-    pub fn outline_points(&self, segments: usize) -> Vec<Vec2> {
+    /// Boundary points in local coordinates written into `out`, which
+    /// keeps its allocation. `segments` only scales the ellipse fan.
+    /// Path flattening lives in the renderer.
+    pub fn outline_points_into(&self, segments: usize, out: &mut Vec<Vec2>) {
+        out.clear();
         let (w, h) = (self.xform.size.x, self.xform.size.y);
         match &self.kind {
             Kind::Ellipse => {
                 let count = segments.clamp(12, 72).max(12);
-                (0..count)
-                    .map(|i| {
-                        let angle = (i as f32 / count as f32) * std::f32::consts::TAU;
-                        Vec2::new(
-                            w * 0.5 + (w * 0.5) * angle.cos(),
-                            h * 0.5 + (h * 0.5) * angle.sin(),
-                        )
-                    })
-                    .collect()
-            }
-            Kind::Polygon { sides } => (0..sides.get())
-                .map(|i| {
-                    let angle = (i as f32 / sides.get() as f32) * std::f32::consts::TAU
-                        - std::f32::consts::FRAC_PI_2;
+                out.extend((0..count).map(|i| {
+                    let angle = (i as f32 / count as f32) * std::f32::consts::TAU;
                     Vec2::new(
                         w * 0.5 + (w * 0.5) * angle.cos(),
                         h * 0.5 + (h * 0.5) * angle.sin(),
                     )
-                })
-                .collect(),
+                }));
+            }
+            Kind::Polygon { sides } => out.extend((0..sides.get()).map(|i| {
+                let angle = (i as f32 / sides.get() as f32) * std::f32::consts::TAU
+                    - std::f32::consts::FRAC_PI_2;
+                Vec2::new(
+                    w * 0.5 + (w * 0.5) * angle.cos(),
+                    h * 0.5 + (h * 0.5) * angle.sin(),
+                )
+            })),
             Kind::Star {
                 points,
                 inner_ratio,
             } => {
                 let ratio = inner_ratio.clamp(0.05, 0.95);
-                (0..points.get() * 2)
-                    .map(|i| {
-                        let angle = (i as f32 / (points.get() * 2) as f32) * std::f32::consts::TAU
-                            - std::f32::consts::FRAC_PI_2;
-                        let radius = if i % 2 == 0 { 1. } else { ratio };
-                        Vec2::new(
-                            w * 0.5 + (w * 0.5) * radius * angle.cos(),
-                            h * 0.5 + (h * 0.5) * radius * angle.sin(),
-                        )
-                    })
-                    .collect()
+                out.extend((0..points.get() * 2).map(|i| {
+                    let angle = (i as f32 / (points.get() * 2) as f32) * std::f32::consts::TAU
+                        - std::f32::consts::FRAC_PI_2;
+                    let radius = if i % 2 == 0 { 1. } else { ratio };
+                    Vec2::new(
+                        w * 0.5 + (w * 0.5) * radius * angle.cos(),
+                        h * 0.5 + (h * 0.5) * radius * angle.sin(),
+                    )
+                }));
             }
-            Kind::Line => vec![Vec2::new(0., h * 0.5), Vec2::new(w, h * 0.5)],
-            Kind::Path { anchors, .. } => anchors.iter().map(|anchor| anchor.pos).collect(),
+            Kind::Line => out.extend([Vec2::new(0., h * 0.5), Vec2::new(w, h * 0.5)]),
+            Kind::Path { anchors, .. } => out.extend(anchors.iter().map(|anchor| anchor.pos)),
             Kind::Rect | Kind::Text { .. } | Kind::Image | Kind::Frame | Kind::Group => {
-                vec![
+                out.extend([
                     Vec2::new(0., 0.),
                     Vec2::new(w, 0.),
                     Vec2::new(w, h),
                     Vec2::new(0., h),
-                ]
+                ]);
             }
         }
+    }
+
+    /// Allocating wrapper over [`Self::outline_points_into`] for hit
+    /// tests and one-off callers. Steady rendering uses the into form.
+    pub fn outline_points(&self, segments: usize) -> Vec<Vec2> {
+        let mut out = Vec::new();
+        self.outline_points_into(segments, &mut out);
+        out
     }
 }
 
@@ -537,18 +541,17 @@ impl Document {
                 return false;
             }
             let prev = siblings[position - 1];
-            self.nodes[prev..end].rotate_right(end - prev - (end - start));
+            self.nodes[prev..end].rotate_right(end - start);
         }
         self.touch();
         true
     }
 
-    /// Union of the axis aligned bounds of the given nodes.
-    pub fn union_aabb(&self, ids: &[NodeId]) -> Option<(Vec2, Vec2)> {
+    /// Union of every node bounds in one pass over the slice.
+    pub fn union_all_aabb(&self) -> Option<(Vec2, Vec2)> {
         let mut lo: Option<Vec2> = None;
         let mut hi: Option<Vec2> = None;
-        for &id in ids {
-            let Some(node) = self.get(id) else { continue };
+        for node in &self.nodes {
             let (node_lo, node_hi) = node.xform.aabb();
             lo = Some(match lo {
                 Some(current) => Vec2::new(current.x.min(node_lo.x), current.y.min(node_lo.y)),
@@ -1116,6 +1119,24 @@ mod tests {
         assert!(doc.nodes.len() < removed_before);
         assert!(doc.get(hero).is_none());
         assert!(doc.get(node(&doc, "Board").id).is_some());
+    }
+
+    #[test]
+    fn step_layer_backward_swaps_unequal_subtrees_intact() {
+        let mut doc = demo_document();
+        let loose = node(&doc, "Loose").id;
+        assert!(doc.step_layer(loose, false));
+        let board_at = doc.index(node(&doc, "Board").id).unwrap();
+        let loose_at = doc.index(loose).unwrap();
+        assert_eq!(loose_at + 1, board_at);
+        // Board children still sit directly after Board.
+        assert_eq!(doc.nodes[board_at + 1].name, "Hexagon");
+        assert_eq!(doc.nodes[board_at + 2].name, "Dot");
+        assert_eq!(doc.nodes[board_at + 3].name, "Photo");
+        // Moving Loose forward again restores the original order tail.
+        assert!(doc.step_layer(loose, true));
+        let board_at = doc.index(node(&doc, "Board").id).unwrap();
+        assert_eq!(doc.nodes[board_at + 4].name, "Loose");
     }
 
     #[test]

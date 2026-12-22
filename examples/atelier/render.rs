@@ -98,15 +98,17 @@ fn fan(batch: &mut Batch, center: Vec2, points: &[Vec2], color: Color) -> DrawRe
     Ok(())
 }
 
-fn rounded_rect_points(width: f32, height: f32, radius: f32) -> Vec<Vec2> {
+fn rounded_rect_into(width: f32, height: f32, radius: f32, out: &mut Vec<Vec2>) {
+    out.clear();
     let r = radius.clamp(0., width.min(height) * 0.5);
     if r <= 0.01 {
-        return vec![
+        out.extend([
             Vec2::new(0., 0.),
             Vec2::new(width, 0.),
             Vec2::new(width, height),
             Vec2::new(0., height),
-        ];
+        ]);
+        return;
     }
     let corners = [
         (width - r, r, -90f32),
@@ -114,14 +116,12 @@ fn rounded_rect_points(width: f32, height: f32, radius: f32) -> Vec<Vec2> {
         (r, height - r, 90.),
         (r, r, 180.),
     ];
-    let mut points = Vec::with_capacity(20);
     for (cx, cy, start) in corners {
         for step in 0..=4 {
             let angle = (start + step as f32 * 22.5).to_radians();
-            points.push(Vec2::new(cx + r * angle.cos(), cy + r * angle.sin()));
+            out.push(Vec2::new(cx + r * angle.cos(), cy + r * angle.sin()));
         }
     }
-    points
 }
 
 pub struct Painter {
@@ -131,6 +131,7 @@ pub struct Painter {
     pub stats: FrameStats,
     scratch: Vec<Vec2>,
     path_points: Vec<Vec2>,
+    text_scratch: Batch,
     indices: Vec<usize>,
     image: Image,
 }
@@ -144,6 +145,7 @@ impl Painter {
             stats: FrameStats::default(),
             scratch: Vec::new(),
             path_points: Vec::new(),
+            text_scratch: Batch::default(),
             indices: Vec::new(),
             image,
         }
@@ -320,9 +322,22 @@ impl Painter {
                     return Ok(false);
                 };
                 let scale = (*size * zoom).max(0.01);
-                let top_left = proj(camera, node, Vec2::new(0., 0.));
                 let box_w = node.xform.size.x * zoom;
+                // Rotated text draws axis aligned around the node center
+                // into scratch first, then the vertices turn once. The
+                // plain projected corner already carries the rotation,
+                // so it only works for the unrotated fast path.
+                let top_left = if node.xform.rotation != 0. {
+                    screen_point(camera, node.xform.center())
+                        - Vec2::new(box_w * 0.5, node.xform.size.y * zoom * 0.5)
+                } else {
+                    proj(camera, node, Vec2::new(0., 0.))
+                };
                 let line_height = (font.height() as f32 + 1.) * scale;
+                let rotated = node.xform.rotation != 0.;
+                if rotated {
+                    self.text_scratch.clear();
+                }
                 let mut y = top_left.y;
                 for line in content.split('\n') {
                     let line_w = font.measure(line, scale)?.width;
@@ -332,8 +347,13 @@ impl Painter {
                         Align::Right => (box_w - line_w).max(0.),
                     };
                     if !line.is_empty() {
+                        let target: &mut Batch = if rotated {
+                            &mut self.text_scratch
+                        } else {
+                            &mut self.canvas
+                        };
                         font.draw(
-                            &mut self.canvas,
+                            target,
                             line,
                             top_left.x + offset,
                             y,
@@ -342,6 +362,23 @@ impl Painter {
                         )?;
                     }
                     y += line_height;
+                }
+                if rotated {
+                    // Glyph runs were emitted axis aligned into the
+                    // scratch batch. Rotate every vertex about the node
+                    // center, then append the triangles to the canvas.
+                    let center = screen_point(camera, node.xform.center());
+                    let rotation = node.xform.rotation;
+                    for vertex in self.text_scratch.vertices_mut() {
+                        let point = Vec2::new(vertex.position[0], vertex.position[1]);
+                        let turned = center + (point - center).rotate(rotation);
+                        vertex.position[0] = turned.x;
+                        vertex.position[1] = turned.y;
+                    }
+                    for tri in self.text_scratch.vertices().as_chunks::<3>().0 {
+                        self.canvas.triangle([tri[0], tri[1], tri[2]])?;
+                    }
+                    self.text_scratch.clear();
                 }
                 Ok(true)
             }
@@ -452,17 +489,18 @@ impl Painter {
                 let zoom = camera.zoom;
                 let radius_px = node.xform.size.x.max(node.xform.size.y) * 0.5 * zoom;
                 let segments = ((radius_px / 5.).ceil() as usize).clamp(12, 64);
-                let local = match &node.kind {
-                    Kind::Ellipse => node.outline_points(segments),
-                    Kind::Rect => rounded_rect_points(
+                match &node.kind {
+                    Kind::Rect => rounded_rect_into(
                         node.xform.size.x,
                         node.xform.size.y,
                         node.corner_radius,
+                        &mut self.scratch,
                     ),
-                    _ => node.outline_points(segments),
-                };
-                self.scratch
-                    .extend(local.iter().map(|point| proj(camera, node, *point)));
+                    _ => node.outline_points_into(segments, &mut self.scratch),
+                }
+                for point in self.scratch.iter_mut() {
+                    *point = proj(camera, node, *point);
+                }
                 if let Some(fill) = node.fill {
                     let center = proj(camera, node, node.xform.size * 0.5);
                     let color = with_opacity(fill, opacity);
@@ -675,6 +713,67 @@ mod tests {
         risco::Glyph::new('?', 3, &[0b111, 0b001, 0b010]),
         risco::Glyph::new('A', 3, &[0b010, 0b101, 0b111]),
     ];
+
+    #[test]
+    fn rotated_text_rotates_its_glyph_vertices() {
+        let mut doc = Document::empty("t");
+        let id = doc.mint().unwrap();
+        let mut node = Node::new(
+            id,
+            "label",
+            Kind::Text {
+                content: "AAA".to_string(),
+                size: 3.,
+                align: Align::Left,
+            },
+            Xform::new(Vec2::new(100., 100.), Vec2::new(300., 40.)),
+        );
+        node.fill = Some(WHITE);
+        doc.add_top(node);
+        let mut editor = Editor::new(doc);
+        let font = BitmapFont::new(&GLYPHS_FOR_TEST, Some('?')).unwrap();
+        let mut painter = Painter::new(test_image());
+        {
+            let _frame = painter
+                .render(&mut editor, [800., 600.], None, font)
+                .unwrap();
+        }
+        let straight: Vec<_> = painter.canvas.vertices().to_vec();
+        assert!(!straight.is_empty());
+        editor.doc.get_mut(id).unwrap().xform.rotation = 0.6;
+        editor.doc.touch();
+        {
+            let _frame = painter
+                .render(&mut editor, [800., 600.], None, font)
+                .unwrap();
+        }
+        let turned: Vec<_> = painter.canvas.vertices().to_vec();
+        assert_ne!(straight, turned);
+        // Every turned vertex stays inside the rotated bounds aabb,
+        // expanded by the camera projection of the node center extents.
+        let node = editor.doc.get(id).unwrap();
+        let (lo, hi) = node.xform.aabb();
+        let lo_s = editor.camera.to_screen(lo, Vec2::new(0., 0.));
+        let hi_s = editor.camera.to_screen(hi, Vec2::new(0., 0.));
+        let glyphs: Vec<_> = turned.iter().filter(|v| v.color == WHITE).collect();
+        assert!(!glyphs.is_empty());
+        for vertex in glyphs {
+            assert!(
+                vertex.position[0] >= lo_s.x - 1. && vertex.position[0] <= hi_s.x + 1.,
+                "x {} outside {}..{}",
+                vertex.position[0],
+                lo_s.x,
+                hi_s.x
+            );
+            assert!(
+                vertex.position[1] >= lo_s.y - 1. && vertex.position[1] <= hi_s.y + 1.,
+                "y {} outside {}..{}",
+                vertex.position[1],
+                lo_s.y,
+                hi_s.y
+            );
+        }
+    }
 
     #[test]
     fn culled_shapes_stay_out_of_the_batch() {
