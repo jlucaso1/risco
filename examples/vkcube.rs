@@ -2,7 +2,8 @@
 
 use risco::{
     Camera, Composition, DrawResult, Error, Event, INPUT_QUEUE_CAPACITY, Image, InputEvent, Key,
-    Layer, PointerButton, TexturedBatch, TexturedVertex, Transform3D, with_window,
+    Layer, Pacing, PointerButton, TexturedBatch, TexturedVertex, Transform3D, WindowOptions,
+    with_window_options,
 };
 
 // The vkcube demo from KhronosGroup/Vulkan-Tools (the vkcube shipped by
@@ -111,15 +112,18 @@ const UVS: [[f32; 2]; 36] = [
 struct Options {
     size: [u16; 2],
     frames: Option<u32>,
+    pacing: Pacing,
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
     let usage = || {
-        "Usage:\n  vkcube\t[--c <framecount>]\n\t[--width <width>] [--height <height>]".to_string()
+        "Usage:\n  vkcube\t[--c <framecount>]\n\t[--width <width>] [--height <height>] [--unlocked]"
+            .to_string()
     };
     let mut options = Options {
         size: [500, 500],
         frames: None,
+        pacing: Pacing::Compositor,
     };
     let mut args = args;
     while let Some(arg) = args.next() {
@@ -143,6 +147,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
                     return Err(usage());
                 }
                 options.frames = Some(u32::try_from(parsed).map_err(|_| usage())?);
+            }
+            "--unlocked" => {
+                options.pacing = Pacing::Unlocked;
             }
             _ => return Err(usage()),
         }
@@ -346,7 +353,9 @@ fn main() -> DrawResult {
     batch.reserve_triangles(12)?;
     let mut presented = 0u32;
     let mut last_size = [0, 0];
-    with_window::<1, _>(c"vkcube", options.size, |window, renderer| {
+    let mut window_options = WindowOptions::new(c"vkcube", options.size);
+    window_options.pacing = options.pacing;
+    with_window_options::<1, _>(window_options, |window, renderer| {
         window.set_close_on_escape(false);
         let texture = renderer.create_texture(&image)?;
         for triangle in cube_vertices().as_chunks::<3>().0 {
@@ -582,14 +591,28 @@ mod tests {
         let none = parse_args([].into_iter()).unwrap();
         assert_eq!(none.size, [500, 500]);
         assert_eq!(none.frames, None);
+        assert_eq!(none.pacing, Pacing::Compositor);
+        let unlocked = parse_args(["--unlocked"].into_iter().map(String::from)).unwrap();
+        assert_eq!(unlocked.pacing, Pacing::Unlocked);
+        assert_eq!(unlocked.size, [500, 500]);
+        assert_eq!(unlocked.frames, None);
         let sized = parse_args(
-            ["--width", "800", "--height", "600", "--c", "10"]
-                .into_iter()
-                .map(String::from),
+            [
+                "--width",
+                "800",
+                "--height",
+                "600",
+                "--c",
+                "10",
+                "--unlocked",
+            ]
+            .into_iter()
+            .map(String::from),
         )
         .unwrap();
         assert_eq!(sized.size, [800, 600]);
         assert_eq!(sized.frames, Some(10));
+        assert_eq!(sized.pacing, Pacing::Unlocked);
         for bad in [
             vec!["--width"],
             vec!["--width", "0"],
