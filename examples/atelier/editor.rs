@@ -1146,6 +1146,20 @@ impl Editor {
         self.selection.retain(|id| live.binary_search(id).is_ok());
     }
 
+    fn has_locked_ancestor(&self, index: usize) -> bool {
+        let mut parent = self.doc.nodes[index].parent;
+        while let Some(id) = parent {
+            let Some(at) = self.doc.index(id) else {
+                return false;
+            };
+            if self.doc.nodes[at].locked {
+                return true;
+            }
+            parent = self.doc.nodes[at].parent;
+        }
+        false
+    }
+
     pub fn hit_node(&mut self, world: Vec2) -> Option<NodeId> {
         self.grid.ensure(&self.doc);
         let tol = 6. / self.camera.zoom.max(0.01);
@@ -1157,10 +1171,14 @@ impl Editor {
             world + Vec2::new(tol, tol),
             &mut candidates,
         );
+        // Frontmost eligible hit: candidates inside a locked
+        // subtree are skipped (the lock freezes the whole
+        // subtree) and the search continues behind them, so an
+        // editable shape under a locked group stays reachable.
         let mut hit = None;
         for &index in candidates.iter().rev() {
             let node = &self.doc.nodes[index];
-            if node.contains(world, tol) {
+            if node.contains(world, tol) && !self.has_locked_ancestor(index) {
                 hit = Some(index);
                 break;
             }
@@ -1174,12 +1192,6 @@ impl Editor {
         let mut parent = self.doc.nodes[index].parent;
         while let Some(id) = parent {
             let Some(at) = self.doc.index(id) else { break };
-            // A locked ancestor freezes the whole subtree:
-            // promoting the hit or entering the member would
-            // let an ordinary drag modify locked geometry.
-            if self.doc.nodes[at].locked {
-                return None;
-            }
             if matches!(self.doc.nodes[at].kind, Kind::Group) {
                 group = Some(id);
             }
@@ -4952,6 +4964,13 @@ mod tests {
     #[test]
     fn locked_group_child_hit_cannot_drag_the_group() {
         let mut doc = Document::empty("t");
+        let under = doc.mint().unwrap();
+        doc.add_top(Node::new(
+            under,
+            "under",
+            Kind::Rect,
+            Xform::new(Vec2::new(90., 90.), Vec2::new(140., 80.)),
+        ));
         let a = doc.mint().unwrap();
         doc.add_top(Node::new(
             a,
@@ -4974,9 +4993,11 @@ mod tests {
         editor.doc.get_mut(group_id).unwrap().locked = true;
         editor.doc.touch();
         editor.fit_all(SIZE);
-        // World (120, 120) is inside the unlocked first child,
-        // whose group ancestor is locked: no hit, and no drag.
-        assert_eq!(editor.hit_node(Vec2::new(120., 120.)), None);
+        // World (120, 120) is inside the unlocked first child of
+        // the locked group and inside the editable shape behind
+        // it: the hit falls through the locked subtree to that
+        // shape, and dragging moves it, never the locked group.
+        assert_eq!(editor.hit_node(Vec2::new(120., 120.)), Some(under));
         let start = screen(&editor, Vec2::new(120., 120.));
         let moved = screen(&editor, Vec2::new(150., 120.));
         at(&mut editor, start);
