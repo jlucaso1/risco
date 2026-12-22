@@ -4244,39 +4244,35 @@ fn line_bounds(content: &str, at: usize) -> (usize, usize) {
     (start, end)
 }
 
-fn prev_line_cursor(content: &str, at: usize, column: usize) -> usize {
-    let (start, _) = line_bounds(content, at);
-    if start == 0 {
-        return at;
-    }
-    let prev_end = start - 1;
-    let (prev_start, _) = line_bounds(content, prev_end);
-    let mut cursor = prev_start;
-    for _ in 0..column {
-        let next = Editor::next_char_boundary(content, cursor);
-        if next >= prev_end {
-            return prev_end;
+fn line_cursor(content: &str, at: usize, column: usize, forward: bool) -> usize {
+    let (start, end) = line_bounds(content, at);
+    let (target_start, target_end) = if forward {
+        if end >= content.len() {
+            return at;
         }
-        cursor = next;
+        line_bounds(content, end + 1)
+    } else {
+        if start == 0 {
+            return at;
+        }
+        line_bounds(content, start - 1)
+    };
+    let mut cursor = target_start;
+    for _ in 0..column {
+        if cursor >= target_end {
+            break;
+        }
+        cursor = Editor::next_char_boundary(content, cursor).min(target_end);
     }
     cursor
 }
 
+fn prev_line_cursor(content: &str, at: usize, column: usize) -> usize {
+    line_cursor(content, at, column, false)
+}
+
 fn next_line_cursor(content: &str, at: usize, column: usize) -> usize {
-    let (_, end) = line_bounds(content, at);
-    if end >= content.len() {
-        return at;
-    }
-    let next_start = end + 1;
-    let (_, next_end) = line_bounds(content, next_start);
-    let mut cursor = next_start;
-    for _ in 0..column {
-        if cursor >= next_end {
-            break;
-        }
-        cursor = Editor::next_char_boundary(content, cursor);
-    }
-    cursor.min(next_end)
+    line_cursor(content, at, column, true)
 }
 
 pub fn snap_point_to_grid(point: Vec2, step: f32, tol: f32) -> Vec2 {
