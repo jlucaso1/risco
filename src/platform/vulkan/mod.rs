@@ -237,9 +237,16 @@ impl<'a, const N: usize> Gpu<'a, N> {
                 vk::ERROR_OUT_OF_DATE => self.chain.stale = true,
                 vk::SUBOPTIMAL => {
                     self.chain.stale = true;
+                    self.window.note_presented();
                     return Ok(());
                 }
-                code => return check(code),
+                code => {
+                    let presented = check(code);
+                    if presented.is_ok() {
+                        self.window.note_presented();
+                    }
+                    return presented;
+                }
             }
         }
         Err(Error::OutOfDate)

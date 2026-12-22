@@ -502,6 +502,35 @@ fn output_fallback_needed(compositor_version: u32, fractional_ready: bool) -> bo
 
 const MAX_OUTPUTS: usize = 8;
 
+/// Frames that may be presented ahead of the last callback done
+/// before presented completion stops applying (see complete_presented).
+const MAX_AHEAD: u32 = 3;
+
+/// Retired callback proxies kept alive for their done events,
+/// each stamped with the counted-present total at its present.
+/// Draining on each done bounds this by the frames in flight; the
+/// cap binds when dones are lost or merely delayed past it, where
+/// destroying the oldest bounds the leak a lost done would leave.
+/// Losing one delayed done to the cap only forfeits its count
+/// reset; the next live done still resets by its own stamp.
+const MAX_RETIRED: usize = 8;
+
+/// How long a withheld completion may wait for a done before
+/// `wait` synthesizes one. Dones arrive within a compositor tick
+/// or two in every healthy run measured (125 us at the bench rate,
+/// 16 ms at 60 Hz); past this bound the compositor has lost the
+/// callback or the whole activation burst, and failing open
+/// (one synthesized allowance, then re-arm) beats wedging the
+/// window on a done that will never come.
+const WITHHOLD_GRACE: Duration = Duration::from_millis(50);
+
+/// Counted presents still ahead after a done whose callback was
+/// stamped at counted-present total `stamp`: everything presented
+/// after that callback's own present remains unconfirmed.
+fn after_done(presents: u64, stamp: u64) -> u32 {
+    u32::try_from(presents.saturating_sub(stamp)).unwrap_or(u32::MAX)
+}
+
 #[derive(Clone, Copy, Default)]
 struct OutputSlot {
     present: bool,
@@ -576,6 +605,13 @@ struct State {
     xdg: Cell<Ptr>,
     top: Cell<Ptr>,
     callback: Cell<Ptr>,
+    presented: Cell<bool>,
+    callback_stamp: Cell<Option<u64>>,
+    callback_base: Cell<u64>,
+    presents: Cell<u64>,
+    retired_callbacks: RefCell<Vec<(Ptr, u64)>>,
+    since_done: Cell<u32>,
+    withheld_since: RefCell<Option<Instant>>,
     surface: Cell<Ptr>,
     fractional_manager: Cell<Ptr>,
     viewporter: Cell<Ptr>,
@@ -1458,7 +1494,38 @@ unsafe extern "C" fn event(
         }
         if object == s.callback.get() {
             s.callback.set(null_mut());
+            s.presented.set(false);
+            // Presents after this request's own present stay ahead
+            // of the callback that just completed; only those count
+            // against the run-ahead bound from here.
+            let stamp = s.callback_stamp.get().unwrap_or(s.callback_base.get());
+            s.since_done.set(after_done(s.presents.get(), stamp));
+            s.callback_stamp.set(None);
             s.dirty.set(true);
+            wl_proxy_destroy(object);
+        } else if s
+            .retired_callbacks
+            .borrow()
+            .iter()
+            .any(|&(proxy, _)| proxy == object)
+        {
+            // Done for a request a present already completed. The
+            // compositor has now presented everything queued up to
+            // that request's present, so presents after it are the
+            // ones still ahead; resetting to zero here would hand
+            // back allowance for frames presented after it. A newer
+            // request keeps its own presented flag. Destroy the
+            // proxy like the active-callback branch: the server
+            // delete_id that follows does not free the client proxy.
+            let stamp = {
+                let mut queue = s.retired_callbacks.borrow_mut();
+                let pos = queue
+                    .iter()
+                    .position(|&(proxy, _)| proxy == object)
+                    .expect("checked above");
+                queue.remove(pos).1
+            };
+            s.since_done.set(after_done(s.presents.get(), stamp));
             wl_proxy_destroy(object);
         } else if object == s.registry.get() {
             if op == 1 {
@@ -2365,15 +2432,181 @@ impl Connection {
         self.state.set_logical(size);
     }
 
-    // An outstanding frame callback keeps the throttle in both feature builds.
-    // Queued input sets dirty like a configure, so it waits for that
-    // callback instead of forcing a redraw.
-    pending_method!(|s: &State| !s.callback.get().is_null() || !(s.space.get() || s.dirty.get()));
+    // An outstanding frame callback keeps the throttle in both feature
+    // builds until it completes, or until a frame presented since the
+    // request returns: the acquire in that present already applied the
+    // compositor backpressure, so a continuous loop runs at presentation
+    // pace with more than one frame in flight, and a callback the
+    // compositor drops (gamescope drops the first frame's callback in
+    // roughly half of headless runs) cannot wedge the window: past
+    // WITHHOLD_GRACE pending synthesizes the lost allowance, so
+    // poll and wait_until recover the same way wait does. Queued
+    // input sets dirty like a configure, so it waits for that
+    // completion instead of forcing a redraw on its own.
+    fn pending(&self) -> Event {
+        let s = &self.state;
+        if s.close.get() {
+            #[cfg(feature = "wake")]
+            s.wake.close();
+            return Event::Close;
+        }
+        #[cfg(feature = "input")]
+        s.sync_input_dirty();
+        // Fail a withheld request open once its grace expires, in
+        // the one consultation every wait flavor shares: poll and
+        // wait_until loops recover from a lost done here exactly
+        // like wait, instead of pending forever above the bound.
+        if self.withheld_left() == Some(Duration::ZERO) {
+            for proxy in self.synthesize_done() {
+                if !proxy.is_null() {
+                    // SAFETY: Retired callback proxies of this
+                    // connection whose dones never arrived within
+                    // the grace bound. The synthesized allowance
+                    // stands in for them; a late done for a destroyed
+                    // proxy is discarded by libwayland.
+                    unsafe { wl_proxy_destroy(proxy) };
+                }
+            }
+        }
+        if let Some(superseded) = self.complete_presented() {
+            // The presented frame completed the request. Destroy
+            // the oldest retired proxy only when the queue grew
+            // past its cap (dones lost or delayed past it);
+            // ordinary retirements leave through their done event
+            // in the dispatcher.
+            if !superseded.is_null() {
+                // SAFETY: The superseded proxy is a retired callback
+                // of this connection that the queue no longer
+                // references. Its done may still arrive and will be
+                // discarded for the destroyed proxy; the reset it
+                // would have carried is by its stamp, and the next
+                // live done still resets by its own stamp.
+                unsafe { wl_proxy_destroy(superseded) };
+            }
+        } else if !s.callback.get().is_null() || !(s.space.get() || s.dirty.get()) {
+            // Record when the ahead bound starts withholding this
+            // request, so wait can fail open past WITHHOLD_GRACE
+            // instead of blocking on a done that never comes.
+            if s.presented.get()
+                && !s.callback.get().is_null()
+                && s.since_done.get() > MAX_AHEAD
+                && s.withheld_since.borrow().is_none()
+            {
+                *s.withheld_since.borrow_mut() = Some(Instant::now());
+            }
+            return Event::Idle;
+        }
+        s.withheld_since.borrow_mut().take();
+        s.dirty.set(false);
+        Event::Redraw {
+            size: self.size(),
+            space_pressed: s.space.replace(false),
+        }
+    }
+
+    // Complete an outstanding frame request from a presented frame:
+    // clear the request and report the completion. A present with no
+    // request outstanding changes nothing, so idle presents never
+    // manufacture a redraw.
+    //
+    // The completion is withheld once more than MAX_AHEAD frames
+    // have been presented since the last callback done arrived:
+    // the compositor applies commits lazily at its own pace, and
+    // letting the backlog grow without bound crashes gamescope
+    // (std::bad_variant_access in its explicit-sync handling,
+    // reproduced by short-lived windows presenting at full rate
+    // under a 60/240 Hz compositor). Withholding falls back to
+    // waiting for the done, which resets the count.
+    // The state-only half of the completion: retire the outstanding
+    // callback into the retired queue and hand back the oldest
+    // queued proxy only when the queue exceeds MAX_RETIRED, for the
+    // caller to destroy. Proxies normally leave the queue through
+    // their done event (see the dispatcher), never before it:
+    // destroying one early makes libwayland discard its done, and
+    // the count reset that done carries would be lost with it, so
+    // a fast loop can wedge on the ahead bound even though the
+    // compositor presented everything. Splitting the transition
+    // from the destroy keeps the ownership cycle testable without
+    // a display, like the CPU pool rollback.
+    fn complete_presented(&self) -> Option<Ptr> {
+        let s = &self.state;
+        if s.presented.get() && !s.callback.get().is_null() && s.since_done.get() <= MAX_AHEAD {
+            s.presented.set(false);
+            let stamp = s.callback_stamp.get().unwrap_or(s.callback_base.get());
+            s.callback_stamp.set(None);
+            let retired = s.callback.replace(null_mut());
+            let mut queue = s.retired_callbacks.borrow_mut();
+            queue.push((retired, stamp));
+            if queue.len() > MAX_RETIRED {
+                Some(queue.remove(0).0)
+            } else {
+                Some(null_mut())
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn note_presented(&self) {
+        let s = &self.state;
+        s.presented.set(true);
+        if !s.callback.get().is_null() || !s.retired_callbacks.borrow().is_empty() {
+            let total = s.presents.get().saturating_add(1);
+            s.presents.set(total);
+            s.since_done.set(s.since_done.get().saturating_add(1));
+            if !s.callback.get().is_null() && s.callback_stamp.get().is_none() {
+                s.callback_stamp.set(Some(total));
+            }
+        }
+    }
+
+    // Grace remainder left for a withheld request, or None when
+    // no completion is being withheld. Zero means expired.
+    fn withheld_left(&self) -> Option<Duration> {
+        self.state
+            .withheld_since
+            .borrow()
+            .map(|since| WITHHOLD_GRACE.saturating_sub(since.elapsed()))
+    }
+
+    // Fail one withheld allowance open: forget the lost dones,
+    // restart the ahead count, and hand back the retired proxies
+    // drained from the queue for the caller to destroy. The next
+    // withhold re-arms the grace from its own first pending.
+    fn synthesize_done(&self) -> Vec<Ptr> {
+        let s = &self.state;
+        s.withheld_since.borrow_mut().take();
+        s.since_done.set(0);
+        s.retired_callbacks
+            .borrow_mut()
+            .drain(..)
+            .map(|(proxy, _)| proxy)
+            .collect()
+    }
 
     pub fn wait(&self) -> DrawResult<Event> {
         loop {
+            // Drain whatever already arrived before consulting
+            // pending, so a presented frame completing its request
+            // at presentation pace cannot leave the default queue
+            // unread behind a fast loop: gamescope aborts a client
+            // whose socket queue backs up that far. The blocking
+            // dispatch below still parks the loop when nothing is
+            // pending, so an idle window never spins on this.
+            self.dispatch_timed(Some(Duration::ZERO), self.wake_fd())?;
             match self.pending() {
-                Event::Idle => self.dispatch()?,
+                Event::Idle => {
+                    // Withheld past the ahead bound: wait only for
+                    // the grace remainder, when pending synthesizes
+                    // the lost done allowance, instead of blocking
+                    // forever. Any other idle wait parks indefinitely
+                    // as before.
+                    if let Some(left) = self.withheld_left() {
+                        self.dispatch_timed(Some(left), self.wake_fd())?;
+                    } else {
+                        self.dispatch()?;
+                    }
+                }
                 event => {
                     #[cfg(feature = "wake")]
                     self.state.wake.acknowledge()?;
@@ -2403,10 +2636,18 @@ impl Connection {
             // Recompute the remainder from the same absolute
             // deadline after every interruption, irrelevant event
             // batch or capped native wait. Nothing here extends it.
+            // A withheld request caps the native wait at its grace
+            // remainder too, so the next consultation synthesizes
+            // the lost allowance at expiry instead of sleeping
+            // until the caller's deadline on a done never coming.
             let Some(left) = remaining(deadline, Instant::now()) else {
                 return Ok(Event::Idle);
             };
-            self.dispatch_timed(Some(capped_wait(left)), self.wake_fd())?;
+            let wait_dur = match self.withheld_left() {
+                Some(grace_left) => capped_wait(left).min(grace_left),
+                None => capped_wait(left),
+            };
+            self.dispatch_timed(Some(wait_dur), self.wake_fd())?;
         }
     }
 }
@@ -2423,6 +2664,8 @@ impl Connection {
     /// redraw behind it can proceed. Used when a present is
     /// skipped: no commit remains to complete the callback.
     fn retire_frame_callback(&self) {
+        self.state.presented.set(false);
+        self.state.callback_stamp.set(None);
         let callback = self.state.callback.replace(null_mut());
         if !callback.is_null() {
             // SAFETY: The callback proxy belongs to this
@@ -2537,6 +2780,7 @@ impl Connection {
             pool.next = 1 - index;
             drop(slot);
             self.finish_retired_if_released();
+            self.note_presented();
             Ok(())
         }
     }
@@ -3030,6 +3274,9 @@ impl Connection {
         if self.state.failed.get() {
             return Err(Error::FrameCallback);
         }
+        self.state.presented.set(false);
+        self.state.callback_base.set(self.state.presents.get());
+        self.state.callback_stamp.set(None);
         Ok(())
     }
 }
@@ -3091,6 +3338,9 @@ impl Drop for Connection {
             }
         }
         unsafe {
+            for (proxy, _) in s.retired_callbacks.borrow_mut().drain(..) {
+                wl_proxy_destroy(proxy);
+            }
             for slot in &s.outputs.borrow().slots {
                 if !slot.proxy.is_null() {
                     wl_proxy_destroy(slot.proxy);
@@ -3916,6 +4166,124 @@ mod tests {
         assert!(s.input.borrow().keyboard_focused());
         assert!(!s.input.borrow().held_keys().contains(0));
         assert!(!s.input.borrow().held_keys().contains(32));
+    }
+
+    #[test]
+    fn presented_frame_completes_the_outstanding_request() {
+        // Gamescope headless drops the first frame callback in about
+        // half of runs, which wedged wait() forever when the callback
+        // was the only completion. A present recorded after the
+        // request completes it instead, exactly once.
+        let connection = fake_connection();
+        let s = &connection.state;
+        s.set_logical([320, 240]);
+        assert_eq!(connection.pending(), Event::Idle);
+        s.presented.set(true);
+        assert_eq!(
+            connection.pending(),
+            Event::Idle,
+            "a present with no request outstanding manufactures no redraw"
+        );
+        s.callback.set(fake(s, 8));
+        s.presented.set(false);
+        assert_eq!(connection.pending(), Event::Idle);
+        s.dirty.set(true);
+        assert_eq!(connection.pending(), Event::Idle);
+        connection.note_presented();
+        assert!(matches!(connection.pending(), Event::Redraw { .. }));
+        assert!(s.callback.get().is_null(), "request consumed");
+        assert!(!s.presented.get(), "completion delivered once");
+        assert!(!s.dirty.get());
+        assert_eq!(connection.pending(), Event::Idle);
+        // Past MAX_AHEAD frames ahead of the last done, presented
+        // completion is withheld until a done resets the count.
+        s.callback.set(fake(s, 24));
+        s.presented.set(true);
+        s.since_done.set(MAX_AHEAD + 1);
+        assert_eq!(connection.pending(), Event::Idle);
+        s.since_done.set(0);
+        assert!(matches!(connection.pending(), Event::Redraw { .. }));
+        // The transition queues the callback for its done and
+        // hands back nothing until the queue passes its cap, where
+        // the oldest proxy comes back for the caller to destroy.
+        // The count a done would reset stays untouched.
+        s.retired_callbacks.borrow_mut().clear();
+        s.retired_callbacks.borrow_mut().push((fake(s, 16), 0));
+        s.callback.set(fake(s, 24));
+        s.presented.set(true);
+        s.since_done.set(2);
+        assert_eq!(connection.complete_presented(), Some(null_mut()));
+        assert_eq!(
+            s.retired_callbacks
+                .borrow()
+                .iter()
+                .map(|&(proxy, _)| proxy)
+                .collect::<Vec<_>>(),
+            [fake(s, 16), fake(s, 24)]
+        );
+        assert!(!s.presented.get());
+        assert_eq!(s.since_done.get(), 2);
+        for i in 0..MAX_RETIRED - 2 {
+            s.retired_callbacks
+                .borrow_mut()
+                .push((fake(s, 40 + i * 8), 0));
+        }
+        s.callback.set(fake(s, 104));
+        s.presented.set(true);
+        assert_eq!(connection.complete_presented(), Some(fake(s, 16)));
+        assert_eq!(s.retired_callbacks.borrow().len(), MAX_RETIRED);
+        // note_presented accounts every present against the bound,
+        // on the Vulkan and CPU routes alike, and the first present
+        // after a request stamps it: a later done for that request
+        // leaves only the presents after it still ahead.
+        s.retired_callbacks.borrow_mut().clear();
+        s.callback.set(fake(s, 112));
+        s.presented.set(false);
+        s.callback_stamp.set(None);
+        s.callback_base.set(s.presents.get());
+        s.since_done.set(0);
+        let base = s.presents.get();
+        connection.note_presented();
+        assert_eq!(s.callback_stamp.get(), Some(base + 1));
+        connection.note_presented();
+        assert_eq!(
+            s.callback_stamp.get(),
+            Some(base + 1),
+            "the first present stamps the request"
+        );
+        assert_eq!(s.since_done.get(), 2);
+        assert_eq!(after_done(s.presents.get(), base + 1), 1);
+        // Synthesis past the grace bound: the state half drains
+        // the retired queue for the caller to destroy and restarts
+        // the ahead count, so a lost burst cannot wedge wait().
+        s.retired_callbacks.borrow_mut().push((fake(s, 120), 0));
+        s.since_done.set(9);
+        *s.withheld_since.borrow_mut() = Some(
+            Instant::now()
+                .checked_sub(WITHHOLD_GRACE + Duration::from_millis(1))
+                .unwrap_or_else(Instant::now),
+        );
+        assert_eq!(connection.withheld_left(), Some(Duration::ZERO));
+        assert_eq!(connection.synthesize_done(), [fake(s, 120)]);
+        assert_eq!(s.since_done.get(), 0);
+        assert!(s.withheld_since.borrow().is_none());
+        // The same synthesis fires inside pending, the consultation
+        // poll and wait_until share with wait: an expired withhold
+        // completes the outstanding request there too, with an
+        // empty retired queue leaving nothing to destroy.
+        s.callback.set(fake(s, 128));
+        s.presented.set(true);
+        s.since_done.set(MAX_AHEAD + 1);
+        *s.withheld_since.borrow_mut() = Some(
+            Instant::now()
+                .checked_sub(WITHHOLD_GRACE + Duration::from_millis(1))
+                .unwrap_or_else(Instant::now),
+        );
+        assert!(matches!(connection.pending(), Event::Redraw { .. }));
+        assert!(s.callback.get().is_null(), "request consumed by synthesis");
+        assert!(s.withheld_since.borrow().is_none());
+        assert_eq!(s.since_done.get(), 0);
+        std::mem::forget(connection);
     }
 
     #[cfg(feature = "input")]

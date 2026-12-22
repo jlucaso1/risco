@@ -106,6 +106,7 @@ macro_rules! connection_methods {
     };
 }
 
+#[cfg(target_os = "windows")]
 macro_rules! pending_method {
     ($gate:expr) => {
         fn pending(&self) -> Event {
@@ -697,7 +698,8 @@ pub struct Frame<'a> {
     /// exposes the window to change that. Use `with_window` and
     /// `Window::set_close_on_escape` when Escape should reach the
     /// caller instead. Queued input never interrupts an outstanding
-    /// frame callback, so animation pacing stays with the compositor.
+    /// frame request that no present has completed, so animation
+    /// pacing stays with presentation instead of forcing redraws.
     #[cfg(feature = "input")]
     pub events: &'a [InputEvent],
 }
@@ -1051,8 +1053,8 @@ impl Window<'_> {
     ///   infinite wait, so events still interrupt it at once.
     ///
     /// Frame pacing still applies. While a frame request is
-    /// outstanding, input and external
-    /// redraw requests wait for it as they do in `wait`, but the
+    /// outstanding with no frame presented since it, input and
+    /// external redraw requests wait for it as they do in `wait`, but the
     /// deadline still bounds the call and expiry returns `Idle`
     /// without consuming the pending redraw. On Windows the timed
     /// wait never blocks in the compositor flush, which has no
@@ -1128,20 +1130,36 @@ impl Window<'_> {
         self.0.set_close_on_escape(enabled);
     }
 
-    /// Request one more redraw, paced by the compositor.
+    /// Request one more redraw after the frame about to be presented.
     ///
     /// Call this immediately before presenting a frame only when
-    /// another frame should follow it at the next refresh, as in
-    /// continuous animation: the callback itself delivers that
-    /// next [`Event::Redraw`], even if nothing else changed.
+    /// another frame should follow it, as in continuous animation.
+    /// The request completes when the compositor frame callback
+    /// fires or when a frame presented after the request returns,
+    /// whichever comes first, and that completion delivers the
+    /// next [`Event::Redraw`] even if nothing else changed. A
+    /// continuous loop is therefore paced by presentation
+    /// backpressure (swapchain acquisition blocks when no image is
+    /// free) rather than by one callback round trip per frame, so
+    /// more than one frame stays in flight and a callback the
+    /// compositor drops cannot wedge the window. With FIFO
+    /// presentation that backpressure paces the loop at refresh
+    /// rate; with mailbox it can run ahead of refresh and the
+    /// compositor discards the frames it does not show. On
+    /// Windows the software presentation route records no
+    /// presented frame, so there a request still completes on
+    /// its nominal deadline or compositor flush instead. At most
+    /// a few frames run ahead of the last callback; past that the
+    /// request completes on its callback alone, so the commit
+    /// backlog a lazy compositor must absorb stays bounded.
     /// Presenting never requires a request. An idle or scheduled
     /// present (after a redraw, or after `wait_until` expiry)
-    /// must not request, or the callback wakes the loop at
-    /// refresh rate and the window never rests. While a request
-    /// is outstanding, input, configuration changes and external
-    /// redraws wait for it, so their redraw coalesces with the
-    /// requested one. A second call while one is outstanding
-    /// coalesces into it and still delivers a single redraw.
+    /// must not request, or the loop never rests. While a request
+    /// is outstanding and unpresented, input, configuration
+    /// changes and external redraws wait for it, so their redraw
+    /// coalesces with the requested one. A second call while one
+    /// is outstanding coalesces into it and still delivers a
+    /// single redraw.
     pub fn request_frame(&mut self) -> DrawResult {
         self.0.request_frame()
     }
