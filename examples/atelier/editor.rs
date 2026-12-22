@@ -827,6 +827,10 @@ impl Editor {
     }
 
     pub fn undo(&mut self) {
+        // An active drag's starting document lives only in the
+        // drag snapshot. Commit the gesture first so undo reverts
+        // the gesture itself, not the preceding completed edit.
+        self.end_drag_for_structural_edit();
         let Some(previous) = self.undo.pop() else {
             return;
         };
@@ -837,6 +841,7 @@ impl Editor {
     }
 
     pub fn redo(&mut self) {
+        self.end_drag_for_structural_edit();
         let Some(next) = self.redo.pop() else {
             return;
         };
@@ -5476,5 +5481,30 @@ mod tests {
             (offset.x - 106.07).abs() < 0.5 && (offset.y - 35.36).abs() < 0.5,
             "{offset:?}"
         );
+    }
+
+    #[test]
+    fn undo_during_a_drag_reverts_the_gesture_not_the_previous_edit() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE);
+        editor.snap_enabled = false;
+        let hero_id = hero(&editor).id;
+        editor.selection = vec![hero_id];
+        editor.duplicate_selection();
+        let nodes_after_duplicate = editor.doc.nodes.len();
+        let clone_id = editor.selection[0];
+        let origin = editor.doc.get(clone_id).unwrap().xform.origin;
+        let start = screen(&editor, origin + Vec2::new(20., 20.));
+        at(&mut editor, start);
+        editor.input(button(PointerButton::LEFT, true), SIZE);
+        let moved = screen(&editor, origin + Vec2::new(120., 90.));
+        editor.input(motion(moved), SIZE);
+        assert_ne!(editor.doc.get(clone_id).unwrap().xform.origin, origin);
+        // Ctrl+Z before releasing the mouse.
+        editor.undo();
+        assert_eq!(editor.doc.nodes.len(), nodes_after_duplicate);
+        assert_eq!(editor.doc.get(clone_id).unwrap().xform.origin, origin);
+        editor.redo();
+        assert_ne!(editor.doc.get(clone_id).unwrap().xform.origin, origin);
     }
 }
