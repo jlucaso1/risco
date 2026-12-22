@@ -661,6 +661,18 @@ fn scale_descendant_anchors(
     });
 }
 
+/// Restore descendant transforms and path anchors saved at drag start.
+fn restore_subtree(nodes: &mut [Node], subtree: &[SubtreeStart]) {
+    for saved in subtree {
+        if let Some(node) = nodes.get_mut(saved.index) {
+            node.xform = saved.xform;
+            if let (Kind::Path { anchors, .. }, Some(kept)) = (&mut node.kind, &saved.anchors) {
+                anchors.clone_from(kept);
+            }
+        }
+    }
+}
+
 fn history_cap(nodes: usize) -> usize {
     if nodes > 2000 {
         8
@@ -811,20 +823,20 @@ impl Editor {
     }
 
     fn pen_summary(&self) -> (usize, [u32; 2]) {
-        match &self.pen {
-            Some(pen) => {
-                let last = pen.anchors.last().map(|anchor| anchor.pos);
-                let out = pen.anchors.last().and_then(|anchor| anchor.out_handle);
-                match (last, out) {
-                    (Some(pos), Some(handle)) => {
-                        (pen.anchors.len(), [pos.x.to_bits(), handle.x.to_bits()])
-                    }
-                    (Some(pos), None) => (pen.anchors.len(), [pos.x.to_bits(), pos.y.to_bits()]),
-                    _ => (pen.anchors.len(), [0, 0]),
-                }
-            }
-            None => (0, [0, 0]),
-        }
+        let Some(pen) = &self.pen else {
+            return (0, [0, 0]);
+        };
+        let bits = match pen.anchors.last() {
+            Some(anchor) => [
+                anchor.pos.x.to_bits(),
+                anchor
+                    .out_handle
+                    .map_or(anchor.pos.y, |handle| handle.x)
+                    .to_bits(),
+            ],
+            None => [0, 0],
+        };
+        (pen.anchors.len(), bits)
     }
 
     fn text_summary(&self) -> (i64, i64, i64) {
@@ -1344,16 +1356,7 @@ impl Editor {
                 ..
             } if revert => {
                 let (id, start, anchors) = (*id, *start, start_anchors.clone());
-                for saved in subtree {
-                    if let Some(node) = self.doc.nodes.get_mut(saved.index) {
-                        node.xform = saved.xform;
-                        if let (Kind::Path { anchors, .. }, Some(kept)) =
-                            (&mut node.kind, &saved.anchors)
-                        {
-                            anchors.clone_from(kept);
-                        }
-                    }
-                }
+                restore_subtree(&mut self.doc.nodes, subtree);
                 if let Some(node) = self.doc.get_mut(id) {
                     let mut changed = node.xform != start;
                     node.xform = start;
@@ -1376,16 +1379,7 @@ impl Editor {
                 ..
             } if revert => {
                 let (id, rotation) = (*id, *start_rotation);
-                for saved in subtree {
-                    if let Some(node) = self.doc.nodes.get_mut(saved.index) {
-                        node.xform = saved.xform;
-                        if let (Kind::Path { anchors, .. }, Some(kept)) =
-                            (&mut node.kind, &saved.anchors)
-                        {
-                            anchors.clone_from(kept);
-                        }
-                    }
-                }
+                restore_subtree(&mut self.doc.nodes, subtree);
                 if let Some(node) = self.doc.get_mut(id)
                     && node.xform.rotation != rotation
                 {
@@ -1767,16 +1761,19 @@ impl Editor {
         self.doc.remove_many(&ids);
     }
 
-    fn cycle_selection(&mut self, reverse: bool) {
+    fn selectable_ids(&self) -> Vec<NodeId> {
         let visible = self.doc.effective_visible();
-        let ids: Vec<NodeId> = self
-            .doc
+        self.doc
             .nodes
             .iter()
             .zip(&visible)
             .filter(|(node, shown)| **shown && !node.locked && !matches!(node.kind, Kind::Group))
             .map(|(node, _)| node.id)
-            .collect();
+            .collect()
+    }
+
+    fn cycle_selection(&mut self, reverse: bool) {
+        let ids = self.selectable_ids();
         if ids.is_empty() {
             self.selection.clear();
             return;
@@ -2102,27 +2099,13 @@ impl Editor {
         };
     }
 
-    fn pen_anchor_at(&self, screen: Vec2) -> Option<(NodeId, usize, Anchor, Xform)> {
+    /// Topmost pen hit in one pass. A handle anywhere wins over an
+    /// anchor anywhere, so the first anchor is only a fallback kept
+    /// while the scan continues for a handle; the first handle in
+    /// topmost order returns at once. `Some(out)` marks a handle.
+    fn pen_hit_at(&self, screen: Vec2) -> Option<(NodeId, usize, Option<bool>, Anchor, Xform)> {
         let visible = self.doc.effective_visible();
-        for (node, shown) in self.doc.nodes.iter().zip(&visible).rev() {
-            if !shown || node.locked {
-                continue;
-            }
-            let Kind::Path { anchors, .. } = &node.kind else {
-                continue;
-            };
-            for (index, anchor) in anchors.iter().enumerate() {
-                let at = self.to_screen(node.xform.to_world(anchor.pos));
-                if (screen - at).len() <= 10. {
-                    return Some((node.id, index, *anchor, node.xform));
-                }
-            }
-        }
-        None
-    }
-
-    fn pen_handle_at(&self, screen: Vec2) -> Option<(NodeId, usize, bool, Anchor, Xform)> {
-        let visible = self.doc.effective_visible();
+        let mut fallback = None;
         for (node, shown) in self.doc.nodes.iter().zip(&visible).rev() {
             if !shown || node.locked {
                 continue;
@@ -2132,15 +2115,20 @@ impl Editor {
             };
             for (index, anchor) in anchors.iter().enumerate() {
                 for (out, handle) in [(true, anchor.out_handle), (false, anchor.in_handle)] {
-                    let Some(handle) = handle else { continue };
-                    let at = self.to_screen(node.xform.to_world(handle));
-                    if (screen - at).len() <= 10. {
-                        return Some((node.id, index, out, *anchor, node.xform));
+                    if let Some(handle) = handle
+                        && (screen - self.to_screen(node.xform.to_world(handle))).len() <= 10.
+                    {
+                        return Some((node.id, index, Some(out), *anchor, node.xform));
                     }
+                }
+                if fallback.is_none()
+                    && (screen - self.to_screen(node.xform.to_world(anchor.pos))).len() <= 10.
+                {
+                    fallback = Some((node.id, index, None, *anchor, node.xform));
                 }
             }
         }
-        None
+        fallback
     }
 
     fn path_anchors(&self, id: NodeId) -> Vec<Anchor> {
@@ -2175,32 +2163,28 @@ impl Editor {
             self.drag = Drag::PenNew;
             return;
         }
-        if let Some((id, index, out, anchor, xform)) = self.pen_handle_at(self.pointer) {
+        if let Some((id, index, out, anchor, xform)) = self.pen_hit_at(self.pointer) {
             self.select_only(id);
             self.begin_drag_snapshot();
             let start_anchors = self.path_anchors(id);
-            self.drag = Drag::PenHandle {
-                id,
-                index,
-                out,
-                start_world: world,
-                start_anchor: anchor,
-                start: xform,
-                start_anchors,
-            };
-            return;
-        }
-        if let Some((id, index, anchor, xform)) = self.pen_anchor_at(self.pointer) {
-            self.select_only(id);
-            self.begin_drag_snapshot();
-            let start_anchors = self.path_anchors(id);
-            self.drag = Drag::PenAnchor {
-                id,
-                index,
-                start_world: world,
-                start_anchor: anchor,
-                start: xform,
-                start_anchors,
+            self.drag = match out {
+                Some(out) => Drag::PenHandle {
+                    id,
+                    index,
+                    out,
+                    start_world: world,
+                    start_anchor: anchor,
+                    start: xform,
+                    start_anchors,
+                },
+                None => Drag::PenAnchor {
+                    id,
+                    index,
+                    start_world: world,
+                    start_anchor: anchor,
+                    start: xform,
+                    start_anchors,
+                },
             };
             return;
         }
