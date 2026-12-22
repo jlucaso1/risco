@@ -6,10 +6,11 @@ mod sim;
 mod ui;
 
 use risco::{
-    Composition, DrawResult, Event, INPUT_QUEUE_CAPACITY, InputEvent, Window, with_window,
+    Composition, DrawResult, Event, INPUT_QUEUE_CAPACITY, InputEvent, Pacing, Window,
+    WindowOptions, with_window_options,
 };
 #[cfg(all(feature = "soft", feature = "soft-present"))]
-use risco::{Offscreen, SoftState, SurfaceMut, with_cpu_window};
+use risco::{Offscreen, SoftState, SurfaceMut, with_cpu_window_options};
 use session::{LAYERS, Painter, Session, VisualKey};
 use sim::Phase;
 use std::time::Instant;
@@ -58,8 +59,10 @@ where
     Ok(())
 }
 
-fn run() -> DrawResult<()> {
-    with_window::<LAYERS, _>(c"Sunward | Risco", [1152, 720], |window, renderer| {
+fn run(pacing: Pacing) -> DrawResult<()> {
+    let mut options = WindowOptions::new(c"Sunward | Risco", [1152, 720]);
+    options.pacing = pacing;
+    with_window_options::<LAYERS, _>(options, |window, renderer| {
         play(window, |_window, frame, _size| renderer.present(frame))
     })
 }
@@ -76,8 +79,10 @@ fn run() -> DrawResult<()> {
 /// Stats print every 300 frames so a terminal run reports fps
 /// and a frame hash.
 #[cfg(all(feature = "soft", feature = "soft-present"))]
-fn run_soft() -> DrawResult<()> {
-    with_cpu_window(c"Sunward | Risco (soft)", [1152, 720], |window| {
+fn run_soft(pacing: Pacing) -> DrawResult<()> {
+    let mut options = WindowOptions::new(c"Sunward | Risco (soft)", [1152, 720]);
+    options.pacing = pacing;
+    with_cpu_window_options(options, |window| {
         // Split soft draws over row strips on every available
         // core, capped at sixteen. Past the physical cores the
         // extra strips still measured faster on this scene
@@ -163,10 +168,39 @@ fn run_soft() -> DrawResult<()> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Options {
+    soft: bool,
+    pacing: Pacing,
+}
+
+fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
+    let usage = || "Usage: sunward [--soft] [--unlocked]".to_string();
+    let mut options = Options {
+        soft: false,
+        pacing: Pacing::Compositor,
+    };
+    for arg in args {
+        match arg.as_str() {
+            "--soft" => options.soft = true,
+            "--unlocked" => options.pacing = Pacing::Unlocked,
+            _ => return Err(usage()),
+        }
+    }
+    Ok(options)
+}
+
 fn main() -> DrawResult {
-    if std::env::args().any(|arg| arg == "--soft") {
+    let options = match parse_args(std::env::args().skip(1)) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
+    if options.soft {
         #[cfg(all(feature = "soft", feature = "soft-present"))]
-        return run_soft();
+        return run_soft(options.pacing);
         #[cfg(not(all(feature = "soft", feature = "soft-present")))]
         {
             eprintln!(
@@ -175,7 +209,7 @@ fn main() -> DrawResult {
             std::process::exit(2);
         }
     }
-    run()
+    run(options.pacing)
 }
 
 #[cfg(test)]
@@ -189,6 +223,35 @@ mod tests {
     const SIZE: [f32; 2] = [1152., 720.];
 
     include!("../shared/events.rs");
+
+    #[test]
+    fn arguments_default_to_the_gpu_compositor_paced_route() {
+        let none = parse_args([].into_iter()).unwrap();
+        assert_eq!(
+            none,
+            Options {
+                soft: false,
+                pacing: Pacing::Compositor
+            }
+        );
+        let unlocked = parse_args(["--unlocked"].into_iter().map(String::from)).unwrap();
+        assert_eq!(unlocked.pacing, Pacing::Unlocked);
+        assert!(!unlocked.soft);
+        let both = parse_args(["--soft", "--unlocked"].into_iter().map(String::from)).unwrap();
+        assert_eq!(
+            both,
+            Options {
+                soft: true,
+                pacing: Pacing::Unlocked
+            }
+        );
+        for bad in [&["--bogus"][..], &["--soft", "--bogus"][..], &["-h"][..]] {
+            assert!(
+                parse_args(bad.iter().map(|arg| arg.to_string())).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
 
     #[test]
     fn pointer_camera_and_focus_follow_the_window() {

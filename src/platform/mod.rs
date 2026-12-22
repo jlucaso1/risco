@@ -184,6 +184,37 @@ pub enum Decorations {
     ClientSide,
 }
 
+/// How a continuous animation loop is paced after
+/// [`Window::request_frame`] asks for one more redraw. The choice is
+/// fixed when the window opens, through [`WindowOptions::pacing`],
+/// because the GPU presenter reads it to pick the swapchain present
+/// mode before the first frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pacing {
+    /// The compositor paces the loop. On Wayland a frame request
+    /// completes on its frame callback or on a frame presented after
+    /// it, but only while at most a few frames run ahead of the last
+    /// callback, so the commit backlog ahead of a lazy compositor
+    /// stays bounded. This is the default and the resting behavior
+    /// every caller had before this choice existed.
+    #[default]
+    Compositor,
+    /// Presentation itself paces the loop, with no compositor frame
+    /// callback in between. On Wayland a frame request creates no
+    /// callback object at all and completes on the next presented
+    /// frame, so the loop runs at swapchain acquisition pace, which
+    /// is ahead of the refresh rate under mailbox presentation. The
+    /// GPU presenter prefers mailbox here too, and falls back to
+    /// immediate presentation, which can tear, only when mailbox is
+    /// unavailable and immediate is offered. The compositor discards
+    /// the frames it does not show, CPU and GPU cost rise with the
+    /// extra presents, and a compositor that applies commits lazily
+    /// may misbehave when presented to at an extreme rate. A
+    /// workload that stops requesting frames rests exactly as it
+    /// does under [`Pacing::Compositor`].
+    Unlocked,
+}
+
 /// Creation choices for one window. Build with
 /// [`WindowOptions::new`], assign the fields that differ, and pass
 /// the result to [`with_window_options`] or [`run_with_options`].
@@ -230,6 +261,11 @@ pub struct WindowOptions<'a> {
     /// monitor without a frame. Setting both this and
     /// `maximized` is rejected.
     pub fullscreen: bool,
+    /// How a frame request paces a continuous loop. The default,
+    /// [`Pacing::Compositor`], keeps the compositor frame callback
+    /// in the loop. [`Pacing::Unlocked`] presents ahead of refresh
+    /// at swapchain pace and costs more CPU and GPU time doing it.
+    pub pacing: Pacing,
 }
 
 impl<'a> WindowOptions<'a> {
@@ -246,6 +282,7 @@ impl<'a> WindowOptions<'a> {
             decorations: Decorations::ServerSide,
             maximized: false,
             fullscreen: false,
+            pacing: Pacing::Compositor,
         }
     }
 
@@ -650,6 +687,16 @@ fn frame_pacing(now_ms: u64, frame_deadline_ms: u64, left: Duration) -> FramePac
     let frame_left = frame_deadline_ms - now_ms;
     let bounded = u64::from(wait_timeout_ms(left)).min(frame_left);
     FramePacing::Wait(u32::try_from(bounded).unwrap_or(MAX_WAIT_MS).max(1))
+}
+
+/// Whether a Windows frame request is due for nominal completion.
+/// Compositor pacing waits for the nominal frame deadline.
+/// Unlocked pacing is due at once: the caller presents right after
+/// requesting, so the completion is consulted after that present
+/// and presentation backpressure, not the deadline, sets the rate.
+#[cfg(any(target_os = "windows", test))]
+fn frame_request_due(unlocked: bool, now_ms: u64, frame_deadline_ms: u64) -> bool {
+    unlocked || now_ms >= frame_deadline_ms
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1151,7 +1198,11 @@ impl Window<'_> {
     /// its nominal deadline or compositor flush instead. At most
     /// a few frames run ahead of the last callback; past that the
     /// request completes on its callback alone, so the commit
-    /// backlog a lazy compositor must absorb stays bounded.
+    /// backlog a lazy compositor must absorb stays bounded. A
+    /// window opened with [`Pacing::Unlocked`] instead creates no
+    /// callback and completes the request on the next presented
+    /// frame without that bound, so the loop runs ahead of refresh
+    /// at presentation pace until the caller stops requesting.
     /// Presenting never requires a request. An idle or scheduled
     /// present (after a redraw, or after `wait_until` expiry)
     /// must not request, or the loop never rests. While a request
@@ -1987,7 +2038,20 @@ pub fn with_cpu_window<T>(
     size: [u16; 2],
     body: impl FnOnce(&mut Window<'_>) -> DrawResult<T>,
 ) -> DrawResult<T> {
-    Connection::with_window_options(&WindowOptions::new(title, size), |connection| {
+    with_cpu_window_options(WindowOptions::new(title, size), body)
+}
+
+/// Open a CPU-presentation window from validated [`WindowOptions`].
+/// The loop, controls and errors match [`with_cpu_window`], and
+/// the options carry the same choices, [`Pacing::Unlocked`]
+/// included, so a soft-presented loop can run ahead of refresh at
+/// its own buffer-release pace.
+#[cfg(feature = "soft-present")]
+pub fn with_cpu_window_options<T>(
+    options: WindowOptions<'_>,
+    body: impl FnOnce(&mut Window<'_>) -> DrawResult<T>,
+) -> DrawResult<T> {
+    Connection::with_window_options(&options, |connection| {
         #[cfg(target_os = "linux")]
         if !connection.has_shm() {
             return Err(crate::Error::MissingProtocol);
@@ -2084,9 +2148,10 @@ pub fn run_with_options(
 #[cfg(test)]
 mod tests {
     use super::{
-        Control, Decorations, FramePacing, MAX_WAIT_MS, NOMINAL_FRAME_MS, WindowCapabilities,
-        WindowOptions, WindowState, capped_wait, check_bound_pair, frame_pacing, options_bounds,
-        remaining, should_present, texture_loss, wait_timeout_ms,
+        Control, Decorations, FramePacing, MAX_WAIT_MS, NOMINAL_FRAME_MS, Pacing,
+        WindowCapabilities, WindowOptions, WindowState, capped_wait, check_bound_pair,
+        frame_pacing, frame_request_due, options_bounds, remaining, should_present, texture_loss,
+        wait_timeout_ms,
     };
     use crate::Error;
     use std::time::{Duration, Instant};
@@ -2241,6 +2306,27 @@ mod tests {
             super::cpu_frame_format(0),
             crate::PixelFormat::Bgra8Premultiplied
         );
+    }
+
+    #[test]
+    fn pacing_defaults_to_compositor_and_unlocks_the_frame_deadline() {
+        // Existing callers see no change: the default options paced
+        // by the compositor validate exactly as before.
+        let options = WindowOptions::new(c"pacing", [320, 240]);
+        assert_eq!(options.pacing, Pacing::Compositor);
+        assert_eq!(Pacing::default(), Pacing::Compositor);
+        assert_eq!(options.validate(), Ok(()));
+        let mut unlocked = WindowOptions::new(c"pacing", [320, 240]);
+        unlocked.pacing = Pacing::Unlocked;
+        assert_eq!(unlocked.validate(), Ok(()));
+        // Compositor pacing on Windows waits out the nominal frame
+        // deadline. Unlocked pacing is due at once at any tick, so
+        // a poll or consult after the present that followed the
+        // request delivers the next redraw without a flush wait.
+        assert!(!frame_request_due(false, 1_000, 1_016));
+        assert!(frame_request_due(false, 1_016, 1_016));
+        assert!(frame_request_due(true, 1_000, 1_016));
+        assert!(frame_request_due(true, 0, u64::MAX));
     }
 
     #[test]

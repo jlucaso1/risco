@@ -5,8 +5,9 @@ use super::ResizeEdge;
 #[cfg(feature = "input")]
 use super::input::{InputEvent, InputTracker, PointerAxis};
 use super::{
-    Decorations, Event, NativeHandle, WindowCapabilities, WindowOptions, WindowState, capped_wait,
-    check_bound, check_bound_pair, check_title, options_bounds, pixel_dimension, remaining,
+    Decorations, Event, NativeHandle, Pacing, WindowCapabilities, WindowOptions, WindowState,
+    capped_wait, check_bound, check_bound_pair, check_title, options_bounds, pixel_dimension,
+    remaining,
 };
 use crate::{DrawResult, Error};
 #[cfg(feature = "wake")]
@@ -615,6 +616,8 @@ struct State {
     xdg: Cell<Ptr>,
     top: Cell<Ptr>,
     callback: Cell<Ptr>,
+    pacing: Cell<Pacing>,
+    frame_requested: Cell<bool>,
     presented: Cell<bool>,
     callback_stamp: Cell<Option<u64>>,
     callback_base: Cell<u64>,
@@ -1920,6 +1923,7 @@ impl Connection {
             // The dispatcher stores this address. Keep the owner here until all
             // proxies have been destroyed and expose only a scoped borrow.
             let s = &this.state;
+            s.pacing.set(options.pacing);
             s.set_logical([w.into(), h.into()]);
             let (min_size, max_size) = options_bounds(options);
             s.min_size.set(min_size);
@@ -2460,7 +2464,10 @@ impl Connection {
     // WITHHOLD_GRACE pending synthesizes the lost allowance, so
     // poll and wait_until recover the same way wait does. Queued
     // input sets dirty like a configure, so it waits for that
-    // completion instead of forcing a redraw on its own.
+    // completion instead of forcing a redraw on its own. Unlocked
+    // pacing replaces the callback with the frame_requested flag
+    // and drops the ahead bound, so the same gate completes on the
+    // presented frame alone.
     fn pending(&self) -> Event {
         let s = &self.state;
         if s.close.get() {
@@ -2501,7 +2508,10 @@ impl Connection {
                 // live done still resets by its own stamp.
                 unsafe { wl_proxy_destroy(superseded) };
             }
-        } else if !s.callback.get().is_null() || !(s.space.get() || s.dirty.get()) {
+        } else if !s.callback.get().is_null()
+            || (s.pacing.get() == Pacing::Unlocked && s.frame_requested.get())
+            || !(s.space.get() || s.dirty.get())
+        {
             // Record when the ahead bound starts withholding this
             // request, so wait can fail open past WITHHOLD_GRACE
             // instead of blocking on a done that never comes.
@@ -2548,6 +2558,19 @@ impl Connection {
     // a display, like the CPU pool rollback.
     fn complete_presented(&self) -> Option<Ptr> {
         let s = &self.state;
+        // Unlocked pacing never creates a callback, so the request
+        // is the flag alone: a frame presented since it completes
+        // it at once, with no ahead bound and no proxy to retire.
+        // Presentation backpressure in that present already bounded
+        // the backlog the caller asked to run ahead with.
+        if s.pacing.get() == Pacing::Unlocked {
+            if s.frame_requested.get() && s.presented.get() {
+                s.frame_requested.set(false);
+                s.presented.set(false);
+                return Some(null_mut());
+            }
+            return None;
+        }
         if s.presented.get() && !s.callback.get().is_null() && s.since_done.get() <= MAX_AHEAD {
             s.presented.set(false);
             let stamp = s.callback_stamp.get().unwrap_or(s.callback_base.get());
@@ -2683,6 +2706,7 @@ impl Connection {
     /// skipped: no commit remains to complete the callback.
     fn retire_frame_callback(&self) {
         self.state.presented.set(false);
+        self.state.frame_requested.set(false);
         self.state.callback_stamp.set(None);
         let callback = self.state.callback.replace(null_mut());
         if !callback.is_null() {
@@ -2851,6 +2875,12 @@ impl Connection {
     /// before it can commit anything.
     pub(crate) fn cpu_abandon(&self) {
         self.state.cpu_frame_active.set(false);
+        // An abandoned frame presents nothing, so an unlocked
+        // request it carried can never complete on a present.
+        // Consume the request and redraw instead, like a skip.
+        if self.state.frame_requested.replace(false) {
+            self.state.dirty.set(true);
+        }
         if cpu_abandon_rolls_back(
             self.state.cpu_pool_switched.get(),
             self.cpu_retired.borrow().is_some(),
@@ -3272,7 +3302,23 @@ impl Connection {
         Ok(self.pending())
     }
 
+    pub(super) fn pacing(&self) -> Pacing {
+        self.state.pacing.get()
+    }
+
     pub fn request_frame(&self) -> DrawResult {
+        // Unlocked pacing creates no callback object: the request
+        // is a flag a presented frame completes in pending, so a
+        // fast loop sends no callback traffic to the compositor.
+        // A second call while one is outstanding coalesces, exactly
+        // like the callback path below.
+        if self.state.pacing.get() == Pacing::Unlocked {
+            if !self.state.frame_requested.get() {
+                self.state.frame_requested.set(true);
+                self.state.presented.set(false);
+            }
+            return Ok(());
+        }
         if !self.state.callback.get().is_null() {
             return Ok(());
         }
@@ -4301,6 +4347,68 @@ mod tests {
         assert!(s.callback.get().is_null(), "request consumed by synthesis");
         assert!(s.withheld_since.borrow().is_none());
         assert_eq!(s.since_done.get(), 0);
+        std::mem::forget(connection);
+    }
+
+    #[test]
+    fn unlocked_request_needs_no_callback_done() {
+        // Unlocked pacing creates no callback object and has no
+        // ahead bound: the presented frame alone completes the
+        // request, so a loop presenting at full rate never waits
+        // for a done the compositor only sends at refresh.
+        let connection = fake_connection();
+        let s = &connection.state;
+        s.set_logical([320, 240]);
+        assert_eq!(s.pacing.get(), Pacing::Compositor);
+        s.pacing.set(Pacing::Unlocked);
+        connection.request_frame().unwrap();
+        assert!(s.callback.get().is_null(), "no callback object created");
+        assert!(s.frame_requested.get());
+        assert_eq!(connection.pending(), Event::Idle, "no present yet");
+        s.dirty.set(true);
+        assert_eq!(
+            connection.pending(),
+            Event::Idle,
+            "a queued redraw waits for the present like a callback"
+        );
+        // A second request coalesces into the outstanding one.
+        connection.request_frame().unwrap();
+        assert!(s.frame_requested.get());
+        // Far past the compositor ahead bound, with no done ever
+        // arriving, the present still completes the request once.
+        s.since_done.set(MAX_AHEAD + 50);
+        connection.note_presented();
+        assert!(matches!(connection.pending(), Event::Redraw { .. }));
+        assert!(!s.frame_requested.get());
+        assert_eq!(
+            connection.pending(),
+            Event::Idle,
+            "completion delivered once, nothing manufactured"
+        );
+        connection.note_presented();
+        assert_eq!(
+            connection.pending(),
+            Event::Idle,
+            "a present with no request outstanding manufactures no redraw"
+        );
+        #[cfg(feature = "soft-present")]
+        {
+            // An abandoned frame presents nothing for the request
+            // to complete on, so abandoning consumes it and the
+            // queued redraw proceeds at the same size.
+            connection.request_frame().unwrap();
+            connection.cpu_abandon();
+            assert!(!s.frame_requested.get());
+            assert!(matches!(connection.pending(), Event::Redraw { .. }));
+        }
+        // The same state under compositor pacing still withholds:
+        // past the ahead bound only a done releases the wait.
+        s.pacing.set(Pacing::Compositor);
+        s.callback.set(fake(s, 8));
+        s.presented.set(true);
+        s.since_done.set(MAX_AHEAD + 1);
+        assert_eq!(connection.pending(), Event::Idle);
+        // The null display was never connected, so Drop must not run.
         std::mem::forget(connection);
     }
 
