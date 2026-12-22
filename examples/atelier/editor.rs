@@ -1,4 +1,4 @@
-use crate::layout;
+use crate::layout::{self, InspectorButton, SliderKind, TopButton};
 use crate::model::*;
 use risco::{BitmapFont, Color, InputEvent, Key, PointerAxis, PointerButton};
 
@@ -12,6 +12,89 @@ pub const PALETTE: [Color; 6] = [
 ];
 
 const INK: Color = [24, 24, 28, 255];
+
+pub const SWATCHES: [Color; 12] = [
+    [255, 255, 255, 255],
+    [220, 220, 225, 255],
+    [160, 160, 165, 255],
+    [40, 40, 45, 255],
+    [255, 90, 80, 255],
+    [255, 170, 60, 255],
+    [87, 248, 206, 255],
+    [80, 200, 120, 255],
+    [37, 168, 229, 255],
+    [80, 120, 255, 255],
+    [163, 126, 248, 255],
+    [255, 110, 180, 255],
+];
+
+pub const INSPECTOR_BUTTONS: [InspectorButton; 19] = [
+    InspectorButton::BringForward,
+    InspectorButton::SendBackward,
+    InspectorButton::Duplicate,
+    InspectorButton::Group,
+    InspectorButton::Ungroup,
+    InspectorButton::Delete,
+    InspectorButton::Align(AlignMode::Left),
+    InspectorButton::Align(AlignMode::CenterX),
+    InspectorButton::Align(AlignMode::Right),
+    InspectorButton::Align(AlignMode::Top),
+    InspectorButton::Align(AlignMode::CenterY),
+    InspectorButton::Align(AlignMode::Bottom),
+    InspectorButton::DistributeH,
+    InspectorButton::DistributeV,
+    InspectorButton::TextLeft,
+    InspectorButton::TextCenter,
+    InspectorButton::TextRight,
+    InspectorButton::FillNone,
+    InspectorButton::StrokeNone,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldId {
+    DocName,
+    NodeName,
+    X,
+    Y,
+    W,
+    H,
+    Rotation,
+    Opacity,
+    Radius,
+    StrokeWidth,
+    FontSize,
+    TextContent,
+}
+
+impl FieldId {
+    pub const ORDER: [Self; 12] = [
+        Self::DocName,
+        Self::NodeName,
+        Self::X,
+        Self::Y,
+        Self::W,
+        Self::H,
+        Self::Rotation,
+        Self::Opacity,
+        Self::Radius,
+        Self::StrokeWidth,
+        Self::FontSize,
+        Self::TextContent,
+    ];
+
+    pub fn index(self) -> usize {
+        Self::ORDER
+            .iter()
+            .position(|candidate| *candidate == self)
+            .unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Canvas,
+    Field(FieldId),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -199,6 +282,11 @@ struct Presented {
     pen: (usize, [u32; 2]),
     text: (i64, i64, i64),
     guides: usize,
+    focus: i64,
+    edit_buffer: String,
+    field_error: bool,
+    layer_scroll: usize,
+    slider: bool,
 }
 
 pub struct Editor {
@@ -216,6 +304,13 @@ pub struct Editor {
     pub snap_enabled: bool,
     pub snap_guides: Vec<(bool, f32)>,
     pub font: BitmapFont<'static>,
+    pub focus: Focus,
+    pub edit_buffer: String,
+    pub field_error: bool,
+    pub layer_scroll: usize,
+    last_layer_selection: Vec<NodeId>,
+    pub slider: Option<SliderKind>,
+    pub route: &'static str,
     canvas_origin: Vec2,
     last_size: [f32; 2],
     shift_l: bool,
@@ -266,6 +361,13 @@ impl Editor {
             snap_enabled: true,
             snap_guides: Vec::new(),
             font,
+            focus: Focus::Canvas,
+            edit_buffer: String::with_capacity(48),
+            field_error: false,
+            layer_scroll: 0,
+            last_layer_selection: Vec::new(),
+            slider: None,
+            route: "Vulkan",
             canvas_origin: Vec2::new(0., 0.),
             last_size: [0., 0.],
             shift_l: false,
@@ -415,6 +517,11 @@ impl Editor {
             || presented.pen != self.pen_summary()
             || presented.text != self.text_summary()
             || presented.guides != self.snap_guides.len()
+            || presented.focus != self.focus_index()
+            || presented.edit_buffer != self.edit_buffer
+            || presented.field_error != self.field_error
+            || presented.layer_scroll != self.layer_scroll
+            || presented.slider != self.slider.is_some()
     }
 
     pub fn mark_presented(&mut self, size: [f32; 2]) {
@@ -432,6 +539,11 @@ impl Editor {
             pen: self.pen_summary(),
             text: self.text_summary(),
             guides: self.snap_guides.len(),
+            focus: self.focus_index(),
+            edit_buffer: self.edit_buffer.clone(),
+            field_error: self.field_error,
+            layer_scroll: self.layer_scroll,
+            slider: self.slider.is_some(),
         });
     }
 
@@ -1724,6 +1836,503 @@ impl Editor {
         self.tool = tool;
     }
 
+    fn focus_index(&self) -> i64 {
+        match self.focus {
+            Focus::Canvas => -1,
+            Focus::Field(field) => field.index() as i64,
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub(crate) fn field_applicable(&self, field: FieldId) -> bool {
+        match field {
+            FieldId::DocName => true,
+            FieldId::FontSize | FieldId::TextContent => self
+                .single()
+                .is_some_and(|node| matches!(node.kind, Kind::Text { .. })),
+            _ => self.single().is_some(),
+        }
+    }
+
+    pub(crate) fn write_field_text(&self, field: FieldId, out: &mut String) {
+        out.clear();
+        match field {
+            FieldId::DocName => out.push_str(&self.doc.name),
+            FieldId::NodeName => {
+                if let Some(node) = self.single() {
+                    out.push_str(&node.name);
+                }
+            }
+            FieldId::TextContent => {
+                if let Some(Kind::Text { content, .. }) = self.single().map(|node| &node.kind) {
+                    out.push_str(content);
+                }
+            }
+            FieldId::FontSize => {
+                if let Some(Kind::Text { size, .. }) = self.single().map(|node| &node.kind) {
+                    write_num(out, *size);
+                }
+            }
+            _ => {
+                let Some(node) = self.single() else {
+                    return;
+                };
+                let value = match field {
+                    FieldId::X => node.xform.origin.x,
+                    FieldId::Y => node.xform.origin.y,
+                    FieldId::W => node.xform.size.x,
+                    FieldId::H => node.xform.size.y,
+                    FieldId::Rotation => node.xform.rotation.to_degrees(),
+                    FieldId::Opacity => f32::from(node.opacity) * 100. / 255.,
+                    FieldId::Radius => node.corner_radius,
+                    FieldId::StrokeWidth => node.stroke.map_or(0., |stroke| stroke.width),
+                    _ => 0.,
+                };
+                write_num(out, value);
+            }
+        }
+    }
+
+    pub(crate) fn current_field_text(&self, field: FieldId) -> String {
+        let mut out = String::new();
+        self.write_field_text(field, &mut out);
+        out
+    }
+
+    fn current_numeric(&self, field: FieldId) -> Option<f32> {
+        let text = self.current_field_text(field);
+        text.trim().parse().ok()
+    }
+
+    fn start_field(&mut self, field: FieldId) {
+        if !self.field_applicable(field) {
+            return;
+        }
+        if self.text_edit.is_some() {
+            self.commit_text_edit();
+        }
+        self.edit_buffer = self.current_field_text(field);
+        self.focus = Focus::Field(field);
+        self.field_error = false;
+    }
+
+    fn commit_field(&mut self) -> bool {
+        let Focus::Field(field) = self.focus else {
+            return true;
+        };
+        let text = self.edit_buffer.trim().to_string();
+        match field {
+            FieldId::DocName => {
+                if text.is_empty() {
+                    self.field_error = true;
+                    return false;
+                }
+                if text != self.doc.name {
+                    self.push_undo_before();
+                    self.doc.name = text;
+                    self.doc.touch();
+                }
+            }
+            FieldId::NodeName => {
+                let Some(id) = self.single().map(|node| node.id) else {
+                    self.focus = Focus::Canvas;
+                    return true;
+                };
+                let value = if text.is_empty() {
+                    self.doc
+                        .get(id)
+                        .map(|node| node.kind.label().to_string())
+                        .unwrap_or_default()
+                } else {
+                    text
+                };
+                if self.doc.get(id).is_some_and(|node| node.name != value) {
+                    self.push_undo_before();
+                    if let Some(node) = self.doc.get_mut(id) {
+                        node.name = value;
+                    }
+                    self.doc.touch();
+                }
+            }
+            FieldId::TextContent => {
+                let Some(id) = self.single().map(|node| node.id) else {
+                    self.focus = Focus::Canvas;
+                    return true;
+                };
+                let changed = match self.doc.get(id).map(|node| &node.kind) {
+                    Some(Kind::Text { content, .. }) => *content != text,
+                    _ => false,
+                };
+                if changed {
+                    self.push_undo_before();
+                    if let Some(node) = self.doc.get_mut(id)
+                        && let Kind::Text { content, .. } = &mut node.kind
+                    {
+                        *content = text;
+                    }
+                    self.doc.touch();
+                    self.update_text_size(id);
+                }
+            }
+            _ => {
+                let Ok(value) = text.parse::<f32>() else {
+                    self.field_error = true;
+                    return false;
+                };
+                if !value.is_finite() {
+                    self.field_error = true;
+                    return false;
+                }
+                let Some(id) = self.single().map(|node| node.id) else {
+                    self.focus = Focus::Canvas;
+                    return true;
+                };
+                if self
+                    .current_numeric(field)
+                    .is_some_and(|current| (current - value).abs() < 0.001)
+                {
+                    self.focus = Focus::Canvas;
+                    self.field_error = false;
+                    self.edit_buffer.clear();
+                    return true;
+                }
+                self.push_undo_before();
+                let mut resize_text = false;
+                if let Some(node) = self.doc.get_mut(id) {
+                    match field {
+                        FieldId::X => node.xform.origin.x = value,
+                        FieldId::Y => node.xform.origin.y = value,
+                        FieldId::W => node.xform.size.x = value.max(MIN_SIZE),
+                        FieldId::H => node.xform.size.y = value.max(MIN_SIZE),
+                        FieldId::Rotation => node.xform.rotation = value.to_radians(),
+                        FieldId::Opacity => {
+                            node.opacity = (value.clamp(0., 100.) / 100. * 255.).round() as u8
+                        }
+                        FieldId::Radius => {
+                            let max_radius =
+                                (node.xform.size.x.min(node.xform.size.y) * 0.5).max(0.);
+                            node.corner_radius = value.clamp(0., max_radius);
+                        }
+                        FieldId::StrokeWidth => {
+                            let color = node.stroke.map_or(INK, |stroke| stroke.color);
+                            node.stroke = Some(Stroke {
+                                color,
+                                width: value.max(0.5),
+                            });
+                        }
+                        FieldId::FontSize => {
+                            if let Kind::Text { size, .. } = &mut node.kind {
+                                *size = value.clamp(0.5, 32.);
+                                resize_text = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                self.doc.touch();
+                if resize_text {
+                    self.update_text_size(id);
+                }
+            }
+        }
+        self.focus = Focus::Canvas;
+        self.field_error = false;
+        self.edit_buffer.clear();
+        true
+    }
+
+    fn field_key(&mut self, key: Key) {
+        match key {
+            Key::ENTER => {
+                self.commit_field();
+            }
+            Key::ESCAPE => {
+                self.focus = Focus::Canvas;
+                self.field_error = false;
+                self.edit_buffer.clear();
+            }
+            Key::TAB => {
+                let Focus::Field(current) = self.focus else {
+                    return;
+                };
+                let next = FieldId::ORDER[(current.index() + 1) % FieldId::ORDER.len()];
+                if self.commit_field() {
+                    self.start_field(next);
+                }
+            }
+            Key::BACKSPACE => {
+                self.edit_buffer.pop();
+                self.field_error = false;
+            }
+            Key::DELETE => {
+                self.edit_buffer.clear();
+                self.field_error = false;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn ensure_layer_visible(&mut self, layout_now: layout::Layout) {
+        if self.selection == self.last_layer_selection {
+            return;
+        }
+        self.last_layer_selection = self.selection.clone();
+        let visible = layout_now.layer_visible_rows();
+        if visible == 0 {
+            return;
+        }
+        let total = self.doc.nodes.len();
+        if let Some(row) = self
+            .doc
+            .nodes
+            .iter()
+            .rev()
+            .position(|node| self.selection.contains(&node.id))
+        {
+            if row < self.layer_scroll {
+                self.layer_scroll = row;
+            } else if row >= self.layer_scroll + visible {
+                self.layer_scroll = row + 1 - visible;
+            }
+        }
+        self.layer_scroll = self.layer_scroll.min(total.saturating_sub(visible));
+    }
+
+    fn apply_slider(&mut self, kind: SliderKind, layout_now: layout::Layout) {
+        let Some(track) = layout_now.inspector_slider_rect(kind) else {
+            return;
+        };
+        if track.size.width <= 0. {
+            return;
+        }
+        let frac = ((self.pointer.x - track.origin.x) / track.size.width).clamp(0., 1.);
+        let Some(id) = self.single().map(|node| node.id) else {
+            return;
+        };
+        if let Some(node) = self.doc.get_mut(id) {
+            match kind {
+                SliderKind::Opacity => node.opacity = (frac * 255.).round() as u8,
+                SliderKind::Radius => {
+                    let max_radius = (node.xform.size.x.min(node.xform.size.y) * 0.5).max(0.);
+                    node.corner_radius = frac * max_radius;
+                }
+            }
+        }
+        self.doc.touch();
+    }
+
+    fn top_button_action(&mut self, button: TopButton, size: [f32; 2]) {
+        match button {
+            TopButton::Undo => self.undo(),
+            TopButton::Redo => self.redo(),
+            TopButton::Snap => self.snap_enabled = !self.snap_enabled,
+            TopButton::ZoomIn | TopButton::ZoomOut | TopButton::ZoomPct => {
+                let canvas = layout::compute(size).canvas_size();
+                let origin = self.canvas_origin;
+                let center = origin + canvas * 0.5;
+                let factor = match button {
+                    TopButton::ZoomIn => 1.25,
+                    TopButton::ZoomOut => 0.8,
+                    _ => 1. / self.camera.zoom,
+                };
+                self.camera.zoom_at(center, origin, canvas, factor);
+            }
+            TopButton::Fit => self.fit_all(size),
+        }
+    }
+
+    fn handle_topbar_press(&mut self, layout_now: layout::Layout, size: [f32; 2]) -> bool {
+        if layout_now.topbar.size.height <= 0. {
+            return false;
+        }
+        if layout::rect_contains(layout_now.doc_name_rect(), self.pointer) {
+            self.start_field(FieldId::DocName);
+            return true;
+        }
+        for button in [
+            TopButton::Undo,
+            TopButton::Redo,
+            TopButton::Snap,
+            TopButton::ZoomOut,
+            TopButton::ZoomPct,
+            TopButton::ZoomIn,
+            TopButton::Fit,
+        ] {
+            if layout::rect_contains(layout_now.top_button_rect(button), self.pointer) {
+                self.top_button_action(button, size);
+                return true;
+            }
+        }
+        layout::rect_contains(layout_now.topbar, self.pointer)
+    }
+
+    fn handle_layers_press(&mut self, layout_now: layout::Layout) -> bool {
+        let Some(rows) = layout_now.layers_rows_rect() else {
+            return false;
+        };
+        if !layout::rect_contains(rows, self.pointer) {
+            return layout_now.in_layers(self.pointer);
+        }
+        let visible_index = ((self.pointer.y - rows.origin.y) / layout::ROW_H)
+            .floor()
+            .max(0.) as usize;
+        let row = self.layer_scroll + visible_index;
+        let total = self.doc.nodes.len();
+        if row >= total {
+            return true;
+        }
+        let doc_index = total - 1 - row;
+        let id = self.doc.nodes[doc_index].id;
+        if let Some(eye) = layout_now.layer_eye_rect(visible_index)
+            && layout::rect_contains(eye, self.pointer)
+        {
+            self.push_undo_before();
+            if let Some(node) = self.doc.get_mut(id) {
+                node.visible = !node.visible;
+            }
+            self.doc.touch();
+            return true;
+        }
+        if self.shift_held() {
+            self.toggle_select(id);
+        } else {
+            self.select_only(id);
+        }
+        true
+    }
+
+    fn inspector_button_action(&mut self, button: InspectorButton) {
+        match button {
+            InspectorButton::BringForward | InspectorButton::SendBackward => {
+                if self.selection.is_empty() {
+                    return;
+                }
+                self.push_undo_before();
+                let forward = button == InspectorButton::BringForward;
+                for id in self.selection.clone() {
+                    self.doc.step_layer(id, forward);
+                }
+            }
+            InspectorButton::Duplicate => self.duplicate_selection(),
+            InspectorButton::Group => self.group_selection(),
+            InspectorButton::Ungroup => self.ungroup_selection(),
+            InspectorButton::Delete => self.delete_selection(),
+            InspectorButton::Align(mode) => self.align(mode),
+            InspectorButton::DistributeH => self.distribute(true),
+            InspectorButton::DistributeV => self.distribute(false),
+            InspectorButton::TextLeft
+            | InspectorButton::TextCenter
+            | InspectorButton::TextRight => {
+                let Some(id) = self.single().map(|node| node.id) else {
+                    return;
+                };
+                let align = match button {
+                    InspectorButton::TextLeft => Align::Left,
+                    InspectorButton::TextCenter => Align::Center,
+                    _ => Align::Right,
+                };
+                self.push_undo_before();
+                if let Some(node) = self.doc.get_mut(id)
+                    && let Kind::Text { align: slot, .. } = &mut node.kind
+                {
+                    *slot = align;
+                }
+                self.doc.touch();
+            }
+            InspectorButton::FillNone => {
+                let Some(id) = self.single().map(|node| node.id) else {
+                    return;
+                };
+                self.push_undo_before();
+                if let Some(node) = self.doc.get_mut(id) {
+                    node.fill = None;
+                }
+                self.doc.touch();
+            }
+            InspectorButton::StrokeNone => {
+                let Some(id) = self.single().map(|node| node.id) else {
+                    return;
+                };
+                self.push_undo_before();
+                if let Some(node) = self.doc.get_mut(id) {
+                    node.stroke = None;
+                }
+                self.doc.touch();
+            }
+        }
+    }
+
+    fn handle_inspector_press(&mut self, layout_now: layout::Layout) -> bool {
+        if layout_now.inspector.is_none() {
+            return false;
+        }
+        for field in FieldId::ORDER {
+            if layout_now
+                .inspector_field_rect(field)
+                .is_some_and(|rect| layout::rect_contains(rect, self.pointer))
+            {
+                self.start_field(field);
+                return true;
+            }
+        }
+        for kind in [SliderKind::Opacity, SliderKind::Radius] {
+            if layout_now
+                .inspector_slider_rect(kind)
+                .is_some_and(|rect| layout::rect_contains(rect, self.pointer))
+            {
+                if self.single().is_some() {
+                    self.push_undo_before();
+                    self.slider = Some(kind);
+                    self.apply_slider(kind, layout_now);
+                }
+                return true;
+            }
+        }
+        if self.single().is_some() {
+            for fill in [true, false] {
+                for (index, color) in SWATCHES.iter().enumerate() {
+                    if layout_now
+                        .swatch_rect(fill, index)
+                        .is_some_and(|rect| layout::rect_contains(rect, self.pointer))
+                    {
+                        let id = self.single().map(|node| node.id).expect("checked above");
+                        self.push_undo_before();
+                        if let Some(node) = self.doc.get_mut(id) {
+                            if fill {
+                                node.fill = Some(*color);
+                            } else {
+                                let width = node.stroke.map_or(2., |stroke| stroke.width);
+                                node.stroke = Some(Stroke {
+                                    color: *color,
+                                    width,
+                                });
+                            }
+                        }
+                        self.doc.touch();
+                        return true;
+                    }
+                }
+            }
+        }
+        for button in INSPECTOR_BUTTONS {
+            if layout_now
+                .inspector_button_rect(button)
+                .is_some_and(|rect| layout::rect_contains(rect, self.pointer))
+            {
+                self.inspector_button_action(button);
+                return true;
+            }
+        }
+        layout_now.in_inspector(self.pointer)
+    }
+
     pub fn input(&mut self, event: InputEvent, size: [f32; 2]) {
         self.sync_layout(size);
         let layout_now = layout::compute(size);
@@ -1732,6 +2341,10 @@ impl Editor {
                 self.pointer = Vec2::new(position[0], position[1]);
                 let world = self.pointer_world();
                 let shift = self.shift_held();
+                if let Some(kind) = self.slider {
+                    self.apply_slider(kind, layout_now);
+                    return;
+                }
                 if matches!(self.drag, Drag::Move { .. }) {
                     self.move_motion(world, size);
                     return;
@@ -1869,6 +2482,33 @@ impl Editor {
                 button,
                 pressed: true,
             } => {
+                if button == PointerButton::LEFT {
+                    if let Focus::Field(active) = self.focus {
+                        let doc_rect = layout_now.doc_name_rect();
+                        let inside = if active == FieldId::DocName {
+                            layout::rect_contains(doc_rect, self.pointer)
+                        } else {
+                            layout_now
+                                .inspector_field_rect(active)
+                                .is_some_and(|rect| layout::rect_contains(rect, self.pointer))
+                        };
+                        if inside {
+                            return;
+                        }
+                        if !self.commit_field() {
+                            return;
+                        }
+                    }
+                    if self.handle_topbar_press(layout_now, size) {
+                        return;
+                    }
+                    if self.handle_layers_press(layout_now) {
+                        return;
+                    }
+                    if self.handle_inspector_press(layout_now) {
+                        return;
+                    }
+                }
                 if button == PointerButton::LEFT
                     && let Some(tool) = layout_now.tool_at(self.pointer)
                 {
@@ -2003,24 +2643,36 @@ impl Editor {
             InputEvent::PointerButton {
                 button: PointerButton::LEFT,
                 pressed: false,
-            } => match std::mem::replace(&mut self.drag, Drag::None) {
-                Drag::Create {
-                    tool,
-                    start_world,
-                    cur_world,
-                    square,
-                } => self.finish_create(tool, start_world, cur_world, square),
-                Drag::Marquee {
-                    start_world,
-                    cur_world,
-                    additive,
-                } => self.finish_marquee(start_world, cur_world, additive),
-                Drag::PenNew => {}
-                _ => self.commit_drag_snapshot(),
-            },
+            } => {
+                self.slider = None;
+                match std::mem::replace(&mut self.drag, Drag::None) {
+                    Drag::Create {
+                        tool,
+                        start_world,
+                        cur_world,
+                        square,
+                    } => self.finish_create(tool, start_world, cur_world, square),
+                    Drag::Marquee {
+                        start_world,
+                        cur_world,
+                        additive,
+                    } => self.finish_marquee(start_world, cur_world, additive),
+                    Drag::PenNew => {}
+                    _ => self.commit_drag_snapshot(),
+                }
+            }
             InputEvent::PointerButton { .. } => {}
             InputEvent::PointerAxis { axis, value } => {
-                if !value.is_finite() || value == 0. || layout_now.in_toolbar(self.pointer) {
+                if !value.is_finite() || value == 0. {
+                    return;
+                }
+                if layout_now.in_layers(self.pointer) {
+                    let step = if value > 0. { 3 } else { -3 };
+                    let next = self.layer_scroll as i64 + step;
+                    self.layer_scroll = next.max(0) as usize;
+                    return;
+                }
+                if layout_now.in_chrome(self.pointer) {
                     return;
                 }
                 let canvas = layout_now.canvas_size();
@@ -2047,6 +2699,12 @@ impl Editor {
             }
             InputEvent::KeyboardLeave | InputEvent::Reset => {
                 self.cancel_drag(true);
+                self.slider = None;
+                if matches!(self.focus, Focus::Field(_)) {
+                    self.focus = Focus::Canvas;
+                    self.field_error = false;
+                    self.edit_buffer.clear();
+                }
                 if self.text_edit.is_some() {
                     self.commit_text_edit();
                 }
@@ -2063,7 +2721,9 @@ impl Editor {
             InputEvent::Key { key, pressed } => {
                 self.set_modifier(key, pressed);
                 if pressed {
-                    if self.text_edit.is_some() {
+                    if matches!(self.focus, Focus::Field(_)) {
+                        self.field_key(key);
+                    } else if self.text_edit.is_some() {
                         self.text_key(key);
                     } else {
                         self.key_action(key, size);
@@ -2071,10 +2731,15 @@ impl Editor {
                 }
             }
             InputEvent::Text(ch) => {
-                // Enter arrives as both a key event and a committed
-                // scalar on some platforms. The key path owns line
-                // breaks, so committed line endings never double up.
-                if self.text_edit.is_some() && ch != '\n' && ch != '\r' {
+                if matches!(self.focus, Focus::Field(_)) {
+                    if ch != '\n' && ch != '\r' {
+                        self.edit_buffer.push(ch);
+                        self.field_error = false;
+                    }
+                } else if self.text_edit.is_some() && ch != '\n' && ch != '\r' {
+                    // Enter arrives as both a key event and a committed
+                    // scalar on some platforms. The key path owns line
+                    // breaks, so committed line endings never double up.
                     let replacement = if ch == '\t' {
                         " ".to_string()
                     } else {
@@ -2304,6 +2969,26 @@ impl Editor {
     }
 }
 
+fn write_num(out: &mut String, value: f32) {
+    use std::fmt::Write as _;
+    if !value.is_finite() {
+        out.push('0');
+        return;
+    }
+    if (value - value.round()).abs() < 0.005 && value.abs() < 1_000_000. {
+        let _ = write!(out, "{}", value.round() as i64);
+        return;
+    }
+    let mut text = format!("{value:.2}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    out.push_str(&text);
+}
+
 fn line_bounds(content: &str, at: usize) -> (usize, usize) {
     let at = at.min(content.len());
     let start = content[..at].rfind('\n').map_or(0, |index| index + 1);
@@ -2527,7 +3212,8 @@ mod tests {
         click(&mut editor, point);
         let hero_id = hero(&editor).id;
         assert_eq!(editor.selection, vec![hero_id]);
-        at(&mut editor, [80., 20.]);
+        let empty = screen(&editor, Vec2::new(100., 900.));
+        at(&mut editor, empty);
         editor.input(button(PointerButton::LEFT, true), SIZE);
         assert_eq!(editor.selection.len(), 1);
         editor.input(button(PointerButton::LEFT, false), SIZE);
@@ -2622,8 +3308,9 @@ mod tests {
         editor.input(button(PointerButton::LEFT, false), SIZE);
         assert_eq!(editor.doc.nodes.len(), 1);
         let first = &editor.doc.nodes[0];
-        // Canvas starts right of the toolbar, so screen x 100 is world 44.
-        assert_eq!(first.xform.origin, Vec2::new(44., 80.));
+        // Canvas starts right of the toolbar and below the topbar, so
+        // screen (100, 80) is world (44, 40).
+        assert_eq!(first.xform.origin, Vec2::new(44., 40.));
         assert_eq!(first.xform.size, Vec2::new(160., 110.));
         assert_eq!(editor.tool, Tool::Move);
         press(&mut editor, Key::O);
@@ -2721,7 +3408,7 @@ mod tests {
         let line = &editor.doc.nodes[0];
         assert!(matches!(line.kind, Kind::Line));
         // Screen x is offset by the toolbar width.
-        assert_eq!(line.xform.center(), Vec2::new(244., 100.));
+        assert_eq!(line.xform.center(), Vec2::new(244., 60.));
         assert_eq!(line.xform.size.x, 400.);
         assert_eq!(line.xform.rotation, 0.);
         press(&mut editor, Key::L);
@@ -2730,7 +3417,7 @@ mod tests {
         editor.input(motion([300., 300.]), SIZE);
         editor.input(button(PointerButton::LEFT, false), SIZE);
         let diagonal = &editor.doc.nodes[1];
-        assert_eq!(diagonal.xform.center(), Vec2::new(144., 200.));
+        assert_eq!(diagonal.xform.center(), Vec2::new(144., 160.));
         assert!((diagonal.xform.rotation - std::f32::consts::FRAC_PI_4).abs() < 1e-5);
         assert!((diagonal.xform.size.x - 282.84).abs() < 0.01);
     }
@@ -3049,6 +3736,139 @@ mod tests {
         assert!((origin.x - 48.).abs() < 0.01, "origin {origin:?}");
         assert!(editor.snap_guides.contains(&(true, 48.)));
         editor.input(button(PointerButton::LEFT, false), SIZE);
+    }
+
+    const SIZE2: [f32; 2] = [1440., 900.];
+
+    fn tap_rect(editor: &mut Editor, size: [f32; 2], rect: risco::Rect) {
+        let center = [
+            rect.origin.x + rect.size.width * 0.5,
+            rect.origin.y + rect.size.height * 0.5,
+        ];
+        editor.input(enter(center), size);
+        editor.input(button(PointerButton::LEFT, true), size);
+        editor.input(button(PointerButton::LEFT, false), size);
+    }
+
+    fn tap_key(editor: &mut Editor, size: [f32; 2], which: Key) {
+        editor.input(key(which, true), size);
+        editor.input(key(which, false), size);
+    }
+
+    fn named_id(editor: &Editor, name: &str) -> NodeId {
+        editor
+            .doc
+            .nodes
+            .iter()
+            .find(|node| node.name == name)
+            .unwrap()
+            .id
+    }
+
+    #[test]
+    fn inspector_x_field_commits_rejects_and_cancels() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE2);
+        let hero_id = named_id(&editor, "Hero");
+        editor.selection = vec![hero_id];
+        let layout_now = crate::layout::compute(SIZE2);
+        let field = layout_now.inspector_field_rect(FieldId::X).unwrap();
+        tap_rect(&mut editor, SIZE2, field);
+        assert_eq!(editor.focus, Focus::Field(FieldId::X));
+        assert_eq!(editor.edit_buffer, "64");
+        for ch in "abc".chars() {
+            editor.input(InputEvent::Text(ch), SIZE2);
+        }
+        tap_key(&mut editor, SIZE2, Key::ENTER);
+        assert_eq!(editor.focus, Focus::Field(FieldId::X));
+        assert!(editor.field_error);
+        for _ in 0..5 {
+            tap_key(&mut editor, SIZE2, Key::BACKSPACE);
+        }
+        for ch in "120".chars() {
+            editor.input(InputEvent::Text(ch), SIZE2);
+        }
+        tap_key(&mut editor, SIZE2, Key::ENTER);
+        assert_eq!(editor.focus, Focus::Canvas);
+        assert_eq!(editor.doc.get(hero_id).unwrap().xform.origin.x, 120.);
+        editor.undo();
+        assert_eq!(editor.doc.get(hero_id).unwrap().xform.origin.x, 64.);
+        // Escape cancels without applying.
+        editor.selection = vec![hero_id];
+        tap_rect(&mut editor, SIZE2, field);
+        editor.input(InputEvent::Text('9'), SIZE2);
+        tap_key(&mut editor, SIZE2, Key::ESCAPE);
+        assert_eq!(editor.focus, Focus::Canvas);
+        assert_eq!(editor.doc.get(hero_id).unwrap().xform.origin.x, 64.);
+    }
+
+    #[test]
+    fn layers_panel_selects_toggles_eye_and_scrolls() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE2);
+        let layout_now = crate::layout::compute(SIZE2);
+        let total = editor.doc.nodes.len();
+        let hero_id = named_id(&editor, "Hero");
+        let hero_at = editor.doc.index(hero_id).unwrap();
+        let row = total - 1 - hero_at;
+        assert!(row < layout_now.layer_visible_rows());
+        let row_rect = layout_now.layer_row_rect(row).unwrap();
+        tap_rect(&mut editor, SIZE2, row_rect);
+        assert_eq!(editor.selection, vec![hero_id]);
+        let eye = layout_now.layer_eye_rect(row).unwrap();
+        tap_rect(&mut editor, SIZE2, eye);
+        assert!(!editor.doc.get(hero_id).unwrap().visible);
+        tap_rect(&mut editor, SIZE2, eye);
+        assert!(editor.doc.get(hero_id).unwrap().visible);
+        editor.input(enter([120., 200.]), SIZE2);
+        editor.input(axis(PointerAxis::VERTICAL, 30.), SIZE2);
+        assert!(editor.layer_scroll > 0);
+    }
+
+    #[test]
+    fn opacity_slider_swatch_and_topbar_undo_work() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE2);
+        let hero_id = named_id(&editor, "Hero");
+        editor.selection = vec![hero_id];
+        let layout_now = crate::layout::compute(SIZE2);
+        let track = layout_now
+            .inspector_slider_rect(crate::layout::SliderKind::Opacity)
+            .unwrap();
+        let start = [track.origin.x + track.size.width * 0.1, track.origin.y + 3.];
+        editor.input(enter(start), SIZE2);
+        editor.input(button(PointerButton::LEFT, true), SIZE2);
+        let target = [track.origin.x + track.size.width * 0.8, track.origin.y + 3.];
+        editor.input(motion(target), SIZE2);
+        editor.input(button(PointerButton::LEFT, false), SIZE2);
+        let opacity = editor.doc.get(hero_id).unwrap().opacity;
+        assert!(opacity > 180, "opacity {opacity}");
+        let swatch = layout_now.swatch_rect(true, 4).unwrap();
+        tap_rect(&mut editor, SIZE2, swatch);
+        assert_eq!(editor.doc.get(hero_id).unwrap().fill, Some(SWATCHES[4]));
+        tap_key(&mut editor, SIZE2, Key::DELETE);
+        assert!(editor.doc.get(hero_id).is_none());
+        let undo = layout_now.top_button_rect(crate::layout::TopButton::Undo);
+        tap_rect(&mut editor, SIZE2, undo);
+        assert!(editor.doc.get(hero_id).is_some());
+    }
+
+    #[test]
+    fn align_button_aligns_the_selection() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE2);
+        let hero_id = named_id(&editor, "Hero");
+        let sun_id = named_id(&editor, "Sun");
+        editor.selection = vec![hero_id, sun_id];
+        let layout_now = crate::layout::compute(SIZE2);
+        let button = layout_now
+            .inspector_button_rect(InspectorButton::Align(AlignMode::Left))
+            .unwrap();
+        tap_rect(&mut editor, SIZE2, button);
+        assert_eq!(
+            editor.doc.get(sun_id).unwrap().xform.origin.x,
+            editor.doc.get(hero_id).unwrap().xform.origin.x
+        );
     }
 
     #[test]

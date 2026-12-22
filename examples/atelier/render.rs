@@ -45,7 +45,13 @@ fn quad(batch: &mut Batch, points: [Vec2; 4], color: Color) -> DrawResult {
     batch.canvas().quad(points.map(Point::from), color)
 }
 
-fn stroke_segment(batch: &mut Batch, a: Vec2, b: Vec2, width_px: f32, color: Color) -> DrawResult {
+pub(crate) fn stroke_segment(
+    batch: &mut Batch,
+    a: Vec2,
+    b: Vec2,
+    width_px: f32,
+    color: Color,
+) -> DrawResult {
     let delta = b - a;
     let len = delta.len();
     if len <= 0. || !len.is_finite() || width_px <= 0. {
@@ -59,7 +65,7 @@ fn stroke_segment(batch: &mut Batch, a: Vec2, b: Vec2, width_px: f32, color: Col
     )
 }
 
-fn stroke_outline(
+pub(crate) fn stroke_outline(
     batch: &mut Batch,
     points: &[Vec2],
     width_px: f32,
@@ -79,7 +85,7 @@ fn stroke_outline(
     Ok(())
 }
 
-fn fan(batch: &mut Batch, center: Vec2, points: &[Vec2], color: Color) -> DrawResult {
+pub(crate) fn fan(batch: &mut Batch, center: Vec2, points: &[Vec2], color: Color) -> DrawResult {
     for pair in points.windows(2) {
         batch
             .canvas()
@@ -125,13 +131,14 @@ fn rounded_rect_into(width: f32, height: f32, radius: f32, out: &mut Vec<Vec2>) 
 }
 
 pub struct Painter {
-    canvas: Batch,
-    textured: TexturedBatch,
-    ui: Batch,
+    pub(crate) canvas: Batch,
+    pub(crate) textured: TexturedBatch,
+    pub(crate) ui: Batch,
     pub stats: FrameStats,
-    scratch: Vec<Vec2>,
-    path_points: Vec<Vec2>,
-    text_scratch: Batch,
+    pub(crate) scratch: Vec<Vec2>,
+    pub(crate) path_points: Vec<Vec2>,
+    pub(crate) text_scratch: Batch,
+    pub(crate) text_buf: String,
     indices: Vec<usize>,
     image: Image,
 }
@@ -146,6 +153,7 @@ impl Painter {
             scratch: Vec::new(),
             path_points: Vec::new(),
             text_scratch: Batch::default(),
+            text_buf: String::with_capacity(64),
             indices: Vec::new(),
             image,
         }
@@ -166,6 +174,7 @@ impl Painter {
         let zoom = camera.zoom;
         editor.grid.ensure(&editor.doc);
         let layout_now = crate::layout::compute(size);
+        editor.ensure_layer_visible(layout_now);
         let origin = layout_now.canvas_origin();
         let raw_canvas = layout_now.canvas_size();
         let canvas_size = Vec2::new(raw_canvas.x.max(1.), raw_canvas.y.max(1.));
@@ -213,6 +222,7 @@ impl Painter {
         self.draw_snap_guides(editor, layout_now)?;
         self.draw_pen_overlay(editor)?;
         self.draw_text_overlay(editor, font)?;
+        self.draw_chrome(editor, layout_now, font)?;
         self.draw_hint(layout_now, font)?;
         self.indices = indices;
         Ok(Composition {

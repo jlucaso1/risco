@@ -4,6 +4,7 @@ mod editor;
 mod layout;
 mod model;
 mod render;
+mod ui;
 
 use editor::Editor;
 use model::{Document, Kind, Node, Sides, Vec2, Xform, demo_document};
@@ -247,7 +248,8 @@ fn run_vulkan(options: Options) -> DrawResult<()> {
 #[cfg(all(feature = "soft", feature = "soft-present"))]
 fn run_soft(options: Options) -> DrawResult<()> {
     let font = BitmapFont::new(&GLYPHS, Some('?'))?;
-    let editor = Editor::new(initial_document(options));
+    let mut editor = Editor::new(initial_document(options));
+    editor.route = "Soft";
     with_cpu_window(c"Atelier | Risco (soft)", options.size, |window| {
         #[cfg(feature = "std")]
         let threads = std::thread::available_parallelism().map_or(1, |count| count.get().min(16));
