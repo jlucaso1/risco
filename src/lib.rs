@@ -65,6 +65,12 @@ pub use text::{BitmapFont, Glyph};
 mod layout;
 #[cfg(feature = "text-layout")]
 pub use layout::{Graphemes, graphemes};
+#[cfg(feature = "font-provider")]
+mod font_provider;
+#[cfg(feature = "font-provider")]
+pub use font_provider::{
+    FontAtlas, FontMetrics, FontProvider, GlyphId, GlyphMetrics, ProviderGlyph,
+};
 mod error;
 pub use error::Error;
 mod float;

@@ -52,7 +52,7 @@ pub enum Error {
     #[cfg(feature = "text")]
     InvalidText,
     /// The scalable font, glyph set, fallback or requested raster size is invalid.
-    #[cfg(feature = "vector-font")]
+    #[cfg(any(feature = "vector-font", feature = "font-provider"))]
     InvalidFont,
     /// Window title or size is invalid, or the window size is not positive
     /// when a frame is presented. Fix the title or size and open again. A
@@ -165,7 +165,7 @@ impl core::fmt::Display for Error {
             Self::InvalidText => {
                 "invalid text or bitmap font. Definition, scale, or glyph fallback is invalid"
             }
-            #[cfg(feature = "vector-font")]
+            #[cfg(any(feature = "vector-font", feature = "font-provider"))]
             Self::InvalidFont => {
                 "invalid font. The font, glyph set, fallback, or size failed validation"
             }

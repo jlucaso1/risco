@@ -116,9 +116,12 @@ impl TexturedBatch {
         grow_if_needed(&mut self.chunks, additional)
     }
 
-    #[cfg(all(
-        any(target_os = "linux", target_os = "windows"),
-        feature = "vector-font"
+    #[cfg(any(
+        all(
+            any(target_os = "linux", target_os = "windows"),
+            feature = "vector-font"
+        ),
+        feature = "font-provider"
     ))]
     pub(crate) fn reserve_glyphs(&mut self, count: usize) -> DrawResult {
         if count == 0 {
