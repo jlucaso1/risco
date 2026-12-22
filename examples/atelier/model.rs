@@ -7,6 +7,16 @@ pub const GRID_CELL: f32 = 256.0;
 /// a successful save always reopens with the same geometry.
 pub const ORIGIN_LIMIT: f32 = 10_000_000.0;
 pub const SIZE_LIMIT: f32 = 10_000_000.0;
+pub const WHITE: Color = [255, 255, 255, 255];
+pub const INK: Color = [24, 24, 28, 255];
+pub const PALETTE: [Color; 6] = [
+    [87, 248, 206, 255],
+    [37, 168, 229, 255],
+    [255, 193, 109, 255],
+    [255, 134, 120, 255],
+    [163, 126, 248, 255],
+    [238, 245, 255, 255],
+];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vec2 {
@@ -373,6 +383,17 @@ impl Node {
         // geometry; closed-shape hit tests include that extent
         // plus the picking tolerance, like the line branch.
         let pad = hit_tol + self.stroke_half();
+        // Edge walk shared by open paths and closed rings: segment
+        // distance, the closing segment and the miter join tips.
+        let ring_hit = |points: &[Vec2], closed: bool| {
+            points
+                .windows(2)
+                .any(|pair| segment_distance(local, pair[0], pair[1]) <= pad)
+                || closed
+                    && points.len() > 2
+                    && segment_distance(local, points[points.len() - 1], points[0]) <= pad
+                || join_hit(local, points, self.stroke_half(), closed)
+        };
         match &self.kind {
             Kind::Ellipse => {
                 let rx = self.xform.size.x * 0.5 + pad;
@@ -387,24 +408,11 @@ impl Node {
             Kind::Line | Kind::Path { .. } => {
                 let points = self.outline_points(24);
                 let closed = matches!(&self.kind, Kind::Path { closed: true, .. });
-                points
-                    .windows(2)
-                    .any(|pair| segment_distance(local, pair[0], pair[1]) <= pad)
-                    || join_hit(local, &points, self.stroke_half(), closed)
-                    || closed
-                        && points.len() > 2
-                        && (segment_distance(local, points[points.len() - 1], points[0]) <= pad
-                            || point_in_polygon(local, &points))
+                ring_hit(&points, closed) || closed && point_in_polygon(local, &points)
             }
             Kind::Polygon { .. } | Kind::Star { .. } => {
                 let points = self.outline_points(0);
-                point_in_polygon(local, &points)
-                    || points
-                        .windows(2)
-                        .any(|pair| segment_distance(local, pair[0], pair[1]) <= pad)
-                    || points.len() > 2
-                        && segment_distance(local, points[points.len() - 1], points[0]) <= pad
-                    || join_hit(local, &points, self.stroke_half(), true)
+                point_in_polygon(local, &points) || ring_hit(&points, true)
             }
             Kind::Group => false,
             Kind::Text { content, size, .. } => {
@@ -456,7 +464,8 @@ impl Node {
             (_, Some(stroke)) => stroke.width.max(min_pad),
             (_, None) => 0.,
         };
-        let (lo, hi) = (lo - Vec2::new(pad, pad), hi + Vec2::new(pad, pad));
+        let pad = Vec2::new(pad, pad);
+        let (lo, hi) = (lo - pad, hi + pad);
         if let Kind::Path { anchors, .. } = &self.kind {
             let mut acc = Some((lo, hi));
             for anchor in anchors {
@@ -465,10 +474,7 @@ impl Node {
                     .flatten()
                 {
                     let world = self.xform.to_world(local);
-                    acc = union(
-                        acc,
-                        (world - Vec2::new(pad, pad), world + Vec2::new(pad, pad)),
-                    );
+                    acc = union(acc, (world - pad, world + pad));
                 }
             }
             return acc.unwrap_or((lo, hi));
@@ -547,15 +553,38 @@ impl Node {
 /// vertex of the ring, mirroring the renderer's stroke_outline
 /// offsets (miter clamped to one full stroke width). Edge-distance
 /// tests alone miss the join tip past half the stroke width.
-pub fn join_hit(p: Vec2, points: &[Vec2], half: f32, closed: bool) -> bool {
-    if points.len() < 2 || half <= 0. {
-        return false;
-    }
+/// Unit directions of the edges entering and leaving one vertex,
+/// wrapping around a closed ring. Degenerate edges yield none.
+/// The hit test and the stroke painter share this walk so their
+/// miter geometry cannot drift apart.
+pub fn edge_dirs(points: &[Vec2], index: usize, closed: bool) -> (Option<Vec2>, Option<Vec2>) {
     let dir = |from: Vec2, to: Vec2| -> Option<Vec2> {
         let delta = to - from;
         let len = delta.len();
         (len > 0. && len.is_finite()).then(|| delta * (1. / len))
     };
+    let point = points[index];
+    let prev = if index > 0 {
+        dir(points[index - 1], point)
+    } else if closed {
+        dir(points[points.len() - 1], point)
+    } else {
+        None
+    };
+    let next = if index + 1 < points.len() {
+        dir(point, points[index + 1])
+    } else if closed {
+        dir(point, points[0])
+    } else {
+        None
+    };
+    (prev, next)
+}
+
+pub fn join_hit(p: Vec2, points: &[Vec2], half: f32, closed: bool) -> bool {
+    if points.len() < 2 || half <= 0. {
+        return false;
+    }
     let in_triangle = |a: Vec2, b: Vec2, c: Vec2| {
         let cross = |u: Vec2, v: Vec2| u.x * v.y - u.y * v.x;
         let (d1, d2, d3) = (
@@ -567,21 +596,7 @@ pub fn join_hit(p: Vec2, points: &[Vec2], half: f32, closed: bool) -> bool {
     };
     for index in 0..points.len() {
         let point = points[index];
-        let prev = if index > 0 {
-            dir(points[index - 1], point)
-        } else if closed {
-            dir(points[points.len() - 1], point)
-        } else {
-            None
-        };
-        let next = if index + 1 < points.len() {
-            dir(point, points[index + 1])
-        } else if closed {
-            dir(point, points[0])
-        } else {
-            None
-        };
-        let (Some(prev), Some(next)) = (prev, next) else {
+        let (Some(prev), Some(next)) = edge_dirs(points, index, closed) else {
             continue;
         };
         let normal = |d: Vec2| Vec2::new(-d.y, d.x);
@@ -731,23 +746,23 @@ impl Document {
         }
     }
 
-    pub fn add_top(&mut self, mut node: Node) -> NodeId {
-        node.parent = None;
+    /// Insert a node at the top level or as the last child of a
+    /// container parent, keeping subtrees contiguous. A parent
+    /// that is missing or not a container rejects the node.
+    pub fn add(&mut self, parent: Option<NodeId>, mut node: Node) -> Option<NodeId> {
+        node.parent = parent;
         let id = node.id;
-        self.nodes.push(node);
-        self.touch();
-        id
-    }
-
-    pub fn add_child(&mut self, parent: NodeId, mut node: Node) -> Option<NodeId> {
-        let parent_index = self.index(parent)?;
-        if !self.nodes[parent_index].kind.is_container() {
-            return None;
+        match parent {
+            Some(parent) => {
+                let parent_index = self.index(parent)?;
+                if !self.nodes[parent_index].kind.is_container() {
+                    return None;
+                }
+                let (_, end) = self.subtree_range(parent_index);
+                self.nodes.insert(end, node);
+            }
+            None => self.nodes.push(node),
         }
-        node.parent = Some(parent);
-        let id = node.id;
-        let (_, end) = self.subtree_range(parent_index);
-        self.nodes.insert(end, node);
         self.touch();
         Some(id)
     }
@@ -1069,10 +1084,7 @@ impl Camera2 {
     }
 
     pub fn to_screen(self, world: Vec2, canvas_origin: Vec2) -> Vec2 {
-        Vec2::new(
-            (world.x - self.origin.x) * self.zoom + canvas_origin.x,
-            (world.y - self.origin.y) * self.zoom + canvas_origin.y,
-        )
+        (world - self.origin) * self.zoom + canvas_origin
     }
 
     pub fn clamp_zoom(&mut self) {
@@ -1119,17 +1131,9 @@ impl Camera2 {
     }
 }
 
-const DEMO_FILL: [Color; 6] = [
-    [87, 248, 206, 255],
-    [37, 168, 229, 255],
-    [255, 193, 109, 255],
-    [255, 134, 120, 255],
-    [163, 126, 248, 255],
-    [238, 245, 255, 255],
-];
-
-fn top(
+fn demo_node(
     doc: &mut Document,
+    parent: Option<NodeId>,
     name: &str,
     kind: Kind,
     origin: Vec2,
@@ -1139,24 +1143,7 @@ fn top(
     let id = doc.mint().expect("demo node ids fit u32");
     let mut node = Node::new(id, name, kind, Xform::new(origin, size));
     node.fill = Some(fill);
-    doc.add_top(node);
-    id
-}
-
-fn child(
-    doc: &mut Document,
-    parent: NodeId,
-    name: &str,
-    kind: Kind,
-    origin: Vec2,
-    size: Vec2,
-    fill: Color,
-) -> NodeId {
-    let id = doc.mint().expect("demo node ids fit u32");
-    let mut node = Node::new(id, name, kind, Xform::new(origin, size));
-    node.fill = Some(fill);
-    doc.add_child(parent, node)
-        .expect("demo parent is a container");
+    doc.add(parent, node).expect("demo parent is a container");
     id
 }
 
@@ -1169,16 +1156,15 @@ pub fn demo_document() -> Document {
             apply(node);
         }
     };
-    let white = [255, 255, 255, 255];
-    let ink = [24, 24, 28, 255];
 
-    let home = top(
+    let home = demo_node(
         &mut doc,
+        None,
         "Home",
         Kind::Frame,
         Vec2::new(0., 0.),
         Vec2::new(1100., 760.),
-        white,
+        WHITE,
     );
     tweak(&mut doc, home, &|node| {
         node.stroke = Some(Stroke {
@@ -1186,28 +1172,28 @@ pub fn demo_document() -> Document {
             width: 1.,
         });
     });
-    let hero = child(
+    let hero = demo_node(
         &mut doc,
-        home,
+        Some(home),
         "Hero",
         Kind::Rect,
         Vec2::new(64., 120.),
         Vec2::new(560., 300.),
-        DEMO_FILL[1],
+        PALETTE[1],
     );
     tweak(&mut doc, hero, &|node| node.corner_radius = 24.);
-    child(
+    demo_node(
         &mut doc,
-        home,
+        Some(home),
         "Sun",
         Kind::Ellipse,
         Vec2::new(690., 130.),
         Vec2::new(180., 180.),
-        DEMO_FILL[2],
+        PALETTE[2],
     );
-    child(
+    demo_node(
         &mut doc,
-        home,
+        Some(home),
         "Title",
         Kind::Text {
             content: "Atelier demo".to_string(),
@@ -1216,11 +1202,11 @@ pub fn demo_document() -> Document {
         },
         Vec2::new(64., 56.),
         Vec2::new(420., 44.),
-        ink,
+        INK,
     );
-    child(
+    demo_node(
         &mut doc,
-        home,
+        Some(home),
         "Body",
         Kind::Text {
             content: "Pan, zoom, drag shapes.\nHandles resize, top knob rotates.".to_string(),
@@ -1231,9 +1217,9 @@ pub fn demo_document() -> Document {
         Vec2::new(560., 80.),
         [70, 70, 78, 255],
     );
-    let star = child(
+    let star = demo_node(
         &mut doc,
-        home,
+        Some(home),
         "Star",
         Kind::Star {
             points: Sides::new(5),
@@ -1241,38 +1227,38 @@ pub fn demo_document() -> Document {
         },
         Vec2::new(740., 400.),
         Vec2::new(150., 150.),
-        DEMO_FILL[4],
+        PALETTE[4],
     );
     tweak(&mut doc, star, &|node| node.xform.rotation = 0.18);
-    let card = child(
+    let card = demo_node(
         &mut doc,
-        home,
+        Some(home),
         "Card",
         Kind::Rect,
         Vec2::new(64., 560.),
         Vec2::new(300., 140.),
-        DEMO_FILL[0],
+        PALETTE[0],
     );
     tweak(&mut doc, card, &|node| {
         node.corner_radius = 16.;
         node.stroke = Some(Stroke {
-            color: ink,
+            color: INK,
             width: 3.,
         });
     });
-    let rule = child(
+    let rule = demo_node(
         &mut doc,
-        home,
+        Some(home),
         "Rule",
         Kind::Line,
         Vec2::new(420., 620.),
         Vec2::new(520., 4.),
-        DEMO_FILL[3],
+        PALETTE[3],
     );
     tweak(&mut doc, rule, &|node| {
         node.fill = None;
         node.stroke = Some(Stroke {
-            color: DEMO_FILL[3],
+            color: PALETTE[3],
             width: 4.,
         });
     });
@@ -1285,9 +1271,9 @@ pub fn demo_document() -> Document {
     ]
     .map(|(x, y)| Anchor::plain(Vec2::new(x, y)))
     .into();
-    let blob = child(
+    let blob = demo_node(
         &mut doc,
-        home,
+        Some(home),
         "Blob path",
         Kind::Path {
             anchors,
@@ -1299,85 +1285,87 @@ pub fn demo_document() -> Document {
     );
     tweak(&mut doc, blob, &|node| {
         node.stroke = Some(Stroke {
-            color: ink,
+            color: INK,
             width: 3.,
         });
     });
 
-    let board = top(
+    let board = demo_node(
         &mut doc,
+        None,
         "Board",
         Kind::Frame,
         Vec2::new(1250., 0.),
         Vec2::new(700., 760.),
         [30, 30, 36, 255],
     );
-    child(
+    demo_node(
         &mut doc,
-        board,
+        Some(board),
         "Hexagon",
         Kind::Polygon {
             sides: Sides::new(6),
         },
         Vec2::new(1420., 120.),
         Vec2::new(220., 220.),
-        DEMO_FILL[3],
+        PALETTE[3],
     );
-    child(
+    demo_node(
         &mut doc,
-        board,
+        Some(board),
         "Dot",
         Kind::Ellipse,
         Vec2::new(1700., 420.),
         Vec2::new(120., 120.),
-        DEMO_FILL[5],
+        PALETTE[5],
     );
 
-    child(
+    demo_node(
         &mut doc,
-        board,
+        Some(board),
         "Photo",
         Kind::Image,
         Vec2::new(1420., 420.),
         Vec2::new(200., 150.),
-        [255, 255, 255, 255],
+        WHITE,
     );
-    let group = child(
+    let group = demo_node(
         &mut doc,
-        home,
+        Some(home),
         "Pair",
         Kind::Group,
         Vec2::new(430., 700.),
         Vec2::new(150., 50.),
-        white,
+        WHITE,
     );
     tweak(&mut doc, group, &|node| node.fill = None);
-    child(
+    demo_node(
         &mut doc,
-        group,
+        Some(group),
         "Pair A",
         Kind::Rect,
         Vec2::new(430., 700.),
         Vec2::new(70., 50.),
-        DEMO_FILL[5],
+        PALETTE[5],
     );
-    child(
+    demo_node(
         &mut doc,
-        group,
+        Some(group),
         "Pair B",
         Kind::Rect,
         Vec2::new(510., 700.),
         Vec2::new(70., 50.),
-        DEMO_FILL[1],
+        PALETTE[1],
     );
 
-    let loose = top(
+    let loose = demo_node(
         &mut doc,
+        None,
         "Loose",
         Kind::Rect,
         Vec2::new(1150., 820.),
         Vec2::new(180., 110.),
-        DEMO_FILL[2],
+        PALETTE[2],
     );
     tweak(&mut doc, loose, &|node| node.xform.rotation = -0.12);
     doc.touch();
@@ -1390,7 +1378,7 @@ mod tests {
 
     fn add(doc: &mut Document, name: &str, kind: Kind, origin: Vec2, size: Vec2) -> NodeId {
         let id = doc.mint().unwrap();
-        doc.add_top(Node::new(id, name, kind, Xform::new(origin, size)));
+        doc.add(None, Node::new(id, name, kind, Xform::new(origin, size)));
         id
     }
 
@@ -1514,14 +1502,7 @@ mod tests {
                 kind,
                 Xform::new(Vec2::new(0., 0.), Vec2::new(10., 10.)),
             );
-            match parent {
-                Some(parent) => {
-                    doc.add_child(parent, node).expect("container parent");
-                }
-                None => {
-                    doc.add_top(node);
-                }
-            }
+            doc.add(parent, node).expect("container parent");
             id
         };
         let frame_a = mk(&mut doc, "A", Kind::Frame, None);

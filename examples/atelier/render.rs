@@ -20,7 +20,6 @@ const RULER: Color = [37, 37, 42, 255];
 const RULER_TICK: Color = [110, 110, 120, 255];
 const SELECT: Color = [13, 153, 255, 255];
 const SELECT_FILL: Color = [13, 153, 255, 45];
-const WHITE: Color = [255, 255, 255, 255];
 const LABEL: Color = [150, 155, 168, 255];
 const HINT: Color = [120, 125, 138, 255];
 const RULER_SIZE: f32 = 18.;
@@ -129,26 +128,7 @@ pub(crate) fn stroke_outline(
     // bevel instead of spiking past the bounds pad.
     let half = width_px * 0.5;
     let offset_at = |index: usize| -> Vec2 {
-        let point = points[index];
-        let dir = |from: Vec2, to: Vec2| -> Option<Vec2> {
-            let delta = to - from;
-            let len = delta.len();
-            (len > 0. && len.is_finite()).then(|| delta * (1. / len))
-        };
-        let prev = if index > 0 {
-            dir(points[index - 1], point)
-        } else if closed {
-            dir(points[points.len() - 1], point)
-        } else {
-            None
-        };
-        let next = if index + 1 < points.len() {
-            dir(point, points[index + 1])
-        } else if closed {
-            dir(point, points[0])
-        } else {
-            None
-        };
+        let (prev, next) = edge_dirs(points, index, closed);
         let normal = |dir: Vec2| Vec2::new(-dir.y, dir.x);
         match (prev, next) {
             (Some(prev), Some(next)) => {
@@ -1418,7 +1398,7 @@ mod tests {
         let id = doc.mint().unwrap();
         let mut node = Node::new(id, name, kind, Xform::new(origin, size));
         node.fill = fill;
-        doc.add_top(node);
+        doc.add(None, node);
         id
     }
 

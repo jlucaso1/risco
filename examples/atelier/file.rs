@@ -6,7 +6,9 @@
 //! are containers, finite geometry and bounded counts, so a corrupt
 //! or hostile file cannot build an invalid tree.
 
-use crate::model::{Align, Anchor, Document, Kind, Node, NodeId, Sides, Stroke, Vec2, Xform};
+use crate::model::{
+    Align, Anchor, Document, Kind, Node, NodeId, Sides, Stroke, Vec2, WHITE, Xform,
+};
 use risco::Color;
 use std::fmt::Write as _;
 
@@ -651,7 +653,7 @@ pub fn export_svg(doc: &Document) -> String {
                 );
                 paint_attrs(node, node.fill, &mut out);
                 if node.stroke.is_none() {
-                    let color = node.fill.unwrap_or([255, 255, 255, 255]);
+                    let color = node.fill.unwrap_or(WHITE);
                     let _ = write!(out, " stroke=\"{}\" stroke-width=\"2\"", hex(color));
                     opacity_attr(&mut out, "stroke-opacity", color[3]);
                 }
@@ -778,7 +780,7 @@ mod tests {
 
     fn add(doc: &mut Document, name: &str, kind: Kind, origin: Vec2, size: Vec2) -> NodeId {
         let id = doc.mint().unwrap();
-        doc.add_top(Node::new(id, name, kind, Xform::new(origin, size)));
+        doc.add(None, Node::new(id, name, kind, Xform::new(origin, size)));
         id
     }
 
@@ -877,7 +879,7 @@ mod tests {
             Xform::new(Vec2::new(5000., 5000.), Vec2::new(100., 100.)),
         );
         child.fill = Some([255, 0, 0, 255]);
-        doc.add_child(group_id, child).unwrap();
+        doc.add(Some(group_id), child).unwrap();
         let visible_id = add(
             &mut doc,
             "shown",

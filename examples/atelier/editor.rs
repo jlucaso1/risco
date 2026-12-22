@@ -2,17 +2,6 @@ use crate::layout::{self, InspectorButton, SliderKind, TopButton};
 use crate::model::*;
 use risco::{BitmapFont, Color, InputEvent, Key, PointerAxis, PointerButton};
 
-pub const PALETTE: [Color; 6] = [
-    [87, 248, 206, 255],
-    [37, 168, 229, 255],
-    [255, 193, 109, 255],
-    [255, 134, 120, 255],
-    [163, 126, 248, 255],
-    [238, 245, 255, 255],
-];
-
-const INK: Color = [24, 24, 28, 255];
-
 pub const SWATCHES: [Color; 12] = [
     [255, 255, 255, 255],
     [220, 220, 225, 255],
@@ -1573,14 +1562,7 @@ impl Editor {
         } else {
             self.frame_at(start)
         };
-        match parent {
-            Some(parent) => {
-                let _ = self.doc.add_child(parent, node);
-            }
-            None => {
-                self.doc.add_top(node);
-            }
-        }
+        let _ = self.doc.add(parent, node);
         self.select_only(id);
         self.tool = Tool::Move;
         if is_text {
@@ -2231,14 +2213,7 @@ impl Editor {
             width: 2.,
         });
         let parent = self.frame_at(pen.anchors[0].pos);
-        match parent {
-            Some(parent) => {
-                let _ = self.doc.add_child(parent, node);
-            }
-            None => {
-                self.doc.add_top(node);
-            }
-        }
+        let _ = self.doc.add(parent, node);
         self.select_only(id);
     }
 
@@ -4547,10 +4522,7 @@ mod tests {
         let id = doc.mint().unwrap();
         let xform = Xform::new(Vec2::new(origin[0], origin[1]), Vec2::new(size[0], size[1]));
         let node = Node::new(id, name, kind, xform);
-        match parent {
-            Some(parent) => doc.add_child(parent, node).unwrap(),
-            None => doc.add_top(node),
-        }
+        doc.add(parent, node).unwrap()
     }
 
     fn box_editor() -> (Editor, NodeId) {
@@ -4915,19 +4887,25 @@ mod tests {
     fn select_all_includes_group_roots_for_copy_and_delete() {
         let mut doc = Document::empty("t");
         let a = doc.mint().unwrap();
-        doc.add_top(Node::new(
-            a,
-            "a",
-            Kind::Rect,
-            Xform::new(Vec2::new(0., 0.), Vec2::new(10., 10.)),
-        ));
+        doc.add(
+            None,
+            Node::new(
+                a,
+                "a",
+                Kind::Rect,
+                Xform::new(Vec2::new(0., 0.), Vec2::new(10., 10.)),
+            ),
+        );
         let b = doc.mint().unwrap();
-        doc.add_top(Node::new(
-            b,
-            "b",
-            Kind::Rect,
-            Xform::new(Vec2::new(20., 0.), Vec2::new(10., 10.)),
-        ));
+        doc.add(
+            None,
+            Node::new(
+                b,
+                "b",
+                Kind::Rect,
+                Xform::new(Vec2::new(20., 0.), Vec2::new(10., 10.)),
+            ),
+        );
         let mut editor = Editor::new(doc);
         editor.selection = vec![a, b];
         editor.group_selection();
@@ -4972,19 +4950,25 @@ mod tests {
             Xform::new(Vec2::new(90., 90.), Vec2::new(140., 80.)),
         ));
         let a = doc.mint().unwrap();
-        doc.add_top(Node::new(
-            a,
-            "a",
-            Kind::Rect,
-            Xform::new(Vec2::new(100., 100.), Vec2::new(40., 40.)),
-        ));
+        doc.add(
+            None,
+            Node::new(
+                a,
+                "a",
+                Kind::Rect,
+                Xform::new(Vec2::new(100., 100.), Vec2::new(40., 40.)),
+            ),
+        );
         let b = doc.mint().unwrap();
-        doc.add_top(Node::new(
-            b,
-            "b",
-            Kind::Rect,
-            Xform::new(Vec2::new(160., 100.), Vec2::new(40., 40.)),
-        ));
+        doc.add(
+            None,
+            Node::new(
+                b,
+                "b",
+                Kind::Rect,
+                Xform::new(Vec2::new(160., 100.), Vec2::new(40., 40.)),
+            ),
+        );
         let mut editor = Editor::new(doc);
         editor.selection = vec![a, b];
         editor.group_selection();

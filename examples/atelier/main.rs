@@ -8,7 +8,7 @@ mod render;
 mod ui;
 
 use editor::Editor;
-use model::{Document, Kind, Node, Sides, Vec2, Xform, demo_document};
+use model::{Document, Kind, Node, PALETTE, Sides, Vec2, Xform, demo_document};
 use render::{LAYERS, Painter};
 use risco::{
     BitmapFont, DrawResult, Error, Event, Glyph, INPUT_QUEUE_CAPACITY, Image, InputEvent, Texture,
@@ -208,7 +208,7 @@ fn stress_document(count: usize) -> Document {
                 Vec2::new(size, size * 0.8),
             ),
         );
-        node.fill = Some(editor::PALETTE[(next() % 6) as usize]);
+        node.fill = Some(PALETTE[(next() % 6) as usize]);
         doc.nodes.push(node);
     }
     doc.touch();
