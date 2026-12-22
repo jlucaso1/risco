@@ -40,16 +40,20 @@ fn kern_slot(key: u32) -> usize {
     (key.wrapping_mul(0x9E37_79B1) >> KERN_SLOT_SHIFT) as usize
 }
 
-fn alloc_kern_cache() -> Option<Box<[Cell<KernSlot>]>> {
+fn alloc_kern_cache() -> Box<[Cell<KernSlot>]> {
     let mut slots: Vec<Cell<KernSlot>> = Vec::new();
-    slots.try_reserve_exact(KERN_CACHE_SLOTS).ok()?;
+    // A failed allocation stays an empty cache for the life of the
+    // font, so kern lookups miss instead of retrying the allocation.
+    if slots.try_reserve_exact(KERN_CACHE_SLOTS).is_err() {
+        return Vec::new().into_boxed_slice();
+    }
     slots.resize_with(KERN_CACHE_SLOTS, || {
         Cell::new(KernSlot {
             key: u32::MAX,
             value: 0.,
         })
     });
-    Some(slots.into_boxed_slice())
+    slots.into_boxed_slice()
 }
 
 #[derive(Clone, Copy)]
@@ -68,8 +72,6 @@ struct GlyphRecord {
     bitmap_width: u32,
     bitmap_height: u32,
     uv: [f32; 4],
-    cell_width: u32,
-    cell_height: u32,
 }
 
 /// Metrics and atlas coordinates for one glyph in a [`VectorFont`].
@@ -163,8 +165,9 @@ pub struct VectorFont {
     glyphs: Vec<GlyphRecord>,
     ascii_index: [i16; 128],
     // Allocated on the first kerned pair. Initialization runs at most
-    // once, and a failed allocation stores None to stay uncached.
-    kern_cache: OnceCell<Option<Box<[Cell<KernSlot>]>>>,
+    // once, and a failed allocation stores an empty box to stay
+    // uncached.
+    kern_cache: OnceCell<Box<[Cell<KernSlot>]>>,
     // Drop order follows declaration order. The face must close before
     // the library it borrows.
     face: Face,
@@ -274,7 +277,7 @@ impl VectorFont {
         reserve_exact(&mut glyphs, staged.len())?;
         for (glyph, &(cell_x, cell_y)) in staged.iter().zip(positions.iter()) {
             let (cell_width, cell_height) = cell_size(glyph);
-            let uv = if cell_width == 0 || cell_height == 0 {
+            let uv = if cell_width == 0 {
                 [0.; 4]
             } else {
                 [
@@ -293,8 +296,6 @@ impl VectorFont {
                 bitmap_width: glyph.width,
                 bitmap_height: glyph.height,
                 uv,
-                cell_width,
-                cell_height,
             });
             if glyph.width == 0 {
                 continue;
@@ -480,8 +481,8 @@ impl VectorFont {
         // into 20 bits and u32::MAX marks an empty slot.
         let key = ((left as u32) << 10) | right as u32;
         let slot = kern_slot(key);
-        if let Some(slots) = self.kern_cache.get().and_then(|slots| slots.as_deref())
-            && let hit = slots[slot].get()
+        if let Some(slots) = self.kern_cache.get()
+            && let Some(hit) = slots.get(slot).map(|cell| cell.get())
             && hit.key == key
         {
             return Ok(hit.value);
@@ -493,8 +494,8 @@ impl VectorFont {
                 self.glyphs[right].glyph_index,
             )
             .ok_or(Error::InvalidFont)?;
-        if let Some(slots) = self.kern_cache.get_or_init(alloc_kern_cache).as_deref() {
-            slots[slot].set(KernSlot { key, value });
+        if let Some(slots) = self.kern_cache.get_or_init(alloc_kern_cache).get(slot) {
+            slots.set(KernSlot { key, value });
         }
         Ok(value)
     }
@@ -505,12 +506,11 @@ impl VectorFont {
         x: f32,
         y: f32,
         mut visible: impl FnMut(Rect) -> bool,
-    ) -> DrawResult<(Size, usize, usize)> {
+    ) -> DrawResult<(Size, usize)> {
         let mut scanner = Scanner::new(self, text, x, y);
-        let (mut quads, mut counted) = (0usize, 0usize);
+        let mut counted = 0usize;
         while let Some(step) = scanner.next_step() {
             let placement = step?;
-            quads = quads.checked_add(1).ok_or(Error::CapacityOverflow)?;
             let right = placement.dst.origin.x + placement.dst.size.width;
             let bottom = placement.dst.origin.y + placement.dst.size.height;
             if !placement.dst.origin.x.is_finite()
@@ -532,7 +532,7 @@ impl VectorFont {
         let height = self.line_height * lines as f32;
         let size = Size { width, height };
         if size.width.is_finite() && size.height.is_finite() {
-            Ok((size, quads, counted))
+            Ok((size, counted))
         } else {
             Err(Error::CapacityOverflow)
         }
@@ -557,7 +557,7 @@ impl crate::TextureCanvas<'_> {
         // conservative and may under-reserve clipped partials, which
         // the append path then grows as it already does.
         let unbounded = self.clip_is_unbounded();
-        let (size, _, reserve) =
+        let (size, reserve) =
             font.scan_counted(text, x, y, |dst| unbounded || self.glyph_visible(dst))?;
         if !(x + size.width).is_finite() || !(y + size.height).is_finite() {
             return Err(Error::CapacityOverflow);
@@ -601,8 +601,16 @@ struct Scanner<'a> {
     lines: u32,
     widest: f32,
     previous: Option<usize>,
-    finished: bool,
-    bad_origin: bool,
+    phase: ScannerPhase,
+}
+
+// One phase replaces the finished and bad-origin flags, whose
+// combination allowed a finished scanner still owing its error.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScannerPhase {
+    BadOrigin,
+    Running,
+    Done,
 }
 
 impl<'a> Scanner<'a> {
@@ -617,21 +625,22 @@ impl<'a> Scanner<'a> {
             lines: 0,
             widest: 0.,
             previous: None,
-            finished: false,
-            // Reported once, on the first step, so a caller that only
-            // ever sees items still hears about a bad origin.
-            bad_origin: !(text.is_empty() || x.is_finite() && y.is_finite()),
+            phase: if text.is_empty() || x.is_finite() && y.is_finite() {
+                ScannerPhase::Running
+            } else {
+                ScannerPhase::BadOrigin
+            },
         }
     }
 
     fn next_step(&mut self) -> Option<DrawResult<GlyphPlacement>> {
-        if self.finished {
-            return None;
-        }
-        if self.bad_origin {
-            self.bad_origin = false;
-            self.finished = true;
-            return Some(Err(Error::InvalidGeometry));
+        match self.phase {
+            ScannerPhase::Done => return None,
+            ScannerPhase::BadOrigin => {
+                self.phase = ScannerPhase::Done;
+                return Some(Err(Error::InvalidGeometry));
+            }
+            ScannerPhase::Running => {}
         }
         loop {
             let ch = self.chars.next()?;
@@ -645,7 +654,7 @@ impl<'a> Scanner<'a> {
                 self.lines = self.lines.saturating_add(1);
                 self.previous = None;
                 if !self.line.is_finite() {
-                    self.finished = true;
+                    self.phase = ScannerPhase::Done;
                     return Some(Err(Error::CapacityOverflow));
                 }
                 continue;
@@ -653,7 +662,7 @@ impl<'a> Scanner<'a> {
             let (index, record) = match self.font.resolve(ch) {
                 Ok(found) => found,
                 Err(error) => {
-                    self.finished = true;
+                    self.phase = ScannerPhase::Done;
                     return Some(Err(error));
                 }
             };
@@ -661,13 +670,15 @@ impl<'a> Scanner<'a> {
                 match self.font.kern(previous, index) {
                     Ok(delta) => self.pen += delta,
                     Err(error) => {
-                        self.finished = true;
+                        self.phase = ScannerPhase::Done;
                         return Some(Err(error));
                     }
                 }
             }
             self.previous = Some(index);
-            if record.cell_width == 0 || record.cell_height == 0 {
+            // The cell is the bitmap plus its margin, so an empty
+            // bitmap (a space) is the only glyph with no cell.
+            if record.bitmap_width == 0 {
                 self.pen += record.advance;
                 continue;
             }
@@ -676,8 +687,8 @@ impl<'a> Scanner<'a> {
                 self.origin_y + self.line + self.font.ascent
                     - record.bearing_top as f32
                     - GLYPH_MARGIN as f32,
-                record.cell_width as f32,
-                record.cell_height as f32,
+                (record.bitmap_width + 2 * GLYPH_MARGIN) as f32,
+                (record.bitmap_height + 2 * GLYPH_MARGIN) as f32,
             );
             let uv = record.uv;
             self.pen += record.advance;
@@ -916,15 +927,15 @@ mod tests {
                 pen += kern;
             }
             previous = Some(index);
-            if record.cell_width == 0 || record.cell_height == 0 {
+            if record.bitmap_width == 0 {
                 pen += record.advance;
                 continue;
             }
             let dst = crate::Rect::new(
                 x + pen + record.bearing_x as f32 - super::GLYPH_MARGIN as f32,
                 y + line + font.ascent() - record.bearing_top as f32 - super::GLYPH_MARGIN as f32,
-                record.cell_width as f32,
-                record.cell_height as f32,
+                (record.bitmap_width + 2 * super::GLYPH_MARGIN) as f32,
+                (record.bitmap_height + 2 * super::GLYPH_MARGIN) as f32,
             );
             out.push(crate::GlyphPlacement {
                 ch,

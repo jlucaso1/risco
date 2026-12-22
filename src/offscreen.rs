@@ -2199,7 +2199,7 @@ impl Target<'_> {
         // the band recompute from the direct edge functions. Only
         // triangles thinner than one part in 2^24 of their box, or
         // one pixel wide, keep the per-pixel scan below.
-        let mut span = Span {
+        let span = Span {
             tri: [*v0, *v1, *v2],
             top_left,
             area,
@@ -2208,23 +2208,21 @@ impl Target<'_> {
             x_end,
             y_start_raw,
             y_end_raw,
-            uniform,
             uniform_color,
-            row_spans: false,
         };
         // Non-default formats convert at the store inside the
         // scalar scan. The thin, stepped and soft paths below
         // write premultiplied RGBA8 directly and stay exclusive
         // to the default format.
         if self.format != PixelFormat::Rgba8Premultiplied {
-            self.scan_rows(&span, y_start, y_end);
+            self.scan_rows(&span, uniform, y_start, y_end);
             return;
         }
         // Span setup is roughly constant per row while the per-pixel
         // scan grows with row width, so narrow triangles keep the
         // scan below. The threshold is a cost gate, not a coverage one.
         if uniform.is_some() && x_end - x_start >= 8 {
-            self.rasterize_thin(&span, y_start, y_end);
+            self.rasterize_thin(&span, uniform, y_start, y_end);
             return;
         }
         #[cfg(feature = "soft")]
@@ -2249,24 +2247,22 @@ impl Target<'_> {
             // stepping inside the span covers the probes. The
             // waste estimate also rejects huge coordinates,
             // whose slope bounds would fall back row after row.
-            span.row_spans = thin_stepped_eligible(&span, y_end - y_start)
+            let row_spans = thin_stepped_eligible(&span, y_end - y_start)
                 || (x_end - x_start >= 64 && clipped_waste(&span, y_end - y_start).is_some());
-            self.rasterize_stepped(&span, y_start, y_end);
+            self.rasterize_stepped(&span, y_start, y_end, row_spans);
             return;
         }
         if uniform.is_none() && thin_eligible(&span, y_end - y_start) {
-            self.rasterize_thin(&span, y_start, y_end);
+            self.rasterize_thin(&span, uniform, y_start, y_end);
             return;
         }
-        self.scan_rows(&span, y_start, y_end);
+        self.scan_rows(&span, uniform, y_start, y_end);
     }
 
     #[inline]
-    fn scan_rows(&mut self, span: &Span, y_start: u32, y_end: u32) {
+    fn scan_rows(&mut self, span: &Span, uniform: Option<Color>, y_start: u32, y_end: u32) {
         let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
-        let uniform_stored = span
-            .uniform
-            .map(|color| self.format.store_premultiplied(color));
+        let uniform_stored = uniform.map(|color| self.format.store_premultiplied(color));
         let mut py = f64::from(y_start) + 0.5;
         for y in y_start..y_end {
             let mut px = f64::from(span.x_start) + 0.5;
@@ -2353,11 +2349,11 @@ impl Target<'_> {
     }
 
     #[inline(never)]
-    fn rasterize_thin(&mut self, span: &Span, y_start: u32, y_end: u32) {
+    fn rasterize_thin(&mut self, span: &Span, uniform: Option<Color>, y_start: u32, y_end: u32) {
         let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
         let edges = EdgeData::new(&span.tri);
         if edges.slopes.iter().any(|slope| !slope.is_finite()) {
-            self.scan_rows(span, y_start, y_end);
+            self.scan_rows(span, uniform, y_start, y_end);
             return;
         }
         for y in y_start..y_end {
@@ -2372,12 +2368,12 @@ impl Target<'_> {
             ) {
                 RowSpan::Empty => continue,
                 RowSpan::Fallback => {
-                    self.scan_rows(span, y, y + 1);
+                    self.scan_rows(span, uniform, y, y + 1);
                     continue;
                 }
                 RowSpan::Span(start, end) => (start, end),
             };
-            if let Some(color) = span.uniform {
+            if let Some(color) = uniform {
                 let row_start = (y - self.y_offset) as usize * self.stride + start as usize * 4;
                 let row_end = (y - self.y_offset) as usize * self.stride + end as usize * 4;
                 self.pixels[row_start..row_end]
@@ -2404,7 +2400,7 @@ impl Target<'_> {
     }
 
     #[inline(never)]
-    fn rasterize_stepped(&mut self, span: &Span, y_start: u32, y_end: u32) {
+    fn rasterize_stepped(&mut self, span: &Span, y_start: u32, y_end: u32, row_spans: bool) {
         // One shared vertex alpha makes the direct source alpha that
         // same value at every pixel, up to the weight-sum rounding
         // the area guard already bounds, so the stepped source can
@@ -2414,28 +2410,6 @@ impl Target<'_> {
         // alpha of one makes source-over the identity, so the
         // opaque variant also skips loading the destination and
         // writes alpha 255 directly.
-        if span.tri[0].color[3] == span.tri[1].color[3]
-            && span.tri[1].color[3] == span.tri[2].color[3]
-        {
-            if span.tri[0].color[3] == 1. {
-                self.rasterize_stepped_inner(span, y_start, y_end, true, true);
-            } else {
-                self.rasterize_stepped_inner(span, y_start, y_end, true, false);
-            }
-        } else {
-            self.rasterize_stepped_inner(span, y_start, y_end, false, false);
-        }
-    }
-
-    #[inline(never)]
-    fn rasterize_stepped_inner(
-        &mut self,
-        span: &Span,
-        y_start: u32,
-        y_end: u32,
-        constant_alpha: bool,
-        opaque: bool,
-    ) {
         let (v0, v1, v2) = (&span.tri[0], &span.tri[1], &span.tri[2]);
         let top_left = &span.top_left;
         let area = span.area;
@@ -2443,6 +2417,8 @@ impl Target<'_> {
         let x_start = span.x_start;
         let x_end = span.x_end;
         let nodes = [v0, v1, v2];
+        let constant_alpha = v0.color[3] == v1.color[3] && v1.color[3] == v2.color[3];
+        let opaque = constant_alpha && v0.color[3] == 1.;
         let step_w = [v1.y - v2.y, v2.y - v0.y, v0.y - v1.y];
         let w_epsilon = span_prod * (1.0 / 1_099_511_627_776.0);
         let step_src = src_from_weights(step_w, area, nodes);
@@ -2504,7 +2480,7 @@ impl Target<'_> {
         // stepped values keep the same error band as a run from the
         // box edge. A row whose interval guess falls back steps the
         // full box row with the edge weights, as before.
-        let edges = if span.row_spans {
+        let edges = if row_spans {
             let data = EdgeData::new(&span.tri);
             if data.slopes.iter().all(|slope| slope.is_finite()) {
                 Some(data)
@@ -2687,9 +2663,8 @@ pub(crate) fn src_from_weights(w: [f64; 3], area: f64, nodes: [&Node; 3]) -> [f6
 }
 
 /// Ordered triangle, top-left flags, area and clamped row bounds
-/// for one fill. `uniform` and `uniform_color` select the per-pixel
-/// shortcut, `row_spans` turns on corrected row intervals inside
-/// the stepped fill, and `span_prod` feeds the waste estimates.
+/// for one fill. `uniform_color` selects the per-pixel shortcut,
+/// and `span_prod` feeds the waste estimates.
 #[derive(Clone, Copy)]
 pub(crate) struct Span {
     pub(crate) tri: [Node; 3],
@@ -2705,9 +2680,7 @@ pub(crate) struct Span {
     pub(crate) y_start_raw: u32,
     #[allow(dead_code)]
     pub(crate) y_end_raw: u32,
-    uniform: Option<Color>,
     pub(crate) uniform_color: Option<Color>,
-    row_spans: bool,
 }
 
 /// The three edges of an ordered triangle with each edge slope `dx/dy`
@@ -5060,9 +5033,7 @@ mod tests {
             x_end: b.x_end,
             y_start_raw: b.y_start,
             y_end_raw: b.y_end,
-            uniform,
             uniform_color,
-            row_spans: false,
         };
         let clipped_height = b.y_end - b.y_start;
         if uniform.is_none()
@@ -5154,15 +5125,13 @@ mod tests {
             x_end,
             y_start_raw: b.y_start,
             y_end_raw: b.y_end,
-            uniform,
             uniform_color,
-            row_spans: false,
         };
         let mut thin = target(width, height, CLEAR);
         let mut scan = target(width, height, CLEAR);
         if x_start < x_end && y_start < y_end {
-            thin.target().rasterize_thin(&span, y_start, y_end);
-            scan.target().scan_rows(&span, y_start, y_end);
+            thin.target().rasterize_thin(&span, uniform, y_start, y_end);
+            scan.target().scan_rows(&span, uniform, y_start, y_end);
         }
         assert_within_one(
             thin.pixels(),

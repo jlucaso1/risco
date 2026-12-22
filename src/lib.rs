@@ -236,7 +236,8 @@ const _: () = {
     let batch = size_of::<Vec<Vertex>>()
         + size_of::<usize>()
         + size_of::<Option<NonZeroU32>>()
-        + size_of::<u32>() * 2
+        + size_of::<u32>()
+        + size_of::<Option<u32>>()
         + journal
         + scratch
         + size_of::<usize>();
@@ -329,6 +330,7 @@ unsafe fn rotate_groups(groups: &mut [[Vertex; 4]], sin: f32, cos: f32) {
 
 /// Owned vertex storage for one layer. Append calls copy geometry into the
 /// batch. Clearing keeps the allocation for reuse.
+#[derive(Default)]
 pub struct Batch {
     vertices: Vec<Vertex>,
     #[cfg(feature = "mesh3d")]
@@ -338,24 +340,8 @@ pub struct Batch {
     upload: platform::RetainedUpload,
     key: Option<NonZeroUsize>,
     tracked: u32,
-    // u32::MAX means no cap beyond the ceiling growth already enforced.
-    vertex_limit: u32,
-}
-
-impl Default for Batch {
-    fn default() -> Self {
-        Self {
-            vertices: Vec::new(),
-            #[cfg(feature = "mesh3d")]
-            scratch: Vec::new(),
-            retained: None,
-            #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
-            upload: Default::default(),
-            key: None,
-            tracked: 0,
-            vertex_limit: u32::MAX,
-        }
-    }
+    // None means no cap beyond the ceiling growth already enforced.
+    vertex_limit: Option<u32>,
 }
 
 pub(crate) fn reserve_exact<T>(values: &mut Vec<T>, count: usize) -> DrawResult {
@@ -451,11 +437,7 @@ impl Batch {
     /// The vertex cap set with [`Batch::set_vertex_limit`], or `None`
     /// when the batch has no cap past the usual `u32` ceiling.
     pub fn vertex_limit(&self) -> Option<usize> {
-        if self.vertex_limit == u32::MAX {
-            None
-        } else {
-            Some(self.vertex_limit as usize)
-        }
+        self.vertex_limit.map(|limit| limit as usize)
     }
 
     /// Cap how many vertices this batch may hold.
@@ -475,16 +457,10 @@ impl Batch {
     /// mesh scratch buffer is sized by the mesh being drawn and is
     /// not counted against the cap.
     pub fn set_vertex_limit(&mut self, limit: Option<usize>) -> DrawResult {
-        match limit {
-            None => {
-                self.vertex_limit = u32::MAX;
-                Ok(())
-            }
-            Some(limit) => {
-                self.vertex_limit = u32::try_from(limit).map_err(|_| Error::CapacityOverflow)?;
-                Ok(())
-            }
-        }
+        self.vertex_limit = limit
+            .map(|limit| u32::try_from(limit).map_err(|_| Error::CapacityOverflow))
+            .transpose()?;
+        Ok(())
     }
 
     #[cold]
@@ -494,18 +470,19 @@ impl Batch {
             .len()
             .checked_add(additional)
             .ok_or(Error::CapacityOverflow)?;
-        if required > self.vertex_limit as usize {
+        if required > self.vertex_limit.unwrap_or(u32::MAX) as usize {
             return Err(Error::CapacityOverflow);
         }
         Ok(())
     }
 
     fn grow_for(&mut self, additional: usize) -> DrawResult {
-        if self.vertex_limit != u32::MAX {
+        if self.vertex_limit.is_some() {
             self.check_vertex_limit(additional)?;
         }
         if additional > self.vertices.capacity() - self.vertices.len() {
-            grow_vertices_capped(&mut self.vertices, additional, self.vertex_limit as usize)?;
+            let max = self.vertex_limit.unwrap_or(u32::MAX) as usize;
+            grow_vertices_capped(&mut self.vertices, additional, max)?;
         }
         Ok(())
     }
@@ -632,7 +609,7 @@ impl Batch {
         if additional == 0 {
             return Ok(());
         }
-        if self.vertex_limit != u32::MAX {
+        if self.vertex_limit.is_some() {
             self.check_vertex_limit(additional)?;
         }
         if hoist && self.scratch.len() < vertices.len() {
@@ -1139,6 +1116,11 @@ mod tests {
         batch.set_vertex_limit(None).unwrap();
         assert_eq!(batch.vertex_limit(), None);
         batch.rect(0., 0., 1., 1., [255; 4]).unwrap();
+        // An explicit cap at the ceiling stays distinct from no cap.
+        batch.set_vertex_limit(Some(u32::MAX as usize)).unwrap();
+        assert_eq!(batch.vertex_limit(), Some(u32::MAX as usize));
+        batch.set_vertex_limit(None).unwrap();
+        assert_eq!(batch.vertex_limit(), None);
         // A zero cap holds nothing.
         batch.clear();
         batch.set_vertex_limit(Some(0)).unwrap();

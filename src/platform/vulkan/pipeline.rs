@@ -82,18 +82,42 @@ impl State {
 /// Variants differ only in load operations, so one set of pipelines
 /// stays compatible with every plan.
 #[derive(Clone, Copy, PartialEq)]
-pub(super) struct ClearPlan {
-    pub color: bool,
-    pub depth: bool,
+pub(super) enum ClearPlan {
+    ColorAndDepth,
+    ColorOnly,
+    DepthOnly,
+    Neither,
+}
+
+enum PassSlot {
+    Main,
+    Variant(usize),
 }
 
 impl ClearPlan {
-    fn slot(self) -> Option<usize> {
-        match (self.color, self.depth) {
-            (true, true) => None,
-            (true, false) => Some(0),
-            (false, true) => Some(1),
-            (false, false) => Some(2),
+    pub(super) fn new(clear_color: bool, clear_depth: bool) -> Self {
+        match (clear_color, clear_depth) {
+            (true, true) => Self::ColorAndDepth,
+            (true, false) => Self::ColorOnly,
+            (false, true) => Self::DepthOnly,
+            (false, false) => Self::Neither,
+        }
+    }
+
+    fn clears_color(self) -> bool {
+        matches!(self, Self::ColorAndDepth | Self::ColorOnly)
+    }
+
+    fn clears_depth(self) -> bool {
+        matches!(self, Self::ColorAndDepth | Self::DepthOnly)
+    }
+
+    fn slot(self) -> PassSlot {
+        match self {
+            Self::ColorAndDepth => PassSlot::Main,
+            Self::ColorOnly => PassSlot::Variant(0),
+            Self::DepthOnly => PassSlot::Variant(1),
+            Self::Neither => PassSlot::Variant(2),
         }
     }
 }
@@ -166,14 +190,7 @@ impl Pipelines {
             format,
             ..Default::default()
         };
-        pipelines.pass = render_pass(
-            device,
-            format,
-            ClearPlan {
-                color: true,
-                depth: true,
-            },
-        )?;
+        pipelines.pass = render_pass(device, format, ClearPlan::ColorAndDepth)?;
         let range = vk::PushConstantRange {
             stage_flags: vk::SHADER_STAGE_VERTEX_BIT,
             size: size_of::<Matrix>() as u32,
@@ -256,7 +273,7 @@ impl Pipelines {
     );
 
     pub(super) fn ensure_pass(&mut self, plan: ClearPlan) -> Result<vk::RenderPass> {
-        let Some(slot) = plan.slot() else {
+        let PassSlot::Variant(slot) = plan.slot() else {
             return Ok(self.pass);
         };
         if self.pass_variants[slot].0.is_null() {
@@ -267,8 +284,8 @@ impl Pipelines {
 
     pub(super) fn pass_for(&self, plan: ClearPlan) -> vk::RenderPass {
         match plan.slot() {
-            None => self.pass,
-            Some(slot) => self.pass_variants[slot],
+            PassSlot::Main => self.pass,
+            PassSlot::Variant(slot) => self.pass_variants[slot],
         }
     }
 
@@ -507,7 +524,7 @@ fn render_pass(device: vk::Device, format: u32, plan: ClearPlan) -> Result<vk::R
     let color = vk::AttachmentDescription {
         format,
         samples: vk::SAMPLE_COUNT_1_BIT,
-        load_op: load_op(plan.color),
+        load_op: load_op(plan.clears_color()),
         store_op: vk::ATTACHMENT_STORE_OP_STORE,
         stencil_load_op: vk::ATTACHMENT_LOAD_OP_DONT_CARE,
         stencil_store_op: vk::ATTACHMENT_STORE_OP_DONT_CARE,
@@ -517,7 +534,7 @@ fn render_pass(device: vk::Device, format: u32, plan: ClearPlan) -> Result<vk::R
     };
     let depth = vk::AttachmentDescription {
         format: vk::FORMAT_D16_UNORM,
-        load_op: load_op(plan.depth),
+        load_op: load_op(plan.clears_depth()),
         store_op: vk::ATTACHMENT_STORE_OP_DONT_CARE,
         stencil_load_op: vk::ATTACHMENT_LOAD_OP_DONT_CARE,
         stencil_store_op: vk::ATTACHMENT_STORE_OP_DONT_CARE,
