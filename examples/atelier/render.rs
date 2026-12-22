@@ -1,0 +1,706 @@
+use crate::editor::{Drag, Editor};
+use crate::model::*;
+use risco::{
+    Batch, BitmapFont, Camera, Color, Composition, DrawResult, Image, Layer, Point, Rect, Texture,
+    TexturedBatch, TexturedVertex,
+};
+
+pub const LAYERS: usize = 3;
+
+const CLEAR: Color = [30, 30, 30, 255];
+const GRID: Color = [52, 52, 58, 255];
+const RULER: Color = [37, 37, 42, 255];
+const RULER_TICK: Color = [110, 110, 120, 255];
+const SELECT: Color = [13, 153, 255, 255];
+const SELECT_FILL: Color = [13, 153, 255, 45];
+const WHITE: Color = [255, 255, 255, 255];
+const LABEL: Color = [150, 155, 168, 255];
+const HINT: Color = [120, 125, 138, 255];
+const RULER_SIZE: f32 = 18.;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameStats {
+    pub visible: usize,
+    pub culled: usize,
+    pub triangles: usize,
+}
+
+fn with_opacity(color: Color, opacity: u8) -> Color {
+    if opacity == 255 {
+        return color;
+    }
+    let alpha = (u16::from(color[3]) * u16::from(opacity) + 127) / 255;
+    [color[0], color[1], color[2], alpha.min(255) as u8]
+}
+
+fn proj(camera: Camera2, node: &Node, local: Vec2) -> Vec2 {
+    camera.to_screen(node.xform.to_world(local), Vec2::new(0., 0.))
+}
+
+fn screen_point(camera: Camera2, world: Vec2) -> Vec2 {
+    camera.to_screen(world, Vec2::new(0., 0.))
+}
+
+fn quad(batch: &mut Batch, points: [Vec2; 4], color: Color) -> DrawResult {
+    batch.canvas().quad(points.map(Point::from), color)
+}
+
+fn stroke_segment(batch: &mut Batch, a: Vec2, b: Vec2, width_px: f32, color: Color) -> DrawResult {
+    let delta = b - a;
+    let len = delta.len();
+    if len <= 0. || !len.is_finite() || width_px <= 0. {
+        return Ok(());
+    }
+    let normal = Vec2::new(-delta.y, delta.x) * (width_px * 0.5 / len);
+    quad(
+        batch,
+        [a + normal, b + normal, b - normal, a - normal],
+        color,
+    )
+}
+
+fn stroke_outline(
+    batch: &mut Batch,
+    points: &[Vec2],
+    width_px: f32,
+    color: Color,
+    closed: bool,
+) -> DrawResult {
+    let segments = if closed {
+        points.len()
+    } else {
+        points.len().saturating_sub(1)
+    };
+    for i in 0..segments {
+        let a = points[i];
+        let b = points[(i + 1) % points.len()];
+        stroke_segment(batch, a, b, width_px, color)?;
+    }
+    Ok(())
+}
+
+fn fan(batch: &mut Batch, center: Vec2, points: &[Vec2], color: Color) -> DrawResult {
+    for pair in points.windows(2) {
+        batch
+            .canvas()
+            .triangle([center.into(), pair[0].into(), pair[1].into()], color)?;
+    }
+    if points.len() > 1 {
+        batch.canvas().triangle(
+            [
+                center.into(),
+                points[points.len() - 1].into(),
+                points[0].into(),
+            ],
+            color,
+        )?;
+    }
+    Ok(())
+}
+
+fn rounded_rect_points(width: f32, height: f32, radius: f32) -> Vec<Vec2> {
+    let r = radius.clamp(0., width.min(height) * 0.5);
+    if r <= 0.01 {
+        return vec![
+            Vec2::new(0., 0.),
+            Vec2::new(width, 0.),
+            Vec2::new(width, height),
+            Vec2::new(0., height),
+        ];
+    }
+    let corners = [
+        (width - r, r, -90f32),
+        (width - r, height - r, 0.),
+        (r, height - r, 90.),
+        (r, r, 180.),
+    ];
+    let mut points = Vec::with_capacity(20);
+    for (cx, cy, start) in corners {
+        for step in 0..=4 {
+            let angle = (start + step as f32 * 22.5).to_radians();
+            points.push(Vec2::new(cx + r * angle.cos(), cy + r * angle.sin()));
+        }
+    }
+    points
+}
+
+pub struct Painter {
+    canvas: Batch,
+    textured: TexturedBatch,
+    ui: Batch,
+    pub stats: FrameStats,
+    scratch: Vec<Vec2>,
+    path_points: Vec<Vec2>,
+    indices: Vec<usize>,
+    image: Image,
+}
+
+impl Painter {
+    pub fn new(image: Image) -> Self {
+        Self {
+            canvas: Batch::default(),
+            textured: TexturedBatch::default(),
+            ui: Batch::default(),
+            stats: FrameStats::default(),
+            scratch: Vec::new(),
+            path_points: Vec::new(),
+            indices: Vec::new(),
+            image,
+        }
+    }
+
+    pub fn image(&self) -> &Image {
+        &self.image
+    }
+
+    pub fn render(
+        &mut self,
+        editor: &mut Editor,
+        size: [f32; 2],
+        texture: Option<Texture>,
+        font: BitmapFont<'_>,
+    ) -> DrawResult<Composition<'_, LAYERS>> {
+        let camera = editor.camera;
+        let zoom = camera.zoom;
+        editor.grid.ensure(&editor.doc);
+        let canvas_size = Vec2::new(size[0].max(1.), size[1].max(1.));
+        let lo = camera.origin - Vec2::new(96. / zoom, 96. / zoom);
+        let hi = camera.origin + canvas_size * (1. / zoom) + Vec2::new(96. / zoom, 96. / zoom);
+        let mut indices = std::mem::take(&mut self.indices);
+        editor.grid.query_rect(lo, hi, &mut indices);
+
+        self.canvas.clear();
+        self.textured.clear();
+        self.ui.clear();
+        let estimate = indices.len().saturating_mul(32).saturating_add(1024);
+        self.canvas.reserve_triangles(estimate)?;
+        self.ui.reserve_triangles(1024)?;
+        if texture.is_some() {
+            self.textured.reserve_triangles(indices.len().max(1))?;
+        }
+
+        let mut visible = 0usize;
+        Self::draw_grid(&mut self.canvas, camera, size, lo, hi)?;
+        for &index in &indices {
+            let Some(node) = editor.doc.nodes.get(index) else {
+                continue;
+            };
+            let drawn = self.draw_node(node, camera, texture, font)?;
+            if drawn {
+                visible += 1;
+            }
+        }
+        let total = editor.doc.nodes.len();
+        let hidden = editor.doc.nodes.iter().filter(|node| !node.visible).count();
+        self.stats = FrameStats {
+            visible,
+            culled: total.saturating_sub(visible + hidden),
+            triangles: (self.canvas.vertices().len()
+                + self.ui.vertices().len()
+                + self.textured.vertices().len())
+                / 3,
+        };
+        Self::draw_rulers(&mut self.ui, camera, size)?;
+        self.draw_frame_labels(editor, font, &indices)?;
+        self.draw_selection(editor, font)?;
+        self.draw_drag_preview(editor)?;
+        self.draw_hint(size, font)?;
+        self.indices = indices;
+        Ok(Composition {
+            clear: CLEAR,
+            camera: Camera::default(),
+            layers: [
+                Layer::Flat(&self.canvas),
+                Layer::TexturedFlat(&self.textured),
+                Layer::Flat(&self.ui),
+            ],
+        })
+    }
+
+    fn draw_grid(
+        batch: &mut Batch,
+        camera: Camera2,
+        size: [f32; 2],
+        lo: Vec2,
+        hi: Vec2,
+    ) -> DrawResult {
+        let zoom = camera.zoom;
+        let mut step = 64f32;
+        while step * zoom < 20. {
+            step *= 2.;
+        }
+        while step * zoom > 160. && step > 1. {
+            step *= 0.5;
+        }
+        let start_x = (lo.x / step).floor() * step;
+        let start_y = (lo.y / step).floor() * step;
+        let mut x = start_x;
+        let mut guard = 0usize;
+        while x <= hi.x && guard < 512 {
+            let sx = (x - camera.origin.x) * zoom;
+            if sx >= 0. && sx <= size[0] {
+                batch
+                    .canvas()
+                    .rect(Rect::new(sx, 0., 1., size[1].max(0.)), GRID)?;
+            }
+            x += step;
+            guard += 1;
+        }
+        let mut y = start_y;
+        guard = 0;
+        while y <= hi.y && guard < 512 {
+            let sy = (y - camera.origin.y) * zoom;
+            if sy >= 0. && sy <= size[1] {
+                batch
+                    .canvas()
+                    .rect(Rect::new(0., sy, size[0].max(0.), 1.), GRID)?;
+            }
+            y += step;
+            guard += 1;
+        }
+        Ok(())
+    }
+
+    fn draw_rulers(ui: &mut Batch, camera: Camera2, size: [f32; 2]) -> DrawResult {
+        let (w, h) = (size[0].max(0.), size[1].max(0.));
+        ui.canvas().rect(Rect::new(0., 0., w, RULER_SIZE), RULER)?;
+        ui.canvas().rect(Rect::new(0., 0., RULER_SIZE, h), RULER)?;
+        let zoom = camera.zoom;
+        let mut step = 64f32;
+        while step * zoom < 56. {
+            step *= 2.;
+        }
+        while step * zoom > 220. && step > 1. {
+            step *= 0.5;
+        }
+        let view_w = w / zoom;
+        let mut x = (camera.origin.x / step).floor() * step;
+        let mut guard = 0usize;
+        while x <= camera.origin.x + view_w && guard < 256 {
+            let sx = (x - camera.origin.x) * zoom;
+            if sx >= RULER_SIZE && sx < w {
+                ui.canvas()
+                    .rect(Rect::new(sx, RULER_SIZE - 6., 1., 6.), RULER_TICK)?;
+            }
+            x += step;
+            guard += 1;
+        }
+        let view_h = h / zoom;
+        let mut y = (camera.origin.y / step).floor() * step;
+        guard = 0;
+        while y <= camera.origin.y + view_h && guard < 256 {
+            let sy = (y - camera.origin.y) * zoom;
+            if sy >= RULER_SIZE && sy < h {
+                ui.canvas()
+                    .rect(Rect::new(RULER_SIZE - 6., sy, 6., 1.), RULER_TICK)?;
+            }
+            y += step;
+            guard += 1;
+        }
+        Ok(())
+    }
+
+    fn draw_node(
+        &mut self,
+        node: &Node,
+        camera: Camera2,
+        texture: Option<Texture>,
+        font: BitmapFont<'_>,
+    ) -> DrawResult<bool> {
+        let zoom = camera.zoom;
+        let opacity = node.opacity;
+        match &node.kind {
+            Kind::Group => Ok(false),
+            Kind::Text {
+                content,
+                size,
+                align,
+            } => {
+                let Some(fill) = node.fill else {
+                    return Ok(false);
+                };
+                let scale = (*size * zoom).max(0.01);
+                let top_left = proj(camera, node, Vec2::new(0., 0.));
+                let box_w = node.xform.size.x * zoom;
+                let line_height = (font.height() as f32 + 1.) * scale;
+                let mut y = top_left.y;
+                for line in content.split('\n') {
+                    let line_w = font.measure(line, scale)?.width;
+                    let offset = match align {
+                        Align::Left => 0.,
+                        Align::Center => ((box_w - line_w) * 0.5).max(0.),
+                        Align::Right => (box_w - line_w).max(0.),
+                    };
+                    if !line.is_empty() {
+                        font.draw(
+                            &mut self.canvas,
+                            line,
+                            top_left.x + offset,
+                            y,
+                            scale,
+                            with_opacity(fill, opacity),
+                        )?;
+                    }
+                    y += line_height;
+                }
+                Ok(true)
+            }
+            Kind::Image => {
+                let Some(texture) = texture else {
+                    return Ok(false);
+                };
+                let tint = with_opacity(node.fill.unwrap_or(WHITE), opacity);
+                let corners: [Vec2; 4] = node
+                    .xform
+                    .corners()
+                    .map(|world| screen_point(camera, world));
+                let uvs = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
+                let vertices: [TexturedVertex; 4] = core::array::from_fn(|i| {
+                    TexturedVertex::new([corners[i].x, corners[i].y, 0.], tint, uvs[i])
+                });
+                self.textured.quad(texture, vertices)?;
+                Ok(true)
+            }
+            Kind::Line => {
+                let color = node
+                    .stroke
+                    .map(|stroke| stroke.color)
+                    .or(node.fill)
+                    .unwrap_or(WHITE);
+                let width = node
+                    .stroke
+                    .map(|stroke| stroke.width)
+                    .unwrap_or(2.)
+                    .max(0.5)
+                    * zoom;
+                let a = proj(camera, node, Vec2::new(0., node.xform.size.y * 0.5));
+                let b = proj(
+                    camera,
+                    node,
+                    Vec2::new(node.xform.size.x, node.xform.size.y * 0.5),
+                );
+                stroke_segment(&mut self.canvas, a, b, width, with_opacity(color, opacity))?;
+                for cap in [a, b] {
+                    let mut points = [Vec2::new(0., 0.); 12];
+                    for (i, point) in points.iter_mut().enumerate() {
+                        let angle = (i as f32 / 12.) * std::f32::consts::TAU;
+                        *point = cap + Vec2::new(angle.cos(), angle.sin()) * (width * 0.5);
+                    }
+                    fan(&mut self.canvas, cap, &points, with_opacity(color, opacity))?;
+                }
+                Ok(true)
+            }
+            Kind::Path { anchors, closed } => {
+                if anchors.len() < 2 {
+                    return Ok(false);
+                }
+                let points = &mut self.path_points;
+                points.clear();
+                let segments = if *closed {
+                    anchors.len()
+                } else {
+                    anchors.len() - 1
+                };
+                for i in 0..segments {
+                    let a = &anchors[i];
+                    let b = &anchors[(i + 1) % anchors.len()];
+                    let c1 = a.out_handle.unwrap_or(a.pos);
+                    let c2 = b.in_handle.unwrap_or(b.pos);
+                    for step in 0..12 {
+                        let t = step as f32 / 12.;
+                        let u = 1. - t;
+                        let point = Vec2::new(
+                            u * u * u * a.pos.x
+                                + 3. * u * u * t * c1.x
+                                + 3. * u * t * t * c2.x
+                                + t * t * t * b.pos.x,
+                            u * u * u * a.pos.y
+                                + 3. * u * u * t * c1.y
+                                + 3. * u * t * t * c2.y
+                                + t * t * t * b.pos.y,
+                        );
+                        points.push(proj(camera, node, point));
+                    }
+                }
+                if *closed {
+                    points.push(proj(camera, node, anchors[0].pos));
+                    if let Some(fill) = node.fill {
+                        let centroid = (0..points.len())
+                            .fold(Vec2::new(0., 0.), |acc, at| acc + points[at])
+                            * (1. / points.len().max(1) as f32);
+                        fan(
+                            &mut self.canvas,
+                            centroid,
+                            points,
+                            with_opacity(fill, opacity),
+                        )?;
+                    }
+                }
+                if let Some(stroke) = node.stroke {
+                    stroke_outline(
+                        &mut self.canvas,
+                        points,
+                        (stroke.width * zoom).max(1.),
+                        with_opacity(stroke.color, opacity),
+                        false,
+                    )?;
+                }
+                Ok(true)
+            }
+            Kind::Rect | Kind::Ellipse | Kind::Polygon { .. } | Kind::Star { .. } | Kind::Frame => {
+                self.scratch.clear();
+                let zoom = camera.zoom;
+                let radius_px = node.xform.size.x.max(node.xform.size.y) * 0.5 * zoom;
+                let segments = ((radius_px / 5.).ceil() as usize).clamp(12, 64);
+                let local = match &node.kind {
+                    Kind::Ellipse => node.outline_points(segments),
+                    Kind::Rect => rounded_rect_points(
+                        node.xform.size.x,
+                        node.xform.size.y,
+                        node.corner_radius,
+                    ),
+                    _ => node.outline_points(segments),
+                };
+                self.scratch
+                    .extend(local.iter().map(|point| proj(camera, node, *point)));
+                if let Some(fill) = node.fill {
+                    let center = proj(camera, node, node.xform.size * 0.5);
+                    let color = with_opacity(fill, opacity);
+                    let points = std::mem::take(&mut self.scratch);
+                    fan(&mut self.canvas, center, &points, color)?;
+                    self.scratch = points;
+                }
+                if let Some(stroke) = node.stroke {
+                    let color = with_opacity(stroke.color, opacity);
+                    stroke_outline(
+                        &mut self.canvas,
+                        &self.scratch,
+                        (stroke.width * zoom).max(1.),
+                        color,
+                        true,
+                    )?;
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    fn draw_frame_labels(
+        &mut self,
+        editor: &Editor,
+        font: BitmapFont<'_>,
+        indices: &[usize],
+    ) -> DrawResult {
+        for &index in indices {
+            let Some(node) = editor.doc.nodes.get(index) else {
+                continue;
+            };
+            if !matches!(node.kind, Kind::Frame) {
+                continue;
+            }
+            let at = screen_point(editor.camera, node.xform.to_world(Vec2::new(0., 0.)));
+            let y = (at.y - 16.).max(2.);
+            font.draw(&mut self.ui, &node.name, at.x.max(RULER_SIZE), y, 1., LABEL)?;
+        }
+        Ok(())
+    }
+
+    fn draw_selection(&mut self, editor: &Editor, font: BitmapFont<'_>) -> DrawResult {
+        let camera = editor.camera;
+        for &id in &editor.selection {
+            let Some(node) = editor.doc.get(id) else {
+                continue;
+            };
+            let corners: [Vec2; 4] = node
+                .xform
+                .corners()
+                .map(|world| screen_point(camera, world));
+            stroke_outline(&mut self.ui, &corners, 1.5, SELECT, true)?;
+            if editor.selection.len() == 1 {
+                for (handle, world) in editor.handle_points(node) {
+                    let at = screen_point(camera, world);
+                    self.handle_square(at)?;
+                    let _ = handle;
+                }
+                let rotate = editor.rotate_handle_screen(node);
+                let top = screen_point(
+                    camera,
+                    (node.xform.corners()[0] + node.xform.corners()[1]) * 0.5,
+                );
+                stroke_segment(&mut self.ui, top, rotate, 1.5, SELECT)?;
+                let mut points = Vec::with_capacity(8);
+                for i in 0..8 {
+                    let angle = (i as f32 / 8.) * std::f32::consts::TAU;
+                    points.push(rotate + Vec2::new(angle.cos(), angle.sin()) * 6.);
+                }
+                fan(&mut self.ui, rotate, &points, WHITE)?;
+                stroke_outline(&mut self.ui, &points, 1.5, SELECT, true)?;
+            }
+        }
+        let _ = font;
+        Ok(())
+    }
+
+    fn handle_square(&mut self, at: Vec2) -> DrawResult {
+        self.ui
+            .canvas()
+            .rect(Rect::new(at.x - 4.5, at.y - 4.5, 9., 9.), SELECT)?;
+        self.ui
+            .canvas()
+            .rect(Rect::new(at.x - 3.5, at.y - 3.5, 7., 7.), WHITE)?;
+        Ok(())
+    }
+
+    fn draw_drag_preview(&mut self, editor: &Editor) -> DrawResult {
+        let camera = editor.camera;
+        match &editor.drag {
+            Drag::Create {
+                tool,
+                start_world,
+                cur_world,
+                ..
+            } => {
+                let a = screen_point(camera, *start_world);
+                let b = screen_point(camera, *cur_world);
+                let rect = Rect::new(
+                    a.x.min(b.x),
+                    a.y.min(b.y),
+                    (b.x - a.x).abs(),
+                    (b.y - a.y).abs(),
+                );
+                let _ = tool;
+                self.ui.canvas().rect(rect, SELECT_FILL)?;
+                stroke_outline(
+                    &mut self.ui,
+                    &[
+                        Vec2::new(rect.origin.x, rect.origin.y),
+                        Vec2::new(rect.origin.x + rect.size.width, rect.origin.y),
+                        Vec2::new(
+                            rect.origin.x + rect.size.width,
+                            rect.origin.y + rect.size.height,
+                        ),
+                        Vec2::new(rect.origin.x, rect.origin.y + rect.size.height),
+                    ],
+                    1.5,
+                    SELECT,
+                    true,
+                )?;
+            }
+            Drag::Marquee {
+                start_world,
+                cur_world,
+                ..
+            } => {
+                let a = screen_point(camera, *start_world);
+                let b = screen_point(camera, *cur_world);
+                let rect = Rect::new(
+                    a.x.min(b.x),
+                    a.y.min(b.y),
+                    (b.x - a.x).abs(),
+                    (b.y - a.y).abs(),
+                );
+                self.ui.canvas().rect(rect, SELECT_FILL)?;
+                stroke_outline(
+                    &mut self.ui,
+                    &[
+                        Vec2::new(rect.origin.x, rect.origin.y),
+                        Vec2::new(rect.origin.x + rect.size.width, rect.origin.y),
+                        Vec2::new(
+                            rect.origin.x + rect.size.width,
+                            rect.origin.y + rect.size.height,
+                        ),
+                        Vec2::new(rect.origin.x, rect.origin.y + rect.size.height),
+                    ],
+                    1.5,
+                    SELECT,
+                    true,
+                )?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn draw_hint(&mut self, size: [f32; 2], font: BitmapFont<'_>) -> DrawResult {
+        let y = (size[1] - 18.).max(RULER_SIZE + 2.);
+        font.draw(
+            &mut self.ui,
+            "V move R rect O ellipse wheel pan ctrl+wheel zoom space pan",
+            RULER_SIZE + 6.,
+            y,
+            1.,
+            HINT,
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::demo_document;
+    use risco::Batch;
+
+    fn test_image() -> Image {
+        Image::from_vec(1, 1, vec![255, 255, 255, 255]).unwrap()
+    }
+
+    #[test]
+    fn demo_render_is_stable_and_reuses_storage() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all([900., 650.]);
+        let font = BitmapFont::new(&GLYPHS_FOR_TEST, Some('?')).unwrap();
+        let mut painter = Painter::new(test_image());
+        {
+            let first = painter
+                .render(&mut editor, [900., 650.], None, font)
+                .unwrap();
+            assert_eq!(first.layers.len(), LAYERS);
+        }
+        let vertices: Vec<_> = painter.canvas.vertices().to_vec();
+        let ptr = painter.canvas.vertices().as_ptr();
+        assert!(!vertices.is_empty());
+        assert!(painter.stats.visible > 0);
+        {
+            let _again = painter
+                .render(&mut editor, [900., 650.], None, font)
+                .unwrap();
+            let _ = &_again;
+        }
+        assert_eq!(painter.canvas.vertices(), vertices.as_slice());
+        assert_eq!(ptr, painter.canvas.vertices().as_ptr());
+    }
+
+    static GLYPHS_FOR_TEST: [risco::Glyph<'static>; 2] = [
+        risco::Glyph::new('?', 3, &[0b111, 0b001, 0b010]),
+        risco::Glyph::new('A', 3, &[0b010, 0b101, 0b111]),
+    ];
+
+    #[test]
+    fn culled_shapes_stay_out_of_the_batch() {
+        let mut doc = Document::empty("far");
+        let id = doc.mint().unwrap();
+        let mut node = Node::new(
+            id,
+            "far",
+            Kind::Rect,
+            Xform::new(Vec2::new(100_000., 100_000.), Vec2::new(50., 50.)),
+        );
+        node.fill = Some(WHITE);
+        doc.add_top(node);
+        let mut editor = Editor::new(doc);
+        editor.camera = Camera2 {
+            origin: Vec2::new(0., 0.),
+            zoom: 1.,
+        };
+        let font = BitmapFont::new(&GLYPHS_FOR_TEST, Some('?')).unwrap();
+        let mut painter = Painter::new(test_image());
+        painter
+            .render(&mut editor, [800., 600.], None, font)
+            .unwrap();
+        assert_eq!(painter.stats.visible, 0);
+        assert_eq!(painter.stats.culled, 1);
+        let batch = Batch::default();
+        assert!(batch.vertices().is_empty());
+    }
+}

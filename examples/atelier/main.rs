@@ -1,0 +1,397 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod editor;
+mod model;
+mod render;
+
+use editor::Editor;
+use model::{Document, Kind, Node, Sides, Vec2, Xform, demo_document};
+use render::{LAYERS, Painter};
+use risco::{
+    BitmapFont, DrawResult, Error, Event, Glyph, INPUT_QUEUE_CAPACITY, Image, InputEvent, Texture,
+    Window, with_window,
+};
+#[cfg(all(feature = "soft", feature = "soft-present"))]
+use risco::{Offscreen, SoftState, SurfaceMut, with_cpu_window};
+
+const PPM: &[u8] = include_bytes!("../vkcube-lunarg.ppm");
+const USAGE: &str = "Usage: atelier [--soft] [--stress <count>] [--frames <count>] [--width <px>] [--height <px>]\n\
+                     \n\
+                     Opens the vector editor demo. --soft presents through the CPU rasterizer when built\n\
+                     with the soft and soft-present features. --stress replaces the demo with a deterministic\n\
+                     grid of shapes. --frames exits after that many presented frames and prints frame stats.";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Options {
+    size: [u16; 2],
+    soft: bool,
+    stress: Option<usize>,
+    frames: Option<u32>,
+}
+
+fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
+    let mut options = Options {
+        size: [1280, 800],
+        soft: false,
+        stress: None,
+        frames: None,
+    };
+    let mut args = args;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--soft" => options.soft = true,
+            "--stress" | "--frames" | "--width" | "--height" => {
+                let text = args.next().ok_or_else(|| USAGE.to_string())?;
+                let parsed: u32 = text.parse().map_err(|_| USAGE.to_string())?;
+                match arg.as_str() {
+                    "--stress" => options.stress = Some(parsed as usize),
+                    "--frames" => options.frames = Some(parsed),
+                    "--width" => {
+                        options.size[0] = u16::try_from(parsed).map_err(|_| USAGE.to_string())?
+                    }
+                    _ => options.size[1] = u16::try_from(parsed).map_err(|_| USAGE.to_string())?,
+                }
+            }
+            _ => return Err(USAGE.to_string()),
+        }
+    }
+    if options.size[0] == 0 || options.size[1] == 0 {
+        return Err(USAGE.to_string());
+    }
+    Ok(options)
+}
+
+/// Parse the embedded P6 PPM the same way vkcube loads its texture. No
+/// other image decoder ships with the example.
+fn lunarg_image() -> DrawResult<Image> {
+    let bad = || Error::InvalidImage;
+    let mut rest = PPM.strip_prefix(b"P6").ok_or_else(bad)?;
+    let number = |rest: &mut &[u8]| -> Result<u32, Error> {
+        let start = rest
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .ok_or_else(bad)?;
+        *rest = &rest[start..];
+        let end = rest
+            .iter()
+            .position(|b| b.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        let text = std::str::from_utf8(&rest[..end]).map_err(|_| bad())?;
+        let value: u32 = text.parse().map_err(|_| bad())?;
+        *rest = &rest[end..];
+        Ok(value)
+    };
+    let width = number(&mut rest)?;
+    let height = number(&mut rest)?;
+    if number(&mut rest)? != 255 {
+        return Err(bad());
+    }
+    let raster = match rest.first() {
+        Some(b) if b.is_ascii_whitespace() => &rest[1..],
+        _ => return Err(bad()),
+    };
+    let texels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(bad)?;
+    let bytes = texels.checked_mul(3).ok_or_else(bad)?;
+    if raster.len() < bytes {
+        return Err(bad());
+    }
+    let mut pixels = Vec::with_capacity(texels.checked_mul(4).ok_or_else(bad)?);
+    for texel in raster[..bytes].as_chunks::<3>().0 {
+        pixels.extend_from_slice(texel);
+        pixels.push(255);
+    }
+    Image::from_vec(width, height, pixels)
+}
+
+fn stress_document(count: usize) -> Document {
+    let mut doc = Document::empty("stress");
+    doc.nodes.reserve(count);
+    let side = (count as f32).sqrt().ceil().max(1.) as usize;
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for i in 0..count {
+        let col = (i % side) as f32;
+        let row = (i / side) as f32;
+        let jitter_x = (next() % 40) as f32;
+        let jitter_y = (next() % 40) as f32;
+        let size = 24. + (next() % 56) as f32;
+        let kind = match i % 3 {
+            0 => Kind::Rect,
+            1 => Kind::Ellipse,
+            _ => Kind::Polygon {
+                sides: Sides::new(6),
+            },
+        };
+        let id = doc.mint().expect("stress ids fit u32");
+        let mut node = Node::new(
+            id,
+            "stress",
+            kind,
+            Xform::new(
+                Vec2::new(col * 100. + jitter_x, row * 100. + jitter_y),
+                Vec2::new(size, size * 0.8),
+            ),
+        );
+        node.fill = Some(editor::PALETTE[(next() % 6) as usize]);
+        doc.nodes.push(node);
+    }
+    doc.touch();
+    doc
+}
+
+fn initial_document(options: Options) -> Document {
+    match options.stress {
+        Some(count) => stress_document(count),
+        None => demo_document(),
+    }
+}
+
+/// Shared play loop for both presentation routes. The presenter owns
+/// the route specific texture slot, so one painter and one editor feed
+/// Vulkan and the CPU rasterizer with the same batches.
+fn play<P>(
+    window: &mut Window<'_>,
+    mut present: P,
+    mut editor: Editor,
+    font: BitmapFont<'static>,
+    options: Options,
+) -> DrawResult<()>
+where
+    P: FnMut(
+        &mut Window<'_>,
+        &mut Painter,
+        &mut Editor,
+        [f32; 2],
+        BitmapFont<'static>,
+    ) -> DrawResult<()>,
+{
+    let mut painter = Painter::new(lunarg_image()?);
+    let mut events = [InputEvent::Reset; INPUT_QUEUE_CAPACITY];
+    let mut presented = 0u32;
+    while let Event::Redraw { size, .. } = window.wait()? {
+        let size = size.map(|d| d as f32);
+        if !editor.fitted {
+            editor.fit_all(size);
+        }
+        for &event in window.drain_input(&mut events) {
+            editor.input(event, size);
+        }
+        if editor.quit {
+            break;
+        }
+        if editor.visual_dirty(size) {
+            present(window, &mut painter, &mut editor, size, font)?;
+            editor.mark_presented(size);
+            presented = presented.saturating_add(1);
+            if editor.is_dragging() {
+                // Paced by the compositor. The next redraw drains the
+                // latest motion, and an unchanged frame skips present
+                // and blocks again.
+                window.request_frame()?;
+            }
+            if options
+                .frames
+                .is_some_and(|limit| limit > 0 && presented >= limit)
+            {
+                break;
+            }
+        }
+    }
+    eprintln!(
+        "atelier frames={presented} visible={} culled={} triangles={}",
+        painter.stats.visible, painter.stats.culled, painter.stats.triangles
+    );
+    Ok(())
+}
+
+fn run_vulkan(options: Options) -> DrawResult<()> {
+    let font = BitmapFont::new(&GLYPHS, Some('?'))?;
+    let editor = Editor::new(initial_document(options));
+    with_window::<LAYERS, _>(c"Atelier | Risco", options.size, |window, renderer| {
+        window.set_close_on_escape(false);
+        let mut texture: Option<Texture> = None;
+        let result = play(
+            window,
+            |_window, painter, editor, size, font| {
+                let slot = match texture {
+                    Some(slot) => slot,
+                    None => {
+                        let slot = renderer.create_texture(painter.image())?;
+                        texture = Some(slot);
+                        slot
+                    }
+                };
+                let frame = painter.render(editor, size, Some(slot), font)?;
+                renderer.present(&frame)
+            },
+            editor,
+            font,
+            options,
+        );
+        if let Some(slot) = texture {
+            let _ = renderer.destroy_texture(slot);
+        }
+        result
+    })
+}
+
+#[cfg(all(feature = "soft", feature = "soft-present"))]
+fn run_soft(options: Options) -> DrawResult<()> {
+    let font = BitmapFont::new(&GLYPHS, Some('?'))?;
+    let editor = Editor::new(initial_document(options));
+    with_cpu_window(c"Atelier | Risco (soft)", options.size, |window| {
+        #[cfg(feature = "std")]
+        let threads = std::thread::available_parallelism().map_or(1, |count| count.get().min(16));
+        let mut state = SoftState::new();
+        #[cfg(feature = "std")]
+        state.set_threads(threads);
+        let mut state_texture: Option<Texture> = None;
+        let mut target: Option<Offscreen> = None;
+        let mut target_texture: Option<Texture> = None;
+        play(
+            window,
+            |window, painter, editor, size, font| {
+                let (width, height) = (size[0].max(1.) as u32, size[1].max(1.) as u32);
+                match window.begin_cpu_frame(width, height)? {
+                    Some(mut cpu) => {
+                        let slot = match state_texture {
+                            Some(slot) => slot,
+                            None => {
+                                let slot = state.create_texture(painter.image())?;
+                                state_texture = Some(slot);
+                                slot
+                            }
+                        };
+                        let frame = painter.render(editor, size, Some(slot), font)?;
+                        {
+                            let stride = cpu.stride();
+                            let mut surface = SurfaceMut::new_with_state(
+                                &mut state,
+                                cpu.pixels(),
+                                width,
+                                height,
+                                stride,
+                            )?;
+                            surface.draw_composition(&frame)?;
+                        }
+                        cpu.present()
+                    }
+                    None => {
+                        let target = match target.as_mut() {
+                            Some(target) => target,
+                            None => {
+                                #[cfg(feature = "std")]
+                                {
+                                    let mut created = Offscreen::new(width, height)?;
+                                    created.set_threads(threads);
+                                    target.insert(created)
+                                }
+                                #[cfg(not(feature = "std"))]
+                                target.insert(Offscreen::new(width, height)?)
+                            }
+                        };
+                        if target.width() != width || target.height() != height {
+                            target.resize(width, height)?;
+                            target_texture = None;
+                        }
+                        let slot = match target_texture {
+                            Some(slot) => slot,
+                            None => {
+                                let slot = target.create_texture(painter.image())?;
+                                target_texture = Some(slot);
+                                slot
+                            }
+                        };
+                        let frame = painter.render(editor, size, Some(slot), font)?;
+                        target.draw_composition(&frame)?;
+                        window.present_premultiplied(target.pixels(), width, height)
+                    }
+                }
+            },
+            editor,
+            font,
+            options,
+        )
+    })
+}
+
+fn main() -> DrawResult {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let options = match parse_args(args.into_iter()) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
+    if options.soft {
+        #[cfg(all(feature = "soft", feature = "soft-present"))]
+        return run_soft(options);
+        #[cfg(not(all(feature = "soft", feature = "soft-present")))]
+        {
+            eprintln!(
+                "--soft needs the soft and soft-present features (build with --features soft,soft-present)"
+            );
+            std::process::exit(2);
+        }
+    }
+    run_vulkan(options)
+}
+
+include!("../shared/glyphs.rs");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn args_parse_defaults_and_flags() {
+        let plain = parse_args([].into_iter()).unwrap();
+        assert_eq!(plain.size, [1280, 800]);
+        assert!(!plain.soft);
+        let loaded = parse_args(
+            [
+                "--soft", "--stress", "10000", "--frames", "60", "--width", "800",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        )
+        .unwrap();
+        assert!(loaded.soft);
+        assert_eq!(loaded.stress, Some(10000));
+        assert_eq!(loaded.frames, Some(60));
+        assert_eq!(loaded.size, [800, 800]);
+        for bad in ["--bogus", "--stress", "--stress=-1", "--width", "--width=0"] {
+            assert!(parse_args([bad.to_string()].into_iter()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn stress_document_is_deterministic() {
+        let first = stress_document(500);
+        let second = stress_document(500);
+        assert_eq!(first.nodes.len(), 500);
+        assert_eq!(first.nodes, second.nodes);
+    }
+
+    #[test]
+    fn embedded_ppm_decodes() {
+        let image = lunarg_image().unwrap();
+        assert!(image.width() > 0 && image.height() > 0);
+        assert_eq!(
+            image.pixels().len(),
+            (image.width() as usize) * (image.height() as usize) * 4
+        );
+    }
+}
