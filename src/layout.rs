@@ -2004,16 +2004,18 @@ pub(crate) fn bidi_visual_into(
         .copied()
         .unwrap_or(Bidi::L);
     let para_level: u8 = if para == Bidi::L { 0 } else { 1 };
-    // W1: nonspacing marks take the preceding class.
-    for i in 0..n {
-        if class[i] == Bidi::Nonspacing {
-            class[i] = if i > 0 {
-                class[i - 1]
-            } else if para == Bidi::L {
-                Bidi::L
-            } else {
-                Bidi::R
-            };
+    // W1: nonspacing marks take the preceding class. BN
+    // characters are invisible to every weak rule below: they
+    // neither supply nor break the adjacency the rules look for,
+    // and only regain a level by inheritance at the L1 stage.
+    let sos = if para == Bidi::L { Bidi::L } else { Bidi::R };
+    let mut last_non_bn = sos;
+    for slot in class.iter_mut() {
+        let current = *slot;
+        if current == Bidi::Nonspacing {
+            *slot = last_non_bn;
+        } else if current != Bidi::BN {
+            last_non_bn = current;
         }
     }
     // W2: European numbers after Arabic letters become Arabic
@@ -2040,12 +2042,34 @@ pub(crate) fn bidi_visual_into(
     // separators join only between European numbers, so a hyphen
     // between Arabic numbers stays a neutral (the FriBidi oracle
     // orders it outside the reversed digit run).
-    for i in 1..n.saturating_sub(1) {
-        if class[i - 1] == class[i + 1]
-            && matches!(class[i - 1], Bidi::EN | Bidi::AN)
-            && (class[i] == Bidi::CS || (class[i] == Bidi::ES && class[i - 1] == Bidi::EN))
+    for i in 0..n {
+        if !matches!(class[i], Bidi::CS | Bidi::ES) {
+            continue;
+        }
+        let mut prev = None;
+        let mut j = i;
+        while j > 0 {
+            j -= 1;
+            if class[j] != Bidi::BN {
+                prev = Some(j);
+                break;
+            }
+        }
+        let mut next = None;
+        let mut k = i + 1;
+        while k < n {
+            if class[k] != Bidi::BN {
+                next = Some(k);
+                break;
+            }
+            k += 1;
+        }
+        if let (Some(p), Some(q)) = (prev, next)
+            && class[p] == class[q]
+            && matches!(class[p], Bidi::EN | Bidi::AN)
+            && (class[i] == Bidi::CS || (class[i] == Bidi::ES && class[p] == Bidi::EN))
         {
-            class[i] = class[i - 1];
+            class[i] = class[p];
         }
     }
     // W5: a run of European terminators adjacent to a European
@@ -2061,8 +2085,25 @@ pub(crate) fn bidi_visual_into(
         while run < n && class[run] == Bidi::ET {
             run += 1;
         }
-        let adjacent_en =
-            (start > 0 && class[start - 1] == Bidi::EN) || (run < n && class[run] == Bidi::EN);
+        let mut before_en = false;
+        let mut j = start;
+        while j > 0 {
+            j -= 1;
+            if class[j] != Bidi::BN {
+                before_en = class[j] == Bidi::EN;
+                break;
+            }
+        }
+        let mut after_en = false;
+        let mut k = run;
+        while k < n {
+            if class[k] != Bidi::BN {
+                after_en = class[k] == Bidi::EN;
+                break;
+            }
+            k += 1;
+        }
+        let adjacent_en = before_en || after_en;
         if adjacent_en {
             class[start..run].fill(Bidi::EN);
         }
@@ -2076,7 +2117,6 @@ pub(crate) fn bidi_visual_into(
     // W7: European numbers after left-to-right strong become
     // strong, with the start-of-sequence direction standing in
     // when no strong character precedes them.
-    let sos = if para == Bidi::L { Bidi::L } else { Bidi::R };
     let mut preceding = Some(sos);
     for slot in class.iter_mut() {
         let current = *slot;
@@ -2111,13 +2151,24 @@ pub(crate) fn bidi_visual_into(
         // direction, so edge punctuation stays with the paragraph
         // instead of flipping with the final word.
         let embed = if para == Bidi::L { Bidi::L } else { Bidi::R };
-        let before = if start > 0 {
-            direction(class[start - 1])
-        } else {
-            None
+        let mut before = embed;
+        let mut j = start;
+        while j > 0 {
+            j -= 1;
+            if class[j] != Bidi::BN {
+                before = direction(class[j]).unwrap_or(embed);
+                break;
+            }
         }
-        .unwrap_or(embed);
-        let after = if i < n { direction(class[i]) } else { None }.unwrap_or(embed);
+        let mut after = embed;
+        let mut k = i;
+        while k < n {
+            if class[k] != Bidi::BN {
+                after = direction(class[k]).unwrap_or(embed);
+                break;
+            }
+            k += 1;
+        }
         let resolved = if before == after { before } else { embed };
         for c in &mut class[start..i] {
             *c = resolved;
@@ -2621,6 +2672,15 @@ mod tests {
         // European numbers stay numbers (W7 sees R, not the Latin
         // before it), and ALM turns them Arabic numbers (W2).
         assert_eq!(visual("abc אבג\tדהו"), "abc גבא\tוהד");
+        // BN joiners do not break numeric runs for W4/W5.
+        assert_eq!(
+            visual("\u{5D0}\u{5D1}\u{5D2} 1\u{200D},23 abc"),
+            "abc 1\u{200D},23 \u{5D2}\u{5D1}\u{5D0}"
+        );
+        assert_eq!(
+            visual("\u{5D0}\u{5D1}\u{5D2} 12\u{200D}%"),
+            "12\u{200D}% \u{5D2}\u{5D1}\u{5D0}"
+        );
         // Braille patterns are strong L despite being symbols:
         // their order survives inside an RTL paragraph.
         assert_eq!(
