@@ -2979,6 +2979,10 @@ mod tests {
         assert_eq!(clusters("\u{915}\u{93e}"), vec!["\u{915}\u{93e}"]);
         // CRLF is one cluster and control characters stand alone.
         assert_eq!(clusters("a\r\nb"), vec!["a", "\r\n", "b"]);
+        // Line and paragraph separators are grapheme Controls:
+        // each keeps its own cluster boundary on both sides.
+        assert_eq!(clusters("a\u{2028}b"), vec!["a", "\u{2028}", "b"]);
+        assert_eq!(clusters("a\u{2029}b"), vec!["a", "\u{2029}", "b"]);
         assert_eq!(clusters("a\rb"), vec!["a", "\r", "b"]);
         assert_eq!(clusters("a\u{0}b"), vec!["a", "\u{0}", "b"]);
         // Regional indicators pair up.
