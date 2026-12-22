@@ -1685,13 +1685,24 @@ impl Editor {
         if roots.len() < 2 {
             return;
         }
-        let parent = self.doc.get(roots[0]).map(|node| node.parent);
-        if roots.iter().any(|id| {
-            self.doc
-                .get(*id)
-                .is_none_or(|node| node.parent != parent.flatten())
-                && parent.is_some()
-        }) {
+        // One traversal for parent validation: a linear get per
+        // root is quadratic when grouping a stress selection.
+        let mut sorted = roots.clone();
+        sorted.sort_unstable();
+        let mut parent: Option<Option<NodeId>> = None;
+        let mut found = 0usize;
+        for node in &self.doc.nodes {
+            if sorted.binary_search(&node.id).is_err() {
+                continue;
+            }
+            found += 1;
+            match parent {
+                None => parent = Some(node.parent),
+                Some(expected) if expected != node.parent => return,
+                _ => {}
+            }
+        }
+        if found != sorted.len() {
             return;
         }
         let Some((lo, hi)) = self.doc.union_aabb(&roots) else {
@@ -3573,7 +3584,10 @@ impl Editor {
             }
             InputEvent::Text(ch) => {
                 if matches!(self.focus, Focus::Field(_)) {
-                    if ch != '\n' && ch != '\r' {
+                    // Tab also arrives as a committed scalar on
+                    // Windows; the key handler owns navigation, so
+                    // the scalar must not replace the next field.
+                    if ch != '\n' && ch != '\r' && ch != '\t' {
                         if self.field_select_all {
                             self.edit_buffer.clear();
                             self.field_select_all = false;
@@ -5531,5 +5545,19 @@ mod tests {
         assert_eq!(editor.doc.get(clone_id).unwrap().xform.origin, origin);
         editor.redo();
         assert_ne!(editor.doc.get(clone_id).unwrap().xform.origin, origin);
+    }
+
+    #[test]
+    fn tab_scalar_does_not_replace_the_next_field() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE);
+        let hero_id = hero(&editor).id;
+        editor.selection = vec![hero_id];
+        editor.start_field(FieldId::X);
+        editor.input(key(Key::TAB, true), SIZE);
+        editor.input(InputEvent::Text('\t'), SIZE);
+        assert_eq!(editor.focus, Focus::Field(FieldId::Y));
+        assert_ne!(editor.edit_buffer, "\t");
+        assert!(!editor.edit_buffer.is_empty());
     }
 }

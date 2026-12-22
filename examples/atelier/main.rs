@@ -233,6 +233,10 @@ where
         BitmapFont<'static>,
     ) -> DrawResult<()>,
 {
+    // Escape cancels drags and text editing in the editor; the
+    // native close-on-Escape policy must not preempt it on either
+    // presentation route.
+    window.set_close_on_escape(false);
     let mut painter = Painter::new(lunarg_image()?);
     let mut events = [InputEvent::Reset; INPUT_QUEUE_CAPACITY];
     let mut presented = 0u32;
@@ -305,7 +309,6 @@ fn run_vulkan(options: Options) -> DrawResult<()> {
         }
     };
     with_window::<LAYERS, _>(c"Atelier | Risco", options.size, |window, renderer| {
-        window.set_close_on_escape(false);
         let mut texture: Option<Texture> = None;
         let result = play(
             window,

@@ -335,6 +335,23 @@ impl Node {
                     && local.x <= extent.x + hit_tol
                     && local.y <= extent.y + hit_tol
             }
+            Kind::Rect | Kind::Frame => {
+                // Rounded corners are transparent: exclude the
+                // corner squares outside the radius arc, matching
+                // the renderer's rounded_rect_into.
+                let size = self.xform.size;
+                if local.x < 0. || local.y < 0. || local.x > size.x || local.y > size.y {
+                    return false;
+                }
+                let r = self.corner_radius.clamp(0., size.x.min(size.y) * 0.5);
+                if r <= 0. {
+                    return true;
+                }
+                let cx = local.x.clamp(r, size.x - r);
+                let cy = local.y.clamp(r, size.y - r);
+                let (dx, dy) = (local.x - cx, local.y - cy);
+                dx * dx + dy * dy <= r * r
+            }
             _ => {
                 local.x >= 0.
                     && local.y >= 0.
