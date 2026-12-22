@@ -186,6 +186,7 @@ pub fn parse(text: &str) -> Result<Document, ParseError> {
     let mut next_id: Option<u32> = None;
     let mut nodes: Vec<Node> = Vec::new();
     let mut seen: std::collections::BTreeMap<NodeId, bool> = std::collections::BTreeMap::new();
+    let mut ancestors: Vec<NodeId> = Vec::new();
     while let Some((line_no, line)) = lines.next() {
         if line.is_empty() {
             continue;
@@ -221,12 +222,29 @@ pub fn parse(text: &str) -> Result<Document, ParseError> {
                 Some(false) => return Err(err(line_no, "parent is not a container")),
                 Some(true) => {}
             }
+            // Subtrees are contiguous: the parent must still be an
+            // open ancestor, not a container that already ended.
+            while ancestors.last().copied() != Some(parent) {
+                if ancestors.pop().is_none() {
+                    return Err(err(line_no, "parent subtree already ended"));
+                }
+            }
+        } else {
+            ancestors.clear();
         }
         seen.insert(node.id, node.kind.is_container());
+        if node.kind.is_container() {
+            ancestors.push(node.id);
+        }
         nodes.push(node);
     }
     let max_id = nodes.iter().map(|node| node.id.get()).max().unwrap_or(0);
-    let next_id = next_id.unwrap_or(max_id + 1);
+    let next_id = match next_id {
+        Some(next) => next,
+        None => max_id
+            .checked_add(1)
+            .ok_or(err(1, "node id space exhausted"))?,
+    };
     if next_id <= max_id {
         return Err(err(1, "next id collides with a node id"));
     }
@@ -409,7 +427,9 @@ fn parse_geometry(
             let (color, width) = text.split_once(':').ok_or(err("bad stroke"))?;
             Some(Stroke {
                 color: parse_color(color).ok_or(err("bad stroke color"))?,
-                width: finite(width).ok_or(err("bad stroke width"))?.max(0.5),
+                width: finite(width)
+                    .ok_or(err("bad stroke width"))?
+                    .clamp(0.5, 512.),
             })
         }
     };
@@ -420,6 +440,9 @@ fn parse_geometry(
     let visible = next("missing visible")? == "1";
     let locked = next("missing locked")? == "1";
     let name = unescape(parts.next().unwrap_or("")).ok_or(err("bad node name"))?;
+    if x.abs() > 1e6 || y.abs() > 1e6 || !(0. ..=1e5).contains(&w) || !(0. ..=1e5).contains(&h) {
+        return Err(err("geometry out of bounds"));
+    }
     let mut xform = Xform::new(Vec2::new(x, y), Vec2::new(w, h));
     xform.rotation = rotation;
     Ok((
@@ -566,7 +589,14 @@ pub fn export_svg(doc: &Document) -> String {
         let x = node.xform;
         let center = x.center();
         out.push_str("<g");
-        if x.rotation != 0. {
+        // Line, polygon, star and path points are emitted in world
+        // coordinates already; rotating the group would apply the
+        // node rotation twice.
+        let world_geometry = matches!(
+            node.kind,
+            Kind::Line | Kind::Polygon { .. } | Kind::Star { .. } | Kind::Path { .. }
+        );
+        if x.rotation != 0. && !world_geometry {
             let _ = write!(
                 out,
                 " transform=\"rotate({:?} {:?} {:?})\"",
@@ -607,6 +637,10 @@ pub fn export_svg(doc: &Document) -> String {
                     a.x, a.y, b.x, b.y
                 );
                 paint_attrs(node, &mut out);
+                if node.stroke.is_none() {
+                    let color = node.fill.unwrap_or([255, 255, 255, 255]);
+                    let _ = write!(out, " stroke=\"{}\" stroke-width=\"2\"", hex(color));
+                }
                 out.push_str("/>");
             }
             Kind::Polygon { .. } | Kind::Star { .. } => {
@@ -646,6 +680,9 @@ pub fn export_svg(doc: &Document) -> String {
                     }
                     out.push('"');
                     paint_attrs(node, &mut out);
+                    if !closed {
+                        out.push_str(" fill=\"none\"");
+                    }
                     out.push_str("/>");
                 }
             }
@@ -654,25 +691,41 @@ pub fn export_svg(doc: &Document) -> String {
                 size,
                 align,
             } => {
+                let widest = content
+                    .split('\n')
+                    .map(|line| line.chars().count())
+                    .max()
+                    .unwrap_or(0) as f32
+                    * 6.
+                    * size;
                 let (anchor, tx) = match align {
                     Align::Left => ("start", x.origin.x),
-                    Align::Center => ("middle", center.x),
-                    Align::Right => ("end", x.origin.x + x.size.x),
+                    Align::Center => ("middle", x.origin.x + (x.size.x.max(widest)) * 0.5),
+                    Align::Right => ("end", x.origin.x + x.size.x.max(widest)),
                 };
                 let _ = write!(
                     out,
-                    "<text x=\"{:?}\" y=\"{:?}\" font-family=\"monospace\" font-size=\"{:?}\" text-anchor=\"{anchor}\"",
+                    "<text xml:space=\"preserve\" x=\"{:?}\" y=\"{:?}\" font-family=\"monospace\" font-size=\"{:?}\" text-anchor=\"{anchor}\"",
                     tx,
                     x.origin.y + 7. * size,
                     7. * size
                 );
-                paint_attrs(node, &mut out);
+                // The canvas text renderer draws fill only.
+                match node.fill {
+                    Some(color) => {
+                        let _ = write!(out, " fill=\"{}\"", hex(color));
+                    }
+                    None => out.push_str(" fill=\"none\""),
+                }
+                if node.opacity < 255 {
+                    let _ = write!(out, " opacity=\"{:.3}\"", f32::from(node.opacity) / 255.);
+                }
                 out.push('>');
                 for (index, line) in content.split('\n').enumerate() {
                     if index == 0 {
                         xml_escape(line, &mut out);
                     } else {
-                        let _ = write!(out, "<tspan x=\"{:?}\" dy=\"{:?}\">", tx, 8. * size);
+                        let _ = write!(out, "<tspan x=\"{:?}\" dy=\"{:?}\">", tx, 9. * size);
                         xml_escape(line, &mut out);
                         out.push_str("</tspan>");
                     }

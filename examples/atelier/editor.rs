@@ -313,6 +313,7 @@ struct Presented {
     status: String,
     dirty: bool,
     snap: bool,
+    hover_row: i64,
 }
 
 pub struct Editor {
@@ -339,7 +340,7 @@ pub struct Editor {
     pub route: &'static str,
     pub doc_path: Option<std::path::PathBuf>,
     pub status: String,
-    saved_version: u64,
+    saved_version: Option<u64>,
     canvas_origin: Vec2,
     last_size: [f32; 2],
     shift_l: bool,
@@ -375,7 +376,7 @@ fn history_cap(nodes: usize) -> usize {
 impl Editor {
     pub fn new(doc: Document) -> Self {
         let version_counter = doc.version;
-        let saved_version = doc.version;
+        let saved_version = Some(doc.version);
         let font = BitmapFont::new(&crate::GLYPHS, Some('?')).expect("shared glyph table is valid");
         Self {
             doc,
@@ -560,6 +561,18 @@ impl Editor {
             || presented.status != self.status
             || presented.dirty != self.is_dirty()
             || presented.snap != self.snap_enabled
+            || presented.hover_row != self.hover_row(size)
+    }
+
+    fn hover_row(&self, size: [f32; 2]) -> i64 {
+        let layout_now = layout::compute(size);
+        let Some(rows) = layout_now.layers_rows_rect() else {
+            return -1;
+        };
+        if !layout::rect_contains(rows, self.pointer) {
+            return -1;
+        }
+        ((self.pointer.y - rows.origin.y) / layout::ROW_H) as i64
     }
 
     pub fn mark_presented(&mut self, size: [f32; 2]) {
@@ -571,6 +584,7 @@ impl Editor {
         let guides = self.snap_guides.len();
         let focus = self.focus_index();
         let dirty = self.is_dirty();
+        let hover_row = self.hover_row(size);
         let presented = self.presented.get_or_insert_with(|| Presented {
             doc_version: 0,
             origin_bits: [0; 2],
@@ -590,6 +604,7 @@ impl Editor {
             status: String::new(),
             dirty: false,
             snap: false,
+            hover_row: -1,
         });
         presented.doc_version = self.doc.version;
         presented.origin_bits = [
@@ -611,12 +626,13 @@ impl Editor {
         presented.layer_scroll = self.layer_scroll;
         presented.slider = self.slider.is_some();
         presented.snap = self.snap_enabled;
+        presented.hover_row = hover_row;
         presented.status.clone_from(&self.status);
         presented.dirty = dirty;
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.doc.version != self.saved_version
+        self.saved_version != Some(self.doc.version)
     }
 
     fn default_doc_path(&self) -> std::path::PathBuf {
@@ -629,7 +645,7 @@ impl Editor {
         let path = self.default_doc_path();
         match std::fs::write(&path, crate::file::serialize(&self.doc)) {
             Ok(()) => {
-                self.saved_version = self.doc.version;
+                self.saved_version = Some(self.doc.version);
                 self.status = format!("Saved {}", path.display());
                 self.doc_path = Some(path);
             }
@@ -645,8 +661,9 @@ impl Editor {
         match loaded {
             Ok(doc) => {
                 self.doc = doc;
+                self.grid = crate::model::SpatialGrid::default();
                 self.version_counter = self.doc.version;
-                self.saved_version = self.doc.version;
+                self.saved_version = Some(self.doc.version);
                 self.selection.clear();
                 self.undo.clear();
                 self.redo.clear();
@@ -732,6 +749,8 @@ impl Editor {
         self.doc.version = self.version_counter;
         self.drag = Drag::None;
         self.drag_snapshot = None;
+        self.slider = None;
+        self.saved_version = None;
         self.pen = None;
         self.text_edit = None;
         self.snap_guides.clear();
@@ -1399,6 +1418,7 @@ impl Editor {
     }
 
     pub fn cut_selection(&mut self) {
+        self.end_drag_for_structural_edit();
         self.copy_selection();
         self.delete_selection();
     }
@@ -1954,8 +1974,14 @@ impl Editor {
         let Kind::Text { content, .. } = &mut node.kind else {
             return;
         };
+        let before = (content.len(), content.matches('\n').count());
         let cursor = &mut edit.cursor;
         f(content, cursor);
+        if (content.len(), content.matches('\n').count()) == before {
+            // Deleting at a boundary changed nothing; do not resize
+            // or invalidate the document.
+            return;
+        }
         self.doc.touch();
         self.update_text_size(id);
     }
@@ -2017,6 +2043,26 @@ impl Editor {
     fn text_key(&mut self, key: Key) {
         let shift = self.shift_held();
         let ctrl = self.ctrl_held();
+        if ctrl {
+            match key {
+                Key::S => {
+                    self.commit_text_edit();
+                    self.save_document();
+                    return;
+                }
+                Key::O => {
+                    self.commit_text_edit();
+                    self.open_document();
+                    return;
+                }
+                Key::E => {
+                    self.commit_text_edit();
+                    self.export_svg();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if ctrl && key == Key::A {
             if let Some(edit) = &mut self.text_edit {
                 let len = self
@@ -2244,7 +2290,11 @@ impl Editor {
         let Focus::Field(field) = self.focus else {
             return true;
         };
-        let text = self.edit_buffer.trim().to_string();
+        let text = if field == FieldId::TextContent {
+            self.edit_buffer.clone()
+        } else {
+            self.edit_buffer.trim().to_string()
+        };
         match field {
             FieldId::DocName => {
                 if text.is_empty() {
@@ -2325,10 +2375,10 @@ impl Editor {
                 let old_xform = self.doc.get(id).map(|node| node.xform);
                 if let Some(node) = self.doc.get_mut(id) {
                     match field {
-                        FieldId::X => node.xform.origin.x = value,
-                        FieldId::Y => node.xform.origin.y = value,
-                        FieldId::W => node.xform.size.x = value.max(MIN_SIZE),
-                        FieldId::H => node.xform.size.y = value.max(MIN_SIZE),
+                        FieldId::X => node.xform.origin.x = value.clamp(-1e6, 1e6),
+                        FieldId::Y => node.xform.origin.y = value.clamp(-1e6, 1e6),
+                        FieldId::W => node.xform.size.x = value.clamp(MIN_SIZE, 1e5),
+                        FieldId::H => node.xform.size.y = value.clamp(MIN_SIZE, 1e5),
                         FieldId::Rotation => node.xform.rotation = value.to_radians(),
                         FieldId::Opacity => {
                             node.opacity = (value.clamp(0., 100.) / 100. * 255.).round() as u8
@@ -2342,7 +2392,7 @@ impl Editor {
                             let color = node.stroke.map_or(INK, |stroke| stroke.color);
                             node.stroke = Some(Stroke {
                                 color,
-                                width: value.max(0.5),
+                                width: value.clamp(0.5, 512.),
                             });
                         }
                         FieldId::FontSize => {
@@ -2444,6 +2494,21 @@ impl Editor {
     }
 
     fn field_key(&mut self, key: Key) {
+        if self.ctrl_held() {
+            match key {
+                Key::S | Key::O | Key::E => {
+                    if self.commit_field() {
+                        match key {
+                            Key::S => self.save_document(),
+                            Key::O => self.open_document(),
+                            _ => self.export_svg(),
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         match key {
             Key::ENTER => {
                 self.commit_field();
@@ -2628,7 +2693,11 @@ impl Editor {
             InspectorButton::TextLeft
             | InspectorButton::TextCenter
             | InspectorButton::TextRight => {
-                let Some(id) = self.single().map(|node| node.id) else {
+                let Some(id) = self
+                    .single()
+                    .filter(|node| matches!(node.kind, Kind::Text { .. }))
+                    .map(|node| node.id)
+                else {
                     return;
                 };
                 let align = match button {
@@ -2668,7 +2737,12 @@ impl Editor {
     }
 
     fn handle_inspector_press(&mut self, layout_now: layout::Layout) -> bool {
-        if layout_now.inspector.is_none() {
+        let Some(panel) = layout_now.inspector else {
+            return false;
+        };
+        // Sections below the panel bottom are not drawn; their hit
+        // rects must not act either.
+        if self.pointer.y > panel.origin.y + panel.size.height {
             return false;
         }
         for field in FieldId::ORDER {
@@ -2777,7 +2851,8 @@ impl Editor {
                             pointer = snap_point_to_grid(pointer, 16., 6. / self.camera.zoom);
                         }
                         let next = Self::resized(*start, *handle, pointer, *start_world);
-                        let (id, start, subtree) = (*id, *start, subtree.clone());
+                        let (id, start) = (*id, *start);
+                        let subtree = std::mem::take(subtree);
                         if let Some(node) = self.doc.get_mut(id)
                             && node.xform != next
                         {
@@ -2812,9 +2887,14 @@ impl Editor {
                                         .rotate(-start.rotation);
                                     let scaled = Vec2::new(offset.x * ratio.x, offset.y * ratio.y);
                                     let center = next.center() + scaled.rotate(start.rotation);
+                                    let relative = saved.xform.rotation - start.rotation;
+                                    let local_size = saved.xform.size.rotate(relative);
+                                    let scaled_size =
+                                        Vec2::new(local_size.x * ratio.x, local_size.y * ratio.y)
+                                            .rotate(-relative);
                                     node.xform.size = Vec2::new(
-                                        (saved.xform.size.x * ratio.x).max(MIN_SIZE),
-                                        (saved.xform.size.y * ratio.y).max(MIN_SIZE),
+                                        scaled_size.x.abs().max(MIN_SIZE),
+                                        scaled_size.y.abs().max(MIN_SIZE),
                                     );
                                     node.xform.origin = center - node.xform.size * 0.5;
                                     node.xform.rotation = saved.xform.rotation;
@@ -2844,6 +2924,9 @@ impl Editor {
                                 }
                             }
                         }
+                        if let Drag::Resize { subtree: slot, .. } = &mut self.drag {
+                            *slot = subtree;
+                        }
                     }
                     Drag::Rotate {
                         id,
@@ -2861,7 +2944,8 @@ impl Editor {
                             let step = std::f32::consts::PI / 12.;
                             rotation = (rotation / step).round() * step;
                         }
-                        let (id, start, subtree) = (*id, *start, subtree.clone());
+                        let (id, start) = (*id, *start);
+                        let subtree = std::mem::take(subtree);
                         if let Some(node) = self.doc.get_mut(id)
                             && node.xform.rotation != rotation
                         {
@@ -2869,7 +2953,9 @@ impl Editor {
                             self.doc.touch();
                         }
                         let delta = rotation - start.rotation;
-                        if delta != 0. {
+                        {
+                            // Rebuild even at delta zero so returning
+                            // to the start angle restores descendants.
                             for saved in &subtree {
                                 if let Some(node) = self.doc.nodes.get_mut(saved.index) {
                                     let turned = start.center()
@@ -2879,6 +2965,9 @@ impl Editor {
                                     node.xform.rotation = saved.xform.rotation + delta;
                                 }
                             }
+                        }
+                        if let Drag::Rotate { subtree: slot, .. } = &mut self.drag {
+                            *slot = subtree;
                         }
                     }
                     Drag::Create { cur_world, .. } => *cur_world = world,
@@ -2978,6 +3067,9 @@ impl Editor {
                         if !self.commit_field() {
                             return;
                         }
+                    }
+                    if layout_now.in_chrome(self.pointer) && self.text_edit.is_some() {
+                        self.commit_text_edit();
                     }
                     if self.handle_topbar_press(layout_now, size) {
                         return;
@@ -3497,14 +3589,14 @@ fn write_num(out: &mut String, value: f32) {
         let _ = write!(out, "{}", value.round() as i64);
         return;
     }
-    let mut text = format!("{value:.2}");
-    while text.ends_with('0') {
-        text.pop();
+    let start = out.len();
+    let _ = write!(out, "{value:.2}");
+    while out[start..].ends_with('0') {
+        out.pop();
     }
-    if text.ends_with('.') {
-        text.pop();
+    if out[start..].ends_with('.') {
+        out.pop();
     }
-    out.push_str(&text);
 }
 
 fn line_bounds(content: &str, at: usize) -> (usize, usize) {
