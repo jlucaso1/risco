@@ -48,14 +48,16 @@ use alloc::vec::Vec;
 
 mod kernel;
 mod plan;
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 pub(crate) mod pool;
 mod target;
 #[cfg(feature = "textures")]
 mod textured;
 
-#[cfg(feature = "std")]
-pub(crate) use pool::WorkerPool;
+#[cfg(feature = "soft-executor")]
+pub use pool::SoftExecutor;
+#[cfg(any(feature = "std", feature = "soft-executor"))]
+pub(crate) use pool::StripPool;
 
 pub(crate) use kernel::{
     FlatBlend, FlatCtx, WorldBlend, WorldCtx, WorldSegment, backdrop_verdict_for, flat_block_for,
@@ -65,10 +67,10 @@ pub(crate) use kernel::{
 pub(crate) use plan::{
     BlendMode, Build, SlimTri, SlimWorldTri, WorldTriRaw, eval_world_pixel, normalize_world,
 };
-#[cfg(all(feature = "std", feature = "mesh3d"))]
+#[cfg(all(any(feature = "std", feature = "soft-executor"), feature = "mesh3d"))]
 pub(crate) use target::WORLD_DISPATCH_MIN_TRIS;
 pub(crate) use target::ensure_depth_buffer;
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 pub(crate) use target::{
     BACKDROP_DISPATCH_MIN_WORK, FLAT_DISPATCH_MIN_WORK, WORLD_DISPATCH_MIN_WORK,
     backdrop_work_estimate, flat_work_estimate, world_work_estimate,
@@ -147,7 +149,7 @@ pub(crate) struct RowBands {
 /// worker invocation, which keeps its entries in batch order
 /// without a compaction copy. Segment headers past the active
 /// count keep their buffers for later, larger batches.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 pub(crate) struct ScratchPlans {
     pub(crate) world_segments: Vec<Vec<Option<WorldEntry>>>,
     /// Triangle count the active world segments were built for.

@@ -2,11 +2,13 @@
 //! handling, retained streams and world drawing.
 
 use crate::PixelFormat;
+#[cfg(all(feature = "soft-executor", not(feature = "std"), not(test)))]
+use crate::float::Float as _;
 use crate::offscreen::{
     Node, Span, Target, blend_over_stored_straight, clamp_ceil_u32, clamp_floor_u32,
     covered_weights, ordered_nodes, rect_span_z, src_from_weights, weights_at,
 };
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 use crate::offscreen::{batch_z_steps, tri_rows_overlap};
 use crate::{BACKDROP_DEPTH, Batch, DrawResult, Error, Vertex, reserve_exact};
 
@@ -128,7 +130,7 @@ const SPAN_REJECT_MIN_WIDTH: u32 = 128;
 /// costs more than the parallel saving. Each triangle contributes
 /// at most 4,096 pixels so a few wide spans on the rect copy path
 /// cannot push a small batch over the line.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 pub(crate) const FLAT_DISPATCH_MIN_WORK: u64 = 600_000;
 
 /// Second flat dispatch floor for batches the rect-span copy path
@@ -136,7 +138,7 @@ pub(crate) const FLAT_DISPATCH_MIN_WORK: u64 = 600_000;
 /// a batch of solid rect pairs pays more in rescans than the
 /// serial draw saves, while general triangles cost the serial
 /// span walk per row and win from the split far sooner.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 pub(crate) const FLAT_DISPATCH_MIXED_MIN_WORK: u64 = 150_000;
 
 /// Mixed-batch dispatch floor while the pool workers are parked
@@ -150,7 +152,7 @@ pub(crate) const FLAT_DISPATCH_MIXED_MIN_WORK: u64 = 150_000;
 /// floor sits at the top of that crossover bracket. Jobs that
 /// follow a recent job keep the hot floor above, where the
 /// wake is already paid.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 pub(crate) const FLAT_DISPATCH_MIXED_COLD_MIN_WORK: u64 = 400_000;
 
 /// Minimum world triangles before an indexed draw dispatches to
@@ -159,14 +161,14 @@ pub(crate) const FLAT_DISPATCH_MIXED_COLD_MIN_WORK: u64 = 400_000;
 /// count estimates work without sampling projections. At 48 the
 /// Sunward crystal layer (60 triangles) measured faster
 /// dispatched at eight threads.
-#[cfg(all(feature = "std", feature = "mesh3d"))]
+#[cfg(all(any(feature = "std", feature = "soft-executor"), feature = "mesh3d"))]
 pub(crate) const WORLD_DISPATCH_MIN_TRIS: usize = 48;
 
 /// Minimum sampled projected bounding-box pixels before a world
 /// batch dispatches to the pool. A few huge triangles cost as
 /// much serially as many small ones, so the gate measures area,
 /// not count.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 pub(crate) const WORLD_DISPATCH_MIN_WORK: u64 = 200_000;
 
 /// Minimum target pixels before a standalone clear dispatches to
@@ -176,7 +178,7 @@ pub(crate) const WORLD_DISPATCH_MIN_WORK: u64 = 200_000;
 /// the next dispatched draw instead, so this floor governs
 /// borrowed surfaces and composition clears without a
 /// dispatched layer ahead.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 const CLEAR_DISPATCH_MIN_PIXELS: u64 = 1 << 20;
 
 /// Minimum visible bounding-box pixels before a backdrop batch
@@ -186,13 +188,13 @@ const CLEAR_DISPATCH_MIN_PIXELS: u64 = 1 << 20;
 /// much serially as a dense small batch. Capping at a few
 /// thousand pixels per triangle kept a handful of huge backdrop
 /// triangles on the serial path while they dominated the frame.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 pub(crate) const BACKDROP_DISPATCH_MIN_WORK: u64 = 200_000;
 
 /// Stride that samples at most 48 triangles evenly across a
 /// batch for the dispatch estimates. Sampling keeps the gate
 /// near-free on large batches.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn estimate_stride(count: usize) -> usize {
     count.div_ceil(48).max(1)
 }
@@ -200,7 +202,7 @@ fn estimate_stride(count: usize) -> usize {
 /// Scale a sampled area sum back to the whole batch. Non-finite
 /// extents count as unbounded work, which keeps hostile batches
 /// on the dispatched path they had before.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn scaled_work(sample_sum: f64, samples: u64, count: u64) -> u64 {
     if !sample_sum.is_finite() {
         return u64::MAX;
@@ -218,7 +220,7 @@ fn scaled_work(sample_sum: f64, samples: u64, count: u64) -> u64 {
 /// once the dispatch decision is positive. Callers compare the
 /// returned estimate against the same threshold, so returning
 /// `min_work` on this path preserves every decision.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn estimate_reached(sample_sum: f64, planned: f64, count: usize, min_work: u64) -> bool {
     sample_sum * count as f64 / planned >= min_work as f64
 }
@@ -226,7 +228,7 @@ fn estimate_reached(sample_sum: f64, planned: f64, count: usize, min_work: u64) 
 /// Capped bounding-box work of a flat batch for the dispatch
 /// gate, estimated from evenly spaced samples. Stops sampling
 /// once the estimate provably reaches `min_work`.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 pub(crate) fn flat_work_estimate(batch: &Batch, min_work: u64) -> u64 {
     let triangles = batch.vertices().as_chunks::<3>().0;
     let stride = estimate_stride(triangles.len());
@@ -266,7 +268,7 @@ pub(crate) fn flat_work_estimate(batch: &Batch, min_work: u64) -> u64 {
 /// to even indices the way the draw loop pairs triangles, keeps
 /// the check at most 48 rect tests. Mixed batches answer false
 /// as soon as a sampled pair is a general triangle.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn flat_samples_all_rect_pairs<const IGNORE_Z: bool>(
     batch: &Batch,
     width: u32,
@@ -296,7 +298,7 @@ fn flat_samples_all_rect_pairs<const IGNORE_Z: bool>(
 /// dispatch gate. Behind-camera samples project to nothing and
 /// contribute no area. Stops sampling once the estimate provably
 /// reaches `min_work`.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 pub(crate) fn world_work_estimate(
     batch: &Batch,
     proj: &super::Projection,
@@ -343,7 +345,7 @@ pub(crate) fn world_work_estimate(
 /// extent the rasterizer walks, so offscreen triangles cost
 /// nothing here. Unlike [`flat_work_estimate`] there is no
 /// per-triangle cap.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 pub(crate) fn backdrop_work_estimate(batch: &Batch, width: u32, height: u32, min_work: u64) -> u64 {
     let triangles = batch.vertices().as_chunks::<3>().0;
     if triangles.is_empty() || width == 0 || height == 0 {
@@ -436,7 +438,7 @@ fn cache_enforce_cap(cache: &mut Vec<super::PlanCache>) {
 
 /// One batch draw split over row strips. Payloads borrow the
 /// batch and projection for the duration of the pool job.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 enum StripJob<'x> {
     BatchZ {
         batch: &'x Batch,
@@ -484,8 +486,8 @@ enum StripJob<'x> {
 
 /// Shared read data plus the disjoint pixel and depth bases for
 /// one strip job. Lives on the calling thread stack while
-/// `WorkerPool::run` blocks, so raw pointers stay valid.
-#[cfg(feature = "std")]
+/// the pool job blocks, so raw pointers stay valid.
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 struct StripCtx<'x> {
     pixels_base: *mut u8,
     depth_base: *mut f32,
@@ -512,7 +514,7 @@ struct StripCtx<'x> {
     job: StripJob<'x>,
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 impl StripCtx<'_> {
     fn subtarget(&self, top: u32, bottom: u32) -> Target<'_> {
         // SAFETY: Strip row ranges are disjoint and cover the
@@ -644,7 +646,7 @@ impl StripCtx<'_> {
     }
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn strip_ctx(ptr: *mut core::ffi::c_void) -> &'static StripCtx<'static> {
     // SAFETY: The context lives on the dispatching thread stack
     // for the whole pool job. The job blocks until every strip
@@ -652,7 +654,7 @@ fn strip_ctx(ptr: *mut core::ffi::c_void) -> &'static StripCtx<'static> {
     unsafe { &*ptr.cast::<StripCtx<'static>>() }
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn flat_entry_overlaps(entry: &super::FlatEntry, top: u32, bottom: u32, height: u32) -> bool {
     match entry {
         super::FlatEntry::Plan(plan) => plan.y_start() < bottom && plan.y_end() > top,
@@ -669,7 +671,7 @@ fn flat_entry_overlaps(entry: &super::FlatEntry, top: u32, bottom: u32, height: 
     }
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn strip_run_clear(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
     let ctx = strip_ctx(ptr);
     let StripJob::Clear { color, fill_depth } = ctx.job else {
@@ -683,7 +685,7 @@ fn strip_run_clear(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize
     ctx.finish(id, top, bottom, &sub);
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn strip_run_batch_z(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
     let ctx = strip_ctx(ptr);
     let StripJob::BatchZ { batch, ignore_z } = ctx.job else {
@@ -710,7 +712,7 @@ fn strip_run_batch_z(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usi
 /// whose rows the strip cannot touch. Shared by the retained
 /// stream and scratch runners so both visit entries in batch
 /// order with the same overlap test.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn strip_run_flat_entries(
     ctx: &StripCtx<'_>,
     plans: &[Option<super::FlatEntry>],
@@ -728,7 +730,7 @@ fn strip_run_flat_entries(
     ctx.finish(id, top, bottom, &sub);
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn strip_run_flat_stream(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
     let ctx = strip_ctx(ptr);
     let StripJob::FlatStream { index } = ctx.job else {
@@ -755,7 +757,7 @@ fn strip_run_flat_stream(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id:
 /// a band index the runner scans every entry instead. Band lists
 /// preserve batch order, so per-pixel order matches serial replay
 /// either way.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 #[allow(clippy::too_many_arguments)]
 fn strip_run_world_entries<'a, R, I>(
     ctx: &StripCtx<'_>,
@@ -800,7 +802,7 @@ fn strip_run_world_entries<'a, R, I>(
     }
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn strip_run_world_stream(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
     let ctx = strip_ctx(ptr);
     let StripJob::WorldStream { index } = ctx.job else {
@@ -835,7 +837,7 @@ fn strip_run_world_stream(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id
     );
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn strip_run_world_batch(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
     let ctx = strip_ctx(ptr);
     let StripJob::WorldBatch { batch, proj } = ctx.job else {
@@ -852,7 +854,7 @@ fn strip_run_world_batch(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id:
     ctx.finish(id, top, bottom, &sub);
 }
 
-#[cfg(all(feature = "std", feature = "mesh3d"))]
+#[cfg(all(any(feature = "std", feature = "soft-executor"), feature = "mesh3d"))]
 fn strip_run_indexed(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
     let ctx = strip_ctx(ptr);
     let StripJob::IndexedWorld {
@@ -877,7 +879,7 @@ fn strip_run_indexed(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usi
     ctx.finish(id, top, bottom, &sub);
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn strip_run_backdrop(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
     let ctx = strip_ctx(ptr);
     let StripJob::Backdrop { batch } = ctx.job else {
@@ -905,7 +907,7 @@ fn strip_run_backdrop(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: us
 /// (never rejects) when the slice cannot cover the bounds, so
 /// callers fall back to the scalar entry, the safe direction
 /// for the guard policy below.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn depth_rejects_rect(
     depth: &[f32],
     width: u32,
@@ -937,7 +939,7 @@ fn depth_rejects_rect(
 
 /// Rectangle an entry can draw into, as a superset of the
 /// pixels its rasterizer touches.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn world_entry_bounds(entry: super::WorldEntry, width: u32, height: u32) -> (u32, u32, u32, u32) {
     match entry {
         super::WorldEntry::Plan(plan) => {
@@ -978,7 +980,7 @@ fn world_entry_bounds(entry: super::WorldEntry, width: u32, height: u32) -> (u32
 /// so this fold matches the serial buffer. Coverage, the
 /// inverse-w check and the range test mirror
 /// `eval_world_pixel`.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn apply_world_entry_depth(
     entry: super::WorldEntry,
     sim: &mut [f32],
@@ -1060,7 +1062,7 @@ fn apply_world_entry_depth(
 /// and serial stored depths differ by at most a cast-boundary
 /// f32 ulp. Requiring this much more than the serial margins
 /// keeps a simulated reject sound at the serial turn.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 const SIM_REJECT_MARGIN: f64 = 2e-7;
 
 /// Classify one projected world triangle into a scratch entry.
@@ -1071,12 +1073,12 @@ const SIM_REJECT_MARGIN: f64 = 2e-7;
 /// in parallel ranges cannot reproduce that ordering, and the
 /// retained streams establish that per-triangle classification
 /// alone keeps the bytes identical to the scalar reference.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn world_entry_for(
     raw: Option<super::WorldTriRaw>,
     width: u32,
     height: u32,
-    #[cfg(feature = "std")] depth: &[f32],
+    #[cfg(any(feature = "std", feature = "soft-executor"))] depth: &[f32],
 ) -> Option<super::WorldEntry> {
     let raw = raw?;
     // Mirror the serial culling decisions in
@@ -1104,7 +1106,7 @@ fn world_entry_for(
         super::Build::Plan(plan) => Some(super::WorldEntry::Plan(plan)),
         super::Build::Skip => None,
         super::Build::Ineligible => {
-            #[cfg(feature = "std")]
+            #[cfg(any(feature = "std", feature = "soft-executor"))]
             {
                 let xs = [raw.screen[0][0], raw.screen[1][0], raw.screen[2][0]];
                 let x0 = clamp_floor_u32(xs.iter().copied().fold(f64::INFINITY, f64::min), width);
@@ -1124,7 +1126,7 @@ fn world_entry_for(
 /// entries bucket into bands of this many rows so strip
 /// runners visit only entries overlapping their chunk
 /// instead of rescanning the whole batch per chunk.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 const BAND_ROWS: u32 = 16;
 
 /// Triangles per scratch world segment. One build invocation
@@ -1132,24 +1134,24 @@ const BAND_ROWS: u32 = 16;
 /// construction and culled triangles never take a slot. The
 /// size is a power of two so a band reference packs its segment
 /// and local position into one word with a shift.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 const WORLD_SEGMENT_TRIS: usize = 64;
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 const WORLD_SEGMENT_SHIFT: u32 = 6;
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 const _: () = assert!(WORLD_SEGMENT_TRIS == (1usize << WORLD_SEGMENT_SHIFT));
 
 /// Pack a scratch segment position into a band reference.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn pack_world_segment_ref(segment: usize, local: usize) -> u32 {
     debug_assert!(local < WORLD_SEGMENT_TRIS);
     ((segment as u32) << WORLD_SEGMENT_SHIFT) | local as u32
 }
 
 /// Decode a packed scratch segment reference.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn unpack_world_segment_ref(reference: u32) -> (usize, usize) {
     (
         (reference >> WORLD_SEGMENT_SHIFT) as usize,
@@ -1161,7 +1163,7 @@ fn unpack_world_segment_ref(reference: u32) -> (usize, usize) {
 /// local order. Positions past a segment's stored entries
 /// (culled triangles and segment tails) read as `None`, which
 /// keeps batch order across the gaps.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn scratch_world_slot(
     segments: &[Vec<Option<super::WorldEntry>>],
     position: usize,
@@ -1175,7 +1177,7 @@ fn scratch_world_slot(
 }
 
 /// Mutable form of [`scratch_world_slot`].
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn scratch_world_slot_mut(
     segments: &mut [Vec<Option<super::WorldEntry>>],
     position: usize,
@@ -1191,7 +1193,7 @@ fn scratch_world_slot_mut(
 /// capacity tracks the segment's dense count within one block
 /// rather than holding the whole segment size. On allocation
 /// failure the caller abandons the build and falls back.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn push_scratch_world_entry(
     segment: &mut Vec<Option<super::WorldEntry>>,
     entry: super::WorldEntry,
@@ -1205,19 +1207,19 @@ fn push_scratch_world_entry(
 
 /// Row range source for the band builder: one stored entry
 /// and the rows it can draw into. `None` rows draw nothing.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 trait WorldBandEntry {
     fn band_rows(&self, height: u32) -> Option<(u32, u32)>;
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 impl WorldBandEntry for super::WorldEntry {
     fn band_rows(&self, height: u32) -> Option<(u32, u32)> {
         world_entry_rows(self, height)
     }
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 impl WorldBandEntry for Option<super::WorldEntry> {
     fn band_rows(&self, height: u32) -> Option<(u32, u32)> {
         match self {
@@ -1229,7 +1231,7 @@ impl WorldBandEntry for Option<super::WorldEntry> {
 
 /// Row range an entry can draw into, as a superset of the
 /// rows its rasterizer touches. `None` draws nothing.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn world_entry_rows(entry: &super::WorldEntry, height: u32) -> Option<(u32, u32)> {
     match entry {
         super::WorldEntry::Plan(plan) => Some((plan.y_start(), plan.y_end())),
@@ -1264,7 +1266,7 @@ fn world_entry_rows(entry: &super::WorldEntry, height: u32) -> Option<(u32, u32)
 /// count that fits the u32 offsets this index stores. The
 /// fill pass still visits every band an entry spans to write
 /// its reference there in batch order.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn build_world_bands_into<'a, E, I, F>(
     mut entries: F,
     height: u32,
@@ -1345,7 +1347,7 @@ where
 /// failure, and the strip runner falls back to scanning every
 /// entry per chunk then. References are plan indices, the
 /// same values the retained runner resolves through its list.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn build_world_bands(plans: &[Option<super::WorldEntry>], height: u32) -> Option<super::RowBands> {
     if height == 0 || plans.len() > u32::MAX as usize {
         return None;
@@ -1377,7 +1379,7 @@ fn build_world_bands(plans: &[Option<super::WorldEntry>], height: u32) -> Option
 /// Build one scratch segment from a batch triangle range, in
 /// batch order. Returns false when a segment allocation fails;
 /// the caller then abandons the whole build.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 #[allow(clippy::too_many_arguments)]
 fn fill_scratch_world_segment_batch(
     segment: &mut Vec<Option<super::WorldEntry>>,
@@ -1404,7 +1406,7 @@ fn fill_scratch_world_segment_batch(
     true
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn strip_run_build_world(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
     let ctx = strip_ctx(ptr);
     let StripJob::BuildWorld { batch, proj } = ctx.job else {
@@ -1448,7 +1450,7 @@ fn strip_run_build_world(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id:
 /// Build one scratch segment from flattened instance ranges,
 /// in flattened order. Returns false when a segment allocation
 /// fails; the caller then abandons the whole build.
-#[cfg(all(feature = "std", feature = "mesh3d"))]
+#[cfg(all(any(feature = "std", feature = "soft-executor"), feature = "mesh3d"))]
 #[allow(clippy::too_many_arguments)]
 fn fill_scratch_world_segment_indexed(
     segment: &mut Vec<Option<super::WorldEntry>>,
@@ -1491,7 +1493,7 @@ fn fill_scratch_world_segment_indexed(
     true
 }
 
-#[cfg(all(feature = "std", feature = "mesh3d"))]
+#[cfg(all(any(feature = "std", feature = "soft-executor"), feature = "mesh3d"))]
 fn strip_run_build_indexed(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
     let ctx = strip_ctx(ptr);
     let StripJob::BuildIndexed {
@@ -1533,7 +1535,7 @@ fn strip_run_build_indexed(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, i
     }
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn strip_run_build_flat(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
     let _ = id;
     let ctx = strip_ctx(ptr);
@@ -1553,7 +1555,7 @@ fn strip_run_build_flat(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: 
     }
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn strip_run_scratch_world(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
     let ctx = strip_ctx(ptr);
     if !matches!(ctx.job, StripJob::ScratchWorld) {
@@ -1581,7 +1583,7 @@ fn strip_run_scratch_world(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, i
     );
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "soft-executor"))]
 fn strip_run_scratch_flat(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, id: usize) {
     let ctx = strip_ctx(ptr);
     if !matches!(ctx.job, StripJob::ScratchFlat) {
@@ -1609,7 +1611,7 @@ impl Target<'_> {
     /// worker. Row jobs pass the target height. Plan-build jobs
     /// pass a triangle count instead and read the range as
     /// triangle indices; the pool only splits ranges.
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", feature = "soft-executor"))]
     fn run_ranges(
         &mut self,
         job: StripJob<'_>,
@@ -1675,7 +1677,7 @@ impl Target<'_> {
         );
     }
 
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", feature = "soft-executor"))]
     fn run_strips(&mut self, job: StripJob<'_>, run: super::pool::StripRun) {
         let threads = self.pool.expect("run_strips requires a pool").threads();
         // BatchZ span jobs visit the simulated loop steps per
@@ -1778,7 +1780,7 @@ impl Target<'_> {
         self.simd_batch_ok = all_ok;
     }
 
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", feature = "soft-executor"))]
     #[cfg(not(test))]
     fn strips_enabled(&self) -> bool {
         // Strip jobs replay premultiplied RGBA8 writers. Other
@@ -1786,7 +1788,7 @@ impl Target<'_> {
         self.format == PixelFormat::Rgba8Premultiplied && self.pool.is_some() && self.height >= 64
     }
 
-    #[cfg(all(test, feature = "std"))]
+    #[cfg(all(test, any(feature = "std", feature = "soft-executor")))]
     fn strips_enabled(&self) -> bool {
         self.format == PixelFormat::Rgba8Premultiplied
             && self.pool.is_some()
@@ -1794,7 +1796,7 @@ impl Target<'_> {
             && !self.skip_simd
     }
 
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", feature = "soft-executor"))]
     pub(crate) fn dispatch_batch_z<const IGNORE_Z: bool>(&mut self, batch: &Batch) -> bool {
         if !self.strips_enabled() || batch.vertices().is_empty() {
             return false;
@@ -1854,7 +1856,7 @@ impl Target<'_> {
     /// Simulate one dynamic batch's loop steps into the scratch
     /// for the BatchZ strip job. Runs on the calling thread
     /// before dispatch; capacity persists across draws.
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", feature = "soft-executor"))]
     fn build_batch_steps<const IGNORE_Z: bool>(&mut self, batch: &Batch) -> bool {
         // SAFETY: Only the calling thread touches the scratch
         // here; no strip job runs while it builds.
@@ -1862,7 +1864,7 @@ impl Target<'_> {
         batch_z_steps::<IGNORE_Z>(batch, self.width, self.height, &mut scratch.batch_steps)
     }
 
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", feature = "soft-executor"))]
     fn dispatch_world_batch(&mut self, batch: &Batch, proj: &super::Projection) -> bool {
         if !self.strips_enabled() || batch.vertices().is_empty() {
             return false;
@@ -1892,7 +1894,7 @@ impl Target<'_> {
         true
     }
 
-    #[cfg(all(feature = "std", feature = "mesh3d"))]
+    #[cfg(all(any(feature = "std", feature = "soft-executor"), feature = "mesh3d"))]
     fn dispatch_indexed(
         &mut self,
         mesh: &crate::Mesh,
@@ -1923,7 +1925,7 @@ impl Target<'_> {
         true
     }
 
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", feature = "soft-executor"))]
     pub(crate) fn dispatch_clear(
         &mut self,
         color: crate::Color,
@@ -1947,7 +1949,7 @@ impl Target<'_> {
         true
     }
 
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", feature = "soft-executor"))]
     fn dispatch_backdrop(&mut self, batch: &Batch) -> bool {
         if !self.strips_enabled() || batch.vertices().is_empty() {
             return false;
@@ -1969,7 +1971,7 @@ impl Target<'_> {
     /// active segments keep their stale entries: both build
     /// jobs clear their segment before appending, so stale
     /// contents are never read.
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", feature = "soft-executor"))]
     fn scratch_world_size(&mut self, total: usize) -> bool {
         if u32::try_from(total).is_err() {
             return false;
@@ -1993,7 +1995,7 @@ impl Target<'_> {
     /// failure. Build jobs write only their worker's oks slot,
     /// which the pool reset before the job, so any false slot
     /// here is a failed segment append.
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", feature = "soft-executor"))]
     fn scratch_build_ok(&self) -> bool {
         self.pool
             .expect("scratch build requires a pool")
@@ -2004,7 +2006,7 @@ impl Target<'_> {
 
     /// Size the flat scratch for `total` entries and clear it.
     /// Same calling-thread contract as `scratch_world_size`.
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", feature = "soft-executor"))]
     fn scratch_flat_size(&mut self, total: usize) -> bool {
         if u32::try_from(total).is_err() {
             return false;
@@ -2024,7 +2026,7 @@ impl Target<'_> {
     /// calling thread. Entry order inside each band is batch
     /// order, so per-pixel blend and depth order matches the
     /// serial draw exactly. Returns false on capacity failure.
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", feature = "soft-executor"))]
     fn band_scratch_world(&mut self) -> bool {
         let height = self.height;
         // SAFETY: Only the calling thread touches the scratch
@@ -2254,7 +2256,7 @@ impl Target<'_> {
     /// built by a single invocation in batch order. Returns
     /// false when capacity cannot be reserved, leaving the
     /// per-strip batch job as the fallback.
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", feature = "soft-executor"))]
     fn build_scratch_world(&mut self, batch: &Batch, proj: &super::Projection) -> bool {
         let total = batch.vertices().as_chunks::<3>().0.len();
         if !self.scratch_world_size(total) {
@@ -2278,7 +2280,7 @@ impl Target<'_> {
     /// segments in parallel over flattened (instance,
     /// triangle) segment ranges. Returns false on capacity
     /// failure, leaving the per-strip indexed job as fallback.
-    #[cfg(all(feature = "std", feature = "mesh3d"))]
+    #[cfg(all(any(feature = "std", feature = "soft-executor"), feature = "mesh3d"))]
     fn build_scratch_indexed(
         &mut self,
         mesh: &crate::Mesh,
@@ -2319,7 +2321,7 @@ impl Target<'_> {
     /// triangle ranges. Returns false on the same eligibility
     /// exits as the retained builder, leaving the per-strip span
     /// job as the fallback for rect and z-crossing batches.
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", feature = "soft-executor"))]
     fn build_scratch_flat(&mut self, batch: &Batch) -> bool {
         if !self.flat_batch_eligible(batch) {
             return false;
@@ -3166,7 +3168,7 @@ impl Target<'_> {
         let skip = self.skip_simd;
         #[cfg(not(test))]
         let skip = false;
-        #[cfg(feature = "std")]
+        #[cfg(any(feature = "std", feature = "soft-executor"))]
         if !skip && self.dispatch_world_batch(batch, proj) {
             return;
         }
@@ -3227,9 +3229,9 @@ impl Target<'_> {
                 match self.build_world_stream(batch, proj) {
                     Some(plans) => {
                         let (width, height) = (self.width, self.height);
-                        #[cfg(feature = "std")]
+                        #[cfg(any(feature = "std", feature = "soft-executor"))]
                         let bands = build_world_bands(&plans, height);
-                        #[cfg(not(feature = "std"))]
+                        #[cfg(not(any(feature = "std", feature = "soft-executor")))]
                         let bands: Option<super::RowBands> = None;
                         if !retention_fits(retention_bytes(
                             batch.vertices().len(),
@@ -4774,7 +4776,7 @@ impl Target<'_> {
             #[cfg(feature = "mesh3d")]
             super::Projection::View(view) => crate::projected_matrix(self.width, self.height, view),
         };
-        #[cfg(feature = "std")]
+        #[cfg(any(feature = "std", feature = "soft-executor"))]
         if self.dispatch_indexed(mesh, instances, &base) {
             return;
         }
@@ -4804,7 +4806,7 @@ impl Target<'_> {
             self.draw_batch_z::<true>(batch);
             return;
         }
-        #[cfg(feature = "std")]
+        #[cfg(any(feature = "std", feature = "soft-executor"))]
         if self.dispatch_backdrop(batch) {
             return;
         }
@@ -5639,7 +5641,7 @@ mod tests {
         assert!(!retention_fits(None));
     }
 
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", feature = "soft-executor"))]
     #[test]
     fn rect_pair_sampling_pins_mixed_batches() -> DrawResult {
         let color: crate::Color = [200, 30, 30, 255];
@@ -5665,7 +5667,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "std"))]
+#[cfg(all(test, any(feature = "std", feature = "soft-executor")))]
 mod band_tests {
     use super::*;
 

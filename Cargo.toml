@@ -31,6 +31,7 @@ vector = []
 mesh3d = []
 soft = []
 soft-present = []
+soft-executor = ["soft"]
 embed = ["window"]
 
 [[example]]
