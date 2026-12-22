@@ -21,13 +21,15 @@ struct SlotSpec {
 }
 
 /// What a slot holds. An image slot tracks the image id. A font slot
-/// tracks its owning dynamic font. A fixed font slot owns neither and
-/// never updates. The revision last uploaded sits beside the identity.
+/// tracks its owning dynamic font, and only vector-font builds can
+/// create one. A fixed font slot owns neither and never updates. The
+/// revision last uploaded sits beside the identity.
 #[derive(Clone, Copy, Default)]
 enum SlotIdentity {
     Image {
         id: u64,
     },
+    #[cfg(feature = "vector-font")]
     Font {
         font_id: u64,
     },
