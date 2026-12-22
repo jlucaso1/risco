@@ -224,8 +224,12 @@ impl Painter {
             PANEL_EDGE,
         )?;
         let doc_focused = editor.focus == Focus::Field(FieldId::DocName);
+        let doc_value_owned;
         let doc_value: &str = if doc_focused {
             &editor.edit_buffer
+        } else if editor.is_dirty() {
+            doc_value_owned = format!("{} *", editor.doc.name);
+            &doc_value_owned
         } else {
             &editor.doc.name
         };
@@ -264,6 +268,32 @@ impl Painter {
             true,
             editor.snap_enabled,
         )?;
+        for (button, label) in [
+            (TopButton::Save, "Save"),
+            (TopButton::Open, "Open"),
+            (TopButton::Export, "Export"),
+        ] {
+            draw_button(
+                &mut self.ui,
+                font,
+                layout_now.top_button_rect(button),
+                label,
+                true,
+                false,
+            )?;
+        }
+        if !editor.status.is_empty() {
+            draw_fitted(
+                &mut self.ui,
+                font,
+                &editor.status,
+                layout_now.topbar.origin.x + PAD + 544.,
+                layout_now.topbar.origin.y + 16.,
+                1.,
+                220.,
+                TEXT_DIM,
+            )?;
+        }
         draw_button(
             &mut self.ui,
             font,

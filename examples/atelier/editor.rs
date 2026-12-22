@@ -295,6 +295,8 @@ struct Presented {
     field_error: bool,
     layer_scroll: usize,
     slider: bool,
+    status: String,
+    dirty: bool,
 }
 
 pub struct Editor {
@@ -319,6 +321,9 @@ pub struct Editor {
     last_layer_selection: Vec<NodeId>,
     pub slider: Option<SliderKind>,
     pub route: &'static str,
+    pub doc_path: Option<std::path::PathBuf>,
+    pub status: String,
+    saved_version: u64,
     canvas_origin: Vec2,
     last_size: [f32; 2],
     shift_l: bool,
@@ -353,6 +358,7 @@ fn history_cap(nodes: usize) -> usize {
 impl Editor {
     pub fn new(doc: Document) -> Self {
         let version_counter = doc.version;
+        let saved_version = doc.version;
         let font = BitmapFont::new(&crate::GLYPHS, Some('?')).expect("shared glyph table is valid");
         Self {
             doc,
@@ -376,6 +382,9 @@ impl Editor {
             last_layer_selection: Vec::new(),
             slider: None,
             route: "Vulkan",
+            doc_path: None,
+            status: String::new(),
+            saved_version,
             canvas_origin: Vec2::new(0., 0.),
             last_size: [0., 0.],
             shift_l: false,
@@ -530,6 +539,8 @@ impl Editor {
             || presented.field_error != self.field_error
             || presented.layer_scroll != self.layer_scroll
             || presented.slider != self.slider.is_some()
+            || presented.status != self.status
+            || presented.dirty != self.is_dirty()
     }
 
     pub fn mark_presented(&mut self, size: [f32; 2]) {
@@ -540,6 +551,7 @@ impl Editor {
         let text = self.text_summary();
         let guides = self.snap_guides.len();
         let focus = self.focus_index();
+        let dirty = self.is_dirty();
         let presented = self.presented.get_or_insert_with(|| Presented {
             doc_version: 0,
             origin_bits: [0; 2],
@@ -556,6 +568,8 @@ impl Editor {
             field_error: false,
             layer_scroll: 0,
             slider: false,
+            status: String::new(),
+            dirty: false,
         });
         presented.doc_version = self.doc.version;
         presented.origin_bits = [
@@ -576,6 +590,65 @@ impl Editor {
         presented.field_error = self.field_error;
         presented.layer_scroll = self.layer_scroll;
         presented.slider = self.slider.is_some();
+        presented.status.clone_from(&self.status);
+        presented.dirty = dirty;
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.doc.version != self.saved_version
+    }
+
+    fn default_doc_path(&self) -> std::path::PathBuf {
+        self.doc_path
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("atelier.atelier"))
+    }
+
+    pub fn save_document(&mut self) {
+        let path = self.default_doc_path();
+        match std::fs::write(&path, crate::file::serialize(&self.doc)) {
+            Ok(()) => {
+                self.saved_version = self.doc.version;
+                self.status = format!("Saved {}", path.display());
+                self.doc_path = Some(path);
+            }
+            Err(error) => self.status = format!("Save failed: {error}"),
+        }
+    }
+
+    pub fn open_document(&mut self) {
+        let path = self.default_doc_path();
+        let loaded = std::fs::read_to_string(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|text| crate::file::parse(&text).map_err(|error| error.to_string()));
+        match loaded {
+            Ok(doc) => {
+                self.doc = doc;
+                self.version_counter = self.doc.version;
+                self.saved_version = self.doc.version;
+                self.selection.clear();
+                self.undo.clear();
+                self.redo.clear();
+                self.drag = Drag::None;
+                self.drag_snapshot = None;
+                self.pen = None;
+                self.text_edit = None;
+                self.focus = Focus::Canvas;
+                self.fitted = false;
+                self.layer_scroll = 0;
+                self.status = format!("Opened {}", path.display());
+                self.doc_path = Some(path);
+            }
+            Err(error) => self.status = format!("Open failed: {error}"),
+        }
+    }
+
+    pub fn export_svg(&mut self) {
+        let path = self.default_doc_path().with_extension("svg");
+        match std::fs::write(&path, crate::file::export_svg(&self.doc)) {
+            Ok(()) => self.status = format!("Exported {}", path.display()),
+            Err(error) => self.status = format!("Export failed: {error}"),
+        }
     }
 
     fn push_history(&mut self, snapshot: Document) {
@@ -2329,6 +2402,9 @@ impl Editor {
             TopButton::Undo => self.undo(),
             TopButton::Redo => self.redo(),
             TopButton::Snap => self.snap_enabled = !self.snap_enabled,
+            TopButton::Save => self.save_document(),
+            TopButton::Open => self.open_document(),
+            TopButton::Export => self.export_svg(),
             TopButton::ZoomIn | TopButton::ZoomOut | TopButton::ZoomPct => {
                 let canvas = layout::compute(size).canvas_size();
                 let origin = self.canvas_origin;
@@ -2356,6 +2432,9 @@ impl Editor {
             TopButton::Undo,
             TopButton::Redo,
             TopButton::Snap,
+            TopButton::Save,
+            TopButton::Open,
+            TopButton::Export,
             TopButton::ZoomOut,
             TopButton::ZoomPct,
             TopButton::ZoomIn,
@@ -3052,6 +3131,9 @@ impl Editor {
         if self.ctrl_held() {
             match key {
                 Key::Q => self.quit = true,
+                Key::S => self.save_document(),
+                Key::O => self.open_document(),
+                Key::E => self.export_svg(),
                 Key::Z => {
                     if self.shift_held() {
                         self.redo();
@@ -4411,5 +4493,32 @@ mod tests {
         editor.mark_presented(SIZE);
         assert_eq!(editor.presented.as_ref().unwrap().selection.as_ptr(), ptr);
         assert!(!editor.visual_dirty(SIZE));
+    }
+
+    #[test]
+    fn save_open_and_export_round_trip_through_disk() {
+        let dir = std::env::temp_dir().join(format!("atelier-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.atelier");
+        let mut editor = Editor::new(demo_document());
+        editor.doc_path = Some(path.clone());
+        assert!(!editor.is_dirty());
+        editor.selection = vec![editor.doc.nodes[1].id];
+        editor.delete_selection();
+        assert!(editor.is_dirty());
+        let saved_nodes = editor.doc.nodes.clone();
+        editor.save_document();
+        assert!(!editor.is_dirty());
+        assert!(editor.status.starts_with("Saved"));
+        editor.export_svg();
+        let svg = std::fs::read_to_string(dir.join("doc.svg")).unwrap();
+        assert!(svg.contains("<svg "));
+        let mut reopened = Editor::new(Document::empty("blank"));
+        reopened.doc_path = Some(path);
+        reopened.open_document();
+        assert_eq!(reopened.doc.nodes, saved_nodes);
+        assert!(!reopened.is_dirty());
+        assert!(reopened.status.starts_with("Opened"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
