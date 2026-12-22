@@ -74,6 +74,48 @@ fn finite(text: &str) -> Option<f32> {
     value.is_finite().then_some(value)
 }
 
+/// Serialize only when the result reopens: live geometry the
+/// parser would reject (oversized anchors after an inspector
+/// resize, stroke widths, node/anchor counts) is an error here,
+/// before the caller replaces the previous saved file.
+pub fn serialize_checked(doc: &Document) -> Result<String, &'static str> {
+    if doc.nodes.len() > MAX_NODES {
+        return Err("too many nodes to save");
+    }
+    for node in &doc.nodes {
+        let x = node.xform;
+        let bounded = x.origin.x.is_finite()
+            && x.origin.y.is_finite()
+            && x.origin.x.abs() <= 1e8
+            && x.origin.y.abs() <= 1e8
+            && (0. ..=1e8).contains(&x.size.x)
+            && (0. ..=1e8).contains(&x.size.y)
+            && x.rotation.is_finite()
+            && node.corner_radius.is_finite()
+            && node
+                .stroke
+                .is_none_or(|stroke| (0. ..=1e6).contains(&stroke.width));
+        if !bounded {
+            return Err("geometry out of saveable bounds");
+        }
+        if let Kind::Path { anchors, .. } = &node.kind {
+            if anchors.len() > MAX_ANCHORS {
+                return Err("too many anchors to save");
+            }
+            let anchors_bounded = anchors.iter().all(|anchor| {
+                [Some(anchor.pos), anchor.in_handle, anchor.out_handle]
+                    .into_iter()
+                    .flatten()
+                    .all(|point| point.x.abs() <= 1e8 && point.y.abs() <= 1e8)
+            });
+            if !anchors_bounded {
+                return Err("anchor out of saveable bounds");
+            }
+        }
+    }
+    Ok(serialize(doc))
+}
+
 pub fn serialize(doc: &Document) -> String {
     let mut out = String::with_capacity(256 + doc.nodes.len() * 128);
     out.push_str("atelier 1\nname ");
@@ -556,7 +598,7 @@ fn paint_attrs_fill(node: &Node, fill: Option<Color>, out: &mut String) {
     if let Some(stroke) = node.stroke {
         let _ = write!(
             out,
-            " stroke=\"{}\" stroke-width=\"{:?}\"",
+            " stroke=\"{}\" stroke-width=\"{:?}\" stroke-linejoin=\"round\"",
             hex(stroke.color),
             stroke.width
         );
@@ -926,5 +968,26 @@ mod tests {
             node 2 0 group 0 0 10 10 0 - - 255 0 1 0 b\n\
             node 3 1 rect 0 0 5 5 0 - - 255 0 1 0 c\n";
         assert!(parse(text).is_err());
+    }
+
+    #[test]
+    fn serialize_checked_rejects_unreopenable_geometry() {
+        let mut doc = demo_document();
+        assert!(serialize_checked(&doc).is_ok());
+        let path = doc
+            .nodes
+            .iter_mut()
+            .find(|node| matches!(node.kind, Kind::Path { .. }))
+            .expect("demo has a path");
+        if let Kind::Path { anchors, .. } = &mut path.kind {
+            anchors[0].pos = Vec2::new(2e8, 0.);
+        }
+        assert!(serialize_checked(&doc).is_err());
+    }
+
+    #[test]
+    fn svg_strokes_use_round_joins_inside_the_viewbox_pad() {
+        let svg = export_svg(&demo_document());
+        assert!(svg.contains("stroke-linejoin=\"round\""), "{svg}");
     }
 }

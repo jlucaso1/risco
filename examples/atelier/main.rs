@@ -447,7 +447,7 @@ fn main() -> DrawResult {
                 std::process::exit(2);
             }
         };
-        if let Err(error) = std::fs::write(path, file::export_svg(&document)) {
+        if let Err(error) = editor::write_atomic(path, &file::export_svg(&document)) {
             eprintln!("cannot write {}: {error}", path.display());
             std::process::exit(2);
         }

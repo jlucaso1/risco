@@ -310,6 +310,10 @@ impl Painter {
         texture: Option<Texture>,
         font: BitmapFont<'_>,
     ) -> DrawResult<Composition<'_, LAYERS>> {
+        // A resize-only redraw carries no input to synchronize
+        // the layout; overlays must use the same canvas origin
+        // the shapes are drawn with.
+        editor.sync_layout(size);
         let camera = editor.camera;
         let zoom = camera.zoom;
         editor.grid.ensure(&editor.doc);

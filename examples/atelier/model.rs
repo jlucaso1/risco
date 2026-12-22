@@ -702,6 +702,24 @@ impl Document {
         }
     }
 
+    /// Per-node effective visibility: a node is hidden when it or
+    /// any ancestor is invisible, matching the spatial grid, the
+    /// painter and SVG export. One traversal over the contiguous
+    /// subtree layout.
+    pub fn effective_visible(&self) -> Vec<bool> {
+        let mut out = Vec::with_capacity(self.nodes.len());
+        let mut stack: Vec<(NodeId, bool)> = Vec::new();
+        for node in &self.nodes {
+            while stack.last().is_some_and(|(id, _)| Some(*id) != node.parent) {
+                stack.pop();
+            }
+            let hidden = stack.last().is_some_and(|(_, hidden)| *hidden) || !node.visible;
+            stack.push((node.id, hidden));
+            out.push(!hidden);
+        }
+        out
+    }
+
     /// Wrap nodes that share a parent in a new group inserted at the
     /// first selected position. Returns the group id. The caller picks
     /// the group bounds and rotation.
@@ -709,10 +727,25 @@ impl Document {
         if ids.len() < 2 || !group.kind.is_container() {
             return None;
         }
-        let parent = self.get(ids[0])?.parent;
-        if ids
+        // Resolve the selected roots in one scan: repeated linear
+        // get/index/contains per root is quadratic on stress
+        // documents. Sorted ids give binary-search membership.
+        let mut sorted: Vec<NodeId> = ids.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut roots: Vec<usize> = Vec::with_capacity(sorted.len());
+        for (index, node) in self.nodes.iter().enumerate() {
+            if sorted.binary_search(&node.id).is_ok() {
+                roots.push(index);
+            }
+        }
+        if roots.len() != sorted.len() {
+            return None;
+        }
+        let parent = self.nodes[roots[0]].parent;
+        if roots
             .iter()
-            .any(|id| self.get(*id).is_none_or(|node| node.parent != parent))
+            .any(|&index| self.nodes[index].parent != parent)
         {
             return None;
         }
@@ -720,8 +753,7 @@ impl Document {
         // roots would leave descendants behind and break the
         // contiguous subtree invariant.
         let mut moving: Vec<usize> = Vec::new();
-        for &id in ids {
-            let index = self.index(id)?;
+        for &index in &roots {
             let (start, end) = self.subtree_range(index);
             moving.extend(start..end);
         }
@@ -739,7 +771,7 @@ impl Document {
                     out.push(group.clone());
                     placed = true;
                 }
-                if ids.contains(&node.id) {
+                if sorted.binary_search(&node.id).is_ok() {
                     node.parent = Some(group_id);
                 }
                 kids.push(node);
@@ -748,9 +780,8 @@ impl Document {
             }
         }
         let at = out.iter().position(|node| node.id == group_id)? + 1;
-        for (offset, kid) in kids.into_iter().enumerate() {
-            out.insert(at + offset, kid);
-        }
+        // One splice memmove, not one insert (suffix shift) per kid.
+        out.splice(at..at, kids);
         self.nodes = out;
         self.touch();
         Some(group_id)
@@ -781,10 +812,15 @@ impl Document {
 
     /// Union of the axis aligned bounds of the given nodes.
     pub fn union_aabb(&self, ids: &[NodeId]) -> Option<(Vec2, Vec2)> {
+        let mut sorted: Vec<NodeId> = ids.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
         let mut lo: Option<Vec2> = None;
         let mut hi: Option<Vec2> = None;
-        for &id in ids {
-            let Some(node) = self.get(id) else { continue };
+        for node in &self.nodes {
+            if sorted.binary_search(&node.id).is_err() {
+                continue;
+            }
             let (node_lo, node_hi) = node.xform.aabb();
             lo = Some(match lo {
                 Some(current) => Vec2::new(current.x.min(node_lo.x), current.y.min(node_lo.y)),

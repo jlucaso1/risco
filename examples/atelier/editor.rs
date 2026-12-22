@@ -382,6 +382,38 @@ fn clamp_size(size: Vec2) -> Vec2 {
     )
 }
 
+/// Child size and relative rotation after a container resize.
+/// The child's basis vectors scale independently in the container
+/// frame; rotating the size diagonal instead lets its components
+/// cancel (a 100x200 child at 45 degrees collapsed to 1x300 when
+/// the frame tripled in width). Shear cannot be represented in
+/// an Xform, so the new rotation follows the scaled x axis and
+/// each dimension is its basis vector's length.
+fn scaled_child(size: Vec2, relative: f32, ratio: Vec2) -> (Vec2, f32) {
+    let (sin, cos) = relative.sin_cos();
+    let axis_x = Vec2::new(size.x * cos * ratio.x, size.x * sin * ratio.y);
+    let axis_y = Vec2::new(-size.y * sin * ratio.x, size.y * cos * ratio.y);
+    (
+        clamp_size(Vec2::new(axis_x.len(), axis_y.len())),
+        axis_x.y.atan2(axis_x.x),
+    )
+}
+
+/// Write via a same-directory temporary file and rename, so a
+/// failed write never truncates the previous document.
+pub(crate) fn write_atomic(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "atelier".to_string());
+    let tmp = path.with_file_name(format!(".{name}.tmp{}", std::process::id()));
+    let result = std::fs::write(&tmp, contents).and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// Scale a descendant path's anchors by a container resize. Anchor
 /// coordinates live in the child's own frame, so the container-axis
 /// ratios apply between rotations by the child's relative angle;
@@ -694,7 +726,14 @@ impl Editor {
 
     pub fn save_document(&mut self) {
         let path = self.default_doc_path();
-        match std::fs::write(&path, crate::file::serialize(&self.doc)) {
+        let text = match crate::file::serialize_checked(&self.doc) {
+            Ok(text) => text,
+            Err(message) => {
+                self.status = format!("Save failed: {message}");
+                return;
+            }
+        };
+        match write_atomic(&path, &text) {
             Ok(()) => {
                 self.saved_version = Some(self.doc.version);
                 self.status = format!("Saved {}", path.display());
@@ -745,7 +784,7 @@ impl Editor {
 
     pub fn export_svg(&mut self) {
         let path = self.default_doc_path().with_extension("svg");
-        match std::fs::write(&path, crate::file::export_svg(&self.doc)) {
+        match write_atomic(&path, &crate::file::export_svg(&self.doc)) {
             Ok(()) => self.status = format!("Exported {}", path.display()),
             Err(error) => self.status = format!("Export failed: {error}"),
         }
@@ -1113,6 +1152,9 @@ impl Editor {
         if handle.north() {
             size.y = (start.size.y - delta_local.y).max(MIN_SIZE);
         }
+        // Clamp before anchoring: at the size limit the unclamped
+        // width would move the opposite edge.
+        let size = clamp_size(size);
         let anchor_old = Vec2::new(
             if handle.west() {
                 start.size.x * 0.5
@@ -1147,7 +1189,6 @@ impl Editor {
             },
         );
         let center = anchor_world - anchor_new.rotate(start.rotation);
-        let size = clamp_size(size);
         Xform {
             origin: clamp_origin(center - size * 0.5),
             size,
@@ -1442,12 +1483,14 @@ impl Editor {
     }
 
     fn cycle_selection(&mut self, reverse: bool) {
+        let visible = self.doc.effective_visible();
         let ids: Vec<NodeId> = self
             .doc
             .nodes
             .iter()
-            .filter(|node| node.visible && !node.locked && !matches!(node.kind, Kind::Group))
-            .map(|node| node.id)
+            .zip(&visible)
+            .filter(|(node, shown)| **shown && !node.locked && !matches!(node.kind, Kind::Group))
+            .map(|(node, _)| node.id)
             .collect();
         if ids.is_empty() {
             self.selection.clear();
@@ -1472,59 +1515,64 @@ impl Editor {
         if roots.is_empty() {
             return;
         }
-        self.push_undo_before();
-        let mut indexed: Vec<(usize, NodeId)> = roots
+        // Resolve root subtrees once, in document order.
+        let mut spans: Vec<(usize, usize)> = roots
             .iter()
-            .filter_map(|id| self.doc.index(*id).map(|at| (at, *id)))
+            .filter_map(|id| self.doc.index(*id))
+            .map(|index| self.doc.subtree_range(index))
             .collect();
-        indexed.sort_unstable_by_key(|(at, _)| std::cmp::Reverse(*at));
+        spans.sort_unstable();
+        spans.dedup();
+        let clones_needed: usize = spans.iter().map(|(start, end)| end - start).sum();
+        // Preflight ID capacity: a partial duplicate inserted
+        // before mint() fails would leave the document changed
+        // but not marked dirty. NodeId::new rejects 0, so the
+        // last mintable id is u32::MAX - 1.
+        if clones_needed == 0
+            || u64::from(self.doc.next_id) + clones_needed as u64 > u64::from(u32::MAX)
+        {
+            return;
+        }
+        self.push_undo_before();
+        // One traversal building originals interleaved with their
+        // clones. Inserting each clone separately shifts the
+        // suffix per node and is quadratic on stress documents.
+        let mut out: Vec<Node> = Vec::with_capacity(self.doc.nodes.len() + clones_needed);
         let mut fresh_roots: Vec<NodeId> = Vec::new();
-        for (_, id) in indexed {
-            let Some(index) = self.doc.index(id) else {
-                continue;
-            };
-            let (start, end) = self.doc.subtree_range(index);
-            let slice: Vec<Node> = self.doc.nodes[start..end].to_vec();
-            let mut map: Vec<(NodeId, NodeId)> = Vec::with_capacity(slice.len());
-            for old in &slice {
-                let Some(new) = self.doc.mint() else {
-                    return;
-                };
-                map.push((old.id, new));
-            }
-            let remap = |parent: Option<NodeId>| -> Option<NodeId> {
-                parent.and_then(|parent| {
-                    map.iter()
-                        .find(|(old, _)| *old == parent)
-                        .map(|(_, new)| *new)
-                        .or(Some(parent))
-                })
-            };
-            let mut clones: Vec<Node> = slice
-                .into_iter()
-                .map(|mut node| {
-                    node.id = map
-                        .iter()
-                        .find(|(old, _)| *old == node.id)
-                        .map(|(_, new)| *new)
-                        .expect("map covers the slice");
-                    node.parent = remap(node.parent);
+        let mut span_iter = spans.iter().peekable();
+        let mut index = 0;
+        while index < self.doc.nodes.len() {
+            if span_iter.peek().is_some_and(|(start, _)| *start == index) {
+                let (start, end) = *span_iter.next().expect("peeked");
+                let slice: Vec<Node> = self.doc.nodes[start..end].to_vec();
+                let mut map: Vec<(NodeId, NodeId)> = Vec::with_capacity(slice.len());
+                for old in &slice {
+                    let new = self.doc.mint().expect("capacity preflighted");
+                    map.push((old.id, new));
+                }
+                out.extend(slice.iter().cloned());
+                for (slot, old) in slice.iter().enumerate() {
+                    let mut node = old.clone();
+                    node.id = map[slot].1;
+                    node.parent = old.parent.map(|parent| {
+                        map.iter()
+                            .find(|(seen, _)| *seen == parent)
+                            .map_or(parent, |(_, new)| *new)
+                    });
                     node.xform.origin = clamp_origin(node.xform.origin + Vec2::new(16., 16.));
-                    node
-                })
-                .collect();
-            // Inserted after the original subtree. Reverse processing
-            // keeps earlier indices valid.
-            let (_, insert_at) = self.doc.subtree_range(index);
-            for (offset, clone) in clones.drain(..).enumerate() {
-                self.doc.nodes.insert(insert_at + offset, clone);
-            }
-            if let Some((_, new_root)) = map.first() {
-                fresh_roots.push(*new_root);
+                    out.push(node);
+                }
+                if let Some((_, root)) = map.first() {
+                    fresh_roots.push(*root);
+                }
+                index = end;
+            } else {
+                out.push(self.doc.nodes[index].clone());
+                index += 1;
             }
         }
+        self.doc.nodes = out;
         self.doc.touch();
-        fresh_roots.sort_by_key(|id| self.doc.index(*id).unwrap_or(usize::MAX));
         self.selection = fresh_roots;
     }
 
@@ -1549,6 +1597,10 @@ impl Editor {
 
     pub fn paste(&mut self) {
         if self.clipboard.is_empty() {
+            return;
+        }
+        let clones_needed: usize = self.clipboard.iter().map(Vec::len).sum();
+        if u64::from(self.doc.next_id) + clones_needed as u64 > u64::from(u32::MAX) {
             return;
         }
         self.push_undo_before();
@@ -1636,6 +1688,16 @@ impl Editor {
         for id in groups {
             children.extend(self.doc.ungroup(id));
         }
+        // Nested groups in one selection: an inner group can be
+        // both a returned child and dissolved itself, and shared
+        // children can repeat. Keep live ids once, in order.
+        let mut seen: Vec<NodeId> = Vec::new();
+        children.retain(|id| {
+            self.doc.get(*id).is_some() && !seen.contains(id) && {
+                seen.push(*id);
+                true
+            }
+        });
         self.selection = children;
     }
 
@@ -1720,12 +1782,14 @@ impl Editor {
     }
 
     pub fn select_all(&mut self) {
+        let visible = self.doc.effective_visible();
         self.selection = self
             .doc
             .nodes
             .iter()
-            .filter(|node| node.visible && !node.locked && !matches!(node.kind, Kind::Group))
-            .map(|node| node.id)
+            .zip(&visible)
+            .filter(|(node, shown)| **shown && !node.locked && !matches!(node.kind, Kind::Group))
+            .map(|(node, _)| node.id)
             .collect();
     }
 
@@ -1783,8 +1847,9 @@ impl Editor {
     }
 
     fn pen_anchor_at(&self, screen: Vec2) -> Option<(NodeId, usize, Anchor, Xform)> {
-        for node in self.doc.nodes.iter().rev() {
-            if !node.visible || node.locked {
+        let visible = self.doc.effective_visible();
+        for (node, shown) in self.doc.nodes.iter().zip(&visible).rev() {
+            if !shown || node.locked {
                 continue;
             }
             let Kind::Path { anchors, .. } = &node.kind else {
@@ -1801,8 +1866,9 @@ impl Editor {
     }
 
     fn pen_handle_at(&self, screen: Vec2) -> Option<(NodeId, usize, bool, Anchor, Xform)> {
-        for node in self.doc.nodes.iter().rev() {
-            if !node.visible || node.locked {
+        let visible = self.doc.effective_visible();
+        for (node, shown) in self.doc.nodes.iter().zip(&visible).rev() {
+            if !shown || node.locked {
                 continue;
             }
             let Kind::Path { anchors, .. } = &node.kind else {
@@ -2617,11 +2683,9 @@ impl Editor {
                     let center = new.center() + scaled.rotate(old.rotation);
                     let old_child_size = node.xform.size;
                     let relative = node.xform.rotation - old.rotation;
-                    let local_size = old_child_size.rotate(relative);
-                    let scaled_size =
-                        Vec2::new(local_size.x * ratio.x, local_size.y * ratio.y).rotate(-relative);
-                    node.xform.size =
-                        clamp_size(Vec2::new(scaled_size.x.abs(), scaled_size.y.abs()));
+                    let (new_size, new_relative) = scaled_child(old_child_size, relative, ratio);
+                    node.xform.size = new_size;
+                    node.xform.rotation = old.rotation + new_relative;
                     node.xform.origin = clamp_origin(center - node.xform.size * 0.5);
                     if let Kind::Path { anchors, .. } = &mut node.kind {
                         scale_descendant_anchors(
@@ -2692,15 +2756,19 @@ impl Editor {
     }
 
     pub fn ensure_layer_visible(&mut self, layout_now: layout::Layout) {
+        // Clamp against the current viewport first: enlarging the
+        // window until every row fits must not leave a stale
+        // scroll offset hiding the leading rows.
+        let visible = layout_now.layer_visible_rows();
+        let total = self.doc.nodes.len();
+        self.layer_scroll = self.layer_scroll.min(total.saturating_sub(visible));
         if self.selection == self.last_layer_selection {
             return;
         }
         self.last_layer_selection = self.selection.clone();
-        let visible = layout_now.layer_visible_rows();
         if visible == 0 {
             return;
         }
-        let total = self.doc.nodes.len();
         if let Some(row) = self
             .doc
             .nodes
@@ -3039,17 +3107,12 @@ impl Editor {
                                     let scaled = Vec2::new(offset.x * ratio.x, offset.y * ratio.y);
                                     let center = next.center() + scaled.rotate(start.rotation);
                                     let relative = saved.xform.rotation - start.rotation;
-                                    let local_size = saved.xform.size.rotate(relative);
-                                    let scaled_size =
-                                        Vec2::new(local_size.x * ratio.x, local_size.y * ratio.y)
-                                            .rotate(-relative);
-                                    node.xform.size = clamp_size(Vec2::new(
-                                        scaled_size.x.abs(),
-                                        scaled_size.y.abs(),
-                                    ));
+                                    let (new_size, new_relative) =
+                                        scaled_child(saved.xform.size, relative, ratio);
+                                    node.xform.size = new_size;
                                     node.xform.origin =
                                         clamp_origin(center - node.xform.size * 0.5);
-                                    node.xform.rotation = saved.xform.rotation;
+                                    node.xform.rotation = start.rotation + new_relative;
                                     if let (Kind::Path { anchors, .. }, Some(kept)) =
                                         (&mut node.kind, &saved.anchors)
                                     {
@@ -5165,5 +5228,167 @@ mod tests {
             "{:?}",
             anchors[1].pos
         );
+    }
+
+    #[test]
+    fn hidden_container_descendants_stay_out_of_keyboard_selection() {
+        let mut doc = Document::empty("t");
+        let frame_id = doc.mint().unwrap();
+        let mut frame = Node::new(
+            frame_id,
+            "frame",
+            Kind::Frame,
+            Xform::new(Vec2::new(0., 0.), Vec2::new(200., 200.)),
+        );
+        frame.visible = false;
+        doc.add_top(frame);
+        let child_id = doc.mint().unwrap();
+        doc.add_child(
+            frame_id,
+            Node::new(
+                child_id,
+                "child",
+                Kind::Rect,
+                Xform::new(Vec2::new(10., 10.), Vec2::new(50., 50.)),
+            ),
+        )
+        .unwrap();
+        let loose_id = doc.mint().unwrap();
+        doc.add_top(Node::new(
+            loose_id,
+            "loose",
+            Kind::Rect,
+            Xform::new(Vec2::new(300., 10.), Vec2::new(50., 50.)),
+        ));
+        let mut editor = Editor::new(doc);
+        editor.select_all();
+        assert_eq!(editor.selection, [loose_id]);
+        editor.selection.clear();
+        editor.cycle_selection(false);
+        assert_eq!(editor.selection, [loose_id]);
+        editor.cycle_selection(false);
+        assert_eq!(editor.selection, [loose_id]);
+    }
+
+    #[test]
+    fn ungroup_nested_selection_keeps_live_unique_children() {
+        let mut doc = Document::empty("t");
+        let outer = doc.mint().unwrap();
+        doc.add_top(Node::new(
+            outer,
+            "outer",
+            Kind::Group,
+            Xform::new(Vec2::new(0., 0.), Vec2::new(200., 200.)),
+        ));
+        let inner = doc.mint().unwrap();
+        doc.add_child(
+            outer,
+            Node::new(
+                inner,
+                "inner",
+                Kind::Group,
+                Xform::new(Vec2::new(0., 0.), Vec2::new(100., 100.)),
+            ),
+        )
+        .unwrap();
+        let mut leaves = Vec::new();
+        for at in 0..2 {
+            let leaf = doc.mint().unwrap();
+            doc.add_child(
+                inner,
+                Node::new(
+                    leaf,
+                    "leaf",
+                    Kind::Rect,
+                    Xform::new(Vec2::new(at as f32 * 60., 0.), Vec2::new(50., 50.)),
+                ),
+            )
+            .unwrap();
+            leaves.push(leaf);
+        }
+        let mut editor = Editor::new(doc);
+        editor.selection = vec![outer, inner];
+        editor.ungroup_selection();
+        assert_eq!(editor.selection, leaves);
+        assert!(editor.doc.get(outer).is_none() && editor.doc.get(inner).is_none());
+    }
+
+    #[test]
+    fn duplicate_and_paste_preflight_id_capacity() {
+        let mut editor = Editor::new(demo_document());
+        let hero = named_id(&editor, "Hero");
+        let badge = named_id(&editor, "Sun");
+        editor.selection = vec![hero, badge];
+        let nodes_before = editor.doc.nodes.len();
+        let version_before = editor.doc.version;
+        editor.doc.next_id = u32::MAX - 1;
+        editor.duplicate_selection();
+        assert_eq!(editor.doc.nodes.len(), nodes_before);
+        assert_eq!(editor.doc.version, version_before);
+        editor.copy_selection();
+        editor.paste();
+        assert_eq!(editor.doc.nodes.len(), nodes_before);
+        assert_eq!(editor.doc.version, version_before);
+    }
+
+    #[test]
+    fn resize_at_size_limit_keeps_the_opposite_edge() {
+        let start = Xform::new(Vec2::new(0., 0.), Vec2::new(10_000_000., 100.));
+        let next = Editor::resized(
+            start,
+            Handle8::E,
+            Vec2::new(10_000_100., 50.),
+            Vec2::new(10_000_000., 50.),
+        );
+        assert_eq!(next.size.x, 10_000_000.);
+        assert_eq!(next.origin.x, 0.);
+    }
+
+    #[test]
+    fn container_resize_does_not_collapse_a_45_degree_child() {
+        let mut doc = Document::empty("t");
+        let frame_id = doc.mint().unwrap();
+        doc.add_top(Node::new(
+            frame_id,
+            "frame",
+            Kind::Frame,
+            Xform::new(Vec2::new(0., 0.), Vec2::new(200., 200.)),
+        ));
+        let child_id = doc.mint().unwrap();
+        let mut child = Node::new(
+            child_id,
+            "child",
+            Kind::Rect,
+            Xform::new(Vec2::new(50., 0.), Vec2::new(100., 200.)),
+        );
+        child.xform.rotation = std::f32::consts::FRAC_PI_4;
+        doc.add_child(frame_id, child).unwrap();
+        let mut editor = Editor::new(doc);
+        editor.selection = vec![frame_id];
+        editor.start_field(FieldId::W);
+        editor.edit_buffer = "600".to_string();
+        assert!(editor.commit_field());
+        let node = editor.doc.get(child_id).unwrap();
+        // Basis lengths: |x axis| = 100*sqrt((3cos45)^2+(sin45)^2),
+        // |y axis| = 200*sqrt((3sin45)^2+(cos45)^2); neither collapses.
+        assert!(
+            (node.xform.size.x - 223.6).abs() < 0.5,
+            "{:?}",
+            node.xform.size
+        );
+        assert!(
+            (node.xform.size.y - 447.2).abs() < 0.5,
+            "{:?}",
+            node.xform.size
+        );
+    }
+
+    #[test]
+    fn layer_scroll_clamps_when_the_viewport_grows() {
+        let mut editor = Editor::new(demo_document());
+        editor.layer_scroll = 5;
+        let layout_now = layout::compute([1600., 1400.]);
+        editor.ensure_layer_visible(layout_now);
+        assert_eq!(editor.layer_scroll, 0);
     }
 }
