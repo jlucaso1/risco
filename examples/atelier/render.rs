@@ -138,6 +138,7 @@ pub struct Painter {
     path_points: Vec<Vec2>,
     text_scratch: Batch,
     indices: Vec<usize>,
+    sorted_selection: Vec<crate::model::NodeId>,
     image: Image,
 }
 
@@ -152,6 +153,7 @@ impl Painter {
             path_points: Vec::new(),
             text_scratch: Batch::default(),
             indices: Vec::new(),
+            sorted_selection: Vec::new(),
             image,
         }
     }
@@ -621,10 +623,15 @@ impl Painter {
 
     fn draw_selection(&mut self, editor: &Editor, font: BitmapFont<'_>) -> DrawResult {
         let camera = editor.camera;
-        for &id in &editor.selection {
-            let Some(node) = editor.doc.get(id) else {
+        // One document pass against a sorted selection copy: a linear
+        // id lookup per selected node is quadratic on stress scenes.
+        self.sorted_selection.clear();
+        self.sorted_selection.extend_from_slice(&editor.selection);
+        self.sorted_selection.sort_unstable();
+        for node in &editor.doc.nodes {
+            if self.sorted_selection.binary_search(&node.id).is_err() {
                 continue;
-            };
+            }
             let corners: [Vec2; 4] = node
                 .xform
                 .corners()

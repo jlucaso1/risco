@@ -104,6 +104,16 @@ pub enum AlignMode {
     Bottom,
 }
 
+/// Descendant state at handle-drag start. Group/frame handles move
+/// the whole subtree, and each motion rebuilds descendants from
+/// this snapshot so repeated motions do not compound.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubtreeStart {
+    index: usize,
+    xform: Xform,
+    anchors: Option<Vec<Anchor>>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Drag {
     None,
@@ -125,11 +135,14 @@ pub enum Drag {
         /// Path payload at drag start. Resizing scales anchors in
         /// place, so cancelling must restore them with the transform.
         start_anchors: Option<Vec<Anchor>>,
+        subtree: Vec<SubtreeStart>,
     },
     Rotate {
         id: NodeId,
         start_pointer_angle: f32,
         start_rotation: f32,
+        start: Xform,
+        subtree: Vec<SubtreeStart>,
     },
     Create {
         tool: Tool,
@@ -677,6 +690,25 @@ impl Editor {
         }
     }
 
+    fn subtree_starts(&self, id: NodeId) -> Vec<SubtreeStart> {
+        let Some(index) = self.doc.index(id) else {
+            return Vec::new();
+        };
+        let (start, end) = self.doc.subtree_range(index);
+        self.doc.nodes[start + 1..end]
+            .iter()
+            .enumerate()
+            .map(|(offset, node)| SubtreeStart {
+                index: start + 1 + offset,
+                xform: node.xform,
+                anchors: match &node.kind {
+                    Kind::Path { anchors, .. } => Some(anchors.clone()),
+                    _ => None,
+                },
+            })
+            .collect()
+    }
+
     fn cancel_drag(&mut self, revert: bool) {
         match &self.drag {
             Drag::Move { starts, .. } if revert => {
@@ -699,9 +731,20 @@ impl Editor {
                 id,
                 start,
                 start_anchors,
+                subtree,
                 ..
             } if revert => {
                 let (id, start, anchors) = (*id, *start, start_anchors.clone());
+                for saved in subtree {
+                    if let Some(node) = self.doc.nodes.get_mut(saved.index) {
+                        node.xform = saved.xform;
+                        if let (Kind::Path { anchors, .. }, Some(kept)) =
+                            (&mut node.kind, &saved.anchors)
+                        {
+                            anchors.clone_from(kept);
+                        }
+                    }
+                }
                 if let Some(node) = self.doc.get_mut(id) {
                     let mut changed = node.xform != start;
                     node.xform = start;
@@ -718,9 +761,22 @@ impl Editor {
                 }
             }
             Drag::Rotate {
-                id, start_rotation, ..
+                id,
+                start_rotation,
+                subtree,
+                ..
             } if revert => {
                 let (id, rotation) = (*id, *start_rotation);
+                for saved in subtree {
+                    if let Some(node) = self.doc.nodes.get_mut(saved.index) {
+                        node.xform = saved.xform;
+                        if let (Kind::Path { anchors, .. }, Some(kept)) =
+                            (&mut node.kind, &saved.anchors)
+                        {
+                            anchors.clone_from(kept);
+                        }
+                    }
+                }
                 if let Some(node) = self.doc.get_mut(id)
                     && node.xform.rotation != rotation
                 {
@@ -949,7 +1005,7 @@ impl Editor {
             let Some(node) = self.doc.nodes.get(index) else {
                 continue;
             };
-            if matches!(node.kind, Kind::Group) {
+            if matches!(node.kind, Kind::Group) || node.locked || !node.visible {
                 continue;
             }
             let (nlo, nhi) = node.xform.aabb();
@@ -1022,6 +1078,15 @@ impl Editor {
             stack.push(node.id);
         }
         roots
+    }
+
+    /// Structural edits reorder or remove nodes; a live drag holds
+    /// node indices that would then point at unrelated nodes. End
+    /// the drag at its current position before editing structure.
+    fn end_drag_for_structural_edit(&mut self) {
+        if self.drag.is_active() {
+            self.cancel_drag(false);
+        }
     }
 
     /// Selected roots: a selected container carries its descendants,
@@ -1922,6 +1987,7 @@ impl Editor {
                         handle,
                         start_world,
                         start,
+                        subtree,
                         ..
                     } => {
                         let mut pointer = world;
@@ -1929,7 +1995,8 @@ impl Editor {
                             pointer = snap_point_to_grid(pointer, 16., 6. / self.camera.zoom);
                         }
                         let next = Self::resized(*start, *handle, pointer, *start_world);
-                        if let Some(node) = self.doc.get_mut(*id)
+                        let (id, start, subtree) = (*id, *start, subtree.clone());
+                        if let Some(node) = self.doc.get_mut(id)
                             && node.xform != next
                         {
                             if let Kind::Path { anchors, .. } = &mut node.kind {
@@ -1951,11 +2018,57 @@ impl Editor {
                             node.xform = next;
                             self.doc.touch();
                         }
+                        // Descendants follow the container: offsets
+                        // and sizes scale in its local frame, rebuilt
+                        // from the drag-start snapshot each motion.
+                        if !subtree.is_empty() {
+                            let ratio =
+                                Vec2::new(next.size.x / start.size.x, next.size.y / start.size.y);
+                            for saved in &subtree {
+                                if let Some(node) = self.doc.nodes.get_mut(saved.index) {
+                                    let offset = (saved.xform.center() - start.center())
+                                        .rotate(-start.rotation);
+                                    let scaled = Vec2::new(offset.x * ratio.x, offset.y * ratio.y);
+                                    let center = next.center() + scaled.rotate(start.rotation);
+                                    node.xform.size = Vec2::new(
+                                        (saved.xform.size.x * ratio.x).max(MIN_SIZE),
+                                        (saved.xform.size.y * ratio.y).max(MIN_SIZE),
+                                    );
+                                    node.xform.origin = center - node.xform.size * 0.5;
+                                    node.xform.rotation = saved.xform.rotation;
+                                    if let (Kind::Path { anchors, .. }, Some(kept)) =
+                                        (&mut node.kind, &saved.anchors)
+                                    {
+                                        anchors.clone_from(kept);
+                                        for anchor in anchors.iter_mut() {
+                                            anchor.pos = Vec2::new(
+                                                anchor.pos.x * ratio.x,
+                                                anchor.pos.y * ratio.y,
+                                            );
+                                            if let Some(handle) = &mut anchor.in_handle {
+                                                *handle = Vec2::new(
+                                                    handle.x * ratio.x,
+                                                    handle.y * ratio.y,
+                                                );
+                                            }
+                                            if let Some(handle) = &mut anchor.out_handle {
+                                                *handle = Vec2::new(
+                                                    handle.x * ratio.x,
+                                                    handle.y * ratio.y,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     Drag::Rotate {
                         id,
                         start_pointer_angle,
                         start_rotation,
+                        start,
+                        subtree,
                     } => {
                         let Some(node) = self.doc.get(*id).map(|node| node.xform.center()) else {
                             return;
@@ -1966,11 +2079,24 @@ impl Editor {
                             let step = std::f32::consts::PI / 12.;
                             rotation = (rotation / step).round() * step;
                         }
-                        if let Some(node) = self.doc.get_mut(*id)
+                        let (id, start, subtree) = (*id, *start, subtree.clone());
+                        if let Some(node) = self.doc.get_mut(id)
                             && node.xform.rotation != rotation
                         {
                             node.xform.rotation = rotation;
                             self.doc.touch();
+                        }
+                        let delta = rotation - start.rotation;
+                        if delta != 0. {
+                            for saved in &subtree {
+                                if let Some(node) = self.doc.nodes.get_mut(saved.index) {
+                                    let turned = start.center()
+                                        + (saved.xform.center() - start.center()).rotate(delta);
+                                    node.xform.size = saved.xform.size;
+                                    node.xform.origin = turned - node.xform.size * 0.5;
+                                    node.xform.rotation = saved.xform.rotation + delta;
+                                }
+                            }
                         }
                     }
                     Drag::Create { cur_world, .. } => *cur_world = world,
@@ -2346,6 +2472,7 @@ impl Editor {
             return;
         };
         let (id, xform, start_anchors) = node;
+        let subtree = self.subtree_starts(id);
         self.begin_drag_snapshot();
         self.drag = match hit {
             HitKind::Resize(handle) => Drag::Resize {
@@ -2354,6 +2481,7 @@ impl Editor {
                 start_world: world,
                 start: xform,
                 start_anchors,
+                subtree,
             },
             HitKind::Rotate => {
                 let center = xform.center();
@@ -2361,6 +2489,8 @@ impl Editor {
                     id,
                     start_pointer_angle: (world.y - center.y).atan2(world.x - center.x),
                     start_rotation: xform.rotation,
+                    start: xform,
+                    subtree,
                 }
             }
         };
@@ -2421,36 +2551,19 @@ impl Editor {
                 }
                 Key::DIGIT_1 if self.shift_held() => self.fit_all(size),
                 Key::RIGHT_BRACE => {
+                    self.end_drag_for_structural_edit();
                     if !self.selection.is_empty() {
                         self.push_undo_before();
                     }
                     self.step_selection(true);
                 }
                 Key::LEFT_BRACE => {
+                    self.end_drag_for_structural_edit();
                     if !self.selection.is_empty() {
                         self.push_undo_before();
                     }
                     self.step_selection(false);
                 }
-                _ => {}
-            }
-            return;
-        }
-        if key == Key::ENTER && self.pen.is_some() {
-            self.finish_pen(false);
-            return;
-        }
-        if self.alt_held() {
-            let shift = self.shift_held();
-            match key {
-                Key::A if shift => self.align(AlignMode::CenterX),
-                Key::A => self.align(AlignMode::Left),
-                Key::D if shift => self.align(AlignMode::Bottom),
-                Key::D => self.align(AlignMode::Right),
-                Key::T if shift => self.align(AlignMode::CenterY),
-                Key::T => self.align(AlignMode::Top),
-                Key::W if shift => self.distribute(false),
-                Key::W => self.distribute(true),
                 _ => {}
             }
             return;
@@ -2471,7 +2584,10 @@ impl Editor {
                 }
             }
             Key::TAB => self.cycle_selection(self.shift_held()),
-            Key::DELETE | Key::BACKSPACE => self.delete_selection(),
+            Key::DELETE | Key::BACKSPACE => {
+                self.end_drag_for_structural_edit();
+                self.delete_selection();
+            }
             Key::LEFT | Key::RIGHT | Key::UP | Key::DOWN => {
                 if self.selection.is_empty() {
                     return;
