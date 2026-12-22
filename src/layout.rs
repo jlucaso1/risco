@@ -819,36 +819,49 @@ fn is_linker(ch: char) -> bool {
 }
 
 fn is_indic_consonant(ch: char) -> bool {
-    let cp = ch as u32;
+    // Indic_Conjunct_Break=Consonant ranges, probed against Node
+    // Intl.Segmenter (a codepoint counts only when it joins after
+    // a linker but not after a plain consonant). Independent
+    // vowels such as U+0D60/U+0D61 are excluded, as are consonants
+    // of scripts whose virama is not a GB9c linker.
     in_ranges(
-        cp,
+        ch as u32,
         &[
-            (0x0915, 0x0939),
-            (0x0958, 0x095F),
-            (0x0995, 0x09B9),
-            (0x09CE, 0x09CE),
-            (0x09DC, 0x09DD),
-            (0x0A15, 0x0A28),
-            (0x0A2A, 0x0A30),
-            (0x0A32, 0x0A33),
-            (0x0A35, 0x0A36),
-            (0x0A38, 0x0A39),
-            (0x0A95, 0x0AB9),
-            (0x0B15, 0x0B39),
-            (0x0B5C, 0x0B5D),
-            (0x0B5F, 0x0B61),
-            (0x0B95, 0x0B99),
-            (0x0B9C, 0x0B9C),
-            (0x0B9E, 0x0B9E),
-            (0x0BA3, 0x0BA4),
-            (0x0BA8, 0x0BAA),
-            (0x0BAE, 0x0BB9),
-            (0x0BD0, 0x0BD0),
-            (0x0C95, 0x0CB9),
-            (0x0CDE, 0x0CDE),
-            (0x0D15, 0x0D3A),
-            (0x0D5C, 0x0D5F),
-            (0x0D60, 0x0D61),
+            (0x915, 0x939),
+            (0x958, 0x95F),
+            (0x978, 0x97F),
+            (0x995, 0x9A8),
+            (0x9AA, 0x9B0),
+            (0x9B2, 0x9B2),
+            (0x9B6, 0x9B9),
+            (0x9DC, 0x9DD),
+            (0x9DF, 0x9DF),
+            (0x9F0, 0x9F1),
+            (0xA95, 0xAA8),
+            (0xAAA, 0xAB0),
+            (0xAB2, 0xAB3),
+            (0xAB5, 0xAB9),
+            (0xAF9, 0xAF9),
+            (0xB15, 0xB28),
+            (0xB2A, 0xB30),
+            (0xB32, 0xB33),
+            (0xB35, 0xB39),
+            (0xB5C, 0xB5D),
+            (0xB5F, 0xB5F),
+            (0xB71, 0xB71),
+            (0xC15, 0xC28),
+            (0xC2A, 0xC39),
+            (0xC58, 0xC5A),
+            (0xD15, 0xD3A),
+            (0x1000, 0x102A),
+            (0x103F, 0x103F),
+            (0x1050, 0x1055),
+            (0x105A, 0x105D),
+            (0x1061, 0x1061),
+            (0x1065, 0x1066),
+            (0x106E, 0x1070),
+            (0x1075, 0x1081),
+            (0x108E, 0x108E),
         ],
     )
 }
@@ -2308,6 +2321,15 @@ mod tests {
         assert_eq!(
             clusters("\u{C95}\u{CCD}\u{C95}"),
             vec!["\u{C95}\u{CCD}", "\u{C95}"]
+        );
+        // Telugu is a GB9c linker script: its conjunct is one
+        // cluster, held together by the consonant ranges.
+        assert_eq!(clusters("\u{C15}\u{C4D}\u{C15}").len(), 1);
+        // Malayalam independent vowels are not consonants: they
+        // keep their own boundary after a linker.
+        assert_eq!(
+            clusters("\u{D15}\u{D4D}\u{D60}"),
+            vec!["\u{D15}\u{D4D}", "\u{D60}"]
         );
         // Invisible format controls are grapheme Controls: a
         // following combining mark never attaches to them.
