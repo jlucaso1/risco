@@ -23,6 +23,13 @@ fn font_path() -> DrawResult<PathBuf> {
     if let Some(arg) = std::env::args().nth(1) {
         return Ok(PathBuf::from(arg));
     }
+    system_font_path()
+}
+
+/// Installed-font discovery without the executable argument
+/// override. Tests use this directly: under `cargo test` the first
+/// argument is the test filter, not a font path.
+fn system_font_path() -> DrawResult<PathBuf> {
     #[cfg(windows)]
     if let Some(windows) = std::env::var_os("WINDIR") {
         let fonts = PathBuf::from(windows).join("Fonts");
@@ -106,7 +113,7 @@ mod tests {
 
     #[test]
     fn sample_lines_shape_with_a_system_font() {
-        let Ok(path) = font_path() else { return };
+        let Ok(path) = system_font_path() else { return };
         if !path.is_file() {
             return;
         }

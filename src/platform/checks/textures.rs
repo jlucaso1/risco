@@ -826,6 +826,10 @@ fn font_coverage_matches_the_rgba_reference() -> DrawResult {
     })
 }
 
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    feature = "vector-font"
+))]
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn dynamic_font_texture_updates_only_new_glyphs() -> DrawResult {

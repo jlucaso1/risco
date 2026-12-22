@@ -347,7 +347,7 @@ impl DynamicFont {
         let mut coverage = Vec::new();
         coverage
             .try_reserve_exact(texels)
-            .map_err(|_| Error::InvalidFont)?;
+            .map_err(|_| Error::OutOfMemory)?;
         coverage.resize(texels, 0);
         Ok(Self {
             faces: vec![face],
@@ -926,12 +926,23 @@ impl DynamicFont {
         }
         self.line_ranges.push((start, text.len()));
         let mut widest = 0f32;
+        let mut line_result = Ok(());
         for line_no in 0..self.line_ranges.len() {
             let (lo, hi) = self.line_ranges[line_no];
-            let width = self.shape_line(&text[lo..hi], lo, origin, line_no as f32)?;
-            widest = widest.max(width);
+            match self.shape_line(&text[lo..hi], lo, origin, line_no as f32) {
+                Ok(width) => widest = widest.max(width),
+                Err(error) => {
+                    line_result = Err(error);
+                    break;
+                }
+            }
         }
+        // Glyphs rasterized before the failure are real atlas
+        // contents. Journal them on both paths so a texture update
+        // right after the error still uploads the partial wave
+        // instead of reporting the font unchanged.
         self.flush_dirty();
+        line_result?;
         let height = self.line_height * self.line_ranges.len() as f32;
         let size = Size {
             width: widest,
@@ -1825,6 +1836,18 @@ mod tests {
             Err(Error::InvalidFont)
         );
         assert!(out.is_empty(), "stale glyphs survive a failed shape");
+        // Glyphs rasterized before the failure journal their wave,
+        // so an upload right after the error is not a no-op.
+        let before = font.atlas_revision();
+        assert_eq!(
+            font.shape_into(&mut out, "B\u{10FFFF}", Point { x: 0., y: 0. }),
+            Err(Error::InvalidFont)
+        );
+        assert!(font.atlas_revision() > before);
+        assert!(matches!(
+            font.atlas_upload_since(before),
+            AtlasUpload::Rect(..)
+        ));
     }
 
     #[test]
