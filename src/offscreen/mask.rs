@@ -283,12 +283,29 @@ impl Target<'_> {
         let Some(bounds) = mask.bounds(self.width, self.height) else {
             return;
         };
+        // A non-source-over batch composites under its blend
+        // mode with the mask scaling the fragment alpha first,
+        // so masking never silently drops the mode.
+        #[cfg(feature = "blend")]
+        let mode = batch.blend_mode();
         for tri in batch.vertices().as_chunks::<3>().0 {
-            self.draw_triangle_masked(tri, mask, bounds);
+            self.draw_triangle_masked(
+                tri,
+                mask,
+                bounds,
+                #[cfg(feature = "blend")]
+                mode,
+            );
         }
     }
 
-    fn draw_triangle_masked(&mut self, tri: &[Vertex; 3], mask: AlphaMask<'_>, bounds: [u32; 4]) {
+    fn draw_triangle_masked(
+        &mut self,
+        tri: &[Vertex; 3],
+        mask: AlphaMask<'_>,
+        bounds: [u32; 4],
+        #[cfg(feature = "blend")] mode: crate::BlendMode,
+    ) {
         // The finite, Z-range and offscreen culls match
         // `draw_triangle_z`; only the rasterizer differs.
         let (p0, p1, p2) = (tri[0].position, tri[1].position, tri[2].position);
@@ -304,7 +321,13 @@ impl Target<'_> {
         let below = min_z < -1.;
         let above = max_z > 1.;
         if !below && !above {
-            self.rasterize_masked(&nodes, mask, bounds);
+            self.rasterize_masked(
+                &nodes,
+                mask,
+                bounds,
+                #[cfg(feature = "blend")]
+                mode,
+            );
             return;
         }
         let mut first = [Node::default(); 8];
@@ -322,11 +345,23 @@ impl Target<'_> {
             &second[..kept]
         };
         for i in 1..polygon.len().saturating_sub(1) {
-            self.rasterize_masked(&[polygon[0], polygon[i], polygon[i + 1]], mask, bounds);
+            self.rasterize_masked(
+                &[polygon[0], polygon[i], polygon[i + 1]],
+                mask,
+                bounds,
+                #[cfg(feature = "blend")]
+                mode,
+            );
         }
     }
 
-    fn rasterize_masked(&mut self, tri: &[Node; 3], mask: AlphaMask<'_>, bounds: [u32; 4]) {
+    fn rasterize_masked(
+        &mut self,
+        tri: &[Node; 3],
+        mask: AlphaMask<'_>,
+        bounds: [u32; 4],
+        #[cfg(feature = "blend")] mode: crate::BlendMode,
+    ) {
         let area = edge(tri[0], tri[1], tri[2].x, tri[2].y);
         if area == 0. {
             return;
@@ -398,6 +433,17 @@ impl Target<'_> {
                     continue;
                 }
                 let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
+                #[cfg(feature = "blend")]
+                if !mode.is_source_over() {
+                    let mut src = if uniform.is_some() || uniform_color.is_some() {
+                        v0.color.map(f64::from)
+                    } else {
+                        src_from_weights(weights, area, [v0, v1, v2])
+                    };
+                    src[3] *= coverage;
+                    self.blend_pixel_at(&mode, index, src);
+                    continue;
+                }
                 if coverage == 1. {
                     // Full coverage takes the unmasked scan's
                     // own branches, so a total mask is byte
@@ -784,5 +830,34 @@ mod tests {
             AlphaMask::new(&mask, 64, 64, 64).unwrap(),
         );
         assert_eq!(target.pixel(63, 63), Some(WHITE));
+    }
+
+    // Paint, blend and mask compose: the paint is baked into
+    // vertex colors, the mask scales fragment alpha, and the
+    // batch blend mode composites. A full mask under Multiply
+    // must match the unmasked blended draw byte for byte, and a
+    // half mask must move the pixel toward the backdrop.
+    #[cfg(all(feature = "blend", feature = "paint"))]
+    #[test]
+    fn masked_paint_batch_keeps_its_blend_mode() {
+        use crate::{BlendMode, Solid};
+        let mut batch = Batch::default();
+        batch
+            .canvas()
+            .rect_paint(Rect::new(0., 0., 4., 4.), &Solid([200, 100, 50, 255]))
+            .unwrap();
+        batch.set_blend_mode(BlendMode::Multiply);
+        let mut blended = cleared(4, 4, [100, 150, 200, 255]);
+        blended.draw_batch(&batch);
+        let full = [255u8; 16];
+        let mut masked = cleared(4, 4, [100, 150, 200, 255]);
+        masked.draw_batch_masked(&batch, AlphaMask::new(&full, 4, 4, 4).unwrap());
+        assert_eq!(masked.pixel(1, 1), blended.pixel(1, 1));
+        assert_ne!(blended.pixel(1, 1), Some([200, 100, 50, 255]));
+        let half = [128u8; 16];
+        let mut halved = cleared(4, 4, [100, 150, 200, 255]);
+        halved.draw_batch_masked(&batch, AlphaMask::new(&half, 4, 4, 4).unwrap());
+        let (b, h) = (blended.pixel(1, 1).unwrap(), halved.pixel(1, 1).unwrap());
+        assert!(h[0] > b[0] && h[0] < 100, "half mask {h:?} vs full {b:?}");
     }
 }

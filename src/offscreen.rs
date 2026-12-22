@@ -940,7 +940,9 @@ impl Offscreen {
     /// draws nothing, so a rounded-rectangle mask is an
     /// antialiased clip and an alpha surface is a coverage
     /// stencil. Overlapping translucent triangles each pay the
-    /// mask once. The masked path is a scalar scan on the
+    /// mask once. With the `blend` feature a non-source-over
+    /// batch composites under its blend mode, the mask scaling
+    /// the fragment alpha first. The masked path is a scalar scan on the
     /// calling thread in every format, allocates nothing, and
     /// its pixels do not depend on the strip thread count.
     /// Callers that never mask keep the unmasked paths and
