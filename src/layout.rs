@@ -29,7 +29,8 @@ pub struct Graphemes<'a> {
     prev_end: usize,
     regional: u32,
     indic: Indic,
-    emoji_zwj: bool,
+    // 0 none, 1 pictograph seen, 2 pictograph Extend* ZWJ seen.
+    emoji_zwj: u8,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,7 +53,7 @@ pub fn graphemes<'a>(text: &'a str) -> Graphemes<'a> {
         prev_end: 0,
         regional: 0,
         indic: Indic::None,
-        emoji_zwj: false,
+        emoji_zwj: 0,
     }
 }
 
@@ -650,9 +651,17 @@ impl Graphemes<'_> {
             self.regional += 1;
         }
         if is_pictographic(ch) {
-            self.emoji_zwj = true;
-        } else if !is_extend(ch) && class_of(ch) != Class::Zwj {
-            self.emoji_zwj = false;
+            self.emoji_zwj = 1;
+        } else if class_of(ch) == Class::Zwj {
+            // GB11 allows exactly one joiner directly before the
+            // next pictograph; a second joiner voids the prefix.
+            self.emoji_zwj = if self.emoji_zwj == 1 { 2 } else { 0 };
+        } else if is_extend(ch) {
+            if self.emoji_zwj == 2 {
+                self.emoji_zwj = 0;
+            }
+        } else {
+            self.emoji_zwj = 0;
         }
         if is_linker(ch) {
             if self.indic == Indic::Consonant {
@@ -700,7 +709,7 @@ impl Graphemes<'_> {
         if self.indic == Indic::ConsonantLinker && is_indic_consonant(cur) {
             return false;
         }
-        if p == Class::Zwj && self.emoji_zwj && is_pictographic(cur) {
+        if p == Class::Zwj && self.emoji_zwj == 2 && is_pictographic(cur) {
             return false;
         }
         if p == Class::Regional && c == Class::Regional && self.regional % 2 == 1 {
@@ -719,7 +728,7 @@ impl Iterator for Graphemes<'_> {
         self.prev_end = byte + first.len_utf8();
         self.regional = 0;
         self.indic = Indic::None;
-        self.emoji_zwj = false;
+        self.emoji_zwj = 0;
         self.note(first);
         let mut prev = first;
         while let Some(&(next_byte, next)) = self.indices.peek() {
@@ -755,6 +764,42 @@ pub(crate) enum Bidi {
     WS,
 }
 
+/// Digit blocks whose Unicode bidi class is L, not EN.
+#[cfg(any(feature = "vector-font", test))]
+const L_DIGITS: &[(u32, u32)] = &[
+    (0x0966, 0x096F),
+    (0x09E6, 0x09EF),
+    (0x0A66, 0x0A6F),
+    (0x0AE6, 0x0AEF),
+    (0x0B66, 0x0B6F),
+    (0x0BE6, 0x0BEF),
+    (0x0C66, 0x0C6F),
+    (0x0CE6, 0x0CEF),
+    (0x0D66, 0x0D6F),
+    (0x0DE6, 0x0DEF),
+    (0x0E50, 0x0E59),
+    (0x0ED0, 0x0ED9),
+    (0x0F20, 0x0F29),
+    (0x1040, 0x1049),
+    (0x17E0, 0x17E9),
+    (0x1810, 0x1819),
+    (0x1946, 0x194F),
+    (0x19D0, 0x19D9),
+    (0x1A80, 0x1A89),
+    (0x1A90, 0x1A99),
+    (0x1B50, 0x1B59),
+    (0x1BB0, 0x1BB9),
+    (0x1C40, 0x1C49),
+    (0x1C50, 0x1C59),
+    (0xA620, 0xA629),
+    (0xA8D0, 0xA8D9),
+    (0xA900, 0xA909),
+    (0xA9D0, 0xA9D9),
+    (0xA9F0, 0xA9F9),
+    (0xAA50, 0xAA59),
+    (0xABF0, 0xABF9),
+];
+
 #[cfg(any(feature = "vector-font", test))]
 fn bidi_class(ch: char) -> Bidi {
     let cp = ch as u32;
@@ -766,52 +811,17 @@ fn bidi_class(ch: char) -> Bidi {
     {
         return Bidi::BN;
     }
-    let digit = ch.is_ascii_digit()
-        || in_ranges(
-            cp,
-            &[
-                (0x0660, 0x0669),
-                (0x06F0, 0x06F9),
-                (0x0966, 0x096F),
-                (0x09E6, 0x09EF),
-                (0x0A66, 0x0A6F),
-                (0x0AE6, 0x0AEF),
-                (0x0B66, 0x0B6F),
-                (0x0BE6, 0x0BEF),
-                (0x0C66, 0x0C6F),
-                (0x0CE6, 0x0CEF),
-                (0x0D66, 0x0D6F),
-                (0x0DE6, 0x0DEF),
-                (0x0E50, 0x0E59),
-                (0x0ED0, 0x0ED9),
-                (0x0F20, 0x0F29),
-                (0x1040, 0x1049),
-                (0x17E0, 0x17E9),
-                (0x1810, 0x1819),
-                (0x1946, 0x194F),
-                (0x19D0, 0x19D9),
-                (0x1A80, 0x1A89),
-                (0x1A90, 0x1A99),
-                (0x1B50, 0x1B59),
-                (0x1BB0, 0x1BB9),
-                (0x1C40, 0x1C49),
-                (0x1C50, 0x1C59),
-                (0xA620, 0xA629),
-                (0xA8D0, 0xA8D9),
-                (0xA900, 0xA909),
-                (0xA9D0, 0xA9D9),
-                (0xA9F0, 0xA9F9),
-                (0xAA50, 0xAA59),
-                (0xABF0, 0xABF9),
-                (0xFF10, 0xFF19),
-            ],
-        );
-    if digit {
-        return if (0x0660..=0x0669).contains(&cp) || (0x06F0..=0x06F9).contains(&cp) {
-            Bidi::AN
-        } else {
-            Bidi::EN
-        };
+    // Digit classes per UnicodeData: Arabic-Indic digits are AN,
+    // extended Arabic-Indic and fullwidth digits are EN, and the
+    // remaining listed digit blocks (Devanagari and friends) are L.
+    if ch.is_ascii_digit() || (0xFF10..=0xFF19).contains(&cp) || (0x06F0..=0x06F9).contains(&cp) {
+        return Bidi::EN;
+    }
+    if (0x0660..=0x0669).contains(&cp) {
+        return Bidi::AN;
+    }
+    if in_ranges(cp, L_DIGITS) {
+        return Bidi::L;
     }
     if (0x0590..=0x05FF).contains(&cp) || (0xFB1D..=0xFB4F).contains(&cp) {
         return if is_extend(ch) {
@@ -897,15 +907,6 @@ pub(crate) fn bidi_visual_into(
         .copied()
         .unwrap_or(Bidi::L);
     let para_level: u8 = if para == Bidi::L { 0 } else { 1 };
-    let strong_before = |class: &[Bidi], mut i: usize| -> Option<Bidi> {
-        while i > 0 {
-            i -= 1;
-            if matches!(class[i], Bidi::L | Bidi::R | Bidi::AL) {
-                return Some(class[i]);
-            }
-        }
-        None
-    };
     // W1: nonspacing marks take the preceding class.
     for i in 0..n {
         if class[i] == Bidi::Nonspacing {
@@ -918,10 +919,17 @@ pub(crate) fn bidi_visual_into(
             };
         }
     }
-    // W2: European numbers after Arabic letters become Arabic numbers.
-    for i in 0..n {
-        if class[i] == Bidi::EN && strong_before(class, i) == Some(Bidi::AL) {
-            class[i] = Bidi::AN;
+    // W2: European numbers after Arabic letters become Arabic
+    // numbers. The preceding strong class carries through the pass
+    // so digit-only lines stay linear instead of rescanning prefixes.
+    let mut preceding: Option<Bidi> = None;
+    for slot in class.iter_mut() {
+        let current = *slot;
+        if current == Bidi::EN && preceding == Some(Bidi::AL) {
+            *slot = Bidi::AN;
+        }
+        if matches!(current, Bidi::L | Bidi::R | Bidi::AL) {
+            preceding = Some(current);
         }
     }
     // W3: Arabic letters become right-to-left strong.
@@ -931,12 +939,14 @@ pub(crate) fn bidi_visual_into(
         }
     }
     // W4: a single separator between two numbers of one kind joins
-    // them. Both common and European separators behave this way in
-    // the FriBidi oracle these tests pin against.
+    // them. Common separators join either numeric type; European
+    // separators join only between European numbers, so a hyphen
+    // between Arabic numbers stays a neutral (the FriBidi oracle
+    // orders it outside the reversed digit run).
     for i in 1..n.saturating_sub(1) {
-        if matches!(class[i], Bidi::CS | Bidi::ES)
-            && class[i - 1] == class[i + 1]
+        if class[i - 1] == class[i + 1]
             && matches!(class[i - 1], Bidi::EN | Bidi::AN)
+            && (class[i] == Bidi::CS || (class[i] == Bidi::ES && class[i - 1] == Bidi::EN))
         {
             class[i] = class[i - 1];
         }
@@ -966,10 +976,18 @@ pub(crate) fn bidi_visual_into(
             *c = Bidi::ON;
         }
     }
-    // W7: European numbers after left-to-right strong become strong.
-    for i in 0..n {
-        if class[i] == Bidi::EN && strong_before(class, i) == Some(Bidi::L) {
-            class[i] = Bidi::L;
+    // W7: European numbers after left-to-right strong become
+    // strong, with the start-of-sequence direction standing in
+    // when no strong character precedes them.
+    let sos = if para == Bidi::L { Bidi::L } else { Bidi::R };
+    let mut preceding = Some(sos);
+    for slot in class.iter_mut() {
+        let current = *slot;
+        if current == Bidi::EN && preceding == Some(Bidi::L) {
+            *slot = Bidi::L;
+        }
+        if matches!(current, Bidi::L | Bidi::R) {
+            preceding = Some(current);
         }
     }
     // N1 and N2: neutral runs take the surrounding direction, else
@@ -1121,6 +1139,11 @@ mod tests {
         assert_eq!(clusters("1\u{20E3}"), vec!["1\u{20E3}"]);
         let family = "👨\u{200D}👩\u{200D}👧";
         assert_eq!(clusters(family), vec![family]);
+        // GB11 allows exactly one joiner directly before the next
+        // pictograph: a doubled joiner breaks the sequence, while
+        // an Extend between pictograph and joiner keeps it.
+        assert_eq!(clusters("\u{2600}\u{200D}\u{200D}\u{2600}").len(), 2);
+        assert_eq!(clusters("\u{2600}\u{FE0F}\u{200D}\u{2600}").len(), 1);
         assert_eq!(clusters("a\u{200D}b").len(), 2);
         // Hangul jamo sequences and syllables do not split.
         assert_eq!(clusters("\u{1100}\u{1161}\u{11A8}").len(), 1);
@@ -1201,6 +1224,18 @@ mod tests {
         assert_eq!(visual("abc אבג +12 def"), "abc 12+ גבא def");
         assert_eq!(visual("אבג $12"), "$12 גבא");
         assert_eq!(visual("abc 1,000 def"), "abc 1,000 def");
+        // Extended Arabic-Indic digits are EN (W7 turns them L
+        // after Latin strong), not AN, so their order survives.
+        assert_eq!(visual("a \u{6F1} \u{6F2}"), "a \u{6F1} \u{6F2}");
+        // A European separator between Arabic numbers does not
+        // join them; it stays neutral outside the reversed run.
+        assert_eq!(visual("\u{627} 1-2"), "2-1 \u{627}");
+        // W7 with no preceding strong uses the paragraph direction
+        // at the start of the sequence.
+        assert_eq!(visual("1 2"), "1 2");
+        // A BN joiner inherits its neighbours level without
+        // splitting the run around it.
+        assert_eq!(visual("a ב\u{200C}ג"), "a ג\u{200C}ב");
         // Neutral runs at a paragraph edge take the embedding
         // direction on the missing side, not the final word's.
         assert_eq!(visual("אבג 1\u{200D}23"), "1\u{200D}23 גבא");
