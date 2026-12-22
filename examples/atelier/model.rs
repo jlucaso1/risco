@@ -656,30 +656,15 @@ impl Document {
         let Some(index) = self.index(id) else {
             return false;
         };
-        let parent = self.nodes[index].parent;
-        let depth = self.depth(index);
-        let mut siblings: Vec<usize> = Vec::new();
-        for (at, node) in self.nodes.iter().enumerate() {
-            if node.parent == parent && self.depth(at) == depth {
-                siblings.push(at);
-            }
-        }
-        let Some(position) = siblings.iter().position(|&at| at == index) else {
+        let Some(sibling) = self.sibling(index, forward) else {
             return false;
         };
         let (start, end) = self.subtree_range(index);
         if forward {
-            let Some(&next) = siblings.get(position + 1) else {
-                return false;
-            };
-            let (_, next_end) = self.subtree_range(next);
-            self.nodes[start..next_end].rotate_left(end - start);
+            let (_, sibling_end) = self.subtree_range(sibling);
+            self.nodes[start..sibling_end].rotate_left(end - start);
         } else {
-            if position == 0 {
-                return false;
-            }
-            let prev = siblings[position - 1];
-            self.nodes[prev..end].rotate_right(end - start);
+            self.nodes[sibling..end].rotate_right(end - start);
         }
         self.touch();
         true
