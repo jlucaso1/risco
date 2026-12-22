@@ -27,10 +27,17 @@ pub struct Graphemes<'a> {
     indices: Peekable<CharIndices<'a>>,
     start: usize,
     prev_end: usize,
-    regional: u32,
+    regional_odd: bool,
     indic: Indic,
-    // 0 none, 1 pictograph seen, 2 pictograph Extend* ZWJ seen.
-    emoji_zwj: u8,
+    emoji_zwj: EmojiZwj,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmojiZwj {
+    None,
+    Pictograph,
+    // A pictograph, any Extend code points, then one ZWJ (GB11).
+    PictographJoiner,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,9 +58,9 @@ pub fn graphemes<'a>(text: &'a str) -> Graphemes<'a> {
         indices: text.char_indices().peekable(),
         start: 0,
         prev_end: 0,
-        regional: 0,
+        regional_odd: false,
         indic: Indic::None,
-        emoji_zwj: 0,
+        emoji_zwj: EmojiZwj::None,
     }
 }
 
@@ -942,20 +949,24 @@ fn class_of(ch: char) -> Class {
 impl Graphemes<'_> {
     fn note(&mut self, ch: char) {
         if class_of(ch) == Class::Regional {
-            self.regional += 1;
+            self.regional_odd = !self.regional_odd;
         }
         if is_pictographic(ch) {
-            self.emoji_zwj = 1;
+            self.emoji_zwj = EmojiZwj::Pictograph;
         } else if class_of(ch) == Class::Zwj {
             // GB11 allows exactly one joiner directly before the
             // next pictograph; a second joiner voids the prefix.
-            self.emoji_zwj = if self.emoji_zwj == 1 { 2 } else { 0 };
+            self.emoji_zwj = if self.emoji_zwj == EmojiZwj::Pictograph {
+                EmojiZwj::PictographJoiner
+            } else {
+                EmojiZwj::None
+            };
         } else if is_extend(ch) {
-            if self.emoji_zwj == 2 {
-                self.emoji_zwj = 0;
+            if self.emoji_zwj == EmojiZwj::PictographJoiner {
+                self.emoji_zwj = EmojiZwj::None;
             }
         } else {
-            self.emoji_zwj = 0;
+            self.emoji_zwj = EmojiZwj::None;
         }
         if is_linker(ch) {
             if self.indic == Indic::Consonant {
@@ -1003,10 +1014,10 @@ impl Graphemes<'_> {
         if self.indic == Indic::ConsonantLinker && is_indic_consonant(cur) {
             return false;
         }
-        if p == Class::Zwj && self.emoji_zwj == 2 && is_pictographic(cur) {
+        if p == Class::Zwj && self.emoji_zwj == EmojiZwj::PictographJoiner && is_pictographic(cur) {
             return false;
         }
-        if p == Class::Regional && c == Class::Regional && self.regional % 2 == 1 {
+        if p == Class::Regional && c == Class::Regional && self.regional_odd {
             return false;
         }
         true
@@ -1020,9 +1031,9 @@ impl Iterator for Graphemes<'_> {
         let (byte, first) = self.indices.next()?;
         self.start = byte;
         self.prev_end = byte + first.len_utf8();
-        self.regional = 0;
+        self.regional_odd = false;
         self.indic = Indic::None;
-        self.emoji_zwj = 0;
+        self.emoji_zwj = EmojiZwj::None;
         self.note(first);
         let mut prev = first;
         while let Some(&(next_byte, next)) = self.indices.peek() {
