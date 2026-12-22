@@ -1,7 +1,7 @@
 use crate::{DrawResult, Error, checked_rgba_bytes, try_vec_from_slice};
 use alloc::{boxed::Box, vec::Vec};
 #[cfg(feature = "textures")]
-use core::sync::atomic::AtomicU64;
+use core::{num::NonZeroU64, sync::atomic::AtomicU64};
 
 // Identity and edit tracking exist only for GPU uploads. With the
 // `image` feature alone an `Image` is plain pixel ownership: no id, no
@@ -69,14 +69,14 @@ impl ImageRect {
 }
 
 /// One retained edit in an [`Image`] history: the rectangle that changed
-/// and the image revision that the change produced. Revision zero marks an
-/// empty slot, because real edits start at revision one. The sentinel keeps
-/// the entry at 24 bytes with no `Option` discriminant padding.
+/// and the image revision that the change produced. The `Option<NonZeroU64>`
+/// revision encodes an empty slot in the integer niche, so the entry stays
+/// 24 bytes with no discriminant padding.
 #[cfg(feature = "textures")]
 #[derive(Clone, Copy)]
 struct DirtyEntry {
-    /// Revision produced by this edit, or zero for an empty slot.
-    revision: u64,
+    /// Revision produced by this edit, or `None` for an empty slot.
+    revision: Option<NonZeroU64>,
     /// Rectangle the edit touched. Zero-sized in an empty slot.
     rect: ImageRect,
 }
@@ -84,7 +84,7 @@ struct DirtyEntry {
 #[cfg(feature = "textures")]
 impl DirtyEntry {
     const EMPTY: Self = Self {
-        revision: 0,
+        revision: None,
         rect: ImageRect::new(0, 0, 0, 0),
     };
 }
@@ -233,11 +233,17 @@ impl Image {
             // A repeated edit covers the older rectangle in full, so
             // losing its previous revision does not raise the floor.
             if older.rect != rect {
-                self.floor = self.floor.max(older.revision);
+                let dropped = older.revision.map_or(0, NonZeroU64::get);
+                self.floor = self.floor.max(dropped);
             }
             self.history[0] = newer;
         }
-        self.history[1] = DirtyEntry { revision, rect };
+        // The saturating ceiling returned above, so this revision is nonzero.
+        let revision = NonZeroU64::new(revision).expect("revision below the ceiling");
+        self.history[1] = DirtyEntry {
+            revision: Some(revision),
+            rect,
+        };
     }
 
     fn with_rows(&mut self, rect: ImageRect, mut f: impl FnMut(usize, &mut [u8])) {
@@ -304,7 +310,7 @@ impl Image {
         }
         let mut rect: Option<ImageRect> = None;
         for entry in &self.history {
-            if entry.revision > revision {
+            if entry.revision.map_or(0, NonZeroU64::get) > revision {
                 rect = Some(match rect {
                     None => entry.rect,
                     Some(current) => current.union(entry.rect),
