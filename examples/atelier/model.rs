@@ -630,19 +630,6 @@ impl Document {
         (index, end)
     }
 
-    pub fn descendants(&self, id: NodeId) -> Vec<NodeId> {
-        match self.index(id) {
-            Some(index) => {
-                let (start, end) = self.subtree_range(index);
-                self.nodes[start + 1..end]
-                    .iter()
-                    .map(|node| node.id)
-                    .collect()
-            }
-            None => Vec::new(),
-        }
-    }
-
     pub fn add_top(&mut self, mut node: Node) -> NodeId {
         node.parent = None;
         let id = node.id;
