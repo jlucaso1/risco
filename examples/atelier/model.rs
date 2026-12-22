@@ -305,6 +305,12 @@ impl Node {
                 points
                     .windows(2)
                     .any(|pair| segment_distance(local, pair[0], pair[1]) <= hit_tol)
+                    || join_hit(
+                        local,
+                        &points,
+                        self.stroke.map_or(0., |stroke| stroke.width * 0.5),
+                        closed,
+                    )
                     || closed
                         && points.len() > 2
                         && (segment_distance(local, points[points.len() - 1], points[0]) <= hit_tol
@@ -318,6 +324,12 @@ impl Node {
                         .any(|pair| segment_distance(local, pair[0], pair[1]) <= pad)
                     || points.len() > 2
                         && segment_distance(local, points[points.len() - 1], points[0]) <= pad
+                    || join_hit(
+                        local,
+                        &points,
+                        self.stroke.map_or(0., |stroke| stroke.width * 0.5),
+                        true,
+                    )
             }
             Kind::Group => false,
             Kind::Text { content, size, .. } => {
@@ -356,6 +368,18 @@ impl Node {
                 let outside = Vec2::new(qx.max(0.), qy.max(0.)).len();
                 let inside = qx.max(qy).min(0.);
                 outside + inside - r <= pad
+                    || r <= 0.
+                        && join_hit(
+                            local,
+                            &[
+                                Vec2::new(0., 0.),
+                                Vec2::new(size.x, 0.),
+                                Vec2::new(size.x, size.y),
+                                Vec2::new(0., size.y),
+                            ],
+                            self.stroke.map_or(0., |stroke| stroke.width * 0.5),
+                            true,
+                        )
             }
             _ => {
                 local.x >= 0.
@@ -382,7 +406,9 @@ impl Node {
         let pad = match (&self.kind, self.stroke) {
             (Kind::Line, None) => 1.,
             (Kind::Line, Some(stroke)) => stroke.width * 0.5,
-            (_, Some(stroke)) => (stroke.width * 0.5).max(min_pad),
+            // Miter joins reach one full stroke width past a
+            // vertex; indexing only half would cull visible tips.
+            (_, Some(stroke)) => stroke.width.max(min_pad),
             (_, None) => 0.,
         };
         let (lo, hi) = (lo - Vec2::new(pad, pad), hi + Vec2::new(pad, pad));
@@ -536,6 +562,69 @@ impl Node {
         self.outline_points_into(segments, &mut out);
         out
     }
+}
+
+/// Whether `p` lies in a painted miter join triangle at any
+/// vertex of the ring, mirroring the renderer's stroke_outline
+/// offsets (miter clamped to one full stroke width). Edge-distance
+/// tests alone miss the join tip past half the stroke width.
+pub fn join_hit(p: Vec2, points: &[Vec2], half: f32, closed: bool) -> bool {
+    if points.len() < 2 || half <= 0. {
+        return false;
+    }
+    let dir = |from: Vec2, to: Vec2| -> Option<Vec2> {
+        let delta = to - from;
+        let len = delta.len();
+        (len > 0. && len.is_finite()).then(|| delta * (1. / len))
+    };
+    let in_triangle = |a: Vec2, b: Vec2, c: Vec2| {
+        let cross = |u: Vec2, v: Vec2| u.x * v.y - u.y * v.x;
+        let (d1, d2, d3) = (
+            cross(b - a, p - a),
+            cross(c - b, p - b),
+            cross(a - c, p - c),
+        );
+        (d1 >= 0. && d2 >= 0. && d3 >= 0.) || (d1 <= 0. && d2 <= 0. && d3 <= 0.)
+    };
+    for index in 0..points.len() {
+        let point = points[index];
+        let prev = if index > 0 {
+            dir(points[index - 1], point)
+        } else if closed {
+            dir(points[points.len() - 1], point)
+        } else {
+            None
+        };
+        let next = if index + 1 < points.len() {
+            dir(point, points[index + 1])
+        } else if closed {
+            dir(point, points[0])
+        } else {
+            None
+        };
+        let (Some(prev), Some(next)) = (prev, next) else {
+            continue;
+        };
+        let normal = |d: Vec2| Vec2::new(-d.y, d.x);
+        let (np, nn) = (normal(prev), normal(next));
+        for sign in [1., -1.] {
+            let miter = (np + nn) * sign;
+            let len = miter.len();
+            if len <= 0.001 {
+                continue;
+            }
+            let miter = miter * (1. / len);
+            let dot = (miter.x * nn.x + miter.y * nn.y) * sign;
+            let scale = (half / dot.max(0.25)).min(half * 2.);
+            let tip = point + miter * scale;
+            if in_triangle(point, tip, point + np * (half * sign))
+                || in_triangle(point, tip, point + nn * (half * sign))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f32 {

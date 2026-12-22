@@ -341,7 +341,9 @@ pub struct Editor {
     pub field_error: bool,
     pub layer_scroll: usize,
     last_layer_selection: Vec<NodeId>,
-    pub slider: Option<(SliderKind, NodeId)>,
+    /// Active slider gesture: kind, node, and the value at
+    /// press time so Escape can cancel and restore it.
+    pub slider: Option<(SliderKind, NodeId, f32)>,
     pub route: &'static str,
     pub doc_path: Option<std::path::PathBuf>,
     pub status: String,
@@ -3039,11 +3041,18 @@ impl Editor {
                 .inspector_slider_rect(kind)
                 .is_some_and(|rect| layout::rect_contains(rect, self.pointer))
             {
-                if let Some(id) = self.single().map(|node| node.id) {
+                if let Some(node) = self.single() {
+                    let (id, start) = (
+                        node.id,
+                        match kind {
+                            SliderKind::Opacity => f32::from(node.opacity),
+                            SliderKind::Radius => node.corner_radius,
+                        },
+                    );
                     self.push_undo_before();
                     // The gesture stays bound to the node it started
                     // on, even if Tab changes the selection mid-drag.
-                    self.slider = Some((kind, id));
+                    self.slider = Some((kind, id, start));
                     self.apply_slider(kind, id, layout_now);
                 }
                 return true;
@@ -3095,7 +3104,7 @@ impl Editor {
                 self.pointer = Vec2::new(position[0], position[1]);
                 let world = self.pointer_world();
                 let shift = self.shift_held();
-                if let Some((kind, id)) = self.slider {
+                if let Some((kind, id, _)) = self.slider {
                     self.apply_slider(kind, id, layout_now);
                     return;
                 }
@@ -3798,7 +3807,18 @@ impl Editor {
         }
         match key {
             Key::ESCAPE => {
-                if self.pen.is_some() {
+                if let Some((kind, id, start)) = self.slider.take() {
+                    // Cancel the slider gesture: restore the
+                    // press-time value and drop its undo snapshot.
+                    if let Some(node) = self.doc.get_mut(id) {
+                        match kind {
+                            SliderKind::Opacity => node.opacity = start as u8,
+                            SliderKind::Radius => node.corner_radius = start,
+                        }
+                        self.doc.touch();
+                    }
+                    self.undo.pop();
+                } else if self.pen.is_some() {
                     self.finish_pen(false);
                 } else if self.drag.is_active() {
                     self.cancel_drag(true);
