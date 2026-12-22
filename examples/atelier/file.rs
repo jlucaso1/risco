@@ -775,18 +775,25 @@ pub fn export_svg(doc: &Document) -> String {
                 size,
                 align,
             } => {
-                let widest = content
-                    .split('\n')
-                    .map(|line| line.chars().count())
-                    .max()
-                    .unwrap_or(0) as f32
-                    * 6.
-                    * size;
-                let (anchor, tx) = match align {
-                    Align::Left => ("start", x.origin.x),
-                    Align::Center => ("middle", x.origin.x + (x.size.x.max(widest)) * 0.5),
-                    Align::Right => ("end", x.origin.x + x.size.x.max(widest)),
+                // Each line anchors from its own width, clamped
+                // at the box edge when it overflows, exactly as
+                // the canvas offsets it.
+                let anchor_for = |line: &str| -> (&'static str, f32) {
+                    let line_w = line.chars().count() as f32 * 6. * size;
+                    match align {
+                        Align::Left => ("start", x.origin.x),
+                        Align::Center => (
+                            "middle",
+                            x.origin.x + ((x.size.x - line_w) * 0.5).max(0.) + line_w * 0.5,
+                        ),
+                        Align::Right => (
+                            "end",
+                            x.origin.x + (x.size.x - line_w).max(0.) + line_w,
+                        ),
+                    }
                 };
+                let first = content.split('\n').next().unwrap_or_default();
+                let (anchor, tx) = anchor_for(first);
                 let _ = write!(
                     out,
                     "<text xml:space=\"preserve\" x=\"{:?}\" y=\"{:?}\" font-family=\"monospace\" font-size=\"{:?}\" text-anchor=\"{anchor}\"",
@@ -813,6 +820,7 @@ pub fn export_svg(doc: &Document) -> String {
                     if index == 0 {
                         xml_escape(line, &mut out);
                     } else {
+                        let (_, tx) = anchor_for(line);
                         let _ = write!(out, "<tspan x=\"{:?}\" dy=\"{:?}\">", tx, 9. * size);
                         xml_escape(line, &mut out);
                         out.push_str("</tspan>");
@@ -989,5 +997,27 @@ mod tests {
     fn svg_strokes_use_round_joins_inside_the_viewbox_pad() {
         let svg = export_svg(&demo_document());
         assert!(svg.contains("stroke-linejoin=\"round\""), "{svg}");
+    }
+
+    #[test]
+    fn svg_text_alignment_is_computed_per_line() {
+        let mut doc = Document::empty("t");
+        let id = doc.mint().unwrap();
+        doc.add_top(Node::new(
+            id,
+            "label",
+            Kind::Text {
+                content: "AAAAAAAAAA\nA".to_string(),
+                size: 1.,
+                align: Align::Center,
+            },
+            Xform::new(Vec2::new(100., 100.), Vec2::new(20., 100.)),
+        ));
+        let svg = export_svg(&doc);
+        // The widest line overflows the box and anchors at its
+        // clamped center. The short line centers in the box on
+        // its own, at x=110, not on the widest line's anchor.
+        assert!(svg.contains("x=\"130.0\""), "{svg}");
+        assert!(svg.contains("<tspan x=\"110.0\""), "{svg}");
     }
 }
