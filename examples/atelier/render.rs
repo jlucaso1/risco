@@ -107,6 +107,113 @@ pub(crate) fn stroke_segment(
     )
 }
 
+fn stroke_offset(points: &[Vec2], index: usize, half: f32, closed: bool) -> Vec2 {
+    let (prev, next) = edge_dirs(points, index, closed);
+    let normal = |dir: Vec2| Vec2::new(-dir.y, dir.x);
+    match (prev, next) {
+        (Some(prev), Some(next)) => {
+            let (np, nn) = (normal(prev), normal(next));
+            let miter = np + nn;
+            let len = miter.len();
+            if len <= 0.001 {
+                return nn * half;
+            }
+            let miter = miter * (1. / len);
+            let scale = (half / (miter.x * nn.x + miter.y * nn.y).max(0.25)).min(half * 2.);
+            miter * scale
+        }
+        (Some(dir), None) | (None, Some(dir)) => normal(dir) * half,
+        (None, None) => Vec2::new(0., 0.),
+    }
+}
+
+/// Whether a closed stroke collapsed its interior, and if so
+/// which offset side is the outward contour. When the stroke is
+/// wider than the shape, the inward offsets cross the middle and
+/// the strip quads stack there, multiplying translucent alpha.
+/// A valid inward contour always shrinks the signed area and
+/// keeps every edge pointing along its original edge; once
+/// either fails, it has collapsed. Collinear subdivision samples
+/// are dropped first: they make the crossed contour
+/// self-intersect in a way that fools the area and reversal
+/// tests, so detection must not depend on the sample count.
+fn collapsed_outward(points: &[Vec2], half: f32) -> Option<bool> {
+    let kept: Vec<usize> = (0..points.len())
+        .filter(|&index| {
+            let (prev, next) = edge_dirs(points, index, true);
+            match (prev, next) {
+                (Some(prev), Some(next)) => {
+                    (prev.x * next.y - prev.y * next.x).abs() > 1e-6
+                        || prev.x * next.x + prev.y * next.y < 0.
+                }
+                _ => true,
+            }
+        })
+        .collect();
+    let ring: &[usize] = if kept.len() >= 3 { &kept } else { &[] };
+    let count = if ring.is_empty() {
+        points.len()
+    } else {
+        ring.len()
+    };
+    let at = |slot: usize| -> usize { if ring.is_empty() { slot } else { ring[slot] } };
+    let mut orig2 = 0f32;
+    let mut plus2 = 0f32;
+    let mut minus2 = 0f32;
+    let mut perimeter = 0f32;
+    let mut reversed_plus = 0f32;
+    let mut reversed_minus = 0f32;
+    for slot in 0..count {
+        let (i, j) = (at(slot), at((slot + 1) % count));
+        orig2 += points[i].x * points[j].y - points[j].x * points[i].y;
+        let (oi, oj) = (
+            stroke_offset(points, i, half, true),
+            stroke_offset(points, j, half, true),
+        );
+        let (a, b) = (points[i] + oi, points[j] + oj);
+        plus2 += a.x * b.y - b.x * a.y;
+        let (c, d) = (points[i] - oi, points[j] - oj);
+        minus2 += c.x * d.y - d.x * c.y;
+        let edge = points[j] - points[i];
+        let edge_len = edge.len();
+        perimeter += edge_len;
+        let dot = |v: Vec2| v.x * edge.x + v.y * edge.y;
+        if edge_len > 0. {
+            if dot(b - a) <= 0. {
+                reversed_plus += edge_len;
+            }
+            if dot(d - c) <= 0. {
+                reversed_minus += edge_len;
+            }
+        }
+    }
+    let (inward2, reversed_inward) = if plus2.abs() <= minus2.abs() {
+        (plus2, reversed_plus)
+    } else {
+        (minus2, reversed_minus)
+    };
+    // A rounded corner narrower than the stroke reverses only
+    // its short arc edges while the interior hole remains;
+    // collapse of the whole interior reverses most of the
+    // perimeter. Only the latter fills the outward contour.
+    let collapsed = reversed_inward > perimeter * 0.5
+        || orig2 == 0.
+        || inward2.signum() != orig2.signum()
+        || inward2.abs() >= orig2.abs();
+    collapsed.then_some(plus2.abs() >= minus2.abs())
+}
+
+fn outer_ring_into(points: &[Vec2], half: f32, outward_plus: bool, out: &mut Vec<Vec2>) {
+    out.clear();
+    out.extend((0..points.len()).map(|i| {
+        if outward_plus {
+            points[i] + stroke_offset(points, i, half, true)
+        } else {
+            points[i] - stroke_offset(points, i, half, true)
+        }
+    }));
+}
+
 pub(crate) fn stroke_outline(
     batch: &mut Batch,
     points: &[Vec2],
@@ -123,91 +230,12 @@ pub(crate) fn stroke_outline(
     // translucent strokes. The miter is clamped so sharp corners
     // bevel instead of spiking past the bounds pad.
     let half = width_px * 0.5;
-    let offset_at = |index: usize| -> Vec2 {
-        let (prev, next) = edge_dirs(points, index, closed);
-        let normal = |dir: Vec2| Vec2::new(-dir.y, dir.x);
-        match (prev, next) {
-            (Some(prev), Some(next)) => {
-                let (np, nn) = (normal(prev), normal(next));
-                let miter = np + nn;
-                let len = miter.len();
-                if len <= 0.001 {
-                    return nn * half;
-                }
-                let miter = miter * (1. / len);
-                let scale = (half / (miter.x * nn.x + miter.y * nn.y).max(0.25)).min(half * 2.);
-                miter * scale
-            }
-            (Some(dir), None) | (None, Some(dir)) => normal(dir) * half,
-            (None, None) => Vec2::new(0., 0.),
-        }
-    };
-    if closed {
-        // When the stroke is wider than the shape, the inward
-        // offsets cross the middle and the strip quads stack
-        // there, multiplying translucent alpha. A valid inward
-        // contour always shrinks the signed area and keeps every
-        // edge pointing along its original edge; once either
-        // fails, it has collapsed (the area test alone misses
-        // widths just past the middle, where the crossed contour
-        // shrinks again with reversed edges). Fill the outward
-        // contour alone then, at single coverage. Which side is
-        // inward depends on the point winding, so compare both
-        // offset rings.
-        let mut orig2 = 0f32;
-        let mut plus2 = 0f32;
-        let mut minus2 = 0f32;
-        let mut perimeter = 0f32;
-        let mut reversed_plus = 0f32;
-        let mut reversed_minus = 0f32;
-        for i in 0..points.len() {
-            let j = (i + 1) % points.len();
-            orig2 += points[i].x * points[j].y - points[j].x * points[i].y;
-            let (oi, oj) = (offset_at(i), offset_at(j));
-            let (a, b) = (points[i] + oi, points[j] + oj);
-            plus2 += a.x * b.y - b.x * a.y;
-            let (c, d) = (points[i] - oi, points[j] - oj);
-            minus2 += c.x * d.y - d.x * c.y;
-            let edge = points[j] - points[i];
-            let edge_len = edge.len();
-            perimeter += edge_len;
-            let dot = |v: Vec2| v.x * edge.x + v.y * edge.y;
-            if edge_len > 0. {
-                if dot(b - a) <= 0. {
-                    reversed_plus += edge_len;
-                }
-                if dot(d - c) <= 0. {
-                    reversed_minus += edge_len;
-                }
-            }
-        }
-        let (inward2, reversed_inward) = if plus2.abs() <= minus2.abs() {
-            (plus2, reversed_plus)
-        } else {
-            (minus2, reversed_minus)
-        };
-        // A rounded corner narrower than the stroke reverses only
-        // its short arc edges while the interior hole remains;
-        // collapse of the whole interior reverses most of the
-        // perimeter. Only the latter fills the outward contour.
-        let collapsed = reversed_inward > perimeter * 0.5
-            || orig2 == 0.
-            || inward2.signum() != orig2.signum()
-            || inward2.abs() >= orig2.abs();
-        if collapsed {
-            let outward_plus = plus2.abs() >= minus2.abs();
-            let outer: Vec<Vec2> = (0..points.len())
-                .map(|i| {
-                    if outward_plus {
-                        points[i] + offset_at(i)
-                    } else {
-                        points[i] - offset_at(i)
-                    }
-                })
-                .collect();
-            let mut indices = Vec::new();
-            return triangulate(batch, &outer, &mut indices, color);
-        }
+    if closed && let Some(outward_plus) = collapsed_outward(points, half) {
+        // Fill the outward contour alone, at single coverage.
+        let mut outer = Vec::new();
+        outer_ring_into(points, half, outward_plus, &mut outer);
+        let mut indices = Vec::new();
+        return triangulate(batch, &outer, &mut indices, color);
     }
     let segments = if closed {
         points.len()
@@ -219,7 +247,10 @@ pub(crate) fn stroke_outline(
         if points[i] == points[j] {
             continue;
         }
-        let (oi, oj) = (offset_at(i), offset_at(j));
+        let (oi, oj) = (
+            stroke_offset(points, i, half, closed),
+            stroke_offset(points, j, half, closed),
+        );
         quad(
             batch,
             [
@@ -440,6 +471,13 @@ pub struct Painter {
     /// camera-only redraws until the geometry fingerprint moves.
     pub(crate) tess_cache:
         std::collections::HashMap<crate::model::NodeId, (u64, usize, Vec<[usize; 3]>)>,
+    /// Collapsed closed-stroke tessellation by node id, keyed
+    /// like `tess_cache` plus stroke width and node size in the
+    /// fingerprint. Ear clipping the outward contour is
+    /// quadratic and must not repeat on camera-only redraws;
+    /// the contour scratch is retained alongside it.
+    stroke_cache: std::collections::HashMap<crate::model::NodeId, (u64, usize, Vec<[usize; 3]>)>,
+    stroke_outer: Vec<Vec2>,
     /// Effective opacities cached by document version, with the
     /// traversal stack retained: camera-only redraws reuse both.
     opacities: Vec<u8>,
@@ -465,6 +503,8 @@ impl Painter {
             ancestor_stack: Vec::new(),
             indices: Vec::new(),
             tess_cache: std::collections::HashMap::new(),
+            stroke_cache: std::collections::HashMap::new(),
+            stroke_outer: Vec::new(),
             opacities: Vec::new(),
             opacity_stack: Vec::new(),
             opacity_version: 0,
@@ -558,6 +598,8 @@ impl Painter {
                 &mut self.text_scratch,
                 &mut self.ear_indices,
                 &mut self.tess_cache,
+                &mut self.stroke_cache,
+                &mut self.stroke_outer,
                 node,
                 self.opacities.get(index).copied().unwrap_or(node.opacity),
                 camera,
@@ -715,6 +757,11 @@ impl Painter {
             crate::model::NodeId,
             (u64, usize, Vec<[usize; 3]>),
         >,
+        stroke_cache: &mut std::collections::HashMap<
+            crate::model::NodeId,
+            (u64, usize, Vec<[usize; 3]>),
+        >,
+        stroke_outer: &mut Vec<Vec2>,
         node: &Node,
         opacity: u8,
         camera: Camera2,
@@ -870,14 +917,39 @@ impl Painter {
                 if let Some(stroke) = stroke {
                     // The unique ring plus the closed flag gives
                     // the seam vertex a miter join like every
-                    // other corner.
-                    stroke_outline(
-                        flat,
-                        ring,
-                        (stroke.width * zoom).max(1.),
-                        paint(stroke.color),
-                        *closed,
-                    )?;
+                    // other corner. A collapsed closed stroke
+                    // fills its outward contour; that clip is
+                    // cached like the fill tessellation above.
+                    let width_px = (stroke.width * zoom).max(1.);
+                    let color = paint(stroke.color);
+                    let collapsed = if *closed {
+                        collapsed_outward(ring, width_px * 0.5)
+                    } else {
+                        None
+                    };
+                    if let Some(outward_plus) = collapsed {
+                        outer_ring_into(ring, width_px * 0.5, outward_plus, stroke_outer);
+                        let fingerprint = anchors_fingerprint(anchors)
+                            ^ u64::from(stroke.width.to_bits()).rotate_left(17)
+                            ^ u64::from(box_size.x.to_bits()).rotate_left(33)
+                            ^ u64::from(box_size.y.to_bits()).rotate_left(49);
+                        let hit = stroke_cache.get(&node.id).filter(|(seen, ring_len, _)| {
+                            *seen == fingerprint && *ring_len == ring.len()
+                        });
+                        if let Some((_, _, triangles)) = hit {
+                            emit_triangles(flat, stroke_outer, triangles, color)?;
+                        } else {
+                            let mut triangles = Vec::new();
+                            triangulate_clip(stroke_outer, ear_indices, &mut triangles);
+                            if stroke_cache.len() < 64 || stroke_cache.contains_key(&node.id) {
+                                stroke_cache
+                                    .insert(node.id, (fingerprint, ring.len(), triangles.clone()));
+                            }
+                            emit_triangles(flat, stroke_outer, &triangles, color)?;
+                        }
+                    } else {
+                        stroke_outline(flat, ring, width_px, color, *closed)?;
+                    }
                 }
                 Ok(true)
             }
@@ -1567,6 +1639,56 @@ mod tests {
             coverage(&painter, STROKE, point),
             0,
             "center hole must stay unpainted"
+        );
+    }
+
+    #[test]
+    fn collapsed_closed_path_stroke_paints_once() {
+        // Flattening subdivides each straight side, so collapse
+        // detection must not depend on the sample count: a
+        // 100x100 square path with a 120-wide translucent stroke
+        // covers its center exactly once.
+        let mut doc = Document::empty("t");
+        let id = doc.mint().unwrap();
+        let mut node = Node::new(
+            id,
+            "path",
+            Kind::Path {
+                anchors: vec![
+                    Anchor::plain(Vec2::new(100., 100.)),
+                    Anchor::plain(Vec2::new(200., 100.)),
+                    Anchor::plain(Vec2::new(200., 200.)),
+                    Anchor::plain(Vec2::new(100., 200.)),
+                ],
+                closed: true,
+            },
+            Xform::new(Vec2::new(0., 0.), Vec2::new(300., 300.)),
+        );
+        node.fill = None;
+        node.stroke = Some(Stroke {
+            color: STROKE,
+            width: 120.,
+        });
+        doc.add(None, node);
+        let (mut editor, mut painter) = harness(doc);
+        render_frame(&mut painter, &mut editor, [800., 600.]);
+        for world in [Vec2::new(145., 151.), Vec2::new(50., 151.)] {
+            assert_eq!(coverage(&painter, STROKE, editor.to_screen(world)), 1);
+        }
+        // The collapsed clip is cached: an unchanged redraw
+        // reuses the retained triangles instead of ear-clipping
+        // the outward contour again.
+        let cached = painter
+            .stroke_cache
+            .get(&id)
+            .expect("collapsed stroke cached")
+            .2
+            .as_ptr();
+        render_frame(&mut painter, &mut editor, [800., 600.]);
+        assert_eq!(painter.stroke_cache.get(&id).unwrap().2.as_ptr(), cached);
+        assert_eq!(
+            coverage(&painter, STROKE, editor.to_screen(Vec2::new(145., 151.))),
+            1
         );
     }
 
