@@ -282,25 +282,6 @@ fn button_ctor(code: u32, pressed: bool) -> InputEvent {
     }
 }
 
-fn release_all(
-    queue: &mut InputQueue,
-    dirty: &mut bool,
-    held: &mut HeldCodes,
-    ctor: fn(u32, bool) -> InputEvent,
-) -> bool {
-    let mut codes = [0; INPUT_QUEUE_CAPACITY / 2];
-    let count = held.take_all(&mut codes);
-    let mut queued = false;
-    for &code in &codes[..count] {
-        let accepted = queue.push(ctor(code, false));
-        if accepted {
-            *dirty = true;
-        }
-        queued |= accepted;
-    }
-    queued
-}
-
 impl InputQueue {
     pub fn dropped(&self) -> u32 {
         self.dropped
@@ -445,6 +426,14 @@ impl HeldCodes {
     }
 }
 
+/// Whether a fresh Escape press closes the window.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum EscapePolicy {
+    #[default]
+    Close,
+    Ignore,
+}
+
 /// Held-key, held-button, focus and queue transitions shared by the
 /// platform dispatchers, plus the per-window Escape policy both
 /// dispatchers consult on a fresh press. Platform code owns protocol
@@ -459,10 +448,7 @@ pub(crate) struct InputTracker {
     pointer_focused: bool,
     keyboard_focused: bool,
     dirty: bool,
-    // Inverted so the derived Default keeps escape-close on. It sits
-    // beside the other input booleans, where layout padding absorbs
-    // it on both platforms.
-    close_on_escape_disabled: bool,
+    escape_policy: EscapePolicy,
 }
 
 impl InputTracker {
@@ -491,11 +477,15 @@ impl InputTracker {
     /// or successive windows cannot leak the policy into each
     /// other.
     pub(crate) fn close_on_escape(&self) -> bool {
-        !self.close_on_escape_disabled
+        matches!(self.escape_policy, EscapePolicy::Close)
     }
 
     pub(crate) fn set_close_on_escape(&mut self, enabled: bool) {
-        self.close_on_escape_disabled = !enabled;
+        self.escape_policy = if enabled {
+            EscapePolicy::Close
+        } else {
+            EscapePolicy::Ignore
+        };
     }
 
     pub(crate) fn drain_into(&mut self, out: &mut [InputEvent]) -> usize {
@@ -551,21 +541,16 @@ impl InputTracker {
     /// as pressed, as on repeat. The reset queues only when a new
     /// code cannot join a full held set.
     pub(crate) fn press_key_event(&mut self, code: u32) -> bool {
-        self.press_event(code, key_ctor, false)
+        if self.held_keys.contains(code) || self.held_keys.press(code) {
+            self.queue(key_ctor(code, true))
+        } else {
+            self.queue_reset()
+        }
     }
 
     pub(crate) fn press_button_event(&mut self, code: u32) -> bool {
-        self.press_event(code, button_ctor, true)
-    }
-
-    fn press_event(&mut self, code: u32, ctor: fn(u32, bool) -> InputEvent, buttons: bool) -> bool {
-        let held = if buttons {
-            &mut self.held_buttons
-        } else {
-            &mut self.held_keys
-        };
-        if held.contains(code) || held.press(code) {
-            self.queue(ctor(code, true))
+        if self.held_buttons.contains(code) || self.held_buttons.press(code) {
+            self.queue(button_ctor(code, true))
         } else {
             self.queue_reset()
         }
@@ -601,21 +586,23 @@ impl InputTracker {
     }
 
     pub(crate) fn release_buttons(&mut self) -> bool {
-        release_all(
-            &mut self.queue,
-            &mut self.dirty,
-            &mut self.held_buttons,
-            button_ctor,
-        )
+        let mut codes = [0; INPUT_QUEUE_CAPACITY / 2];
+        let count = self.held_buttons.take_all(&mut codes);
+        let mut queued = false;
+        for &code in &codes[..count] {
+            queued |= self.queue(button_ctor(code, false));
+        }
+        queued
     }
 
     pub(crate) fn release_keys(&mut self) -> bool {
-        release_all(
-            &mut self.queue,
-            &mut self.dirty,
-            &mut self.held_keys,
-            key_ctor,
-        )
+        let mut codes = [0; INPUT_QUEUE_CAPACITY / 2];
+        let count = self.held_keys.take_all(&mut codes);
+        let mut queued = false;
+        for &code in &codes[..count] {
+            queued |= self.queue(key_ctor(code, false));
+        }
+        queued
     }
 
     /// Synthesized releases precede the leave that caused them, so a

@@ -53,6 +53,27 @@ pub(super) struct Gpu<'a, const N: usize = 3> {
     fail_next: Option<Error>,
 }
 
+fn create_surface(ctx: &Context, window: &Connection) -> Result<vk::Surface> {
+    #[cfg(target_os = "linux")]
+    {
+        let info = vk::WaylandSurfaceCreateInfo {
+            display: window.display,
+            surface: window.surface,
+            ..Default::default()
+        };
+        create(|out| unsafe { vk::create_wayland_surface(ctx.instance, &info, null(), out) })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let info = vk::Win32SurfaceCreateInfo {
+            hinstance: window.hinstance,
+            hwnd: window.hwnd,
+            ..Default::default()
+        };
+        create(|out| unsafe { vk::create_win32_surface(ctx.instance, &info, null(), out) })
+    }
+}
+
 impl<'a, const N: usize> Gpu<'a, N> {
     pub fn open(window: &'a Connection) -> Result<Self> {
         #[cfg(target_os = "windows")]
@@ -60,49 +81,10 @@ impl<'a, const N: usize> Gpu<'a, N> {
         #[cfg(target_os = "linux")]
         let surface_ext = c"VK_KHR_wayland_surface";
         let mut ctx = Context::new([c"VK_KHR_surface", surface_ext])?;
-        #[cfg(target_os = "linux")]
-        let surface = {
-            let info = vk::WaylandSurfaceCreateInfo {
-                display: window.display,
-                surface: window.surface,
-                ..Default::default()
-            };
-            create(|out| unsafe { vk::create_wayland_surface(ctx.instance, &info, null(), out) })?
-        };
-        #[cfg(target_os = "windows")]
-        let surface = {
-            let info = vk::Win32SurfaceCreateInfo {
-                hinstance: window.hinstance,
-                hwnd: window.hwnd,
-                ..Default::default()
-            };
-            create(|out| unsafe { vk::create_win32_surface(ctx.instance, &info, null(), out) })?
-        };
-        ctx.surface = surface;
+        ctx.surface = create_surface(&ctx, window)?;
         for physical in ctx.devices()? {
             if ctx.connect(physical)? {
-                #[cfg(feature = "textures")]
-                let textures = texture::TextureStore::new(&ctx)?;
-                let mut pipes = Pipelines::default();
-                let chain = Chain::new(
-                    &ctx,
-                    window.size(),
-                    Default::default(),
-                    &mut pipes,
-                    &mut [],
-                    #[cfg(feature = "textures")]
-                    textures.set_layout(),
-                )?;
-                return Ok(Self {
-                    chain,
-                    pipes,
-                    #[cfg(feature = "textures")]
-                    textures,
-                    ctx,
-                    window,
-                    #[cfg(test)]
-                    fail_next: None,
-                });
+                return Self::finish(window, ctx);
             }
         }
         Err(Error::NoDevice)
@@ -110,8 +92,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
 
     /// Renderer over host-owned Vulkan handles on a host window. The
     /// swapchain, pipelines and buffers stay owned here and drop
-    /// before the borrowed context releases nothing. The tail
-    /// repeats `open` so the owned path keeps its exact code.
+    /// before the borrowed context releases nothing.
     #[cfg(feature = "embed")]
     pub fn open_borrowed(
         window: &'a Connection,
@@ -125,6 +106,10 @@ impl<'a, const N: usize> Gpu<'a, N> {
             vulkan.queue_family,
             vk::Queue(vulkan.queue),
         )?;
+        Self::finish(window, ctx)
+    }
+
+    fn finish(window: &'a Connection, ctx: Context) -> Result<Self> {
         #[cfg(feature = "textures")]
         let textures = texture::TextureStore::new(&ctx)?;
         let mut pipes = Pipelines::default();
@@ -282,25 +267,7 @@ pub(super) fn lender(window: &Connection) -> Result<Lender> {
     #[cfg(target_os = "linux")]
     let surface_ext = c"VK_KHR_wayland_surface";
     let mut ctx = device::Context::new([c"VK_KHR_surface", surface_ext])?;
-    #[cfg(target_os = "linux")]
-    let surface = {
-        let info = vk::WaylandSurfaceCreateInfo {
-            display: window.display,
-            surface: window.surface,
-            ..Default::default()
-        };
-        create(|out| unsafe { vk::create_wayland_surface(ctx.instance, &info, null(), out) })?
-    };
-    #[cfg(target_os = "windows")]
-    let surface = {
-        let info = vk::Win32SurfaceCreateInfo {
-            hinstance: window.hinstance,
-            hwnd: window.hwnd,
-            ..Default::default()
-        };
-        create(|out| unsafe { vk::create_win32_surface(ctx.instance, &info, null(), out) })?
-    };
-    ctx.surface = surface;
+    ctx.surface = create_surface(&ctx, window)?;
     for physical in ctx.devices()? {
         if ctx.connect(physical)? {
             return Ok(Lender(ctx));
