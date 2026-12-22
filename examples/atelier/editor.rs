@@ -2769,6 +2769,12 @@ impl Editor {
         last_start + self.field_caret_in_line(last_line, rect.origin.x + 6.)
     }
 
+    fn glyph_width(&self, ch: char) -> u32 {
+        crate::GLYPHS
+            .binary_search_by_key(&ch, |glyph| glyph.ch)
+            .map_or(5, |index| crate::GLYPHS[index].width)
+    }
+
     fn field_caret_in_line(&self, line: &str, x0: f32) -> usize {
         let mut x = 0f32;
         let mut best = 0usize;
@@ -5094,7 +5100,7 @@ mod tests {
     fn field_typing_inserts_at_the_caret_instead_of_replacing() {
         let mut editor = Editor::new(demo_document());
         editor.fit_all(SIZE2);
-        let hero_id = named_id(&editor, "Hero");
+        let hero_id = named(&editor, "Hero").id;
         editor.selection = vec![hero_id];
         let layout_now = crate::layout::compute(SIZE2);
         let field = layout_now.inspector_field_rect(FieldId::X).unwrap();
@@ -5123,7 +5129,7 @@ mod tests {
     fn field_ctrl_a_selects_all_and_selection_edits_replace() {
         let mut editor = Editor::new(demo_document());
         editor.fit_all(SIZE2);
-        let hero_id = named_id(&editor, "Hero");
+        let hero_id = named(&editor, "Hero").id;
         editor.selection = vec![hero_id];
         let layout_now = crate::layout::compute(SIZE2);
         let field = layout_now.inspector_field_rect(FieldId::X).unwrap();
@@ -5170,7 +5176,7 @@ mod tests {
     fn field_click_positions_caret_and_drag_selects() {
         let mut editor = Editor::new(demo_document());
         editor.fit_all(SIZE2);
-        let hero_id = named_id(&editor, "Hero");
+        let hero_id = named(&editor, "Hero").id;
         editor.selection = vec![hero_id];
         let layout_now = crate::layout::compute(SIZE2);
         let rect = layout_now.inspector_field_rect(FieldId::X).unwrap();
@@ -5231,7 +5237,7 @@ mod tests {
     fn hover_cursor_matches_the_region_under_the_pointer() {
         let mut editor = Editor::new(demo_document());
         editor.fit_all(SIZE2);
-        let hero_id = named_id(&editor, "Hero");
+        let hero_id = named(&editor, "Hero").id;
         editor.selection = vec![hero_id];
         let layout_now = crate::layout::compute(SIZE2);
         let field = layout_now.inspector_field_rect(FieldId::X).unwrap();
@@ -5249,7 +5255,7 @@ mod tests {
     fn typing_in_a_field_never_fires_tool_shortcuts() {
         let mut editor = Editor::new(demo_document());
         editor.fit_all(SIZE2);
-        let hero_id = named_id(&editor, "Hero");
+        let hero_id = named(&editor, "Hero").id;
         editor.selection = vec![hero_id];
         editor.tool = Tool::Rect;
         let layout_now = crate::layout::compute(SIZE2);

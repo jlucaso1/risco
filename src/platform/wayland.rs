@@ -1304,6 +1304,32 @@ mod keymap {
         (0xfe6d, None, "aeiou", "ȃȇȋȏȗ"),
         (0xfe90, Some('_'), "", ""),
     ];
+    /// Modifier keysyms whose press alone must not cancel a pending
+    /// dead-key composition: users press Shift after the dead key to
+    /// uppercase the accented letter that follows.
+    fn is_modifier_sym(sym: u32) -> bool {
+        matches!(
+            sym,
+            0xfe03 // ISO_Level3_Shift
+                | 0xfe11 // ISO_Level5_Shift
+                | 0xff7f // Num_Lock
+                | 0xffe1 // Shift_L
+                | 0xffe2 // Shift_R
+                | 0xffe3 // Control_L
+                | 0xffe4 // Control_R
+                | 0xffe5 // Caps_Lock
+                | 0xffe6 // Shift_Lock
+                | 0xffe7 // Meta_L
+                | 0xffe8 // Meta_R
+                | 0xffe9 // Alt_L
+                | 0xffea // Alt_R
+                | 0xffeb // Super_L
+                | 0xffec // Super_R
+                | 0xffed // Hyper_L
+                | 0xffee // Hyper_R
+        )
+    }
+
     fn is_dead_sym(sym: u32) -> bool {
         (0xfe50..=0xfe6f).contains(&sym)
             || (0xfe80..=0xfe8e).contains(&sym)
@@ -1419,6 +1445,14 @@ mod keymap {
             };
         }
 
+        fn pressed_sym(&self, evdev: u32) -> u32 {
+            let Some(keycode) = evdev.checked_add(8) else {
+                return 0;
+            };
+            // SAFETY: The state pointer is owned by this value.
+            unsafe { (self.fns.state_key_get_one_sym)(self.state, keycode) }
+        }
+
         fn mod_active(&self, name: &CStr) -> bool {
             // SAFETY: The state pointer is owned by this value and the
             // name is a static string. Component 8 is the effective
@@ -1513,8 +1547,12 @@ mod keymap {
                 }
             }
             // A press with no text cancels a pending dead key, the
-            // same way abandoning a composition does.
-            self.pending_dead = None;
+            // same way abandoning a composition does. Modifier-only
+            // presses keep it, so Shift can still uppercase the
+            // accented letter that follows the dead key.
+            if !is_modifier_sym(self.pressed_sym(evdev)) {
+                self.pending_dead = None;
+            }
             out
         }
     }
@@ -1546,7 +1584,9 @@ mod keymap {
                 return;
             }
             if keys.chord_active() {
-                keys.pending_dead = None;
+                if !is_modifier_sym(keys.pressed_sym(evdev)) {
+                    keys.pending_dead = None;
+                }
                 keys.pending_synth = SynthText::default();
                 return;
             }
@@ -4514,6 +4554,23 @@ xkb_compat "complete" {
             send_modifiers(&s, keyboard, 1 << 10, 0, 0, 0);
             tap_expect(&s, keyboard, Key::A, Some('æ'));
             send_modifiers(&s, keyboard, 0, 0, 0, 0);
+        }
+
+        #[test]
+        fn dead_key_survives_a_modifier_press_before_its_letter() {
+            let s = State::default();
+            let keyboard = focused_keyboard(&s);
+            send_keymap(&s, keyboard, TEST_KEYMAP);
+            tap_expect(&s, keyboard, Key::LEFT_BRACE, None);
+            // Shift tapped after the dead key, then held for the
+            // letter: composing must still see the pending accent.
+            key(&s, keyboard, Key::LEFT_SHIFT.0, 1);
+            assert_eq!(queued(&s), [key_ev(Key::LEFT_SHIFT, true)]);
+            send_modifiers(&s, keyboard, 1, 0, 0, 0);
+            tap_expect(&s, keyboard, Key::A, Some('Á'));
+            send_modifiers(&s, keyboard, 0, 0, 0, 0);
+            key(&s, keyboard, Key::LEFT_SHIFT.0, 0);
+            assert_eq!(queued(&s), [key_ev(Key::LEFT_SHIFT, false)]);
         }
 
         #[test]
