@@ -306,7 +306,7 @@ impl InputQueue {
     /// from a full queue. Other events return true, evicting the oldest
     /// motion or scroll event when needed, or replacing the whole queue
     /// with [`InputEvent::Reset`] when nothing can be evicted.
-    pub fn push(&mut self, event: InputEvent) -> bool {
+    pub fn push(&mut self, mut event: InputEvent) -> bool {
         if event.is_motion()
             && self.len > 0
             && self.at(self.len - 1).is_some_and(InputEvent::is_motion)
@@ -314,7 +314,6 @@ impl InputQueue {
             self.put_at(self.len - 1, Some(event));
             return true;
         }
-        let mut next = event;
         if self.len == INPUT_QUEUE_CAPACITY {
             self.dropped = self.dropped.saturating_add(1);
             if event.is_expendable() {
@@ -324,19 +323,19 @@ impl InputQueue {
                 (0..self.len).find(|&i| self.at(i).is_some_and(InputEvent::is_expendable))
             {
                 self.remove_at(index);
-            } else if matches!(next, InputEvent::Text(_)) {
+            } else if matches!(event, InputEvent::Text(_)) {
                 // Long commits lose their excess here instead of
                 // wiping queued transitions the way Reset does.
                 return false;
             } else {
                 self.head = 0;
                 self.len = 0;
-                next = InputEvent::Reset;
+                event = InputEvent::Reset;
             }
         } else if event == InputEvent::Reset {
             self.dropped = self.dropped.saturating_add(1);
         }
-        self.put_at(self.len, Some(next));
+        self.put_at(self.len, Some(event));
         self.len += 1;
         true
     }
@@ -345,8 +344,7 @@ impl InputQueue {
         if self.len == 0 {
             return None;
         }
-        let event = self.slots[self.head];
-        self.slots[self.head] = None;
+        let event = self.slots[self.head].take();
         self.head = (self.head + 1) % INPUT_QUEUE_CAPACITY;
         self.len -= 1;
         event
@@ -468,9 +466,7 @@ pub(crate) struct InputTracker {
 impl InputTracker {
     pub(crate) fn queue(&mut self, event: InputEvent) -> bool {
         let queued = self.queue.push(event);
-        if queued {
-            self.dirty = true;
-        }
+        self.dirty |= queued;
         queued
     }
 

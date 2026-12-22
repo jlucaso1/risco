@@ -110,9 +110,7 @@ pub fn serialize_checked(doc: &Document) -> Result<String, &'static str> {
     }
     for node in &doc.nodes {
         let x = node.xform;
-        let bounded = x.origin.x.is_finite()
-            && x.origin.y.is_finite()
-            && x.origin.x.abs() <= GEO_LIMIT
+        let bounded = x.origin.x.abs() <= GEO_LIMIT
             && x.origin.y.abs() <= GEO_LIMIT
             && (0. ..=GEO_LIMIT).contains(&x.size.x)
             && (0. ..=GEO_LIMIT).contains(&x.size.y)
@@ -311,20 +309,17 @@ fn parse_node<'a>(
 ) -> Result<Node, ParseError> {
     let err = |message: &'static str| ParseError::at(line_no, message);
     let mut fields = rest.splitn(4, ' ');
-    let id_raw: u32 = fields
-        .next()
-        .and_then(|text| text.parse().ok())
-        .ok_or(err("bad node id"))?;
-    let id = NodeId::new(id_raw).ok_or(err("node id must be nonzero"))?;
-    let parent_raw: u32 = fields
-        .next()
-        .and_then(|text| text.parse().ok())
-        .ok_or(err("bad parent id"))?;
-    let parent = if parent_raw == 0 {
-        None
-    } else {
-        Some(NodeId::new(parent_raw).ok_or(err("bad parent id"))?)
+    let mut next_u32 = |message| -> Result<u32, ParseError> {
+        fields
+            .next()
+            .and_then(|text| text.parse().ok())
+            .ok_or(err(message))
     };
+    let id = NodeId::new(next_u32("bad node id")?).ok_or(err("node id must be nonzero"))?;
+    let parent_raw = next_u32("bad parent id")?;
+    let parent = (parent_raw != 0)
+        .then(|| NodeId::new(parent_raw).ok_or(err("bad parent id")))
+        .transpose()?;
     let kind_tag = fields.next().ok_or(err("missing kind"))?;
     let tail = fields.next().ok_or(err("missing node fields"))?;
 
@@ -669,11 +664,7 @@ pub fn export_svg(doc: &Document) -> String {
                     out.push_str("<path d=\"");
                     let first = x.to_world(anchors[0].pos);
                     let _ = write!(out, "M {:?} {:?}", first.x, first.y);
-                    let segments = if *closed {
-                        anchors.len()
-                    } else {
-                        anchors.len() - 1
-                    };
+                    let segments = anchors.len() - usize::from(!*closed);
                     for i in 0..segments {
                         let a = &anchors[i];
                         let b = &anchors[(i + 1) % anchors.len()];

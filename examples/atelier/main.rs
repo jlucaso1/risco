@@ -28,20 +28,15 @@ fn sane_scale(scale: f32) -> f32 {
 /// Convert one platform event from buffer pixels to logical units:
 /// dividing by the renderer's vertex scale keeps the pointer over
 /// the pixel it visually covers at any DPI.
-fn logical_event(event: InputEvent, scale: f32) -> InputEvent {
-    match event {
-        InputEvent::PointerEnter { position } => InputEvent::PointerEnter {
-            position: [position[0] / scale, position[1] / scale],
-        },
-        InputEvent::PointerMotion { position } => InputEvent::PointerMotion {
-            position: [position[0] / scale, position[1] / scale],
-        },
-        InputEvent::PointerAxis { axis, value } => InputEvent::PointerAxis {
-            axis,
-            value: value / scale,
-        },
-        other => other,
+fn logical_event(mut event: InputEvent, scale: f32) -> InputEvent {
+    match &mut event {
+        InputEvent::PointerEnter { position } | InputEvent::PointerMotion { position } => {
+            *position = [position[0] / scale, position[1] / scale];
+        }
+        InputEvent::PointerAxis { value, .. } => *value /= scale,
+        _ => {}
     }
+    event
 }
 #[cfg(all(feature = "soft", feature = "soft-present"))]
 use risco::{Offscreen, SoftState, SurfaceMut, with_cpu_window};
@@ -66,27 +61,22 @@ struct Options {
 }
 
 fn or_exit<T>(result: Result<T, String>) -> T {
-    match result {
-        Ok(value) => value,
-        Err(message) => {
-            eprintln!("{message}");
-            std::process::exit(2);
-        }
-    }
+    result.unwrap_or_else(|message| {
+        eprintln!("{message}");
+        std::process::exit(2)
+    })
 }
 
 fn slot_or_create(
     slot: &mut Option<Texture>,
     create: impl FnOnce() -> DrawResult<Texture>,
 ) -> DrawResult<Texture> {
-    match slot {
-        Some(slot) => Ok(*slot),
-        None => {
-            let created = create()?;
-            *slot = Some(created);
-            Ok(created)
-        }
+    if let Some(created) = *slot {
+        return Ok(created);
     }
+    let created = create()?;
+    *slot = Some(created);
+    Ok(created)
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {

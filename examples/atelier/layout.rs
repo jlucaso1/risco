@@ -209,11 +209,9 @@ impl Layout {
     }
 
     fn panel_section(&self, needed: f32) -> Option<(Rect, f32, f32)> {
-        if self.section_visible(needed) {
-            self.panel_metrics()
-        } else {
-            None
-        }
+        self.section_visible(needed)
+            .then(|| self.panel_metrics())
+            .flatten()
     }
 
     /// Fixed inspector geometry. Sections always occupy the same rows

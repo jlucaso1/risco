@@ -264,18 +264,11 @@ pub fn rect_corners(size: Vec2) -> [Vec2; 4] {
 /// Rendered text extent: glyphs overflow a shrunken box. The embedded
 /// font advances at most six units per glyph and nine per line.
 fn text_extent(content: &str, size: f32, box_size: Vec2) -> Vec2 {
-    let (mut widest, mut lines, mut current) = (0usize, 1usize, 0usize);
-    for ch in content.chars() {
-        if ch == '\n' {
-            widest = widest.max(current);
-            current = 0;
-            lines += 1;
-        } else {
-            current += 1;
-        }
-    }
+    let (widest, lines) = content.split('\n').fold((0, 0), |(widest, lines), line| {
+        (widest.max(line.chars().count()), lines + 1)
+    });
     Vec2::new(
-        (widest.max(current) as f32 * 6. * size).max(box_size.x),
+        (widest as f32 * 6. * size).max(box_size.x),
         (lines as f32 * 9. * size).max(box_size.y),
     )
 }
@@ -861,7 +854,7 @@ impl Document {
     /// Wrap nodes that share a parent in a new group inserted at the
     /// first selected position. Returns the group id. The caller picks
     /// the group bounds and rotation.
-    pub fn group_nodes(&mut self, ids: &[NodeId], group: Node) -> Option<NodeId> {
+    pub fn group_nodes(&mut self, ids: &[NodeId], mut group: Node) -> Option<NodeId> {
         if ids.len() < 2 || !group.kind.is_container() {
             return None;
         }
@@ -894,16 +887,14 @@ impl Document {
         moving.sort_unstable();
         moving.dedup();
         let group_id = group.id;
-        let mut group = group;
         group.parent = parent;
+        let mut group = Some(group);
         let mut out: Vec<Node> = Vec::with_capacity(self.nodes.len() + 1);
         let mut kids: Vec<Node> = Vec::new();
-        let mut placed = false;
         for (position, mut node) in std::mem::take(&mut self.nodes).into_iter().enumerate() {
             if moving.binary_search(&position).is_ok() {
-                if !placed {
-                    out.push(group.clone());
-                    placed = true;
+                if let Some(group) = group.take() {
+                    out.push(group);
                 }
                 if sorted.binary_search(&node.id).is_ok() {
                     node.parent = Some(group_id);
@@ -940,13 +931,11 @@ impl Document {
             {
                 stack.pop();
             }
-            let (parent_effective, parent_dissolved, parent_factor, parent_hidden) =
-                match stack.last() {
-                    Some((_, effective, dissolved, factor, hidden)) => {
-                        (*effective, *dissolved, *factor, *hidden)
-                    }
-                    None => (None, false, 255, false),
-                };
+            let (parent_effective, parent_dissolved, parent_factor, parent_hidden) = stack
+                .last()
+                .map_or((None, false, 255, false), |(_, e, d, f, h)| {
+                    (*e, *d, *f, *h)
+                });
             let dissolved =
                 sorted.binary_search(&node.id).is_ok() && matches!(node.kind, Kind::Group);
             let child_effective = if dissolved {
@@ -1209,13 +1198,11 @@ pub fn demo_document() -> Document {
         Vec2::new(1100., 760.),
         WHITE,
     );
-    {
-        let node = doc.get_mut(home).unwrap();
-        node.stroke = Some(Stroke {
-            color: [160, 160, 165, 255],
-            width: 1.,
-        });
-    }
+    let node = doc.get_mut(home).unwrap();
+    node.stroke = Some(Stroke {
+        color: [160, 160, 165, 255],
+        width: 1.,
+    });
     let hero = demo_node(
         &mut doc,
         Some(home),
@@ -1283,14 +1270,12 @@ pub fn demo_document() -> Document {
         Vec2::new(300., 140.),
         PALETTE[0],
     );
-    {
-        let node = doc.get_mut(card).unwrap();
-        node.corner_radius = 16.;
-        node.stroke = Some(Stroke {
-            color: INK,
-            width: 3.,
-        });
-    }
+    let node = doc.get_mut(card).unwrap();
+    node.corner_radius = 16.;
+    node.stroke = Some(Stroke {
+        color: INK,
+        width: 3.,
+    });
     let rule = demo_node(
         &mut doc,
         Some(home),
@@ -1300,14 +1285,12 @@ pub fn demo_document() -> Document {
         Vec2::new(520., 4.),
         PALETTE[3],
     );
-    {
-        let node = doc.get_mut(rule).unwrap();
-        node.fill = None;
-        node.stroke = Some(Stroke {
-            color: PALETTE[3],
-            width: 4.,
-        });
-    }
+    let node = doc.get_mut(rule).unwrap();
+    node.fill = None;
+    node.stroke = Some(Stroke {
+        color: PALETTE[3],
+        width: 4.,
+    });
     let anchors = [
         (60., 140.),
         (210., 30.),
@@ -1329,13 +1312,11 @@ pub fn demo_document() -> Document {
         Vec2::new(390., 270.),
         [52, 204, 168, 255],
     );
-    {
-        let node = doc.get_mut(blob).unwrap();
-        node.stroke = Some(Stroke {
-            color: INK,
-            width: 3.,
-        });
-    }
+    let node = doc.get_mut(blob).unwrap();
+    node.stroke = Some(Stroke {
+        color: INK,
+        width: 3.,
+    });
 
     let board = demo_node(
         &mut doc,
