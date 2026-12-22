@@ -1733,7 +1733,7 @@ fn reset_key_session(s: &State) {
 /// compositor input, not a trusted local file.
 #[cfg(feature = "input")]
 fn read_keymap(fd: i32, size: u32) -> Option<Vec<u8>> {
-    use std::io::Read;
+    use std::io::{Read, Seek, SeekFrom};
     const MAX_KEYMAP: u64 = 1 << 20;
     // SAFETY: The fd arrived owned by this event and has not been
     // attached anywhere else. Taking it into a File closes it on
@@ -1742,10 +1742,31 @@ fn read_keymap(fd: i32, size: u32) -> Option<Vec<u8>> {
     if size as u64 > MAX_KEYMAP {
         return None;
     }
+    // The compositor writes the keymap into the fd and may leave
+    // its offset at the end, where a plain read returns nothing
+    // and the library rejects the empty string. Readers are
+    // expected to map or seek the fd, so rewind first. A pipe
+    // cannot seek, and its bytes are already at the read end, so
+    // a failed seek just falls through to reading in place.
+    let _ = file.seek(SeekFrom::Start(0));
+    // Read exactly the announced length when there is one. The
+    // dump may carry NUL padding inside that length, which the
+    // trim below drops before the string reaches the library.
+    let limit = if size > 0 {
+        u64::from(size)
+    } else {
+        MAX_KEYMAP + 1
+    };
     let mut text = Vec::with_capacity((size as usize).min(1 << 16));
-    let mut read = file.by_ref().take(MAX_KEYMAP + 1);
+    let mut read = file.by_ref().take(limit);
     read.read_to_end(&mut text).ok()?;
-    (text.len() as u64 <= MAX_KEYMAP).then_some(text)
+    if text.len() as u64 > MAX_KEYMAP {
+        return None;
+    }
+    while text.last() == Some(&0) {
+        text.pop();
+    }
+    Some(text)
 }
 
 /// Handles one `wl_keyboard` event. Keymap file descriptors are closed in
@@ -4530,6 +4551,37 @@ xkb_compat "complete" {
         unsafe { send(s, keyboard, 0, &args) };
     }
 
+    /// Send a keymap held in a regular file whose offset sits at
+    /// the end, the way a compositor leaves a memfd it wrote the
+    /// keymap into, with NUL padding inside the announced size.
+    #[cfg(feature = "input")]
+    fn send_keymap_at_eof(s: &State, keyboard: Ptr, contents: &[u8]) {
+        use std::io::Write;
+        use std::os::unix::io::IntoRawFd;
+        let dir = std::env::temp_dir().join(format!("risco-keymap-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("keymap test dir");
+        let path = dir.join("keymap");
+        let mut file = std::fs::File::create(&path).expect("keymap test file");
+        file.write_all(contents).expect("keymap write");
+        file.write_all(&[0, 0, 0]).expect("keymap padding");
+        drop(file);
+        let read = std::fs::OpenOptions::new()
+            .read(true)
+            .open(&path)
+            .expect("keymap reopen");
+        use std::io::{Seek, SeekFrom};
+        let mut read = read;
+        read.seek(SeekFrom::End(0)).expect("seek to end");
+        let args = [
+            uint(1),
+            int(read.into_raw_fd()),
+            uint((contents.len() + 3) as u32),
+        ];
+        // SAFETY: This mirrors wl_keyboard.keymap with format 1.
+        unsafe { send(s, keyboard, 0, &args) };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(feature = "input")]
     fn send_modifiers(s: &State, keyboard: Ptr, depressed: u32, latched: u32, locked: u32) {
         let args = [
@@ -4613,6 +4665,45 @@ xkb_compat "complete" {
         assert_eq!(queued(&s), [key_ev(Key::A, true)]);
         key(&s, keyboard, Key::A.0, 0);
         assert_eq!(queued(&s), [key_ev(Key::A, false)]);
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn real_abnt2_keymap_at_eof_types_c_cedilla_dead_and_altgr() {
+        fn key_ev(code: Key, pressed: bool) -> InputEvent {
+            InputEvent::Key { key: code, pressed }
+        }
+        // The evdev/br/abnt2 dump a compositor sends in format 1,
+        // generated with the system keymap library itself.
+        let dump = include_str!("test_keymap_abnt2.txt");
+        let s = State::default();
+        let keyboard = focused_keyboard(&s);
+        send_keymap_at_eof(&s, keyboard, dump.as_bytes());
+        // ABNT2 home-row c-cedilla key at its physical position.
+        key(&s, keyboard, Key::SEMICOLON.0, 1);
+        assert_eq!(
+            queued(&s),
+            [key_ev(Key::SEMICOLON, true), InputEvent::Text('ç')]
+        );
+        key(&s, keyboard, Key::SEMICOLON.0, 0);
+        assert_eq!(queued(&s), [key_ev(Key::SEMICOLON, false)]);
+        // Dead acute composes with the next letter.
+        key(&s, keyboard, Key::LEFT_BRACE.0, 1);
+        assert_eq!(queued(&s), [key_ev(Key::LEFT_BRACE, true)]);
+        key(&s, keyboard, Key::LEFT_BRACE.0, 0);
+        assert_eq!(queued(&s), [key_ev(Key::LEFT_BRACE, false)]);
+        key(&s, keyboard, Key::A.0, 1);
+        assert_eq!(queued(&s), [key_ev(Key::A, true), InputEvent::Text('á')]);
+        key(&s, keyboard, Key::A.0, 0);
+        assert_eq!(queued(&s), [key_ev(Key::A, false)]);
+        // LevelThree is virtual modifier bit 10 in this keymap,
+        // the mask the compositor reports while AltGr is held.
+        send_modifiers(&s, keyboard, 1 << 10, 0, 0);
+        key(&s, keyboard, Key::A.0, 1);
+        assert_eq!(queued(&s), [key_ev(Key::A, true), InputEvent::Text('æ')]);
+        key(&s, keyboard, Key::A.0, 0);
+        assert_eq!(queued(&s), [key_ev(Key::A, false)]);
+        send_modifiers(&s, keyboard, 0, 0, 0);
     }
 
     #[cfg(feature = "input")]
