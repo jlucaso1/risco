@@ -1768,10 +1768,18 @@ impl Editor {
         self.grid.ensure(&self.doc);
         let mut query = Vec::new();
         self.grid.query_rect(world, world, &mut query);
+        // Effective state, not the frame's own flags: parenting
+        // into a locked or hidden subtree would make the new
+        // node immediately uneditable or invisible.
+        let locked = self.locked_subtrees();
+        let visible = self.doc.effective_visible();
         query.iter().rev().copied().find_map(|index| {
             let candidate = &self.doc.nodes[index];
-            (matches!(candidate.kind, Kind::Frame) && candidate.contains(world, 0.))
-                .then_some(candidate.id)
+            (matches!(candidate.kind, Kind::Frame)
+                && !locked[index]
+                && visible[index]
+                && candidate.contains(world, 0.))
+            .then_some(candidate.id)
         })
     }
 
@@ -5006,6 +5014,27 @@ mod tests {
         editor.select_all();
         editor.delete_selection();
         assert!(editor.doc.nodes.is_empty(), "delete leaves no empty group");
+    }
+
+    #[test]
+    fn frame_at_skips_frames_in_locked_subtrees() {
+        let mut doc = Document::empty("t");
+        let free = add(&mut doc, None, "free", Kind::Frame, [0., 0.], [400., 400.]);
+        let group = add(&mut doc, None, "group", Kind::Group, [0., 0.], [300., 300.]);
+        let _inner = add(
+            &mut doc,
+            Some(group),
+            "inner",
+            Kind::Frame,
+            [50., 50.],
+            [200., 200.],
+        );
+        let mut editor = Editor::new(doc);
+        editor.doc.get_mut(group).unwrap().locked = true;
+        editor.doc.touch();
+        // The locked group's frame is frontmost, but automatic
+        // parenting falls through to the eligible frame behind.
+        assert_eq!(editor.frame_at(Vec2::new(100., 100.)), Some(free));
     }
 
     #[test]
