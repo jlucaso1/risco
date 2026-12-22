@@ -511,18 +511,16 @@ impl Painter {
                     // the open end needs its exact final anchor.
                     points.push(proj(camera, node, last.pos));
                 }
-                if *closed {
-                    if let Some(fill) = node.fill {
-                        let centroid = (0..points.len())
-                            .fold(Vec2::new(0., 0.), |acc, at| acc + points[at])
-                            * (1. / points.len().max(1) as f32);
-                        fan(
-                            &mut self.flat[segment],
-                            centroid,
-                            points,
-                            with_opacity(fill, opacity),
-                        )?;
-                    }
+                if *closed && let Some(fill) = node.fill {
+                    let centroid = (0..points.len())
+                        .fold(Vec2::new(0., 0.), |acc, at| acc + points[at])
+                        * (1. / points.len().max(1) as f32);
+                    fan(
+                        &mut self.flat[segment],
+                        centroid,
+                        points,
+                        with_opacity(fill, opacity),
+                    )?;
                 }
                 if let Some(stroke) = node.stroke {
                     stroke_outline(
