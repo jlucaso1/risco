@@ -57,7 +57,7 @@ pub fn graphemes<'a>(text: &'a str) -> Graphemes<'a> {
     }
 }
 
-fn in_ranges(cp: u32, ranges: &[(u32, u32)]) -> bool {
+pub(crate) fn in_ranges(cp: u32, ranges: &[(u32, u32)]) -> bool {
     ranges
         .binary_search_by(|&(lo, hi)| {
             if cp < lo {
