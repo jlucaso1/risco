@@ -1520,8 +1520,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn stroke_wider_than_half_the_shape_paints_once() {
+    const STROKE: Color = [255, 255, 255, 128];
+
+    fn stroked_box(width: f32, radius: f32) -> (Editor, Painter) {
         let mut doc = Document::empty("t");
         let id = doc.mint().unwrap();
         let mut node = Node::new(
@@ -1530,65 +1531,40 @@ mod tests {
             Kind::Rect,
             Xform::new(Vec2::new(100., 100.), Vec2::new(100., 100.)),
         );
+        node.corner_radius = radius;
         node.stroke = Some(Stroke {
-            color: [255, 255, 255, 128],
-            width: 120.,
+            color: STROKE,
+            width,
         });
         doc.add(None, node);
         let (mut editor, mut painter) = harness(doc);
         render_frame(&mut painter, &mut editor, [800., 600.]);
-        let stroke: Color = [255, 255, 255, 128];
+        (editor, painter)
+    }
+
+    #[test]
+    fn stroke_wider_than_half_the_shape_paints_once() {
+        let (editor, painter) = stroked_box(120., 0.);
         let point = editor.to_screen(Vec2::new(145., 151.));
-        assert_eq!(coverage(&painter, stroke, point), 1);
+        assert_eq!(coverage(&painter, STROKE, point), 1);
     }
 
     #[test]
     fn oversized_closed_stroke_paints_without_overlap() {
-        let mut doc = Document::empty("t");
-        let id = doc.mint().unwrap();
-        let mut node = Node::new(
-            id,
-            "box",
-            Kind::Rect,
-            Xform::new(Vec2::new(100., 100.), Vec2::new(100., 100.)),
-        );
-        node.stroke = Some(Stroke {
-            color: [255, 255, 255, 128],
-            width: 200.,
-        });
-        doc.add(None, node);
-        let (mut editor, mut painter) = harness(doc);
-        render_frame(&mut painter, &mut editor, [800., 600.]);
-        let stroke: Color = [255, 255, 255, 128];
+        let (editor, painter) = stroked_box(200., 0.);
         // Inside the collapsed inner region and near the outer
         // band edge alike, single coverage keeps alpha uniform.
         for world in [Vec2::new(145., 151.), Vec2::new(10., 151.)] {
-            assert_eq!(coverage(&painter, stroke, editor.to_screen(world)), 1);
+            assert_eq!(coverage(&painter, STROKE, editor.to_screen(world)), 1);
         }
     }
 
     #[test]
     fn rounded_corner_collapse_keeps_the_interior_hole() {
-        let mut doc = Document::empty("t");
-        let id = doc.mint().unwrap();
-        let mut node = Node::new(
-            id,
-            "box",
-            Kind::Rect,
-            Xform::new(Vec2::new(100., 100.), Vec2::new(100., 100.)),
-        );
-        node.corner_radius = 10.;
-        node.stroke = Some(Stroke {
-            color: [255, 255, 255, 128],
-            width: 24.,
-        });
-        doc.add(None, node);
-        let (mut editor, mut painter) = harness(doc);
-        render_frame(&mut painter, &mut editor, [800., 600.]);
-        let stroke: Color = [255, 255, 255, 128];
+        let (editor, painter) = stroked_box(24., 10.);
         let point = editor.to_screen(Vec2::new(150., 150.));
         assert_eq!(
-            coverage(&painter, stroke, point),
+            coverage(&painter, STROKE, point),
             0,
             "center hole must stay unpainted"
         );

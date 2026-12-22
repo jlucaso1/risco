@@ -85,7 +85,7 @@ fn border(batch: &mut Batch, rect: Rect, color: Color) -> DrawResult {
     Ok(())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct FieldState {
     focused: bool,
     /// Byte range of the selection inside the value, when the
@@ -309,8 +309,8 @@ impl Painter {
                     (0, 0)
                 },
                 caret: doc_focused.then_some(editor.field_edit.caret),
-                error: false,
                 enabled: true,
+                ..Default::default()
             },
         )?;
         for (button, label, enabled, active) in [
@@ -342,29 +342,18 @@ impl Painter {
                 TEXT_DIM,
             )?;
         }
-        draw_button(
-            &mut self.ui,
-            font,
-            layout_now.top_button_rect(TopButton::ZoomOut),
-            "-",
-            true,
-            false,
-        )?;
         self.text_buf.clear();
         let _ = write!(
             self.text_buf,
             "{}%",
             (editor.camera.zoom * 100.).round() as i64
         );
-        draw_button(
-            &mut self.ui,
-            font,
-            layout_now.top_button_rect(TopButton::ZoomPct),
-            &self.text_buf,
-            true,
-            false,
-        )?;
-        for (button, label) in [(TopButton::ZoomIn, "+"), (TopButton::Fit, "Fit")] {
+        for (button, label) in [
+            (TopButton::ZoomOut, "-"),
+            (TopButton::ZoomPct, self.text_buf.as_str()),
+            (TopButton::ZoomIn, "+"),
+            (TopButton::Fit, "Fit"),
+        ] {
             draw_button(
                 &mut self.ui,
                 font,
@@ -573,11 +562,8 @@ impl Painter {
             rect,
             &self.text_buf,
             FieldState {
-                focused: false,
-                selection: (0, 0),
-                caret: None,
-                error: false,
                 enabled,
+                ..Default::default()
             },
         )
     }

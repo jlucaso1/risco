@@ -67,16 +67,6 @@ impl core::ops::Sub for Vec2 {
     }
 }
 
-impl core::ops::Neg for Vec2 {
-    type Output = Self;
-    fn neg(self) -> Self {
-        Self {
-            x: -self.x,
-            y: -self.y,
-        }
-    }
-}
-
 impl core::ops::Mul<f32> for Vec2 {
     type Output = Self;
     fn mul(self, rhs: f32) -> Self {
@@ -1210,12 +1200,6 @@ fn demo_node(
 /// free path inside, plus one shape outside any frame.
 pub fn demo_document() -> Document {
     let mut doc = Document::empty("Atelier demo");
-    let tweak = |doc: &mut Document, id: NodeId, apply: &dyn Fn(&mut Node)| {
-        if let Some(node) = doc.get_mut(id) {
-            apply(node);
-        }
-    };
-
     let home = demo_node(
         &mut doc,
         None,
@@ -1225,12 +1209,13 @@ pub fn demo_document() -> Document {
         Vec2::new(1100., 760.),
         WHITE,
     );
-    tweak(&mut doc, home, &|node| {
+    {
+        let node = doc.get_mut(home).unwrap();
         node.stroke = Some(Stroke {
             color: [160, 160, 165, 255],
             width: 1.,
         });
-    });
+    }
     let hero = demo_node(
         &mut doc,
         Some(home),
@@ -1240,7 +1225,7 @@ pub fn demo_document() -> Document {
         Vec2::new(560., 300.),
         PALETTE[1],
     );
-    tweak(&mut doc, hero, &|node| node.corner_radius = 24.);
+    doc.get_mut(hero).unwrap().corner_radius = 24.;
     demo_node(
         &mut doc,
         Some(home),
@@ -1288,7 +1273,7 @@ pub fn demo_document() -> Document {
         Vec2::new(150., 150.),
         PALETTE[4],
     );
-    tweak(&mut doc, star, &|node| node.xform.rotation = 0.18);
+    doc.get_mut(star).unwrap().xform.rotation = 0.18;
     let card = demo_node(
         &mut doc,
         Some(home),
@@ -1298,13 +1283,14 @@ pub fn demo_document() -> Document {
         Vec2::new(300., 140.),
         PALETTE[0],
     );
-    tweak(&mut doc, card, &|node| {
+    {
+        let node = doc.get_mut(card).unwrap();
         node.corner_radius = 16.;
         node.stroke = Some(Stroke {
             color: INK,
             width: 3.,
         });
-    });
+    }
     let rule = demo_node(
         &mut doc,
         Some(home),
@@ -1314,13 +1300,14 @@ pub fn demo_document() -> Document {
         Vec2::new(520., 4.),
         PALETTE[3],
     );
-    tweak(&mut doc, rule, &|node| {
+    {
+        let node = doc.get_mut(rule).unwrap();
         node.fill = None;
         node.stroke = Some(Stroke {
             color: PALETTE[3],
             width: 4.,
         });
-    });
+    }
     let anchors = [
         (60., 140.),
         (210., 30.),
@@ -1342,12 +1329,13 @@ pub fn demo_document() -> Document {
         Vec2::new(390., 270.),
         [52, 204, 168, 255],
     );
-    tweak(&mut doc, blob, &|node| {
+    {
+        let node = doc.get_mut(blob).unwrap();
         node.stroke = Some(Stroke {
             color: INK,
             width: 3.,
         });
-    });
+    }
 
     let board = demo_node(
         &mut doc,
@@ -1397,7 +1385,7 @@ pub fn demo_document() -> Document {
         Vec2::new(150., 50.),
         WHITE,
     );
-    tweak(&mut doc, group, &|node| node.fill = None);
+    doc.get_mut(group).unwrap().fill = None;
     demo_node(
         &mut doc,
         Some(group),
@@ -1426,7 +1414,7 @@ pub fn demo_document() -> Document {
         Vec2::new(180., 110.),
         PALETTE[2],
     );
-    tweak(&mut doc, loose, &|node| node.xform.rotation = -0.12);
+    doc.get_mut(loose).unwrap().xform.rotation = -0.12;
     doc.touch();
     doc
 }

@@ -148,17 +148,19 @@ pub enum Handle8 {
 }
 
 impl Handle8 {
-    fn west(self) -> bool {
-        matches!(self, Self::Nw | Self::W | Self::Sw)
-    }
-    fn east(self) -> bool {
-        matches!(self, Self::Ne | Self::E | Self::Se)
-    }
-    fn north(self) -> bool {
-        matches!(self, Self::Nw | Self::N | Self::Ne)
-    }
-    fn south(self) -> bool {
-        matches!(self, Self::Sw | Self::S | Self::Se)
+    /// Anchor side per axis: west/north +1, east/south -1,
+    /// centered handles 0.
+    fn sign(self) -> Vec2 {
+        match self {
+            Self::Nw => Vec2::new(1., 1.),
+            Self::N => Vec2::new(0., 1.),
+            Self::Ne => Vec2::new(-1., 1.),
+            Self::E => Vec2::new(-1., 0.),
+            Self::Se => Vec2::new(-1., -1.),
+            Self::S => Vec2::new(0., -1.),
+            Self::Sw => Vec2::new(1., -1.),
+            Self::W => Vec2::new(1., 0.),
+        }
     }
 }
 
@@ -293,8 +295,7 @@ impl EditState {
     }
 
     pub fn select_all(&mut self, len: usize) {
-        self.anchor = Some(0);
-        self.caret = len;
+        self.select_range(0, len);
     }
 
     pub fn collapse(&mut self, at: usize) {
@@ -401,12 +402,8 @@ fn delete_range(content: &str, caret: usize, ctrl: bool, forward: bool) -> (usiz
 }
 
 fn horizontal_target(content: &str, caret: usize, ctrl: bool, key: Key) -> usize {
-    match (ctrl, key == Key::LEFT) {
-        (true, true) => prev_word_boundary(content, caret),
-        (true, false) => next_word_boundary(content, caret),
-        (false, true) => Editor::prev_char_boundary(content, caret),
-        (false, false) => Editor::next_char_boundary(content, caret),
-    }
+    let (lo, hi) = delete_range(content, caret, ctrl, key == Key::RIGHT);
+    if key == Key::RIGHT { hi } else { lo }
 }
 
 #[derive(Clone, Debug)]
@@ -1424,40 +1421,14 @@ impl Editor {
 
     pub fn resized(start: Xform, handle: Handle8, pointer: Vec2, start_pointer: Vec2) -> Xform {
         let delta_local = (pointer - start_pointer).rotate(-start.rotation);
-        let mut size = start.size;
-        if handle.east() {
-            size.x = (start.size.x + delta_local.x).max(MIN_SIZE);
-        }
-        if handle.west() {
-            size.x = (start.size.x - delta_local.x).max(MIN_SIZE);
-        }
-        if handle.south() {
-            size.y = (start.size.y + delta_local.y).max(MIN_SIZE);
-        }
-        if handle.north() {
-            size.y = (start.size.y - delta_local.y).max(MIN_SIZE);
-        }
+        let sign = handle.sign();
         // Clamp before anchoring: at the size limit the unclamped
         // width would move the opposite edge.
-        let size = clamp_size(size);
-        let anchor = |size: Vec2| {
-            Vec2::new(
-                if handle.west() {
-                    size.x * 0.5
-                } else if handle.east() {
-                    -size.x * 0.5
-                } else {
-                    0.
-                },
-                if handle.north() {
-                    size.y * 0.5
-                } else if handle.south() {
-                    -size.y * 0.5
-                } else {
-                    0.
-                },
-            )
-        };
+        let size = clamp_size(Vec2::new(
+            start.size.x - sign.x * delta_local.x,
+            start.size.y - sign.y * delta_local.y,
+        ));
+        let anchor = |size: Vec2| Vec2::new(sign.x * size.x, sign.y * size.y) * 0.5;
         let anchor_world = start.center() + anchor(start.size).rotate(start.rotation);
         let anchor_new = anchor(size);
         let center = anchor_world - anchor_new.rotate(start.rotation);
@@ -1806,7 +1777,7 @@ impl Editor {
             return;
         }
         // Resolve root subtrees once, in document order.
-        let spans = self.root_spans(&roots);
+        let spans = self.doc.subtree_spans(&sorted_ids(&roots));
         let clones_needed: usize = spans.iter().map(|(start, end)| end - start).sum();
         if clones_needed == 0 || !self.can_mint(clones_needed) {
             return;
@@ -1845,7 +1816,7 @@ impl Editor {
 
     pub fn copy_selection(&mut self) {
         let roots = self.covered_roots();
-        let spans = self.root_spans(&roots);
+        let spans = self.doc.subtree_spans(&sorted_ids(&roots));
         self.clipboard.clear();
         for (start, end) in spans {
             self.clipboard.push(self.doc.nodes[start..end].to_vec());
@@ -1893,7 +1864,7 @@ impl Editor {
         }
         // Parent validation off the root spans: a linear get per
         // root is quadratic when grouping a stress selection.
-        let spans = self.root_spans(&roots);
+        let spans = self.doc.subtree_spans(&sorted_ids(&roots));
         if spans.len() != roots.len()
             || spans
                 .iter()
@@ -1949,14 +1920,6 @@ impl Editor {
         self.selection = self.doc.ungroup_many(&groups);
     }
 
-    /// Resolve root ids to subtree spans in one document scan.
-    /// Per-root linear get/index searches make align, distribute
-    /// and grouping quadratic on stress selections.
-    fn root_spans(&self, roots: &[NodeId]) -> Vec<(usize, usize)> {
-        let sorted = sorted_ids(roots);
-        self.doc.subtree_spans(&sorted)
-    }
-
     fn shift_span(&mut self, span: (usize, usize), delta: Vec2) {
         for node in &mut self.doc.nodes[span.0..span.1] {
             node.xform.origin = clamp_origin(node.xform.origin + delta);
@@ -1971,7 +1934,7 @@ impl Editor {
         let Some((lo, hi)) = self.doc.union_aabb(&roots) else {
             return;
         };
-        let spans = self.root_spans(&roots);
+        let spans = self.doc.subtree_spans(&sorted_ids(&roots));
         self.push_undo_before();
         for span in spans {
             let (nlo, nhi) = self.doc.nodes[span.0].xform.aabb();
@@ -2001,7 +1964,7 @@ impl Editor {
                 (lo.y + hi.y) * 0.5
             }
         };
-        let mut spans = self.root_spans(&roots);
+        let mut spans = self.doc.subtree_spans(&sorted_ids(&roots));
         spans.sort_by(|a, b| {
             center(self, *a)
                 .partial_cmp(&center(self, *b))
@@ -2458,7 +2421,7 @@ impl Editor {
                     });
                 }
             }
-            Key::LEFT | Key::RIGHT => {
+            Key::LEFT | Key::RIGHT | Key::UP | Key::DOWN | Key::HOME | Key::END => {
                 // Cursor motion alone must not touch the document or
                 // resize the text box to its measured size.
                 let Some((edit_id, state)) =
@@ -2469,51 +2432,32 @@ impl Editor {
                 let Some(content) = self.doc.get(edit_id).and_then(text_content) else {
                     return;
                 };
-                let (lo, hi) = state.range(content.len());
-                if !shift && !ctrl && lo != hi {
-                    let edge = if key == Key::LEFT { lo } else { hi };
-                    if let Some(edit) = &mut self.text_edit {
-                        edit.edit.collapse(edge);
+                let target = match key {
+                    Key::LEFT | Key::RIGHT => {
+                        let (lo, hi) = state.range(content.len());
+                        if !shift && !ctrl && lo != hi {
+                            if let Some(edit) = &mut self.text_edit {
+                                edit.edit.collapse(if key == Key::LEFT { lo } else { hi });
+                            }
+                            return;
+                        }
+                        horizontal_target(content, state.caret, ctrl, key)
                     }
-                    return;
-                }
-                let target = horizontal_target(content, state.caret, ctrl, key);
-                if let Some(edit) = &mut self.text_edit {
-                    edit.edit.move_to(target, shift);
-                }
-            }
-            Key::UP | Key::DOWN => {
-                let Some((edit_id, state)) =
-                    self.text_edit.as_ref().map(|edit| (edit.id, edit.edit))
-                else {
-                    return;
-                };
-                let Some(content) = self.doc.get(edit_id).and_then(text_content) else {
-                    return;
-                };
-                let (line_start, _) = line_bounds(content, state.caret);
-                let column = content[line_start..state.caret].chars().count();
-                let target = line_cursor(content, state.caret, column, key == Key::DOWN);
-                if let Some(edit) = &mut self.text_edit {
-                    edit.edit.move_to(target, shift);
-                }
-            }
-            Key::HOME | Key::END => {
-                let Some((edit_id, state)) =
-                    self.text_edit.as_ref().map(|edit| (edit.id, edit.edit))
-                else {
-                    return;
-                };
-                let Some(content) = self.doc.get(edit_id).and_then(text_content) else {
-                    return;
-                };
-                let (start, end) = if ctrl {
-                    (0, content.len())
-                } else {
-                    line_bounds(content, state.caret)
+                    Key::UP | Key::DOWN => {
+                        let (line_start, _) = line_bounds(content, state.caret);
+                        let column = content[line_start..state.caret].chars().count();
+                        line_cursor(content, state.caret, column, key == Key::DOWN)
+                    }
+                    _ => {
+                        let (start, end) = if ctrl {
+                            (0, content.len())
+                        } else {
+                            line_bounds(content, state.caret)
+                        };
+                        if key == Key::HOME { start } else { end }
+                    }
                 };
                 if let Some(edit) = &mut self.text_edit {
-                    let target = if key == Key::HOME { start } else { end };
                     edit.edit.move_to(target, shift);
                 }
             }
@@ -2753,8 +2697,7 @@ impl Editor {
             let (lo, hi) = word_range_at(&self.edit_buffer, at);
             self.field_edit.select_range(lo, hi);
         } else {
-            self.field_edit.anchor = Some(at);
-            self.field_edit.caret = at;
+            self.field_edit.select_range(at, at);
         }
         self.field_drag = true;
     }
@@ -3161,6 +3104,14 @@ impl Editor {
         true
     }
 
+    fn edit_node(&mut self, id: NodeId, apply: impl FnOnce(&mut Node)) {
+        self.push_undo_before();
+        if let Some(node) = self.doc.get_mut(id) {
+            apply(node);
+        }
+        self.doc.touch();
+    }
+
     fn inspector_button_action(&mut self, button: InspectorButton) {
         match button {
             InspectorButton::BringForward | InspectorButton::SendBackward => {
@@ -3192,27 +3143,23 @@ impl Editor {
                     InspectorButton::TextCenter => Align::Center,
                     _ => Align::Right,
                 };
-                self.push_undo_before();
-                if let Some(node) = self.doc.get_mut(id)
-                    && let Kind::Text { align: slot, .. } = &mut node.kind
-                {
-                    *slot = align;
-                }
-                self.doc.touch();
+                self.edit_node(id, |node| {
+                    if let Kind::Text { align: slot, .. } = &mut node.kind {
+                        *slot = align;
+                    }
+                });
             }
             InspectorButton::FillNone | InspectorButton::StrokeNone => {
                 let Some(id) = self.single().map(|node| node.id) else {
                     return;
                 };
-                self.push_undo_before();
-                if let Some(node) = self.doc.get_mut(id) {
+                self.edit_node(id, |node| {
                     if button == InspectorButton::FillNone {
                         node.fill = None;
                     } else {
                         node.stroke = None;
                     }
-                }
-                self.doc.touch();
+                });
             }
         }
     }
@@ -3270,8 +3217,7 @@ impl Editor {
                         .swatch_rect(fill, index)
                         .is_some_and(|rect| layout::rect_contains(rect, self.pointer))
                     {
-                        self.push_undo_before();
-                        if let Some(node) = self.doc.get_mut(id) {
+                        self.edit_node(id, |node| {
                             if fill {
                                 node.fill = Some(*color);
                             } else {
@@ -3281,8 +3227,7 @@ impl Editor {
                                     width,
                                 });
                             }
-                        }
-                        self.doc.touch();
+                        });
                         return true;
                     }
                 }
@@ -3584,8 +3529,7 @@ impl Editor {
                                 // not from the click itself.
                                 edit.edit.extend_to(cursor);
                             } else {
-                                edit.edit.anchor = Some(cursor);
-                                edit.edit.caret = cursor;
+                                edit.edit.select_range(cursor, cursor);
                             }
                         }
                         self.text_drag = true;

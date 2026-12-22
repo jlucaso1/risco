@@ -261,6 +261,7 @@ where
     window.set_close_on_escape(false);
     let mut painter = Painter::new(lunarg_image()?);
     let mut events = [InputEvent::Reset; INPUT_QUEUE_CAPACITY];
+    let frame_limit = options.frames.filter(|limit| *limit > 0);
     let mut presented = 0u32;
     let mut last_cursor = risco::CursorShape::Default;
     while let Event::Redraw { size, .. } = window.wait()? {
@@ -290,9 +291,7 @@ where
         // visual key would leave damaged pixels stale with no
         // second repaint coming. Present every redraw; the visual
         // key still decides frame-request pacing below.
-        let frame_limit_pending = options
-            .frames
-            .is_some_and(|limit| limit > 0 && presented < limit);
+        let frame_limit_pending = frame_limit.is_some_and(|limit| presented < limit);
         let dirty = editor.visual_dirty(size);
         if dirty && editor.is_dragging() || frame_limit_pending {
             // Paced by the compositor. The request precedes
@@ -311,10 +310,7 @@ where
             editor.camera.clamp_zoom();
         }
         presented = presented.saturating_add(1);
-        if options
-            .frames
-            .is_some_and(|limit| limit > 0 && presented >= limit)
-        {
+        if frame_limit.is_some_and(|limit| presented >= limit) {
             break;
         }
     }

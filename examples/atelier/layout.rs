@@ -208,36 +208,38 @@ impl Layout {
         Some((panel, panel.origin.x + PAD, panel.size.width - PAD * 2.))
     }
 
+    fn panel_section(&self, needed: f32) -> Option<(Rect, f32, f32)> {
+        if self.section_visible(needed) {
+            self.panel_metrics()
+        } else {
+            None
+        }
+    }
+
     /// Fixed inspector geometry. Sections always occupy the same rows
     /// whether or not the selection can use them, so hit rects stay
     /// stable while the selection changes.
     pub fn inspector_field_rect(&self, field: FieldId) -> Option<Rect> {
-        let needed = match field {
-            FieldId::Opacity => 228.,
-            FieldId::StrokeWidth => 410.,
-            FieldId::Radius => 456.,
-            FieldId::FontSize | FieldId::TextContent => 532.,
-            _ => 0.,
+        let (panel, x, w) = self.panel_metrics()?;
+        let half = (w - 8.) * 0.5;
+        let y = panel.origin.y;
+        // (section height needed, field y, field x, field width)
+        let (needed, field_y, field_x, field_w) = match field {
+            FieldId::NodeName | FieldId::DocName => (0., y + 28., x, w),
+            FieldId::X => (0., y + 76., x + 14., half - 14.),
+            FieldId::Y => (0., y + 76., x + half + 22., half - 14.),
+            FieldId::Rotation => (0., y + 104., x + 64., w - 64.),
+            FieldId::W => (0., y + 152., x + 14., half - 14.),
+            FieldId::H => (0., y + 152., x + half + 22., half - 14.),
+            FieldId::Opacity => (228., y + 200., x + w - 62., 62.),
+            FieldId::Radius => (456., y + 428., x + w - 62., 62.),
+            FieldId::StrokeWidth => (410., y + 338., x + 108., 62.),
+            FieldId::FontSize => (532., y + 476., x + 80., 54.),
+            FieldId::TextContent => (532., y + 504., x, w),
         };
         if !self.section_visible(needed) {
             return None;
         }
-        let (panel, x, w) = self.panel_metrics()?;
-        let half = (w - 8.) * 0.5;
-        let y = panel.origin.y;
-        let (field_y, field_x, field_w) = match field {
-            FieldId::NodeName | FieldId::DocName => (y + 28., x, w),
-            FieldId::X => (y + 76., x + 14., half - 14.),
-            FieldId::Y => (y + 76., x + half + 22., half - 14.),
-            FieldId::Rotation => (y + 104., x + 64., w - 64.),
-            FieldId::W => (y + 152., x + 14., half - 14.),
-            FieldId::H => (y + 152., x + half + 22., half - 14.),
-            FieldId::Opacity => (y + 200., x + w - 62., 62.),
-            FieldId::Radius => (y + 428., x + w - 62., 62.),
-            FieldId::StrokeWidth => (y + 338., x + 108., 62.),
-            FieldId::FontSize => (y + 476., x + 80., 54.),
-            FieldId::TextContent => (y + 504., x, w),
-        };
         let field_h = if field == FieldId::TextContent {
             FIELD_H * 3.
         } else {
@@ -250,31 +252,18 @@ impl Layout {
     }
 
     pub fn inspector_slider_rect(&self, kind: SliderKind) -> Option<Rect> {
-        let needed = match kind {
-            SliderKind::Opacity => 228.,
-            SliderKind::Radius => 456.,
+        let (needed, dy) = match kind {
+            SliderKind::Opacity => (228., 200.),
+            SliderKind::Radius => (456., 428.),
         };
-        if !self.section_visible(needed) {
-            return None;
-        }
-        let (panel, x, w) = self.panel_metrics()?;
-        let y = match kind {
-            SliderKind::Opacity => panel.origin.y + 200.,
-            SliderKind::Radius => panel.origin.y + 428.,
-        };
-        Some(Rect::new(x, y + 9., w - 70., 6.))
+        let (panel, x, w) = self.panel_section(needed)?;
+        Some(Rect::new(x, panel.origin.y + dy + 9., w - 70., 6.))
     }
 
     pub fn swatch_rect(&self, fill: bool, index: usize) -> Option<Rect> {
-        if !self.section_visible(if fill { 320. } else { 410. }) {
-            return None;
-        }
-        let (panel, x, w) = self.panel_metrics()?;
-        let base_y = if fill {
-            panel.origin.y + 276.
-        } else {
-            panel.origin.y + 366.
-        };
+        let (needed, dy) = if fill { (320., 276.) } else { (410., 366.) };
+        let (panel, x, w) = self.panel_section(needed)?;
+        let base_y = panel.origin.y + dy;
         let cell_w = w / 6.;
         let col = index % 6;
         let row = index / 6;
@@ -287,42 +276,25 @@ impl Layout {
     }
 
     pub fn inspector_button_rect(&self, button: InspectorButton) -> Option<Rect> {
-        let needed = match button {
-            InspectorButton::FillNone => 320.,
-            InspectorButton::StrokeNone => 410.,
-            InspectorButton::TextLeft
-            | InspectorButton::TextCenter
-            | InspectorButton::TextRight => 532.,
-            InspectorButton::BringForward
-            | InspectorButton::SendBackward
-            | InspectorButton::Duplicate
-            | InspectorButton::Group
-            | InspectorButton::Ungroup
-            | InspectorButton::Delete => 656.,
-            InspectorButton::Align(_)
-            | InspectorButton::DistributeH
-            | InspectorButton::DistributeV => 734.,
-        };
-        if !self.section_visible(needed) {
-            return None;
-        }
         let (panel, x, w) = self.panel_metrics()?;
         let third = (w - 12.) / 3.;
         let half = (w - 6.) * 0.5;
         let six = (w - 25.) / 6.;
         // Arrange 3x2, align six across, text three: index steps.
+        // (section height needed, button x, button y, button width)
         let arrange = |index: f32| {
             (
+                656.,
                 x + (third + 6.) * (index % 3.),
                 panel.origin.y + 598. + 30. * (index / 3.).floor(),
                 third,
             )
         };
-        let align = |index: f32| (x + (six + 5.) * index, panel.origin.y + 676., six);
-        let text = |index: f32| (x + 142. + 34. * index, panel.origin.y + 476., 30.);
-        let (bx, by, bw) = match button {
-            InspectorButton::FillNone => (x + 36., panel.origin.y + 248., 64.),
-            InspectorButton::StrokeNone => (x + 178., panel.origin.y + 338., 64.),
+        let align = |index: f32| (734., x + (six + 5.) * index, panel.origin.y + 676., six);
+        let text = |index: f32| (532., x + 142. + 34. * index, panel.origin.y + 476., 30.);
+        let (needed, bx, by, bw) = match button {
+            InspectorButton::FillNone => (320., x + 36., panel.origin.y + 248., 64.),
+            InspectorButton::StrokeNone => (410., x + 178., panel.origin.y + 338., 64.),
             InspectorButton::TextLeft => text(0.),
             InspectorButton::TextCenter => text(1.),
             InspectorButton::TextRight => text(2.),
@@ -338,10 +310,10 @@ impl Layout {
             InspectorButton::Align(AlignMode::Top) => align(3.),
             InspectorButton::Align(AlignMode::CenterY) => align(4.),
             InspectorButton::Align(AlignMode::Bottom) => align(5.),
-            InspectorButton::DistributeH => (x, panel.origin.y + 706., half),
-            InspectorButton::DistributeV => (x + half + 6., panel.origin.y + 706., half),
+            InspectorButton::DistributeH => (734., x, panel.origin.y + 706., half),
+            InspectorButton::DistributeV => (734., x + half + 6., panel.origin.y + 706., half),
         };
-        if by + FIELD_H > panel.origin.y + panel.size.height {
+        if !self.section_visible(needed) || by + FIELD_H > panel.origin.y + panel.size.height {
             return None;
         }
         Some(Rect::new(bx, by, bw, FIELD_H))
@@ -349,10 +321,7 @@ impl Layout {
 
     pub fn preview_rect(&self, fill: bool) -> Option<Rect> {
         let (needed, y) = if fill { (320., 248.) } else { (410., 338.) };
-        if !self.section_visible(needed) {
-            return None;
-        }
-        let panel = self.inspector?;
+        let (panel, _, _) = self.panel_section(needed)?;
         Some(Rect::new(
             panel.origin.x + PAD,
             panel.origin.y + y,
