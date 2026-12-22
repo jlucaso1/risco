@@ -1601,7 +1601,13 @@ impl Connection {
     });
 
     pub(super) fn note_presented(&self) {
-        self.state.frame.set(FramePhase::Presented);
+        // Only a pending request can complete at presentation pace.
+        // A present with no request outstanding leaves the phase
+        // idle, so the next consultation still blocks instead of
+        // reporting a redraw nobody asked for.
+        if self.state.frame.get() == FramePhase::Pending {
+            self.state.frame.set(FramePhase::Presented);
+        }
     }
 
     /// Dispatch queued messages without blocking, at most `limit`
@@ -2856,6 +2862,10 @@ mod tests {
                 SAW_MESSAGE.load(std::sync::atomic::Ordering::SeqCst),
                 "poll loop dispatched the posted message"
             );
+            // A present with no frame request outstanding must not
+            // make the next poll report a redraw nobody asked for.
+            window.note_presented();
+            assert_eq!(window.poll()?, Event::Idle);
             // Minimized recovery. A zero size reports Idle, never a
             // zero redraw, and restoring the size redraws again.
             let hwnd = window.hwnd;
