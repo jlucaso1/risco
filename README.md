@@ -377,6 +377,31 @@ Sampling happens in the coordinate space of the call: batch coordinates on `Canv
 
 The `gradient` feature adds `LinearGradient` and `RadialGradient` paints over borrowed `GradientStop` slices. A linear gradient projects each point onto its start-to-end axis and is exact on any shape. A radial gradient falls off from its centre to its radius and follows the tessellation, so a rectangle wants `rect_paint_grid` for a smooth falloff while a filled circle already fans through its centre. Stops must be nonempty, finite and sorted by offset; repeated offsets make hard stops. Channels interpolate as straight RGBA, matching vertex colors.
 
+## Blend beyond source-over
+
+The opt-in `blend` feature adds the W3C separable blend modes — multiply, screen, overlay, darken, lighten, color-dodge, color-burn, hard-light, soft-light, difference and exclusion — as the closed `BlendMode` enum, plus a compile-time `Blend` trait for custom modes. The formulas run per channel in the encoded byte space Risco already blends in, with source-over alpha compositing, so a transparent source leaves the backdrop unchanged. A batch carries its mode; `SourceOver` is the default and keeps every existing fast path, and callers who never enable the feature compile none of it.
+
+```rust
+#[cfg(feature = "blend")]
+fn main() -> risco::DrawResult {
+    use risco::{Batch, BlendMode, Offscreen};
+
+    let mut target = Offscreen::new(64, 64)?;
+    target.clear([200, 100, 50, 255]);
+    let mut batch = Batch::default();
+    batch.rect(8., 8., 48., 48., [30, 180, 90, 255])?;
+    batch.set_blend_mode(BlendMode::Multiply);
+    target.draw_batch(&batch);
+    assert_eq!(target.pixel(32, 32), Some([24, 71, 18, 255]));
+    Ok(())
+}
+
+#[cfg(not(feature = "blend"))]
+fn main() {}
+```
+
+A non-source-over batch draws flat and backdrop layers on `Offscreen` and `SurfaceMut` through the scalar rasterizer, in every `PixelFormat`, with the same coverage and interpolation as source-over. World layers and the Vulkan renderer reject it with `Error::UnsupportedBlend` before drawing — fixed-function Vulkan blending cannot express these modes over a translucent backdrop — and textured batches stay source-over. The renderer session stays usable after that error. A custom mode implements `Blend` on a zero-sized type and draws through `draw_batch_with_blend`; the call is generic over the type, so the function inlines with no vtable or allocation. `composite` exposes the same per-pixel arithmetic for callers blending their own buffers.
+
 ## Update a retained layer
 
 Risco clears transient batches before each callback and keeps their capacity. Call `retain()` after drawing geometry that should survive frame resets. [Prism](examples/prism.rs) tracks a rectangle for its progress bar and saves a mark before the pause controls.

@@ -4798,6 +4798,23 @@ impl Target<'_> {
     /// scalar path.
     #[cfg(feature = "soft")]
     pub(crate) fn draw_backdrop(&mut self, batch: &Batch) {
+        // A blended backdrop keeps the exact scalar depth test
+        // and composites per pixel; the kernel and dispatch paths
+        // below are source-over only. The all-pass case still
+        // goes through the flat blended draw.
+        #[cfg(feature = "blend")]
+        if !batch.blend_mode().is_source_over() {
+            let passes = self.depth.is_empty() || self.depth_min > BACKDROP_DEPTH;
+            if passes {
+                self.draw_batch_z::<true>(batch);
+                return;
+            }
+            let mode = batch.blend_mode();
+            for tri in batch.vertices().as_chunks::<3>().0 {
+                self.draw_backdrop_triangle_blended(&mode, tri);
+            }
+            return;
+        }
         // `depth_min` tracks the smallest depth written since
         // the composition clear (1.0 while a pixel is unwritten),
         // so this decides the pass without scanning the buffer.
@@ -4812,6 +4829,64 @@ impl Target<'_> {
         }
         for tri in batch.vertices().as_chunks::<3>().0 {
             self.draw_backdrop_triangle(tri);
+        }
+    }
+
+    /// One backdrop triangle under a non-source-over mode: the
+    /// scalar depth test of `draw_backdrop_triangle` with the
+    /// blended composite in place of the source-over gradient
+    /// blend. Coverage matches through the same ordered nodes
+    /// and covered weights.
+    #[cfg(all(feature = "soft", feature = "blend"))]
+    fn draw_backdrop_triangle_blended(&mut self, mode: &crate::BlendMode, tri: &[Vertex; 3]) {
+        let flattened = tri.map(|mut vertex| {
+            if vertex.position[2].is_finite() {
+                vertex.position[2] = 0.;
+            }
+            vertex
+        });
+        if !flattened
+            .iter()
+            .all(|v| v.position.iter().all(|c| c.is_finite()))
+        {
+            return;
+        }
+        let (nodes, top_left, area) = ordered_nodes(&flattened);
+        if area == 0. {
+            return;
+        }
+        let xs = [nodes[0].x, nodes[1].x, nodes[2].x];
+        let ys = [nodes[0].y, nodes[1].y, nodes[2].y];
+        let x_start = clamp_floor_u32(xs.iter().copied().fold(f64::INFINITY, f64::min), self.width);
+        let x_end = clamp_ceil_u32(
+            xs.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            self.width,
+        );
+        let y_start = clamp_floor_u32(
+            ys.iter().copied().fold(f64::INFINITY, f64::min),
+            self.height,
+        )
+        .max(self.strip_top);
+        let y_end = clamp_ceil_u32(
+            ys.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            self.height,
+        )
+        .min(self.strip_bottom);
+        for y in y_start..y_end {
+            let py = f64::from(y) + 0.5;
+            let row_depth_base = (y - self.y_offset) as usize * self.width as usize;
+            for x in x_start..x_end {
+                if self.depth[row_depth_base + x as usize] <= BACKDROP_DEPTH {
+                    continue;
+                }
+                let px = f64::from(x) + 0.5;
+                if let Some(w) = covered_weights(&nodes[0], &nodes[1], &nodes[2], &top_left, px, py)
+                {
+                    let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
+                    let src = src_from_weights(w, area, [&nodes[0], &nodes[1], &nodes[2]]);
+                    self.blend_pixel_at(mode, index, src);
+                }
+            }
         }
     }
 

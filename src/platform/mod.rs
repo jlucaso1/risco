@@ -1977,6 +1977,20 @@ impl<const N: usize> Renderer<'_, N> {
     /// this renderer and reopen the window to start a new session.
     pub fn present(&mut self, frame: &crate::Composition<'_, N>) -> DrawResult {
         self.check()?;
+        // Fixed-function blending cannot express a
+        // non-source-over mode over a translucent backdrop, so a
+        // blended batch is a caller error here: reject it before
+        // submission and keep the session usable, like a bad
+        // texture handle, instead of drawing it source-over.
+        #[cfg(feature = "blend")]
+        for layer in &frame.layers {
+            if let Some(batch) = (*layer).batch()
+                && !batch.blend_mode().is_source_over()
+                && !batch.vertices().is_empty()
+            {
+                return Err(crate::Error::UnsupportedBlend);
+            }
+        }
         let result = self.gpu.render(frame);
         self.failed = result.is_err();
         result
