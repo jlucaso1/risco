@@ -705,7 +705,7 @@ pub fn export_svg(doc: &Document) -> String {
                         out.push_str(" Z");
                     }
                     out.push('"');
-                    paint_attrs_fill(node, if closed { node.fill } else { None }, &mut out);
+                    paint_attrs_fill(node, if *closed { node.fill } else { None }, &mut out);
                     out.push_str("/>");
                 }
             }
