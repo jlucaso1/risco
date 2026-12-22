@@ -196,6 +196,24 @@ Any non-default format draws through the scalar rasterizer. The `soft` SIMD kern
 
 Callers that already own compatible memory can draw into it with `SurfaceMut` instead of copying an `Offscreen` frame. Wrap a framebuffer or a subarea of a larger image with width, height and byte stride. The slice may start at any byte offset, the stride may be odd, and no padding is required after the last row. Construction preserves the bytes. Drawing writes only visible pixels and leaves padding untouched. Translucent drawing blends against the contents already there, so zeroing first is not needed. `SurfaceMut::new` reads those contents as premultiplied RGBA8. `SurfaceMut::new_with_format` reads them in the named `PixelFormat`, so straight-alpha and BGRA memory blends correctly in place. With `soft`, `SurfaceMut::new_with_state_and_format` borrows a kept `SoftState` in a named format the same way `new_with_state` does in the default. Its `clear`, `fill_rgb_rect`, `draw_batch` and `draw_composition` match the `Offscreen` calls and allocate nothing after warmup. With `soft`, a `SurfaceMut` allocates its depth buffer and retained stream snapshots on first use and keeps them while it lives. See the [surface example](examples/surface.rs).
 
+The opt-in `mask` feature adds `draw_batch_masked` to `Offscreen` and `SurfaceMut`, which draws a flat batch through an `AlphaMask`: the mask value at each destination pixel multiplies the fragment alpha of every covered triangle before blending, so 255 draws exactly as `draw_batch`, 0 and every pixel outside the mask draw nothing, and overlapping translucent triangles each pay the mask once. `AlphaMask::new` borrows a one-byte-per-pixel alpha surface with its own width, height and byte stride, placed with `at(x, y)` at any destination offset, negative included; padding bytes are never read. `AlphaMask::rounded_rect(rect, radius)` needs no surface and is an antialiased rounded-rectangle clip, with coverage fading over one pixel at the boundary. Masked drawing is a scalar scan on the calling thread in every `PixelFormat` and allocates nothing. Drawing without a mask keeps the existing paths and cost; composition, world and textured layers have no masked form, so mask flat layers one batch at a time.
+
+```rust
+#[cfg(feature = "mask")]
+fn main() -> risco::DrawResult {
+    use risco::{AlphaMask, Batch, Offscreen, Rect};
+    let mut batch = Batch::default();
+    batch.canvas().rect(Rect::new(0., 0., 8., 8.), [255, 255, 255, 255])?;
+    let mut target = Offscreen::new(8, 8)?;
+    target.clear([0, 0, 0, 255]);
+    // A circular clip: the corner stays black, the center fills.
+    target.draw_batch_masked(&batch, AlphaMask::rounded_rect(Rect::new(0., 0., 8., 8.), 4.));
+    assert_eq!(target.pixel(0, 0), Some([0, 0, 0, 255]));
+    assert_eq!(target.pixel(4, 4), Some([255, 255, 255, 255]));
+    Ok(())
+}
+```
+
 Vulkan A2 swapchain formats store four alpha levels. Each layer rounds to one of those levels, so differences from the CPU result can accumulate. Window transparency also depends on the compositor and the surface format.
 
 ### Soft renderer

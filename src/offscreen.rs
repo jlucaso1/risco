@@ -6,6 +6,11 @@ use crate::{
 };
 use alloc::vec::Vec;
 
+#[cfg(feature = "mask")]
+mod mask;
+#[cfg(feature = "mask")]
+pub use mask::AlphaMask;
+
 /// Reusable drawing state behind the CPU surfaces: the depth
 /// buffer, any retained plan streams, the strip-job scratch plans
 /// and the worker pool. [`Offscreen`] owns one together with its
@@ -926,6 +931,25 @@ impl Offscreen {
         self.target().draw_batch_blended::<false, B>(blend, batch);
     }
 
+    /// Draw one batch through an [`AlphaMask`], with the flat
+    /// semantics [`Offscreen::draw_batch`] describes and the
+    /// mask value at each destination pixel multiplying the
+    /// fragment alpha of every covered triangle before the
+    /// source-over blend. A mask value of 255 draws exactly as
+    /// unmasked and 0, including every pixel outside the mask,
+    /// draws nothing, so a rounded-rectangle mask is an
+    /// antialiased clip and an alpha surface is a coverage
+    /// stencil. Overlapping translucent triangles each pay the
+    /// mask once. The masked path is a scalar scan on the
+    /// calling thread in every format, allocates nothing, and
+    /// its pixels do not depend on the strip thread count.
+    /// Callers that never mask keep the unmasked paths and
+    /// their cost unchanged.
+    #[cfg(feature = "mask")]
+    pub fn draw_batch_masked(&mut self, batch: &Batch, mask: AlphaMask<'_>) {
+        self.target().draw_batch_masked(batch, mask);
+    }
+
     /// Clear to the composition color, then draw each flat layer in
     /// array order. A backdrop layer draws like `Flat` here: the CPU
     /// target has no depth, and a nonempty world layer is rejected
@@ -1505,6 +1529,15 @@ impl<'a> SurfaceMut<'a> {
     #[cfg(feature = "blend")]
     pub fn draw_batch_with_blend<B: crate::Blend>(&mut self, blend: &B, batch: &Batch) {
         self.target().draw_batch_blended::<false, B>(blend, batch);
+    }
+
+    /// Draw one batch through an [`AlphaMask`], as
+    /// [`Offscreen::draw_batch_masked`] describes, blending
+    /// against the bytes already in the borrowed memory read
+    /// in the surface format. Padding bytes stay untouched.
+    #[cfg(feature = "mask")]
+    pub fn draw_batch_masked(&mut self, batch: &Batch, mask: AlphaMask<'_>) {
+        self.target().draw_batch_masked(batch, mask);
     }
 
     /// Clear to the composition color, then draw each flat layer in
