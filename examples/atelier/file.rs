@@ -120,7 +120,11 @@ pub fn serialize(doc: &Document) -> String {
         let _ = write!(
             out,
             " {:?} {:?} {:?} {:?} {:?} ",
-            x.origin.x, x.origin.y, x.size.x, x.size.y, x.rotation
+            x.origin.x.clamp(-1e6, 1e6),
+            x.origin.y.clamp(-1e6, 1e6),
+            x.size.x.clamp(0., 1e5),
+            x.size.y.clamp(0., 1e5),
+            x.rotation
         );
         match node.fill {
             Some(color) => out.push_str(&color_text(color)),
@@ -129,7 +133,12 @@ pub fn serialize(doc: &Document) -> String {
         out.push(' ');
         match node.stroke {
             Some(stroke) => {
-                let _ = write!(out, "{}:{:?}", color_text(stroke.color), stroke.width);
+                let _ = write!(
+                    out,
+                    "{}:{:?}",
+                    color_text(stroke.color),
+                    stroke.width.clamp(0.5, 512.)
+                );
             }
             None => out.push('-'),
         }
@@ -525,7 +534,11 @@ fn hex(color: Color) -> String {
 }
 
 fn paint_attrs(node: &Node, out: &mut String) {
-    match node.fill {
+    paint_attrs_fill(node, node.fill, out);
+}
+
+fn paint_attrs_fill(node: &Node, fill: Option<Color>, out: &mut String) {
+    match fill {
         Some(color) => {
             let _ = write!(out, " fill=\"{}\"", hex(color));
             if color[3] < 255 {
@@ -582,8 +595,17 @@ pub fn export_svg(doc: &Document) -> String {
     out.push_str("<title>");
     xml_escape(&doc.name, &mut out);
     out.push_str("</title>\n");
+    let mut ancestors: Vec<(NodeId, bool)> = Vec::new();
     for node in &doc.nodes {
-        if !node.visible || matches!(node.kind, Kind::Group) {
+        while ancestors
+            .last()
+            .is_some_and(|(id, _)| Some(*id) != node.parent)
+        {
+            ancestors.pop();
+        }
+        let ancestor_hidden = ancestors.last().is_some_and(|(_, hidden)| *hidden);
+        ancestors.push((node.id, ancestor_hidden || !node.visible));
+        if ancestor_hidden || !node.visible || matches!(node.kind, Kind::Group) {
             continue;
         }
         let x = node.xform;
@@ -640,6 +662,10 @@ pub fn export_svg(doc: &Document) -> String {
                 if node.stroke.is_none() {
                     let color = node.fill.unwrap_or([255, 255, 255, 255]);
                     let _ = write!(out, " stroke=\"{}\" stroke-width=\"2\"", hex(color));
+                    if color[3] < 255 {
+                        let _ =
+                            write!(out, " stroke-opacity=\"{:.3}\"", f32::from(color[3]) / 255.);
+                    }
                 }
                 out.push_str("/>");
             }
@@ -679,10 +705,7 @@ pub fn export_svg(doc: &Document) -> String {
                         out.push_str(" Z");
                     }
                     out.push('"');
-                    paint_attrs(node, &mut out);
-                    if !closed {
-                        out.push_str(" fill=\"none\"");
-                    }
+                    paint_attrs_fill(node, if closed { node.fill } else { None }, &mut out);
                     out.push_str("/>");
                 }
             }
@@ -714,6 +737,10 @@ pub fn export_svg(doc: &Document) -> String {
                 match node.fill {
                     Some(color) => {
                         let _ = write!(out, " fill=\"{}\"", hex(color));
+                        if color[3] < 255 {
+                            let _ =
+                                write!(out, " fill-opacity=\"{:.3}\"", f32::from(color[3]) / 255.);
+                        }
                     }
                     None => out.push_str(" fill=\"none\""),
                 }
