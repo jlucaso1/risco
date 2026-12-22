@@ -84,6 +84,71 @@ fn stroke_outline(
     Ok(())
 }
 
+fn triangulate(
+    batch: &mut Batch,
+    points: &[Vec2],
+    indices: &mut Vec<usize>,
+    color: Color,
+) -> DrawResult {
+    if points.len() < 3 {
+        return Ok(());
+    }
+    let area2: f32 = points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .map(|(a, b)| a.x * b.y - b.x * a.y)
+        .sum();
+    let sign = if area2 < 0. { -1. } else { 1. };
+    indices.clear();
+    indices.extend(0..points.len());
+    let cross = |a: Vec2, b: Vec2, c: Vec2| (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    let mut guard = points.len() * points.len();
+    while indices.len() > 3 && guard > 0 {
+        guard -= 1;
+        let mut clipped = false;
+        for at in 0..indices.len() {
+            let prev = points[indices[(at + indices.len() - 1) % indices.len()]];
+            let here = points[indices[at]];
+            let next = points[indices[(at + 1) % indices.len()]];
+            if cross(prev, here, next) * sign <= 0. {
+                continue;
+            }
+            let contains = indices.iter().any(|&other| {
+                let point = points[other];
+                point != prev
+                    && point != here
+                    && point != next
+                    && cross(prev, here, point) * sign > 0.
+                    && cross(here, next, point) * sign > 0.
+                    && cross(next, prev, point) * sign > 0.
+            });
+            if contains {
+                continue;
+            }
+            batch
+                .canvas()
+                .triangle([prev.into(), here.into(), next.into()], color)?;
+            indices.remove(at);
+            clipped = true;
+            break;
+        }
+        if !clipped {
+            break;
+        }
+    }
+    if indices.len() == 3 {
+        batch.canvas().triangle(
+            [
+                points[indices[0]].into(),
+                points[indices[1]].into(),
+                points[indices[2]].into(),
+            ],
+            color,
+        )?;
+    }
+    Ok(())
+}
+
 fn fan(batch: &mut Batch, center: Vec2, points: &[Vec2], color: Color) -> DrawResult {
     for pair in points.windows(2) {
         batch
@@ -139,6 +204,7 @@ pub struct Painter {
     text_scratch: Batch,
     indices: Vec<usize>,
     sorted_selection: Vec<crate::model::NodeId>,
+    ear_indices: Vec<usize>,
     image: Image,
 }
 
@@ -154,6 +220,7 @@ impl Painter {
             text_scratch: Batch::default(),
             indices: Vec::new(),
             sorted_selection: Vec::new(),
+            ear_indices: Vec::new(),
             image,
         }
     }
@@ -514,13 +581,13 @@ impl Painter {
                     points.push(proj(camera, node, last.pos));
                 }
                 if *closed && let Some(fill) = node.fill {
-                    let centroid = (0..points.len())
-                        .fold(Vec2::new(0., 0.), |acc, at| acc + points[at])
-                        * (1. / points.len().max(1) as f32);
-                    fan(
+                    // Ear clipping: a centroid fan spills outside
+                    // concave paths.
+                    let ring = &points[..points.len().saturating_sub(1)];
+                    triangulate(
                         &mut self.flat[segment],
-                        centroid,
-                        points,
+                        ring,
+                        &mut self.ear_indices,
                         with_opacity(fill, opacity),
                     )?;
                 }
