@@ -1038,6 +1038,7 @@ impl Editor {
             .and_then(|text| crate::file::parse(&text).map_err(|error| error.to_string()));
         match loaded {
             Ok(doc) => {
+                let outgoing = self.doc.version;
                 self.doc = doc;
                 self.grid = crate::model::SpatialGrid::default();
                 // A reopened file parses to the same version every
@@ -1046,6 +1047,7 @@ impl Editor {
                 // an externally changed file can look unchanged.
                 self.version_counter = self
                     .version_counter
+                    .max(outgoing)
                     .max(self.doc.version)
                     .wrapping_add(1)
                     .max(1);
