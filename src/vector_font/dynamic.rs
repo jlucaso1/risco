@@ -1727,6 +1727,11 @@ mod tests {
         let Some(mut font) = default_font() else {
             return;
         };
+        // A check mark after a joiner is not pictographic: it
+        // keeps its own glyph instead of being absorbed into the
+        // sun cluster.
+        let out = shaped(&mut font, "\u{2600}\u{200D}\u{2713}x");
+        assert_eq!(glyphs(&out), vec!['\u{2600}', '\u{2713}', 'x']);
         // Sun plus variation selector: one advancing glyph whose
         // cluster covers both scalars.
         let out = shaped(&mut font, "\u{2600}\u{FE0F}x");
