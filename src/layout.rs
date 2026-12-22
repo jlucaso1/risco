@@ -2188,6 +2188,44 @@ pub(crate) fn bidi_visual_into(
             _ => para_level,
         };
     }
+    // L1: segment separators, whitespace preceding them, and
+    // trailing whitespace all sit at the paragraph level, wherever
+    // they occur. Internal tabs therefore separate the runs on
+    // each side instead of joining them for reversal.
+    let is_ws = |ch: char| {
+        matches!(
+            ch as u32,
+            0x0009 | 0x000C | 0x0020 | 0x1680 | 0x2028 | 0x205F | 0x3000
+        ) || (0x2000..=0x200A).contains(&(ch as u32))
+    };
+    for i in 0..n {
+        if chars[i] == '\t' {
+            levels_out[i] = para_level;
+            let mut j = i;
+            while j > 0 {
+                j -= 1;
+                if class[j] == Bidi::BN {
+                    continue;
+                }
+                if !is_ws(chars[j]) {
+                    break;
+                }
+                levels_out[j] = para_level;
+            }
+        }
+    }
+    for i in (0..n).rev() {
+        if class[i] == Bidi::BN {
+            continue;
+        }
+        if is_ws(chars[i]) {
+            levels_out[i] = para_level;
+        } else {
+            break;
+        }
+    }
+    // BN inheritance runs last so joiners next to reset separators
+    // and trailing whitespace inherit the reset levels.
     // BN characters inherit the nearest preceding level (the first
     // following level when leading), so an invisible joiner inside a
     // number run does not split the run during L2 reversal.
@@ -2204,33 +2242,6 @@ pub(crate) fn bidi_visual_into(
             levels_out[i] = prev_level;
         } else {
             prev_level = levels_out[i];
-        }
-    }
-    // L1: segment separators, whitespace preceding them, and
-    // trailing whitespace all sit at the paragraph level, wherever
-    // they occur. Internal tabs therefore separate the runs on
-    // each side instead of joining them for reversal.
-    let is_ws = |ch: char| {
-        matches!(
-            ch as u32,
-            0x0009 | 0x000C | 0x0020 | 0x1680 | 0x2028 | 0x205F | 0x3000
-        ) || (0x2000..=0x200A).contains(&(ch as u32))
-    };
-    for i in 0..n {
-        if chars[i] == '\t' {
-            levels_out[i] = para_level;
-            let mut j = i;
-            while j > 0 && is_ws(chars[j - 1]) {
-                j -= 1;
-                levels_out[j] = para_level;
-            }
-        }
-    }
-    for i in (0..n).rev() {
-        if is_ws(chars[i]) {
-            levels_out[i] = para_level;
-        } else {
-            break;
         }
     }
     // L2: reverse runs from the highest level down to the lowest odd.
@@ -2672,6 +2683,7 @@ mod tests {
         // European numbers stay numbers (W7 sees R, not the Latin
         // before it), and ALM turns them Arabic numbers (W2).
         assert_eq!(visual("abc אבג\tדהו"), "abc גבא\tוהד");
+        assert_eq!(visual("abc אבג \u{200D}\tדהו"), "abc גבא \u{200D}\tוהד");
         // BN joiners do not break numeric runs for W4/W5.
         assert_eq!(
             visual("\u{5D0}\u{5D1}\u{5D2} 1\u{200D},23 abc"),
