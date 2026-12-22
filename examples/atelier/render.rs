@@ -87,52 +87,6 @@ pub(crate) fn stroke_segment(
     )
 }
 
-/// Inset a closed ring by `half` px along miter offsets toward
-/// its centroid. With reduced node opacity, filling only inside
-/// the stroke's inner edge keeps fill and stroke from applying
-/// the opacity twice in their overlap (SVG group opacity).
-fn inset_ring(points: &[Vec2], half: f32, out: &mut Vec<Vec2>) {
-    out.clear();
-    if points.len() < 3 || half <= 0. {
-        out.extend_from_slice(points);
-        return;
-    }
-    let centroid = points
-        .iter()
-        .fold(Vec2::new(0., 0.), |sum, point| sum + *point)
-        * (1. / points.len() as f32);
-    let dir = |from: Vec2, to: Vec2| -> Option<Vec2> {
-        let delta = to - from;
-        let len = delta.len();
-        (len > 0. && len.is_finite()).then(|| delta * (1. / len))
-    };
-    for index in 0..points.len() {
-        let point = points[index];
-        let prev = dir(points[(index + points.len() - 1) % points.len()], point);
-        let next = dir(point, points[(index + 1) % points.len()]);
-        let normal = |d: Vec2| Vec2::new(-d.y, d.x);
-        let offset = match (prev, next) {
-            (Some(prev), Some(next)) => {
-                let (np, nn) = (normal(prev), normal(next));
-                let mut miter = np + nn;
-                if (miter.x * (centroid.x - point.x) + miter.y * (centroid.y - point.y)) < 0. {
-                    miter = miter * -1.;
-                }
-                let len = miter.len();
-                if len <= 0.001 {
-                    Vec2::new(0., 0.)
-                } else {
-                    let miter = miter * (1. / len);
-                    let dot = (miter.x * nn.x + miter.y * nn.y).abs();
-                    miter * (half / dot.max(0.25)).min(half * 2.)
-                }
-            }
-            _ => Vec2::new(0., 0.),
-        };
-        out.push(point + offset);
-    }
-}
-
 pub(crate) fn stroke_outline(
     batch: &mut Batch,
     points: &[Vec2],
@@ -831,15 +785,7 @@ impl Painter {
                     // Ear clipping: a centroid fan spills outside
                     // concave paths.
                     let ring = &points[..points.len().saturating_sub(1)];
-                    if opacity < 255 && node.stroke.is_some() {
-                        let half = node.stroke.map_or(0., |stroke| stroke.width * zoom * 0.5);
-                        inset_ring(ring, half, scratch);
-                        let inset = std::mem::take(scratch);
-                        triangulate(flat, &inset, ear_indices, with_opacity(fill, opacity))?;
-                        *scratch = inset;
-                    } else {
-                        triangulate(flat, ring, ear_indices, with_opacity(fill, opacity))?;
-                    }
+                    triangulate(flat, ring, ear_indices, with_opacity(fill, opacity))?;
                 }
                 if let Some(stroke) = node.stroke {
                     // Closed paths pass the unique ring with the
@@ -880,17 +826,9 @@ impl Painter {
                 if let Some(fill) = node.fill {
                     let center = proj(camera, origin, node, node.xform.size * 0.5);
                     let color = with_opacity(fill, opacity);
-                    if opacity < 255 && node.stroke.is_some() {
-                        let half = node.stroke.map_or(0., |stroke| stroke.width * zoom * 0.5);
-                        inset_ring(scratch, half, path_points);
-                        let inset = std::mem::take(path_points);
-                        fan(flat, center, &inset, color)?;
-                        *path_points = inset;
-                    } else {
-                        let points = std::mem::take(scratch);
-                        fan(flat, center, &points, color)?;
-                        *scratch = points;
-                    }
+                    let points = std::mem::take(scratch);
+                    fan(flat, center, &points, color)?;
+                    *scratch = points;
                 }
                 if let Some(stroke) = node.stroke {
                     let color = with_opacity(stroke.color, opacity);
@@ -1498,6 +1436,74 @@ mod tests {
                 hi_s.y
             );
         }
+    }
+
+    #[test]
+    fn fill_survives_beneath_a_translucent_stroke() {
+        let mut doc = Document::empty("t");
+        let id = doc.mint().unwrap();
+        let mut node = Node::new(
+            id,
+            "box",
+            Kind::Rect,
+            Xform::new(Vec2::new(100., 100.), Vec2::new(100., 100.)),
+        );
+        node.fill = Some(WHITE);
+        node.stroke = Some(Stroke {
+            color: [255, 255, 255, 0],
+            width: 20.,
+        });
+        node.opacity = 128;
+        doc.add_top(node);
+        let mut editor = Editor::new(doc);
+        let font = BitmapFont::new(&GLYPHS_FOR_TEST, Some('?')).unwrap();
+        let mut painter = Painter::new(test_image());
+        let _frame = painter
+            .render(&mut editor, [800., 600.], 1., None, font)
+            .unwrap();
+        let fill: Color = [255, 255, 255, 128];
+        // The stroke's outer edge sits half its width outside
+        // the rect, so 15px right of it is 5px inside the fill
+        // edge, under the stroke band. The y center comes from
+        // the fill bounds so canvas offsets cannot drift it.
+        let stroke_min_x = painter.flat[0]
+            .vertices()
+            .iter()
+            .filter(|vertex| vertex.color == [255, 255, 255, 0])
+            .map(|vertex| vertex.position[0])
+            .fold(f32::INFINITY, f32::min);
+        let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+        for vertex in painter.flat[0]
+            .vertices()
+            .iter()
+            .filter(|vertex| vertex.color == fill)
+        {
+            min_y = min_y.min(vertex.position[1]);
+            max_y = max_y.max(vertex.position[1]);
+        }
+        let point = [stroke_min_x + 15., (min_y + max_y) * 0.5];
+        let inside = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
+            let barycentric = |p: [f32; 2], u: [f32; 2], v: [f32; 2], w: [f32; 2]| {
+                let area = (v[1] - w[1]) * (u[0] - w[0]) + (w[0] - v[0]) * (u[1] - w[1]);
+                ((v[1] - w[1]) * (p[0] - w[0]) + (w[0] - v[0]) * (p[1] - w[1])) / area
+            };
+            let alpha = barycentric(point, a, b, c);
+            let beta = barycentric(point, b, a, c);
+            let gamma = 1. - alpha - beta;
+            alpha >= -0.01 && beta >= -0.01 && gamma >= -0.01
+        };
+        let covered = painter.flat[0]
+            .vertices()
+            .chunks(3)
+            .filter(|triangle| triangle.iter().all(|vertex| vertex.color == fill))
+            .any(|triangle| {
+                inside(
+                    [triangle[0].position[0], triangle[0].position[1]],
+                    [triangle[1].position[0], triangle[1].position[1]],
+                    [triangle[2].position[0], triangle[2].position[1]],
+                )
+            });
+        assert!(covered, "fill must paint under the stroke band");
     }
 
     #[test]
