@@ -582,6 +582,12 @@ pub fn join_hit(p: Vec2, points: &[Vec2], half: f32, closed: bool) -> bool {
     }
     let in_triangle = |a: Vec2, b: Vec2, c: Vec2| {
         let cross = |u: Vec2, v: Vec2| u.x * v.y - u.y * v.x;
+        // Collinear edges collapse the join to zero area; every
+        // cross product is then zero along the normal, which
+        // would accept points arbitrarily far from the stroke.
+        if cross(b - a, c - a) == 0. {
+            return false;
+        }
         let (d1, d2, d3) = (
             cross(b - a, p - a),
             cross(c - b, p - b),
@@ -933,20 +939,24 @@ impl Document {
         let mut children = Vec::new();
         let mut out: Vec<Node> = Vec::with_capacity(self.nodes.len());
         // (id, effective parent for its children, dissolved,
-        // opacity factor dissolved ancestors pass to children)
-        let mut stack: Vec<(NodeId, Option<NodeId>, bool, u8)> = Vec::new();
+        // opacity factor and hidden state dissolved ancestors
+        // pass to children)
+        let mut stack: Vec<(NodeId, Option<NodeId>, bool, u8, bool)> = Vec::new();
         let mut dissolved_any = false;
         for mut node in std::mem::take(&mut self.nodes) {
             while stack
                 .last()
-                .is_some_and(|(id, _, _, _)| Some(*id) != node.parent)
+                .is_some_and(|(id, _, _, _, _)| Some(*id) != node.parent)
             {
                 stack.pop();
             }
-            let (parent_effective, parent_dissolved, parent_factor) = match stack.last() {
-                Some((_, effective, dissolved, factor)) => (*effective, *dissolved, *factor),
-                None => (None, false, 255),
-            };
+            let (parent_effective, parent_dissolved, parent_factor, parent_hidden) =
+                match stack.last() {
+                    Some((_, effective, dissolved, factor, hidden)) => {
+                        (*effective, *dissolved, *factor, *hidden)
+                    }
+                    None => (None, false, 255, false),
+                };
             let dissolved =
                 sorted.binary_search(&node.id).is_ok() && matches!(node.kind, Kind::Group);
             let child_effective = if dissolved {
@@ -960,15 +970,24 @@ impl Document {
             } else {
                 255
             };
-            stack.push((node.id, child_effective, dissolved, child_factor));
+            let child_hidden = dissolved && (parent_hidden || !node.visible);
+            stack.push((
+                node.id,
+                child_effective,
+                dissolved,
+                child_factor,
+                child_hidden,
+            ));
             if dissolved {
                 continue;
             }
             if parent_dissolved {
                 children.push(node.id);
-                // Preserve the dissolved ancestors' opacity on the
-                // reparented child so ungrouping keeps appearance.
+                // Preserve the dissolved ancestors' opacity and
+                // hidden state on the reparented child so
+                // ungrouping keeps appearance.
                 node.opacity = mul_opacity(parent_factor, node.opacity);
+                node.visible = node.visible && !parent_hidden;
             }
             node.parent = parent_effective;
             out.push(node);
@@ -1660,5 +1679,19 @@ mod tests {
         // One screen pixel at MIN_ZOOM is 20 units, half is 10.
         assert!(lo.x <= 90. && lo.y <= 90., "lo {lo:?}");
         assert!(hi.x >= 160. && hi.y >= 160., "hi {hi:?}");
+    }
+
+    #[test]
+    fn join_hit_rejects_collinear_degenerate_triangles() {
+        // Straight segments: consecutive samples share an edge
+        // direction, so the join triangle has zero area and must
+        // not accept points far along its normal.
+        let points = [
+            Vec2::new(100., 100.),
+            Vec2::new(160., 100.),
+            Vec2::new(220., 100.),
+        ];
+        assert!(!join_hit(Vec2::new(160., 200.), &points, 5., false));
+        assert!(!join_hit(Vec2::new(160., 120.), &points, 5., false));
     }
 }

@@ -1286,8 +1286,8 @@ impl Editor {
     /// selected node plus the descendants a selected container
     /// carries. Children follow their parent contiguously, so an
     /// ancestor stack tracks coverage without pairwise searches.
-    fn walk_covered(&self, mut visit: impl FnMut(usize, &Node, bool)) {
-        let selected = sorted_ids(&self.selection);
+    fn walk_covered(&self, roots: &[NodeId], mut visit: impl FnMut(usize, &Node, bool)) {
+        let selected = sorted_ids(roots);
         // Ancestor ids of the current node, root first.
         let mut stack: Vec<NodeId> = Vec::new();
         let mut covered_depth: Option<usize> = None;
@@ -1311,9 +1311,11 @@ impl Editor {
         }
     }
 
-    fn move_starts(&self) -> Vec<(usize, Vec2)> {
+    fn move_starts(&self, roots: &[NodeId]) -> Vec<(usize, Vec2)> {
         let mut starts = Vec::new();
-        self.walk_covered(|index, node, _| starts.push((index, node.xform.origin)));
+        self.walk_covered(roots, |index, node, _| {
+            starts.push((index, node.xform.origin))
+        });
         starts
     }
 
@@ -1691,10 +1693,15 @@ impl Editor {
         }
     }
 
+    /// Selected roots a mutation may touch: a node selected
+    /// through the Layers panel can be locked itself or sit
+    /// under a locked container, and inspecting it must not let
+    /// keyboard or inspector edits bypass the lock.
     fn covered_roots(&self) -> Vec<NodeId> {
+        let locked = self.locked_subtrees();
         let mut roots = Vec::new();
-        self.walk_covered(|_, node, is_root| {
-            if is_root {
+        self.walk_covered(&self.selection, |index, node, is_root| {
+            if is_root && !locked[index] {
                 roots.push(node.id);
             }
         });
@@ -1711,12 +1718,13 @@ impl Editor {
     }
 
     pub fn delete_selection(&mut self) {
-        if self.selection.is_empty() {
+        let ids = self.covered_roots();
+        if ids.is_empty() {
             return;
         }
         self.push_undo_before();
-        let ids = std::mem::take(&mut self.selection);
         self.doc.remove_many(&ids);
+        self.selection.retain(|id| self.doc.get(*id).is_some());
     }
 
     fn selectable_ids(&self, include_groups: bool) -> Vec<NodeId> {
@@ -1914,7 +1922,17 @@ impl Editor {
 
     pub fn ungroup_selection(&mut self) {
         self.end_drag_for_structural_edit();
-        let sorted = sorted_ids(&self.selection);
+        // Nested selected groups dissolve together, so this
+        // filters the selection itself, not covered roots.
+        let locked = self.locked_subtrees();
+        let sorted = sorted_ids(
+            &self
+                .selection
+                .iter()
+                .copied()
+                .filter(|id| self.doc.index(*id).is_some_and(|index| !locked[index]))
+                .collect::<Vec<_>>(),
+        );
         let groups: Vec<NodeId> = self
             .doc
             .nodes
@@ -3637,7 +3655,7 @@ impl Editor {
                                 } else if !self.selection.contains(&id) {
                                     self.select_only(id);
                                 }
-                                let starts = self.move_starts();
+                                let starts = self.move_starts(&self.covered_roots());
                                 self.begin_drag_snapshot();
                                 self.drag = Drag::Move {
                                     start_world: world,
@@ -3944,7 +3962,8 @@ impl Editor {
                 self.delete_selection();
             }
             Key::LEFT | Key::RIGHT | Key::UP | Key::DOWN => {
-                if self.selection.is_empty() {
+                let roots = self.covered_roots();
+                if roots.is_empty() {
                     return;
                 }
                 let step = if self.shift_held() { 10. } else { 1. };
@@ -3955,7 +3974,7 @@ impl Editor {
                     _ => Vec2::new(0., step),
                 };
                 self.push_undo_before();
-                let starts = self.move_starts();
+                let starts = self.move_starts(&roots);
                 apply_move_starts(&mut self.doc, &starts, delta);
             }
             Key::EQUAL => self.zoom_center(1.2, size),
@@ -4729,6 +4748,72 @@ mod tests {
         editor.doc.touch();
         assert!(editor.handle_at(se).is_none());
         assert!(editor.handle_at(rotate).is_none());
+    }
+
+    #[test]
+    fn keyboard_edits_skip_layer_selected_locked_nodes() {
+        let mut doc = Document::empty("t");
+        let locked = add(
+            &mut doc,
+            None,
+            "locked",
+            Kind::Rect,
+            [100., 100.],
+            [40., 40.],
+        );
+        let free = add(&mut doc, None, "free", Kind::Rect, [200., 100.], [40., 40.]);
+        let mut editor = Editor::new(doc);
+        editor.doc.get_mut(locked).unwrap().locked = true;
+        editor.doc.touch();
+        editor.fit_all(SIZE);
+        // Selected through the Layers panel: arrows and Delete
+        // must not move or remove the locked node.
+        editor.selection = vec![locked];
+        press(&mut editor, Key::RIGHT);
+        assert_eq!(editor.doc.get(locked).unwrap().xform.origin.x, 100.);
+        press(&mut editor, Key::DELETE);
+        assert!(editor.doc.get(locked).is_some());
+        // Mixed selection: only the unlocked node moves and is
+        // deleted; the locked one stays selected.
+        editor.selection = vec![locked, free];
+        press(&mut editor, Key::RIGHT);
+        assert_eq!(editor.doc.get(locked).unwrap().xform.origin.x, 100.);
+        assert_eq!(editor.doc.get(free).unwrap().xform.origin.x, 201.);
+        press(&mut editor, Key::DELETE);
+        assert!(editor.doc.get(free).is_none());
+        assert_eq!(editor.selection, [locked]);
+    }
+
+    #[test]
+    fn ungroup_preserves_inherited_visibility() {
+        let mut doc = Document::empty("t");
+        let outer = add(&mut doc, None, "outer", Kind::Group, [0., 0.], [200., 200.]);
+        let inner = add(
+            &mut doc,
+            Some(outer),
+            "inner",
+            Kind::Group,
+            [0., 0.],
+            [100., 100.],
+        );
+        let leaf = add(
+            &mut doc,
+            Some(inner),
+            "leaf",
+            Kind::Rect,
+            [0., 0.],
+            [50., 50.],
+        );
+        let mut editor = Editor::new(doc);
+        editor.doc.get_mut(outer).unwrap().visible = false;
+        editor.doc.touch();
+        editor.selection = vec![outer, inner];
+        editor.ungroup_selection();
+        assert_eq!(editor.selection, [leaf]);
+        assert!(
+            !editor.doc.get(leaf).unwrap().visible,
+            "dissolving hidden ancestors must keep the child hidden"
+        );
     }
 
     #[test]
