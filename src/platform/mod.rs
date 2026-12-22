@@ -1145,7 +1145,10 @@ impl Window<'_> {
     /// compositor drops cannot wedge the window. With FIFO
     /// presentation that backpressure paces the loop at refresh
     /// rate; with mailbox it can run ahead of refresh and the
-    /// compositor discards the frames it does not show. At most
+    /// compositor discards the frames it does not show. On
+    /// Windows the software presentation route records no
+    /// presented frame, so there a request still completes on
+    /// its nominal deadline or compositor flush instead. At most
     /// a few frames run ahead of the last callback; past that the
     /// request completes on its callback alone, so the commit
     /// backlog a lazy compositor must absorb stays bounded.
