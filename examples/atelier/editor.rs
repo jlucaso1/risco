@@ -1570,6 +1570,12 @@ impl Editor {
         None
     }
 
+    fn effective_locked(&self, id: NodeId) -> bool {
+        self.doc
+            .index(id)
+            .is_some_and(|index| self.doc.nodes[index].locked || self.has_locked_ancestor(index))
+    }
+
     fn next_palette(&mut self) -> Color {
         let color = PALETTE[self.next_color % PALETTE.len()];
         self.next_color = self.next_color.wrapping_add(1);
@@ -1915,6 +1921,7 @@ impl Editor {
         // Root indices, subtree ends and previous-sibling starts,
         // all from one traversal with an ancestor stack.
         let selected = sorted_ids(&self.selection);
+        let locked = self.locked_subtrees();
         let total = self.doc.nodes.len();
         let mut ends = vec![0usize; total];
         let mut prev_sibling: Vec<Option<usize>> = vec![None; total];
@@ -1932,7 +1939,9 @@ impl Editor {
                 covered_depth = None;
             }
             if covered_depth.is_none() && selected.binary_search(&node.id).is_ok() {
-                roots.push(index);
+                if !locked[index] {
+                    roots.push(index);
+                }
                 covered_depth = Some(depth);
             }
             let parent_slot = stack.last().map_or(total, |(_, at)| *at);
@@ -2803,12 +2812,21 @@ impl Editor {
     }
 
     pub(crate) fn field_applicable(&self, field: FieldId) -> bool {
+        // A locked node stays inspectable but its fields do not
+        // edit: selection through Layers must not become a way
+        // around the lock.
+        let editable = self
+            .single()
+            .is_some_and(|node| !self.effective_locked(node.id));
         match field {
             FieldId::DocName => true,
-            FieldId::FontSize | FieldId::TextContent => self
-                .single()
-                .is_some_and(|node| matches!(node.kind, Kind::Text { .. })),
-            _ => self.single().is_some(),
+            FieldId::FontSize | FieldId::TextContent => {
+                editable
+                    && self
+                        .single()
+                        .is_some_and(|node| matches!(node.kind, Kind::Text { .. }))
+            }
+            _ => editable,
         }
     }
 
@@ -3025,6 +3043,14 @@ impl Editor {
         let Focus::Field(field) = self.focus else {
             return true;
         };
+        if field != FieldId::DocName
+            && self
+                .single()
+                .is_some_and(|node| self.effective_locked(node.id))
+        {
+            self.end_field_edit();
+            return true;
+        }
         let text = if field == FieldId::TextContent {
             self.edit_buffer.clone()
         } else {
@@ -3316,6 +3342,9 @@ impl Editor {
     }
 
     fn apply_slider(&mut self, kind: SliderKind, id: NodeId, layout_now: layout::Layout) {
+        if self.effective_locked(id) {
+            return;
+        }
         let Some(track) = layout_now.inspector_slider_rect(kind) else {
             return;
         };
@@ -3424,6 +3453,9 @@ impl Editor {
     }
 
     fn edit_node(&mut self, id: NodeId, apply: impl FnOnce(&mut Node)) {
+        if self.effective_locked(id) {
+            return;
+        }
         self.push_undo_before();
         if let Some(node) = self.doc.get_mut(id) {
             apply(node);
@@ -3512,7 +3544,7 @@ impl Editor {
                 .inspector_slider_rect(kind)
                 .is_some_and(|rect| layout::rect_contains(rect, self.pointer))
             {
-                if let Some(node) = self.single() {
+                if let Some(node) = self.single().filter(|node| !self.effective_locked(node.id)) {
                     let (id, start) = (
                         node.id,
                         match kind {
@@ -5038,6 +5070,16 @@ mod tests {
         // Selected through the Layers panel: arrows and Delete
         // must not move or remove the locked node.
         editor.selection = vec![locked];
+        // Inspector edits are locked out too: fields do not
+        // start, a stale field commit writes nothing, and
+        // direct node edits are refused.
+        assert!(!editor.field_applicable(FieldId::W));
+        editor.focus = Focus::Field(FieldId::W);
+        editor.edit_buffer = "130".to_string();
+        assert!(editor.commit_field());
+        assert_eq!(editor.doc.get(locked).unwrap().xform.size.x, 40.);
+        editor.edit_node(locked, |node| node.opacity = 7);
+        assert_eq!(editor.doc.get(locked).unwrap().opacity, 255);
         press(&mut editor, Key::RIGHT);
         assert_eq!(editor.doc.get(locked).unwrap().xform.origin.x, 100.);
         press(&mut editor, Key::DELETE);
