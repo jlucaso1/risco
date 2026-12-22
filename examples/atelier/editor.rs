@@ -1098,27 +1098,24 @@ impl Editor {
     }
 
     pub fn undo(&mut self) {
+        self.history_jump(true);
+    }
+
+    pub fn redo(&mut self) {
+        self.history_jump(false);
+    }
+
+    fn history_jump(&mut self, undo: bool) {
         // An active drag's starting document lives only in the
-        // drag snapshot. Commit the gesture first so undo reverts
-        // the gesture itself, not the preceding completed edit.
+        // drag snapshot. Commit the gesture first so the jump
+        // reverts the gesture itself, not the preceding edit.
         self.end_drag_for_structural_edit();
-        let Some(previous) = self.undo.pop() else {
+        let Some(previous) = if undo { &mut self.undo } else { &mut self.redo }.pop() else {
             return;
         };
         let current = std::mem::replace(&mut self.doc, previous);
         let replaced_version = current.version;
-        self.redo.push(current);
-        self.after_history_jump(replaced_version);
-    }
-
-    pub fn redo(&mut self) {
-        self.end_drag_for_structural_edit();
-        let Some(next) = self.redo.pop() else {
-            return;
-        };
-        let current = std::mem::replace(&mut self.doc, next);
-        let replaced_version = current.version;
-        self.undo.push(current);
+        if undo { &mut self.redo } else { &mut self.undo }.push(current);
         self.after_history_jump(replaced_version);
     }
 
