@@ -907,26 +907,53 @@ impl Document {
         Some(group_id)
     }
 
-    /// Dissolve a group. Children take its slot in draw order and keep
-    /// their bounds. Returns the child ids in order.
-    pub fn ungroup(&mut self, id: NodeId) -> Vec<NodeId> {
-        let Some(index) = self.index(id) else {
-            return Vec::new();
-        };
-        if !matches!(self.nodes[index].kind, Kind::Group) {
-            return Vec::new();
-        }
-        let parent = self.nodes[index].parent;
-        let (start, end) = self.subtree_range(index);
-        let mut children: Vec<NodeId> = Vec::new();
-        for node in &mut self.nodes[start + 1..end] {
-            if node.parent == Some(id) {
-                node.parent = parent;
+    /// Dissolve many groups in one traversal. Per-group ungroup
+    /// searches, rescans subtree spans and shifts the node vector
+    /// each time, which is quadratic for bulk ungrouping. Children
+    /// of dissolved groups reparent to the nearest surviving
+    /// ancestor; returns surviving direct children in order.
+    pub fn ungroup_many(&mut self, ids: &[NodeId]) -> Vec<NodeId> {
+        let mut sorted = ids.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut children = Vec::new();
+        let mut out: Vec<Node> = Vec::with_capacity(self.nodes.len());
+        // (id, effective parent for its children, dissolved)
+        let mut stack: Vec<(NodeId, Option<NodeId>, bool)> = Vec::new();
+        let mut dissolved_any = false;
+        for mut node in std::mem::take(&mut self.nodes) {
+            while stack
+                .last()
+                .is_some_and(|(id, _, _)| Some(*id) != node.parent)
+            {
+                stack.pop();
+            }
+            let (parent_effective, parent_dissolved) = match stack.last() {
+                Some((_, effective, dissolved)) => (*effective, *dissolved),
+                None => (None, false),
+            };
+            let dissolved =
+                sorted.binary_search(&node.id).is_ok() && matches!(node.kind, Kind::Group);
+            let child_effective = if dissolved {
+                dissolved_any = true;
+                parent_effective
+            } else {
+                Some(node.id)
+            };
+            stack.push((node.id, child_effective, dissolved));
+            if dissolved {
+                continue;
+            }
+            if parent_dissolved {
                 children.push(node.id);
             }
+            node.parent = parent_effective;
+            out.push(node);
         }
-        self.nodes.remove(index);
-        self.touch();
+        self.nodes = out;
+        if dissolved_any {
+            self.touch();
+        }
         children
     }
 

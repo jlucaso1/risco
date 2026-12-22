@@ -841,6 +841,10 @@ impl Editor {
         // undo order. Centralized here so every edit path
         // (nudge, paste, inspector, structural) is covered.
         self.end_drag_for_structural_edit();
+        // A recorded edit finalizes any slider gesture: its
+        // snapshot stays as that gesture's undo entry, and Escape
+        // can no longer cancel it by popping the newest entry.
+        self.slider = None;
         let snapshot = self.doc.clone();
         self.push_history(snapshot);
     }
@@ -1732,32 +1736,23 @@ impl Editor {
 
     pub fn ungroup_selection(&mut self) {
         self.end_drag_for_structural_edit();
+        let mut sorted = self.selection.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
         let groups: Vec<NodeId> = self
-            .selection
+            .doc
+            .nodes
             .iter()
-            .copied()
-            .filter(|id| {
-                self.doc
-                    .get(*id)
-                    .is_some_and(|node| matches!(node.kind, Kind::Group))
+            .filter(|node| {
+                matches!(node.kind, Kind::Group) && sorted.binary_search(&node.id).is_ok()
             })
+            .map(|node| node.id)
             .collect();
         if groups.is_empty() {
             return;
         }
         self.push_undo_before();
-        let mut children: Vec<NodeId> = Vec::new();
-        for id in groups {
-            children.extend(self.doc.ungroup(id));
-        }
-        // Nested groups in one selection: an inner group can be
-        // both a returned child and dissolved itself, and shared
-        // children can repeat. Keep live ids once, in order.
-        let mut live: Vec<NodeId> = self.doc.nodes.iter().map(|node| node.id).collect();
-        live.sort_unstable();
-        let mut seen = std::collections::BTreeSet::new();
-        children.retain(|id| live.binary_search(id).is_ok() && seen.insert(*id));
-        self.selection = children;
+        self.selection = self.doc.ungroup_many(&groups);
     }
 
     /// Resolve root ids to subtree spans in one document scan.
