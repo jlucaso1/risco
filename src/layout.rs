@@ -1990,7 +1990,7 @@ pub(crate) fn bidi_visual(chars: &[char]) -> (alloc::vec::Vec<u8>, alloc::vec::V
 /// Bidi mirroring pairs (Rule L4) from BidiMirroring.txt via
 /// FriBidi: at odd embedding levels the pair glyph replaces the
 /// source glyph, while the source character stays in clusters.
-#[cfg(any(feature = "vector-font", test))]
+#[cfg(feature = "vector-font")]
 const MIRRORED_PAIRS: &[(char, char)] = &[
     ('\u{28}', '\u{29}'),
     ('\u{29}', '\u{28}'),
@@ -2425,7 +2425,7 @@ const MIRRORED_PAIRS: &[(char, char)] = &[
 
 /// The mirrored counterpart of `ch` under Rule L4, when the
 /// Unicode tables pair it with a different codepoint.
-#[cfg(any(feature = "vector-font", test))]
+#[cfg(feature = "vector-font")]
 pub(crate) fn mirrored_pair(ch: char) -> Option<char> {
     MIRRORED_PAIRS
         .binary_search_by_key(&ch, |&(from, _)| from)
