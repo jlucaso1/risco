@@ -1381,6 +1381,7 @@ mod keymap {
         keymap: Ptr,
         state: Ptr,
         pending_dead: Option<u32>,
+        dead_held: Option<u32>,
         pending_synth: SynthText,
         ime_commits: bool,
     }
@@ -1421,6 +1422,7 @@ mod keymap {
                     keymap,
                     state,
                     pending_dead: None,
+                    dead_held: None,
                     pending_synth: SynthText::default(),
                     ime_commits: false,
                 })
@@ -1453,6 +1455,12 @@ mod keymap {
             unsafe { (self.fns.state_key_get_one_sym)(self.state, keycode) }
         }
 
+        pub(super) fn release(&mut self, evdev: u32) {
+            if self.dead_held == Some(evdev) {
+                self.dead_held = None;
+            }
+        }
+
         fn mod_active(&self, name: &CStr) -> bool {
             // SAFETY: The state pointer is owned by this value and the
             // name is a static string. Component 8 is the effective
@@ -1470,6 +1478,7 @@ mod keymap {
 
         fn forget_session(&mut self) {
             self.pending_dead = None;
+            self.dead_held = None;
             self.pending_synth = SynthText::default();
             self.ime_commits = false;
         }
@@ -1493,7 +1502,7 @@ mod keymap {
         /// reads the state fed by modifier events, which the protocol
         /// sends after the key that changed them, so a letter press
         /// already sees held Shift and locked Caps.
-        fn translate(&mut self, evdev: u32) -> SynthText {
+        fn translate(&mut self, evdev: u32, repeat: bool) -> SynthText {
             let mut out = SynthText::default();
             let Some(keycode) = evdev.checked_add(8) else {
                 return out;
@@ -1503,9 +1512,10 @@ mod keymap {
             unsafe {
                 let sym = (self.fns.state_key_get_one_sym)(self.state, keycode);
                 if is_dead_sym(sym) {
-                    // A held dead key repeats without flushing the
-                    // spacing form it would emit on a second press.
-                    if self.pending_dead == Some(sym) {
+                    // An autorepeat of the *held* dead key must not
+                    // flush its spacing form. A fresh press after
+                    // release is a different signal and resolves it.
+                    if repeat && self.pending_dead == Some(sym) && self.dead_held == Some(evdev) {
                         return out;
                     }
                     if let Some(previous) = self.pending_dead.take()
@@ -1514,6 +1524,7 @@ mod keymap {
                         out.push(spacing);
                     }
                     self.pending_dead = Some(sym);
+                    self.dead_held = Some(evdev);
                     return out;
                 }
                 let code = (self.fns.state_key_get_utf32)(self.state, keycode);
@@ -1573,7 +1584,7 @@ mod keymap {
     /// Queue one translated press's text, unless an input method owns
     /// text for this focus or the press is a chord. The scalars stay
     /// recorded so a matching `commit_string` is dropped, not doubled.
-    pub(super) fn synthesize_key_text(s: &State, evdev: u32) {
+    pub(super) fn synthesize_key_text(s: &State, evdev: u32, repeat: bool) {
         let text = {
             let mut keys = s.keys.borrow_mut();
             let Some(keys) = keys.as_mut() else {
@@ -1590,7 +1601,7 @@ mod keymap {
                 keys.pending_synth = SynthText::default();
                 return;
             }
-            let text = keys.translate(evdev);
+            let text = keys.translate(evdev, repeat);
             keys.pending_synth = text;
             text
         };
@@ -1756,10 +1767,13 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
                 match action {
                     1 | 2 => {
                         s.input.borrow_mut().press_key_event(code);
-                        synthesize_key_text(s, code);
+                        synthesize_key_text(s, code, action == 2);
                     }
                     0 => {
                         s.input.borrow_mut().release_key(code);
+                        if let Some(keys) = s.keys.borrow_mut().as_mut() {
+                            keys.release(code);
+                        }
                     }
                     _ => {}
                 }
@@ -4571,6 +4585,31 @@ xkb_compat "complete" {
             send_modifiers(&s, keyboard, 0, 0, 0, 0);
             key(&s, keyboard, Key::LEFT_SHIFT.0, 0);
             assert_eq!(queued(&s), [key_ev(Key::LEFT_SHIFT, false)]);
+        }
+
+        #[test]
+        fn repeated_dead_key_differs_from_second_press() {
+            let s = State::default();
+            let keyboard = focused_keyboard(&s);
+            send_keymap(&s, keyboard, TEST_KEYMAP);
+            // First press arms the accent. An autorepeat of the
+            // held key must not flush it.
+            key(&s, keyboard, Key::LEFT_BRACE.0, 1);
+            assert_eq!(queued(&s), [key_ev(Key::LEFT_BRACE, true)]);
+            key(&s, keyboard, Key::LEFT_BRACE.0, 2);
+            assert_eq!(queued(&s), [key_ev(Key::LEFT_BRACE, true)]);
+            key(&s, keyboard, Key::LEFT_BRACE.0, 0);
+            assert_eq!(queued(&s), [key_ev(Key::LEFT_BRACE, false)]);
+            // A fresh press after release resolves the pending
+            // accent to its spacing form, then arms the new one.
+            key(&s, keyboard, Key::LEFT_BRACE.0, 1);
+            assert_eq!(
+                queued(&s),
+                [key_ev(Key::LEFT_BRACE, true), InputEvent::Text('´')]
+            );
+            key(&s, keyboard, Key::LEFT_BRACE.0, 0);
+            assert_eq!(queued(&s), [key_ev(Key::LEFT_BRACE, false)]);
+            tap_expect(&s, keyboard, Key::A, Some('á'));
         }
 
         #[test]
