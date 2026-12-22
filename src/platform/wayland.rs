@@ -1539,11 +1539,13 @@ impl KeymapState {
 
     fn update_mask(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) {
         // SAFETY: The state pointer comes from this type's own
-        // construction and outlives every call here.
+        // construction and outlives every call here. The protocol
+        // group is already the effective layout, so it goes in
+        // as the locked component alone. Repeating it in all
+        // three slots would sum the components and select a
+        // different layout on multi-group keymaps.
         unsafe {
-            (self.fns.state_update_mask)(
-                self.state, depressed, latched, locked, group, group, group,
-            )
+            (self.fns.state_update_mask)(self.state, depressed, latched, locked, 0, 0, group)
         };
     }
 
@@ -4523,7 +4525,7 @@ xkb_symbols "test" {
 	key <AE01> { [ 1, exclam ] };
 	key <AD01> { [ q, Q ] };
 	key <AD11> { [ dead_acute, dead_grave ] };
-	key <AC01> { [ a, A ] };
+	key <AC01> { [ a, A ], symbols[Group2] = [ b, B ], symbols[Group3] = [ c, C ] };
 	key <AC02> { [ s, S ] };
 	key <AB08> { [ comma, less, degree, paragraph ] };
 	key <LFSH> { [ Shift_L ] };
@@ -4584,12 +4586,24 @@ xkb_compat "complete" {
 
     #[cfg(feature = "input")]
     fn send_modifiers(s: &State, keyboard: Ptr, depressed: u32, latched: u32, locked: u32) {
+        send_modifiers_group(s, keyboard, depressed, latched, locked, 0);
+    }
+
+    #[cfg(feature = "input")]
+    fn send_modifiers_group(
+        s: &State,
+        keyboard: Ptr,
+        depressed: u32,
+        latched: u32,
+        locked: u32,
+        group: u32,
+    ) {
         let args = [
             uint(0),
             uint(depressed),
             uint(latched),
             uint(locked),
-            uint(0),
+            uint(group),
         ];
         // SAFETY: This mirrors wl_keyboard.modifiers.
         unsafe { send(s, keyboard, 4, &args) };
@@ -4704,6 +4718,31 @@ xkb_compat "complete" {
         key(&s, keyboard, Key::A.0, 0);
         assert_eq!(queued(&s), [key_ev(Key::A, false)]);
         send_modifiers(&s, keyboard, 0, 0, 0);
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn effective_group_selects_one_layout_only() {
+        fn key_ev(code: Key, pressed: bool) -> InputEvent {
+            InputEvent::Key { key: code, pressed }
+        }
+        let s = State::default();
+        let keyboard = focused_keyboard(&s);
+        send_keymap(&s, keyboard, TEST_KEYMAP);
+        // The protocol group is the effective layout. Group 1
+        // must land on the second layout alone, not on the sum
+        // of the depressed, latched and locked components.
+        for (group, expected) in [(1_u32, 'b'), (2, 'c'), (0, 'a')] {
+            send_modifiers_group(&s, keyboard, 0, 0, 0, group);
+            key(&s, keyboard, Key::A.0, 1);
+            assert_eq!(
+                queued(&s),
+                [key_ev(Key::A, true), InputEvent::Text(expected)],
+                "group {group}"
+            );
+            key(&s, keyboard, Key::A.0, 0);
+            assert_eq!(queued(&s), [key_ev(Key::A, false)], "group {group}");
+        }
     }
 
     #[cfg(feature = "input")]
