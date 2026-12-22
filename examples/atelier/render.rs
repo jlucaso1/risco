@@ -18,7 +18,7 @@ const CLEAR: Color = [30, 30, 30, 255];
 const GRID: Color = [52, 52, 58, 255];
 const RULER: Color = [37, 37, 42, 255];
 const RULER_TICK: Color = [110, 110, 120, 255];
-const SELECT: Color = [13, 153, 255, 255];
+pub(crate) const SELECT: Color = [13, 153, 255, 255];
 const SELECT_FILL: Color = [13, 153, 255, 45];
 const LABEL: Color = [150, 155, 168, 255];
 const HINT: Color = [120, 125, 138, 255];
@@ -32,11 +32,7 @@ pub struct FrameStats {
 }
 
 fn with_opacity(color: Color, opacity: u8) -> Color {
-    if opacity == 255 {
-        return color;
-    }
-    let alpha = (u16::from(color[3]) * u16::from(opacity) + 127) / 255;
-    [color[0], color[1], color[2], alpha.min(255) as u8]
+    [color[0], color[1], color[2], mul_opacity(color[3], opacity)]
 }
 
 /// Whether `draw_node` emits anything for this node. Mirrors its
@@ -400,26 +396,27 @@ fn rounded_rect_into(width: f32, height: f32, radius: f32, out: &mut Vec<Vec2>) 
     }
 }
 
-/// Assigns flat/textured segments in document order (see SEGMENTS).
 #[derive(Default)]
 pub(crate) struct SegmentCursor {
-    flat: usize,
-    tex_used: usize,
+    /// Current segment pair. The flat index and the textured
+    /// index advance together when a shape follows an image run,
+    /// so one counter serves both; only the clamp differs (the
+    /// trailing flat segment has no textured counterpart).
+    segment: usize,
     in_textured: bool,
 }
 
 impl SegmentCursor {
-    fn next(&mut self, is_image: bool) -> (bool, usize) {
+    fn next(&mut self, is_image: bool) -> usize {
         if is_image {
             self.in_textured = true;
-            (true, self.tex_used.min(SEGMENTS - 1))
+            self.segment.min(SEGMENTS - 1)
         } else {
             if self.in_textured {
                 self.in_textured = false;
-                self.tex_used += 1;
-                self.flat += 1;
+                self.segment += 1;
             }
-            (false, self.flat.min(SEGMENTS))
+            self.segment.min(SEGMENTS)
         }
     }
 }
@@ -549,7 +546,7 @@ impl Painter {
                 continue;
             }
             let is_image = matches!(node.kind, Kind::Image) && texture.is_some();
-            let (_, segment) = cursor.next(is_image);
+            let segment = cursor.next(is_image);
             // The trailing flat segment (index SEGMENTS) has no
             // textured counterpart; untextured shapes there never
             // touch the textured batch they are handed.
@@ -726,6 +723,10 @@ impl Painter {
         font: BitmapFont<'_>,
     ) -> DrawResult<bool> {
         let zoom = camera.zoom;
+        let xform = node.xform;
+        let box_size = xform.size;
+        let (fill, stroke) = (node.fill, node.stroke);
+        let paint = |color: Color| with_opacity(color, opacity);
         match &node.kind {
             Kind::Group => Ok(false),
             Kind::Text {
@@ -733,23 +734,23 @@ impl Painter {
                 size,
                 align,
             } => {
-                let Some(fill) = node.fill else {
+                let Some(fill) = fill else {
                     return Ok(false);
                 };
                 let scale = (*size * zoom).max(0.01);
-                let box_w = node.xform.size.x * zoom;
+                let box_w = box_size.x * zoom;
                 // Rotated text draws axis aligned around the node center
                 // into scratch first, then the vertices turn once. The
                 // plain projected corner already carries the rotation,
                 // so it only works for the unrotated fast path.
-                let top_left = if node.xform.rotation != 0. {
-                    camera.to_screen(node.xform.center(), origin)
-                        - Vec2::new(box_w * 0.5, node.xform.size.y * zoom * 0.5)
+                let rotated = xform.rotation != 0.;
+                let center = camera.to_screen(xform.center(), origin);
+                let top_left = if rotated {
+                    center - Vec2::new(box_w * 0.5, box_size.y * zoom * 0.5)
                 } else {
                     proj(camera, origin, node, Vec2::new(0., 0.))
                 };
                 let line_height = (font.height() as f32 + 1.) * scale;
-                let rotated = node.xform.rotation != 0.;
                 if rotated {
                     text_scratch.clear();
                 }
@@ -759,22 +760,13 @@ impl Painter {
                     let offset = align.offset(box_w, line_w);
                     if !line.is_empty() {
                         let target: &mut Batch = if rotated { text_scratch } else { flat };
-                        font.draw(
-                            target,
-                            line,
-                            top_left.x + offset,
-                            y,
-                            scale,
-                            with_opacity(fill, opacity),
-                        )?;
+                        font.draw(target, line, top_left.x + offset, y, scale, paint(fill))?;
                     }
                     y += line_height;
                 }
                 if rotated {
-                    // Rotate the axis-aligned glyph vertices about
-                    // the node center, then append them.
-                    let center = camera.to_screen(node.xform.center(), origin);
-                    let rotation = node.xform.rotation;
+                    // Rotate about the node center (see above).
+                    let rotation = xform.rotation;
                     for vertex in text_scratch.vertices_mut() {
                         let point = Vec2::new(vertex.position[0], vertex.position[1]);
                         let turned = center + (point - center).rotate(rotation);
@@ -792,11 +784,8 @@ impl Painter {
                 let Some(texture) = texture else {
                     return Ok(false);
                 };
-                let tint = with_opacity(node.fill.unwrap_or(WHITE), opacity);
-                let corners: [Vec2; 4] = node
-                    .xform
-                    .corners()
-                    .map(|world| camera.to_screen(world, origin));
+                let tint = paint(fill.unwrap_or(WHITE));
+                let corners = xform.corners().map(|world| camera.to_screen(world, origin));
                 let uvs = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
                 let vertices: [TexturedVertex; 4] = core::array::from_fn(|i| {
                     TexturedVertex::new([corners[i].x, corners[i].y, 0.], tint, uvs[i])
@@ -805,25 +794,12 @@ impl Painter {
                 Ok(true)
             }
             Kind::Line => {
-                let color = node
-                    .stroke
-                    .map(|stroke| stroke.color)
-                    .or(node.fill)
-                    .unwrap_or(WHITE);
-                let width = node
-                    .stroke
-                    .map(|stroke| stroke.width)
-                    .unwrap_or(2.)
-                    .max(0.5)
-                    * zoom;
-                let a = proj(camera, origin, node, Vec2::new(0., node.xform.size.y * 0.5));
-                let b = proj(
-                    camera,
-                    origin,
-                    node,
-                    Vec2::new(node.xform.size.x, node.xform.size.y * 0.5),
-                );
-                stroke_segment(flat, a, b, width, with_opacity(color, opacity))?;
+                let color = stroke.map(|stroke| stroke.color).or(fill).unwrap_or(WHITE);
+                let width = stroke.map_or(2., |stroke| stroke.width).max(0.5) * zoom;
+                let mid_y = box_size.y * 0.5;
+                let a = proj(camera, origin, node, Vec2::new(0., mid_y));
+                let b = proj(camera, origin, node, Vec2::new(box_size.x, mid_y));
+                stroke_segment(flat, a, b, width, paint(color))?;
                 // Outward semicircles only: a full disc overlaps
                 // the shaft and double-paints translucent lines.
                 for (cap, other) in [(a, b), (b, a)] {
@@ -839,10 +815,8 @@ impl Painter {
                         let angle = step as f32 / 6. * std::f32::consts::PI;
                         let dir = normal * angle.cos() + outward * angle.sin();
                         let point = cap + dir * (width * 0.5);
-                        flat.canvas().triangle(
-                            [cap.into(), prev.into(), point.into()],
-                            with_opacity(color, opacity),
-                        )?;
+                        flat.canvas()
+                            .triangle([cap.into(), prev.into(), point.into()], paint(color))?;
                         prev = point;
                     }
                 }
@@ -860,14 +834,18 @@ impl Painter {
                 if *closed {
                     points.push(proj(camera, origin, node, anchors[0].pos));
                 }
-                if *closed && let Some(fill) = node.fill {
+                let ring = if *closed {
+                    &points[..points.len().saturating_sub(1)]
+                } else {
+                    &points[..]
+                };
+                if *closed && let Some(fill) = fill {
                     // Ear clipping: a centroid fan spills outside
                     // concave paths. The clip itself is quadratic,
                     // so its triangles are cached per path geometry
                     // and re-emitted under the current camera until
                     // an anchor moves.
-                    let ring = &points[..points.len().saturating_sub(1)];
-                    let color = with_opacity(fill, opacity);
+                    let color = paint(fill);
                     let fingerprint = anchors_fingerprint(anchors);
                     let hit = tess_cache.get(&node.id).filter(|(seen, ring_len, _)| {
                         *seen == fingerprint && *ring_len == ring.len()
@@ -889,48 +867,40 @@ impl Painter {
                         emit_triangles(flat, ring, &triangles, color)?;
                     }
                 }
-                if let Some(stroke) = node.stroke {
-                    // Closed paths pass the unique ring with the
-                    // closed flag so the seam vertex gets a miter
-                    // join like every other corner.
-                    let (ring, closed) = if *closed {
-                        (&points[..points.len().saturating_sub(1)], true)
-                    } else {
-                        (&points[..], false)
-                    };
+                if let Some(stroke) = stroke {
+                    // The unique ring plus the closed flag gives
+                    // the seam vertex a miter join like every
+                    // other corner.
                     stroke_outline(
                         flat,
                         ring,
                         (stroke.width * zoom).max(1.),
-                        with_opacity(stroke.color, opacity),
-                        closed,
+                        paint(stroke.color),
+                        *closed,
                     )?;
                 }
                 Ok(true)
             }
             Kind::Rect | Kind::Ellipse | Kind::Polygon { .. } | Kind::Star { .. } | Kind::Frame => {
                 scratch.clear();
-                let radius_px = node.xform.size.x.max(node.xform.size.y) * 0.5 * zoom;
+                let radius_px = box_size.x.max(box_size.y) * 0.5 * zoom;
                 let segments = ((radius_px / 5.).ceil() as usize).clamp(12, 64);
                 match &node.kind {
-                    Kind::Rect | Kind::Frame => rounded_rect_into(
-                        node.xform.size.x,
-                        node.xform.size.y,
-                        node.corner_radius,
-                        scratch,
-                    ),
+                    Kind::Rect | Kind::Frame => {
+                        rounded_rect_into(box_size.x, box_size.y, node.corner_radius, scratch)
+                    }
                     _ => node.outline_points_into(segments, scratch),
                 }
                 for point in scratch.iter_mut() {
                     *point = proj(camera, origin, node, *point);
                 }
-                if let Some(fill) = node.fill {
-                    let center = proj(camera, origin, node, node.xform.size * 0.5);
-                    let color = with_opacity(fill, opacity);
+                if let Some(fill) = fill {
+                    let center = proj(camera, origin, node, box_size * 0.5);
+                    let color = paint(fill);
                     fan(flat, center, scratch, color)?;
                 }
-                if let Some(stroke) = node.stroke {
-                    let color = with_opacity(stroke.color, opacity);
+                if let Some(stroke) = stroke {
+                    let color = paint(stroke.color);
                     stroke_outline(flat, scratch, (stroke.width * zoom).max(1.), color, true)?;
                 }
                 Ok(true)
@@ -965,6 +935,7 @@ impl Painter {
 
     fn draw_selection(&mut self, editor: &Editor) -> DrawResult {
         let camera = editor.camera;
+        let origin = editor.canvas_origin();
         // One document pass against a sorted selection copy: a linear
         // id lookup per selected node is quadratic on stress scenes.
         self.sort_selection(editor);
@@ -972,21 +943,15 @@ impl Painter {
             if self.sorted_selection.binary_search(&node.id).is_err() {
                 continue;
             }
-            let corners: [Vec2; 4] = node
-                .xform
-                .corners()
-                .map(|world| camera.to_screen(world, editor.canvas_origin()));
+            let world_corners = node.xform.corners();
+            let corners = world_corners.map(|world| camera.to_screen(world, origin));
             stroke_outline(&mut self.ui, &corners, 1.5, SELECT, true)?;
             if editor.selection.len() == 1 {
                 for (_, world) in editor.handle_points(node) {
-                    let at = camera.to_screen(world, editor.canvas_origin());
-                    self.handle_square(at)?;
+                    self.handle_square(camera.to_screen(world, origin))?;
                 }
                 let rotate = editor.rotate_handle_screen(node);
-                let top = camera.to_screen(
-                    (node.xform.corners()[0] + node.xform.corners()[1]) * 0.5,
-                    editor.canvas_origin(),
-                );
+                let top = camera.to_screen((world_corners[0] + world_corners[1]) * 0.5, origin);
                 stroke_segment(&mut self.ui, top, rotate, 1.5, SELECT)?;
                 let points: [Vec2; 8] = std::array::from_fn(|i| {
                     let angle = (i as f32 / 8.) * std::f32::consts::TAU;
@@ -1279,6 +1244,19 @@ impl Painter {
         Ok(())
     }
 
+    /// One pen anchor on screen: its square plus a handle line
+    /// and square per present handle. Both pen states (in-progress
+    /// anchors in world space, a selected path's in local space)
+    /// project to screen points first, then share this drawing.
+    fn draw_anchor(&mut self, at: Vec2, handles: [Option<Vec2>; 2]) -> DrawResult {
+        self.handle_square(at)?;
+        for handle_at in handles.into_iter().flatten() {
+            stroke_segment(&mut self.ui, at, handle_at, 1.5, SELECT)?;
+            self.handle_square(handle_at)?;
+        }
+        Ok(())
+    }
+
     fn draw_pen_overlay(&mut self, editor: &Editor) -> DrawResult {
         let origin = editor.canvas_origin();
         let camera = editor.camera;
@@ -1290,12 +1268,9 @@ impl Painter {
                     stroke_segment(&mut self.ui, prev, at, 2., SELECT)?;
                 }
                 previous = Some(at);
-                self.handle_square(at)?;
-                for handle in [anchor.out_handle, anchor.in_handle].into_iter().flatten() {
-                    let handle_at = camera.to_screen(handle, origin);
-                    stroke_segment(&mut self.ui, at, handle_at, 1.5, SELECT)?;
-                    self.handle_square(handle_at)?;
-                }
+                let handles = [anchor.out_handle, anchor.in_handle]
+                    .map(|handle| handle.map(|point| camera.to_screen(point, origin)));
+                self.draw_anchor(at, handles)?;
             }
             return Ok(());
         }
@@ -1310,12 +1285,10 @@ impl Painter {
         };
         for anchor in anchors {
             let at = camera.to_screen(node.xform.to_world(anchor.pos), origin);
-            self.handle_square(at)?;
-            for handle in [anchor.out_handle, anchor.in_handle].into_iter().flatten() {
-                let handle_at = camera.to_screen(node.xform.to_world(handle), origin);
-                stroke_segment(&mut self.ui, at, handle_at, 1.5, SELECT)?;
-                self.handle_square(handle_at)?;
-            }
+            let handles = [anchor.out_handle, anchor.in_handle].map(|handle| {
+                handle.map(|point| camera.to_screen(node.xform.to_world(point), origin))
+            });
+            self.draw_anchor(at, handles)?;
         }
         Ok(())
     }
@@ -1428,6 +1401,34 @@ mod tests {
         painter.render(editor, size, 1., None, test_font()).unwrap();
     }
 
+    /// Triangles of `color` in the flat segment covering `point`
+    /// (screen space), by barycentric containment. Single coverage
+    /// is what keeps translucent paint from doubling its alpha.
+    fn coverage(painter: &Painter, color: Color, point: Vec2) -> usize {
+        let inside = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
+            let barycentric = |p: [f32; 2], u: [f32; 2], v: [f32; 2], w: [f32; 2]| {
+                let area = (v[1] - w[1]) * (u[0] - w[0]) + (w[0] - v[0]) * (u[1] - w[1]);
+                ((v[1] - w[1]) * (p[0] - w[0]) + (w[0] - v[0]) * (p[1] - w[1])) / area
+            };
+            let p = [point.x, point.y];
+            let alpha = barycentric(p, a, b, c);
+            let beta = barycentric(p, b, a, c);
+            alpha >= -0.01 && beta >= -0.01 && 1. - alpha - beta >= -0.01
+        };
+        painter.flat[0]
+            .vertices()
+            .chunks(3)
+            .filter(|triangle| triangle.iter().all(|vertex| vertex.color == color))
+            .filter(|triangle| {
+                inside(
+                    [triangle[0].position[0], triangle[0].position[1]],
+                    [triangle[1].position[0], triangle[1].position[1]],
+                    [triangle[2].position[0], triangle[2].position[1]],
+                )
+            })
+            .count()
+    }
+
     #[cfg(feature = "soft")]
     fn render_textured(painter: &mut Painter, editor: &mut Editor) {
         let mut offscreen = risco::Offscreen::new(64, 64).unwrap();
@@ -1534,38 +1535,11 @@ mod tests {
             width: 120.,
         });
         doc.add(None, node);
-        let mut editor = Editor::new(doc);
-        let font = BitmapFont::new(&GLYPHS_FOR_TEST, Some('?')).unwrap();
-        let mut painter = Painter::new(test_image());
-        let _frame = painter
-            .render(&mut editor, [800., 600.], 1., None, font)
-            .unwrap();
+        let (mut editor, mut painter) = harness(doc);
+        render_frame(&mut painter, &mut editor, [800., 600.]);
         let stroke: Color = [255, 255, 255, 128];
         let point = editor.to_screen(Vec2::new(145., 151.));
-        let inside = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
-            let barycentric = |p: [f32; 2], u: [f32; 2], v: [f32; 2], w: [f32; 2]| {
-                let area = (v[1] - w[1]) * (u[0] - w[0]) + (w[0] - v[0]) * (u[1] - w[1]);
-                ((v[1] - w[1]) * (p[0] - w[0]) + (w[0] - v[0]) * (p[1] - w[1])) / area
-            };
-            let p = [point.x, point.y];
-            let alpha = barycentric(p, a, b, c);
-            let beta = barycentric(p, b, a, c);
-            let gamma = 1. - alpha - beta;
-            alpha >= -0.01 && beta >= -0.01 && gamma >= -0.01
-        };
-        let covered = painter.flat[0]
-            .vertices()
-            .chunks(3)
-            .filter(|triangle| triangle.iter().all(|vertex| vertex.color == stroke))
-            .filter(|triangle| {
-                inside(
-                    [triangle[0].position[0], triangle[0].position[1]],
-                    [triangle[1].position[0], triangle[1].position[1]],
-                    [triangle[2].position[0], triangle[2].position[1]],
-                )
-            })
-            .count();
-        assert_eq!(covered, 1);
+        assert_eq!(coverage(&painter, stroke, point), 1);
     }
 
     #[test]
@@ -1583,42 +1557,14 @@ mod tests {
             width: 200.,
         });
         doc.add(None, node);
-        let mut editor = Editor::new(doc);
-        let font = BitmapFont::new(&GLYPHS_FOR_TEST, Some('?')).unwrap();
-        let mut painter = Painter::new(test_image());
-        let _frame = painter
-            .render(&mut editor, [800., 600.], 1., None, font)
-            .unwrap();
+        let (mut editor, mut painter) = harness(doc);
+        render_frame(&mut painter, &mut editor, [800., 600.]);
         let stroke: Color = [255, 255, 255, 128];
-        let coverage = |world: Vec2| {
-            let point = editor.to_screen(world);
-            let inside = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
-                let barycentric = |p: [f32; 2], u: [f32; 2], v: [f32; 2], w: [f32; 2]| {
-                    let area = (v[1] - w[1]) * (u[0] - w[0]) + (w[0] - v[0]) * (u[1] - w[1]);
-                    ((v[1] - w[1]) * (p[0] - w[0]) + (w[0] - v[0]) * (p[1] - w[1])) / area
-                };
-                let alpha = barycentric([point.x, point.y], a, b, c);
-                let beta = barycentric([point.x, point.y], b, a, c);
-                let gamma = 1. - alpha - beta;
-                alpha >= -0.01 && beta >= -0.01 && gamma >= -0.01
-            };
-            painter.flat[0]
-                .vertices()
-                .chunks(3)
-                .filter(|triangle| triangle.iter().all(|vertex| vertex.color == stroke))
-                .filter(|triangle| {
-                    inside(
-                        [triangle[0].position[0], triangle[0].position[1]],
-                        [triangle[1].position[0], triangle[1].position[1]],
-                        [triangle[2].position[0], triangle[2].position[1]],
-                    )
-                })
-                .count()
-        };
         // Inside the collapsed inner region and near the outer
         // band edge alike, single coverage keeps alpha uniform.
-        assert_eq!(coverage(Vec2::new(145., 151.)), 1);
-        assert_eq!(coverage(Vec2::new(10., 151.)), 1);
+        for world in [Vec2::new(145., 151.), Vec2::new(10., 151.)] {
+            assert_eq!(coverage(&painter, stroke, editor.to_screen(world)), 1);
+        }
     }
 
     #[test]
@@ -1637,33 +1583,15 @@ mod tests {
             width: 24.,
         });
         doc.add(None, node);
-        let mut editor = Editor::new(doc);
-        let font = BitmapFont::new(&GLYPHS_FOR_TEST, Some('?')).unwrap();
-        let mut painter = Painter::new(test_image());
-        let _frame = painter
-            .render(&mut editor, [800., 600.], 1., None, font)
-            .unwrap();
+        let (mut editor, mut painter) = harness(doc);
+        render_frame(&mut painter, &mut editor, [800., 600.]);
         let stroke: Color = [255, 255, 255, 128];
         let point = editor.to_screen(Vec2::new(150., 150.));
-        let covered = painter.flat[0]
-            .vertices()
-            .chunks(3)
-            .filter(|triangle| triangle.iter().all(|vertex| vertex.color == stroke))
-            .filter(|triangle| {
-                let (a, b, c) = (
-                    triangle[0].position,
-                    triangle[1].position,
-                    triangle[2].position,
-                );
-                let area = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]);
-                let alpha =
-                    ((b[1] - c[1]) * (point.x - c[0]) + (c[0] - b[0]) * (point.y - c[1])) / area;
-                let beta =
-                    ((c[1] - a[1]) * (point.x - c[0]) + (a[0] - c[0]) * (point.y - c[1])) / area;
-                alpha >= -0.01 && beta >= -0.01 && alpha + beta <= 1.01
-            })
-            .count();
-        assert_eq!(covered, 0, "center hole must stay unpainted");
+        assert_eq!(
+            coverage(&painter, stroke, point),
+            0,
+            "center hole must stay unpainted"
+        );
     }
 
     #[test]
@@ -1686,15 +1614,8 @@ mod tests {
         );
         node.fill = Some(WHITE);
         doc.add(None, node);
-        let mut editor = Editor::new(doc);
-        let font = BitmapFont::new(&GLYPHS_FOR_TEST, Some('?')).unwrap();
-        let mut painter = Painter::new(test_image());
-        let render_once = |painter: &mut Painter, editor: &mut Editor| {
-            painter
-                .render(editor, [800., 600.], 1., None, font)
-                .unwrap();
-        };
-        render_once(&mut painter, &mut editor);
+        let (mut editor, mut painter) = harness(doc);
+        render_frame(&mut painter, &mut editor, [800., 600.]);
         let (fingerprint, _, triangles) = painter
             .tess_cache
             .get(&id)
@@ -1706,7 +1627,7 @@ mod tests {
         // emits exactly it instead of re-clipping the full path.
         painter.tess_cache.get_mut(&id).unwrap().2 = vec![[0, 1, 2]];
         editor.camera.origin.x += 25.;
-        render_once(&mut painter, &mut editor);
+        render_frame(&mut painter, &mut editor, [800., 600.]);
         let white = painter.flat[0]
             .vertices()
             .iter()
@@ -1723,7 +1644,7 @@ mod tests {
             anchors[0].pos = Vec2::new(400., 400.);
         }
         editor.doc.touch();
-        render_once(&mut painter, &mut editor);
+        render_frame(&mut painter, &mut editor, [800., 600.]);
         let recached = painter.tess_cache.get(&id).expect("cache kept");
         assert_ne!(recached.0, fingerprint);
     }
@@ -1767,29 +1688,11 @@ mod tests {
             min_y = min_y.min(vertex.position[1]);
             max_y = max_y.max(vertex.position[1]);
         }
-        let point = [stroke_min_x + 15., (min_y + max_y) * 0.5];
-        let inside = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
-            let barycentric = |p: [f32; 2], u: [f32; 2], v: [f32; 2], w: [f32; 2]| {
-                let area = (v[1] - w[1]) * (u[0] - w[0]) + (w[0] - v[0]) * (u[1] - w[1]);
-                ((v[1] - w[1]) * (p[0] - w[0]) + (w[0] - v[0]) * (p[1] - w[1])) / area
-            };
-            let alpha = barycentric(point, a, b, c);
-            let beta = barycentric(point, b, a, c);
-            let gamma = 1. - alpha - beta;
-            alpha >= -0.01 && beta >= -0.01 && gamma >= -0.01
-        };
-        let covered = painter.flat[0]
-            .vertices()
-            .chunks(3)
-            .filter(|triangle| triangle.iter().all(|vertex| vertex.color == fill))
-            .any(|triangle| {
-                inside(
-                    [triangle[0].position[0], triangle[0].position[1]],
-                    [triangle[1].position[0], triangle[1].position[1]],
-                    [triangle[2].position[0], triangle[2].position[1]],
-                )
-            });
-        assert!(covered, "fill must paint under the stroke band");
+        let point = Vec2::new(stroke_min_x + 15., (min_y + max_y) * 0.5);
+        assert!(
+            coverage(&painter, fill, point) > 0,
+            "fill must paint under the stroke band"
+        );
     }
 
     #[test]
@@ -1962,9 +1865,9 @@ mod tests {
     fn sixth_image_run_still_has_a_flat_segment_above_it() {
         let mut cursor = SegmentCursor::default();
         for run in 0..SEGMENTS {
-            assert_eq!(cursor.next(false), (false, run));
-            assert_eq!(cursor.next(true), (true, run));
+            assert_eq!(cursor.next(false), run);
+            assert_eq!(cursor.next(true), run);
         }
-        assert_eq!(cursor.next(false), (false, SEGMENTS));
+        assert_eq!(cursor.next(false), SEGMENTS);
     }
 }

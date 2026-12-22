@@ -18,6 +18,11 @@ pub const PALETTE: [Color; 6] = [
     [238, 245, 255, 255],
 ];
 
+/// Rounded product of two opacity bytes.
+pub fn mul_opacity(a: u8, b: u8) -> u8 {
+    ((u16::from(a) * u16::from(b) + 127) / 255) as u8
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vec2 {
     pub x: f32,
@@ -118,7 +123,6 @@ pub enum Align {
 }
 
 impl Align {
-    /// Horizontal offset of a line of width `line_w` in a box.
     pub fn offset(self, box_w: f32, line_w: f32) -> f32 {
         match self {
             Self::Left => 0.,
@@ -232,15 +236,7 @@ impl Xform {
     }
 
     pub fn corners(self) -> [Vec2; 4] {
-        let c = self.center();
-        let half = self.size * 0.5;
-        [
-            Vec2::new(-half.x, -half.y),
-            Vec2::new(half.x, -half.y),
-            Vec2::new(half.x, half.y),
-            Vec2::new(-half.x, half.y),
-        ]
-        .map(|offset| c + offset.rotate(self.rotation))
+        rect_corners(self.size).map(|local| self.to_world(local))
     }
 
     pub fn aabb(self) -> (Vec2, Vec2) {
@@ -466,27 +462,28 @@ impl Node {
         };
         let pad = Vec2::new(pad, pad);
         let (lo, hi) = (lo - pad, hi + pad);
-        if let Kind::Path { anchors, .. } = &self.kind {
-            let mut acc = Some((lo, hi));
-            for anchor in anchors {
-                for local in [Some(anchor.pos), anchor.in_handle, anchor.out_handle]
-                    .into_iter()
-                    .flatten()
-                {
-                    let world = self.xform.to_world(local);
-                    acc = union(acc, (world - pad, world + pad));
+        let mut acc = Some((lo, hi));
+        let mut extend = |world: Vec2, extent: Vec2| {
+            acc = union(acc, (world - extent, world + extent));
+        };
+        match &self.kind {
+            Kind::Path { anchors, .. } => {
+                for anchor in anchors {
+                    for local in [Some(anchor.pos), anchor.in_handle, anchor.out_handle]
+                        .into_iter()
+                        .flatten()
+                    {
+                        extend(self.xform.to_world(local), pad);
+                    }
                 }
             }
-            return acc.unwrap_or((lo, hi));
-        }
-        let Kind::Text { content, size, .. } = &self.kind else {
-            return (lo, hi);
-        };
-        let extent = text_extent(content, *size, self.xform.size);
-        let mut acc = Some((lo, hi));
-        for corner in rect_corners(extent) {
-            let world = self.xform.to_world(corner);
-            acc = union(acc, (world, world));
+            Kind::Text { content, size, .. } => {
+                let extent = text_extent(content, *size, self.xform.size);
+                for corner in rect_corners(extent) {
+                    extend(self.xform.to_world(corner), Vec2::default());
+                }
+            }
+            _ => {}
         }
         acc.unwrap_or((lo, hi))
     }
@@ -496,8 +493,6 @@ impl Node {
     pub fn outline_points_into(&self, segments: usize, out: &mut Vec<Vec2>) {
         out.clear();
         let (w, h) = (self.xform.size.x, self.xform.size.y);
-        // Ellipse, polygon and star share the radial fan; only the
-        // count, phase and inner radius differ.
         let mut radial = |count: usize, phase: f32, inner: Option<f32>| {
             out.extend((0..count).map(|i| {
                 let angle = (i as f32 / count as f32) * std::f32::consts::TAU + phase;
@@ -549,10 +544,6 @@ impl Node {
     }
 }
 
-/// Whether `p` lies in a painted miter join triangle at any
-/// vertex of the ring, mirroring the renderer's stroke_outline
-/// offsets (miter clamped to one full stroke width). Edge-distance
-/// tests alone miss the join tip past half the stroke width.
 /// Unit directions of the edges entering and leaving one vertex,
 /// wrapping around a closed ring. Degenerate edges yield none.
 /// The hit test and the stroke painter share this walk so their
@@ -581,6 +572,10 @@ pub fn edge_dirs(points: &[Vec2], index: usize, closed: bool) -> (Option<Vec2>, 
     (prev, next)
 }
 
+/// Whether `p` lies in a painted miter join triangle at any
+/// vertex of the ring, mirroring the renderer's stroke_outline
+/// offsets (miter clamped to one full stroke width). Edge-distance
+/// tests alone miss the join tip past half the stroke width.
 pub fn join_hit(p: Vec2, points: &[Vec2], half: f32, closed: bool) -> bool {
     if points.len() < 2 || half <= 0. {
         return false;
@@ -723,7 +718,6 @@ impl Document {
         spans
     }
 
-    /// Slice holding `index` and its descendants in draw order.
     pub fn subtree_range(&self, index: usize) -> (usize, usize) {
         let id = self.nodes[index].id;
         self.subtree_spans(&[id])
@@ -862,7 +856,7 @@ impl Document {
                 stack.pop();
             }
             let parent = stack.last().map_or(255, |(_, opacity)| *opacity);
-            let opacity = ((u16::from(parent) * u16::from(node.opacity) + 127) / 255) as u8;
+            let opacity = mul_opacity(parent, node.opacity);
             stack.push((node.id, opacity));
             out.push(opacity);
         }
@@ -962,7 +956,7 @@ impl Document {
                 Some(node.id)
             };
             let child_factor = if dissolved {
-                ((u16::from(parent_factor) * u16::from(node.opacity) + 127) / 255) as u8
+                mul_opacity(parent_factor, node.opacity)
             } else {
                 255
             };
@@ -974,8 +968,7 @@ impl Document {
                 children.push(node.id);
                 // Preserve the dissolved ancestors' opacity on the
                 // reparented child so ungrouping keeps appearance.
-                node.opacity =
-                    ((u16::from(parent_factor) * u16::from(node.opacity) + 127) / 255) as u8;
+                node.opacity = mul_opacity(parent_factor, node.opacity);
             }
             node.parent = parent_effective;
             out.push(node);
@@ -987,7 +980,6 @@ impl Document {
         children
     }
 
-    /// Union of the axis aligned bounds of the given nodes.
     pub fn union_aabb(&self, ids: &[NodeId]) -> Option<(Vec2, Vec2)> {
         let sorted = sorted_ids(ids);
         self.nodes

@@ -584,8 +584,6 @@ mod tests {
                 (editor.camera.origin.y - before.y - 30. / zoom).abs() < 0.01,
                 "wheel pans logically at scale {scale}"
             );
-            // Inspector field: click W, type a replacement
-            // (select-all on focus), Enter commits it.
             let rect = layout::compute(size)
                 .inspector_field_rect(editor::FieldId::W)
                 .expect("W field visible at 1280x800");
@@ -620,7 +618,6 @@ mod tests {
                 321.,
                 "Enter commits the field at scale {scale}"
             );
-            // Keyboard tool switch and text tool typing.
             key(&mut editor, Key::T, true);
             key(&mut editor, Key::T, false);
             assert_eq!(editor.tool, editor::Tool::Text, "key T at scale {scale}");

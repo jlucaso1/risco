@@ -1,7 +1,7 @@
 use crate::editor::{Editor, FieldId, Focus, SWATCHES};
 use crate::layout::{InspectorButton, Layout, PAD, SliderKind, TopButton, rect_contains};
 use crate::model::{Kind, Vec2};
-use crate::render::Painter;
+use crate::render::{Painter, SELECT};
 use risco::{Batch, BitmapFont, Color, DrawResult, Rect};
 use std::fmt::Write as _;
 
@@ -12,7 +12,6 @@ const BUTTON_BG: Color = [56, 56, 64, 255];
 const BUTTON_OFF: Color = [40, 40, 46, 255];
 const TEXT: Color = [232, 232, 238, 255];
 const TEXT_DIM: Color = [150, 152, 160, 255];
-const SELECT: Color = [13, 153, 255, 255];
 const ROW_SELECTED: Color = [30, 70, 130, 255];
 const ROW_HOVER: Color = [62, 62, 72, 255];
 const ERROR: Color = [225, 70, 60, 255];
@@ -127,7 +126,6 @@ fn draw_field(
     };
     border(batch, rect, edge)?;
     if focused && selection.1 > selection.0 {
-        // Highlight exactly the selected bytes, per drawn line.
         let mut line_start = 0usize;
         for (row, line) in value.split('\n').enumerate() {
             let line_end = line_start + line.len();

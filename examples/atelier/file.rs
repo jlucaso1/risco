@@ -14,6 +14,17 @@ use std::fmt::Write as _;
 
 const MAX_NODES: usize = 1_000_000;
 const MAX_ANCHORS: usize = 100_000;
+/// Geometry magnitude the parser accepts and the serializer
+/// therefore requires before it reports a save as reopenable.
+const GEO_LIMIT: f32 = 1e8;
+const STROKE_LIMIT: f32 = 1e6;
+
+fn anchor_bounded(anchor: &Anchor) -> bool {
+    [Some(anchor.pos), anchor.in_handle, anchor.out_handle]
+        .into_iter()
+        .flatten()
+        .all(|point| point.x.abs() <= GEO_LIMIT && point.y.abs() <= GEO_LIMIT)
+}
 
 #[derive(Debug)]
 pub struct ParseError {
@@ -101,15 +112,15 @@ pub fn serialize_checked(doc: &Document) -> Result<String, &'static str> {
         let x = node.xform;
         let bounded = x.origin.x.is_finite()
             && x.origin.y.is_finite()
-            && x.origin.x.abs() <= 1e8
-            && x.origin.y.abs() <= 1e8
-            && (0. ..=1e8).contains(&x.size.x)
-            && (0. ..=1e8).contains(&x.size.y)
+            && x.origin.x.abs() <= GEO_LIMIT
+            && x.origin.y.abs() <= GEO_LIMIT
+            && (0. ..=GEO_LIMIT).contains(&x.size.x)
+            && (0. ..=GEO_LIMIT).contains(&x.size.y)
             && x.rotation.is_finite()
             && node.corner_radius.is_finite()
             && node
                 .stroke
-                .is_none_or(|stroke| (0. ..=1e6).contains(&stroke.width));
+                .is_none_or(|stroke| (0. ..=STROKE_LIMIT).contains(&stroke.width));
         if !bounded {
             return Err("geometry out of saveable bounds");
         }
@@ -117,13 +128,7 @@ pub fn serialize_checked(doc: &Document) -> Result<String, &'static str> {
             if anchors.len() > MAX_ANCHORS {
                 return Err("too many anchors to save");
             }
-            let anchors_bounded = anchors.iter().all(|anchor| {
-                [Some(anchor.pos), anchor.in_handle, anchor.out_handle]
-                    .into_iter()
-                    .flatten()
-                    .all(|point| point.x.abs() <= 1e8 && point.y.abs() <= 1e8)
-            });
-            if !anchors_bounded {
+            if !anchors.iter().all(anchor_bounded) {
                 return Err("anchor out of saveable bounds");
             }
         }
@@ -223,20 +228,8 @@ pub fn serialize(doc: &Document) -> String {
     out
 }
 
-struct Lines<'a> {
-    iter: std::iter::Enumerate<std::str::Lines<'a>>,
-}
-
-impl<'a> Lines<'a> {
-    fn next(&mut self) -> Option<(usize, &'a str)> {
-        self.iter.next().map(|(at, line)| (at + 1, line))
-    }
-}
-
 pub fn parse(text: &str) -> Result<Document, ParseError> {
-    let mut lines = Lines {
-        iter: text.lines().enumerate(),
-    };
+    let mut lines = text.lines().enumerate().map(|(at, line)| (at + 1, line));
     let (line_no, header) = lines.next().ok_or(ParseError::at(1, "empty file"))?;
     if header != "atelier 1" {
         return Err(ParseError::at(line_no, "expected atelier 1 header"));
@@ -311,7 +304,11 @@ pub fn parse(text: &str) -> Result<Document, ParseError> {
     Ok(doc)
 }
 
-fn parse_node(rest: &str, line_no: usize, lines: &mut Lines<'_>) -> Result<Node, ParseError> {
+fn parse_node<'a>(
+    rest: &str,
+    line_no: usize,
+    lines: &mut impl Iterator<Item = (usize, &'a str)>,
+) -> Result<Node, ParseError> {
     let err = |message: &'static str| ParseError::at(line_no, message);
     let mut fields = rest.splitn(4, ' ');
     let id_raw: u32 = fields
@@ -406,11 +403,7 @@ fn parse_node(rest: &str, line_no: usize, lines: &mut Lines<'_>) -> Result<Node,
                     in_handle: parse_handle(parts.next())?,
                     out_handle: parse_handle(parts.next())?,
                 };
-                let bounded = [Some(anchor.pos), anchor.in_handle, anchor.out_handle]
-                    .into_iter()
-                    .flatten()
-                    .all(|point| point.x.abs() <= 1e8 && point.y.abs() <= 1e8);
-                if !bounded {
+                if !anchor_bounded(&anchor) {
                     return Err(anchor_err("anchor out of bounds"));
                 }
                 anchors.push(anchor);
@@ -458,7 +451,7 @@ fn parse_geometry(
             Some(Stroke {
                 color: parse_color(color).ok_or(err("bad stroke color"))?,
                 width: finite(width)
-                    .filter(|width| (0. ..=1e6).contains(width))
+                    .filter(|width| (0. ..=STROKE_LIMIT).contains(width))
                     .ok_or(err("bad stroke width"))?,
             })
         }
@@ -474,7 +467,11 @@ fn parse_geometry(
     // nodes through its overflow list instead of enumerating cells,
     // so accepted geometry cannot exhaust memory there. The editor
     // clamps live origins and sizes well inside this range.
-    if x.abs() > 1e8 || y.abs() > 1e8 || !(0. ..=1e8).contains(&w) || !(0. ..=1e8).contains(&h) {
+    if x.abs() > GEO_LIMIT
+        || y.abs() > GEO_LIMIT
+        || !(0. ..=GEO_LIMIT).contains(&w)
+        || !(0. ..=GEO_LIMIT).contains(&h)
+    {
         return Err(err("geometry out of bounds"));
     }
     let mut xform = Xform::new(Vec2::new(x, y), Vec2::new(w, h));
@@ -549,7 +546,7 @@ fn hex(color: Color) -> String {
     format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2])
 }
 
-fn paint_attrs(node: &Node, fill: Option<Color>, opacity: u8, out: &mut String) {
+fn fill_attr(fill: Option<Color>, out: &mut String) {
     match fill {
         Some(color) => {
             let _ = write!(out, " fill=\"{}\"", hex(color));
@@ -557,6 +554,10 @@ fn paint_attrs(node: &Node, fill: Option<Color>, opacity: u8, out: &mut String) 
         }
         None => out.push_str(" fill=\"none\""),
     }
+}
+
+fn paint_attrs(node: &Node, fill: Option<Color>, opacity: u8, out: &mut String) {
+    fill_attr(fill, out);
     if let Some(stroke) = node.stroke {
         let _ = write!(
             out,
@@ -708,14 +709,16 @@ pub fn export_svg(doc: &Document) -> String {
                 // the canvas offsets it.
                 let anchor_for = |line: &str| -> (&'static str, f32) {
                     let line_w = line.chars().count() as f32 * 6. * size;
-                    match align {
-                        Align::Left => ("start", x.origin.x),
-                        Align::Center => (
-                            "middle",
-                            x.origin.x + ((x.size.x - line_w) * 0.5).max(0.) + line_w * 0.5,
-                        ),
-                        Align::Right => ("end", x.origin.x + (x.size.x - line_w).max(0.) + line_w),
-                    }
+                    // The canvas offsets the line's left edge by
+                    // Align::offset; the SVG anchor point sits at
+                    // the matching fraction of the line itself.
+                    let (anchor, fraction) = match align {
+                        Align::Left => ("start", 0.),
+                        Align::Center => ("middle", 0.5),
+                        Align::Right => ("end", 1.),
+                    };
+                    let tx = x.origin.x + align.offset(x.size.x, line_w) + line_w * fraction;
+                    (anchor, tx)
                 };
                 let first = content.split('\n').next().unwrap_or_default();
                 let (anchor, tx) = anchor_for(first);
@@ -727,13 +730,7 @@ pub fn export_svg(doc: &Document) -> String {
                     7. * size
                 );
                 // The canvas text renderer draws fill only.
-                match node.fill {
-                    Some(color) => {
-                        let _ = write!(out, " fill=\"{}\"", hex(color));
-                        opacity_attr(&mut out, "fill-opacity", color[3]);
-                    }
-                    None => out.push_str(" fill=\"none\""),
-                }
+                fill_attr(node.fill, &mut out);
                 opacity_attr(&mut out, "opacity", *opacity);
                 out.push('>');
                 for (index, line) in content.split('\n').enumerate() {

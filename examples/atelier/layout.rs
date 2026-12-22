@@ -203,7 +203,6 @@ impl Layout {
             .is_some_and(|panel| panel.size.height >= needed)
     }
 
-    /// Inspector panel, content x and content width.
     fn panel_metrics(&self) -> Option<(Rect, f32, f32)> {
         let panel = self.inspector?;
         Some((panel, panel.origin.x + PAD, panel.size.width - PAD * 2.))
@@ -311,34 +310,34 @@ impl Layout {
         let third = (w - 12.) / 3.;
         let half = (w - 6.) * 0.5;
         let six = (w - 25.) / 6.;
+        // Arrange 3x2, align six across, text three: index steps.
+        let arrange = |index: f32| {
+            (
+                x + (third + 6.) * (index % 3.),
+                panel.origin.y + 598. + 30. * (index / 3.).floor(),
+                third,
+            )
+        };
+        let align = |index: f32| (x + (six + 5.) * index, panel.origin.y + 676., six);
+        let text = |index: f32| (x + 142. + 34. * index, panel.origin.y + 476., 30.);
         let (bx, by, bw) = match button {
             InspectorButton::FillNone => (x + 36., panel.origin.y + 248., 64.),
             InspectorButton::StrokeNone => (x + 178., panel.origin.y + 338., 64.),
-            InspectorButton::TextLeft => (x + 142., panel.origin.y + 476., 30.),
-            InspectorButton::TextCenter => (x + 176., panel.origin.y + 476., 30.),
-            InspectorButton::TextRight => (x + 210., panel.origin.y + 476., 30.),
-            InspectorButton::BringForward => (x, panel.origin.y + 598., third),
-            InspectorButton::SendBackward => (x + third + 6., panel.origin.y + 598., third),
-            InspectorButton::Duplicate => (x + (third + 6.) * 2., panel.origin.y + 598., third),
-            InspectorButton::Group => (x, panel.origin.y + 628., third),
-            InspectorButton::Ungroup => (x + third + 6., panel.origin.y + 628., third),
-            InspectorButton::Delete => (x + (third + 6.) * 2., panel.origin.y + 628., third),
-            InspectorButton::Align(AlignMode::Left) => (x, panel.origin.y + 676., six),
-            InspectorButton::Align(AlignMode::CenterX) => {
-                (x + (six + 5.), panel.origin.y + 676., six)
-            }
-            InspectorButton::Align(AlignMode::Right) => {
-                (x + (six + 5.) * 2., panel.origin.y + 676., six)
-            }
-            InspectorButton::Align(AlignMode::Top) => {
-                (x + (six + 5.) * 3., panel.origin.y + 676., six)
-            }
-            InspectorButton::Align(AlignMode::CenterY) => {
-                (x + (six + 5.) * 4., panel.origin.y + 676., six)
-            }
-            InspectorButton::Align(AlignMode::Bottom) => {
-                (x + (six + 5.) * 5., panel.origin.y + 676., six)
-            }
+            InspectorButton::TextLeft => text(0.),
+            InspectorButton::TextCenter => text(1.),
+            InspectorButton::TextRight => text(2.),
+            InspectorButton::BringForward => arrange(0.),
+            InspectorButton::SendBackward => arrange(1.),
+            InspectorButton::Duplicate => arrange(2.),
+            InspectorButton::Group => arrange(3.),
+            InspectorButton::Ungroup => arrange(4.),
+            InspectorButton::Delete => arrange(5.),
+            InspectorButton::Align(AlignMode::Left) => align(0.),
+            InspectorButton::Align(AlignMode::CenterX) => align(1.),
+            InspectorButton::Align(AlignMode::Right) => align(2.),
+            InspectorButton::Align(AlignMode::Top) => align(3.),
+            InspectorButton::Align(AlignMode::CenterY) => align(4.),
+            InspectorButton::Align(AlignMode::Bottom) => align(5.),
             InspectorButton::DistributeH => (x, panel.origin.y + 706., half),
             InspectorButton::DistributeV => (x + half + 6., panel.origin.y + 706., half),
         };
