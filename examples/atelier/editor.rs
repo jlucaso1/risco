@@ -3755,16 +3755,6 @@ mod tests {
         editor.input(key(which, false), size);
     }
 
-    fn named_id(editor: &Editor, name: &str) -> NodeId {
-        editor
-            .doc
-            .nodes
-            .iter()
-            .find(|node| node.name == name)
-            .unwrap()
-            .id
-    }
-
     #[test]
     fn inspector_x_field_commits_rejects_and_cancels() {
         let mut editor = Editor::new(demo_document());
