@@ -420,10 +420,12 @@ fn main() -> DrawResult {
         #[cfg(all(feature = "soft", feature = "soft-present"))]
         return run_soft(options);
         #[cfg(not(all(feature = "soft", feature = "soft-present")))]
-        eprintln!(
-            "--soft needs the soft and soft-present features (build with --features soft,soft-present)"
-        );
-        std::process::exit(2);
+        {
+            eprintln!(
+                "--soft needs the soft and soft-present features (build with --features soft,soft-present)"
+            );
+            std::process::exit(2);
+        }
     }
     run_vulkan(options)
 }
