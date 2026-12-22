@@ -302,8 +302,10 @@ fn run_soft(options: Options) -> DrawResult<()> {
                             }
                         };
                         if target.width() != width || target.height() != height {
+                            // Offscreen resize keeps its texture store,
+                            // so the cached handle stays valid. Dropping
+                            // it here would leak one image copy per resize.
                             target.resize(width, height)?;
-                            target_texture = None;
                         }
                         let slot = match target_texture {
                             Some(slot) => slot,

@@ -203,6 +203,7 @@ pub enum Drag {
         handle: Handle8,
         start_world: Vec2,
         start: Xform,
+        start_anchors: Option<Vec<Anchor>>,
     },
     Rotate {
         id: NodeId,
@@ -525,6 +526,29 @@ impl Editor {
     }
 
     pub fn mark_presented(&mut self, size: [f32; 2]) {
+        if let Some(presented) = &mut self.presented {
+            presented.doc_version = self.doc.version;
+            presented.origin_bits = [
+                self.camera.origin.x.to_bits(),
+                self.camera.origin.y.to_bits(),
+            ];
+            presented.zoom_bits = self.camera.zoom.to_bits();
+            presented.size_bits = [size[0].to_bits(), size[1].to_bits()];
+            presented.selection.clear();
+            presented.selection.extend_from_slice(&self.selection);
+            presented.tool = self.tool;
+            presented.drag = self.drag_summary();
+            presented.pen = self.pen_summary();
+            presented.text = self.text_summary();
+            presented.guides = self.snap_guides.len();
+            presented.focus = self.focus_index();
+            presented.edit_buffer.clear();
+            presented.edit_buffer.push_str(&self.edit_buffer);
+            presented.field_error = self.field_error;
+            presented.layer_scroll = self.layer_scroll;
+            presented.slider = self.slider.is_some();
+            return;
+        }
         self.presented = Some(Presented {
             doc_version: self.doc.version,
             origin_bits: [
@@ -613,13 +637,22 @@ impl Editor {
     pub fn hit_node(&mut self, world: Vec2) -> Option<NodeId> {
         self.grid.ensure(&self.doc);
         let tol = 6. / self.camera.zoom.max(0.01);
-        for &index in self.grid.query_point(world).iter().rev() {
+        // The grid indexes unexpanded bounds, so a tolerance band near
+        // a cell edge needs the neighboring cells too.
+        let pad = Vec2::new(tol, tol);
+        let mut candidates = std::mem::take(&mut self.scratch);
+        self.grid
+            .query_rect(world - pad, world + pad, &mut candidates);
+        let mut found = None;
+        for &index in candidates.iter().rev() {
             let node = &self.doc.nodes[index];
             if node.contains(world, tol) {
-                return Some(node.id);
+                found = Some(node.id);
+                break;
             }
         }
-        None
+        self.scratch = candidates;
+        found
     }
 
     pub fn handle_points(&self, node: &Node) -> [(Handle8, Vec2); 8] {
@@ -675,14 +708,36 @@ impl Editor {
     }
 
     fn movers(&self) -> Vec<NodeId> {
+        // One hash pass over the document. A selected node is carried
+        // when any ancestor is also selected. Output follows document
+        // order, not selection order.
+        let selected: std::collections::HashSet<NodeId> = self.selection.iter().copied().collect();
+        let index_of: std::collections::HashMap<NodeId, usize> = self
+            .doc
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| (node.id, index))
+            .collect();
         let mut movers: Vec<NodeId> = Vec::new();
-        for &id in &self.selection {
-            let carried = self
-                .selection
-                .iter()
-                .any(|&other| other != id && self.doc.descendants(other).contains(&id));
+        for node in &self.doc.nodes {
+            if !selected.contains(&node.id) {
+                continue;
+            }
+            let mut carried = false;
+            let mut parent = node.parent;
+            while let Some(parent_id) = parent {
+                if selected.contains(&parent_id) {
+                    carried = true;
+                    break;
+                }
+                parent = index_of
+                    .get(&parent_id)
+                    .and_then(|&at| self.doc.nodes.get(at))
+                    .and_then(|ancestor| ancestor.parent);
+            }
             if !carried {
-                movers.push(id);
+                movers.push(node.id);
             }
         }
         movers
@@ -736,13 +791,26 @@ impl Editor {
                     self.doc.touch();
                 }
             }
-            Drag::Resize { id, start, .. } if revert => {
-                let (id, start) = (*id, *start);
-                if let Some(node) = self.doc.get_mut(id)
-                    && node.xform != start
-                {
+            Drag::Resize {
+                id,
+                start,
+                start_anchors,
+                ..
+            } if revert => {
+                let (id, start, snapshot) = (*id, *start, start_anchors.clone());
+                if let Some(node) = self.doc.get_mut(id) {
+                    let mut changed = node.xform != start;
                     node.xform = start;
-                    self.doc.touch();
+                    if let (Some(snapshot), Kind::Path { anchors, .. }) =
+                        (&snapshot, &mut node.kind)
+                        && *anchors != *snapshot
+                    {
+                        *anchors = snapshot.clone();
+                        changed = true;
+                    }
+                    if changed {
+                        self.doc.touch();
+                    }
                 }
             }
             Drag::Rotate {
@@ -904,8 +972,16 @@ impl Editor {
                 line_rotation = delta.y.atan2(delta.x);
             }
         }
-        if square {
-            let side = size.x.max(size.y);
+        if square && tool != Tool::Line {
+            // The starting corner stays fixed. The constrained end
+            // follows the drag direction at the larger axis length.
+            let delta = cur - start;
+            let side = delta.x.abs().max(delta.y.abs());
+            let end = Vec2::new(
+                start.x + if delta.x < 0. { -side } else { side },
+                start.y + if delta.y < 0. { -side } else { side },
+            );
+            origin = Vec2::new(start.x.min(end.x), start.y.min(end.y));
             size = Vec2::new(side, side);
         }
         if size.x < 2. || size.y < 2. {
@@ -2355,7 +2431,7 @@ impl Editor {
                         start_origin,
                     } => {
                         self.camera.origin = *start_origin
-                            - (*start_screen - self.pointer) * (1. / self.camera.zoom);
+                            - (self.pointer - *start_screen) * (1. / self.camera.zoom);
                         self.camera.clamp_zoom();
                     }
                     Drag::Move { .. } => unreachable!("handled above"),
@@ -2802,6 +2878,10 @@ impl Editor {
             return;
         };
         let (id, xform) = node;
+        let start_anchors = match self.doc.get(id).map(|node| &node.kind) {
+            Some(Kind::Path { anchors, .. }) => Some(anchors.clone()),
+            _ => None,
+        };
         self.begin_drag_snapshot();
         self.drag = match hit {
             HitKind::Resize(handle) => Drag::Resize {
@@ -2809,6 +2889,7 @@ impl Editor {
                 handle,
                 start_world: world,
                 start: xform,
+                start_anchors,
             },
             HitKind::Rotate => {
                 let center = xform.center();
