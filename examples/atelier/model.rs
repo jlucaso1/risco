@@ -938,19 +938,20 @@ impl Document {
         let sorted = sorted_ids(ids);
         let mut children = Vec::new();
         let mut out: Vec<Node> = Vec::with_capacity(self.nodes.len());
-        // (id, effective parent for its children, dissolved)
-        let mut stack: Vec<(NodeId, Option<NodeId>, bool)> = Vec::new();
+        // (id, effective parent for its children, dissolved,
+        // opacity factor dissolved ancestors pass to children)
+        let mut stack: Vec<(NodeId, Option<NodeId>, bool, u8)> = Vec::new();
         let mut dissolved_any = false;
         for mut node in std::mem::take(&mut self.nodes) {
             while stack
                 .last()
-                .is_some_and(|(id, _, _)| Some(*id) != node.parent)
+                .is_some_and(|(id, _, _, _)| Some(*id) != node.parent)
             {
                 stack.pop();
             }
-            let (parent_effective, parent_dissolved) = match stack.last() {
-                Some((_, effective, dissolved)) => (*effective, *dissolved),
-                None => (None, false),
+            let (parent_effective, parent_dissolved, parent_factor) = match stack.last() {
+                Some((_, effective, dissolved, factor)) => (*effective, *dissolved, *factor),
+                None => (None, false, 255),
             };
             let dissolved =
                 sorted.binary_search(&node.id).is_ok() && matches!(node.kind, Kind::Group);
@@ -960,12 +961,21 @@ impl Document {
             } else {
                 Some(node.id)
             };
-            stack.push((node.id, child_effective, dissolved));
+            let child_factor = if dissolved {
+                ((u16::from(parent_factor) * u16::from(node.opacity) + 127) / 255) as u8
+            } else {
+                255
+            };
+            stack.push((node.id, child_effective, dissolved, child_factor));
             if dissolved {
                 continue;
             }
             if parent_dissolved {
                 children.push(node.id);
+                // Preserve the dissolved ancestors' opacity on the
+                // reparented child so ungrouping keeps appearance.
+                node.opacity =
+                    ((u16::from(parent_factor) * u16::from(node.opacity) + 127) / 255) as u8;
             }
             node.parent = parent_effective;
             out.push(node);
@@ -1460,6 +1470,9 @@ mod tests {
         child_node.opacity = 128;
         doc.add(Some(group), child_node);
         assert_eq!(doc.effective_opacity(), [128, 64]);
+        // Dissolving the group preserves the inherited factor.
+        doc.ungroup_many(&[group]);
+        assert_eq!(doc.effective_opacity(), [64]);
     }
 
     #[test]
