@@ -1154,8 +1154,10 @@ impl Editor {
         }
         self.scratch = candidates;
         if additive {
+            let mut existing = self.selection.clone();
+            existing.sort_unstable();
             for id in found {
-                if !self.selection.contains(&id) {
+                if existing.binary_search(&id).is_err() {
                     self.selection.push(id);
                 }
             }
@@ -1269,6 +1271,7 @@ impl Editor {
     }
 
     pub fn duplicate_selection(&mut self) {
+        self.end_drag_for_structural_edit();
         let roots = self.movers();
         if roots.is_empty() {
             return;

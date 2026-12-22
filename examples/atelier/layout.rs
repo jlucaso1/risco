@@ -204,10 +204,15 @@ impl Layout {
             FieldId::FontSize => (y + 476., x + 80., 54.),
             FieldId::TextContent => (y + 504., x, w),
         };
-        if field_y + FIELD_H > panel.origin.y + panel.size.height {
+        let field_h = if field == FieldId::TextContent {
+            FIELD_H * 3.
+        } else {
+            FIELD_H
+        };
+        if field_y + field_h > panel.origin.y + panel.size.height {
             return None;
         }
-        Some(Rect::new(field_x, field_y, field_w, FIELD_H))
+        Some(Rect::new(field_x, field_y, field_w, field_h))
     }
 
     pub fn inspector_slider_rect(&self, kind: SliderKind) -> Option<Rect> {

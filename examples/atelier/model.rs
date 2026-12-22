@@ -351,6 +351,23 @@ impl Node {
         // cell and viewport edges.
         let pad = self.stroke.map_or(0., |stroke| stroke.width * 0.5);
         let (lo, hi) = (lo - Vec2::new(pad, pad), hi + Vec2::new(pad, pad));
+        if let Kind::Path { anchors, .. } = &self.kind {
+            let mut lo = lo;
+            let mut hi = hi;
+            for anchor in anchors {
+                for local in [Some(anchor.pos), anchor.in_handle, anchor.out_handle]
+                    .into_iter()
+                    .flatten()
+                {
+                    let world = self.xform.to_world(local);
+                    lo.x = lo.x.min(world.x - pad);
+                    lo.y = lo.y.min(world.y - pad);
+                    hi.x = hi.x.max(world.x + pad);
+                    hi.y = hi.y.max(world.y + pad);
+                }
+            }
+            return (lo, hi);
+        }
         let Kind::Text { content, size, .. } = &self.kind else {
             return (lo, hi);
         };
@@ -830,6 +847,11 @@ impl SpatialGrid {
         // Keep cell storage: dragging touches the version on every
         // motion event, and dropping every cell vector would
         // reallocate the whole index each time.
+        if self.cells.len() > 8192 {
+            // Retained empty cells are bounded; a document that once
+            // spanned the map does not pin it forever.
+            self.cells.clear();
+        }
         for cell in self.cells.values_mut() {
             cell.clear();
         }
