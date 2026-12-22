@@ -272,11 +272,148 @@ pub struct PenState {
     pub anchors: Vec<Anchor>,
 }
 
+/// Caret and selection anchor shared by inspector fields and
+/// canvas text editing. Offsets are byte positions in the edited
+/// string. An anchor equal to the caret is an empty selection,
+/// which is how a click leaves the state ready for a drag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EditState {
+    pub caret: usize,
+    pub anchor: Option<usize>,
+}
+
+impl EditState {
+    pub fn new(caret: usize) -> Self {
+        Self {
+            caret,
+            anchor: None,
+        }
+    }
+
+    pub fn range(&self, len: usize) -> (usize, usize) {
+        let caret = self.caret.min(len);
+        match self.anchor {
+            Some(anchor) => {
+                let anchor = anchor.min(len);
+                (anchor.min(caret), anchor.max(caret))
+            }
+            None => (caret, caret),
+        }
+    }
+
+    pub fn select_all(&mut self, len: usize) {
+        self.anchor = Some(0);
+        self.caret = len;
+    }
+
+    pub fn collapse(&mut self, at: usize) {
+        self.caret = at;
+        self.anchor = None;
+    }
+
+    pub fn extend_to(&mut self, at: usize) {
+        if self.anchor.is_none() {
+            self.anchor = Some(self.caret);
+        }
+        self.caret = at;
+    }
+
+    pub fn select_range(&mut self, lo: usize, hi: usize) {
+        self.anchor = Some(lo);
+        self.caret = hi;
+    }
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+/// Start of the word at or before `at`, skipping the separator
+/// run first, as Ctrl+Left lands.
+fn prev_word_boundary(text: &str, at: usize) -> usize {
+    let mut pos = at.min(text.len());
+    while pos > 0 {
+        let prev = Editor::prev_char_boundary(text, pos);
+        if is_word_char(text[prev..pos].chars().next().unwrap_or(' ')) {
+            break;
+        }
+        pos = prev;
+    }
+    while pos > 0 {
+        let prev = Editor::prev_char_boundary(text, pos);
+        if !is_word_char(text[prev..pos].chars().next().unwrap_or(' ')) {
+            break;
+        }
+        pos = prev;
+    }
+    pos
+}
+
+/// Start of the next word after `at`, as Ctrl+Right lands: the
+/// rest of the current word and its separators are skipped.
+fn next_word_boundary(text: &str, at: usize) -> usize {
+    let at = at.min(text.len());
+    let mut pos = at;
+    while pos < text.len() {
+        let next = Editor::next_char_boundary(text, pos);
+        if !is_word_char(text[pos..next].chars().next().unwrap_or(' ')) {
+            break;
+        }
+        pos = next;
+    }
+    while pos < text.len() {
+        let next = Editor::next_char_boundary(text, pos);
+        if is_word_char(text[pos..next].chars().next().unwrap_or(' ')) {
+            break;
+        }
+        pos = next;
+    }
+    pos
+}
+
+fn word_range_at(text: &str, at: usize) -> (usize, usize) {
+    let at = at.min(text.len());
+    if at >= text.len() {
+        let lo = prev_word_boundary(text, at);
+        return (lo, at);
+    }
+    let ch = text[at..].chars().next().unwrap_or(' ');
+    if !is_word_char(ch) {
+        // On a separator, select the separator run itself so a
+        // double-click there still gives a visible selection.
+        let mut lo = at;
+        while lo > 0 {
+            let prev = Editor::prev_char_boundary(text, lo);
+            if is_word_char(text[prev..lo].chars().next().unwrap_or(' ')) {
+                break;
+            }
+            lo = prev;
+        }
+        let mut hi = at;
+        while hi < text.len() {
+            let next = Editor::next_char_boundary(text, hi);
+            if is_word_char(text[hi..next].chars().next().unwrap_or(' ')) {
+                break;
+            }
+            hi = next;
+        }
+        return (lo, hi);
+    }
+    let mut hi = at;
+    while hi < text.len() {
+        let next = Editor::next_char_boundary(text, hi);
+        if !is_word_char(text[hi..next].chars().next().unwrap_or(' ')) {
+            break;
+        }
+        hi = next;
+    }
+    (prev_word_boundary(text, at), hi)
+}
+
 #[derive(Clone, Debug)]
 pub struct TextEdit {
     pub id: NodeId,
-    pub cursor: usize,
-    pub anchor: Option<usize>,
+    pub edit: EditState,
     before: Document,
 }
 
@@ -308,7 +445,7 @@ struct Presented {
     focus: i64,
     edit_buffer: String,
     field_error: bool,
-    field_select_all: bool,
+    field_edit: EditState,
     layer_scroll: usize,
     slider: bool,
     status: String,
@@ -334,10 +471,17 @@ pub struct Editor {
     pub font: BitmapFont<'static>,
     pub focus: Focus,
     pub edit_buffer: String,
-    /// True right after a field gains focus: its whole value is
-    /// selected, so the first typed scalar replaces it instead
-    /// of appending to the old number.
-    pub field_select_all: bool,
+    /// Caret and selection for the focused field. Focusing puts
+    /// the caret at the end with nothing selected, like other
+    /// programs; Ctrl+A selects the whole value on demand.
+    pub field_edit: EditState,
+    /// Per-field undo snapshots (buffer plus caret state) so
+    /// Ctrl+Z inside a field reverts typing without touching
+    /// the document undo stack before the field commits.
+    field_undo: Vec<(String, EditState)>,
+    field_redo: Vec<(String, EditState)>,
+    field_drag: bool,
+    text_drag: bool,
     pub field_error: bool,
     pub layer_scroll: usize,
     last_layer_selection: Vec<NodeId>,
@@ -532,7 +676,11 @@ impl Editor {
             font,
             focus: Focus::Canvas,
             edit_buffer: String::with_capacity(48),
-            field_select_all: false,
+            field_edit: EditState::default(),
+            field_undo: Vec::new(),
+            field_redo: Vec::new(),
+            field_drag: false,
+            text_drag: false,
             field_error: false,
             layer_scroll: 0,
             last_layer_selection: Vec::new(),
@@ -666,8 +814,8 @@ impl Editor {
         match &self.text_edit {
             Some(edit) => (
                 i64::from(edit.id.get()),
-                edit.cursor as i64,
-                edit.anchor.map_or(-1, |anchor| anchor as i64),
+                edit.edit.caret as i64,
+                edit.edit.anchor.map_or(-1, |anchor| anchor as i64),
             ),
             None => (-1, -1, -1),
         }
@@ -694,13 +842,53 @@ impl Editor {
             || presented.focus != self.focus_index()
             || presented.edit_buffer != self.edit_buffer
             || presented.field_error != self.field_error
-            || presented.field_select_all != self.field_select_all
+            || presented.field_edit != self.field_edit
             || presented.layer_scroll != self.layer_scroll
             || presented.slider != self.slider.is_some()
             || presented.status != self.status
             || presented.dirty != self.is_dirty()
             || presented.snap != self.snap_enabled
             || presented.hover_row != self.hover_row(size)
+    }
+
+    /// Cursor shape for the current pointer position: text over
+    /// editable fields and active canvas text, a pointing hand
+    /// over chrome controls, move over the canvas in move and
+    /// hand tools, and the platform default elsewhere.
+    pub fn hover_cursor(&self, size: [f32; 2]) -> risco::CursorShape {
+        use risco::CursorShape;
+        if self.text_edit.is_some() {
+            let world = self.pointer_world();
+            let inside = self.text_edit.as_ref().is_some_and(|edit| {
+                self.doc
+                    .get(edit.id)
+                    .is_some_and(|node| node.contains(world, 0.))
+            });
+            if inside {
+                return CursorShape::Text;
+            }
+        }
+        let layout_now = layout::compute(size);
+        for field in FieldId::ORDER {
+            let rect = if field == FieldId::DocName {
+                let rect = layout_now.doc_name_rect();
+                (rect.size.width > 0.).then_some(rect)
+            } else {
+                layout_now.inspector_field_rect(field)
+            };
+            if rect.is_some_and(|rect| {
+                layout::rect_contains(rect, self.pointer) && self.field_applicable(field)
+            }) {
+                return CursorShape::Text;
+            }
+        }
+        if layout_now.in_chrome(self.pointer) {
+            return CursorShape::Pointer;
+        }
+        if layout_now.in_canvas(self.pointer) && matches!(self.tool, Tool::Move | Tool::Hand) {
+            return CursorShape::Move;
+        }
+        CursorShape::Default
     }
 
     fn hover_row(&self, size: [f32; 2]) -> i64 {
@@ -738,7 +926,7 @@ impl Editor {
             focus: 0,
             edit_buffer: String::new(),
             field_error: false,
-            field_select_all: false,
+            field_edit: EditState::default(),
             layer_scroll: 0,
             slider: false,
             status: String::new(),
@@ -763,7 +951,7 @@ impl Editor {
         presented.focus = focus;
         presented.edit_buffer.clone_from(&self.edit_buffer);
         presented.field_error = self.field_error;
-        presented.field_select_all = self.field_select_all;
+        presented.field_edit = self.field_edit;
         presented.layer_scroll = self.layer_scroll;
         presented.slider = self.slider.is_some();
         presented.snap = self.snap_enabled;
@@ -2142,8 +2330,7 @@ impl Editor {
         };
         self.text_edit = Some(TextEdit {
             id,
-            cursor: clamped,
-            anchor: None,
+            edit: EditState::new(clamped),
             before,
         });
         self.select_only(id);
@@ -2235,13 +2422,10 @@ impl Editor {
     }
 
     fn text_range(edit: &TextEdit) -> (usize, usize) {
-        match edit.anchor {
-            Some(anchor) => (anchor.min(edit.cursor), anchor.max(edit.cursor)),
-            None => (edit.cursor, edit.cursor),
-        }
+        edit.edit.range(usize::MAX)
     }
 
-    fn edit_text_mut(&mut self, f: impl FnOnce(&mut String, &mut usize)) {
+    fn edit_text_mut(&mut self, f: impl FnOnce(&mut String, &mut EditState)) {
         let Some(edit) = &mut self.text_edit else {
             return;
         };
@@ -2258,8 +2442,8 @@ impl Editor {
             })
         }
         let before = fingerprint(content);
-        let cursor = &mut edit.cursor;
-        f(content, cursor);
+        let state = &mut edit.edit;
+        f(content, state);
         if fingerprint(content) == before {
             // Deleting at a boundary changed nothing; do not resize
             // or invalidate the document.
@@ -2276,12 +2460,12 @@ impl Editor {
             return;
         };
         let inserted = replacement.len();
-        self.edit_text_mut(|content, cursor| {
+        self.edit_text_mut(|content, state| {
             content.replace_range(lo..hi, replacement);
-            *cursor = lo + inserted;
+            state.caret = lo + inserted;
         });
         if let Some(edit) = &mut self.text_edit {
-            edit.anchor = None;
+            edit.edit.anchor = None;
         }
     }
 
@@ -2293,16 +2477,16 @@ impl Editor {
             // An empty selection anchor must not survive into the
             // next deletion, where it would point past the cursor.
             if let Some(edit) = &mut self.text_edit {
-                edit.anchor = None;
+                edit.edit.anchor = None;
             }
             return false;
         }
-        self.edit_text_mut(|content, cursor| {
+        self.edit_text_mut(|content, state| {
             content.replace_range(lo..hi, "");
-            *cursor = lo;
+            state.caret = lo;
         });
         if let Some(edit) = &mut self.text_edit {
-            edit.anchor = None;
+            edit.edit.anchor = None;
         }
         true
     }
@@ -2356,8 +2540,7 @@ impl Editor {
                         _ => 0,
                     })
                     .unwrap_or(0);
-                edit.anchor = Some(0);
-                edit.cursor = len;
+                edit.edit.select_all(len);
             }
             return;
         }
@@ -2369,43 +2552,37 @@ impl Editor {
             }
             Key::BACKSPACE => {
                 if !self.delete_text_range() {
-                    self.edit_text_mut(|content, cursor| {
-                        if *cursor > 0 {
-                            let prev = Self::prev_char_boundary(content, *cursor);
-                            content.replace_range(prev..*cursor, "");
-                            *cursor = prev;
+                    self.edit_text_mut(|content, state| {
+                        if ctrl {
+                            let target = prev_word_boundary(content, state.caret);
+                            content.replace_range(target..state.caret, "");
+                            state.caret = target;
+                        } else if state.caret > 0 {
+                            let prev = Self::prev_char_boundary(content, state.caret);
+                            content.replace_range(prev..state.caret, "");
+                            state.caret = prev;
                         }
                     });
                 }
             }
             Key::DELETE => {
                 if !self.delete_text_range() {
-                    self.edit_text_mut(|content, cursor| {
-                        if *cursor < content.len() {
-                            let next = Self::next_char_boundary(content, *cursor);
-                            content.replace_range(*cursor..next, "");
+                    self.edit_text_mut(|content, state| {
+                        if ctrl {
+                            let target = next_word_boundary(content, state.caret);
+                            content.replace_range(state.caret..target, "");
+                        } else if state.caret < content.len() {
+                            let next = Self::next_char_boundary(content, state.caret);
+                            content.replace_range(state.caret..next, "");
                         }
                     });
                 }
             }
             Key::LEFT | Key::RIGHT => {
-                if shift {
-                    if let Some(edit) = &mut self.text_edit {
-                        edit.anchor.get_or_insert(edit.cursor);
-                    }
-                } else if let Some(edit) = &mut self.text_edit {
-                    let (lo, hi) = Self::text_range(edit);
-                    if lo != hi {
-                        edit.cursor = if key == Key::LEFT { lo } else { hi };
-                        edit.anchor = None;
-                        return;
-                    }
-                    edit.anchor = None;
-                }
                 // Cursor motion alone must not touch the document or
                 // resize the text box to its measured size.
-                let Some((edit_id, edit_cursor)) =
-                    self.text_edit.as_ref().map(|edit| (edit.id, edit.cursor))
+                let Some((edit_id, state)) =
+                    self.text_edit.as_ref().map(|edit| (edit.id, edit.edit))
                 else {
                     return;
                 };
@@ -2415,21 +2592,36 @@ impl Editor {
                 let Kind::Text { content, .. } = &node.kind else {
                     return;
                 };
+                let (lo, hi) = state.range(content.len());
+                if !shift && !ctrl && lo != hi {
+                    let edge = if key == Key::LEFT { lo } else { hi };
+                    if let Some(edit) = &mut self.text_edit {
+                        edit.edit.collapse(edge);
+                    }
+                    return;
+                }
                 let target = if key == Key::LEFT {
-                    Self::prev_char_boundary(content, edit_cursor)
+                    if ctrl {
+                        prev_word_boundary(content, state.caret)
+                    } else {
+                        Self::prev_char_boundary(content, state.caret)
+                    }
+                } else if ctrl {
+                    next_word_boundary(content, state.caret)
                 } else {
-                    Self::next_char_boundary(content, edit_cursor)
+                    Self::next_char_boundary(content, state.caret)
                 };
                 if let Some(edit) = &mut self.text_edit {
-                    edit.cursor = target;
+                    if shift {
+                        edit.edit.extend_to(target);
+                    } else {
+                        edit.edit.collapse(target);
+                    }
                 }
             }
             Key::UP | Key::DOWN => {
-                if shift && let Some(edit) = &mut self.text_edit {
-                    edit.anchor.get_or_insert(edit.cursor);
-                }
-                let Some((edit_id, edit_cursor)) =
-                    self.text_edit.as_ref().map(|edit| (edit.id, edit.cursor))
+                let Some((edit_id, state)) =
+                    self.text_edit.as_ref().map(|edit| (edit.id, edit.edit))
                 else {
                     return;
                 };
@@ -2439,37 +2631,43 @@ impl Editor {
                 let Kind::Text { content, .. } = &node.kind else {
                     return;
                 };
-                let (line_start, _) = line_bounds(content, edit_cursor);
-                let column = content[line_start..edit_cursor].chars().count();
+                let (line_start, _) = line_bounds(content, state.caret);
+                let column = content[line_start..state.caret].chars().count();
                 let target = if key == Key::UP {
-                    prev_line_cursor(content, edit_cursor, column)
+                    prev_line_cursor(content, state.caret, column)
                 } else {
-                    next_line_cursor(content, edit_cursor, column)
+                    next_line_cursor(content, state.caret, column)
                 };
                 if let Some(edit) = &mut self.text_edit {
-                    edit.cursor = target;
-                    if !shift {
-                        edit.anchor = None;
+                    if shift {
+                        edit.edit.extend_to(target);
+                    } else {
+                        edit.edit.collapse(target);
                     }
                 }
             }
             Key::HOME | Key::END => {
-                if shift && let Some(edit) = &mut self.text_edit {
-                    edit.anchor.get_or_insert(edit.cursor);
-                }
-                let Some((edit_id, edit_cursor)) =
-                    self.text_edit.as_ref().map(|edit| (edit.id, edit.cursor))
+                let Some((edit_id, state)) =
+                    self.text_edit.as_ref().map(|edit| (edit.id, edit.edit))
                 else {
                     return;
                 };
                 let (start, end) = match self.doc.get(edit_id).map(|node| &node.kind) {
-                    Some(Kind::Text { content, .. }) => line_bounds(content, edit_cursor),
+                    Some(Kind::Text { content, .. }) => {
+                        if ctrl {
+                            (0, content.len())
+                        } else {
+                            line_bounds(content, state.caret)
+                        }
+                    }
                     _ => return,
                 };
                 if let Some(edit) = &mut self.text_edit {
-                    edit.cursor = if key == Key::HOME { start } else { end };
-                    if !shift {
-                        edit.anchor = None;
+                    let target = if key == Key::HOME { start } else { end };
+                    if shift {
+                        edit.edit.extend_to(target);
+                    } else {
+                        edit.edit.collapse(target);
                     }
                 }
             }
@@ -2571,15 +2769,155 @@ impl Editor {
         }
         self.edit_buffer = self.current_field_text(field);
         self.focus = Focus::Field(field);
-        self.field_select_all = true;
+        self.field_edit = EditState::new(self.edit_buffer.len());
+        self.field_undo.clear();
+        self.field_redo.clear();
+        self.field_drag = false;
+        self.text_drag = false;
+        self.last_press = None;
         self.field_error = false;
+    }
+
+    /// Leave field editing without applying: buffer and caret
+    /// state reset, the document keeps its pre-edit value.
+    fn end_field_edit(&mut self) {
+        self.focus = Focus::Canvas;
+        self.field_error = false;
+        self.field_edit = EditState::default();
+        self.field_undo.clear();
+        self.field_redo.clear();
+        self.field_drag = false;
+        self.last_press = None;
+        self.edit_buffer.clear();
+    }
+
+    fn field_push_undo(&mut self) {
+        self.field_undo
+            .push((self.edit_buffer.clone(), self.field_edit));
+        if self.field_undo.len() > 100 {
+            self.field_undo.remove(0);
+        }
+        self.field_redo.clear();
+    }
+
+    fn field_replace_range(&mut self, lo: usize, hi: usize, replacement: &str) {
+        self.field_push_undo();
+        let inserted = replacement.len();
+        self.edit_buffer.replace_range(lo..hi, replacement);
+        self.field_edit.collapse(lo + inserted);
+        self.field_error = false;
+    }
+
+    fn field_delete_selection(&mut self) -> bool {
+        let (lo, hi) = self.field_edit.range(self.edit_buffer.len());
+        if lo == hi {
+            self.field_edit.anchor = None;
+            return false;
+        }
+        self.field_replace_range(lo, hi, "");
+        true
+    }
+
+    fn field_undo_once(&mut self) {
+        let Some((buffer, state)) = self.field_undo.pop() else {
+            return;
+        };
+        self.field_redo
+            .push((self.edit_buffer.clone(), self.field_edit));
+        self.edit_buffer = buffer;
+        self.field_edit = state;
+        self.field_error = false;
+    }
+
+    fn field_redo_once(&mut self) {
+        let Some((buffer, state)) = self.field_redo.pop() else {
+            return;
+        };
+        self.field_undo
+            .push((self.edit_buffer.clone(), self.field_edit));
+        self.edit_buffer = buffer;
+        self.field_edit = state;
+        self.field_error = false;
+    }
+
+    fn field_rect(&self, field: FieldId, layout_now: layout::Layout) -> Option<risco::Rect> {
+        if field == FieldId::DocName {
+            let rect = layout_now.doc_name_rect();
+            (rect.size.width > 0.).then_some(rect)
+        } else {
+            layout_now.inspector_field_rect(field)
+        }
+    }
+
+    /// Byte caret nearest the pointer inside the focused field,
+    /// mirroring the fitted glyph advance the field renderer uses.
+    fn field_caret_at(&self, field: FieldId, layout_now: layout::Layout) -> usize {
+        let Some(rect) = self.field_rect(field, layout_now) else {
+            return self.edit_buffer.len();
+        };
+        let row = ((self.pointer.y - (rect.origin.y + 8.)) / 12.)
+            .floor()
+            .max(0.) as usize;
+        let mut line_start = 0usize;
+        let mut last_start = 0usize;
+        let mut last_line = "";
+        for (index, line) in self.edit_buffer.split('\n').enumerate() {
+            if index == row {
+                return line_start + self.field_caret_in_line(line, rect.origin.x + 6.);
+            }
+            last_start = line_start;
+            last_line = line;
+            line_start += line.len() + 1;
+        }
+        last_start + self.field_caret_in_line(last_line, rect.origin.x + 6.)
+    }
+
+    fn field_caret_in_line(&self, line: &str, x0: f32) -> usize {
+        let mut x = 0f32;
+        let mut best = 0usize;
+        let mut best_dist = f32::MAX;
+        for (at, ch) in line.char_indices() {
+            let dist = (x0 + x - self.pointer.x).abs();
+            if dist < best_dist {
+                best_dist = dist;
+                best = at;
+            }
+            x += (self.glyph_width(ch) + 1) as f32;
+        }
+        if (x0 + x - self.pointer.x).abs() < best_dist {
+            best = line.len();
+        }
+        best
+    }
+
+    /// A press on a field places the caret, anchors a possible
+    /// drag selection, and a second quick press selects the word.
+    fn field_press(&mut self, field: FieldId, layout_now: layout::Layout) {
+        let at = self.field_caret_at(field, layout_now);
+        let now = std::time::Instant::now();
+        let is_double = self.last_press.is_some_and(|(previous, when)| {
+            (previous - self.pointer).len() <= 6.
+                && now.duration_since(when) <= std::time::Duration::from_millis(400)
+        });
+        self.last_press = if is_double {
+            None
+        } else {
+            Some((self.pointer, now))
+        };
+        if is_double {
+            let (lo, hi) = word_range_at(&self.edit_buffer, at);
+            self.field_edit.select_range(lo, hi);
+        } else {
+            self.field_edit.anchor = Some(at);
+            self.field_edit.caret = at;
+        }
+        self.field_drag = true;
     }
 
     fn commit_field(&mut self) -> bool {
         let Focus::Field(field) = self.focus else {
             return true;
         };
-        self.field_select_all = false;
         let text = if field == FieldId::TextContent {
             self.edit_buffer.clone()
         } else {
@@ -2599,7 +2937,7 @@ impl Editor {
             }
             FieldId::NodeName => {
                 let Some(id) = self.single().map(|node| node.id) else {
-                    self.focus = Focus::Canvas;
+                    self.end_field_edit();
                     return true;
                 };
                 let value = if text.is_empty() {
@@ -2620,7 +2958,7 @@ impl Editor {
             }
             FieldId::TextContent => {
                 let Some(id) = self.single().map(|node| node.id) else {
-                    self.focus = Focus::Canvas;
+                    self.end_field_edit();
                     return true;
                 };
                 let changed = match self.doc.get(id).map(|node| &node.kind) {
@@ -2648,16 +2986,14 @@ impl Editor {
                     return false;
                 }
                 let Some(id) = self.single().map(|node| node.id) else {
-                    self.focus = Focus::Canvas;
+                    self.end_field_edit();
                     return true;
                 };
                 if self
                     .current_numeric(field)
                     .is_some_and(|current| (current - value).abs() < 0.001)
                 {
-                    self.focus = Focus::Canvas;
-                    self.field_error = false;
-                    self.edit_buffer.clear();
+                    self.end_field_edit();
                     return true;
                 }
                 self.push_undo_before();
@@ -2703,9 +3039,7 @@ impl Editor {
                 }
             }
         }
-        self.focus = Focus::Canvas;
-        self.field_error = false;
-        self.edit_buffer.clear();
+        self.end_field_edit();
         true
     }
 
@@ -2784,7 +3118,9 @@ impl Editor {
     }
 
     fn field_key(&mut self, key: Key) {
-        if self.ctrl_held() {
+        let ctrl = self.ctrl_held();
+        let shift = self.shift_held();
+        if ctrl {
             match key {
                 Key::S | Key::O | Key::E => {
                     if self.commit_field() {
@@ -2796,6 +3132,22 @@ impl Editor {
                     }
                     return;
                 }
+                Key::A => {
+                    self.field_edit.select_all(self.edit_buffer.len());
+                    return;
+                }
+                Key::Z => {
+                    if shift {
+                        self.field_redo_once();
+                    } else {
+                        self.field_undo_once();
+                    }
+                    return;
+                }
+                Key::Y => {
+                    self.field_redo_once();
+                    return;
+                }
                 _ => {}
             }
         }
@@ -2804,33 +3156,87 @@ impl Editor {
                 self.commit_field();
             }
             Key::ESCAPE => {
-                self.focus = Focus::Canvas;
-                self.field_error = false;
-                self.field_select_all = false;
-                self.edit_buffer.clear();
+                self.end_field_edit();
             }
             Key::TAB => {
                 let Focus::Field(current) = self.focus else {
                     return;
                 };
-                let next = FieldId::ORDER[(current.index() + 1) % FieldId::ORDER.len()];
+                let len = FieldId::ORDER.len();
+                let next = if shift {
+                    FieldId::ORDER[(current.index() + len - 1) % len]
+                } else {
+                    FieldId::ORDER[(current.index() + 1) % len]
+                };
                 if self.commit_field() {
                     self.start_field(next);
                 }
             }
             Key::BACKSPACE => {
-                if self.field_select_all {
-                    self.edit_buffer.clear();
-                    self.field_select_all = false;
-                } else {
-                    self.edit_buffer.pop();
+                if !self.field_delete_selection() {
+                    let caret = self.field_edit.caret.min(self.edit_buffer.len());
+                    if ctrl {
+                        let target = prev_word_boundary(&self.edit_buffer, caret);
+                        if target != caret {
+                            self.field_replace_range(target, caret, "");
+                        }
+                    } else if caret > 0 {
+                        let prev = Self::prev_char_boundary(&self.edit_buffer, caret);
+                        self.field_replace_range(prev, caret, "");
+                    }
                 }
-                self.field_error = false;
             }
             Key::DELETE => {
-                self.edit_buffer.clear();
-                self.field_select_all = false;
-                self.field_error = false;
+                if !self.field_delete_selection() {
+                    let caret = self.field_edit.caret.min(self.edit_buffer.len());
+                    if ctrl {
+                        let target = next_word_boundary(&self.edit_buffer, caret);
+                        if target != caret {
+                            self.field_replace_range(caret, target, "");
+                        }
+                    } else if caret < self.edit_buffer.len() {
+                        let next = Self::next_char_boundary(&self.edit_buffer, caret);
+                        self.field_replace_range(caret, next, "");
+                    }
+                }
+            }
+            Key::LEFT | Key::RIGHT => {
+                let len = self.edit_buffer.len();
+                let (lo, hi) = self.field_edit.range(len);
+                if !shift && !ctrl && lo != hi {
+                    self.field_edit
+                        .collapse(if key == Key::LEFT { lo } else { hi });
+                    return;
+                }
+                let caret = self.field_edit.caret.min(len);
+                let target = if key == Key::LEFT {
+                    if ctrl {
+                        prev_word_boundary(&self.edit_buffer, caret)
+                    } else {
+                        Self::prev_char_boundary(&self.edit_buffer, caret)
+                    }
+                } else if ctrl {
+                    next_word_boundary(&self.edit_buffer, caret)
+                } else {
+                    Self::next_char_boundary(&self.edit_buffer, caret)
+                };
+                if shift {
+                    self.field_edit.extend_to(target);
+                } else {
+                    self.field_edit.collapse(target);
+                }
+            }
+            Key::HOME | Key::END => {
+                let target = if key == Key::HOME {
+                    0
+                } else {
+                    self.edit_buffer.len()
+                };
+                if shift {
+                    self.field_edit.extend_to(target);
+                } else {
+                    self.field_edit.collapse(target);
+                }
             }
             _ => {}
         }
@@ -2917,6 +3323,7 @@ impl Editor {
         }
         if layout::rect_contains(layout_now.doc_name_rect(), self.pointer) {
             self.start_field(FieldId::DocName);
+            self.field_press(FieldId::DocName, layout_now);
             return true;
         }
         for button in [
@@ -3056,6 +3463,7 @@ impl Editor {
                 .is_some_and(|rect| layout::rect_contains(rect, self.pointer))
             {
                 self.start_field(field);
+                self.field_press(field, layout_now);
                 return true;
             }
         }
@@ -3129,6 +3537,22 @@ impl Editor {
                 let shift = self.shift_held();
                 if let Some((kind, id, _)) = self.slider {
                     self.apply_slider(kind, id, layout_now);
+                    return;
+                }
+                if self.field_drag
+                    && let Focus::Field(active) = self.focus
+                {
+                    self.field_edit.caret = self.field_caret_at(active, layout_now);
+                    return;
+                }
+                if self.text_drag && self.text_edit.is_some() {
+                    let edit_id = self.text_edit.as_ref().map(|edit| edit.id);
+                    if let Some(edit_id) = edit_id {
+                        let cursor = self.text_cursor_at(edit_id, world);
+                        if let Some(edit) = &mut self.text_edit {
+                            edit.edit.caret = cursor;
+                        }
+                    }
                     return;
                 }
                 if matches!(self.drag, Drag::Move { .. }) {
@@ -3358,6 +3782,7 @@ impl Editor {
                                 .is_some_and(|rect| layout::rect_contains(rect, self.pointer))
                         };
                         if inside {
+                            self.field_press(active, layout_now);
                             return;
                         }
                         if !self.commit_field() {
@@ -3420,17 +3845,36 @@ impl Editor {
                     if inside {
                         let id = edit_id.expect("inside implies an edit");
                         let cursor = self.text_cursor_at(id, world);
+                        let now = std::time::Instant::now();
+                        let is_double = self.last_press.is_some_and(|(previous, when)| {
+                            (previous - self.pointer).len() <= 6.
+                                && now.duration_since(when) <= std::time::Duration::from_millis(400)
+                        });
+                        self.last_press = if is_double {
+                            None
+                        } else {
+                            Some((self.pointer, now))
+                        };
+                        let word = is_double.then(|| {
+                            self.doc.get(id).and_then(|node| match &node.kind {
+                                Kind::Text { content, .. } => Some(word_range_at(content, cursor)),
+                                _ => None,
+                            })
+                        });
                         let shift = self.shift_held();
                         if let Some(edit) = &mut self.text_edit {
-                            if !shift {
-                                edit.anchor = None;
-                            } else if edit.anchor.is_none() {
-                                // Extend from where the cursor was,
+                            if let Some(Some((lo, hi))) = word {
+                                edit.edit.select_range(lo, hi);
+                            } else if shift {
+                                // Extend from where the caret was,
                                 // not from the click itself.
-                                edit.anchor = Some(edit.cursor);
+                                edit.edit.extend_to(cursor);
+                            } else {
+                                edit.edit.anchor = Some(cursor);
+                                edit.edit.caret = cursor;
                             }
-                            edit.cursor = cursor;
                         }
+                        self.text_drag = true;
                         return;
                     }
                     self.commit_text_edit();
@@ -3487,8 +3931,20 @@ impl Editor {
                                         .is_some_and(|node| matches!(node.kind, Kind::Text { .. }))
                                 {
                                     let cursor = self.text_cursor_at(id, world);
+                                    let word = self.doc.get(id).and_then(|node| match &node.kind {
+                                        Kind::Text { content, .. } => {
+                                            Some(word_range_at(content, cursor))
+                                        }
+                                        _ => None,
+                                    });
                                     self.select_only(id);
                                     self.start_text_edit(id, cursor);
+                                    if let (Some(edit), Some((lo, hi))) =
+                                        (&mut self.text_edit, word)
+                                    {
+                                        edit.edit.select_range(lo, hi);
+                                    }
+                                    self.text_drag = true;
                                     return;
                                 }
                                 if self.shift_held() {
@@ -3530,6 +3986,8 @@ impl Editor {
                 pressed: false,
             } => {
                 self.slider = None;
+                self.field_drag = false;
+                self.text_drag = false;
                 match std::mem::replace(&mut self.drag, Drag::None) {
                     Drag::Create {
                         tool,
@@ -3591,9 +4049,7 @@ impl Editor {
                 self.cancel_drag(true);
                 self.slider = None;
                 if matches!(self.focus, Focus::Field(_)) {
-                    self.focus = Focus::Canvas;
-                    self.field_error = false;
-                    self.edit_buffer.clear();
+                    self.end_field_edit();
                 }
                 if self.text_edit.is_some() {
                     self.commit_text_edit();
@@ -3624,14 +4080,12 @@ impl Editor {
                 if matches!(self.focus, Focus::Field(_)) {
                     // Tab also arrives as a committed scalar on
                     // Windows; the key handler owns navigation, so
-                    // the scalar must not replace the next field.
+                    // the scalar must not land in the next field.
                     if ch != '\n' && ch != '\r' && ch != '\t' {
-                        if self.field_select_all {
-                            self.edit_buffer.clear();
-                            self.field_select_all = false;
-                        }
-                        self.edit_buffer.push(ch);
-                        self.field_error = false;
+                        let (lo, hi) = self.field_edit.range(self.edit_buffer.len());
+                        let mut text = [0u8; 4];
+                        let text = ch.encode_utf8(&mut text);
+                        self.field_replace_range(lo, hi, text);
                     }
                 } else if self.text_edit.is_some() && ch != '\n' && ch != '\r' {
                     // Enter arrives as both a key event and a committed
@@ -4735,6 +5189,216 @@ mod tests {
         assert_eq!(editor.doc.get(hero_id).unwrap().xform.origin.x, 64.);
     }
 
+    fn ctrl_tap(editor: &mut Editor, size: [f32; 2], which: Key) {
+        editor.input(key(Key::LEFT_CONTROL, true), size);
+        tap_key(editor, size, which);
+        editor.input(key(Key::LEFT_CONTROL, false), size);
+    }
+
+    fn shift_tap(editor: &mut Editor, size: [f32; 2], which: Key) {
+        editor.input(key(Key::LEFT_SHIFT, true), size);
+        tap_key(editor, size, which);
+        editor.input(key(Key::LEFT_SHIFT, false), size);
+    }
+
+    #[test]
+    fn field_typing_inserts_at_the_caret_instead_of_replacing() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE2);
+        let hero_id = named_id(&editor, "Hero");
+        editor.selection = vec![hero_id];
+        let layout_now = crate::layout::compute(SIZE2);
+        let field = layout_now.inspector_field_rect(FieldId::X).unwrap();
+        tap_rect(&mut editor, SIZE2, field);
+        assert_eq!(editor.edit_buffer, "64");
+        // Focus alone selects nothing: typing appends at the end
+        // like any other program instead of clearing the value.
+        editor.input(InputEvent::Text('9'), SIZE2);
+        assert_eq!(editor.edit_buffer, "649");
+        // Left moves the caret, typing inserts there.
+        tap_key(&mut editor, SIZE2, Key::LEFT);
+        editor.input(InputEvent::Text('0'), SIZE2);
+        assert_eq!(editor.edit_buffer, "6409");
+        // Home and End jump to the bounds; Delete erases forward
+        // one scalar, never the whole buffer.
+        tap_key(&mut editor, SIZE2, Key::HOME);
+        tap_key(&mut editor, SIZE2, Key::DELETE);
+        assert_eq!(editor.edit_buffer, "409");
+        tap_key(&mut editor, SIZE2, Key::END);
+        tap_key(&mut editor, SIZE2, Key::BACKSPACE);
+        assert_eq!(editor.edit_buffer, "40");
+        tap_key(&mut editor, SIZE2, Key::ESCAPE);
+    }
+
+    #[test]
+    fn field_ctrl_a_selects_all_and_selection_edits_replace() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE2);
+        let hero_id = named_id(&editor, "Hero");
+        editor.selection = vec![hero_id];
+        let layout_now = crate::layout::compute(SIZE2);
+        let field = layout_now.inspector_field_rect(FieldId::X).unwrap();
+        tap_rect(&mut editor, SIZE2, field);
+        ctrl_tap(&mut editor, SIZE2, Key::A);
+        editor.input(InputEvent::Text('7'), SIZE2);
+        assert_eq!(editor.edit_buffer, "7");
+        // A selection collapsed by a bare arrow lands on its edge.
+        ctrl_tap(&mut editor, SIZE2, Key::A);
+        tap_key(&mut editor, SIZE2, Key::LEFT);
+        editor.input(InputEvent::Text('8'), SIZE2);
+        assert_eq!(editor.edit_buffer, "87");
+        // Shift+Right extends, typing replaces the extension.
+        shift_tap(&mut editor, SIZE2, Key::HOME);
+        tap_key(&mut editor, SIZE2, Key::BACKSPACE);
+        assert_eq!(editor.edit_buffer, "7");
+        tap_key(&mut editor, SIZE2, Key::ESCAPE);
+    }
+
+    #[test]
+    fn field_word_jump_and_ctrl_z_edit_the_buffer() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE2);
+        editor.doc.name = "hello world demo".to_string();
+        let layout_now = crate::layout::compute(SIZE2);
+        tap_rect(&mut editor, SIZE2, layout_now.doc_name_rect());
+        assert_eq!(editor.edit_buffer, "hello world demo");
+        tap_key(&mut editor, SIZE2, Key::HOME);
+        editor.input(key(Key::LEFT_CONTROL, true), SIZE2);
+        tap_key(&mut editor, SIZE2, Key::RIGHT);
+        editor.input(key(Key::LEFT_CONTROL, false), SIZE2);
+        editor.input(InputEvent::Text('X'), SIZE2);
+        assert_eq!(editor.edit_buffer, "hello Xworld demo");
+        // Ctrl+Z undoes the buffer edit, redo reapplies it.
+        ctrl_tap(&mut editor, SIZE2, Key::Z);
+        assert_eq!(editor.edit_buffer, "hello world demo");
+        ctrl_tap(&mut editor, SIZE2, Key::Y);
+        assert_eq!(editor.edit_buffer, "hello Xworld demo");
+        tap_key(&mut editor, SIZE2, Key::ESCAPE);
+        assert_eq!(editor.doc.name, "hello world demo");
+    }
+
+    #[test]
+    fn field_click_positions_caret_and_drag_selects() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE2);
+        let hero_id = named_id(&editor, "Hero");
+        editor.selection = vec![hero_id];
+        let layout_now = crate::layout::compute(SIZE2);
+        let rect = layout_now.inspector_field_rect(FieldId::X).unwrap();
+        let one = editor.font.measure("6", 1.).unwrap().width;
+        let between = [rect.origin.x + 7. + one, rect.origin.y + 13.];
+        editor.input(enter(between), SIZE2);
+        editor.input(button(PointerButton::LEFT, true), SIZE2);
+        editor.input(button(PointerButton::LEFT, false), SIZE2);
+        assert_eq!(editor.focus, Focus::Field(FieldId::X));
+        editor.input(InputEvent::Text('0'), SIZE2);
+        assert_eq!(editor.edit_buffer, "604");
+        tap_key(&mut editor, SIZE2, Key::ESCAPE);
+        // Press after the first digit, drag past the end, type
+        // over the dragged range.
+        editor.input(enter(between), SIZE2);
+        editor.input(button(PointerButton::LEFT, true), SIZE2);
+        editor.input(
+            motion([rect.origin.x + rect.size.width - 4., rect.origin.y + 13.]),
+            SIZE2,
+        );
+        editor.input(button(PointerButton::LEFT, false), SIZE2);
+        editor.input(InputEvent::Text('9'), SIZE2);
+        assert_eq!(editor.edit_buffer, "69");
+        tap_key(&mut editor, SIZE2, Key::ESCAPE);
+    }
+
+    #[test]
+    fn canvas_text_word_jump_and_double_click_word_selection() {
+        let mut editor = Editor::new(Document::empty("t"));
+        press(&mut editor, Key::T);
+        click(&mut editor, [200., 200.]);
+        assert!(editor.text_edit.is_some());
+        let id = editor.text_edit.as_ref().unwrap().id;
+        let content = |editor: &Editor| match &editor.doc.get(id).unwrap().kind {
+            Kind::Text { content, .. } => content.clone(),
+            _ => unreachable!(),
+        };
+        for ch in "hello world".chars() {
+            editor.input(InputEvent::Text(ch), SIZE);
+        }
+        tap_key(&mut editor, SIZE, Key::HOME);
+        editor.input(key(Key::LEFT_CONTROL, true), SIZE);
+        tap_key(&mut editor, SIZE, Key::RIGHT);
+        editor.input(key(Key::LEFT_CONTROL, false), SIZE);
+        editor.input(InputEvent::Text('X'), SIZE);
+        assert_eq!(content(&editor), "hello Xworld");
+        // Double-clicking a word selects it for replacement.
+        let origin = editor.doc.get(id).unwrap().xform.origin;
+        let at_world = screen(&editor, origin + Vec2::new(3., 3.));
+        click(&mut editor, at_world);
+        click(&mut editor, at_world);
+        editor.input(InputEvent::Text('Y'), SIZE);
+        assert_eq!(content(&editor), "Y Xworld");
+        press(&mut editor, Key::ESCAPE);
+    }
+
+    #[test]
+    fn hover_cursor_matches_the_region_under_the_pointer() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE2);
+        let hero_id = named_id(&editor, "Hero");
+        editor.selection = vec![hero_id];
+        let layout_now = crate::layout::compute(SIZE2);
+        let field = layout_now.inspector_field_rect(FieldId::X).unwrap();
+        editor.input(enter([field.origin.x + 10., field.origin.y + 10.]), SIZE2);
+        assert_eq!(editor.hover_cursor(SIZE2), risco::CursorShape::Text);
+        let undo = layout_now.top_button_rect(crate::layout::TopButton::Undo);
+        editor.input(enter([undo.origin.x + 4., undo.origin.y + 4.]), SIZE2);
+        assert_eq!(editor.hover_cursor(SIZE2), risco::CursorShape::Pointer);
+        let canvas = layout_now.canvas_origin();
+        editor.input(enter([canvas.x + 30., canvas.y + 30.]), SIZE2);
+        assert_eq!(editor.hover_cursor(SIZE2), risco::CursorShape::Move);
+    }
+
+    #[test]
+    fn typing_in_a_field_never_fires_tool_shortcuts() {
+        let mut editor = Editor::new(demo_document());
+        editor.fit_all(SIZE2);
+        let hero_id = named_id(&editor, "Hero");
+        editor.selection = vec![hero_id];
+        editor.tool = Tool::Rect;
+        let layout_now = crate::layout::compute(SIZE2);
+        let field = layout_now.inspector_field_rect(FieldId::X).unwrap();
+        tap_rect(&mut editor, SIZE2, field);
+        // T and V are tool shortcuts on the canvas. Inside the
+        // field they are inert keys; the character arrives as
+        // text instead and the tool stays put.
+        tap_key(&mut editor, SIZE2, Key::T);
+        tap_key(&mut editor, SIZE2, Key::V);
+        assert_eq!(editor.tool, Tool::Rect);
+        editor.input(InputEvent::Text('t'), SIZE2);
+        assert!(editor.edit_buffer.ends_with('t'));
+        assert_eq!(editor.tool, Tool::Rect);
+        tap_key(&mut editor, SIZE2, Key::ESCAPE);
+    }
+
+    #[test]
+    fn ctrl_z_is_inert_while_editing_canvas_text() {
+        let mut editor = Editor::new(Document::empty("t"));
+        press(&mut editor, Key::T);
+        click(&mut editor, [200., 200.]);
+        for ch in "hi".chars() {
+            editor.input(InputEvent::Text(ch), SIZE);
+        }
+        let id = editor.text_edit.as_ref().unwrap().id;
+        ctrl_tap(&mut editor, SIZE, Key::Z);
+        // The edit session owns the text until it commits; the
+        // document undo stack is untouched mid-edit.
+        assert!(editor.text_edit.is_some());
+        let content = match &editor.doc.get(id).unwrap().kind {
+            Kind::Text { content, .. } => content.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(content, "hi");
+        press(&mut editor, Key::ESCAPE);
+    }
+
     #[test]
     fn layers_panel_selects_toggles_eye_and_scrolls() {
         let mut editor = Editor::new(demo_document());
@@ -4899,7 +5563,7 @@ mod tests {
         let size_before = editor.doc.get(title_id).unwrap().xform.size;
         editor.start_text_edit(title_id, 0);
         press(&mut editor, Key::RIGHT);
-        assert_eq!(editor.text_edit.as_ref().unwrap().cursor, 1);
+        assert_eq!(editor.text_edit.as_ref().unwrap().edit.caret, 1);
         assert_eq!(editor.doc.get(title_id).unwrap().xform.size, size_before);
         press(&mut editor, Key::LEFT);
         assert_eq!(editor.doc.get(title_id).unwrap().xform.size, size_before);

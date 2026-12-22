@@ -240,6 +240,7 @@ where
     let mut painter = Painter::new(lunarg_image()?);
     let mut events = [InputEvent::Reset; INPUT_QUEUE_CAPACITY];
     let mut presented = 0u32;
+    let mut last_cursor = risco::CursorShape::Default;
     while let Event::Redraw { size, .. } = window.wait()? {
         // The platform reports buffer pixels and delivers pointer
         // input in buffer pixels. The editor works in logical
@@ -253,6 +254,11 @@ where
         let drained = window.drain_input(&mut events);
         for &event in drained {
             editor.input(logical_event(event, scale), size);
+        }
+        let shape = editor.hover_cursor(size);
+        if shape != last_cursor {
+            window.set_cursor(shape);
+            last_cursor = shape;
         }
         if editor.quit {
             break;
@@ -628,6 +634,36 @@ mod tests {
                 editor.focus,
                 editor::Focus::Field(editor::FieldId::W),
                 "field click focuses at scale {scale}"
+            );
+            // Clicking only places the caret. Selecting the whole
+            // value is explicit now: Ctrl+A, then type over it.
+            feed(
+                &mut editor,
+                InputEvent::Key {
+                    key: Key::LEFT_CONTROL,
+                    pressed: true,
+                },
+            );
+            feed(
+                &mut editor,
+                InputEvent::Key {
+                    key: Key::A,
+                    pressed: true,
+                },
+            );
+            feed(
+                &mut editor,
+                InputEvent::Key {
+                    key: Key::A,
+                    pressed: false,
+                },
+            );
+            feed(
+                &mut editor,
+                InputEvent::Key {
+                    key: Key::LEFT_CONTROL,
+                    pressed: false,
+                },
             );
             for ch in "321".chars() {
                 feed(&mut editor, InputEvent::Text(ch));

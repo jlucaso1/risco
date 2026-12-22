@@ -1277,10 +1277,7 @@ impl Painter {
         let origin = editor.canvas_origin();
         let scale = (*size * camera.zoom).max(0.01);
         let box_w = node.xform.size.x * camera.zoom;
-        let (range_lo, range_hi) = match edit.anchor {
-            Some(anchor) => (anchor.min(edit.cursor), anchor.max(edit.cursor)),
-            None => (edit.cursor, edit.cursor),
-        };
+        let (range_lo, range_hi) = edit.edit.range(content.len());
         // Overlay rectangles are built in node-local coordinates and
         // projected through the node transform, so caret and
         // selection follow rotated glyph runs instead of staying
@@ -1307,7 +1304,7 @@ impl Painter {
                 Align::Center => ((box_w - line_w) * 0.5).max(0.),
                 Align::Right => (box_w - line_w).max(0.),
             };
-            if edit.anchor.is_some() && range_hi > range_lo {
+            if range_hi > range_lo {
                 let seg_lo = range_lo.max(line_start);
                 let seg_hi = range_hi.min(line_end);
                 if seg_hi > seg_lo {
@@ -1320,9 +1317,9 @@ impl Painter {
                     )?;
                 }
             }
-            if edit.cursor >= line_start && edit.cursor <= line_end {
+            if edit.edit.caret >= line_start && edit.edit.caret <= line_end {
                 let before_w = font
-                    .measure(&content[line_start..edit.cursor], scale)?
+                    .measure(&content[line_start..edit.edit.caret], scale)?
                     .width;
                 quad(
                     &mut self.ui,

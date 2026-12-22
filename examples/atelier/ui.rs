@@ -100,7 +100,11 @@ fn border(batch: &mut Batch, rect: Rect, color: Color) -> DrawResult {
 #[derive(Clone, Copy)]
 struct FieldState {
     focused: bool,
-    selected: bool,
+    /// Byte range of the selection inside the value, when the
+    /// field is focused. Empty ranges draw no highlight.
+    selection: (usize, usize),
+    /// Byte caret inside the value, when focused.
+    caret: Option<usize>,
     error: bool,
     enabled: bool,
 }
@@ -114,7 +118,8 @@ fn draw_field(
 ) -> DrawResult {
     let FieldState {
         focused,
-        selected,
+        selection,
+        caret,
         error,
         enabled,
     } = state;
@@ -132,18 +137,32 @@ fn draw_field(
         PANEL_EDGE
     };
     border(batch, rect, edge)?;
-    if selected && !value.is_empty() {
-        // Select-all on focus: highlight the value the first
-        // typed scalar will replace.
-        batch.canvas().rect(
-            Rect::new(
-                rect.origin.x + 3.,
-                rect.origin.y + 4.,
-                (rect.size.width - 6.).max(0.),
-                (rect.size.height - 8.).max(0.),
-            ),
-            [13, 153, 255, 90],
-        )?;
+    if focused && selection.1 > selection.0 {
+        // Highlight exactly the selected bytes, per drawn line.
+        let mut line_start = 0usize;
+        for (row, line) in value.split('\n').enumerate() {
+            let line_end = line_start + line.len();
+            let seg_lo = selection.0.max(line_start);
+            let seg_hi = selection.1.min(line_end);
+            if seg_hi > seg_lo {
+                let before_w = font
+                    .measure(&value[line_start..seg_lo], 1.)
+                    .map_or(0., |measured| measured.width);
+                let seg_w = font
+                    .measure(&value[seg_lo..seg_hi], 1.)
+                    .map_or(0., |measured| measured.width);
+                batch.canvas().rect(
+                    Rect::new(
+                        rect.origin.x + 6. + before_w,
+                        rect.origin.y + 6. + row as f32 * 12.,
+                        seg_w.max(1.),
+                        10.,
+                    ),
+                    [13, 153, 255, 90],
+                )?;
+            }
+            line_start = line_end + 1;
+        }
     }
     let (shown, color) = if value.is_empty() && !focused {
         ("-", TEXT_DIM)
@@ -154,13 +173,12 @@ fn draw_field(
     };
     // Multiline values draw one fitted line per row inside the
     // taller content field instead of overflowing it.
-    let mut drawn = 0.;
     for (row, line) in shown.split('\n').enumerate() {
         let y = rect.origin.y + 8. + row as f32 * 12.;
         if y + 8. > rect.origin.y + rect.size.height {
             break;
         }
-        drawn = draw_fitted(
+        draw_fitted(
             batch,
             font,
             line,
@@ -171,10 +189,26 @@ fn draw_field(
             color,
         )?;
     }
-    if focused {
-        let cursor_x = rect.origin.x + 6. + drawn + 1.;
+    if focused && let Some(caret) = caret {
+        let caret = caret.min(value.len());
+        let mut line_start = 0usize;
+        let mut cursor_x = rect.origin.x + 7.;
+        let mut cursor_y = rect.origin.y + 5.;
+        for (row, line) in value.split('\n').enumerate() {
+            let line_end = line_start + line.len();
+            if caret <= line_end {
+                let before_w = font
+                    .measure(&value[line_start..caret], 1.)
+                    .map_or(0., |measured| measured.width);
+                cursor_x =
+                    (rect.origin.x + 6. + before_w + 1.).min(rect.origin.x + rect.size.width - 4.);
+                cursor_y = rect.origin.y + 5. + row as f32 * 12.;
+                break;
+            }
+            line_start = line_end + 1;
+        }
         batch.canvas().rect(
-            Rect::new(cursor_x, rect.origin.y + 5., 1.5, rect.size.height - 10.),
+            Rect::new(cursor_x, cursor_y, 1.5, (rect.size.height - 10.).max(1.)),
             TEXT,
         )?;
     }
@@ -284,7 +318,12 @@ impl Painter {
             &doc_value,
             FieldState {
                 focused: doc_focused,
-                selected: doc_focused && editor.field_select_all,
+                selection: if doc_focused {
+                    editor.field_edit.range(editor.edit_buffer.len())
+                } else {
+                    (0, 0)
+                },
+                caret: doc_focused.then_some(editor.field_edit.caret),
                 error: false,
                 enabled: true,
             },
@@ -579,7 +618,8 @@ impl Painter {
                 &editor.edit_buffer,
                 FieldState {
                     focused: true,
-                    selected: editor.field_select_all,
+                    selection: editor.field_edit.range(editor.edit_buffer.len()),
+                    caret: Some(editor.field_edit.caret),
                     error: editor.field_error,
                     enabled,
                 },
@@ -595,7 +635,8 @@ impl Painter {
             &value,
             FieldState {
                 focused: false,
-                selected: false,
+                selection: (0, 0),
+                caret: None,
                 error: false,
                 enabled,
             },
