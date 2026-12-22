@@ -1889,7 +1889,11 @@ impl Connection {
     }
 
     #[cfg(feature = "soft-present")]
-    pub(crate) fn cpu_commit(&self, _token: &super::CpuBufferToken) -> DrawResult {
+    pub(crate) fn cpu_commit<'a, D: super::DamageArg<'a>>(
+        &self,
+        _token: &super::CpuBufferToken,
+        _damage: D,
+    ) -> DrawResult {
         Ok(())
     }
 
@@ -1897,16 +1901,22 @@ impl Connection {
     pub(crate) fn cpu_abandon(&self) {}
 
     /// Present one validated frame through a top-down DIB
-    /// section blitted to the window. The section lives for this
-    /// call only. Rows copy converted into the DIB byte order,
-    /// and the input format selects how the copy reads them.
+    /// section blitted to the window. The section is cached
+    /// between frames at one size. Rows copy converted into
+    /// the DIB byte order, and the input format selects how
+    /// the copy reads them. With damage named and a cached
+    /// section that already holds the previous frame, only the
+    /// damaged rectangles copy and blit; a recreated section
+    /// has no previous frame, so that present covers the whole
+    /// frame whatever damage the caller named.
     #[cfg(feature = "soft-present")]
-    pub(super) fn present_frame(
+    pub(super) fn present_frame<'a, D: super::DamageArg<'a>>(
         &self,
         pixels: &[u8],
         width: u32,
         height: u32,
         format: crate::PixelFormat,
+        damage: D,
     ) -> DrawResult {
         // SAFETY: The window thread owns the HWND. The cached
         // DIB section is recreated only on a size change, holds
@@ -1928,7 +1938,8 @@ impl Connection {
             if pixel_w != width as i32 || pixel_h != height as i32 {
                 return Ok(());
             }
-            if self.dib_width.get() != width || self.dib_height.get() != height {
+            let stale_dib = self.dib_width.get() != width || self.dib_height.get() != height;
+            if stale_dib {
                 self.destroy_dib_unchecked();
                 let dc = GetDC(self.hwnd);
                 if dc.is_null() {
@@ -1983,6 +1994,61 @@ impl Connection {
             GdiFlush();
             let map =
                 core::slice::from_raw_parts_mut(self.dib_bits.get().cast::<u8>(), pixels.len());
+            if D::DAMAGED
+                && !stale_dib
+                && let Some(rects) = damage.rects()
+            {
+                // The cached section holds the previous frame,
+                // so copying and blitting only the rectangles
+                // leaves the rest of the window showing that
+                // frame, which the caller's promise says is
+                // identical there. Rectangles that clamp to
+                // nothing copy and blit nothing, so an unchanged
+                // frame never touches the window.
+                let mut any = false;
+                for rect in rects {
+                    if let Some(rect) = rect.clamped(width, height) {
+                        any = true;
+                        super::copy_present_region(map, pixels, width, rect, format, true);
+                    }
+                }
+                if !any {
+                    return Ok(());
+                }
+                let dc = GetDC(self.hwnd);
+                if dc.is_null() {
+                    // The section now holds regions the screen
+                    // does not. Forget its size so the next
+                    // present recreates it and covers the whole
+                    // frame instead of trusting the agreement.
+                    self.dib_width.set(0);
+                    return Err(Error::SurfaceCreation);
+                }
+                let mut ok = 1;
+                for rect in rects {
+                    if let Some(rect) = rect.clamped(width, height) {
+                        // SRCCOPY, same origin in section and window.
+                        ok &= BitBlt(
+                            dc,
+                            rect.x as i32,
+                            rect.y as i32,
+                            rect.width as i32,
+                            rect.height as i32,
+                            self.dib_dc.get(),
+                            rect.x as i32,
+                            rect.y as i32,
+                            0x00CC_0020,
+                        );
+                    }
+                }
+                GdiFlush();
+                ReleaseDC(self.hwnd, dc);
+                if ok == 0 {
+                    self.dib_width.set(0);
+                    return Err(Error::SurfaceCreation);
+                }
+                return Ok(());
+            }
             super::copy_present_pixels(map, pixels, format, true);
             let dc = GetDC(self.hwnd);
             if dc.is_null() {
