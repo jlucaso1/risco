@@ -7681,7 +7681,7 @@ mod tests {
         batch.rect(4., 4., 16., 16., [10, 220, 90, 128]).unwrap();
         batch.retain();
         let mut state = SoftState::new();
-        let mut draw = |state: &mut SoftState, width: u32, height: u32| {
+        let draw = |state: &mut SoftState, width: u32, height: u32| {
             let mut buffer = vec![0u8; width as usize * height as usize * 4];
             let mut surface =
                 SurfaceMut::new_with_state(state, &mut buffer, width, height, width as usize * 4)
