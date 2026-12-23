@@ -13,7 +13,9 @@ pub use mask::AlphaMask;
 #[cfg(feature = "pixel")]
 mod pixel;
 #[cfg(feature = "pixel")]
-pub use pixel::{Bgra8, Bgra8Straight, Pixel, Rgba8, Rgba8Straight, Rgba16, Rgba32F, Surface};
+pub use pixel::{
+    Bgra8, Bgra8Straight, DrawState, Pixel, Rgba8, Rgba8Straight, Rgba16, Rgba32F, Surface,
+};
 
 /// Reusable drawing state behind the CPU surfaces: the depth
 /// buffer, any retained plan streams, the strip-job scratch plans
