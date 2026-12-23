@@ -716,6 +716,12 @@ struct State {
     size_serial: Cell<u64>,
     dpi: Cell<u32>,
     dirty: Cell<bool>,
+    // Windows invalidated part of the client area. The next CPU
+    // present must blit the whole frame whatever damage the
+    // caller names, because the invalidated region may lie
+    // outside every damage rectangle.
+    #[cfg(feature = "soft-present")]
+    repaint: Cell<bool>,
     close: Cell<bool>,
     space: Cell<bool>,
     frame: Cell<FramePhase>,
@@ -1996,6 +2002,7 @@ impl Connection {
                 core::slice::from_raw_parts_mut(self.dib_bits.get().cast::<u8>(), pixels.len());
             if D::DAMAGED
                 && !stale_dib
+                && !self.state.repaint.get()
                 && let Some(rects) = damage.rects()
             {
                 // The cached section holds the previous frame,
@@ -2073,6 +2080,7 @@ impl Connection {
             if ok == 0 {
                 return Err(Error::SurfaceCreation);
             }
+            self.state.repaint.set(false);
             // No presented note here: a GDI blit has no compositor
             // backpressure behind it (BitBlt plus GdiFlush complete
             // without waiting for a refresh), so completing a frame
@@ -2339,6 +2347,8 @@ unsafe extern "system" fn window_proc(
                     EndPaint(hwnd, &paint);
                 }
                 state.dirty.set(true);
+                #[cfg(feature = "soft-present")]
+                state.repaint.set(true);
                 0
             }
             #[cfg(feature = "input")]
