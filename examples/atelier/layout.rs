@@ -353,13 +353,7 @@ pub fn compute(size: [f32; 2]) -> Layout {
     };
     let (width, height) = (clean(size[0]), clean(size[1]));
     let topbar_h = if height >= 220. { TOPBAR_H } else { 0. };
-    let toolbar_w = if width >= 620. {
-        TOOLBAR_W.min(width * 0.2)
-    } else if width >= 320. {
-        TOOLBAR_W
-    } else {
-        0.
-    };
+    let toolbar_w = if width >= 320. { TOOLBAR_W } else { 0. };
     let inspector_w = if width >= 980. { INSPECTOR_W } else { 0. };
     let layers_w = if width >= 1250. { PANEL_W } else { 0. };
     let body_h = (height - topbar_h).max(0.);
