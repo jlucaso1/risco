@@ -526,24 +526,31 @@ impl DynamicFont {
     /// shape, measure or draw call has needed the glyph.
     pub fn glyph_info(&self, ch: char) -> Option<DynGlyphInfo> {
         let (candidates, count) = self.candidates(ch, None);
-        for &(face, index) in &candidates[..count] {
-            if let Some(&slot_id) = self.cache.get(&(face, index)) {
-                let slot = self.slots[slot_id].as_ref()?;
-                return Some(DynGlyphInfo {
-                    face,
-                    glyph: slot.glyph,
-                    advance: slot.advance,
-                    bearing_x: slot.bearing_x as f32,
-                    bearing_top: slot.bearing_top as f32,
-                    bitmap_size: Size {
-                        width: slot.width as f32,
-                        height: slot.height as f32,
-                    },
-                    uv: self.slot_uv(slot),
-                });
-            }
-        }
-        None
+        candidates[..count]
+            .iter()
+            .find_map(|&(face, index)| self.cached_info(face, index))
+    }
+
+    /// Metrics of one exact face's cached glyph, with no fallback
+    /// resolution. The provider id lookup needs this: the same
+    /// character can be cached in several faces, and resolving
+    /// through the chain would answer with the first face's glyph
+    /// instead of the one the id names.
+    fn cached_info(&self, face: u32, index: u32) -> Option<DynGlyphInfo> {
+        let &slot_id = self.cache.get(&(face, index))?;
+        let slot = self.slots[slot_id].as_ref()?;
+        Some(DynGlyphInfo {
+            face,
+            glyph: slot.glyph,
+            advance: slot.advance,
+            bearing_x: slot.bearing_x as f32,
+            bearing_top: slot.bearing_top as f32,
+            bitmap_size: Size {
+                width: slot.width as f32,
+                height: slot.height as f32,
+            },
+            uv: self.slot_uv(slot),
+        })
     }
 
     fn slot_uv(&self, slot: &Slot) -> [f32; 4] {
@@ -1427,8 +1434,12 @@ impl crate::FontProvider for DynamicFont {
     fn glyph_metrics(&mut self, id: crate::GlyphId) -> Option<crate::GlyphMetrics> {
         let face = u32::try_from(id.0 >> 32).ok()?;
         let ch = char::from_u32(u32::try_from(id.0 & 0xffff_ffff).ok()?)?;
-        let info = self.glyph_info(ch)?;
-        (info.face == face).then_some(crate::GlyphMetrics {
+        let index = self.faces.get(face as usize)?.char_index(ch);
+        if index == 0 {
+            return None;
+        }
+        let info = self.cached_info(face, index)?;
+        Some(crate::GlyphMetrics {
             advance: info.advance,
             bearing_x: info.bearing_x,
             bearing_top: info.bearing_top,
