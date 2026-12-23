@@ -22,8 +22,10 @@ struct SlotSpec {
 
 /// What a slot holds. An image slot tracks the image id. A font slot
 /// tracks its owning dynamic font, and only vector-font builds can
-/// create one. A fixed font slot owns neither and never updates. The
-/// revision last uploaded sits beside the identity.
+/// create one. A provider slot holds a generic coverage page whose
+/// bytes the caller replaces whole. A fixed font slot owns neither
+/// and never updates. The revision last uploaded sits beside the
+/// identity.
 #[derive(Clone, Copy, Default)]
 enum SlotIdentity {
     Image {
@@ -33,6 +35,8 @@ enum SlotIdentity {
     Font {
         font_id: u64,
     },
+    #[cfg(feature = "font-atlas")]
+    Provider,
     #[default]
     FixedFont,
 }
@@ -641,7 +645,7 @@ impl<const N: usize> super::Gpu<'_, N> {
         )
     }
 
-    #[cfg(feature = "vector-font")]
+    #[cfg(any(feature = "vector-font", feature = "font-atlas"))]
     fn create_coverage_texture(
         &mut self,
         width: u32,
@@ -678,7 +682,7 @@ impl<const N: usize> super::Gpu<'_, N> {
             (
                 vk::FORMAT_R8G8B8A8_UNORM,
                 vk::ComponentMapping::default(),
-                std::borrow::Cow::Owned(crate::vector_font::coverage_to_rgba(pixels)?),
+                std::borrow::Cow::Owned(crate::texture::coverage_to_rgba(pixels)?),
                 4,
             )
         };
@@ -719,6 +723,8 @@ impl<const N: usize> super::Gpu<'_, N> {
                 // A fixed font slot owns no dynamic font id, so it fails
                 // the font check the zero id used to fail.
                 SlotIdentity::FixedFont => return Err(Error::InvalidFont),
+                #[cfg(feature = "font-atlas")]
+                SlotIdentity::Provider => return Err(Error::InvalidFont),
                 SlotIdentity::Font { font_id } => {
                     if font_id != font.font_id() {
                         return Err(Error::InvalidFont);
@@ -744,7 +750,7 @@ impl<const N: usize> super::Gpu<'_, N> {
             (std::borrow::Cow::Borrowed(font.atlas_pixels()), 1)
         } else {
             (
-                std::borrow::Cow::Owned(crate::vector_font::coverage_to_rgba(font.atlas_pixels())?),
+                std::borrow::Cow::Owned(crate::texture::coverage_to_rgba(font.atlas_pixels())?),
                 4,
             )
         };
@@ -761,6 +767,88 @@ impl<const N: usize> super::Gpu<'_, N> {
         )?;
         if let SlotState::Live(slot) = &mut self.textures.slots[texture.slot as usize].state {
             slot.revision = font.atlas_revision();
+        }
+        Ok(())
+    }
+
+    /// Upload a provider coverage page at one byte per texel,
+    /// sampled as white with coverage in alpha. The page is
+    /// validated before any slot is created, so a malformed atlas
+    /// installs nothing.
+    #[cfg(feature = "font-atlas")]
+    pub(crate) fn create_provider_texture(
+        &mut self,
+        atlas: crate::FontAtlas<'_>,
+    ) -> DrawResult<Texture> {
+        atlas.validate()?;
+        self.create_coverage_texture(
+            atlas.width,
+            atlas.height,
+            atlas.pixels,
+            SlotIdentity::Provider,
+            atlas.revision,
+        )
+    }
+
+    /// Replace a provider page whole. A provider atlas carries no
+    /// dirty rectangle and no identity the renderer can check, so
+    /// the caller gates on the atlas revision and every call
+    /// uploads the full page: one byte per texel on the
+    /// single-channel path, the expanded RGBA page on hardware
+    /// without sampled R8 filtering, like creation. A texture that
+    /// is not a provider texture, or whose page size differs from
+    /// the atlas, fails without touching the device, and a
+    /// malformed atlas fails before the slot is read.
+    #[cfg(feature = "font-atlas")]
+    pub(crate) fn update_provider_texture(
+        &mut self,
+        texture: Texture,
+        atlas: crate::FontAtlas<'_>,
+    ) -> DrawResult {
+        atlas.validate()?;
+        #[cfg(test)]
+        if let Some(error) = self.fail_next.take() {
+            return Err(error);
+        }
+        let image_handle = {
+            let slot = self.textures.slot(texture)?;
+            match slot.identity {
+                SlotIdentity::Image { .. } => return Err(Error::InvalidTexture),
+                SlotIdentity::FixedFont => return Err(Error::InvalidFont),
+                #[cfg(feature = "vector-font")]
+                SlotIdentity::Font { .. } => return Err(Error::InvalidFont),
+                SlotIdentity::Provider => {
+                    if slot.width != atlas.width || slot.height != atlas.height {
+                        return Err(Error::InvalidFont);
+                    }
+                    slot.image
+                }
+            }
+        };
+        let (source, bytes_per_texel) = if self
+            .textures
+            .format_supported(&self.ctx, vk::FORMAT_R8_UNORM)
+        {
+            (std::borrow::Cow::Borrowed(atlas.pixels), 1)
+        } else {
+            (
+                std::borrow::Cow::Owned(crate::texture::coverage_to_rgba(atlas.pixels)?),
+                4,
+            )
+        };
+        self.textures.upload(
+            &self.ctx,
+            image_handle,
+            UploadSpec {
+                source: &source,
+                source_width: atlas.width,
+                bytes_per_texel,
+                rect: ImageRect::new(0, 0, atlas.width, atlas.height),
+                kind: UploadKind::Update,
+            },
+        )?;
+        if let SlotState::Live(slot) = &mut self.textures.slots[texture.slot as usize].state {
+            slot.revision = atlas.revision;
         }
         Ok(())
     }

@@ -1053,6 +1053,91 @@ fn dynamic_font_texture_updates_only_new_glyphs() -> DrawResult {
     })
 }
 
+#[cfg(feature = "font-atlas")]
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn provider_atlas_uploads_single_channel_and_replaces_whole() -> DrawResult {
+    use crate::{FontAtlas, Image};
+    Connection::with_window(c"Provider atlas", [320, 240], |window| {
+        let mut gpu = Gpu::open(window)?;
+        // Left half covered, right half empty, at one byte per texel.
+        let mut page = vec![0u8; 64];
+        for row in 0..8 {
+            page[row * 8..row * 8 + 4].fill(255);
+        }
+        let atlas = FontAtlas {
+            width: 8,
+            height: 8,
+            pixels: &page,
+            revision: 1,
+        };
+        super::take_texture_upload_stats();
+        let texture = gpu.create_provider_texture(atlas)?;
+        assert_eq!(
+            super::take_texture_upload_stats(),
+            (1, 64),
+            "provider page uploads one byte per texel"
+        );
+        let pixels = render_texture(&mut gpu, window, texture)?;
+        // The quad spans x 32..160; the covered half reads white
+        // with coverage in alpha over the black clear, the empty
+        // half stays black.
+        assert_rgb(&pixels, window, 64, 80, [255, 255, 255], 20);
+        assert_rgb(&pixels, window, 128, 80, [0, 0, 0], 20);
+        // Replacing the page whole flips the covered half.
+        let mut flipped = vec![0u8; 64];
+        for row in 0..8 {
+            flipped[row * 8 + 4..row * 8 + 8].fill(255);
+        }
+        super::take_texture_upload_stats();
+        gpu.update_provider_texture(
+            texture,
+            FontAtlas {
+                pixels: &flipped,
+                revision: 2,
+                ..atlas
+            },
+        )?;
+        assert_eq!(super::take_texture_upload_stats(), (1, 64));
+        let pixels = render_texture(&mut gpu, window, texture)?;
+        assert_rgb(&pixels, window, 64, 80, [0, 0, 0], 20);
+        assert_rgb(&pixels, window, 128, 80, [255, 255, 255], 20);
+        // Malformed pages and cross-kind updates fail before the
+        // device is touched.
+        assert_eq!(
+            gpu.create_provider_texture(FontAtlas {
+                pixels: &page[..63],
+                ..atlas
+            }),
+            Err(crate::Error::InvalidFont)
+        );
+        assert_eq!(
+            gpu.update_provider_texture(
+                texture,
+                FontAtlas {
+                    width: 4,
+                    height: 4,
+                    pixels: &[255; 16],
+                    revision: 3,
+                },
+            ),
+            Err(crate::Error::InvalidFont)
+        );
+        let plain = Image::new(1, 1, &[255; 4])?;
+        assert_eq!(
+            gpu.update_texture(texture, &plain),
+            Err(crate::Error::InvalidImage)
+        );
+        let plain_texture = gpu.create_texture(&plain)?;
+        assert_eq!(
+            gpu.update_provider_texture(plain_texture, atlas),
+            Err(crate::Error::InvalidTexture)
+        );
+        gpu.destroy_texture(plain_texture)?;
+        gpu.destroy_texture(texture)
+    })
+}
+
 #[test]
 #[ignore = "requires a Wayland compositor and GPU readback"]
 fn texture_churn_keeps_stale_handles_invalid() -> DrawResult {
