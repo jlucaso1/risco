@@ -639,8 +639,8 @@ impl Batch {
     /// coordinates, and the paint is sampled at the corners as
     /// written. `Canvas::rect_paint` validates before delegating to
     /// the checked path. Subdivide with
-    /// `Canvas::rect_paint_grid` when the paint varies nonlinearly
-    /// across the rectangle.
+    /// `Canvas::rect_paint_grid` when the paint varies piecewise or
+    /// nonlinearly across the rectangle.
     #[cfg(feature = "paint")]
     pub fn rect_paint<P: Paint + ?Sized>(
         &mut self,

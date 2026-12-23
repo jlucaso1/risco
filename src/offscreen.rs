@@ -360,6 +360,32 @@ impl PixelFormat {
         self.swapped(logical)
     }
 
+    /// Stored bytes for one logical premultiplied RGBA pixel
+    /// held as floats in `[0, 1]`. Straight storage divides the
+    /// float color by the float alpha before rounding: rounding
+    /// the premultiplied color to bytes first would destroy it
+    /// at low alpha, where one premultiplied step spans most of
+    /// the straight range.
+    #[cfg(feature = "blend")]
+    #[inline]
+    pub(crate) fn store_premultiplied_float(self, premult: [f32; 4]) -> Color {
+        let alpha = premult[3].clamp(0., 1.);
+        if alpha <= 0. {
+            return [0, 0, 0, 0];
+        }
+        let logical = if self.premultiplied() {
+            premult.map(|c| (c.clamp(0., 1.) * 255. + 0.5) as u8)
+        } else {
+            [
+                ((premult[0] / alpha).clamp(0., 1.) * 255. + 0.5) as u8,
+                ((premult[1] / alpha).clamp(0., 1.) * 255. + 0.5) as u8,
+                ((premult[2] / alpha).clamp(0., 1.) * 255. + 0.5) as u8,
+                (alpha * 255. + 0.5) as u8,
+            ]
+        };
+        self.swapped(logical)
+    }
+
     /// Logical premultiplied RGBA pixel recovered from stored
     /// bytes. Straight storage premultiplies with rounding, so
     /// the recovered premultiplied value can differ from the
@@ -1854,9 +1880,7 @@ impl Target<'_> {
             logical.map(|c| f32::from(c) / 255.)
         };
         let premult = crate::composite(blend, backdrop, src.map(|c| c as f32));
-        *pixel = self
-            .format
-            .store_premultiplied(premult.map(|c| (c * 255. + 0.5) as u8));
+        *pixel = self.format.store_premultiplied_float(premult);
     }
 
     /// Rect-pair fill for one loop step over `first` and `second`.

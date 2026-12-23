@@ -67,9 +67,11 @@ pub enum BlendMode {
     Darken,
     /// `B = max(Cb, Cs)`.
     Lighten,
-    /// `B = min(1, Cb / (1 - Cs))`, and one at `Cs = 1`.
+    /// `B = min(1, Cb / (1 - Cs))`; zero at `Cb = 0`, else one
+    /// at `Cs = 1`.
     ColorDodge,
-    /// `B = 1 - min(1, (1 - Cb) / Cs)`, and zero at `Cs = 0`.
+    /// `B = 1 - min(1, (1 - Cb) / Cs)`; one at `Cb = 1`, else
+    /// zero at `Cs = 0`.
     ColorBurn,
     /// Multiply below a source of one half, screen above it.
     HardLight,
@@ -122,15 +124,23 @@ impl Blend for BlendMode {
             }
             Self::Darken => b.min(s),
             Self::Lighten => b.max(s),
+            // The backdrop endpoint wins over the source
+            // singularity, as the W3C formulas order the tests:
+            // dodge keeps a black backdrop black and burn keeps
+            // a white backdrop white.
             Self::ColorDodge => {
-                if s >= 1. {
+                if b <= 0. {
+                    0.
+                } else if s >= 1. {
                     1.
                 } else {
                     (b / (1. - s)).min(1.)
                 }
             }
             Self::ColorBurn => {
-                if s <= 0. {
+                if b >= 1. {
+                    1.
+                } else if s <= 0. {
                     0.
                 } else {
                     1. - ((1. - b) / s).min(1.)
@@ -175,7 +185,11 @@ pub fn composite<B: Blend>(blend: &B, backdrop: [f32; 4], source: [f32; 4]) -> [
     let mut out = [0.; 4];
     for channel in 0..3 {
         let (cb, cs) = (backdrop[channel], source[channel]);
-        let blended = blend.blend_channel(cb, cs).clamp(0., 1.);
+        // `clamp` passes NaN through, so replace it with the
+        // zero the trait documents before it can poison the
+        // channel; infinities still clamp to the endpoints.
+        let raw = blend.blend_channel(cb, cs);
+        let blended = if raw.is_nan() { 0. } else { raw.clamp(0., 1.) };
         out[channel] =
             (a_s * (1. - ab) * cs + a_s * ab * blended + (1. - a_s) * ab * cb).clamp(0., 1.);
     }
@@ -273,10 +287,40 @@ mod tests {
 
     #[test]
     fn dodge_and_burn_singularities() {
-        assert_eq!(BlendMode::ColorDodge.blend_channel(0., 1.), 1.);
+        // W3C tests the backdrop endpoint first: a black backdrop
+        // stays black under dodge and a white backdrop stays
+        // white under burn, whatever the source singularity.
+        assert_eq!(BlendMode::ColorDodge.blend_channel(0., 1.), 0.);
+        assert_eq!(BlendMode::ColorDodge.blend_channel(0., 0.5), 0.);
         assert_eq!(BlendMode::ColorDodge.blend_channel(0.5, 1.), 1.);
-        assert_eq!(BlendMode::ColorBurn.blend_channel(1., 0.), 0.);
+        assert_eq!(BlendMode::ColorBurn.blend_channel(1., 0.), 1.);
+        assert_eq!(BlendMode::ColorBurn.blend_channel(1., 0.5), 1.);
         assert_eq!(BlendMode::ColorBurn.blend_channel(0.5, 0.), 0.);
+    }
+
+    /// A custom blend that returns NaN for every channel.
+    struct Nan;
+
+    impl Blend for Nan {
+        fn blend_channel(&self, _backdrop: f32, _source: f32) -> f32 {
+            f32::NAN
+        }
+    }
+
+    #[test]
+    fn nan_custom_blend_composites_as_zero() {
+        // The trait documents NaN as zero before compositing, so
+        // only the source-over terms remain: half of the source
+        // over an opaque backdrop keeps half the backdrop.
+        let got = composite(&Nan, [1., 0.5, 0.25, 1.], [0.5, 0.5, 0.5, 0.5]);
+        assert_eq!(got, [0.5, 0.25, 0.125, 1.]);
+
+        let mut target = Offscreen::new(2, 2).unwrap();
+        target.clear([255, 128, 64, 255]);
+        let mut batch = Batch::default();
+        batch.rect(0., 0., 2., 2., [128, 128, 128, 128]).unwrap();
+        target.draw_batch_with_blend(&Nan, &batch);
+        assert_eq!(target.pixel(0, 0), Some([127, 64, 32, 255]));
     }
 
     /// A custom compile-time blend: average of the two channels,
@@ -360,6 +404,24 @@ mod tests {
             target.draw_batch(&batch);
             assert_eq!(target.pixel(1, 1), Some(want), "{format:?}");
         }
+        // Over an empty straight target every mode lands the
+        // source color itself, even at alpha one: unpremultiplying
+        // the float result before rounding keeps the color bytes
+        // a premultiplied byte roundtrip would destroy.
+        for mode in BlendMode::ALL {
+            let mut target = Offscreen::new_with_format(1, 1, PixelFormat::Rgba8Straight).unwrap();
+            let mut batch = Batch::default();
+            batch.rect(0., 0., 1., 1., [128, 64, 32, 1]).unwrap();
+            batch.set_blend_mode(mode);
+            target.draw_batch(&batch);
+            assert_eq!(target.pixel(0, 0), Some([128, 64, 32, 1]), "{mode:?}");
+        }
+        let mut target = Offscreen::new_with_format(1, 1, PixelFormat::Bgra8Straight).unwrap();
+        let mut batch = Batch::default();
+        batch.rect(0., 0., 1., 1., [128, 64, 32, 1]).unwrap();
+        batch.set_blend_mode(BlendMode::Multiply);
+        target.draw_batch(&batch);
+        assert_eq!(target.pixel(0, 0), Some([32, 64, 128, 1]));
         // A transparent source leaves straight bytes untouched,
         // including color bytes under zero alpha.
         let mut target = Offscreen::new_with_format(1, 1, PixelFormat::Rgba8Straight).unwrap();
