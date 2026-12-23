@@ -15,6 +15,12 @@ extern crate alloc;
 
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
 mod platform;
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    feature = "window",
+    feature = "soft-present"
+))]
+pub use platform::CpuFrame;
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "wake"))]
 pub use platform::RedrawHandle;
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "embed"))]
@@ -24,16 +30,16 @@ pub use platform::{
     Control, Decorations, Event, Frame, NativeHandle, Pacing, Renderer, Window, WindowCapabilities,
     WindowOptions, WindowState, run, run_with_options, with_window, with_window_options,
 };
-#[cfg(all(
-    any(target_os = "linux", target_os = "windows"),
-    feature = "window",
-    feature = "soft-present"
-))]
-pub use platform::{CpuFrame, Damage, DamageRect};
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "input"))]
 pub use platform::{
     CursorShape, INPUT_QUEUE_CAPACITY, InputEvent, Key, PointerAxis, PointerButton, ResizeEdge,
 };
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    feature = "window",
+    any(feature = "soft-present", feature = "vulkan-damage")
+))]
+pub use platform::{Damage, DamageRect};
 #[cfg(all(
     any(target_os = "linux", target_os = "windows"),
     feature = "window",

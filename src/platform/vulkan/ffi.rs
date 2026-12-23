@@ -438,6 +438,25 @@ info! { PresentInfo, size = 64, align = 8, s_type = 1000001001;
     p_results: *mut i32,
 }
 
+#[cfg(feature = "vulkan-damage")]
+info! { PresentRegions, size = 32, align = 8, s_type = 1000084000;
+    swapchain_count: u32,
+    p_regions: *const PresentRegion,
+}
+
+#[cfg(feature = "vulkan-damage")]
+plain! { PresentRegion, 16, 8;
+    rectangle_count: u32,
+    p_rectangles: *const RectLayer,
+}
+
+#[cfg(feature = "vulkan-damage")]
+plain! { RectLayer, 20, 4;
+    offset: Offset2D,
+    extent: Extent2D,
+    layer: u32,
+}
+
 info! { RenderPassCreateInfo, size = 64, align = 8, s_type = 38;
     flags: u32,
     attachment_count: u32,

@@ -2,6 +2,74 @@ use super::{Connection, Gpu};
 use crate::{DrawResult, Scene, Vertex};
 use std::cell::Cell;
 
+/// Damage presents on the Vulkan route: the first frame widens
+/// to the whole swapchain, later frames chain the named
+/// rectangles where the device offers incremental present and
+/// present whole where it does not, and empty or full damage
+/// presents the same pixels either way. Readback after the
+/// damage sequence must match a plain render of the same scene.
+#[cfg(feature = "vulkan-damage")]
+#[test]
+#[ignore = "requires Wayland and GPU readback"]
+fn vulkan_damage_presents_match_plain_pixels() -> DrawResult {
+    use crate::{Damage, DamageRect, with_window};
+    with_window(c"Vulkan damage", [320, 240], |_window, renderer| {
+        let mut scene = Scene {
+            clear: [9, 16, 33, 255],
+            ..Default::default()
+        };
+        scene
+            .overlay
+            .rect(32., 24., 120., 80., [87, 248, 206, 255])?;
+        scene.overlay.retain();
+        eprintln!(
+            "RISCO_VK_DAMAGE device={:?} incremental={}",
+            renderer.name(),
+            renderer.gpu.incremental_present()
+        );
+        // First present on the swapchain: named damage widens.
+        let rects = [DamageRect::new(32, 24, 120, 80)];
+        renderer.present_with_damage(&scene.composition(), Damage::Rects(&rects))?;
+        assert_eq!(
+            renderer.gpu.last_present_rectangles(),
+            None,
+            "first present widens to the whole frame"
+        );
+        // Same frame again with only the rectangle named, then
+        // empty damage, then full damage. Capture each presented
+        // frame before the next render overwrites it, so the
+        // comparison below observes the damage presents
+        // themselves, not only a later plain render.
+        renderer.present_with_damage(&scene.composition(), Damage::Rects(&rects))?;
+        assert_eq!(
+            renderer.gpu.last_present_rectangles(),
+            renderer.gpu.incremental_present().then_some(1),
+            "named damage chains one rectangle where supported"
+        );
+        let named = renderer.gpu.pixels()?;
+        renderer.present_with_damage(&scene.composition(), Damage::Rects(&[]))?;
+        assert_eq!(
+            renderer.gpu.last_present_rectangles(),
+            None,
+            "empty damage widens to the whole frame"
+        );
+        let empty = renderer.gpu.pixels()?;
+        renderer.present_with_damage(&scene.composition(), Damage::Full)?;
+        assert_eq!(
+            renderer.gpu.last_present_rectangles(),
+            None,
+            "full damage presents the whole frame"
+        );
+        let full = renderer.gpu.pixels()?;
+        let expected = renderer.gpu.render_pixels(&scene.composition())?;
+        assert!(expected.iter().any(|byte| *byte != 0));
+        assert_eq!(named, expected, "named damage presents plain pixels");
+        assert_eq!(empty, expected, "empty damage presents plain pixels");
+        assert_eq!(full, expected, "full damage presents plain pixels");
+        Ok(())
+    })
+}
+
 #[cfg(feature = "embed")]
 #[test]
 #[ignore = "requires Wayland and GPU readback"]

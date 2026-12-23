@@ -169,7 +169,14 @@ fn textured_layer_projection_switch_with_same_counts() -> DrawResult {
         }
         plan.layers[0] = Layer::TexturedWorld(&batch);
         plan.camera.distance = 0.;
-        assert_eq!(gpu.render(&plan), Err(crate::Error::InvalidCamera));
+        assert_eq!(
+            gpu.render(
+                &plan,
+                #[cfg(feature = "vulkan-damage")]
+                None,
+            ),
+            Err(crate::Error::InvalidCamera)
+        );
         Ok(())
     })
 }
@@ -198,7 +205,14 @@ fn textured_world_view_uses_its_own_view() -> DrawResult {
         }
         let bad = Transform3D::translation([f32::NAN, 0., 0.]);
         plan.layers[0] = Layer::TexturedWorldView(&batch, &bad);
-        assert_eq!(gpu.render(&plan), Err(crate::Error::InvalidCamera));
+        assert_eq!(
+            gpu.render(
+                &plan,
+                #[cfg(feature = "vulkan-damage")]
+                None,
+            ),
+            Err(crate::Error::InvalidCamera)
+        );
         Ok(())
     })
 }

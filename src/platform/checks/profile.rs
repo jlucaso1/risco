@@ -329,7 +329,11 @@ fn vulkan_frame_profile() -> DrawResult {
             ($scene:expr) => {{
                 window.request_frame()?;
                 profile_begin_frame();
-                gpu.render($scene)?;
+                gpu.render(
+                    $scene,
+                    #[cfg(feature = "vulkan-damage")]
+                    None,
+                )?;
                 let snapshot = profile_end_frame();
                 assert!(matches!(window.wait()?, Event::Redraw { .. }));
                 assert_eq!(gpu.framebuffer_extent(), extent0, "framebuffer resized");
@@ -442,7 +446,11 @@ fn vulkan_frame_profile() -> DrawResult {
             for _ in 0..GPU_FRAMES {
                 let scene = flat_scene(&batch, Camera::default());
                 window.request_frame()?;
-                gpu.render(&scene)?;
+                gpu.render(
+                    &scene,
+                    #[cfg(feature = "vulkan-damage")]
+                    None,
+                )?;
                 let ns = gpu.gpu_duration_ns()?;
                 gpu_samples.push(ns.round().max(0.) as u128);
                 assert!(matches!(window.wait()?, Event::Redraw { .. }));
