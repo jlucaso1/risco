@@ -3151,8 +3151,9 @@ impl Connection {
         damage: D,
     ) -> DrawResult {
         self.state.cpu_frame_active.set(false);
-        // A pool replaced since the last commit means this
-        // buffer was never on screen at this size or layout, so
+        // A pool created since the last commit, first or
+        // replacement, means this buffer was never on screen
+        // at this size or layout, so
         // no rectangle the caller named against the previous
         // frame can bound what the compositor must repaint.
         // Widen to the whole frame below. The plain path never
@@ -3396,11 +3397,6 @@ impl Connection {
         format: crate::PixelFormat,
         damage: D,
     ) -> DrawResult {
-        // No pool yet means no frame has presented through this
-        // connection, so there is no previous frame for the
-        // rectangles to differ from. Widen the first present
-        // to full damage. The plain path never checks.
-        let first = D::DAMAGED && self.cpu_pool.borrow().is_none();
         let wl_format = self.state.shm_format.get();
         let Some(acquire) = self.cpu_acquire(width, height, wl_format)? else {
             return Ok(());
@@ -3418,13 +3414,12 @@ impl Connection {
             );
         }
         if D::DAMAGED {
-            let damage = if first {
-                super::Damage::Full
-            } else {
-                match damage.rects() {
-                    Some(rects) => super::Damage::Rects(rects),
-                    None => super::Damage::Full,
-                }
+            // A pool the acquire just created, first or
+            // replacement, widens inside the commit, so the
+            // rectangles pass through as named.
+            let damage = match damage.rects() {
+                Some(rects) => super::Damage::Rects(rects),
+                None => super::Damage::Full,
             };
             self.cpu_commit(&acquire, damage)
         } else {
@@ -3521,16 +3516,20 @@ impl Connection {
                     Ok(new_pool) => {
                         slot = self.cpu_pool.borrow_mut();
                         *slot = Some(new_pool);
-                        if retired_old {
-                            // No commit has presented through
-                            // the replacement yet. Dropping or
-                            // skipping this frame must restore
-                            // the retired pool, whose attached
-                            // buffers release only after such a
-                            // commit. The commit clears this.
-                            switched = true;
-                            self.state.cpu_pool_switched.set(true);
-                        }
+                        // No commit has presented through this
+                        // pool yet, whether it replaced a retired
+                        // one or is the first pool at all, so the
+                        // next commit widens its damage to the
+                        // whole frame: no previous frame bounds
+                        // what the compositor must repaint. The
+                        // commit clears this. Only a replacement
+                        // also sets the local flag, because only
+                        // it must roll back when this frame is
+                        // dropped or skipped, restoring the
+                        // retired pool whose attached buffers
+                        // release only after a replacement commit.
+                        self.state.cpu_pool_switched.set(true);
+                        switched = retired_old;
                     }
                     Err(e) => {
                         if retired_old {
