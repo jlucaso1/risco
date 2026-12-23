@@ -1965,6 +1965,47 @@ impl<const N: usize> Renderer<'_, N> {
         self.latch_loss(result)
     }
 
+    /// Upload a font provider coverage page at one byte per texel.
+    /// Sampling yields white RGB and glyph coverage in alpha, like
+    /// `create_font_texture` for the built-in fonts, for any
+    /// [`FontProvider`](crate::FontProvider) instead of only the
+    /// built-in fonts. Hardware without single-channel filtering
+    /// gets an RGBA copy. A malformed page, a zero side or a byte
+    /// count that is not one per texel, fails with
+    /// `Error::InvalidFont` and creates no slot. Requires the
+    /// `font-atlas` feature. Destroy the handle with
+    /// [`Renderer::destroy_texture`] when done.
+    #[cfg(feature = "font-atlas")]
+    pub fn create_provider_texture(
+        &mut self,
+        atlas: crate::FontAtlas<'_>,
+    ) -> DrawResult<crate::Texture> {
+        self.check()?;
+        let result = self.gpu.create_provider_texture(atlas);
+        self.latch_loss(result)
+    }
+
+    /// Replace a provider page whole after shaping moved its
+    /// revision. The caller compares the revision it last uploaded
+    /// and calls only when it moved; every call uploads the full
+    /// page, one byte per texel on the single-channel path. The
+    /// texture must come from
+    /// [`Renderer::create_provider_texture`] with the same page
+    /// size, or the call fails with `Error::InvalidTexture` or
+    /// `Error::InvalidFont` and the slot keeps its page. Destroy
+    /// and recreate the texture to change the page size. Requires
+    /// the `font-atlas` feature.
+    #[cfg(feature = "font-atlas")]
+    pub fn update_provider_texture(
+        &mut self,
+        texture: crate::Texture,
+        atlas: crate::FontAtlas<'_>,
+    ) -> DrawResult {
+        self.check()?;
+        let result = self.gpu.update_provider_texture(texture, atlas);
+        self.latch_loss(result)
+    }
+
     /// Re-upload an image into its texture when its revision changed since
     /// the last upload. An unchanged revision is a no-op and allocates
     /// nothing. Edits made through `Image::write_rect` or `Image::edit_rect`

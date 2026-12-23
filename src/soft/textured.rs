@@ -52,6 +52,20 @@ fn blend_textured(pixel: &mut [u8; 4], src: [f64; 4], format: PixelFormat) {
     }
 }
 
+/// What a soft texture slot holds. Image slots track their source
+/// image. Coverage slots hold a built-in font page and never
+/// update. Provider slots hold a generic coverage page the caller
+/// replaces whole. Coverage and provider pixels sample the same
+/// way; only the update rules differ.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SoftTextureKind {
+    Image,
+    #[cfg(any(feature = "vector-font", test))]
+    Coverage,
+    #[cfg(feature = "font-atlas")]
+    Provider,
+}
+
 /// One soft texture slot. `pixels` holds straight RGBA bytes, or
 /// one coverage byte per texel for a font slot, which samples as
 /// white with coverage in alpha. `image_id` is zero for font slots,
@@ -63,7 +77,7 @@ pub(crate) struct SoftTexture {
     pub(crate) revision: u64,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) coverage: bool,
+    pub(crate) kind: SoftTextureKind,
     pub(crate) pixels: Vec<u8>,
 }
 
@@ -100,7 +114,7 @@ impl SoftTexture {
         // division by 255 by under one ulp, far inside the
         // one-step byte tolerance of the blend rounding.
         const RECIPROCAL_255: f64 = 1. / 255.;
-        if self.coverage {
+        if self.kind != SoftTextureKind::Image {
             let coverage = self.pixels[y * self.width as usize + x];
             [1., 1., 1., f64::from(coverage) * RECIPROCAL_255]
         } else {
@@ -495,7 +509,7 @@ mod tests {
             revision: 0,
             width,
             height,
-            coverage: false,
+            kind: SoftTextureKind::Image,
             pixels: pixels.to_vec(),
         }
     }
@@ -529,7 +543,7 @@ mod tests {
             revision: 0,
             width: 2,
             height: 1,
-            coverage: true,
+            kind: SoftTextureKind::Coverage,
             pixels: vec![0, 255],
         };
         assert_eq!(tex.sample(0.25, 0.5), [1., 1., 1., 0.]);

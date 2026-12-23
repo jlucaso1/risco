@@ -140,20 +140,6 @@ impl FontCoverage {
     }
 }
 
-/// Expand coverage bytes to the white RGBA shape the renderer falls
-/// back to when a device cannot sample a single channel texture with
-/// linear filtering. Callers build it per upload. Nothing stores it.
-pub(crate) fn coverage_to_rgba(coverage: &[u8]) -> DrawResult<Vec<u8>> {
-    let bytes = coverage.len().checked_mul(4).ok_or(Error::InvalidFont)?;
-    let mut rgba: Vec<u8> = Vec::new();
-    reserve_exact(&mut rgba, bytes)?;
-    for &value in coverage {
-        rgba.extend_from_slice(&[255, 255, 255, value]);
-    }
-    debug_assert_eq!(rgba.len(), bytes);
-    Ok(rgba)
-}
-
 /// A scalable font rasterized into a packed coverage atlas. Load a
 /// second font for a second size.
 ///
@@ -916,10 +902,10 @@ mod tests {
         // The fallback expansion is white with coverage in alpha. It is
         // only built, never stored, on the single channel path.
         assert_eq!(
-            super::coverage_to_rgba(&[0, 128, 255]).unwrap(),
+            crate::texture::coverage_to_rgba(&[0, 128, 255]).unwrap(),
             vec![255, 255, 255, 0, 255, 255, 255, 128, 255, 255, 255, 255]
         );
-        assert!(super::coverage_to_rgba(&[]).unwrap().is_empty());
+        assert!(crate::texture::coverage_to_rgba(&[]).unwrap().is_empty());
     }
 
     #[test]

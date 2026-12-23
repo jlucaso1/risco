@@ -76,7 +76,7 @@ pub(crate) use target::{
     backdrop_work_estimate, flat_work_estimate, world_work_estimate,
 };
 #[cfg(feature = "textures")]
-pub(crate) use textured::{SoftTexture, resolve_texture};
+pub(crate) use textured::{SoftTexture, SoftTextureKind, resolve_texture};
 
 /// A stamp for cached world plans. Holds the exact f32 bits of the
 /// projection inputs so a changed camera or view rebuilds. Fixed

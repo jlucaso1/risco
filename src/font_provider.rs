@@ -22,11 +22,16 @@
 //!
 //! Atlas upload stays the caller's step, as it is for the built-in
 //! fonts. Read [`FontProvider::atlas`] after shaping; when its
-//! revision moved, upload the coverage page again. Expanding the
-//! page to white RGBA with coverage in alpha and handing it to
-//! `Image` plus the renderer's `create_texture` works today on
-//! every target. A single-channel upload for provider atlases,
-//! matching `create_font_texture`, is not wired yet.
+//! revision moved, upload the coverage page again. With the
+//! `font-atlas` feature, `create_provider_texture` and
+//! `update_provider_texture` on the renderer and on the CPU
+//! targets upload the page as one coverage byte per texel,
+//! sampled as white with coverage in alpha, matching
+//! `create_font_texture` for any provider instead of only the
+//! built-in fonts. Without that feature, expanding the page to
+//! white RGBA with coverage in alpha and handing it to `Image`
+//! plus `create_texture` works on every target at four bytes per
+//! texel.
 
 #[cfg(any(feature = "textures", test))]
 use crate::Error;
@@ -110,6 +115,23 @@ pub struct FontAtlas<'a> {
     /// when the revision it last uploaded differs. A provider with
     /// a fixed atlas keeps one revision for its whole life.
     pub revision: u64,
+}
+
+#[cfg(feature = "font-atlas")]
+impl FontAtlas<'_> {
+    /// Reject a page no upload can take honestly: a zero side or a
+    /// byte count that is not exactly one coverage byte per texel.
+    /// The provider is trusted with shaping, not with geometry, so
+    /// this runs before any slot is created or touched.
+    pub(crate) fn validate(&self) -> DrawResult {
+        let texels = u64::from(self.width)
+            .checked_mul(u64::from(self.height))
+            .ok_or(Error::InvalidFont)?;
+        if self.width == 0 || self.height == 0 || texels != self.pixels.len() as u64 {
+            return Err(Error::InvalidFont);
+        }
+        Ok(())
+    }
 }
 
 /// A font engine Risco draws shaped runs from. See the module
@@ -685,6 +707,152 @@ mod tests {
         // The far corner stays clear.
         let corner = &pixels[(15 * 32 + 31) * 4..(15 * 32 + 31) * 4 + 4];
         assert_eq!(corner, [0, 0, 0, 255]);
+    }
+
+    /// The generic single-channel upload, exercised the way a
+    /// consumer font engine uses it: shape, upload the page at one
+    /// byte per texel, draw, shape a new glyph, replace the page
+    /// whole. The same scene through the white RGBA expansion must
+    /// land byte for byte, so the R8 slot is the expansion minus
+    /// the three constant channels.
+    #[cfg(all(feature = "font-atlas", feature = "soft"))]
+    #[test]
+    fn fake_provider_atlas_uploads_single_channel() {
+        use crate::{Composition, Image, Layer, Offscreen, SurfaceMut, TexturedBatch};
+        fn render(
+            target: &mut Offscreen,
+            font: &mut FakeFont,
+            texture: crate::Texture,
+            text: &str,
+            scratch: &mut Vec<ProviderGlyph>,
+        ) -> Vec<u8> {
+            let mut batch = TexturedBatch::default();
+            batch
+                .canvas()
+                .draw_provider_text(
+                    font,
+                    texture,
+                    text,
+                    Point { x: 2., y: 2. },
+                    [255, 0, 0, 255],
+                    scratch,
+                )
+                .unwrap();
+            target
+                .draw_composition(&Composition {
+                    clear: [0, 0, 0, 255],
+                    camera: Default::default(),
+                    layers: [Layer::TexturedFlat(&batch)],
+                })
+                .unwrap();
+            target.pixels().to_vec()
+        }
+        fn lit(pixels: &[u8]) -> usize {
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] > 200 && px[1] < 60)
+                .count()
+        }
+
+        let mut font = FakeFont::new();
+        let mut scratch = Vec::new();
+        font.shape_run("A", Point { x: 0., y: 0. }, &mut scratch)
+            .unwrap();
+        let uploaded = font.atlas().unwrap().revision;
+        let mut target = Offscreen::new(32, 16).unwrap();
+        let texture = target
+            .create_provider_texture(font.atlas().unwrap())
+            .unwrap();
+        let single = render(&mut target, &mut font, texture, "A", &mut scratch);
+        assert!(lit(&single) >= 10, "A rendered from the R8 page");
+
+        // The expansion path renders the identical bytes.
+        let atlas = font.atlas().unwrap();
+        let mut rgba = Vec::new();
+        for &coverage in atlas.pixels {
+            rgba.extend_from_slice(&[255, 255, 255, coverage]);
+        }
+        let image = Image::new(atlas.width, atlas.height, &rgba).unwrap();
+        let mut expanded = Offscreen::new(32, 16).unwrap();
+        let image_texture = expanded.create_texture(&image).unwrap();
+        let reference = render(&mut expanded, &mut font, image_texture, "A", &mut scratch);
+        assert_eq!(single, reference, "R8 page matches the RGBA expansion");
+
+        // Shaping a new glyph moves the revision; replacing the
+        // page whole makes the new glyph drawable from the slot.
+        font.shape_run("V", Point { x: 0., y: 0. }, &mut scratch)
+            .unwrap();
+        assert_ne!(font.atlas().unwrap().revision, uploaded);
+        target
+            .update_provider_texture(texture, font.atlas().unwrap())
+            .unwrap();
+        let both = render(&mut target, &mut font, texture, "AV", &mut scratch);
+        assert!(lit(&both) > lit(&single), "V joined A after the update");
+
+        // Malformed pages create nothing and touch nothing.
+        let page = font.atlas().unwrap().pixels.to_vec();
+        let good = FontAtlas {
+            pixels: &page,
+            ..font.atlas().unwrap()
+        };
+        for bad in [
+            FontAtlas { width: 0, ..good },
+            FontAtlas { height: 0, ..good },
+            FontAtlas {
+                pixels: &good.pixels[..good.pixels.len() - 1],
+                ..good
+            },
+            FontAtlas {
+                width: good.width + 1,
+                ..good
+            },
+        ] {
+            assert_eq!(target.create_provider_texture(bad), Err(Error::InvalidFont));
+            assert_eq!(
+                target.update_provider_texture(texture, bad),
+                Err(Error::InvalidFont)
+            );
+        }
+        let after = render(&mut target, &mut font, texture, "AV", &mut scratch);
+        assert_eq!(after, both, "rejected updates keep the page");
+
+        // Cross-kind updates fail by kind, never by copying bytes
+        // into a slot of the wrong shape.
+        assert_eq!(
+            expanded.update_provider_texture(image_texture, good),
+            Err(Error::InvalidTexture),
+            "image slot takes no provider page"
+        );
+        assert_eq!(
+            target.update_texture(texture, &image),
+            Err(Error::InvalidImage),
+            "provider slot takes no image update"
+        );
+        let small = FontAtlas {
+            width: 1,
+            height: 1,
+            pixels: &[255],
+            revision: 99,
+        };
+        assert_eq!(
+            target.update_provider_texture(texture, small),
+            Err(Error::InvalidFont),
+            "page size change needs a new texture"
+        );
+
+        // The borrowed-surface wrappers reach the same slot rules.
+        let mut pixels = alloc::vec![0; 32 * 16 * 4];
+        let mut surface = SurfaceMut::new(&mut pixels, 32, 16, 32 * 4).unwrap();
+        let surface_texture = surface.create_provider_texture(good).unwrap();
+        surface
+            .update_provider_texture(surface_texture, good)
+            .unwrap();
+        assert_eq!(
+            surface.update_provider_texture(surface_texture, small),
+            Err(Error::InvalidFont)
+        );
     }
 
     #[cfg(all(
