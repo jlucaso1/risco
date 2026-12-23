@@ -31,13 +31,21 @@ fn vulkan_damage_presents_match_plain_pixels() -> DrawResult {
         let rects = [DamageRect::new(32, 24, 120, 80)];
         renderer.present_with_damage(&scene.composition(), Damage::Rects(&rects))?;
         // Same frame again with only the rectangle named, then
-        // empty damage, then full damage.
+        // empty damage, then full damage. Capture each presented
+        // frame before the next render overwrites it, so the
+        // comparison below observes the damage presents
+        // themselves, not only a later plain render.
         renderer.present_with_damage(&scene.composition(), Damage::Rects(&rects))?;
+        let named = renderer.gpu.pixels()?;
         renderer.present_with_damage(&scene.composition(), Damage::Rects(&[]))?;
+        let empty = renderer.gpu.pixels()?;
         renderer.present_with_damage(&scene.composition(), Damage::Full)?;
-        renderer.present(&scene.composition())?;
+        let full = renderer.gpu.pixels()?;
         let expected = renderer.gpu.render_pixels(&scene.composition())?;
         assert!(expected.iter().any(|byte| *byte != 0));
+        assert_eq!(named, expected, "named damage presents plain pixels");
+        assert_eq!(empty, expected, "empty damage presents plain pixels");
+        assert_eq!(full, expected, "full damage presents plain pixels");
         Ok(())
     })
 }
