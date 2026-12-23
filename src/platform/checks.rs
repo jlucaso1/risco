@@ -760,7 +760,9 @@ fn blend_modes_draw_on_gpu_or_reject_before_drawing() -> DrawResult {
                 "{what}: got {got:?}, want {want:?}"
             );
         };
-        let alpha_tolerance = if renderer.gpu.two_bit_alpha() { 43 } else { 2 };
+        // Support implies an 8-bit alpha swapchain format, so alpha
+        // gets the same tolerance as color.
+        let alpha_tolerance = 2;
         let mut render = |renderer: &mut crate::Renderer<'_, 3>,
                           clear: crate::Color,
                           layers: [Layer<'_>; 3]|
