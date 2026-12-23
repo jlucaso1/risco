@@ -39,6 +39,7 @@ soft-executor = ["soft"]
 embed = ["window"]
 blend = []
 color-space = []
+tiles = []
 
 [[example]]
 name = "prism"

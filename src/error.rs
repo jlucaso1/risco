@@ -155,6 +155,12 @@ pub enum Error {
     /// usable. Requires the `blend` feature.
     #[cfg(feature = "blend")]
     UnsupportedBlend,
+    /// A tile position outside the grid was asked to render.
+    /// The grid position is wrong, not the document: check it
+    /// against the grid columns and rows and retry. Nothing
+    /// was drawn or delivered. Requires the `tiles` feature.
+    #[cfg(feature = "tiles")]
+    InvalidTile,
 }
 
 impl core::fmt::Display for Error {
@@ -216,6 +222,8 @@ impl core::fmt::Display for Error {
             Self::UnsupportedBlend => {
                 "unsupported blend mode. This target cannot draw the batch blend mode"
             }
+            #[cfg(feature = "tiles")]
+            Self::InvalidTile => "invalid tile. The tile position is outside the grid",
         };
         f.write_str(text)
     }

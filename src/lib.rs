@@ -49,6 +49,10 @@ use core::{
 #[cfg(all(not(feature = "std"), not(test)))]
 use float::Float as _;
 
+#[cfg(feature = "tiles")]
+mod tiles;
+#[cfg(feature = "tiles")]
+pub use tiles::{Tile, TileGrid, TileProvider, TileRenderer};
 #[cfg(feature = "blend")]
 mod blend;
 #[cfg(feature = "blend")]

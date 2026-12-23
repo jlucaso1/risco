@@ -217,6 +217,48 @@ fn main() -> risco::DrawResult {
 fn main() {}
 ```
 
+The opt-in `tiles` feature streams a document too large to hold as pixels through one tile at a time. `TileGrid::new` cuts a document of any size into tiles, shrinking edge tiles to the document edge; only the tile is bounded, like an `Offscreen` buffer. A `TileRenderer` over the grid retains one packed tile buffer plus one dirty bit per tile, and every tile starts dirty. The caller implements `TileProvider` — a closure with the same signature works — and draws one tile per call into a tile-sized `SurfaceMut` in tile-local coordinates, culling and translating its scene itself; the surface starts transparent, so each call composes the whole tile. `render` asks the provider for dirty tiles only, in row-major order, and hands each composed tile's packed bytes to a sink closure that copies, uploads or stores them before the buffer is reused. `render_rect` streams only the dirty tiles a viewport rectangle touches, and `render_tile` serves one tile on demand, answering `false` for a clean tile so the caller can serve it from its own store. After an edit, `invalidate_rect` dirties exactly the tiles the edit region touches, so the next render redraws only those; with `window` and `soft-present`, `invalidate_damage` takes the same `Damage` the present calls take. A tile is marked clean only after the sink accepts it, so a provider or sink error leaves the failed tile dirty and a retry resumes there. `TileRenderer::new_with_format` delivers tiles in any `PixelFormat`. With `soft`, tile surfaces borrow the renderer's kept `SoftState` through `state_mut`, so depth, retained streams, texture slots and the strip pool persist across tiles. A document that fits in one tile is not a special path: the single buffer is the whole image and the sink receives the same bytes an `Offscreen` of that size holds, which the tests pin byte for byte along with assembled tiles against the whole-image render. Callers who never enable the feature compile none of it.
+
+```rust
+#[cfg(feature = "tiles")]
+fn main() -> risco::DrawResult {
+    use risco::{Rect, SurfaceMut, Tile, TileGrid, TileRenderer};
+    // A 1,000,000 x 1,000,000 document is 4 TB of pixels. The
+    // renderer retains one 256x256 tile plus a dirty bit per tile.
+    let grid = TileGrid::new(1_000_000, 1_000_000, 256, 256)?;
+    let mut renderer = TileRenderer::new(grid)?;
+    assert!(renderer.retained_bytes() < 3 * 1024 * 1024);
+    let asked = std::cell::Cell::new(0);
+    let mut provider = |tile: Tile, surface: &mut SurfaceMut<'_>| {
+        asked.set(asked.get() + 1);
+        surface.clear([9, 16, 33, 255]);
+        let mut batch = risco::Batch::default();
+        // Tile-local drawing: the provider culls and translates
+        // its scene to the tile it was asked for.
+        batch.canvas().rect(
+            Rect::new(0., 0., tile.width as f32, 8.),
+            [87, 248, 206, 255],
+        )?;
+        surface.draw_batch(&batch);
+        Ok(())
+    };
+    // Stream a viewport: only the dirty tiles it touches draw.
+    let delivered = renderer.render_rect(0, 0, 512, 512, &mut provider, &mut |_, _| Ok(()))?;
+    assert_eq!((delivered, asked.get()), (4, 4));
+    // The same viewport again redraws nothing.
+    let delivered = renderer.render_rect(0, 0, 512, 512, &mut provider, &mut |_, _| Ok(()))?;
+    assert_eq!((delivered, asked.get()), (0, 4));
+    // An edit dirties its tile; only that tile redraws.
+    assert_eq!(renderer.invalidate_rect(10, 10, 4, 4), 1);
+    let delivered = renderer.render_rect(0, 0, 512, 512, &mut provider, &mut |_, _| Ok(()))?;
+    assert_eq!((delivered, asked.get()), (1, 5));
+    Ok(())
+}
+
+#[cfg(not(feature = "tiles"))]
+fn main() {}
+```
+
 Vulkan A2 swapchain formats store four alpha levels. Each layer rounds to one of those levels, so differences from the CPU result can accumulate. Window transparency also depends on the compositor and the surface format.
 
 ### Soft renderer
