@@ -674,9 +674,24 @@ macro_rules! byte_pixel {
             }
 
             fn to_premultiplied(self) -> [f32; 4] {
-                $format
-                    .load_premultiplied(self.0)
-                    .map(|channel| f32::from(channel) / 255.)
+                if $format.premultiplied() {
+                    $format
+                        .load_premultiplied(self.0)
+                        .map(|channel| f32::from(channel) / 255.)
+                } else {
+                    // Straight storage keeps color precision the
+                    // premultiplied byte load would round away at
+                    // low alpha, so normalize first and scale in
+                    // float, mirroring the float store.
+                    let straight = $format.load_straight(self.0);
+                    let alpha = f32::from(straight[3]) / 255.;
+                    [
+                        f32::from(straight[0]) / 255. * alpha,
+                        f32::from(straight[1]) / 255. * alpha,
+                        f32::from(straight[2]) / 255. * alpha,
+                        alpha,
+                    ]
+                }
             }
 
             fn from_straight(color: Color) -> Self {
@@ -981,6 +996,28 @@ mod tests {
         check::<Bgra8>(PixelFormat::Bgra8Premultiplied);
         check::<Rgba8Straight>(PixelFormat::Rgba8Straight);
         check::<Bgra8Straight>(PixelFormat::Bgra8Straight);
+    }
+
+    #[test]
+    fn straight_byte_pixels_keep_color_precision_at_low_alpha() {
+        // Alpha 1/255 with mid red: the premultiplied byte load
+        // rounds the color to a full step and reads back as
+        // opaque-strength red. The float load must round-trip.
+        let pixel = Rgba8Straight([128, 64, 32, 1]);
+        let premult = pixel.to_premultiplied();
+        assert!((premult[0] - 128. / 255. / 255.).abs() < 1e-9, "{premult:?}");
+        assert_eq!(Rgba8Straight::from_premultiplied(premult), pixel);
+        let swapped = Bgra8Straight([32, 64, 128, 1]);
+        assert_eq!(
+            Bgra8Straight::from_premultiplied(swapped.to_premultiplied()),
+            swapped
+        );
+        // Blending black at alpha 1/255 over it halves the red
+        // instead of snapping it to a premultiplied step.
+        let mut blended = pixel;
+        blended.blend_over([0., 0., 0., 1. / 255.], 1.);
+        assert_eq!(blended.0[0], 64, "{blended:?}");
+        assert_eq!(blended.0[3], 2, "{blended:?}");
     }
 
     impl From<Rgba8> for [u8; 4] {

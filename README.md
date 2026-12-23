@@ -256,6 +256,9 @@ fn main() -> risco::DrawResult {
 }
 
 #[cfg(not(feature = "tiles"))]
+fn main() {}
+```
+
 The opt-in `pixel` feature adds `Surface<P>`, an owned CPU surface whose pixel format is a compile-time type implementing the `Pixel` trait, beside the runtime `PixelFormat` enum above. The default `Surface` is `Surface<Rgba8>`, the premultiplied RGBA8 storage `Offscreen` uses, and it draws through the same rasterizer, soft SIMD kernels and retained plans included, landing identical bytes for the same clear and batch sequence. `Bgra8`, `Rgba8Straight` and `Bgra8Straight` are the other byte layouts as types and delegate the same way. `Rgba16` stores premultiplied `u16` channels in encoded space and `Rgba32F` stores premultiplied `f32` channels in linear light, decoding encoded vertex and clear colors before they blend, so a half blend of black and white stores 0.5 there. Wider and consumer formats draw flat batches through a generic scalar scan with the same coverage, top-left and Z-clip rules as the byte rasterizer, converting each fragment into the format working space before source-over; with the `blend` and `mask` features the separable blend modes and coverage masks composite in that working space too. A consumer format, such as an alpha-less CMYK print pixel, implements the channel count, the premultiplied conversions and an associated draw state, and instantiates only the generic scan and its own conversions: nothing is dispatched dynamically, and callers who never enable the feature compile none of it. `Surface` draws flat batches only; composition, world and textured layers, strip threads and executors stay on `Offscreen`.
 
 ```rust
