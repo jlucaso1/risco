@@ -15,7 +15,7 @@
 //! they land in a batch, `ConvertedBlend` (with `blend`) evaluates a blend
 //! function on consumer-decoded channels, and
 //! `composite_converted` converts whole colors around
-//! [`crate::composite`]. Spaces the closed [`ColorSpaceTag`] enum
+//! `crate::composite`. Spaces the closed [`ColorSpaceTag`] enum
 //! does not name, such as Lab or CMYK, are consumer types
 //! implementing [`ColorSpace`]; the core never learns their names.
 //!
@@ -144,10 +144,42 @@ fn converted<From: ColorSpace, To: ColorSpace, C: ConvertColor<From, To>>(
 /// Two tagged colors of different spaces are different types and
 /// cannot be mixed without a consumer conversion through
 /// [`TaggedColor::convert`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct TaggedColor<S: ColorSpace> {
     color: Color,
     space: PhantomData<fn() -> S>,
+}
+
+// Manual impls: the space marker sits in a phantom, so none of
+// these traits may demand anything of `S` beyond `ColorSpace`;
+// a consumer marker with no derives still gets a `Copy` color.
+impl<S: ColorSpace> Clone for TaggedColor<S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<S: ColorSpace> Copy for TaggedColor<S> {}
+impl<S: ColorSpace> Default for TaggedColor<S> {
+    fn default() -> Self {
+        Self::new(Color::default())
+    }
+}
+impl<S: ColorSpace> PartialEq for TaggedColor<S> {
+    fn eq(&self, other: &Self) -> bool {
+        self.color == other.color
+    }
+}
+impl<S: ColorSpace> Eq for TaggedColor<S> {}
+impl<S: ColorSpace> core::hash::Hash for TaggedColor<S> {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.color.hash(state);
+    }
+}
+impl<S: ColorSpace> core::fmt::Debug for TaggedColor<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TaggedColor")
+            .field("color", &self.color)
+            .finish()
+    }
 }
 
 impl<S: ColorSpace> TaggedColor<S> {
@@ -277,11 +309,57 @@ impl AnyTaggedColor {
 /// adapter is the size of the paint plus the converter. Alpha is
 /// restored after conversion.
 #[cfg(feature = "paint")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConvertedPaint<P, From: ColorSpace, To: ColorSpace, C> {
     paint: P,
     converter: C,
     spaces: PhantomData<fn() -> (From, To)>,
+}
+
+// Manual impls, as on `TaggedColor`: bounds fall on the stored
+// paint and converter only, never on the space markers.
+#[cfg(feature = "paint")]
+impl<P: Clone, From: ColorSpace, To: ColorSpace, C: Clone> Clone
+    for ConvertedPaint<P, From, To, C>
+{
+    fn clone(&self) -> Self {
+        Self {
+            paint: self.paint.clone(),
+            converter: self.converter.clone(),
+            spaces: PhantomData,
+        }
+    }
+}
+#[cfg(feature = "paint")]
+impl<P: Copy, From: ColorSpace, To: ColorSpace, C: Copy> Copy for ConvertedPaint<P, From, To, C> {}
+#[cfg(feature = "paint")]
+impl<P: PartialEq, From: ColorSpace, To: ColorSpace, C: PartialEq> PartialEq
+    for ConvertedPaint<P, From, To, C>
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.paint == other.paint && self.converter == other.converter
+    }
+}
+#[cfg(feature = "paint")]
+impl<P: Eq, From: ColorSpace, To: ColorSpace, C: Eq> Eq for ConvertedPaint<P, From, To, C> {}
+#[cfg(feature = "paint")]
+impl<P: core::hash::Hash, From: ColorSpace, To: ColorSpace, C: core::hash::Hash> core::hash::Hash
+    for ConvertedPaint<P, From, To, C>
+{
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.paint.hash(state);
+        self.converter.hash(state);
+    }
+}
+#[cfg(feature = "paint")]
+impl<P: core::fmt::Debug, From: ColorSpace, To: ColorSpace, C: core::fmt::Debug> core::fmt::Debug
+    for ConvertedPaint<P, From, To, C>
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ConvertedPaint")
+            .field("paint", &self.paint)
+            .field("converter", &self.converter)
+            .finish()
+    }
 }
 
 #[cfg(feature = "paint")]
@@ -337,12 +415,77 @@ impl<P: crate::Paint, From: ColorSpace, To: ColorSpace, C: ConvertColor<From, To
 /// around the full compositing formula, use
 /// [`composite_converted`] on the consumer's own pixels.
 #[cfg(feature = "blend")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConvertedBlend<B, From: ColorSpace, Working: ColorSpace, D, E> {
     blend: B,
     decode: D,
     encode: E,
     spaces: PhantomData<fn() -> (From, Working)>,
+}
+
+// Manual impls, as on `TaggedColor`: bounds fall on the stored
+// blend and channel functions only, never on the space markers.
+#[cfg(feature = "blend")]
+impl<B: Clone, From: ColorSpace, Working: ColorSpace, D: Clone, E: Clone> Clone
+    for ConvertedBlend<B, From, Working, D, E>
+{
+    fn clone(&self) -> Self {
+        Self {
+            blend: self.blend.clone(),
+            decode: self.decode.clone(),
+            encode: self.encode.clone(),
+            spaces: PhantomData,
+        }
+    }
+}
+#[cfg(feature = "blend")]
+impl<B: Copy, From: ColorSpace, Working: ColorSpace, D: Copy, E: Copy> Copy
+    for ConvertedBlend<B, From, Working, D, E>
+{
+}
+#[cfg(feature = "blend")]
+impl<B: PartialEq, From: ColorSpace, Working: ColorSpace, D: PartialEq, E: PartialEq> PartialEq
+    for ConvertedBlend<B, From, Working, D, E>
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.blend == other.blend && self.decode == other.decode && self.encode == other.encode
+    }
+}
+#[cfg(feature = "blend")]
+impl<B: Eq, From: ColorSpace, Working: ColorSpace, D: Eq, E: Eq> Eq
+    for ConvertedBlend<B, From, Working, D, E>
+{
+}
+#[cfg(feature = "blend")]
+impl<
+    B: core::hash::Hash,
+    From: ColorSpace,
+    Working: ColorSpace,
+    D: core::hash::Hash,
+    E: core::hash::Hash,
+> core::hash::Hash for ConvertedBlend<B, From, Working, D, E>
+{
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.blend.hash(state);
+        self.decode.hash(state);
+        self.encode.hash(state);
+    }
+}
+#[cfg(feature = "blend")]
+impl<
+    B: core::fmt::Debug,
+    From: ColorSpace,
+    Working: ColorSpace,
+    D: core::fmt::Debug,
+    E: core::fmt::Debug,
+> core::fmt::Debug for ConvertedBlend<B, From, Working, D, E>
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ConvertedBlend")
+            .field("blend", &self.blend)
+            .field("decode", &self.decode)
+            .field("encode", &self.encode)
+            .finish()
+    }
 }
 
 #[cfg(feature = "blend")]
@@ -469,6 +612,24 @@ mod tests {
         // The runtime form is the color plus the one-byte tag.
         assert_eq!(size_of::<AnyTaggedColor>(), 5);
         assert_eq!(size_of::<ColorSpaceTag>(), 1);
+    }
+
+    /// A consumer space marker with no derives at all: the
+    /// tagged color must still be `Copy` and `Debug`, because
+    /// the marker lives only in a phantom.
+    struct Bare;
+
+    impl ColorSpace for Bare {}
+
+    #[test]
+    fn a_bare_marker_still_gets_a_copy_debug_tagged_color() {
+        let tagged: TaggedColor<Bare> = TaggedColor::new([200, 100, 50, 128]);
+        assert_eq!(tagged.color(), [200, 100, 50, 128]);
+        assert_eq!(tagged.color(), [200, 100, 50, 128], "Copy, not consumed");
+        assert_eq!(tagged, TaggedColor::new([200, 100, 50, 128]));
+        assert_eq!(TaggedColor::<Bare>::default().color(), [0, 0, 0, 0]);
+        let shown = alloc::format!("{tagged:?}");
+        assert!(shown.contains("200"), "{shown}");
     }
 
     #[test]
