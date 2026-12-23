@@ -572,7 +572,8 @@ impl Canvas<'_> {
 
     /// Append an axis-aligned rectangle painted by sampling `paint`
     /// at its four corners. Validation matches [`Canvas::rect`]. A
-    /// paint that varies linearly across the rectangle is exact; a
+    /// paint that is affine across the whole rectangle is exact
+    /// (apart from byte rounding at the corners); a piecewise or
     /// nonlinear paint is approximated by the two triangles, so use
     /// [`Canvas::rect_paint_grid`] to sample it more densely.
     #[cfg(feature = "paint")]
@@ -586,11 +587,12 @@ impl Canvas<'_> {
     /// gradients, textures, consumer shaders): each cell
     /// interpolates its four sampled corners, so finer grids follow
     /// the paint more closely at two triangles per cell. A zero
-    /// column or row count returns `InvalidGeometry`, a grid whose
-    /// triangle count overflows returns `CapacityOverflow`, and any
-    /// failure appends nothing. Rectangle validation matches
-    /// [`Canvas::rect`], including zero-area rectangles, which emit
-    /// degenerate cells.
+    /// column or row count returns `InvalidGeometry`, a grid that
+    /// would pass the batch vertex limit or the `u32` vertex ceiling
+    /// returns `CapacityOverflow` before any grid point is checked
+    /// or sampled, and any failure appends nothing. Rectangle
+    /// validation matches [`Canvas::rect`], including zero-area
+    /// rectangles, which emit degenerate cells.
     #[cfg(feature = "paint")]
     pub fn rect_paint_grid<P: Paint + ?Sized>(
         &mut self,
@@ -776,6 +778,12 @@ fn emit_paint_grid<P: Paint + ?Sized>(
         .checked_mul(rows)
         .and_then(|cells| cells.checked_mul(2))
         .ok_or(Error::CapacityOverflow)?;
+    // Capacity before the transformed-point validation below: that
+    // loop walks every grid point, so a grid past the vertex limit
+    // or the `u32` ceiling must fail here instead of after the walk.
+    // The check allocates nothing; `reserve_triangles` still runs
+    // after validation, so a rejected transform grows nothing.
+    batch.check_vertex_limit(triangles.checked_mul(3).ok_or(Error::CapacityOverflow)?)?;
     let grid_point = |column: usize, row: usize| Point {
         x: (f64::from(r.origin.x) + f64::from(r.size.width) * column as f64 / columns as f64)
             as f32,
