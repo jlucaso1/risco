@@ -964,6 +964,17 @@ impl Painter {
                     }
                     _ => node.outline_points_into(segments, scratch),
                 }
+                // A collapsed stroke fills its outward contour;
+                // build that contour in local units before
+                // projecting so its clip can be cached like the
+                // closed-path one instead of allocating per redraw.
+                let collapsed = stroke.and_then(|stroke| {
+                    let half = stroke.width.max(1. / zoom.max(0.01)) * 0.5;
+                    collapsed_outward(scratch, half).map(|sign| (stroke, half, sign))
+                });
+                if let Some((_, half, sign)) = collapsed {
+                    outer_ring_into(scratch, half, sign, stroke_outer);
+                }
                 for point in scratch.iter_mut() {
                     *point = proj(camera, origin, node, *point);
                 }
@@ -974,7 +985,47 @@ impl Painter {
                 }
                 if let Some(stroke) = stroke {
                     let color = paint(stroke.color);
-                    stroke_outline(flat, scratch, (stroke.width * zoom).max(1.), color, true)?;
+                    if collapsed.is_some() {
+                        let kind_tag = match &node.kind {
+                            Kind::Rect => 1,
+                            Kind::Frame => 2,
+                            Kind::Ellipse => 3,
+                            Kind::Polygon { sides } => 4 + u64::from(sides.get()),
+                            Kind::Star { points, .. } => 100 + u64::from(points.get()),
+                            _ => 0,
+                        };
+                        let fingerprint = kind_tag
+                            ^ u64::from(stroke.width.to_bits()).rotate_left(17)
+                            ^ u64::from(box_size.x.to_bits()).rotate_left(33)
+                            ^ u64::from(box_size.y.to_bits()).rotate_left(49)
+                            ^ u64::from(node.corner_radius.to_bits()).rotate_left(9)
+                            ^ (segments as u64).rotate_left(57);
+                        let ring_len = stroke_outer.len();
+                        let hit = stroke_cache
+                            .get(&node.id)
+                            .is_some_and(|(seen, len, _)| *seen == fingerprint && *len == ring_len);
+                        if !hit {
+                            let mut triangles = Vec::new();
+                            triangulate_clip(stroke_outer, ear_indices, &mut triangles);
+                            if stroke_cache.len() < 64 || stroke_cache.contains_key(&node.id) {
+                                stroke_cache.insert(node.id, (fingerprint, ring_len, triangles));
+                            } else {
+                                for point in stroke_outer.iter_mut() {
+                                    *point = proj(camera, origin, node, *point);
+                                }
+                                emit_triangles(flat, stroke_outer, &triangles, color)?;
+                            }
+                        }
+                        if hit || stroke_cache.contains_key(&node.id) {
+                            for point in stroke_outer.iter_mut() {
+                                *point = proj(camera, origin, node, *point);
+                            }
+                            let triangles = &stroke_cache[&node.id].2;
+                            emit_triangles(flat, stroke_outer, triangles, color)?;
+                        }
+                    } else {
+                        stroke_outline(flat, scratch, (stroke.width * zoom).max(1.), color, true)?;
+                    }
                 }
                 Ok(true)
             }
@@ -1614,7 +1665,21 @@ mod tests {
 
     #[test]
     fn oversized_closed_stroke_paints_without_overlap() {
-        let (editor, painter) = stroked_box(200., 0.);
+        let (mut editor, mut painter) = stroked_box(200., 0.);
+        // The collapsed clip is cached for plain shapes too: an
+        // unchanged redraw reuses the retained triangles.
+        let cached = painter
+            .stroke_cache
+            .values()
+            .next()
+            .expect("collapsed shape stroke cached")
+            .2
+            .as_ptr();
+        render_frame(&mut painter, &mut editor, [800., 600.]);
+        assert_eq!(
+            painter.stroke_cache.values().next().unwrap().2.as_ptr(),
+            cached
+        );
         // Inside the collapsed inner region and near the outer
         // band edge alike, single coverage keeps alpha uniform.
         for world in [Vec2::new(145., 151.), Vec2::new(10., 151.)] {
