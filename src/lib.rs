@@ -76,6 +76,8 @@ pub use offscreen::{Offscreen, PixelFormat, SurfaceMut};
 mod image;
 #[cfg(feature = "soft")]
 mod soft;
+#[cfg(feature = "soft-executor")]
+pub use soft::SoftExecutor;
 #[cfg(feature = "textures")]
 mod texture;
 #[cfg(feature = "vector")]
