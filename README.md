@@ -175,7 +175,7 @@ fn main() -> DrawResult {
 
 The Vulkan renderer and `Offscreen` blend straight RGBA input with Porter-Duff source-over. Stored color is `src_rgb * src_alpha + dst_premult * (1 - src_alpha)`, and stored alpha is `src_alpha + dst_alpha * (1 - src_alpha)`. A fully transparent pixel reads back as `[0, 0, 0, 0]`. Low alpha can lose rounding. Convert with `Offscreen::write_straight` before passing pixels to `Image::new`.
 
-`PixelFormat` names the byte layout and alpha form of CPU storage. The default is premultiplied RGBA8, which is what `Offscreen::new` and `SurfaceMut::new` store. `Offscreen::new_with_format` and `SurfaceMut::new_with_format` also accept premultiplied BGRA8 and straight-alpha RGBA8 or BGRA8. Drawing converts at the store, so a caller with a Windows DIB copy or a Wayland shared-memory image draws into it directly instead of converting a copy first. The destination bytes are read in the named format, so no zeroing pass is needed. A transparent source leaves straight storage byte for byte, and an opaque source lands exactly. All four formats carry sRGB-encoded bytes and blend in that encoded space. That matches the `SRGB_NONLINEAR` Vulkan swapchain and the UNORM textures, which have no decode stage. Blending in linear light would change every translucent result. A half blend of black and white encodes to 128 in gamma space and to about 188 in linear light, so the existing hashes would all move, and each fragment would pay a decode and an encode. A caller that needs linear blending has to decode the source and the destination to linear light, blend there, and encode the result back to sRGB bytes itself. Converting the input colors alone does not produce a correctly encoded result, because the stored bytes would still hold linear values in an sRGB format. The core provides no stage for that conversion; the opt-in `color-space` feature below only tags which space a color is expressed in and leaves every conversion to the consumer.
+`PixelFormat` names the byte layout and alpha form of CPU storage. The default is premultiplied RGBA8, which is what `Offscreen::new` and `SurfaceMut::new` store. `Offscreen::new_with_format` and `SurfaceMut::new_with_format` also accept premultiplied BGRA8 and straight-alpha RGBA8 or BGRA8. Drawing converts at the store, so a caller with a Windows DIB copy or a Wayland shared-memory image draws into it directly instead of converting a copy first. The destination bytes are read in the named format, so no zeroing pass is needed. A transparent source leaves straight storage byte for byte, and an opaque source lands exactly. All four formats carry sRGB-encoded bytes and blend in that encoded space. That matches the `SRGB_NONLINEAR` Vulkan swapchain and the UNORM textures, which have no decode stage. Blending in linear light would change every translucent result. A half blend of black and white encodes to 128 in gamma space and to about 188 in linear light, so the existing hashes would all move, and each fragment would pay a decode and an encode. A caller that needs linear blending on these byte formats has to decode the source and the destination to linear light, blend there, and encode the result back to sRGB bytes itself. Converting the input colors alone does not produce a correctly encoded result, because the stored bytes would still hold linear values in an sRGB format. The byte formats provide no stage for that conversion; the opt-in `pixel` feature below adds a linear-light surface for flat CPU batches instead. The opt-in `color-space` feature below only tags which space a color is expressed in and leaves every conversion to the consumer.
 
 ```rust
 use risco::{DrawResult, Offscreen, PixelFormat};
@@ -256,6 +256,32 @@ fn main() -> risco::DrawResult {
 }
 
 #[cfg(not(feature = "tiles"))]
+fn main() {}
+```
+
+The opt-in `pixel` feature adds `Surface<P>`, an owned CPU surface whose pixel format is a compile-time type implementing the `Pixel` trait, beside the runtime `PixelFormat` enum above. The default `Surface` is `Surface<Rgba8>`, the premultiplied RGBA8 storage `Offscreen` uses, and it draws through the same rasterizer, soft SIMD kernels and retained plans included, landing identical bytes for the same clear and batch sequence. `Bgra8`, `Rgba8Straight` and `Bgra8Straight` are the other byte layouts as types and delegate the same way. `Rgba16` stores premultiplied `u16` channels in encoded space and `Rgba32F` stores premultiplied `f32` channels in linear light, decoding encoded vertex and clear colors before they blend, so a half blend of black and white stores 0.5 there. Wider and consumer formats draw flat batches through a generic scalar scan with the same coverage, top-left and Z-clip rules as the byte rasterizer, converting each fragment into the format working space before source-over; with the `blend` and `mask` features the separable blend modes and coverage masks composite in that working space too. A consumer format, such as an alpha-less CMYK print pixel, implements the channel count, the premultiplied conversions and an associated draw state, and instantiates only the generic scan and its own conversions: nothing is dispatched dynamically, and callers who never enable the feature compile none of it. `Surface` draws flat batches only; composition, world and textured layers, strip threads and executors stay on `Offscreen`.
+
+```rust
+#[cfg(feature = "pixel")]
+fn main() -> risco::DrawResult {
+    use risco::{Batch, Rect, Rgba32F, Surface};
+    let mut batch = Batch::default();
+    batch.canvas().rect(Rect::new(0., 0., 8., 8.), [255, 255, 255, 128])?;
+    // Linear-light storage: half-alpha white over black is 0.5.
+    let mut target = Surface::<Rgba32F>::new(8, 8)?;
+    target.clear([0, 0, 0, 255]);
+    target.draw_batch(&batch);
+    let pixel = target.pixel(4, 4).unwrap().0;
+    assert!((pixel[0] - 128. / 255.).abs() < 1e-6);
+    // The default surface is premultiplied RGBA8, byte for byte
+    // the storage `Offscreen` uses.
+    let mut bytes: Surface = Surface::new(8, 8)?;
+    bytes.clear([9, 16, 33, 255]);
+    assert_eq!(bytes.pixel(0, 0).unwrap().0, [9, 16, 33, 255]);
+    Ok(())
+}
+
+#[cfg(not(feature = "pixel"))]
 fn main() {}
 ```
 
