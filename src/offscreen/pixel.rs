@@ -2863,4 +2863,27 @@ mod tests {
         wide.draw_batch(&batch);
         assert_within_one_step(&bytes16(&wide), offscreen.pixels());
     }
+
+    #[cfg(all(feature = "soft", feature = "std"))]
+    #[test]
+    fn direct_trait_calls_with_short_slices_stay_in_bounds() {
+        // The trait entry points are safe API over a caller
+        // slice: a slice shorter than the named surface
+        // must not dispatch strips over memory it does not
+        // own, and a threaded clear with no depth buffer
+        // must not build a slice from a null base.
+        let mut state = crate::SoftState::new();
+        state.set_threads(4);
+        let mut short = [Rgba16::default(); 1];
+        Rgba16::clear(&mut short, 1024, 1024, [200, 100, 50, 255], &mut state);
+        assert_eq!(short[0], Rgba16([200 * 257, 100 * 257, 50 * 257, 65535]));
+        let mut surface = Surface::<Rgba16>::with_threads(1024, 1024, 4).unwrap();
+        surface.clear([200, 100, 50, 255]);
+        assert!(
+            surface
+                .pixels()
+                .iter()
+                .all(|pixel| *pixel == Rgba16([200 * 257, 100 * 257, 50 * 257, 65535]))
+        );
+    }
 }

@@ -187,6 +187,30 @@ fn dispatch<P: Pixel>(
     let Some(pool) = pool else {
         return false;
     };
+    // The trait entry points are safe API over a caller
+    // slice, so prove the slice covers the named surface
+    // before strips reconstruct row slices from its base.
+    // A short slice keeps the serial scan, whose indexing
+    // stays safe. Depth jobs likewise require a depth
+    // buffer covering the surface.
+    let Some(area) = (width as usize).checked_mul(height as usize) else {
+        return false;
+    };
+    if pixels.len() < area {
+        return false;
+    }
+    let needs_depth = match &job {
+        Job::Clear { fill_depth, .. } => *fill_depth,
+        Job::Flat { .. } => false,
+        Job::Backdrop { .. } => true,
+        #[cfg(feature = "soft")]
+        Job::World { .. } => true,
+        #[cfg(all(feature = "soft", feature = "mesh3d"))]
+        Job::Indexed { .. } => true,
+    };
+    if needs_depth && depth.as_ref().is_none_or(|depth| depth.len() < area) {
+        return false;
+    }
     let (depth_ptr, depth_len) = match depth {
         Some(depth) => (depth.as_mut_ptr(), depth.len()),
         None => (core::ptr::null_mut(), 0),
@@ -239,7 +263,9 @@ fn strip_run<P: Pixel>(ptr: *mut core::ffi::c_void, top: u32, bottom: u32, _id: 
     // world jobs read, and those dispatch only after the
     // composition sized the buffer.
     let depth = if depth_len == 0 {
-        unsafe { core::slice::from_raw_parts_mut(ctx.depth, 0) }
+        // An absent depth buffer is a null base; an empty
+        // slice still needs a valid pointer.
+        &mut [][..]
     } else {
         unsafe { core::slice::from_raw_parts_mut(ctx.depth.add(top as usize * width), depth_len) }
     };
