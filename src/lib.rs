@@ -15,12 +15,6 @@ extern crate alloc;
 
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
 mod platform;
-#[cfg(all(
-    any(target_os = "linux", target_os = "windows"),
-    feature = "window",
-    feature = "soft-present"
-))]
-pub use platform::CpuFrame;
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "wake"))]
 pub use platform::RedrawHandle;
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "embed"))]
@@ -30,6 +24,12 @@ pub use platform::{
     Control, Decorations, Event, Frame, NativeHandle, Pacing, Renderer, Window, WindowCapabilities,
     WindowOptions, WindowState, run, run_with_options, with_window, with_window_options,
 };
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    feature = "window",
+    feature = "soft-present"
+))]
+pub use platform::{CpuFrame, Damage, DamageRect};
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "input"))]
 pub use platform::{
     CursorShape, INPUT_QUEUE_CAPACITY, InputEvent, Key, PointerAxis, PointerButton, ResizeEdge,
@@ -49,6 +49,10 @@ use core::{
 #[cfg(all(not(feature = "std"), not(test)))]
 use float::Float as _;
 
+#[cfg(feature = "blend")]
+mod blend;
+#[cfg(feature = "blend")]
+pub use blend::{Blend, BlendMode, composite};
 mod canvas;
 pub use canvas::{
     Canvas, Clipped, Mark, Point, Rect, RectId, RectRun, Size, Transform2D, Transformed,
@@ -65,17 +69,29 @@ pub use text::{BitmapFont, Glyph};
 mod layout;
 #[cfg(feature = "text-layout")]
 pub use layout::{Graphemes, graphemes};
+#[cfg(feature = "font-provider")]
+mod font_provider;
+#[cfg(feature = "font-provider")]
+pub use font_provider::{
+    FontAtlas, FontMetrics, FontProvider, GlyphId, GlyphMetrics, ProviderGlyph,
+};
 mod error;
 pub use error::Error;
 mod float;
 mod offscreen;
+#[cfg(feature = "mask")]
+pub use offscreen::AlphaMask;
 #[cfg(feature = "soft")]
 pub use offscreen::SoftState;
 pub use offscreen::{Offscreen, PixelFormat, SurfaceMut};
 #[cfg(feature = "image")]
 mod image;
+#[cfg(any(feature = "paint", feature = "vector"))]
+mod paint;
 #[cfg(feature = "soft")]
 mod soft;
+#[cfg(feature = "soft-executor")]
+pub use soft::SoftExecutor;
 #[cfg(feature = "textures")]
 mod texture;
 #[cfg(feature = "vector")]
@@ -84,6 +100,10 @@ mod vector;
 pub use canvas::TextureCanvas;
 #[cfg(feature = "image")]
 pub use image::{Image, ImageRect};
+#[cfg(feature = "gradient")]
+pub use paint::{GradientStop, LinearGradient, RadialGradient};
+#[cfg(feature = "paint")]
+pub use paint::{Paint, PaintFilter, Solid, TexturePaint};
 #[cfg(feature = "textures")]
 pub use texture::{Texture, TexturedBatch, TexturedVertex};
 #[cfg(all(
@@ -233,6 +253,7 @@ const _: () = {
     } else {
         0
     };
+    let blend = if cfg!(feature = "blend") { 8 } else { 0 };
     let batch = size_of::<Vec<Vertex>>()
         + size_of::<usize>()
         + size_of::<Option<NonZeroU32>>()
@@ -240,6 +261,7 @@ const _: () = {
         + size_of::<Option<u32>>()
         + journal
         + scratch
+        + blend
         + size_of::<usize>();
     assert!(size_of::<Batch>() <= batch);
     assert!(size_of::<Scene>() <= batch * 3 + 16);
@@ -342,6 +364,10 @@ pub struct Batch {
     tracked: u32,
     // None means no cap beyond the ceiling growth already enforced.
     vertex_limit: Option<u32>,
+    // Blend mode for the whole batch. Only present with the
+    // `blend` feature, so non-users keep the exact batch layout.
+    #[cfg(feature = "blend")]
+    blend_mode: BlendMode,
 }
 
 pub(crate) fn reserve_exact<T>(values: &mut Vec<T>, count: usize) -> DrawResult {
@@ -438,6 +464,29 @@ impl Batch {
     /// when the batch has no cap past the usual `u32` ceiling.
     pub fn vertex_limit(&self) -> Option<usize> {
         self.vertex_limit.map(|limit| limit as usize)
+    }
+
+    /// Blend mode this batch draws with. The default is
+    /// [`BlendMode::SourceOver`]. Requires the `blend` feature.
+    #[cfg(feature = "blend")]
+    pub fn blend_mode(&self) -> BlendMode {
+        self.blend_mode
+    }
+
+    /// Set the blend mode for every triangle in this batch.
+    /// Requires the `blend` feature.
+    ///
+    /// The mode is batch state, not vertex state: changing it
+    /// uploads nothing and the next draw uses the new mode, so a
+    /// retained batch can switch modes between frames. A
+    /// non-source-over mode draws flat and backdrop layers on the
+    /// CPU targets through the scalar rasterizer; world layers
+    /// and the Vulkan renderer reject it with
+    /// [`Error::UnsupportedBlend`] before drawing. Clearing the
+    /// batch keeps the mode, like the vertex limit.
+    #[cfg(feature = "blend")]
+    pub fn set_blend_mode(&mut self, mode: BlendMode) {
+        self.blend_mode = mode;
     }
 
     /// Cap how many vertices this batch may hold.
@@ -576,6 +625,32 @@ impl Batch {
     /// rectangle, which progress bars rely on.
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Color) -> DrawResult {
         let corner = |x, y| Vertex::new([x, y, 0.], color);
+        self.quad([
+            corner(x, y),
+            corner(x + w, y),
+            corner(x + w, y + h),
+            corner(x, y + h),
+        ])
+    }
+
+    /// Append an axis-aligned rectangle painted by sampling `paint`
+    /// at its four corners. Raw like [`Batch::rect`]: values are
+    /// stored as given, including negative sizes and non-finite
+    /// coordinates, and the paint is sampled at the corners as
+    /// written. `Canvas::rect_paint` validates before delegating to
+    /// the checked path. Subdivide with
+    /// `Canvas::rect_paint_grid` when the paint varies piecewise or
+    /// nonlinearly across the rectangle.
+    #[cfg(feature = "paint")]
+    pub fn rect_paint<P: Paint + ?Sized>(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        paint: &P,
+    ) -> DrawResult {
+        let corner = |x, y| Vertex::new([x, y, 0.], paint.sample(Point { x, y }));
         self.quad([
             corner(x, y),
             corner(x + w, y),

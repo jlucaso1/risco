@@ -41,7 +41,7 @@ impl TextureCanvas<'_> {
     }
 
     /// True when no clip rectangle limits drawing.
-    #[cfg(feature = "vector-font")]
+    #[cfg(any(feature = "vector-font", feature = "font-provider"))]
     pub(crate) fn clip_is_unbounded(&self) -> bool {
         self.bounds == Some(Bounds::ALL)
     }
@@ -51,7 +51,7 @@ impl TextureCanvas<'_> {
     /// Rectangles that cannot be checked count as visible. A count
     /// built on this only sizes a reserve. Drawing still clips
     /// exactly and may need more room for clipped partials.
-    #[cfg(feature = "vector-font")]
+    #[cfg(any(feature = "vector-font", feature = "font-provider"))]
     pub(crate) fn glyph_visible(&self, dst: Rect) -> bool {
         let Some(bounds) = self.bounds else {
             return false;

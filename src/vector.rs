@@ -1,5 +1,6 @@
 #[cfg(all(not(feature = "std"), not(test)))]
 use crate::float::Float as _;
+use crate::paint::{Paint, Solid};
 use crate::{Batch, Canvas, Color, DrawResult, Error, Point, Rect, Vertex};
 use core::f64::consts::{PI, TAU};
 
@@ -105,6 +106,18 @@ fn vertex(p: Pt, color: Color, scale: f64) -> DrawResult<Vertex> {
     ))
 }
 
+#[inline]
+fn paint_vertex<P: Paint + ?Sized>(p: Pt, paint: &P, scale: f64) -> DrawResult<Vertex> {
+    vertex(
+        p,
+        paint.sample(Point {
+            x: p.x as f32,
+            y: p.y as f32,
+        }),
+        scale,
+    )
+}
+
 fn append_shape(
     batch: &mut Batch,
     triangles: usize,
@@ -197,9 +210,13 @@ struct RingPoint {
 }
 
 /// Fan from a centre to a boundary, plus the feather ring outside it.
-struct FanRing<'a> {
+struct FanRing<'a, P: Paint + ?Sized> {
     batch: &'a mut Batch,
+    paint: &'a P,
     centre: Vertex,
+    // Alpha scale of the core ring: below one only for shapes too
+    // small to cover a pixel, where the whole fan fades together.
+    core_scale: f64,
     first: Option<RingPoint>,
     prev: Option<RingPoint>,
     // Converted vertices for `prev`, filled on the first segment that
@@ -208,11 +225,13 @@ struct FanRing<'a> {
     prev_v: Option<(Vertex, Vertex)>,
 }
 
-impl<'a> FanRing<'a> {
-    fn new(batch: &'a mut Batch, centre: Vertex) -> Self {
+impl<'a, P: Paint + ?Sized> FanRing<'a, P> {
+    fn new(batch: &'a mut Batch, paint: &'a P, centre: Vertex, core_scale: f64) -> Self {
         Self {
             batch,
+            paint,
             centre,
+            core_scale,
             first: None,
             prev: None,
             prev_v: None,
@@ -220,10 +239,9 @@ impl<'a> FanRing<'a> {
     }
 
     fn convert(&self, point: RingPoint) -> DrawResult<(Vertex, Vertex)> {
-        let color = self.centre.color;
         Ok((
-            vertex(point.core, color, 1.)?,
-            vertex(point.outer, color, 0.)?,
+            paint_vertex(point.core, self.paint, self.core_scale)?,
+            paint_vertex(point.outer, self.paint, 0.)?,
         ))
     }
 
@@ -277,11 +295,11 @@ impl<'a> FanRing<'a> {
     }
 }
 
-fn emit_filled_circle(
+fn emit_filled_circle<P: Paint + ?Sized>(
     batch: &mut Batch,
     centre: Pt,
     radius: f64,
-    color: Color,
+    paint: &P,
     segments: usize,
 ) -> DrawResult {
     if radius == 0. {
@@ -294,7 +312,12 @@ fn emit_filled_circle(
     } else {
         (PI * radius * radius).clamp(0., 1.)
     };
-    let mut ring = FanRing::new(batch, vertex(centre, color, core_scale)?);
+    let mut ring = FanRing::new(
+        batch,
+        paint,
+        paint_vertex(centre, paint, core_scale)?,
+        core_scale,
+    );
     // Rotate the direction by one step per segment instead of calling
     // sin_cos per segment. Over at most 512 steps the accumulated
     // rounding stays far below the 0.125 px edge tolerance.
@@ -314,11 +337,11 @@ fn emit_filled_circle(
     ring.finish()
 }
 
-fn emit_filled_rounded_rect(
+fn emit_filled_rounded_rect<P: Paint + ?Sized>(
     batch: &mut Batch,
     rect: Rect,
     radius: f32,
-    color: Color,
+    paint: &P,
     segments: usize,
 ) -> DrawResult {
     let (x, y) = (f64::from(rect.origin.x), f64::from(rect.origin.y));
@@ -339,9 +362,14 @@ fn emit_filled_rounded_rect(
     };
     let centre = Pt::new(x + w / 2., y + h / 2.);
 
-    let mut ring = FanRing::new(batch, vertex(centre, color, core_scale)?);
+    let mut ring = FanRing::new(
+        batch,
+        paint,
+        paint_vertex(centre, paint, core_scale)?,
+        core_scale,
+    );
 
-    let feed = |ring: &mut FanRing<'_>, core: Pt, normal: Pt| -> DrawResult {
+    let feed = |ring: &mut FanRing<'_, P>, core: Pt, normal: Pt| -> DrawResult {
         ring.feed(core, core.add(normal.scale(FEATHER)))
     };
 
@@ -392,9 +420,9 @@ struct Cross {
     right_outer: Pt,
 }
 
-struct Stroke<'a> {
+struct Stroke<'a, P: Paint + ?Sized> {
     batch: &'a mut Batch,
-    color: Color,
+    paint: &'a P,
     half: f64,
     core_dist: f64,
     outer_dist: f64,
@@ -409,18 +437,18 @@ struct Stroke<'a> {
     prev_cross_v: Option<[Vertex; 4]>,
 }
 
-impl<'a> Stroke<'a> {
+impl<'a, P: Paint + ?Sized> Stroke<'a, P> {
     fn new(
         batch: &'a mut Batch,
         width: f64,
-        color: Color,
+        paint: &'a P,
         caps: usize,
         dot_segments: usize,
     ) -> Self {
         let half = width / 2.;
         Self {
             batch,
-            color,
+            paint,
             half,
             core_dist: (half - HALF_FEATHER).max(0.),
             outer_dist: half + HALF_FEATHER,
@@ -470,10 +498,10 @@ impl<'a> Stroke<'a> {
 
     fn cross_vertices(&self, cross: &Cross) -> DrawResult<[Vertex; 4]> {
         Ok([
-            vertex(cross.left_outer, self.color, 0.)?,
-            vertex(cross.left_core, self.color, self.core_scale)?,
-            vertex(cross.right_core, self.color, self.core_scale)?,
-            vertex(cross.right_outer, self.color, 0.)?,
+            paint_vertex(cross.left_outer, self.paint, 0.)?,
+            paint_vertex(cross.left_core, self.paint, self.core_scale)?,
+            paint_vertex(cross.right_core, self.paint, self.core_scale)?,
+            paint_vertex(cross.right_outer, self.paint, 0.)?,
         ])
     }
 
@@ -518,15 +546,15 @@ impl<'a> Stroke<'a> {
                 centre.add(dir1.scale(self.outer_dist)),
             );
             self.batch.triangle([
-                vertex(centre, self.color, self.core_scale)?,
-                vertex(core0, self.color, self.core_scale)?,
-                vertex(core1, self.color, self.core_scale)?,
+                paint_vertex(centre, self.paint, self.core_scale)?,
+                paint_vertex(core0, self.paint, self.core_scale)?,
+                paint_vertex(core1, self.paint, self.core_scale)?,
             ])?;
             self.batch.quad([
-                vertex(core0, self.color, self.core_scale)?,
-                vertex(core1, self.color, self.core_scale)?,
-                vertex(outer1, self.color, 0.)?,
-                vertex(outer0, self.color, 0.)?,
+                paint_vertex(core0, self.paint, self.core_scale)?,
+                paint_vertex(core1, self.paint, self.core_scale)?,
+                paint_vertex(outer1, self.paint, 0.)?,
+                paint_vertex(outer0, self.paint, 0.)?,
             ])?;
             dir0 = dir1;
         }
@@ -569,7 +597,7 @@ impl<'a> Stroke<'a> {
                     self.batch,
                     centre,
                     self.half,
-                    self.color,
+                    self.paint,
                     self.dot_segments,
                 );
             }
@@ -586,29 +614,29 @@ impl<'a> Stroke<'a> {
     }
 }
 
-fn stroke_sampled(
+fn stroke_sampled<P: Paint + ?Sized>(
     batch: &mut Batch,
     width: f64,
-    color: Color,
+    paint: &P,
     segments: usize,
     dot_only: bool,
     points: impl Iterator<Item = Pt>,
 ) -> DrawResult {
     let (triangles, caps, dot_segments) = stroke_plan(segments, width, dot_only)?;
     append_shape(batch, triangles, |batch| {
-        stroke_points(batch, width, color, caps, dot_segments, points)
+        stroke_points(batch, width, paint, caps, dot_segments, points)
     })
 }
 
-fn stroke_points(
+fn stroke_points<P: Paint + ?Sized>(
     batch: &mut Batch,
     width: f64,
-    color: Color,
+    paint: &P,
     caps: usize,
     dot_segments: usize,
     points: impl IntoIterator<Item = Pt>,
 ) -> DrawResult {
-    let mut stroke = Stroke::new(batch, width, color, caps, dot_segments);
+    let mut stroke = Stroke::new(batch, width, paint, caps, dot_segments);
     for point in points {
         stroke.feed(point)?;
     }
@@ -616,10 +644,13 @@ fn stroke_points(
 }
 
 impl Canvas<'_> {
-    /// Stroke a line with round caps and a one-pixel feather centred on each
-    /// edge. A zero-length line draws a dot. Invalid input returns
-    /// `InvalidGeometry` and leaves the batch unchanged.
-    pub fn line(&mut self, a: Point, b: Point, width: f32, color: Color) -> DrawResult {
+    fn line_with<P: Paint + ?Sized>(
+        &mut self,
+        a: Point,
+        b: Point,
+        width: f32,
+        paint: &P,
+    ) -> DrawResult {
         let width = check_width(width)?;
         let (a, b) = (from_point(a)?, from_point(b)?);
         let margin = stroke_margin(width);
@@ -627,14 +658,16 @@ impl Canvas<'_> {
         check_representable(b, margin)?;
         let (triangles, caps, dot_segments) = stroke_plan(1, width, a == b)?;
         append_shape(self.batch, triangles, |batch| {
-            stroke_points(batch, width, color, caps, dot_segments, [a, b])
+            stroke_points(batch, width, paint, caps, dot_segments, [a, b])
         })
     }
 
-    /// Stroke a polyline. Joins are mitered and capped at four times the
-    /// half width. Empty input draws nothing and duplicates collapse, so a
-    /// slice holding one distinct point draws a dot.
-    pub fn polyline(&mut self, points: &[Point], width: f32, color: Color) -> DrawResult {
+    fn polyline_with<P: Paint + ?Sized>(
+        &mut self,
+        points: &[Point],
+        width: f32,
+        paint: &P,
+    ) -> DrawResult {
         let width = check_width(width)?;
         if points.is_empty() {
             return Ok(());
@@ -654,7 +687,7 @@ impl Canvas<'_> {
             stroke_points(
                 batch,
                 width,
-                color,
+                paint,
                 caps,
                 dot_segments,
                 points
@@ -664,11 +697,12 @@ impl Canvas<'_> {
         })
     }
 
-    /// Fill a circle with a one-pixel feather centred on its edge. Segment
-    /// count targets 0.125 pixels of sagitta but saturates at 512 segments,
-    /// past which the error can exceed the tolerance. A zero radius draws
-    /// nothing.
-    pub fn fill_circle(&mut self, centre: Point, radius: f32, color: Color) -> DrawResult {
+    fn fill_circle_with<P: Paint + ?Sized>(
+        &mut self,
+        centre: Point,
+        radius: f32,
+        paint: &P,
+    ) -> DrawResult {
         let centre = from_point(centre)?;
         if !radius.is_finite() || radius < 0. {
             return Err(Error::InvalidGeometry);
@@ -681,16 +715,16 @@ impl Canvas<'_> {
         let segments = arc_segments(radius, TAU, 8, MAX_CIRCLE_SEGMENTS);
         let triangles = checked_triangles(segments, 3)?;
         append_shape(self.batch, triangles, |batch| {
-            emit_filled_circle(batch, centre, radius, color, segments)
+            emit_filled_circle(batch, centre, radius, paint, segments)
         })
     }
 
-    /// Fill a rounded rectangle with a one-pixel feather centred on its
-    /// edge. Corner segments target 0.125 pixels of sagitta but saturate at
-    /// 64 per corner, past which the error can exceed the tolerance.
-    /// `radius` above half the smaller side clamps to that half. A zero
-    /// width or height draws nothing.
-    pub fn fill_rounded_rect(&mut self, rect: Rect, radius: f32, color: Color) -> DrawResult {
+    fn fill_rounded_rect_with<P: Paint + ?Sized>(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        paint: &P,
+    ) -> DrawResult {
         crate::canvas::check_rect(rect)?;
         if !radius.is_finite() || radius < 0. {
             return Err(Error::InvalidGeometry);
@@ -715,21 +749,17 @@ impl Canvas<'_> {
             .ok_or(Error::CapacityOverflow)?;
         let triangles = checked_triangles(points, 3)?;
         append_shape(self.batch, triangles, |batch| {
-            emit_filled_rounded_rect(batch, rect, radius, color, segments)
+            emit_filled_rounded_rect(batch, rect, radius, paint, segments)
         })
     }
 
-    /// Stroke a quadratic Bezier with round caps and the feather from
-    /// [`Canvas::line`]. Segment count targets 0.125 pixels of chord error
-    /// but saturates at 512 segments, past which the error can exceed the
-    /// tolerance.
-    pub fn quadratic_bezier(
+    fn quadratic_bezier_with<P: Paint + ?Sized>(
         &mut self,
         start: Point,
         control: Point,
         end: Point,
         width: f32,
-        color: Color,
+        paint: &P,
     ) -> DrawResult {
         let width = check_width(width)?;
         let (start, control, end) = (from_point(start)?, from_point(control)?, from_point(end)?);
@@ -741,7 +771,7 @@ impl Canvas<'_> {
         stroke_sampled(
             self.batch,
             width,
-            color,
+            paint,
             segments,
             start == control && control == end,
             (0..=segments)
@@ -749,16 +779,14 @@ impl Canvas<'_> {
         )
     }
 
-    /// Stroke a cubic Bezier. Tessellation, caps and validation match
-    /// [`Canvas::quadratic_bezier`].
-    pub fn cubic_bezier(
+    fn cubic_bezier_with<P: Paint + ?Sized>(
         &mut self,
         start: Point,
         control1: Point,
         control2: Point,
         end: Point,
         width: f32,
-        color: Color,
+        paint: &P,
     ) -> DrawResult {
         let width = check_width(width)?;
         let (start, control1, control2, end) = (
@@ -776,7 +804,7 @@ impl Canvas<'_> {
         stroke_sampled(
             self.batch,
             width,
-            color,
+            paint,
             segments,
             dot_only,
             (0..=segments).map(|index| {
@@ -789,6 +817,164 @@ impl Canvas<'_> {
                 )
             }),
         )
+    }
+
+    /// Stroke a line with round caps and a one-pixel feather centred on each
+    /// edge. A zero-length line draws a dot. Invalid input returns
+    /// `InvalidGeometry` and leaves the batch unchanged.
+    #[inline]
+    pub fn line(&mut self, a: Point, b: Point, width: f32, color: Color) -> DrawResult {
+        self.line_with(a, b, width, &Solid(color))
+    }
+
+    /// Stroke a line painted by sampling `paint` at the emitted
+    /// vertices. Geometry, caps, feather and validation match
+    /// [`Canvas::line`]; feather vertices keep the sampled RGB and
+    /// scale the sampled alpha.
+    #[cfg(feature = "paint")]
+    #[inline]
+    pub fn line_paint<P: Paint + ?Sized>(
+        &mut self,
+        a: Point,
+        b: Point,
+        width: f32,
+        paint: &P,
+    ) -> DrawResult {
+        self.line_with(a, b, width, paint)
+    }
+
+    /// Stroke a polyline. Joins are mitered and capped at four times the
+    /// half width. Empty input draws nothing and duplicates collapse, so a
+    /// slice holding one distinct point draws a dot.
+    #[inline]
+    pub fn polyline(&mut self, points: &[Point], width: f32, color: Color) -> DrawResult {
+        self.polyline_with(points, width, &Solid(color))
+    }
+
+    /// Stroke a polyline painted by sampling `paint` at the emitted
+    /// vertices. Geometry, joins, caps and validation match
+    /// [`Canvas::polyline`].
+    #[cfg(feature = "paint")]
+    #[inline]
+    pub fn polyline_paint<P: Paint + ?Sized>(
+        &mut self,
+        points: &[Point],
+        width: f32,
+        paint: &P,
+    ) -> DrawResult {
+        self.polyline_with(points, width, paint)
+    }
+
+    /// Fill a circle with a one-pixel feather centred on its edge. Segment
+    /// count targets 0.125 pixels of sagitta but saturates at 512 segments,
+    /// past which the error can exceed the tolerance. A zero radius draws
+    /// nothing.
+    #[inline]
+    pub fn fill_circle(&mut self, centre: Point, radius: f32, color: Color) -> DrawResult {
+        self.fill_circle_with(centre, radius, &Solid(color))
+    }
+
+    /// Fill a circle painted by sampling `paint` at the centre and
+    /// ring vertices. Geometry, feather and validation match
+    /// [`Canvas::fill_circle`]; a radial paint centred on the circle
+    /// follows the fan exactly at the centre and the ring.
+    #[cfg(feature = "paint")]
+    #[inline]
+    pub fn fill_circle_paint<P: Paint + ?Sized>(
+        &mut self,
+        centre: Point,
+        radius: f32,
+        paint: &P,
+    ) -> DrawResult {
+        self.fill_circle_with(centre, radius, paint)
+    }
+
+    /// Fill a rounded rectangle with a one-pixel feather centred on its
+    /// edge. Corner segments target 0.125 pixels of sagitta but saturate at
+    /// 64 per corner, past which the error can exceed the tolerance.
+    /// `radius` above half the smaller side clamps to that half. A zero
+    /// width or height draws nothing.
+    #[inline]
+    pub fn fill_rounded_rect(&mut self, rect: Rect, radius: f32, color: Color) -> DrawResult {
+        self.fill_rounded_rect_with(rect, radius, &Solid(color))
+    }
+
+    /// Fill a rounded rectangle painted by sampling `paint` at the
+    /// emitted vertices. Geometry, feather and validation match
+    /// [`Canvas::fill_rounded_rect`].
+    #[cfg(feature = "paint")]
+    #[inline]
+    pub fn fill_rounded_rect_paint<P: Paint + ?Sized>(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        paint: &P,
+    ) -> DrawResult {
+        self.fill_rounded_rect_with(rect, radius, paint)
+    }
+
+    /// Stroke a quadratic Bezier with round caps and the feather from
+    /// [`Canvas::line`]. Segment count targets 0.125 pixels of chord error
+    /// but saturates at 512 segments, past which the error can exceed the
+    /// tolerance.
+    #[inline]
+    pub fn quadratic_bezier(
+        &mut self,
+        start: Point,
+        control: Point,
+        end: Point,
+        width: f32,
+        color: Color,
+    ) -> DrawResult {
+        self.quadratic_bezier_with(start, control, end, width, &Solid(color))
+    }
+
+    /// Stroke a quadratic Bezier painted by sampling `paint` at the
+    /// emitted vertices. Tessellation, caps and validation match
+    /// [`Canvas::quadratic_bezier`].
+    #[cfg(feature = "paint")]
+    #[inline]
+    pub fn quadratic_bezier_paint<P: Paint + ?Sized>(
+        &mut self,
+        start: Point,
+        control: Point,
+        end: Point,
+        width: f32,
+        paint: &P,
+    ) -> DrawResult {
+        self.quadratic_bezier_with(start, control, end, width, paint)
+    }
+
+    /// Stroke a cubic Bezier. Tessellation, caps and validation match
+    /// [`Canvas::quadratic_bezier`].
+    #[inline]
+    pub fn cubic_bezier(
+        &mut self,
+        start: Point,
+        control1: Point,
+        control2: Point,
+        end: Point,
+        width: f32,
+        color: Color,
+    ) -> DrawResult {
+        self.cubic_bezier_with(start, control1, control2, end, width, &Solid(color))
+    }
+
+    /// Stroke a cubic Bezier painted by sampling `paint` at the
+    /// emitted vertices. Tessellation, caps and validation match
+    /// [`Canvas::cubic_bezier`].
+    #[cfg(feature = "paint")]
+    #[inline]
+    pub fn cubic_bezier_paint<P: Paint + ?Sized>(
+        &mut self,
+        start: Point,
+        control1: Point,
+        control2: Point,
+        end: Point,
+        width: f32,
+        paint: &P,
+    ) -> DrawResult {
+        self.cubic_bezier_with(start, control1, control2, end, width, paint)
     }
 }
 

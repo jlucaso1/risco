@@ -6,6 +6,11 @@ use crate::{
 };
 use alloc::vec::Vec;
 
+#[cfg(feature = "mask")]
+mod mask;
+#[cfg(feature = "mask")]
+pub use mask::AlphaMask;
+
 /// Reusable drawing state behind the CPU surfaces: the depth
 /// buffer, any retained plan streams, the strip-job scratch plans
 /// and the worker pool. [`Offscreen`] owns one together with its
@@ -30,10 +35,10 @@ pub struct SoftState {
     #[cfg(feature = "textures")]
     texture_session: u64,
     cache: core::cell::UnsafeCell<Vec<crate::soft::PlanCache>>,
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", feature = "soft-executor"))]
     scratch: core::cell::UnsafeCell<crate::soft::ScratchPlans>,
-    #[cfg(feature = "std")]
-    pool: Option<crate::soft::WorkerPool>,
+    #[cfg(any(feature = "std", feature = "soft-executor"))]
+    pool: Option<crate::soft::StripPool>,
     extent: [u32; 2],
 }
 
@@ -49,7 +54,7 @@ impl SoftState {
             #[cfg(feature = "textures")]
             texture_session: 0,
             cache: core::cell::UnsafeCell::new(Vec::new()),
-            #[cfg(feature = "std")]
+            #[cfg(any(feature = "std", feature = "soft-executor"))]
             scratch: core::cell::UnsafeCell::new(crate::soft::ScratchPlans {
                 world_segments: Vec::new(),
                 world_total: 0,
@@ -61,7 +66,7 @@ impl SoftState {
                 batch_steps: Vec::new(),
                 sim_depth: Vec::new(),
             }),
-            #[cfg(feature = "std")]
+            #[cfg(any(feature = "std", feature = "soft-executor"))]
             pool: None,
             extent: [0, 0],
         }
@@ -74,18 +79,31 @@ impl SoftState {
     pub fn set_threads(&mut self, threads: usize) {
         if threads <= 1 {
             self.pool = None;
-        } else if self
-            .pool
-            .as_ref()
-            .is_none_or(|pool| pool.threads() != threads.min(crate::soft::pool::MAX_THREADS))
-        {
-            self.pool = Some(crate::soft::WorkerPool::new(threads));
+        } else if self.pool.as_ref().is_none_or(|pool| {
+            pool.std_threads() != Some(threads.min(crate::soft::pool::MAX_THREADS))
+        }) {
+            self.pool = Some(crate::soft::StripPool::std(threads));
         }
+    }
+
+    /// Draw through a caller-supplied executor instead of the
+    /// `std` worker pool. Requires the `soft-executor` feature,
+    /// which implies `soft`. The executor participant count is
+    /// read once here and clamped to 64; a count of 0 or 1
+    /// installs nothing, drops any pool and keeps draws
+    /// single-threaded. Installing replaces any pool or
+    /// executor already present, and steady draws on the
+    /// installed executor allocate nothing. Output bytes match
+    /// the single-thread path and every other participant
+    /// count. See [`crate::SoftExecutor`] for the contract.
+    #[cfg(feature = "soft-executor")]
+    pub fn set_executor<E: crate::SoftExecutor + 'static>(&mut self, executor: E) {
+        self.pool = crate::soft::StripPool::executor(executor);
     }
 
     /// Strip count draws through borrowed surfaces split across,
     /// counting the calling thread. Always at least 1.
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", feature = "soft-executor"))]
     pub fn threads(&self) -> usize {
         self.pool.as_ref().map_or(1, |pool| pool.threads())
     }
@@ -342,6 +360,32 @@ impl PixelFormat {
         self.swapped(logical)
     }
 
+    /// Stored bytes for one logical premultiplied RGBA pixel
+    /// held as floats in `[0, 1]`. Straight storage divides the
+    /// float color by the float alpha before rounding: rounding
+    /// the premultiplied color to bytes first would destroy it
+    /// at low alpha, where one premultiplied step spans most of
+    /// the straight range.
+    #[cfg(feature = "blend")]
+    #[inline]
+    pub(crate) fn store_premultiplied_float(self, premult: [f32; 4]) -> Color {
+        let alpha = premult[3].clamp(0., 1.);
+        if alpha <= 0. {
+            return [0, 0, 0, 0];
+        }
+        let logical = if self.premultiplied() {
+            premult.map(|c| (c.clamp(0., 1.) * 255. + 0.5) as u8)
+        } else {
+            [
+                ((premult[0] / alpha).clamp(0., 1.) * 255. + 0.5) as u8,
+                ((premult[1] / alpha).clamp(0., 1.) * 255. + 0.5) as u8,
+                ((premult[2] / alpha).clamp(0., 1.) * 255. + 0.5) as u8,
+                (alpha * 255. + 0.5) as u8,
+            ]
+        };
+        self.swapped(logical)
+    }
+
     /// Logical premultiplied RGBA pixel recovered from stored
     /// bytes. Straight storage premultiplies with rounding, so
     /// the recovered premultiplied value can differ from the
@@ -427,9 +471,10 @@ pub(crate) fn blend_over_stored_straight(pixel: &mut [u8; 4], src: [f64; 4], swa
 /// after warmup. With the `soft` feature, a retained stream
 /// allocates its snapshot and plans on its first build and a
 /// world composition allocates its depth buffer on its first
-/// use. Both are then reused. With the `soft` and `std`
-/// features the pixel buffer sits behind an interior cell for
-/// the deferred clear, so an `Offscreen` cannot be shared by
+/// use. Both are then reused. With strip dispatch compiled
+/// (`std` or `soft-executor` beside `soft`) the pixel buffer
+/// sits behind an interior cell for the deferred clear, so an
+/// `Offscreen` cannot be shared by
 /// reference across threads there. Moving one to another
 /// thread still works.
 /// Callers that already own compatible memory draw into it in
@@ -438,9 +483,9 @@ pub struct Offscreen {
     width: u32,
     height: u32,
     format: PixelFormat,
-    #[cfg(all(feature = "soft", feature = "std"))]
+    #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
     pixels: core::cell::UnsafeCell<Vec<u8>>,
-    #[cfg(not(all(feature = "soft", feature = "std")))]
+    #[cfg(not(all(feature = "soft", any(feature = "std", feature = "soft-executor"))))]
     pixels: Vec<u8>,
     #[cfg(feature = "soft")]
     state: SoftState,
@@ -456,7 +501,7 @@ pub struct Offscreen {
     // frame is already partial in that case, matching how
     // other draw panics leave the target, and the next clear
     // or resize resets the state.
-    #[cfg(all(feature = "soft", feature = "std"))]
+    #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
     pending_clear: core::cell::Cell<Option<Color>>,
 }
 
@@ -520,21 +565,21 @@ impl Offscreen {
             width,
             height,
             format,
-            #[cfg(all(feature = "soft", feature = "std"))]
+            #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
             pixels: core::cell::UnsafeCell::new(pixels),
-            #[cfg(not(all(feature = "soft", feature = "std")))]
+            #[cfg(not(all(feature = "soft", any(feature = "std", feature = "soft-executor"))))]
             pixels,
             #[cfg(feature = "soft")]
             state: SoftState {
                 extent: [width, height],
                 ..SoftState::new()
             },
-            #[cfg(all(feature = "soft", feature = "std"))]
+            #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
             pending_clear: core::cell::Cell::new(None),
         })
     }
 
-    #[cfg(all(feature = "soft", feature = "std"))]
+    #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
     fn buf(&self) -> &Vec<u8> {
         // SAFETY: Reads through the cell happen only after
         // `materialize_pending`, and `Offscreen` is not Sync, so
@@ -547,24 +592,24 @@ impl Offscreen {
         unsafe { &*self.pixels.get() }
     }
 
-    #[cfg(not(all(feature = "soft", feature = "std")))]
+    #[cfg(not(all(feature = "soft", any(feature = "std", feature = "soft-executor"))))]
     fn buf(&self) -> &Vec<u8> {
         &self.pixels
     }
 
-    #[cfg(all(feature = "soft", feature = "std"))]
+    #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
     fn buf_mut(&mut self) -> &mut Vec<u8> {
         self.pixels.get_mut()
     }
 
-    #[cfg(not(all(feature = "soft", feature = "std")))]
+    #[cfg(not(all(feature = "soft", any(feature = "std", feature = "soft-executor"))))]
     fn buf_mut(&mut self) -> &mut Vec<u8> {
         &mut self.pixels
     }
 
     /// Apply a deferred clear serially. Runs on every reader so
     /// a pending color is never observable as stale pixels.
-    #[cfg(all(feature = "soft", feature = "std"))]
+    #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
     fn materialize_pending(&self) {
         if let Some(color) = self.pending_clear.take() {
             // SAFETY: Same disjointness contract as `buf`. The
@@ -578,7 +623,7 @@ impl Offscreen {
         }
     }
 
-    #[cfg(not(all(feature = "soft", feature = "std")))]
+    #[cfg(not(all(feature = "soft", any(feature = "std", feature = "soft-executor"))))]
     fn materialize_pending(&self) {}
 
     /// Create a target that draws batches across `threads` raster
@@ -606,10 +651,34 @@ impl Offscreen {
         self.state.set_threads(threads);
     }
 
+    /// Create a target that draws batches across the strips of
+    /// a caller-supplied executor. Requires the `soft-executor`
+    /// feature. See [`Offscreen::set_executor`].
+    #[cfg(feature = "soft-executor")]
+    pub fn with_executor<E: crate::SoftExecutor + 'static>(
+        width: u32,
+        height: u32,
+        executor: E,
+    ) -> DrawResult<Self> {
+        let mut target = Self::new(width, height)?;
+        target.set_executor(executor);
+        Ok(target)
+    }
+
+    /// Split later draws across a caller-supplied executor
+    /// instead of the `std` worker pool, so risco spawns no
+    /// threads of its own. Requires the `soft-executor`
+    /// feature. The clamping, replacement and identity rules
+    /// match [`SoftState::set_executor`].
+    #[cfg(feature = "soft-executor")]
+    pub fn set_executor<E: crate::SoftExecutor + 'static>(&mut self, executor: E) {
+        self.state.set_executor(executor);
+    }
+
     /// Strip count later draws split across, counting the calling
-    /// thread. Always at least 1. Requires the `soft` and `std`
-    /// features.
-    #[cfg(all(feature = "soft", feature = "std"))]
+    /// thread. Always at least 1. Requires the `soft` feature
+    /// with `std` or `soft-executor`.
+    #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
     pub fn threads(&self) -> usize {
         self.state.threads()
     }
@@ -744,7 +813,7 @@ impl Offscreen {
                 reserve_exact(buf, additional)?;
             }
         }
-        #[cfg(all(feature = "soft", feature = "std"))]
+        #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
         {
             // Resize zero-fills below, which supersedes any
             // deferred clear color. Taken only after the
@@ -768,13 +837,13 @@ impl Offscreen {
     }
 
     fn target(&mut self) -> Target<'_> {
-        #[cfg(all(feature = "soft", feature = "std"))]
+        #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
         let pending_clear = self.pending_clear.take();
-        #[cfg(not(all(feature = "soft", feature = "std")))]
+        #[cfg(not(all(feature = "soft", any(feature = "std", feature = "soft-executor"))))]
         let pending_clear = None;
-        #[cfg(all(feature = "soft", feature = "std"))]
+        #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
         let pixels = self.pixels.get_mut();
-        #[cfg(not(all(feature = "soft", feature = "std")))]
+        #[cfg(not(all(feature = "soft", any(feature = "std", feature = "soft-executor"))))]
         let pixels = &mut self.pixels;
         Target {
             pixels,
@@ -793,9 +862,9 @@ impl Offscreen {
             depth: &mut self.state.depth,
             #[cfg(feature = "soft")]
             cache: &self.state.cache,
-            #[cfg(all(feature = "soft", feature = "std"))]
+            #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
             scratch: &self.state.scratch,
-            #[cfg(all(feature = "soft", feature = "std"))]
+            #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
             pool: self.state.pool.as_ref(),
             #[cfg(feature = "soft")]
             simd_batch_ok: true,
@@ -815,7 +884,7 @@ impl Offscreen {
 
     /// Fill every pixel with one straight color, stored premultiplied.
     pub fn clear(&mut self, color: Color) {
-        #[cfg(all(feature = "soft", feature = "std"))]
+        #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
         if self.state.pool.is_some() {
             // Defer the fill: the next dispatched draw fills its
             // own rows with this color before drawing, and
@@ -870,6 +939,45 @@ impl Offscreen {
         self.target().draw_batch_z::<false>(batch);
     }
 
+    /// Draw one batch with a compile-time blend function, with
+    /// the flat semantics [`Offscreen::draw_batch`] describes.
+    /// Requires the `blend` feature.
+    ///
+    /// The explicit `blend` overrides the batch mode for this
+    /// draw only. Coverage, interpolation and clipping match
+    /// `draw_batch`; compositing is [`crate::composite`] per
+    /// pixel on the scalar rasterizer, so the result rounds once
+    /// from the premultiplied value even in straight-alpha
+    /// formats, where a source-over function can differ from the
+    /// `draw_batch` fast path by one step at low alpha. A fully
+    /// transparent fragment leaves the stored pixel byte for byte
+    /// unchanged in every format.
+    #[cfg(feature = "blend")]
+    pub fn draw_batch_with_blend<B: crate::Blend>(&mut self, blend: &B, batch: &Batch) {
+        self.target().draw_batch_blended::<false, B>(blend, batch);
+    }
+
+    /// Draw one batch through an [`AlphaMask`], with the flat
+    /// semantics [`Offscreen::draw_batch`] describes and the
+    /// mask value at each destination pixel multiplying the
+    /// fragment alpha of every covered triangle before the
+    /// source-over blend. A mask value of 255 draws exactly as
+    /// unmasked and 0, including every pixel outside the mask,
+    /// draws nothing, so a rounded-rectangle mask is an
+    /// antialiased clip and an alpha surface is a coverage
+    /// stencil. Overlapping translucent triangles each pay the
+    /// mask once. With the `blend` feature a non-source-over
+    /// batch composites under its blend mode, the mask scaling
+    /// the fragment alpha first. The masked path is a scalar scan on the
+    /// calling thread in every format, allocates nothing, and
+    /// its pixels do not depend on the strip thread count.
+    /// Callers that never mask keep the unmasked paths and
+    /// their cost unchanged.
+    #[cfg(feature = "mask")]
+    pub fn draw_batch_masked(&mut self, batch: &Batch, mask: AlphaMask<'_>) {
+        self.target().draw_batch_masked(batch, mask);
+    }
+
     /// Clear to the composition color, then draw each flat layer in
     /// array order. A backdrop layer draws like `Flat` here: the CPU
     /// target has no depth, and a nonempty world layer is rejected
@@ -901,7 +1009,7 @@ impl Offscreen {
         if composition_needs_depth(scene) {
             crate::soft::ensure_depth_buffer(&mut self.state.depth, self.width, self.height)?;
         }
-        #[cfg(all(feature = "soft", feature = "std"))]
+        #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
         {
             // A validation error must leave a deferred clear
             // pending and the pixels untouched, so hand the
@@ -916,7 +1024,7 @@ impl Offscreen {
             }
             result
         }
-        #[cfg(not(all(feature = "soft", feature = "std")))]
+        #[cfg(not(all(feature = "soft", any(feature = "std", feature = "soft-executor"))))]
         self.target().draw_composition(scene)
     }
 }
@@ -951,7 +1059,7 @@ fn composition_needs_depth<const N: usize>(scene: &Composition<'_, N>) -> bool {
 /// The composition clear rides the wake those draws already pay:
 /// dispatching it beside them is nearly free, while a clear
 /// before only serial draws pays a wake of its own.
-#[cfg(all(feature = "soft", feature = "std"))]
+#[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
 fn composition_parallel_ahead<const N: usize>(
     scene: &Composition<'_, N>,
     width: u32,
@@ -1074,7 +1182,7 @@ enum SurfaceState<'a> {
 
 #[cfg(feature = "soft")]
 impl SurfaceState<'_> {
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", feature = "soft-executor"))]
     fn get(&self) -> &SoftState {
         match self {
             Self::Owned(state) => state,
@@ -1119,10 +1227,10 @@ pub(crate) struct Target<'a> {
     pub(crate) depth: &'a mut [f32],
     #[cfg(feature = "soft")]
     pub(crate) cache: &'a core::cell::UnsafeCell<Vec<crate::soft::PlanCache>>,
-    #[cfg(all(feature = "soft", feature = "std"))]
+    #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
     pub(crate) scratch: &'a core::cell::UnsafeCell<crate::soft::ScratchPlans>,
-    #[cfg(all(feature = "soft", feature = "std"))]
-    pub(crate) pool: Option<&'a crate::soft::WorkerPool>,
+    #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
+    pub(crate) pool: Option<&'a crate::soft::StripPool>,
     #[cfg(feature = "soft")]
     pub(crate) simd_batch_ok: bool,
     #[cfg(feature = "soft")]
@@ -1288,10 +1396,38 @@ impl<'a> SurfaceMut<'a> {
         self.state.get_mut().set_threads(threads);
     }
 
+    /// Wrap caller memory as a drawing surface that draws
+    /// batches across the strips of a caller-supplied
+    /// executor. Requires the `soft-executor` feature. See
+    /// [`SurfaceMut::set_executor`].
+    #[cfg(feature = "soft-executor")]
+    pub fn with_executor<E: crate::SoftExecutor + 'static>(
+        pixels: &'a mut [u8],
+        width: u32,
+        height: u32,
+        stride: usize,
+        executor: E,
+    ) -> DrawResult<Self> {
+        let mut surface = Self::new(pixels, width, height, stride)?;
+        surface.set_executor(executor);
+        Ok(surface)
+    }
+
+    /// Split later draws across a caller-supplied executor
+    /// instead of the `std` worker pool. Requires the
+    /// `soft-executor` feature. On a borrowed state the
+    /// executor persists across surfaces with the state. The
+    /// clamping, replacement and identity rules match
+    /// [`SoftState::set_executor`].
+    #[cfg(feature = "soft-executor")]
+    pub fn set_executor<E: crate::SoftExecutor + 'static>(&mut self, executor: E) {
+        self.state.get_mut().set_executor(executor);
+    }
+
     /// Strip count later draws split across, counting the calling
-    /// thread. Always at least 1. Requires the `soft` and `std`
-    /// features.
-    #[cfg(all(feature = "soft", feature = "std"))]
+    /// thread. Always at least 1. Requires the `soft` feature
+    /// with `std` or `soft-executor`.
+    #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
     pub fn threads(&self) -> usize {
         self.state.get().threads()
     }
@@ -1353,9 +1489,9 @@ impl<'a> SurfaceMut<'a> {
             depth: &mut state.depth,
             #[cfg(feature = "soft")]
             cache: &state.cache,
-            #[cfg(all(feature = "soft", feature = "std"))]
+            #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
             scratch: &state.scratch,
-            #[cfg(all(feature = "soft", feature = "std"))]
+            #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
             pool: state.pool.as_ref(),
             #[cfg(feature = "soft")]
             simd_batch_ok: true,
@@ -1415,6 +1551,23 @@ impl<'a> SurfaceMut<'a> {
         self.target().draw_batch_z::<false>(batch);
     }
 
+    /// Draw one batch with a compile-time blend function, as
+    /// [`Offscreen::draw_batch_with_blend`] describes, against
+    /// the bytes already in the borrowed memory.
+    #[cfg(feature = "blend")]
+    pub fn draw_batch_with_blend<B: crate::Blend>(&mut self, blend: &B, batch: &Batch) {
+        self.target().draw_batch_blended::<false, B>(blend, batch);
+    }
+
+    /// Draw one batch through an [`AlphaMask`], as
+    /// [`Offscreen::draw_batch_masked`] describes, blending
+    /// against the bytes already in the borrowed memory read
+    /// in the surface format. Padding bytes stay untouched.
+    #[cfg(feature = "mask")]
+    pub fn draw_batch_masked(&mut self, batch: &Batch, mask: AlphaMask<'_>) {
+        self.target().draw_batch_masked(batch, mask);
+    }
+
     /// Clear to the composition color, then draw each flat layer in
     /// array order, as [`Offscreen::draw_composition`] describes.
     /// A nonempty world or textured layer returns
@@ -1442,7 +1595,7 @@ impl Target<'_> {
         // color taken into this target is overwritten, never
         // applied.
         self.pending_clear = None;
-        #[cfg(all(feature = "soft", feature = "std"))]
+        #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
         if self.dispatch_clear(color, false, false) {
             return;
         }
@@ -1519,7 +1672,17 @@ impl Target<'_> {
     // that places every fragment at the far plane. The const flag
     // keeps the flat path free of the extra check.
     pub(crate) fn draw_batch_z<const IGNORE_Z: bool>(&mut self, batch: &Batch) {
-        #[cfg(all(feature = "soft", feature = "std"))]
+        // A non-source-over batch never enters the dispatch,
+        // retained-stream, rect-pair or SIMD paths, which are all
+        // source-over only. The check is one compare per batch
+        // and compiles away without the `blend` feature.
+        #[cfg(feature = "blend")]
+        if !batch.blend_mode().is_source_over() {
+            let mode = batch.blend_mode();
+            self.draw_batch_blended::<IGNORE_Z, _>(&mode, batch);
+            return;
+        }
+        #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
         if self.dispatch_batch_z::<IGNORE_Z>(batch) {
             return;
         }
@@ -1548,6 +1711,176 @@ impl Target<'_> {
         if index < triangles.len() {
             self.draw_triangle_z::<IGNORE_Z>(&triangles[index]);
         }
+    }
+
+    /// Scalar draw of one batch under an explicit blend function.
+    /// Coverage, Z clipping and interpolation reuse the same
+    /// nodes, edge weights and top-left rule as the source-over
+    /// scan, so a blended batch covers exactly the pixels the
+    /// same batch covers source-over; only the per-pixel
+    /// composite differs. No rect-pair, stream or SIMD shortcut
+    /// runs here, and nothing allocates.
+    #[cfg(feature = "blend")]
+    pub(crate) fn draw_batch_blended<const IGNORE_Z: bool, B: crate::Blend>(
+        &mut self,
+        blend: &B,
+        batch: &Batch,
+    ) {
+        self.materialize_pending();
+        for tri in batch.vertices().as_chunks::<3>().0 {
+            self.draw_triangle_blended::<IGNORE_Z, B>(blend, tri);
+        }
+    }
+
+    #[cfg(feature = "blend")]
+    fn draw_triangle_blended<const IGNORE_Z: bool, B: crate::Blend>(
+        &mut self,
+        blend: &B,
+        tri: &[Vertex; 3],
+    ) {
+        // Same flattening, finiteness and Z-clip decisions as
+        // `draw_triangle_z`; only the rasterizer differs.
+        let flattened;
+        let tri = if IGNORE_Z {
+            flattened = tri.map(|mut vertex| {
+                if vertex.position[2].is_finite() {
+                    vertex.position[2] = 0.;
+                }
+                vertex
+            });
+            &flattened
+        } else {
+            tri
+        };
+        let (p0, p1, p2) = (tri[0].position, tri[1].position, tri[2].position);
+        if !(p0[0].is_finite()
+            && p0[1].is_finite()
+            && p0[2].is_finite()
+            && p1[0].is_finite()
+            && p1[1].is_finite()
+            && p1[2].is_finite()
+            && p2[0].is_finite()
+            && p2[1].is_finite()
+            && p2[2].is_finite())
+        {
+            return;
+        }
+        let min_z = min_f32(p0[2], min_f32(p1[2], p2[2]));
+        let max_z = max_f32(p0[2], max_f32(p1[2], p2[2]));
+        if max_z < -1. || min_z > 1. {
+            return;
+        }
+        let nodes = core::array::from_fn(|i| Node::from_vertex(&tri[i]));
+        let below = min_z < -1.;
+        let above = max_z > 1.;
+        if !below && !above {
+            self.rasterize_blended(blend, &nodes);
+            return;
+        }
+        let mut first = [Node::default(); 8];
+        first[..3].copy_from_slice(&nodes);
+        let mut second = [Node::default(); 8];
+        let polygon: &[Node] = if below && above {
+            let kept = clip_z(&first[..3], -1., true, &mut second);
+            let count = clip_z(&second[..kept], 1., false, &mut first);
+            &first[..count]
+        } else if below {
+            let kept = clip_z(&first[..3], -1., true, &mut second);
+            &second[..kept]
+        } else {
+            let kept = clip_z(&first[..3], 1., false, &mut second);
+            &second[..kept]
+        };
+        for i in 1..polygon.len().saturating_sub(1) {
+            self.rasterize_blended(blend, &[polygon[0], polygon[i], polygon[i + 1]]);
+        }
+    }
+
+    #[cfg(feature = "blend")]
+    #[inline(never)]
+    fn rasterize_blended<B: crate::Blend>(&mut self, blend: &B, tri: &[Node; 3]) {
+        let area = edge(tri[0], tri[1], tri[2].x, tri[2].y);
+        if area == 0. {
+            return;
+        }
+        let mut order = [0, 1, 2];
+        if area < 0. {
+            order.swap(1, 2);
+        }
+        let area = area.abs();
+        let (v0, v1, v2) = (&tri[order[0]], &tri[order[1]], &tri[order[2]]);
+        let x_start = clamp_floor_u32(min_f64(min_f64(v0.x, v1.x), v2.x), self.width);
+        let x_end = clamp_ceil_u32(max_f64(max_f64(v0.x, v1.x), v2.x), self.width);
+        let y_start =
+            clamp_floor_u32(min_f64(min_f64(v0.y, v1.y), v2.y), self.height).max(self.strip_top);
+        let y_end =
+            clamp_ceil_u32(max_f64(max_f64(v0.y, v1.y), v2.y), self.height).min(self.strip_bottom);
+        if x_start >= x_end || y_start >= y_end {
+            return;
+        }
+        let top_left = [
+            is_top_left(*v1, *v2),
+            is_top_left(*v2, *v0),
+            is_top_left(*v0, *v1),
+        ];
+        let mut py = f64::from(y_start) + 0.5;
+        for y in y_start..y_end {
+            let mut px = f64::from(x_start) + 0.5;
+            for x in x_start..x_end {
+                let covered = covered_weights(v0, v1, v2, &top_left, px, py);
+                px += 1.0;
+                let Some(weights) = covered else {
+                    continue;
+                };
+                let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
+                let src = src_from_weights(weights, area, [v0, v1, v2]);
+                self.blend_pixel_at(blend, index, src);
+            }
+            py += 1.0;
+        }
+    }
+
+    /// Composite one interpolated straight source, in `[0, 1]`
+    /// f64 channels, over the stored pixel at `index` under
+    /// `blend`. The backdrop straight color is recovered from the
+    /// stored bytes in the surface format without a byte
+    /// roundtrip, and the premultiplied result rounds once at
+    /// the store. A transparent source writes nothing, matching
+    /// the straight-format source-over guarantee.
+    #[cfg(feature = "blend")]
+    pub(crate) fn blend_pixel_at<B: crate::Blend>(
+        &mut self,
+        blend: &B,
+        index: usize,
+        src: [f64; 4],
+    ) {
+        if src[3] <= 0. {
+            return;
+        }
+        let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
+        let stored = *pixel;
+        let logical = if self.format.swap_rb() {
+            [stored[2], stored[1], stored[0], stored[3]]
+        } else {
+            stored
+        };
+        let backdrop = if self.format.premultiplied() {
+            let alpha = f32::from(logical[3]) / 255.;
+            if alpha == 0. {
+                [0., 0., 0., 0.]
+            } else {
+                [
+                    (f32::from(logical[0]) / 255. / alpha).clamp(0., 1.),
+                    (f32::from(logical[1]) / 255. / alpha).clamp(0., 1.),
+                    (f32::from(logical[2]) / 255. / alpha).clamp(0., 1.),
+                    alpha,
+                ]
+            }
+        } else {
+            logical.map(|c| f32::from(c) / 255.)
+        };
+        let premult = crate::composite(blend, backdrop, src.map(|c| c as f32));
+        *pixel = self.format.store_premultiplied_float(premult);
     }
 
     /// Rect-pair fill for one loop step over `first` and `second`.
@@ -1617,7 +1950,7 @@ impl Target<'_> {
     /// triangles cannot touch this strip's rows are skipped
     /// without the rect geometry or triangle setup the serial
     /// loop pays per chunk visit.
-    #[cfg(all(feature = "soft", feature = "std"))]
+    #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
     pub(crate) fn draw_batch_z_steps<const IGNORE_Z: bool>(
         &mut self,
         batch: &Batch,
@@ -1887,6 +2220,25 @@ impl Target<'_> {
         #[cfg(feature = "soft")]
         let mut depth_needed = false;
         for layer in layers {
+            // The soft world kernel composites source-over only.
+            // Reject a blended world batch here, before the clear,
+            // instead of drawing it with the wrong blend. Flat
+            // and backdrop batches take the blended scalar path.
+            #[cfg(feature = "blend")]
+            match layer {
+                Layer::World(batch)
+                    if !batch.blend_mode().is_source_over() && !batch.vertices().is_empty() =>
+                {
+                    return Err(Error::UnsupportedBlend);
+                }
+                #[cfg(feature = "mesh3d")]
+                Layer::WorldView(batch, _)
+                    if !batch.blend_mode().is_source_over() && !batch.vertices().is_empty() =>
+                {
+                    return Err(Error::UnsupportedBlend);
+                }
+                _ => {}
+            }
             #[cfg(feature = "mesh3d")]
             if let Some((view, nonempty)) = (*layer).explicit_view()
                 && nonempty
@@ -1979,12 +2331,12 @@ impl Target<'_> {
         // any layer draws, so a deferred color is overwritten.
         // Validation returned above, so error paths keep it.
         self.pending_clear = None;
-        #[cfg(all(feature = "soft", feature = "std"))]
+        #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
         let parallel_ahead =
             self.pool.is_some() && composition_parallel_ahead(scene, self.width, self.height);
-        #[cfg(all(feature = "soft", feature = "std"))]
+        #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
         let cleared = depth_needed && self.dispatch_clear(scene.clear, true, parallel_ahead);
-        #[cfg(not(all(feature = "soft", feature = "std")))]
+        #[cfg(not(all(feature = "soft", any(feature = "std", feature = "soft-executor"))))]
         let cleared = false;
         if !cleared {
             self.clear(scene.clear);
@@ -1994,7 +2346,7 @@ impl Target<'_> {
                 self.depth_min = 1.;
             }
         }
-        #[cfg(all(feature = "soft", feature = "std"))]
+        #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
         if cleared {
             self.depth_min = 1.;
         }
@@ -3410,7 +3762,7 @@ fn rect_corners(
 /// cannot touch instead of paying their full setup per visit.
 /// Non-finite coordinates never skip: the draw paths own the
 /// exact handling of those.
-#[cfg(all(feature = "soft", feature = "std"))]
+#[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
 pub(crate) fn tri_rows_overlap(ys: [f32; 3], top: u32, bottom: u32, height: u32) -> bool {
     if !ys.iter().all(|y| y.is_finite()) {
         return true;
@@ -3549,7 +3901,7 @@ fn rect_gradient_span_z(
 /// consumes both triangles as a rect pair, without filling
 /// anything. Mirrors the decision in `Target::rect_pair_step`:
 /// an empty rect span, a solid rect, or a gradient rect consumes.
-#[cfg(all(feature = "soft", feature = "std"))]
+#[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
 #[inline]
 fn rect_pair_consumed<const IGNORE_Z: bool>(
     first: &[Vertex; 3],
@@ -3575,7 +3927,7 @@ fn rect_pair_consumed<const IGNORE_Z: bool>(
 /// failure and leaves `steps` cleared, so the caller falls back
 /// to the scanning loop. Capacity persists in the caller's
 /// buffer across draws.
-#[cfg(all(feature = "soft", feature = "std"))]
+#[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
 pub(crate) fn batch_z_steps<const IGNORE_Z: bool>(
     batch: &Batch,
     width: u32,
@@ -3974,7 +4326,7 @@ mod tests {
     /// ineligible while serial rendering returns from the
     /// narrow depth reject without touching the guard. Output
     /// must not depend on the worker count.
-    #[cfg(all(feature = "soft", feature = "std"))]
+    #[cfg(all(feature = "soft", feature = "std", feature = "mesh3d"))]
     #[test]
     fn soft_world_culled_sliver_does_not_trip_the_scratch_guard() {
         fn sphere_mesh() -> crate::Mesh {
@@ -8490,5 +8842,469 @@ mod thread_tests {
         assert_eq!(target.threads(), 1);
         target.set_threads(1000);
         assert_eq!(target.threads(), 64);
+    }
+}
+
+#[cfg(all(test, feature = "soft-executor"))]
+mod executor_tests {
+    use super::*;
+    use crate::{Camera, Composition, Layer, SoftExecutor, Vertex};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+    /// Overlapping translucent triangles plus rect and gradient
+    /// decks on an 800 by 520 target, large enough to pass the
+    /// dispatch gates. Strip order or chunk ownership mistakes
+    /// change bytes against the single-thread render.
+    fn deck_batch() -> Batch {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        let mut batch = Batch::default();
+        for _ in 0..220 {
+            let x = (next() % 700) as f32;
+            let y = (next() % 440) as f32;
+            let w = 20. + (next() % 140) as f32;
+            let h = 15. + (next() % 110) as f32;
+            let color = [
+                (next() % 256) as u8,
+                (next() % 256) as u8,
+                (next() % 256) as u8,
+                [255, 200, 128][(next() % 3) as usize],
+            ];
+            let v = |dx: f32, dy: f32, z: f32| Vertex::new([x + dx, y + dy, z], color);
+            batch
+                .triangle([v(0., 0., 0.), v(w, h * 0.2, 0.), v(w * 0.4, h, 0.5)])
+                .unwrap();
+        }
+        batch
+            .rect(20., 20., 300., 180., [30, 90, 200, 255])
+            .unwrap();
+        batch
+            .rect(60., 50., 300., 180., [220, 120, 40, 160])
+            .unwrap();
+        let g = [
+            Vertex::new([0., 300., 0.], [0, 0, 0, 255]),
+            Vertex::new([800., 300., 0.], [255, 255, 255, 255]),
+            Vertex::new([800., 460., 0.], [255, 255, 255, 255]),
+            Vertex::new([0., 460., 0.], [0, 0, 0, 255]),
+        ];
+        batch.triangle([g[0], g[1], g[2]]).unwrap();
+        batch.triangle([g[0], g[2], g[3]]).unwrap();
+        batch
+    }
+
+    fn world_batch() -> Batch {
+        let mut batch = Batch::default();
+        let tri = |batch: &mut Batch, z: f32, color: Color| {
+            let v = |x: f32, y: f32| Vertex::new([x, y, z], color);
+            batch
+                .triangle([v(-2., -2.), v(2., -1.), v(0., 2.)])
+                .unwrap();
+        };
+        tri(&mut batch, 1.5, [230, 60, 60, 255]);
+        // Exact depth tie with the first triangle. First draw wins.
+        tri(&mut batch, 1.5, [60, 230, 60, 255]);
+        tri(&mut batch, 0.5, [60, 120, 230, 200]);
+        tri(&mut batch, 2.5, [230, 220, 60, 255]);
+        batch
+    }
+
+    fn fnv(pixels: &[u8]) -> u64 {
+        pixels.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+
+    /// Fake executor that runs every participant on the calling
+    /// thread, in id order. Records job count and the mask of
+    /// participant ids it was handed across all jobs.
+    #[derive(Clone)]
+    struct SerialExecutor {
+        threads: usize,
+        parked: bool,
+        jobs: Arc<AtomicUsize>,
+        ids: Arc<AtomicU64>,
+    }
+
+    impl SerialExecutor {
+        fn new(threads: usize) -> Self {
+            Self {
+                threads,
+                parked: false,
+                jobs: Arc::new(AtomicUsize::new(0)),
+                ids: Arc::new(AtomicU64::new(0)),
+            }
+        }
+    }
+
+    impl SoftExecutor for SerialExecutor {
+        fn threads(&self) -> usize {
+            self.threads
+        }
+
+        fn execute(&self, participant: &(dyn Fn(usize) + Sync)) {
+            self.jobs.fetch_add(1, Ordering::SeqCst);
+            for id in 0..self.threads {
+                self.ids.fetch_or(1u64 << id, Ordering::SeqCst);
+                participant(id);
+            }
+        }
+
+        fn workers_parked(&self) -> bool {
+            self.parked
+        }
+    }
+
+    /// Fake pool executor: participant zero inline, the rest on
+    /// scoped threads spawned per job. Records how many
+    /// participant invocations ran off the calling thread.
+    #[derive(Clone)]
+    struct PoolExecutor {
+        threads: usize,
+        jobs: Arc<AtomicUsize>,
+        ids: Arc<AtomicU64>,
+        foreign: Arc<AtomicUsize>,
+    }
+
+    impl PoolExecutor {
+        fn new(threads: usize) -> Self {
+            Self {
+                threads,
+                jobs: Arc::new(AtomicUsize::new(0)),
+                ids: Arc::new(AtomicU64::new(0)),
+                foreign: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl SoftExecutor for PoolExecutor {
+        fn threads(&self) -> usize {
+            self.threads
+        }
+
+        fn execute(&self, participant: &(dyn Fn(usize) + Sync)) {
+            self.jobs.fetch_add(1, Ordering::SeqCst);
+            let caller = std::thread::current().id();
+            let run = |id: usize| {
+                self.ids.fetch_or(1u64 << id, Ordering::SeqCst);
+                if std::thread::current().id() != caller {
+                    self.foreign.fetch_add(1, Ordering::SeqCst);
+                }
+                participant(id);
+            };
+            std::thread::scope(|scope| {
+                for id in 1..self.threads {
+                    scope.spawn(move || run(id));
+                }
+                run(0);
+            });
+        }
+    }
+
+    /// Executor that breaks the invocation contract in one
+    /// chosen way. The draw must still land byte-identical:
+    /// duplicate and out-of-range ids are ignored and unclaimed
+    /// chunks drain on the calling thread.
+    struct BrokenExecutor {
+        threads: usize,
+        behavior: Behavior,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Behavior {
+        Nobody,
+        Only(usize),
+        DuplicateAndOutOfRange,
+    }
+
+    impl SoftExecutor for BrokenExecutor {
+        fn threads(&self) -> usize {
+            self.threads
+        }
+
+        fn execute(&self, participant: &(dyn Fn(usize) + Sync)) {
+            match self.behavior {
+                Behavior::Nobody => {}
+                Behavior::Only(id) => participant(id),
+                Behavior::DuplicateAndOutOfRange => {
+                    participant(0);
+                    participant(0);
+                    participant(self.threads + 7);
+                    participant(1);
+                    participant(1);
+                }
+            }
+        }
+    }
+
+    fn render_flat<E: SoftExecutor + 'static>(executor: E, batch: &Batch) -> Vec<u8> {
+        let mut target = Offscreen::with_executor(800, 520, executor).unwrap();
+        target.clear([9, 16, 33, 255]);
+        target.draw_batch(batch);
+        target.draw_batch(batch);
+        target.pixels().to_vec()
+    }
+
+    fn render_serial(batch: &Batch) -> Vec<u8> {
+        let mut target = Offscreen::new(800, 520).unwrap();
+        target.clear([9, 16, 33, 255]);
+        target.draw_batch(batch);
+        target.draw_batch(batch);
+        target.pixels().to_vec()
+    }
+
+    #[test]
+    fn serial_and_pool_executors_match_single_thread_hash() {
+        for retained in [false, true] {
+            let mut batch = deck_batch();
+            if retained {
+                batch.retain();
+            }
+            let single = render_serial(&batch);
+
+            let serial = SerialExecutor::new(4);
+            let pixels = render_flat(serial.clone(), &batch);
+            assert_eq!(pixels, single, "serial executor retained={retained}");
+            assert_eq!(fnv(&pixels), fnv(&single));
+            assert!(serial.jobs.load(Ordering::SeqCst) > 0, "deck must dispatch");
+            assert_eq!(serial.ids.load(Ordering::SeqCst), 0b1111);
+
+            for threads in [2usize, 4, 8] {
+                let pool = PoolExecutor::new(threads);
+                let pixels = render_flat(pool.clone(), &batch);
+                assert_eq!(pixels, single, "pool threads={threads} retained={retained}");
+                assert_eq!(fnv(&pixels), fnv(&single));
+                assert!(pool.jobs.load(Ordering::SeqCst) > 0, "deck must dispatch");
+                assert_eq!(pool.ids.load(Ordering::SeqCst), (1u64 << threads) - 1);
+                assert!(
+                    pool.foreign.load(Ordering::SeqCst) > 0,
+                    "participants must run off the calling thread"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn executor_world_and_backdrop_match_single_thread() {
+        let world = world_batch();
+        let backdrop = deck_batch();
+        let render = |target: &mut Offscreen| {
+            for _ in 0..2 {
+                target
+                    .draw_composition(&Composition {
+                        clear: [9, 16, 33, 255],
+                        camera: Camera::default(),
+                        layers: [Layer::World(&world), Layer::Backdrop(&backdrop)],
+                    })
+                    .unwrap();
+            }
+            target.pixels().to_vec()
+        };
+        let single = render(&mut Offscreen::new(800, 520).unwrap());
+        let pool = PoolExecutor::new(4);
+        let mut pooled = Offscreen::with_executor(800, 520, pool.clone()).unwrap();
+        assert_eq!(pooled.threads(), 4);
+        let pixels = render(&mut pooled);
+        assert_eq!(pixels, single);
+        assert_eq!(fnv(&pixels), fnv(&single));
+        assert!(pool.jobs.load(Ordering::SeqCst) > 0, "scene must dispatch");
+    }
+
+    #[test]
+    fn misbehaving_executor_still_produces_identical_pixels() {
+        let batch = deck_batch();
+        let single = render_serial(&batch);
+        for behavior in [
+            Behavior::Nobody,
+            Behavior::Only(2),
+            Behavior::DuplicateAndOutOfRange,
+        ] {
+            let pixels = render_flat(
+                BrokenExecutor {
+                    threads: 4,
+                    behavior,
+                },
+                &batch,
+            );
+            assert_eq!(pixels, single);
+            assert_eq!(fnv(&pixels), fnv(&single));
+        }
+    }
+
+    /// Executor that reports its own drop, to pin install and
+    /// replacement ownership.
+    struct TrackedExecutor {
+        threads: usize,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl SoftExecutor for TrackedExecutor {
+        fn threads(&self) -> usize {
+            self.threads
+        }
+
+        fn execute(&self, participant: &(dyn Fn(usize) + Sync)) {
+            for id in 0..self.threads {
+                participant(id);
+            }
+        }
+    }
+
+    impl Drop for TrackedExecutor {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn executor_install_rules_match_set_threads() {
+        let batch = deck_batch();
+        let single = render_serial(&batch);
+        let mut target = Offscreen::new(800, 520).unwrap();
+        assert_eq!(target.threads(), 1);
+
+        // Counts of 0 or 1 install nothing and drop the executor.
+        for threads in [0usize, 1] {
+            let dropped = Arc::new(AtomicBool::new(false));
+            target.set_executor(TrackedExecutor {
+                threads,
+                dropped: Arc::clone(&dropped),
+            });
+            assert_eq!(target.threads(), 1);
+            assert!(dropped.load(Ordering::SeqCst), "threads={threads}");
+        }
+
+        // The count snapshots at install and clamps to the pool
+        // ceiling.
+        target.set_executor(SerialExecutor::new(1000));
+        assert_eq!(target.threads(), 64);
+
+        // Installing again replaces and drops the previous
+        // executor; the draw stays byte-identical.
+        let dropped = Arc::new(AtomicBool::new(false));
+        target.set_executor(TrackedExecutor {
+            threads: 4,
+            dropped: Arc::clone(&dropped),
+        });
+        assert_eq!(target.threads(), 4);
+        assert!(!dropped.load(Ordering::SeqCst));
+        target.clear([9, 16, 33, 255]);
+        target.draw_batch(&batch);
+        target.draw_batch(&batch);
+        assert_eq!(target.pixels(), single.as_slice());
+        target.set_executor(SerialExecutor::new(1));
+        assert_eq!(target.threads(), 1);
+        assert!(dropped.load(Ordering::SeqCst));
+
+        // One executor shared through Arc serves several
+        // targets, including a borrowed surface state.
+        let shared: Arc<dyn SoftExecutor> = Arc::new(PoolExecutor::new(4));
+        let mut first = Offscreen::with_executor(800, 520, Arc::clone(&shared)).unwrap();
+        let mut second = Offscreen::new(800, 520).unwrap();
+        second.set_executor(Arc::clone(&shared));
+        for target in [&mut first, &mut second] {
+            target.clear([9, 16, 33, 255]);
+            target.draw_batch(&batch);
+            target.draw_batch(&batch);
+            assert_eq!(target.pixels(), single.as_slice());
+        }
+        let mut state = SoftState::new();
+        state.set_executor(Arc::clone(&shared));
+        assert_eq!(state.threads(), 4);
+        let mut buffer = vec![0u8; 800 * 520 * 4];
+        let mut surface =
+            SurfaceMut::new_with_state(&mut state, &mut buffer, 800, 520, 800 * 4).unwrap();
+        surface.clear([9, 16, 33, 255]);
+        surface.draw_batch(&batch);
+        surface.draw_batch(&batch);
+        drop(surface);
+        assert_eq!(buffer, single);
+        let mut buffer = vec![0u8; 800 * 520 * 4];
+        let mut surface =
+            SurfaceMut::with_executor(&mut buffer, 800, 520, 800 * 4, SerialExecutor::new(4))
+                .unwrap();
+        assert_eq!(surface.threads(), 4);
+        surface.clear([9, 16, 33, 255]);
+        surface.draw_batch(&batch);
+        surface.draw_batch(&batch);
+        drop(surface);
+        assert_eq!(buffer, single);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn executor_and_std_pool_replace_each_other() {
+        let batch = deck_batch();
+        let single = render_serial(&batch);
+        let mut target = Offscreen::with_executor(800, 520, PoolExecutor::new(4)).unwrap();
+        assert_eq!(target.threads(), 4);
+        // Same count through set_threads still replaces the
+        // executor with the std pool instead of keeping it.
+        target.set_threads(4);
+        assert_eq!(target.threads(), 4);
+        target.clear([9, 16, 33, 255]);
+        target.draw_batch(&batch);
+        target.draw_batch(&batch);
+        assert_eq!(target.pixels(), single.as_slice());
+        // And back: installing an executor drops the std pool.
+        target.set_executor(SerialExecutor::new(3));
+        assert_eq!(target.threads(), 3);
+        target.clear([9, 16, 33, 255]);
+        target.draw_batch(&batch);
+        target.draw_batch(&batch);
+        assert_eq!(target.pixels(), single.as_slice());
+        target.set_threads(1);
+        assert_eq!(target.threads(), 1);
+    }
+
+    #[test]
+    fn parked_executor_keeps_medium_batch_serial() {
+        // Isolated triangles: 130 estimate 208,000 work, past
+        // the hot mixed floor and under the cold one; 400 pass
+        // both. A parked executor must not be woken for the
+        // medium batch and must dispatch the large one.
+        let singles = |count: usize| {
+            let mut batch = Batch::default();
+            for i in 0..count {
+                let x = ((i % 20) * 40) as f32;
+                let y = ((i / 20) * 40) as f32;
+                batch
+                    .triangle([
+                        Vertex::new([x, y, 0.], [255, 0, 0, 255]),
+                        Vertex::new([x + 40., y, 0.], [0, 255, 0, 255]),
+                        Vertex::new([x, y + 40., 0.], [0, 0, 255, 255]),
+                    ])
+                    .unwrap();
+            }
+            batch
+        };
+        let medium = singles(130);
+        let mut serial = Offscreen::new(800, 520).unwrap();
+        serial.clear([9, 16, 33, 255]);
+        serial.draw_batch(&medium);
+        let want = serial.pixels().to_vec();
+
+        let mut parked = SerialExecutor::new(8);
+        parked.parked = true;
+        let mut target = Offscreen::with_executor(800, 520, parked.clone()).unwrap();
+        target.clear([9, 16, 33, 255]);
+        target.draw_batch(&medium);
+        assert_eq!(target.pixels(), want.as_slice());
+        assert_eq!(
+            parked.jobs.load(Ordering::SeqCst),
+            0,
+            "parked executor woken"
+        );
+        target.clear([9, 16, 33, 255]);
+        target.draw_batch(&singles(400));
+        assert!(
+            parked.jobs.load(Ordering::SeqCst) > 0,
+            "large batch must dispatch"
+        );
     }
 }

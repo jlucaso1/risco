@@ -26,8 +26,8 @@ test() {
 # Lint each distinct example feature set on its own. An example set
 # is the smallest feature list that example is built with, so a
 # field read only under another feature stays unread in its own
-# set and -D warnings fails the run. The feature graph has 17
-# names, so the full power set would be 131072 runs. The 15
+# set and -D warnings fails the run. The feature graph has 23
+# names, so the full power set would be 8388608 runs. The 15
 # metadata sets derived below plus the no-default, default, cpu and
 # all-features runs in each branch cover every feature in at least
 # one run where its code compiles. These runs lint only. The
@@ -46,10 +46,15 @@ lint_example_sets() {
 # CPU-presented window the README describes, where soft-present
 # platform code compiles without the soft SIMD kernels. A
 # soft-present singleton would compile none of it, because the
-# platform module needs window.
+# platform module needs window. The third is the executor-only
+# embedder route: soft-executor without std, where the strip
+# dispatch compiles with no std worker pool behind it. The cpu
+# and all-features sets always pair it with std, so no other run
+# covers that split.
 lint_documented() {
     "$cargo" clippy --locked --all-targets --features "soft,soft-present,input,mesh3d,text,vector" -- -D warnings
     "$cargo" clippy --locked --all-targets --no-default-features --features "window,soft-present" -- -D warnings
+    "$cargo" clippy --locked --all-targets --no-default-features --features "soft-executor" -- -D warnings
 }
 
 if [[ ${RUNNER_OS:-$(uname -s)} == Windows* || ${OSTYPE:-} == msys* ]]; then

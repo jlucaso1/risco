@@ -196,6 +196,27 @@ Any non-default format draws through the scalar rasterizer. The `soft` SIMD kern
 
 Callers that already own compatible memory can draw into it with `SurfaceMut` instead of copying an `Offscreen` frame. Wrap a framebuffer or a subarea of a larger image with width, height and byte stride. The slice may start at any byte offset, the stride may be odd, and no padding is required after the last row. Construction preserves the bytes. Drawing writes only visible pixels and leaves padding untouched. Translucent drawing blends against the contents already there, so zeroing first is not needed. `SurfaceMut::new` reads those contents as premultiplied RGBA8. `SurfaceMut::new_with_format` reads them in the named `PixelFormat`, so straight-alpha and BGRA memory blends correctly in place. With `soft`, `SurfaceMut::new_with_state_and_format` borrows a kept `SoftState` in a named format the same way `new_with_state` does in the default. Its `clear`, `fill_rgb_rect`, `draw_batch` and `draw_composition` match the `Offscreen` calls and allocate nothing after warmup. With `soft`, a `SurfaceMut` allocates its depth buffer and retained stream snapshots on first use and keeps them while it lives. See the [surface example](examples/surface.rs).
 
+The opt-in `mask` feature adds `draw_batch_masked` to `Offscreen` and `SurfaceMut`, which draws a flat batch through an `AlphaMask`: the mask value at each destination pixel multiplies the fragment alpha of every covered triangle before blending, so 255 draws exactly as `draw_batch`, 0 and every pixel outside the mask draw nothing, and overlapping translucent triangles each pay the mask once. `AlphaMask::new` borrows a one-byte-per-pixel alpha surface with its own width, height and byte stride, placed with `at(x, y)` at any destination offset, negative included; padding bytes are never read. `AlphaMask::rounded_rect(rect, radius)` needs no surface and is an antialiased rounded-rectangle clip, with coverage fading over one pixel at the boundary. Masked drawing is a scalar scan on the calling thread in every `PixelFormat` and allocates nothing. Drawing without a mask keeps the existing paths and cost; composition, world and textured layers have no masked form, so mask flat layers one batch at a time.
+
+```rust
+#[cfg(feature = "mask")]
+fn main() -> risco::DrawResult {
+    use risco::{AlphaMask, Batch, Offscreen, Rect};
+    let mut batch = Batch::default();
+    batch.canvas().rect(Rect::new(0., 0., 8., 8.), [255, 255, 255, 255])?;
+    let mut target = Offscreen::new(8, 8)?;
+    target.clear([0, 0, 0, 255]);
+    // A circular clip: the corner stays black, the center fills.
+    target.draw_batch_masked(&batch, AlphaMask::rounded_rect(Rect::new(0., 0., 8., 8.), 4.));
+    assert_eq!(target.pixel(0, 0), Some([0, 0, 0, 255]));
+    assert_eq!(target.pixel(4, 4), Some([255, 255, 255, 255]));
+    Ok(())
+}
+
+#[cfg(not(feature = "mask"))]
+fn main() {}
+```
+
 Vulkan A2 swapchain formats store four alpha levels. Each layer rounds to one of those levels, so differences from the CPU result can accumulate. Window transparency also depends on the compositor and the surface format.
 
 ### Soft renderer
@@ -210,9 +231,11 @@ With `soft` and `textures`, `TexturedFlat`, `TexturedWorld` and `TexturedWorldVi
 
 With `soft` and `std`, `Offscreen::with_threads` and `SurfaceMut::with_threads` (or `set_threads` on an existing target) split each batch draw over horizontal row strips on a persistent worker pool. The default is one thread, which is the single-thread path above. Counts of 2 or more spawn the pool once, clamped at 64 participants including the caller, and steady draws allocate nothing. Strips write disjoint pixel and depth rows, and draws keep triangle order inside each strip, so translucent blending and depth ties resolve exactly as in the single-thread path and the output bytes are identical for every thread count. Small targets below 64 rows and empty batches stay single-threaded. The pool uses only `std` threads and condition variables, so no dependency is added. Callers pick the count, so nothing oversubscribes silently; `threads()` reports the active count.
 
+With the `soft-executor` feature, which implies `soft`, a caller with its own job system supplies the strip executor instead: implement `SoftExecutor`, then install it with `Offscreen::with_executor` or `set_executor` (the same pair exists on `SurfaceMut`, and `SoftState::set_executor` keeps one executor across borrowed surfaces). Risco hands the executor one participant closure per strip job; the executor invokes it once per participant index, concurrently on its own threads, and returns after every invocation finished. Participants grab disjoint row chunks from a shared counter, so scheduling cannot change the output bytes, and steady draws allocate nothing after the install. The participant count is read once at install, clamped at 64; a count of 0 or 1 keeps draws single-threaded. One executor can be shared across targets through `Arc`. Installing an executor replaces the `std` pool and `set_threads` replaces the executor, so the last install wins. Without the `std` feature no worker pool code is compiled at all: an embedder on `soft-executor` alone links no `std` thread spawning or core-count probing from risco, and the strip dispatch runs entirely on threads the caller owns. An executor whose workers sleep between frames can report `workers_parked` so medium batches stay on the calling thread instead of paying the wake, matching the parked `std` pool gate.
+
 A retained batch (`Batch::retain`) reuses its plan stream across draws. The key is exact. The renderer stores a snapshot of the batch vertices and replays the plans only when the snapshot, the target size and, for world layers, the projection bits all match. An edit, a truncation or a same-length refill fails the match and rebuilds. Dynamic batches build plans per draw. After warmup both paths allocate nothing. A retained stream allocates its snapshot and plan list on its first build, and a world composition allocates its depth buffer on its first use. Retained streams share a 64 MiB budget for snapshots, plans and world band indexes, across at most four entries. An entry that alone exceeds the budget is never retained and draws through the dynamic path on every draw instead. Existing budgets measure the scalar build, so the gate numbers in this repository do not change when `soft` is off. Measure the soft paths with the [soft benchmark](bench/soft.md), which prints an FNV-1a hash per mode. The hash must match across thread counts and between soft builds. It need not match the scalar renderer, which can differ by one byte step per channel as described above.
 
-The sunward example presents through the CPU renderer with `--soft`. It opens the same window and reuses the same session and painter. The loop renders into an `Offscreen` split over row strips on the available cores (at most sixteen) and presents the stored premultiplied pixels with `Window::present_premultiplied`, so no Vulkan device is created and no straight-alpha conversion pass runs. `Window::present_pixels` remains for straight-alpha frames. `Window::present_with_format` presents a packed frame in any `PixelFormat`, converting inside the presentation copy, so a BGRA or straight-alpha frame needs no conversion pass of the caller's own. For direct rendering, `Window::begin_cpu_frame` keeps its premultiplied RGBA8 contract. `Window::begin_cpu_frame_with_format` asks for one premultiplied layout by name and returns `None` when the backend cannot offer it directly. On Wayland that means the shared-memory format the compositor advertised, ABGR8888 for RGBA8 bytes or ARGB8888 for BGRA8 bytes. `CpuFrame::format` reports the layout the frame was granted, so the caller builds its surface in that layout and fills the buffer with no copy at all. Straight layouts return `Error::UnsupportedFormat` there, because a presentation buffer reads its bytes as premultiplied. Windows returns `None` for direct frames and keeps the copied route. Raster and presentation are separate features. `soft` gates the SIMD rasterizer and world layers in the core. `soft-present` gates only the CPU window presentation in the platform layer, so a caller that wants a CPU-presented window over the scalar renderer pays no nightly SIMD code, and a caller that wants only the rasterizer compiles no presentation code:
+The sunward example presents through the CPU renderer with `--soft`. It opens the same window and reuses the same session and painter. The loop renders into an `Offscreen` split over row strips on the available cores (at most sixteen) and presents the stored premultiplied pixels with `Window::present_premultiplied`, so no Vulkan device is created and no straight-alpha conversion pass runs. `Window::present_pixels` remains for straight-alpha frames. `Window::present_with_format` presents a packed frame in any `PixelFormat`, converting inside the presentation copy, so a BGRA or straight-alpha frame needs no conversion pass of the caller's own. For direct rendering, `Window::begin_cpu_frame` keeps its premultiplied RGBA8 contract. `Window::begin_cpu_frame_with_format` asks for one premultiplied layout by name and returns `None` when the backend cannot offer it directly. On Wayland that means the shared-memory format the compositor advertised, ABGR8888 for RGBA8 bytes or ARGB8888 for BGRA8 bytes. `CpuFrame::format` reports the layout the frame was granted, so the caller builds its surface in that layout and fills the buffer with no copy at all. Straight layouts return `Error::UnsupportedFormat` there, because a presentation buffer reads its bytes as premultiplied. Windows returns `None` for direct frames and keeps the copied route. A caller that knows what changed since the previous presented frame can name it: `Window::present_pixels_with_damage`, `Window::present_premultiplied_with_damage` and `Window::present_with_format_and_damage` take a `Damage`, either `Damage::Full`, which is the plain present, or `Damage::Rects` with `DamageRect` values in buffer pixels. Rectangles clamp to the frame, may overlap, and an empty slice presents a frame that changed nothing. Outside the rectangles the frame must be pixel-identical to the previous successfully presented frame at the same size, so the first frame, a frame after a resize and a frame after a failed present go out full. On Wayland the whole frame still copies into the shared-memory buffer and the rectangles reach the compositor as buffer damage, so it recomposites only what changed. On Windows only the rectangles copy into the presentation bitmap and blit. `CpuFrame::present_with_damage` narrows the compositor damage the same way, but the caller still fills the whole buffer, because the buffer half holds the frame from two presents ago. A backend that detects a replaced presentation buffer, on a resize or a layout switch, widens the damage to the whole frame itself. The Vulkan `Renderer::present` takes no damage: incremental presentation there needs a device extension enabled when the device is created, which this route does not do. Raster and presentation are separate features. `soft` gates the SIMD rasterizer and world layers in the core. `soft-present` gates only the CPU window presentation in the platform layer, so a caller that wants a CPU-presented window over the scalar renderer pays no nightly SIMD code, and a caller that wants only the rasterizer compiles no presentation code:
 
 ```sh
 cargo run --locked --features="soft soft-present input mesh3d text vector" --example sunward -- --soft
@@ -335,6 +358,70 @@ Each edge gets a one-pixel feather centered on the nominal edge. Alpha reaches t
 Line, polyline and Bezier strokes have round caps. Adjacent segments share one cross section at each join, so a translucent stroke blends once there. Self-intersections and exact reversals can blend twice. Miter joins stop at four times the half width. Tessellation targets a 0.125 pixel edge tolerance under fixed caps. A filled circle uses at most 512 segments, a rounded corner or stroke cap at most 64, and a Bezier stroke at most 512. Past those caps the error can exceed 0.125 pixels.
 
 Points must be finite, stroke widths positive and finite, and radii finite and non-negative. Invalid calls return `Error::InvalidGeometry` and leave the batch unchanged. An empty polyline, a zero circle radius and a zero-area rounded rectangle draw nothing. Duplicate points collapse, and a zero-length line draws a dot. Each call reserves its triangles before writing the first vertex. The methods live on `Canvas` itself, so compute pixel coordinates before the call when a view transform is in use.
+
+## Paint with gradients, textures and custom shaders
+
+The opt-in `paint` feature adds generic `*_paint` counterparts to the canvas fill and stroke calls: `rect_paint`, `triangle_paint`, `quad_paint` and, with `vector`, `line_paint`, `polyline_paint`, `fill_circle_paint`, `fill_rounded_rect_paint`, `quadratic_bezier_paint` and `cubic_bezier_paint`, on the plain, transformed and clipped canvases. A paint implements the `Paint` trait, `fn sample(&self, point: Point) -> Color`, or is a closure with that shape. The calls are generic over the paint type, so sampling monomorphizes and inlines with no vtable, allocation or per-pixel cost: the paint is sampled at each emitted vertex, the sampled straight RGBA bytes land in the batch, and every renderer interpolates them like vertex colors. `Solid(color)` and a bare `Color` are paints, and they emit exactly the vertices the solid calls emit. Callers who never enable the feature compile none of it.
+
+```rust
+#[cfg(feature = "paint")]
+fn main() -> risco::DrawResult {
+    use risco::{Batch, Offscreen, Point, Rect};
+
+    // A consumer shader: any closure or type implementing `Paint`.
+    let checker = |point: Point| {
+        if ((point.x / 8.) as i32 + (point.y / 8.) as i32) % 2 == 0 {
+            [238, 245, 255, 255]
+        } else {
+            [56, 74, 104, 255]
+        }
+    };
+    let mut batch = Batch::default();
+    batch
+        .canvas()
+        .rect_paint_grid(Rect::new(0., 0., 16., 16.), &checker, 4, 4)?;
+    let mut target = Offscreen::new(16, 16)?;
+    target.clear([9, 16, 33, 255]);
+    target.draw_batch(&batch);
+    assert_eq!(target.pixel(2, 2), Some([238, 245, 255, 255]));
+    assert_eq!(target.pixel(10, 2), Some([56, 74, 104, 255]));
+    Ok(())
+}
+
+#[cfg(not(feature = "paint"))]
+fn main() {}
+```
+
+Sampling happens in the coordinate space of the call: batch coordinates on `Canvas`, local coordinates on a transformed or clipped view, so a paint moves with its shape. A paint that is affine over the whole shape is exact at any tessellation, apart from byte rounding at the sampled vertices. A piecewise or nonlinear paint is approximated by the tessellation of the shape, which the antialiased shapes already emit densely; `rect_paint_grid(rect, paint, columns, rows)` subdivides a rectangle at two triangles per cell when a paint needs denser samples. Feather vertices keep the sampled RGB and scale the sampled alpha, matching the solid feather. A sample point can repeat within one call, so `sample` should be a pure function of the point.
+
+`TexturePaint` borrows straight RGBA pixels and maps them onto a rectangle in drawing coordinates, nearest or bilinear with clamped edges, for image fills through the same calls. It is a CPU paint sampled at vertices, not a GPU texture: per-pixel image detail still belongs to `TexturedBatch`, or to a finer `rect_paint_grid`.
+
+The `gradient` feature adds `LinearGradient` and `RadialGradient` paints over borrowed `GradientStop` slices. A linear gradient projects each point onto its start-to-end axis, clamping past either end. Its ramp is only piecewise affine, so vertex sampling is exact only on a shape that stays within one segment between consecutive stops (or one clamped end region); a shape crossing an intermediate stop or a clamp boundary interpolates across the kink, and a rectangle spanning a red-blue-red ramp through `rect_paint` renders solid red because every corner samples red. Subdivide such shapes, ideally with grid lines on the stop positions. A radial gradient falls off from its centre to its radius and follows the tessellation, so a rectangle wants `rect_paint_grid` for a smooth falloff while a filled circle already fans through its centre. Stops must be nonempty, finite and sorted by offset; repeated offsets make hard stops, which subdivision only approximates inside a crossing cell: reproducing one exactly takes geometry split at the stop. Channels interpolate as straight RGBA, matching vertex colors.
+
+## Blend beyond source-over
+
+The opt-in `blend` feature adds the W3C separable blend modes — multiply, screen, overlay, darken, lighten, color-dodge, color-burn, hard-light, soft-light, difference and exclusion — as the closed `BlendMode` enum, plus a compile-time `Blend` trait for custom modes. The formulas run per channel in the encoded byte space Risco already blends in, with source-over alpha compositing, so a transparent source leaves the backdrop unchanged. A batch carries its mode; `SourceOver` is the default and keeps every existing fast path, and callers who never enable the feature compile none of it.
+
+```rust
+#[cfg(feature = "blend")]
+fn main() -> risco::DrawResult {
+    use risco::{Batch, BlendMode, Offscreen};
+
+    let mut target = Offscreen::new(64, 64)?;
+    target.clear([200, 100, 50, 255]);
+    let mut batch = Batch::default();
+    batch.rect(8., 8., 48., 48., [30, 180, 90, 255])?;
+    batch.set_blend_mode(BlendMode::Multiply);
+    target.draw_batch(&batch);
+    assert_eq!(target.pixel(32, 32), Some([24, 71, 18, 255]));
+    Ok(())
+}
+
+#[cfg(not(feature = "blend"))]
+fn main() {}
+```
+
+A non-source-over batch draws flat and backdrop layers on `Offscreen` and `SurfaceMut` through the scalar rasterizer, in every `PixelFormat`, with the same coverage and interpolation as source-over. World layers and the Vulkan renderer reject it with `Error::UnsupportedBlend` before drawing — fixed-function Vulkan blending cannot express these modes over a translucent backdrop — and textured batches stay source-over. The renderer session stays usable after that error. A custom mode implements `Blend` on a zero-sized type and draws through `draw_batch_with_blend`; the call is generic over the type, so the function inlines with no vtable or allocation. `composite` exposes the same per-pixel arithmetic for callers blending their own buffers.
 
 ## Update a retained layer
 
@@ -480,6 +567,41 @@ Shaping covers combining marks attached to their base at zero advance, FreeType 
 The standalone `text-layout` feature carries `graphemes` with no font or FreeType dependency for cursor math in callers that draw with the bitmap font or their own rasterizer.
 
 The [dynamic text example](examples/dynamic-text.rs) draws Portuguese, Arabic, Hebrew and emoji lines through one dynamic font and uploads new glyphs as they appear.
+
+### Plug in your own font engine
+
+The standalone `font-provider` feature carries the `FontProvider` trait: metrics, glyph lookup and shaping, plus a borrowed view of the provider's coverage atlas page and its revision. Risco calls a provider once per shaped run, never per glyph or per pixel, and keeps the batches, transforms, clipping and reserve/rollback rules on its side. A consumer with its own shaping and rasterizing stack, such as skrifa for metrics and outlines with HarfRust for shaping, implements the trait and draws through `TextureCanvas::draw_provider_text` with the `textures` feature, reusing one scratch buffer of `ProviderGlyph` values across calls. The trait alone pulls in no FreeType, window or texture code, and it is object safe, so providers can live behind `Box<dyn FontProvider>`.
+
+The built-in scalable fonts are the default providers: with `vector-font`, `VectorFont` and `DynamicFont` implement `FontProvider` over FreeType, with the same shaping, atlas and error behavior as their direct `measure`, `placements`, `shape_into` and `draw` calls. The bitmap font stays a separate path with no atlas. Malformed provider output, such as a non-finite destination or a cluster outside the text, fails with `Error::InvalidFont` before any vertex is appended.
+
+Atlas upload stays the caller's step. After shaping, compare `provider.atlas()` revision with the one last uploaded; when it moved, upload the page again. Expanding the coverage page to white RGBA with coverage in alpha and handing it to `Image` plus `create_texture` works on every target today. A single-channel provider upload matching `create_font_texture` is not wired yet.
+
+```rust,no_run
+#[cfg(all(feature = "font-provider", feature = "vector-font"))]
+fn main() -> risco::DrawResult {
+    use risco::{FontProvider, Point, ProviderGlyph, Size, Texture, TexturedBatch};
+
+    fn draw<P: FontProvider + ?Sized>(
+        provider: &mut P,
+        batch: &mut TexturedBatch,
+        texture: Texture,
+        scratch: &mut Vec<ProviderGlyph>,
+    ) -> risco::DrawResult<Size> {
+        batch.canvas().draw_provider_text(
+            provider,
+            texture,
+            "Olá, mundo!",
+            Point { x: 8., y: 8. },
+            [220, 238, 255, 255],
+            scratch,
+        )
+    }
+    let _ = draw::<risco::DynamicFont>;
+    Ok(())
+}
+#[cfg(not(all(feature = "font-provider", feature = "vector-font")))]
+fn main() {}
+```
 
 ## Drive the window yourself
 
