@@ -1005,7 +1005,10 @@ mod tests {
         // opaque-strength red. The float load must round-trip.
         let pixel = Rgba8Straight([128, 64, 32, 1]);
         let premult = pixel.to_premultiplied();
-        assert!((premult[0] - 128. / 255. / 255.).abs() < 1e-9, "{premult:?}");
+        assert!(
+            (premult[0] - 128. / 255. / 255.).abs() < 1e-9,
+            "{premult:?}"
+        );
         assert_eq!(Rgba8Straight::from_premultiplied(premult), pixel);
         let swapped = Bgra8Straight([32, 64, 128, 1]);
         assert_eq!(
