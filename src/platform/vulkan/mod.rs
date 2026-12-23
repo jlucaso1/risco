@@ -538,6 +538,12 @@ struct Chain<const N: usize> {
     /// whole frame whatever the caller named.
     #[cfg(feature = "vulkan-damage")]
     presented: bool,
+    /// Rectangles chained on the last present, or `None` for a
+    /// whole-frame present. Test-only observation, so the GPU
+    /// check can assert the effective region selection that
+    /// pixel readback cannot see.
+    #[cfg(all(test, feature = "vulkan-damage"))]
+    last_region: Option<usize>,
     #[cfg(test)]
     format: u32,
     #[cfg(test)]
@@ -569,6 +575,8 @@ impl<const N: usize> Chain<N> {
             stale: false,
             #[cfg(feature = "vulkan-damage")]
             presented: false,
+            #[cfg(all(test, feature = "vulkan-damage"))]
+            last_region: None,
             #[cfg(test)]
             format: info.image_format,
             #[cfg(test)]
@@ -722,6 +730,14 @@ impl<const N: usize> Chain<N> {
                 ..Default::default()
             };
             info.p_next = (&regions as *const vk::PresentRegions).cast();
+            #[cfg(test)]
+            {
+                self.last_region = Some(scratch.len());
+            }
+        }
+        #[cfg(all(test, feature = "vulkan-damage"))]
+        if info.p_next.is_null() {
+            self.last_region = None;
         }
         let code = unsafe { vk::queue_present(queue, &info) };
         #[cfg(feature = "vulkan-damage")]
@@ -756,6 +772,11 @@ impl<const N: usize> Gpu<'_, N> {
     #[cfg(feature = "vulkan-damage")]
     pub(super) fn incremental_present(&self) -> bool {
         self.ctx.incremental_present
+    }
+
+    #[cfg(feature = "vulkan-damage")]
+    pub(super) fn last_present_rectangles(&self) -> Option<usize> {
+        self.chain.last_region
     }
 
     pub(super) fn image_index(&self) -> usize {

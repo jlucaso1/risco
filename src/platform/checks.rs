@@ -30,16 +30,36 @@ fn vulkan_damage_presents_match_plain_pixels() -> DrawResult {
         // First present on the swapchain: named damage widens.
         let rects = [DamageRect::new(32, 24, 120, 80)];
         renderer.present_with_damage(&scene.composition(), Damage::Rects(&rects))?;
+        assert_eq!(
+            renderer.gpu.last_present_rectangles(),
+            None,
+            "first present widens to the whole frame"
+        );
         // Same frame again with only the rectangle named, then
         // empty damage, then full damage. Capture each presented
         // frame before the next render overwrites it, so the
         // comparison below observes the damage presents
         // themselves, not only a later plain render.
         renderer.present_with_damage(&scene.composition(), Damage::Rects(&rects))?;
+        assert_eq!(
+            renderer.gpu.last_present_rectangles(),
+            renderer.gpu.incremental_present().then_some(1),
+            "named damage chains one rectangle where supported"
+        );
         let named = renderer.gpu.pixels()?;
         renderer.present_with_damage(&scene.composition(), Damage::Rects(&[]))?;
+        assert_eq!(
+            renderer.gpu.last_present_rectangles(),
+            None,
+            "empty damage widens to the whole frame"
+        );
         let empty = renderer.gpu.pixels()?;
         renderer.present_with_damage(&scene.composition(), Damage::Full)?;
+        assert_eq!(
+            renderer.gpu.last_present_rectangles(),
+            None,
+            "full damage presents the whole frame"
+        );
         let full = renderer.gpu.pixels()?;
         let expected = renderer.gpu.render_pixels(&scene.composition())?;
         assert!(expected.iter().any(|byte| *byte != 0));
