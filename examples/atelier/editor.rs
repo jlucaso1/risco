@@ -574,6 +574,9 @@ fn apply_move_starts(doc: &mut Document, starts: &[(usize, Vec2)], delta: Vec2) 
         }
     }
     if changed {
+        for &(index, _) in starts {
+            doc.refit_group_ancestors(index);
+        }
         doc.touch();
     }
 }
@@ -2034,6 +2037,7 @@ impl Editor {
         }
         self.push_undo_before();
         self.doc.remove_many(&ids);
+        self.doc.refit_groups();
         self.selection.retain(|id| self.doc.get(*id).is_some());
     }
 
@@ -2283,6 +2287,7 @@ impl Editor {
                 AlignMode::Bottom => Vec2::new(0., hi.y - nhi.y),
             };
             self.shift_span(span, delta);
+            self.doc.refit_group_ancestors(span.0);
         }
         self.doc.touch();
     }
@@ -2322,6 +2327,7 @@ impl Editor {
                 Vec2::new(0., target - current)
             };
             self.shift_span(*span, delta);
+            self.doc.refit_group_ancestors(span.0);
         }
         self.doc.touch();
     }
@@ -2542,6 +2548,9 @@ impl Editor {
         };
         if let Some(node) = self.doc.get_mut(id) {
             node.xform.size = clamp_size(Vec2::new(measured.width, measured.height));
+        }
+        if let Some(index) = self.doc.index(id) {
+            self.doc.refit_group_ancestors(index);
         }
     }
 
@@ -3156,6 +3165,9 @@ impl Editor {
                 if let Some(old) = old_xform {
                     self.propagate_field_transform(id, field, old);
                 }
+                if let Some(index) = self.doc.index(id) {
+                    self.doc.refit_group_ancestors(index);
+                }
                 self.doc.touch();
                 if resize_text {
                     self.update_text_size(id);
@@ -3744,6 +3756,16 @@ impl Editor {
                         );
                     }
                     Drag::None => {}
+                }
+                let geometry_id = match &drag {
+                    Drag::Resize { id, .. }
+                    | Drag::Rotate { id, .. }
+                    | Drag::PenAnchor { id, .. }
+                    | Drag::PenHandle { id, .. } => Some(*id),
+                    _ => None,
+                };
+                if let Some(index) = geometry_id.and_then(|id| self.doc.index(id)) {
+                    self.doc.refit_group_ancestors(index);
                 }
                 self.drag = drag;
             }
@@ -4964,6 +4986,30 @@ mod tests {
         // The locked group's frame is frontmost, but automatic
         // parenting falls through to the eligible frame behind.
         assert_eq!(editor.frame_at(Vec2::new(100., 100.)), Some(free));
+    }
+
+    #[test]
+    fn moving_a_group_member_refits_group_bounds() {
+        let mut doc = Document::empty("t");
+        let a = add(&mut doc, None, "a", Kind::Rect, [100., 100.], [50., 50.]);
+        let b = add(&mut doc, None, "b", Kind::Rect, [200., 100.], [50., 50.]);
+        let mut editor = Editor::new(doc);
+        editor.selection = vec![a, b];
+        editor.group_selection();
+        let group_id = editor.selection[0];
+        // Member selected on its own, moved 200 units right: the
+        // group box must follow instead of staying at 250.
+        editor.selection = vec![b];
+        for _ in 0..200 {
+            press(&mut editor, Key::RIGHT);
+        }
+        let group = editor.doc.get(group_id).unwrap();
+        let child = editor.doc.get(b).unwrap();
+        assert_eq!(
+            group.xform.origin.x + group.xform.size.x,
+            child.xform.origin.x + child.xform.size.x
+        );
+        assert_eq!(group.xform.origin.x, 100.);
     }
 
     #[test]

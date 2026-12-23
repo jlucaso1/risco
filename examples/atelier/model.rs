@@ -658,6 +658,45 @@ impl Document {
         }
     }
 
+    /// Recompute unrotated group boxes from their direct
+    /// children, bottom-up. A member moved on its own (Layers
+    /// selection, click-into-group) must not leave the group's
+    /// handles and alignment bounds behind. Rotated groups keep
+    /// their box: refitting would reset the rotation the
+    /// handles are actively applying. Children never move.
+    pub fn refit_groups(&mut self) {
+        for index in (0..self.nodes.len()).rev() {
+            self.refit_group(index);
+        }
+    }
+
+    pub fn refit_group_ancestors(&mut self, index: usize) {
+        let mut parent = self.nodes.get(index).and_then(|node| node.parent);
+        while let Some(id) = parent {
+            let Some(at) = self.index(id) else { break };
+            self.refit_group(at);
+            parent = self.nodes[at].parent;
+        }
+    }
+
+    fn refit_group(&mut self, index: usize) {
+        let group = &self.nodes[index];
+        if !matches!(group.kind, Kind::Group) || group.xform.rotation != 0. {
+            return;
+        }
+        let id = group.id;
+        let (start, end) = self.subtree_range(index);
+        let bounds = self.nodes[start + 1..end]
+            .iter()
+            .filter(|node| node.parent == Some(id))
+            .fold(None, |acc, node| union(acc, node.xform.aabb()));
+        if let Some((lo, hi)) = bounds {
+            let node = &mut self.nodes[index];
+            node.xform.origin = lo;
+            node.xform.size = Vec2::new((hi.x - lo.x).max(MIN_SIZE), (hi.y - lo.y).max(MIN_SIZE));
+        }
+    }
+
     pub fn touch(&mut self) {
         self.version = self.version.wrapping_add(1).max(1);
     }
