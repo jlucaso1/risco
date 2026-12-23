@@ -10,6 +10,10 @@ use alloc::vec::Vec;
 mod mask;
 #[cfg(feature = "mask")]
 pub use mask::AlphaMask;
+#[cfg(feature = "pixel")]
+mod pixel;
+#[cfg(feature = "pixel")]
+pub use pixel::{Bgra8, Bgra8Straight, Pixel, Rgba8, Rgba8Straight, Rgba16, Rgba32F, Surface};
 
 /// Reusable drawing state behind the CPU surfaces: the depth
 /// buffer, any retained plan streams, the strip-job scratch plans
@@ -366,7 +370,7 @@ impl PixelFormat {
     /// the premultiplied color to bytes first would destroy it
     /// at low alpha, where one premultiplied step spans most of
     /// the straight range.
-    #[cfg(feature = "blend")]
+    #[cfg(any(feature = "blend", feature = "pixel"))]
     #[inline]
     pub(crate) fn store_premultiplied_float(self, premult: [f32; 4]) -> Color {
         let alpha = premult[3].clamp(0., 1.);

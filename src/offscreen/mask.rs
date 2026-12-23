@@ -155,7 +155,7 @@ impl<'a> AlphaMask<'a> {
 
     /// Destination pixel bounds the mask can cover, clamped to
     /// a `width` by `height` target. `None` covers nothing.
-    fn bounds(self, width: u32, height: u32) -> Option<[u32; 4]> {
+    pub(super) fn bounds(self, width: u32, height: u32) -> Option<[u32; 4]> {
         let (left, top, right, bottom) = match self.kind {
             Kind::Surface {
                 width: mask_width,
@@ -218,7 +218,7 @@ impl<'a> AlphaMask<'a> {
     }
 
     /// Coverage multiplier in `[0, 1]` at one destination pixel.
-    fn coverage(self, x: u32, y: u32) -> f64 {
+    pub(super) fn coverage(self, x: u32, y: u32) -> f64 {
         match self.kind {
             Kind::Surface {
                 pixels,

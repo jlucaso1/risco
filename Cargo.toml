@@ -40,6 +40,7 @@ embed = ["window"]
 blend = []
 color-space = []
 tiles = []
+pixel = []
 
 [[example]]
 name = "prism"
