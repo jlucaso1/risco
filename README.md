@@ -483,6 +483,41 @@ The standalone `text-layout` feature carries `graphemes` with no font or FreeTyp
 
 The [dynamic text example](examples/dynamic-text.rs) draws Portuguese, Arabic, Hebrew and emoji lines through one dynamic font and uploads new glyphs as they appear.
 
+### Plug in your own font engine
+
+The standalone `font-provider` feature carries the `FontProvider` trait: metrics, glyph lookup and shaping, plus a borrowed view of the provider's coverage atlas page and its revision. Risco calls a provider once per shaped run, never per glyph or per pixel, and keeps the batches, transforms, clipping and reserve/rollback rules on its side. A consumer with its own shaping and rasterizing stack, such as skrifa for metrics and outlines with HarfRust for shaping, implements the trait and draws through `TextureCanvas::draw_provider_text` with the `textures` feature, reusing one scratch buffer of `ProviderGlyph` values across calls. The trait alone pulls in no FreeType, window or texture code, and it is object safe, so providers can live behind `Box<dyn FontProvider>`.
+
+The built-in scalable fonts are the default providers: with `vector-font`, `VectorFont` and `DynamicFont` implement `FontProvider` over FreeType, with the same shaping, atlas and error behavior as their direct `measure`, `placements`, `shape_into` and `draw` calls. The bitmap font stays a separate path with no atlas. Malformed provider output, such as a non-finite destination or a cluster outside the text, fails with `Error::InvalidFont` before any vertex is appended.
+
+Atlas upload stays the caller's step. After shaping, compare `provider.atlas()` revision with the one last uploaded; when it moved, upload the page again. Expanding the coverage page to white RGBA with coverage in alpha and handing it to `Image` plus `create_texture` works on every target today. A single-channel provider upload matching `create_font_texture` is not wired yet.
+
+```rust,no_run
+#[cfg(all(feature = "font-provider", feature = "vector-font"))]
+fn main() -> risco::DrawResult {
+    use risco::{FontProvider, Point, ProviderGlyph, Size, Texture, TexturedBatch};
+
+    fn draw<P: FontProvider + ?Sized>(
+        provider: &mut P,
+        batch: &mut TexturedBatch,
+        texture: Texture,
+        scratch: &mut Vec<ProviderGlyph>,
+    ) -> risco::DrawResult<Size> {
+        batch.canvas().draw_provider_text(
+            provider,
+            texture,
+            "Olá, mundo!",
+            Point { x: 8., y: 8. },
+            [220, 238, 255, 255],
+            scratch,
+        )
+    }
+    let _ = draw::<risco::DynamicFont>;
+    Ok(())
+}
+#[cfg(not(all(feature = "font-provider", feature = "vector-font")))]
+fn main() {}
+```
+
 ## Drive the window yourself
 
 Use `with_window` to control when to process events and present a frame. The window and renderer live inside the callback. The layer count is a const generic. Pick the maximum at compile time and use `Layer::Empty` to leave slots unused. The composition borrows batches, so changing their order needs no vertex copies on the CPU.
