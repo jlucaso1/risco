@@ -355,6 +355,32 @@ impl PixelFormat {
         self.swapped(logical)
     }
 
+    /// Stored bytes for one logical premultiplied RGBA pixel
+    /// held as floats in `[0, 1]`. Straight storage divides the
+    /// float color by the float alpha before rounding: rounding
+    /// the premultiplied color to bytes first would destroy it
+    /// at low alpha, where one premultiplied step spans most of
+    /// the straight range.
+    #[cfg(feature = "blend")]
+    #[inline]
+    pub(crate) fn store_premultiplied_float(self, premult: [f32; 4]) -> Color {
+        let alpha = premult[3].clamp(0., 1.);
+        if alpha <= 0. {
+            return [0, 0, 0, 0];
+        }
+        let logical = if self.premultiplied() {
+            premult.map(|c| (c.clamp(0., 1.) * 255. + 0.5) as u8)
+        } else {
+            [
+                ((premult[0] / alpha).clamp(0., 1.) * 255. + 0.5) as u8,
+                ((premult[1] / alpha).clamp(0., 1.) * 255. + 0.5) as u8,
+                ((premult[2] / alpha).clamp(0., 1.) * 255. + 0.5) as u8,
+                (alpha * 255. + 0.5) as u8,
+            ]
+        };
+        self.swapped(logical)
+    }
+
     /// Logical premultiplied RGBA pixel recovered from stored
     /// bytes. Straight storage premultiplies with rounding, so
     /// the recovered premultiplied value can differ from the
@@ -906,6 +932,24 @@ impl Offscreen {
     /// draws nothing and costs no per-pixel work.
     pub fn draw_batch(&mut self, batch: &Batch) {
         self.target().draw_batch_z::<false>(batch);
+    }
+
+    /// Draw one batch with a compile-time blend function, with
+    /// the flat semantics [`Offscreen::draw_batch`] describes.
+    /// Requires the `blend` feature.
+    ///
+    /// The explicit `blend` overrides the batch mode for this
+    /// draw only. Coverage, interpolation and clipping match
+    /// `draw_batch`; compositing is [`crate::composite`] per
+    /// pixel on the scalar rasterizer, so the result rounds once
+    /// from the premultiplied value even in straight-alpha
+    /// formats, where a source-over function can differ from the
+    /// `draw_batch` fast path by one step at low alpha. A fully
+    /// transparent fragment leaves the stored pixel byte for byte
+    /// unchanged in every format.
+    #[cfg(feature = "blend")]
+    pub fn draw_batch_with_blend<B: crate::Blend>(&mut self, blend: &B, batch: &Batch) {
+        self.target().draw_batch_blended::<false, B>(blend, batch);
     }
 
     /// Clear to the composition color, then draw each flat layer in
@@ -1481,6 +1525,14 @@ impl<'a> SurfaceMut<'a> {
         self.target().draw_batch_z::<false>(batch);
     }
 
+    /// Draw one batch with a compile-time blend function, as
+    /// [`Offscreen::draw_batch_with_blend`] describes, against
+    /// the bytes already in the borrowed memory.
+    #[cfg(feature = "blend")]
+    pub fn draw_batch_with_blend<B: crate::Blend>(&mut self, blend: &B, batch: &Batch) {
+        self.target().draw_batch_blended::<false, B>(blend, batch);
+    }
+
     /// Clear to the composition color, then draw each flat layer in
     /// array order, as [`Offscreen::draw_composition`] describes.
     /// A nonempty world or textured layer returns
@@ -1585,6 +1637,16 @@ impl Target<'_> {
     // that places every fragment at the far plane. The const flag
     // keeps the flat path free of the extra check.
     pub(crate) fn draw_batch_z<const IGNORE_Z: bool>(&mut self, batch: &Batch) {
+        // A non-source-over batch never enters the dispatch,
+        // retained-stream, rect-pair or SIMD paths, which are all
+        // source-over only. The check is one compare per batch
+        // and compiles away without the `blend` feature.
+        #[cfg(feature = "blend")]
+        if !batch.blend_mode().is_source_over() {
+            let mode = batch.blend_mode();
+            self.draw_batch_blended::<IGNORE_Z, _>(&mode, batch);
+            return;
+        }
         #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
         if self.dispatch_batch_z::<IGNORE_Z>(batch) {
             return;
@@ -1614,6 +1676,176 @@ impl Target<'_> {
         if index < triangles.len() {
             self.draw_triangle_z::<IGNORE_Z>(&triangles[index]);
         }
+    }
+
+    /// Scalar draw of one batch under an explicit blend function.
+    /// Coverage, Z clipping and interpolation reuse the same
+    /// nodes, edge weights and top-left rule as the source-over
+    /// scan, so a blended batch covers exactly the pixels the
+    /// same batch covers source-over; only the per-pixel
+    /// composite differs. No rect-pair, stream or SIMD shortcut
+    /// runs here, and nothing allocates.
+    #[cfg(feature = "blend")]
+    pub(crate) fn draw_batch_blended<const IGNORE_Z: bool, B: crate::Blend>(
+        &mut self,
+        blend: &B,
+        batch: &Batch,
+    ) {
+        self.materialize_pending();
+        for tri in batch.vertices().as_chunks::<3>().0 {
+            self.draw_triangle_blended::<IGNORE_Z, B>(blend, tri);
+        }
+    }
+
+    #[cfg(feature = "blend")]
+    fn draw_triangle_blended<const IGNORE_Z: bool, B: crate::Blend>(
+        &mut self,
+        blend: &B,
+        tri: &[Vertex; 3],
+    ) {
+        // Same flattening, finiteness and Z-clip decisions as
+        // `draw_triangle_z`; only the rasterizer differs.
+        let flattened;
+        let tri = if IGNORE_Z {
+            flattened = tri.map(|mut vertex| {
+                if vertex.position[2].is_finite() {
+                    vertex.position[2] = 0.;
+                }
+                vertex
+            });
+            &flattened
+        } else {
+            tri
+        };
+        let (p0, p1, p2) = (tri[0].position, tri[1].position, tri[2].position);
+        if !(p0[0].is_finite()
+            && p0[1].is_finite()
+            && p0[2].is_finite()
+            && p1[0].is_finite()
+            && p1[1].is_finite()
+            && p1[2].is_finite()
+            && p2[0].is_finite()
+            && p2[1].is_finite()
+            && p2[2].is_finite())
+        {
+            return;
+        }
+        let min_z = min_f32(p0[2], min_f32(p1[2], p2[2]));
+        let max_z = max_f32(p0[2], max_f32(p1[2], p2[2]));
+        if max_z < -1. || min_z > 1. {
+            return;
+        }
+        let nodes = core::array::from_fn(|i| Node::from_vertex(&tri[i]));
+        let below = min_z < -1.;
+        let above = max_z > 1.;
+        if !below && !above {
+            self.rasterize_blended(blend, &nodes);
+            return;
+        }
+        let mut first = [Node::default(); 8];
+        first[..3].copy_from_slice(&nodes);
+        let mut second = [Node::default(); 8];
+        let polygon: &[Node] = if below && above {
+            let kept = clip_z(&first[..3], -1., true, &mut second);
+            let count = clip_z(&second[..kept], 1., false, &mut first);
+            &first[..count]
+        } else if below {
+            let kept = clip_z(&first[..3], -1., true, &mut second);
+            &second[..kept]
+        } else {
+            let kept = clip_z(&first[..3], 1., false, &mut second);
+            &second[..kept]
+        };
+        for i in 1..polygon.len().saturating_sub(1) {
+            self.rasterize_blended(blend, &[polygon[0], polygon[i], polygon[i + 1]]);
+        }
+    }
+
+    #[cfg(feature = "blend")]
+    #[inline(never)]
+    fn rasterize_blended<B: crate::Blend>(&mut self, blend: &B, tri: &[Node; 3]) {
+        let area = edge(tri[0], tri[1], tri[2].x, tri[2].y);
+        if area == 0. {
+            return;
+        }
+        let mut order = [0, 1, 2];
+        if area < 0. {
+            order.swap(1, 2);
+        }
+        let area = area.abs();
+        let (v0, v1, v2) = (&tri[order[0]], &tri[order[1]], &tri[order[2]]);
+        let x_start = clamp_floor_u32(min_f64(min_f64(v0.x, v1.x), v2.x), self.width);
+        let x_end = clamp_ceil_u32(max_f64(max_f64(v0.x, v1.x), v2.x), self.width);
+        let y_start =
+            clamp_floor_u32(min_f64(min_f64(v0.y, v1.y), v2.y), self.height).max(self.strip_top);
+        let y_end =
+            clamp_ceil_u32(max_f64(max_f64(v0.y, v1.y), v2.y), self.height).min(self.strip_bottom);
+        if x_start >= x_end || y_start >= y_end {
+            return;
+        }
+        let top_left = [
+            is_top_left(*v1, *v2),
+            is_top_left(*v2, *v0),
+            is_top_left(*v0, *v1),
+        ];
+        let mut py = f64::from(y_start) + 0.5;
+        for y in y_start..y_end {
+            let mut px = f64::from(x_start) + 0.5;
+            for x in x_start..x_end {
+                let covered = covered_weights(v0, v1, v2, &top_left, px, py);
+                px += 1.0;
+                let Some(weights) = covered else {
+                    continue;
+                };
+                let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
+                let src = src_from_weights(weights, area, [v0, v1, v2]);
+                self.blend_pixel_at(blend, index, src);
+            }
+            py += 1.0;
+        }
+    }
+
+    /// Composite one interpolated straight source, in `[0, 1]`
+    /// f64 channels, over the stored pixel at `index` under
+    /// `blend`. The backdrop straight color is recovered from the
+    /// stored bytes in the surface format without a byte
+    /// roundtrip, and the premultiplied result rounds once at
+    /// the store. A transparent source writes nothing, matching
+    /// the straight-format source-over guarantee.
+    #[cfg(feature = "blend")]
+    pub(crate) fn blend_pixel_at<B: crate::Blend>(
+        &mut self,
+        blend: &B,
+        index: usize,
+        src: [f64; 4],
+    ) {
+        if src[3] <= 0. {
+            return;
+        }
+        let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
+        let stored = *pixel;
+        let logical = if self.format.swap_rb() {
+            [stored[2], stored[1], stored[0], stored[3]]
+        } else {
+            stored
+        };
+        let backdrop = if self.format.premultiplied() {
+            let alpha = f32::from(logical[3]) / 255.;
+            if alpha == 0. {
+                [0., 0., 0., 0.]
+            } else {
+                [
+                    (f32::from(logical[0]) / 255. / alpha).clamp(0., 1.),
+                    (f32::from(logical[1]) / 255. / alpha).clamp(0., 1.),
+                    (f32::from(logical[2]) / 255. / alpha).clamp(0., 1.),
+                    alpha,
+                ]
+            }
+        } else {
+            logical.map(|c| f32::from(c) / 255.)
+        };
+        let premult = crate::composite(blend, backdrop, src.map(|c| c as f32));
+        *pixel = self.format.store_premultiplied_float(premult);
     }
 
     /// Rect-pair fill for one loop step over `first` and `second`.
@@ -1953,6 +2185,25 @@ impl Target<'_> {
         #[cfg(feature = "soft")]
         let mut depth_needed = false;
         for layer in layers {
+            // The soft world kernel composites source-over only.
+            // Reject a blended world batch here, before the clear,
+            // instead of drawing it with the wrong blend. Flat
+            // and backdrop batches take the blended scalar path.
+            #[cfg(feature = "blend")]
+            match layer {
+                Layer::World(batch)
+                    if !batch.blend_mode().is_source_over() && !batch.vertices().is_empty() =>
+                {
+                    return Err(Error::UnsupportedBlend);
+                }
+                #[cfg(feature = "mesh3d")]
+                Layer::WorldView(batch, _)
+                    if !batch.blend_mode().is_source_over() && !batch.vertices().is_empty() =>
+                {
+                    return Err(Error::UnsupportedBlend);
+                }
+                _ => {}
+            }
             #[cfg(feature = "mesh3d")]
             if let Some((view, nonempty)) = (*layer).explicit_view()
                 && nonempty

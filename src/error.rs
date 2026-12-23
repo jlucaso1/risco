@@ -144,6 +144,17 @@ pub enum Error {
     /// reopening the window and creating new textures in that session.
     #[cfg(feature = "textures")]
     InvalidTexture,
+    /// A batch carries a non-source-over blend mode this target
+    /// cannot draw: a world layer on the CPU targets, or any
+    /// layer on the Vulkan renderer, whose fixed-function
+    /// blending cannot express the mode over a translucent
+    /// backdrop. Draw the batch as a flat or backdrop layer on
+    /// `Offscreen` or `SurfaceMut`, or set it back to
+    /// `BlendMode::SourceOver`. The composition is rejected
+    /// before anything draws and the renderer session stays
+    /// usable. Requires the `blend` feature.
+    #[cfg(feature = "blend")]
+    UnsupportedBlend,
 }
 
 impl core::fmt::Display for Error {
@@ -200,6 +211,10 @@ impl core::fmt::Display for Error {
             #[cfg(feature = "textures")]
             Self::InvalidTexture => {
                 "invalid texture handle. It is stale, destroyed, or from another renderer"
+            }
+            #[cfg(feature = "blend")]
+            Self::UnsupportedBlend => {
+                "unsupported blend mode. This target cannot draw the batch blend mode"
             }
         };
         f.write_str(text)

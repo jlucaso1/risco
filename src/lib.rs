@@ -49,6 +49,10 @@ use core::{
 #[cfg(all(not(feature = "std"), not(test)))]
 use float::Float as _;
 
+#[cfg(feature = "blend")]
+mod blend;
+#[cfg(feature = "blend")]
+pub use blend::{Blend, BlendMode, composite};
 mod canvas;
 pub use canvas::{
     Canvas, Clipped, Mark, Point, Rect, RectId, RectRun, Size, Transform2D, Transformed,
@@ -247,6 +251,7 @@ const _: () = {
     } else {
         0
     };
+    let blend = if cfg!(feature = "blend") { 8 } else { 0 };
     let batch = size_of::<Vec<Vertex>>()
         + size_of::<usize>()
         + size_of::<Option<NonZeroU32>>()
@@ -254,6 +259,7 @@ const _: () = {
         + size_of::<Option<u32>>()
         + journal
         + scratch
+        + blend
         + size_of::<usize>();
     assert!(size_of::<Batch>() <= batch);
     assert!(size_of::<Scene>() <= batch * 3 + 16);
@@ -356,6 +362,10 @@ pub struct Batch {
     tracked: u32,
     // None means no cap beyond the ceiling growth already enforced.
     vertex_limit: Option<u32>,
+    // Blend mode for the whole batch. Only present with the
+    // `blend` feature, so non-users keep the exact batch layout.
+    #[cfg(feature = "blend")]
+    blend_mode: BlendMode,
 }
 
 pub(crate) fn reserve_exact<T>(values: &mut Vec<T>, count: usize) -> DrawResult {
@@ -452,6 +462,29 @@ impl Batch {
     /// when the batch has no cap past the usual `u32` ceiling.
     pub fn vertex_limit(&self) -> Option<usize> {
         self.vertex_limit.map(|limit| limit as usize)
+    }
+
+    /// Blend mode this batch draws with. The default is
+    /// [`BlendMode::SourceOver`]. Requires the `blend` feature.
+    #[cfg(feature = "blend")]
+    pub fn blend_mode(&self) -> BlendMode {
+        self.blend_mode
+    }
+
+    /// Set the blend mode for every triangle in this batch.
+    /// Requires the `blend` feature.
+    ///
+    /// The mode is batch state, not vertex state: changing it
+    /// uploads nothing and the next draw uses the new mode, so a
+    /// retained batch can switch modes between frames. A
+    /// non-source-over mode draws flat and backdrop layers on the
+    /// CPU targets through the scalar rasterizer; world layers
+    /// and the Vulkan renderer reject it with
+    /// [`Error::UnsupportedBlend`] before drawing. Clearing the
+    /// batch keeps the mode, like the vertex limit.
+    #[cfg(feature = "blend")]
+    pub fn set_blend_mode(&mut self, mode: BlendMode) {
+        self.blend_mode = mode;
     }
 
     /// Cap how many vertices this batch may hold.
