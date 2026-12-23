@@ -1276,7 +1276,91 @@ impl Window<'_> {
         format: crate::PixelFormat,
     ) -> DrawResult {
         checked_present_len(width, height, pixels.len())?;
-        self.0.present_frame(pixels, width, height, format)
+        self.0
+            .present_frame(pixels, width, height, format, FullDamage)
+    }
+
+    /// Present one straight-alpha RGBA8 frame with damage, like
+    /// [`Window::present_pixels`] narrowed by `damage`. See
+    /// [`Window::present_with_format_and_damage`] for the damage
+    /// contract.
+    #[cfg(feature = "soft-present")]
+    pub fn present_pixels_with_damage(
+        &self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        damage: Damage<'_>,
+    ) -> DrawResult {
+        self.present_with_format_and_damage(
+            pixels,
+            width,
+            height,
+            crate::PixelFormat::Rgba8Straight,
+            damage,
+        )
+    }
+
+    /// Present one premultiplied RGBA8 frame with damage, like
+    /// [`Window::present_premultiplied`] narrowed by `damage`.
+    /// See [`Window::present_with_format_and_damage`] for the
+    /// damage contract.
+    #[cfg(feature = "soft-present")]
+    pub fn present_premultiplied_with_damage(
+        &self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        damage: Damage<'_>,
+    ) -> DrawResult {
+        self.present_with_format_and_damage(
+            pixels,
+            width,
+            height,
+            crate::PixelFormat::Rgba8Premultiplied,
+            damage,
+        )
+    }
+
+    /// Present one packed frame in the layout named by `format`,
+    /// telling the window system which regions changed since the
+    /// previous successfully presented frame at the same size.
+    /// Validation, the stale-frame skip and the completion match
+    /// [`Window::present_with_format`], and
+    /// [`Damage::Full`] is that call.
+    ///
+    /// [`Damage::Rects`] is a promise: outside the rectangles,
+    /// this frame is pixel-identical to the previous presented
+    /// frame. Rectangles are clamped to the frame, and an empty
+    /// slice, or rectangles that clamp to nothing, present a
+    /// frame that changed nothing. The first frame, a frame
+    /// after a resize and a frame after a failed present have
+    /// no usable predecessor, so present those with
+    /// [`Damage::Full`] or a plain present. A backend that
+    /// detects a replaced presentation buffer widens the damage
+    /// to the whole frame on its own, but that detection is a
+    /// safety net, not the contract.
+    ///
+    /// The saving differs by backend. On Wayland the whole
+    /// frame still copies into the shared-memory buffer, whose
+    /// other half holds the frame from two presents ago, and
+    /// the rectangles go to the compositor as buffer damage, so
+    /// it recomposites only what changed. On Windows only the
+    /// rectangles copy into the presentation bitmap and blit to
+    /// the window. Either way the pixels on screen are the ones
+    /// a full present of the same frame would show, as long as
+    /// the promise holds.
+    #[cfg(feature = "soft-present")]
+    pub fn present_with_format_and_damage(
+        &self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        format: crate::PixelFormat,
+        damage: Damage<'_>,
+    ) -> DrawResult {
+        checked_present_len(width, height, pixels.len())?;
+        self.0.present_frame(pixels, width, height, format, damage)
     }
 
     /// Begin a frame rendered directly into a presentation
@@ -1349,6 +1433,121 @@ impl Window<'_> {
     }
 }
 
+/// One damaged rectangle of a CPU-presented frame, in buffer
+/// pixels with the first row at the top, like the frame itself.
+/// `DamageRect::new` only stores the values. The present calls
+/// clamp the rectangle to the frame, so a rectangle may extend
+/// past an edge, and a zero width or height damages nothing.
+#[cfg(feature = "soft-present")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DamageRect {
+    /// Left column.
+    pub x: u32,
+    /// Top row.
+    pub y: u32,
+    /// Columns per row.
+    pub width: u32,
+    /// Rows.
+    pub height: u32,
+}
+
+#[cfg(feature = "soft-present")]
+impl DamageRect {
+    /// Store a damage rectangle with its top-left corner at
+    /// (`x`, `y`) and the given size in buffer pixels.
+    pub const fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// This rectangle intersected with a `width` by `height`
+    /// frame, or `None` when nothing of it lies inside. The far
+    /// edges saturate instead of wrapping, so a rectangle that
+    /// starts inside the frame and extends past it clamps to
+    /// the edge it crosses.
+    pub(crate) fn clamped(self, width: u32, height: u32) -> Option<Self> {
+        let right = self.x.saturating_add(self.width).min(width);
+        let bottom = self.y.saturating_add(self.height).min(height);
+        if self.x >= right || self.y >= bottom {
+            return None;
+        }
+        Some(Self {
+            x: self.x,
+            y: self.y,
+            width: right - self.x,
+            height: bottom - self.y,
+        })
+    }
+}
+
+/// Which regions of a CPU-presented frame changed since the
+/// previous successfully presented frame at the same size.
+/// Pass one to the `*_with_damage` present calls. The default,
+/// [`Damage::Full`], is what the plain present calls already
+/// do, so naming damage is opt-in per frame and a caller that
+/// never names it presents exactly as before.
+#[cfg(feature = "soft-present")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Damage<'a> {
+    /// The whole frame changed, or there is no previous frame
+    /// to differ from.
+    #[default]
+    Full,
+    /// Only these rectangles changed. Outside them the frame is
+    /// pixel-identical to the previous presented frame.
+    /// Rectangles may overlap, may extend past the frame edges
+    /// and are clamped before use. An empty slice presents a
+    /// frame that changed nothing.
+    Rects(&'a [DamageRect]),
+}
+
+/// How a backend present receives damage. The plain presents
+/// pass the zero-sized [`FullDamage`], so their monomorphized
+/// backend path carries no damage argument at all and compiles
+/// to the code it had before damage existed. Only the
+/// `*_with_damage` presents pass a real [`Damage`], and only
+/// their instantiation pays for reading it.
+#[cfg(feature = "soft-present")]
+pub(crate) trait DamageArg<'a>: Copy {
+    /// Whether this argument can narrow the damage. Constant
+    /// per type, so the plain path folds every damage branch
+    /// away.
+    const DAMAGED: bool;
+    /// The named rectangles, or `None` for the whole frame.
+    fn rects(self) -> Option<&'a [DamageRect]>;
+}
+
+/// The plain presents' damage argument: always the whole
+/// frame, and zero-sized.
+#[cfg(feature = "soft-present")]
+#[derive(Clone, Copy)]
+pub(crate) struct FullDamage;
+
+#[cfg(feature = "soft-present")]
+impl<'a> DamageArg<'a> for FullDamage {
+    const DAMAGED: bool = false;
+
+    fn rects(self) -> Option<&'a [DamageRect]> {
+        None
+    }
+}
+
+#[cfg(feature = "soft-present")]
+impl<'a> DamageArg<'a> for Damage<'a> {
+    const DAMAGED: bool = true;
+
+    fn rects(self) -> Option<&'a [DamageRect]> {
+        match self {
+            Damage::Full => None,
+            Damage::Rects(rects) => Some(rects),
+        }
+    }
+}
+
 /// One presentation buffer half acquired for direct rendering
 /// by [`Window::begin_cpu_frame`]. Fill [`CpuFrame::pixels`],
 /// then [`CpuFrame::present`] it. Dropping it without presenting
@@ -1409,7 +1608,26 @@ impl CpuFrame<'_> {
     /// Attach and commit the filled buffer. Completion matches
     /// the copied presents.
     pub fn present(self) -> DrawResult {
-        let result = self.window.0.cpu_commit(&self.token);
+        let result = self.window.0.cpu_commit(&self.token, FullDamage);
+        // The commit consumed the token. Forgetting the frame
+        // keeps Drop from abandoning an already presented half.
+        core::mem::forget(self);
+        result
+    }
+
+    /// Attach and commit the filled buffer, telling the
+    /// compositor which regions changed since the previous
+    /// successfully presented frame at the same size, so it
+    /// recomposites only those. The damage contract of
+    /// [`Window::present_with_format_and_damage`] applies, with
+    /// one tightening: fill the whole buffer exactly as for
+    /// [`CpuFrame::present`]. The buffer half holds the frame
+    /// from two presents ago, so leaving the undamaged region
+    /// unwritten would show that older frame there, not the
+    /// previous one. Damage here narrows the compositor's
+    /// work, never the caller's fill.
+    pub fn present_with_damage(self, damage: Damage<'_>) -> DrawResult {
+        let result = self.window.0.cpu_commit(&self.token, damage);
         // The commit consumed the token. Forgetting the frame
         // keeps Drop from abandoning an already presented half.
         core::mem::forget(self);
@@ -1530,6 +1748,71 @@ pub(crate) fn copy_present_pixels(
         let (red, blue) = if swap_rb { (2, 0) } else { (0, 2) };
         out.copy_from_slice(&[pixel[red], pixel[1], pixel[blue], pixel[3]]);
     }
+}
+
+/// Copy one clamped damage rectangle of a validated frame into
+/// a presentation buffer in the native layout, row by row,
+/// leaving every byte outside the rectangle untouched. The
+/// bytes inside land exactly where a whole-frame
+/// [`copy_present_pixels`] of the same frame would put them,
+/// because each row span goes through that same conversion.
+/// `dst` and `src` hold the whole `width`-wide frame the
+/// rectangle was clamped against. Only the Windows backend
+/// copies partial frames; Wayland copies whole and damages
+/// partial, so the helper exists there and in tests.
+#[cfg(all(feature = "soft-present", any(target_os = "windows", test)))]
+pub(crate) fn copy_present_region(
+    dst: &mut [u8],
+    src: &[u8],
+    width: u32,
+    rect: DamageRect,
+    format: crate::PixelFormat,
+    swap_rb: bool,
+) {
+    let stride = width as usize * 4;
+    let span = rect.width as usize * 4;
+    let first = rect.y as usize * stride + rect.x as usize * 4;
+    for row in 0..rect.height as usize {
+        let start = first + row * stride;
+        copy_present_pixels(
+            &mut dst[start..start + span],
+            &src[start..start + span],
+            format,
+            swap_rb,
+        );
+    }
+}
+
+/// One clamped buffer-pixel damage rectangle in surface-local
+/// coordinates, for compositors too old for buffer damage. The
+/// origin floors and the far edge ceils, so the converted
+/// rectangle covers every logical unit the buffer rectangle
+/// touches at any scale, and a one-pixel rectangle never
+/// converts to nothing. A non-positive logical dimension has
+/// no mapping, so the buffer rectangle passes through as the
+/// over-damage it already is in the whole-frame branch.
+/// Returns `[x, y, width, height]`. Only the Wayland backend
+/// converts; the helper exists there and in tests.
+#[cfg(all(feature = "soft-present", any(target_os = "linux", test)))]
+pub(crate) fn damage_to_logical(rect: DamageRect, buffer: [u32; 2], logical: [i32; 2]) -> [i32; 4] {
+    if logical[0] <= 0 || logical[1] <= 0 || buffer[0] == 0 || buffer[1] == 0 {
+        return [
+            rect.x as i32,
+            rect.y as i32,
+            rect.width as i32,
+            rect.height as i32,
+        ];
+    }
+    let axis = |start: u32, extent: u32, buffer: u32, logical: i32| {
+        let buffer = i64::from(buffer);
+        let logical = i64::from(logical);
+        let near = i64::from(start) * logical / buffer;
+        let far = (i64::from(start + extent) * logical + buffer - 1) / buffer;
+        (near as i32, (far - near) as i32)
+    };
+    let (x, width) = axis(rect.x, rect.width, buffer[0], logical[0]);
+    let (y, height) = axis(rect.y, rect.height, buffer[1], logical[1]);
+    [x, y, width, height]
 }
 
 /// GPU renderer bound to one window session. Get one from the
@@ -2299,6 +2582,118 @@ mod tests {
         assert_eq!(
             super::cpu_frame_format(0),
             crate::PixelFormat::Bgra8Premultiplied
+        );
+    }
+
+    #[cfg(feature = "soft-present")]
+    #[test]
+    fn damage_rectangles_clamp_to_the_frame() {
+        use super::{Damage, DamageRect};
+        // Naming no damage is the full frame, as the plain
+        // presents have always done.
+        assert_eq!(Damage::default(), Damage::Full);
+        // Inside stays, each crossed edge clamps to the frame,
+        // and a rectangle that starts inside saturates instead
+        // of wrapping its far edge back into the frame.
+        assert_eq!(
+            DamageRect::new(1, 2, 3, 4).clamped(10, 10),
+            Some(DamageRect::new(1, 2, 3, 4))
+        );
+        assert_eq!(
+            DamageRect::new(8, 9, 10, 10).clamped(10, 10),
+            Some(DamageRect::new(8, 9, 2, 1))
+        );
+        assert_eq!(
+            DamageRect::new(9, 0, u32::MAX, 1).clamped(10, 10),
+            Some(DamageRect::new(9, 0, 1, 1))
+        );
+        assert_eq!(
+            DamageRect::new(0, 0, 10, 10).clamped(10, 10),
+            Some(DamageRect::new(0, 0, 10, 10))
+        );
+        // Empty and fully outside rectangles damage nothing,
+        // on either axis and at the far corner.
+        for rect in [
+            DamageRect::new(0, 0, 0, 5),
+            DamageRect::new(0, 0, 5, 0),
+            DamageRect::new(10, 0, 5, 5),
+            DamageRect::new(0, 10, 5, 5),
+            DamageRect::new(u32::MAX, u32::MAX, 5, 5),
+        ] {
+            assert_eq!(rect.clamped(10, 10), None, "{rect:?}");
+        }
+    }
+
+    #[cfg(feature = "soft-present")]
+    #[test]
+    fn damage_region_copy_matches_the_full_copy_inside_only() {
+        use super::{DamageRect, copy_present_pixels, copy_present_region};
+        // A 4x3 frame whose pixels name their index, presented
+        // over a previous frame of one repeated byte.
+        let src: Vec<u8> = (0..12u8).flat_map(|i| [i, i, i, 255]).collect();
+        for format in [
+            crate::PixelFormat::Rgba8Premultiplied,
+            crate::PixelFormat::Rgba8Straight,
+            crate::PixelFormat::Bgra8Premultiplied,
+            crate::PixelFormat::Bgra8Straight,
+        ] {
+            for swap_rb in [false, true] {
+                let mut full = vec![0xAA; src.len()];
+                copy_present_pixels(&mut full, &src, format, swap_rb);
+                // Two rectangles, one clamped from past the
+                // corner, copied in sequence over the previous
+                // frame: inside them the bytes match the full
+                // copy, outside them the previous frame stands.
+                let mut partial = vec![0xAA; src.len()];
+                for rect in [DamageRect::new(1, 0, 2, 2), DamageRect::new(3, 2, 9, 9)] {
+                    let rect = rect.clamped(4, 3).unwrap();
+                    copy_present_region(&mut partial, &src, 4, rect, format, swap_rb);
+                }
+                for pixel in 0..12usize {
+                    let (x, y) = (pixel % 4, pixel / 4);
+                    let inside = ((1..3).contains(&x) && y < 2) || (x == 3 && y == 2);
+                    let span = pixel * 4..pixel * 4 + 4;
+                    if inside {
+                        assert_eq!(partial[span.clone()], full[span], "{format:?} {swap_rb}");
+                    } else {
+                        assert_eq!(partial[span], [0xAA; 4], "{format:?} {swap_rb}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "soft-present")]
+    #[test]
+    fn damage_converts_to_logical_coordinates_covering_the_rect() {
+        use super::{DamageRect, damage_to_logical};
+        // Scale 1 is the identity, and a missing logical size
+        // passes the buffer rectangle through as over-damage.
+        assert_eq!(
+            damage_to_logical(DamageRect::new(3, 4, 5, 6), [100, 80], [100, 80]),
+            [3, 4, 5, 6]
+        );
+        assert_eq!(
+            damage_to_logical(DamageRect::new(3, 4, 5, 6), [100, 80], [0, 0]),
+            [3, 4, 5, 6]
+        );
+        // Scale 2 halves, flooring the origin and ceiling the
+        // far edge so odd buffer pixels still cover their
+        // logical unit.
+        assert_eq!(
+            damage_to_logical(DamageRect::new(3, 5, 4, 4), [200, 160], [100, 80]),
+            [1, 2, 3, 3]
+        );
+        // A fractional scale and a one-pixel rectangle at the
+        // far edge convert to a nonempty logical rectangle
+        // inside the surface.
+        assert_eq!(
+            damage_to_logical(DamageRect::new(149, 0, 1, 3), [150, 150], [100, 100]),
+            [99, 0, 1, 2]
+        );
+        assert_eq!(
+            damage_to_logical(DamageRect::new(0, 0, 150, 150), [150, 150], [100, 100]),
+            [0, 0, 100, 100]
         );
     }
 

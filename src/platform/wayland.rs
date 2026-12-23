@@ -2652,8 +2652,23 @@ impl Connection {
     /// Attach, damage and commit one acquired buffer half, then
     /// flip the alternation. Consumes the active frame guard
     /// whether the commit succeeds or the connection is gone.
-    pub(super) fn cpu_commit(&self, acquire: &super::CpuBufferToken) -> DrawResult {
+    /// A damage argument that can narrow the damage sends the
+    /// caller's rectangles to the compositor; the plain
+    /// presents' zero-sized argument damages the whole frame,
+    /// exactly as they always have.
+    pub(super) fn cpu_commit<'a, D: super::DamageArg<'a>>(
+        &self,
+        acquire: &super::CpuBufferToken,
+        damage: D,
+    ) -> DrawResult {
         self.state.cpu_frame_active.set(false);
+        // A pool replaced since the last commit means this
+        // buffer was never on screen at this size or layout, so
+        // no rectangle the caller named against the previous
+        // frame can bound what the compositor must repaint.
+        // Widen to the whole frame below. The plain path never
+        // reads the flag here, so it compiles as before.
+        let switched = D::DAMAGED && self.state.cpu_pool_switched.get();
         self.state.cpu_pool_switched.set(false);
         // SAFETY: Acquire installed the pool this index names and
         // the active guard kept every other pool operation out
@@ -2668,7 +2683,43 @@ impl Connection {
             let version = wl_proxy_get_version(self.surface);
             self.state.cpu_released[index].set(false);
             marshal!(self.surface, 1, version, pool.buffers[index], 0, 0);
-            if version >= 4 {
+            if D::DAMAGED
+                && !switched
+                && let Some(rects) = damage.rects()
+            {
+                // One damage request per rectangle that survives
+                // clamping; the compositor accumulates them.
+                // Rectangles that clamp to nothing send nothing,
+                // so an unchanged frame attaches and commits
+                // with no damage at all. The buffer itself holds
+                // the whole new frame either way: the caller
+                // filled it, or the copied present copied it.
+                for rect in rects {
+                    let Some(rect) = rect.clamped(acquire.width, acquire.height) else {
+                        continue;
+                    };
+                    if version >= 4 {
+                        // damage_buffer takes buffer coordinates.
+                        marshal!(
+                            self.surface,
+                            9,
+                            version,
+                            rect.x as i32,
+                            rect.y as i32,
+                            rect.width as i32,
+                            rect.height as i32
+                        );
+                    } else {
+                        // damage takes surface-local coordinates.
+                        let [x, y, width, height] = super::damage_to_logical(
+                            rect,
+                            [acquire.width, acquire.height],
+                            self.state.logical.get(),
+                        );
+                        marshal!(self.surface, 2, version, x, y, width, height);
+                    }
+                }
+            } else if version >= 4 {
                 // damage_buffer takes buffer coordinates.
                 marshal!(
                     self.surface,
@@ -2843,14 +2894,24 @@ impl Connection {
     /// size or scale change that lands during a wait skips this
     /// frame without attaching it. The input format selects
     /// how the copy reads the source bytes; the copy into the
-    /// buffer half differs, nothing else does.
-    pub(super) fn present_frame(
+    /// buffer half differs, nothing else does. With damage
+    /// named, the copy still covers the whole frame, because
+    /// the buffer half holds the frame from two presents ago
+    /// and only the damage against the previous frame is
+    /// known; the rectangles narrow the commit damage instead.
+    pub(super) fn present_frame<'a, D: super::DamageArg<'a>>(
         &self,
         pixels: &[u8],
         width: u32,
         height: u32,
         format: crate::PixelFormat,
+        damage: D,
     ) -> DrawResult {
+        // No pool yet means no frame has presented through this
+        // connection, so there is no previous frame for the
+        // rectangles to differ from. Widen the first present
+        // to full damage. The plain path never checks.
+        let first = D::DAMAGED && self.cpu_pool.borrow().is_none();
         let wl_format = self.state.shm_format.get();
         let Some(acquire) = self.cpu_acquire(width, height, wl_format)? else {
             return Ok(());
@@ -2867,7 +2928,19 @@ impl Connection {
                 acquire.format != SHM_FORMAT_ABGR8888,
             );
         }
-        self.cpu_commit(&acquire)
+        if D::DAMAGED {
+            let damage = if first {
+                super::Damage::Full
+            } else {
+                match damage.rects() {
+                    Some(rects) => super::Damage::Rects(rects),
+                    None => super::Damage::Full,
+                }
+            };
+            self.cpu_commit(&acquire, damage)
+        } else {
+            self.cpu_commit(&acquire, super::FullDamage)
+        }
     }
 
     /// Move the two dispatcher registrations of one pool between
