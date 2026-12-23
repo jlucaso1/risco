@@ -251,6 +251,14 @@ pub(super) struct Context {
     pub queue: vk::Queue,
     pub memory: vk::PhysicalDeviceMemoryProperties,
     pub(super) properties: vk::PhysicalDeviceProperties,
+    /// Whether this device was created with
+    /// `VK_KHR_incremental_present` enabled. Only the owned
+    /// connect path sets it, when the physical device offers
+    /// the extension. A borrowed device keeps the default:
+    /// its enablement cannot be queried, so damage never
+    /// chains there.
+    #[cfg(feature = "vulkan-damage")]
+    pub incremental_present: bool,
     #[cfg(test)]
     pub timestamp_valid_bits: u32,
     #[cfg(test)]
@@ -372,6 +380,8 @@ impl Context {
             let budget_enabled = false;
             #[cfg(feature = "blend-gpu")]
             let mut blend_enabled = false;
+            #[cfg(feature = "vulkan-damage")]
+            let mut incremental_enabled = false;
             if present {
                 let extensions = enumerate(|n, p| {
                     vk::enumerate_device_extension_properties(physical, null(), n, p)
@@ -381,6 +391,12 @@ impl Context {
                     .any(|ext| vulkan_cstr(&ext.extension_name) == swapchain)
                 {
                     return Ok(false);
+                }
+                #[cfg(feature = "vulkan-damage")]
+                {
+                    incremental_enabled = extensions.iter().any(|ext| {
+                        vulkan_cstr(&ext.extension_name) == c"VK_KHR_incremental_present"
+                    });
                 }
                 #[cfg(test)]
                 if self.properties2_enabled
@@ -425,22 +441,33 @@ impl Context {
                 };
                 // The count alone decides how many entries the driver
                 // reads, so the disabled budget entry stays unread.
-                let names = [swapchain.as_ptr(), c"VK_EXT_memory_budget".as_ptr()];
-                let extension_count = present as u32 + budget_enabled as u32;
-                #[cfg(feature = "blend-gpu")]
-                let _ = (names, extension_count);
-                #[cfg(feature = "blend-gpu")]
+                #[cfg(not(any(feature = "blend-gpu", feature = "vulkan-damage")))]
+                let (names, extension_count) = (
+                    [swapchain.as_ptr(), c"VK_EXT_memory_budget".as_ptr()],
+                    present as u32 + budget_enabled as u32,
+                );
+                // With an optional extension, entries pack in
+                // enablement order, because any subset can be on.
+                #[cfg(any(feature = "blend-gpu", feature = "vulkan-damage"))]
                 let (names, extension_count) = {
-                    let mut names = [swapchain.as_ptr(); 3];
+                    let mut names = [swapchain.as_ptr();
+                        2 + cfg!(feature = "blend-gpu") as usize
+                            + cfg!(feature = "vulkan-damage") as usize];
                     let mut count = 0;
                     if present {
                         names[count] = swapchain.as_ptr();
+                        count += 1;
+                    }
+                    #[cfg(feature = "vulkan-damage")]
+                    if incremental_enabled {
+                        names[count] = c"VK_KHR_incremental_present".as_ptr();
                         count += 1;
                     }
                     if budget_enabled {
                         names[count] = c"VK_EXT_memory_budget".as_ptr();
                         count += 1;
                     }
+                    #[cfg(feature = "blend-gpu")]
                     if blend_enabled {
                         names[count] = c"VK_EXT_blend_operation_advanced".as_ptr();
                         count += 1;
@@ -479,6 +506,10 @@ impl Context {
                 }
                 self.physical = physical;
                 self.family = family;
+                #[cfg(feature = "vulkan-damage")]
+                {
+                    self.incremental_present = incremental_enabled;
+                }
                 vk::get_device_queue(self.device, family, 0, &mut self.queue);
                 vk::get_physical_device_properties(physical, &mut self.properties);
                 vk::get_physical_device_memory_properties(physical, &mut self.memory);

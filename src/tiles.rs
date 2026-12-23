@@ -416,8 +416,9 @@ impl TileRenderer {
     /// and [`Damage::Rects`] dirties the tiles each rectangle
     /// touches, with the clamping of
     /// [`TileRenderer::invalidate_rect`]. Returns how many
-    /// tiles this newly dirtied. Requires the `window` and
-    /// `soft-present` features, where `Damage` exists.
+    /// tiles this newly dirtied. Requires `window` plus the
+    /// `soft-present` or `vulkan-damage` feature, where
+    /// `Damage` exists.
     ///
     /// [`Damage`]: crate::Damage
     /// [`Damage::Full`]: crate::Damage::Full
@@ -425,7 +426,7 @@ impl TileRenderer {
     #[cfg(all(
         any(target_os = "linux", target_os = "windows"),
         feature = "window",
-        feature = "soft-present"
+        any(feature = "soft-present", feature = "vulkan-damage")
     ))]
     pub fn invalidate_damage(&mut self, damage: crate::Damage<'_>) -> u64 {
         match damage {

@@ -1433,12 +1433,14 @@ impl Window<'_> {
     }
 }
 
-/// One damaged rectangle of a CPU-presented frame, in buffer
+/// One damaged rectangle of a presented frame, in buffer
 /// pixels with the first row at the top, like the frame itself.
 /// `DamageRect::new` only stores the values. The present calls
 /// clamp the rectangle to the frame, so a rectangle may extend
 /// past an edge, and a zero width or height damages nothing.
-#[cfg(feature = "soft-present")]
+/// Exists with the `soft-present` feature for the CPU presents
+/// and with the `vulkan-damage` feature for the Vulkan present.
+#[cfg(any(feature = "soft-present", feature = "vulkan-damage"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DamageRect {
     /// Left column.
@@ -1451,7 +1453,7 @@ pub struct DamageRect {
     pub height: u32,
 }
 
-#[cfg(feature = "soft-present")]
+#[cfg(any(feature = "soft-present", feature = "vulkan-damage"))]
 impl DamageRect {
     /// Store a damage rectangle with its top-left corner at
     /// (`x`, `y`) and the given size in buffer pixels.
@@ -1484,13 +1486,15 @@ impl DamageRect {
     }
 }
 
-/// Which regions of a CPU-presented frame changed since the
+/// Which regions of a presented frame changed since the
 /// previous successfully presented frame at the same size.
 /// Pass one to the `*_with_damage` present calls. The default,
 /// [`Damage::Full`], is what the plain present calls already
 /// do, so naming damage is opt-in per frame and a caller that
-/// never names it presents exactly as before.
-#[cfg(feature = "soft-present")]
+/// never names it presents exactly as before. Exists with the
+/// `soft-present` feature for the CPU presents and with the
+/// `vulkan-damage` feature for the Vulkan present.
+#[cfg(any(feature = "soft-present", feature = "vulkan-damage"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Damage<'a> {
     /// The whole frame changed, or there is no previous frame
@@ -1500,8 +1504,10 @@ pub enum Damage<'a> {
     /// Only these rectangles changed. Outside them the frame is
     /// pixel-identical to the previous presented frame.
     /// Rectangles may overlap, may extend past the frame edges
-    /// and are clamped before use. An empty slice presents a
-    /// frame that changed nothing.
+    /// and are clamped before use. An empty slice names a frame
+    /// that changed nothing. A backend that cannot encode empty
+    /// damage widens it to the whole frame, which shows the same
+    /// pixels and only costs the compositor the full update.
     Rects(&'a [DamageRect]),
 }
 
@@ -1986,6 +1992,47 @@ impl<const N: usize> Renderer<'_, N> {
         self.latch_loss(result)
     }
 
+    /// Upload a font provider coverage page at one byte per texel.
+    /// Sampling yields white RGB and glyph coverage in alpha, like
+    /// `create_font_texture` for the built-in fonts, for any
+    /// [`FontProvider`](crate::FontProvider) instead of only the
+    /// built-in fonts. Hardware without single-channel filtering
+    /// gets an RGBA copy. A malformed page, a zero side or a byte
+    /// count that is not one per texel, fails with
+    /// `Error::InvalidFont` and creates no slot. Requires the
+    /// `font-atlas` feature. Destroy the handle with
+    /// [`Renderer::destroy_texture`] when done.
+    #[cfg(feature = "font-atlas")]
+    pub fn create_provider_texture(
+        &mut self,
+        atlas: crate::FontAtlas<'_>,
+    ) -> DrawResult<crate::Texture> {
+        self.check()?;
+        let result = self.gpu.create_provider_texture(atlas);
+        self.latch_loss(result)
+    }
+
+    /// Replace a provider page whole after shaping moved its
+    /// revision. The caller compares the revision it last uploaded
+    /// and calls only when it moved; every call uploads the full
+    /// page, one byte per texel on the single-channel path. The
+    /// texture must come from
+    /// [`Renderer::create_provider_texture`] with the same page
+    /// size, or the call fails with `Error::InvalidTexture` or
+    /// `Error::InvalidFont` and the slot keeps its page. Destroy
+    /// and recreate the texture to change the page size. Requires
+    /// the `font-atlas` feature.
+    #[cfg(feature = "font-atlas")]
+    pub fn update_provider_texture(
+        &mut self,
+        texture: crate::Texture,
+        atlas: crate::FontAtlas<'_>,
+    ) -> DrawResult {
+        self.check()?;
+        let result = self.gpu.update_provider_texture(texture, atlas);
+        self.latch_loss(result)
+    }
+
     /// Re-upload an image into its texture when its revision changed since
     /// the last upload. An unchanged revision is a no-op and allocates
     /// nothing. Edits made through `Image::write_rect` or `Image::edit_rect`
@@ -2017,13 +2064,69 @@ impl<const N: usize> Renderer<'_, N> {
     /// calls return `Error::Presentation` without touching it again. Drop
     /// this renderer and reopen the window to start a new session.
     pub fn present(&mut self, frame: &crate::Composition<'_, N>) -> DrawResult {
+        self.present_frame(
+            frame,
+            #[cfg(feature = "vulkan-damage")]
+            None,
+        )
+    }
+
+    /// Present one composition, telling the presentation engine
+    /// which regions changed since the previous successfully
+    /// presented frame at the same size, so it recomposites only
+    /// those. Requires the `vulkan-damage` feature.
+    /// [`Damage::Full`] is [`Renderer::present`].
+    ///
+    /// [`Damage::Rects`] is a promise: outside the rectangles,
+    /// this frame is pixel-identical to the previous presented
+    /// frame. Rectangles are in buffer pixels, may overlap, and
+    /// clamp to the swapchain extent. The whole composition
+    /// still renders; damage narrows only the presentation
+    /// engine's update, through `VK_KHR_incremental_present`
+    /// where the device offers it. Where the extension is
+    /// absent, and on a borrowed device whose host enablement
+    /// cannot be queried, the frame presents whole with the
+    /// same pixels and no error. The first frame on a swapchain
+    /// and the first after a resize or swapchain recreation
+    /// widen to the whole frame on their own, because there is
+    /// no predecessor to differ from. Empty damage, and
+    /// rectangles that clamp to nothing, also widen: the
+    /// extension encodes zero rectangles as the whole image, so
+    /// it cannot name a frame that changed nothing. More than
+    /// 64 rectangles collapse to their bounding box, which
+    /// bounds the retained conversion storage; over-damage
+    /// shows the same pixels. Validation, session failure and
+    /// completion match [`Renderer::present`].
+    #[cfg(feature = "vulkan-damage")]
+    pub fn present_with_damage(
+        &mut self,
+        frame: &crate::Composition<'_, N>,
+        damage: Damage<'_>,
+    ) -> DrawResult {
+        self.present_frame(frame, Some(damage))
+    }
+
+    fn present_frame(
+        &mut self,
+        frame: &crate::Composition<'_, N>,
+        #[cfg(feature = "vulkan-damage")] damage: Option<Damage<'_>>,
+    ) -> DrawResult {
         self.check()?;
         // Reject before submission and keep the session usable,
         // like a bad texture handle: the error returns without
         // latching `failed`.
         #[cfg(feature = "blend")]
         validate_blend_layers(frame, self.gpu.advanced_blend())?;
-        let result = self.gpu.render(frame);
+        #[cfg(feature = "vulkan-damage")]
+        let rects = match damage {
+            Some(Damage::Rects(rects)) => Some(rects),
+            _ => None,
+        };
+        let result = self.gpu.render(
+            frame,
+            #[cfg(feature = "vulkan-damage")]
+            rects,
+        );
         self.failed = result.is_err();
         result
     }
@@ -2155,8 +2258,12 @@ impl<'a> BorrowedVulkan<'a> {
     /// supports presenting the surface. The device must have
     /// `VK_KHR_swapchain` enabled at creation. Enablement cannot
     /// be queried from the handles, so no check here substitutes
-    /// for it. All handles must stay live, and the device must
-    /// not be lost or destroyed, for the whole `'a` borrow. The
+    /// for it. Incremental presentation never chains damage on a
+    /// borrowed device, because its extension enablement cannot
+    /// be queried from the handles, so a damage present there
+    /// falls back to a whole-frame present. All handles must
+    /// stay live, and the device must not be lost or destroyed,
+    /// for the whole `'a` borrow. The
     /// host must also externally synchronize the borrowed device
     /// while a renderer uses it. Renderer construction and
     /// destruction wait for device idle, and presents submit and
@@ -2298,10 +2405,43 @@ impl<'a, const N: usize> ExternalRenderer<'a, N> {
     /// other failure ends the session exactly as
     /// [`Renderer::present`] does.
     pub fn present(&mut self, frame: &crate::Composition<'_, N>) -> DrawResult {
+        self.present_frame(
+            frame,
+            #[cfg(feature = "vulkan-damage")]
+            None,
+        )
+    }
+
+    /// Present one composition with damage now, on this thread.
+    /// The damage contract, the widening cases and the fallback
+    /// where incremental presentation is unavailable match
+    /// [`Renderer::present_with_damage`]. Size, damage-mark and
+    /// failure behavior match [`ExternalRenderer::present`].
+    /// Requires the `vulkan-damage` feature.
+    #[cfg(feature = "vulkan-damage")]
+    pub fn present_with_damage(
+        &mut self,
+        frame: &crate::Composition<'_, N>,
+        damage: Damage<'_>,
+    ) -> DrawResult {
+        self.present_frame(frame, Some(damage))
+    }
+
+    fn present_frame(
+        &mut self,
+        frame: &crate::Composition<'_, N>,
+        #[cfg(feature = "vulkan-damage")] damage: Option<Damage<'_>>,
+    ) -> DrawResult {
         let size = self.window.size();
         if size[0] <= 0 || size[1] <= 0 {
             return Err(crate::Error::InvalidWindow);
         }
+        #[cfg(feature = "vulkan-damage")]
+        let result = match damage {
+            Some(damage) => self.renderer.present_with_damage(frame, damage),
+            None => self.renderer.present(frame),
+        };
+        #[cfg(not(feature = "vulkan-damage"))]
         let result = self.renderer.present(frame);
         if result.is_ok() {
             self.window.connection.clear_external_damage();
@@ -2478,7 +2618,11 @@ pub fn run_with_options(
                 let composition = scene.composition();
                 #[cfg(feature = "blend")]
                 validate_blend_layers(&composition, renderer.gpu.advanced_blend())?;
-                renderer.gpu.render(&composition)?;
+                renderer.gpu.render(
+                    &composition,
+                    #[cfg(feature = "vulkan-damage")]
+                    None,
+                )?;
                 presented_once = true;
             }
         }

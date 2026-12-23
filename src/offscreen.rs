@@ -127,7 +127,7 @@ impl SoftState {
             image.revision,
             image.width(),
             image.height(),
-            false,
+            crate::soft::SoftTextureKind::Image,
             pixels,
         )
     }
@@ -147,7 +147,75 @@ impl SoftState {
     pub fn create_font_texture(&mut self, font: &crate::VectorFont) -> DrawResult<crate::Texture> {
         let coverage = font.coverage();
         let pixels = crate::try_vec_from_slice(coverage.pixels())?;
-        self.install_texture(0, 0, coverage.width(), coverage.height(), true, pixels)
+        self.install_texture(
+            0,
+            0,
+            coverage.width(),
+            coverage.height(),
+            crate::soft::SoftTextureKind::Coverage,
+            pixels,
+        )
+    }
+
+    /// Copy a font provider coverage page into a new CPU texture
+    /// slot at one byte per texel. Sampling yields white RGB and
+    /// glyph coverage in alpha, as the GPU provider texture does,
+    /// for any [`FontProvider`](crate::FontProvider) instead of
+    /// only the built-in fonts. A malformed page, a zero side or a
+    /// byte count that is not one per texel, fails with
+    /// [`Error::InvalidFont`] and creates no slot. The slot has no
+    /// image source, so [`SoftState::update_texture`] rejects it
+    /// with [`Error::InvalidImage`]; refresh it with
+    /// [`SoftState::update_provider_texture`]. Requires the
+    /// `soft` and `font-atlas` features.
+    #[cfg(feature = "font-atlas")]
+    pub fn create_provider_texture(
+        &mut self,
+        atlas: crate::FontAtlas<'_>,
+    ) -> DrawResult<crate::Texture> {
+        atlas.validate()?;
+        let pixels = crate::try_vec_from_slice(atlas.pixels)?;
+        self.install_texture(
+            0,
+            atlas.revision,
+            atlas.width,
+            atlas.height,
+            crate::soft::SoftTextureKind::Provider,
+            pixels,
+        )
+    }
+
+    /// Replace a provider page whole after shaping moved its
+    /// revision. The caller compares the revision it last uploaded
+    /// and calls only when it moved; every call copies the full
+    /// page, one byte per texel. The texture must come from
+    /// [`SoftState::create_provider_texture`] with the same page
+    /// size, or the call fails with [`Error::InvalidTexture`] or
+    /// [`Error::InvalidFont`] and the slot keeps its page. Destroy
+    /// and recreate the texture to change the page size. Requires
+    /// the `soft` and `font-atlas` features.
+    #[cfg(feature = "font-atlas")]
+    pub fn update_provider_texture(
+        &mut self,
+        texture: crate::Texture,
+        atlas: crate::FontAtlas<'_>,
+    ) -> DrawResult {
+        atlas.validate()?;
+        let index = self.texture_index(texture)?;
+        let slot = &mut self.textures[index];
+        match slot.kind {
+            crate::soft::SoftTextureKind::Image => return Err(Error::InvalidTexture),
+            #[cfg(any(feature = "vector-font", test))]
+            crate::soft::SoftTextureKind::Coverage => return Err(Error::InvalidFont),
+            crate::soft::SoftTextureKind::Provider => {
+                if slot.width != atlas.width || slot.height != atlas.height {
+                    return Err(Error::InvalidFont);
+                }
+            }
+        }
+        slot.pixels.copy_from_slice(atlas.pixels);
+        slot.revision = atlas.revision;
+        Ok(())
     }
 
     #[cfg(feature = "textures")]
@@ -157,7 +225,7 @@ impl SoftState {
         revision: u64,
         width: u32,
         height: u32,
-        coverage: bool,
+        kind: crate::soft::SoftTextureKind,
         pixels: Vec<u8>,
     ) -> DrawResult<crate::Texture> {
         if self.texture_session == 0 {
@@ -185,7 +253,7 @@ impl SoftState {
             revision,
             width,
             height,
-            coverage,
+            kind,
             pixels,
         };
         match reuse {
@@ -692,6 +760,30 @@ impl Offscreen {
     ))]
     pub fn create_font_texture(&mut self, font: &crate::VectorFont) -> DrawResult<crate::Texture> {
         self.state.create_font_texture(font)
+    }
+
+    /// Copy a font provider coverage page into a CPU texture slot
+    /// owned by this target at one byte per texel. Requires the
+    /// `soft` and `font-atlas` features. See
+    /// [`SoftState::create_provider_texture`].
+    #[cfg(all(feature = "soft", feature = "font-atlas"))]
+    pub fn create_provider_texture(
+        &mut self,
+        atlas: crate::FontAtlas<'_>,
+    ) -> DrawResult<crate::Texture> {
+        self.state.create_provider_texture(atlas)
+    }
+
+    /// Replace a provider page whole in a CPU texture slot owned
+    /// by this target. Requires the `soft` and `font-atlas`
+    /// features. See [`SoftState::update_provider_texture`].
+    #[cfg(all(feature = "soft", feature = "font-atlas"))]
+    pub fn update_provider_texture(
+        &mut self,
+        texture: crate::Texture,
+        atlas: crate::FontAtlas<'_>,
+    ) -> DrawResult {
+        self.state.update_provider_texture(texture, atlas)
     }
 
     /// Refresh a CPU texture slot from its source image. Requires
@@ -1442,6 +1534,30 @@ impl<'a> SurfaceMut<'a> {
     ))]
     pub fn create_font_texture(&mut self, font: &crate::VectorFont) -> DrawResult<crate::Texture> {
         self.state.get_mut().create_font_texture(font)
+    }
+
+    /// Copy a font provider coverage page into a CPU texture slot
+    /// in this surface state at one byte per texel. Requires the
+    /// `soft` and `font-atlas` features. See
+    /// [`SoftState::create_provider_texture`].
+    #[cfg(all(feature = "soft", feature = "font-atlas"))]
+    pub fn create_provider_texture(
+        &mut self,
+        atlas: crate::FontAtlas<'_>,
+    ) -> DrawResult<crate::Texture> {
+        self.state.get_mut().create_provider_texture(atlas)
+    }
+
+    /// Replace a provider page whole in a CPU texture slot in this
+    /// surface state. Requires the `soft` and `font-atlas`
+    /// features. See [`SoftState::update_provider_texture`].
+    #[cfg(all(feature = "soft", feature = "font-atlas"))]
+    pub fn update_provider_texture(
+        &mut self,
+        texture: crate::Texture,
+        atlas: crate::FontAtlas<'_>,
+    ) -> DrawResult {
+        self.state.get_mut().update_provider_texture(texture, atlas)
     }
 
     /// Refresh a CPU texture slot from its source image. Requires

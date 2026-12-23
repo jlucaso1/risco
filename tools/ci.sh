@@ -50,11 +50,15 @@ lint_example_sets() {
 # embedder route: soft-executor without std, where the strip
 # dispatch compiles with no std worker pool behind it. The cpu
 # and all-features sets always pair it with std, so no other run
-# covers that split.
+# covers that split. The fourth is the Vulkan damage present
+# without the CPU present, where the damage types compile with
+# no soft-present code behind them; all-features always pairs
+# the two.
 lint_documented() {
     "$cargo" clippy --locked --all-targets --features "soft,soft-present,input,mesh3d,text,vector" -- -D warnings
     "$cargo" clippy --locked --all-targets --no-default-features --features "window,soft-present" -- -D warnings
     "$cargo" clippy --locked --all-targets --no-default-features --features "soft-executor" -- -D warnings
+    "$cargo" clippy --locked --all-targets --no-default-features --features "window,vulkan-damage" -- -D warnings
 }
 
 if [[ ${RUNNER_OS:-$(uname -s)} == Windows* || ${OSTYPE:-} == msys* ]]; then

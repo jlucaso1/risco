@@ -7,6 +7,23 @@ use alloc::vec::Vec;
 // textured batch.
 pub(crate) use crate::image::{UploadPlan, next_id};
 
+/// Expand coverage bytes to the white RGBA shape the renderer falls
+/// back to when a device cannot sample a single channel texture with
+/// linear filtering. Callers build it per upload. Nothing stores it.
+/// Shared by the built-in font atlases and provider atlases, which
+/// reach the same single-channel upload.
+#[cfg(any(feature = "vector-font", feature = "font-atlas"))]
+pub(crate) fn coverage_to_rgba(coverage: &[u8]) -> DrawResult<Vec<u8>> {
+    let bytes = coverage.len().checked_mul(4).ok_or(Error::InvalidFont)?;
+    let mut rgba: Vec<u8> = Vec::new();
+    crate::reserve_exact(&mut rgba, bytes)?;
+    for &value in coverage {
+        rgba.extend_from_slice(&[255, 255, 255, value]);
+    }
+    debug_assert_eq!(rgba.len(), bytes);
+    Ok(rgba)
+}
+
 /// Handle to one GPU texture slot owned by the renderer that created it.
 /// Handles follow an image across moves and become invalid when the owning
 /// renderer is gone or the texture is destroyed. A destroyed slot can be

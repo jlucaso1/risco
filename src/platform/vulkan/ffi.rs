@@ -21,12 +21,21 @@ pub const ERROR_OUT_OF_DATE: i32 = -1000001004;
 pub const QUEUE_GRAPHICS_BIT: u32 = 1;
 pub const FORMAT_B8G8R8A8_UNORM: u32 = 44;
 pub const FORMAT_R8G8B8A8_UNORM: u32 = 37;
-#[cfg(all(feature = "textures", feature = "vector-font"))]
+#[cfg(all(
+    feature = "textures",
+    any(feature = "vector-font", feature = "font-atlas")
+))]
 pub const FORMAT_R8_UNORM: u32 = 9;
 // VkComponentSwizzle values from the Vulkan headers.
-#[cfg(all(feature = "textures", feature = "vector-font"))]
+#[cfg(all(
+    feature = "textures",
+    any(feature = "vector-font", feature = "font-atlas")
+))]
 pub const COMPONENT_SWIZZLE_ONE: u32 = 2;
-#[cfg(all(feature = "textures", feature = "vector-font"))]
+#[cfg(all(
+    feature = "textures",
+    any(feature = "vector-font", feature = "font-atlas")
+))]
 pub const COMPONENT_SWIZZLE_R: u32 = 3;
 pub const FORMAT_A2B10G10R10_UNORM_PACK32: u32 = 64;
 pub const FORMAT_A2R10G10B10_UNORM_PACK32: u32 = 58;
@@ -427,6 +436,25 @@ info! { PresentInfo, size = 64, align = 8, s_type = 1000001001;
     p_swapchains: *const Swapchain,
     p_image_indices: *const u32,
     p_results: *mut i32,
+}
+
+#[cfg(feature = "vulkan-damage")]
+info! { PresentRegions, size = 32, align = 8, s_type = 1000084000;
+    swapchain_count: u32,
+    p_regions: *const PresentRegion,
+}
+
+#[cfg(feature = "vulkan-damage")]
+plain! { PresentRegion, 16, 8;
+    rectangle_count: u32,
+    p_rectangles: *const RectLayer,
+}
+
+#[cfg(feature = "vulkan-damage")]
+plain! { RectLayer, 20, 4;
+    offset: Offset2D,
+    extent: Extent2D,
+    layer: u32,
 }
 
 info! { RenderPassCreateInfo, size = 64, align = 8, s_type = 38;
