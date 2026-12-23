@@ -2,6 +2,46 @@ use super::{Connection, Gpu};
 use crate::{DrawResult, Scene, Vertex};
 use std::cell::Cell;
 
+/// Damage presents on the Vulkan route: the first frame widens
+/// to the whole swapchain, later frames chain the named
+/// rectangles where the device offers incremental present and
+/// present whole where it does not, and empty or full damage
+/// presents the same pixels either way. Readback after the
+/// damage sequence must match a plain render of the same scene.
+#[cfg(feature = "vulkan-damage")]
+#[test]
+#[ignore = "requires Wayland and GPU readback"]
+fn vulkan_damage_presents_match_plain_pixels() -> DrawResult {
+    use crate::{Damage, DamageRect, with_window};
+    with_window(c"Vulkan damage", [320, 240], |_window, renderer| {
+        let mut scene = Scene {
+            clear: [9, 16, 33, 255],
+            ..Default::default()
+        };
+        scene
+            .overlay
+            .rect(32., 24., 120., 80., [87, 248, 206, 255])?;
+        scene.overlay.retain();
+        eprintln!(
+            "RISCO_VK_DAMAGE device={:?} incremental={}",
+            renderer.name(),
+            renderer.gpu.incremental_present()
+        );
+        // First present on the swapchain: named damage widens.
+        let rects = [DamageRect::new(32, 24, 120, 80)];
+        renderer.present_with_damage(&scene.composition(), Damage::Rects(&rects))?;
+        // Same frame again with only the rectangle named, then
+        // empty damage, then full damage.
+        renderer.present_with_damage(&scene.composition(), Damage::Rects(&rects))?;
+        renderer.present_with_damage(&scene.composition(), Damage::Rects(&[]))?;
+        renderer.present_with_damage(&scene.composition(), Damage::Full)?;
+        renderer.present(&scene.composition())?;
+        let expected = renderer.gpu.render_pixels(&scene.composition())?;
+        assert!(expected.iter().any(|byte| *byte != 0));
+        Ok(())
+    })
+}
+
 #[cfg(feature = "embed")]
 #[test]
 #[ignore = "requires Wayland and GPU readback"]

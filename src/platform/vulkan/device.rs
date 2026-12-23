@@ -188,6 +188,14 @@ pub(super) struct Context {
     pub queue: vk::Queue,
     pub memory: vk::PhysicalDeviceMemoryProperties,
     pub(super) properties: vk::PhysicalDeviceProperties,
+    /// Whether this device was created with
+    /// `VK_KHR_incremental_present` enabled. Only the owned
+    /// connect path sets it, when the physical device offers
+    /// the extension. A borrowed device keeps the default:
+    /// its enablement cannot be queried, so damage never
+    /// chains there.
+    #[cfg(feature = "vulkan-damage")]
+    pub incremental_present: bool,
     #[cfg(test)]
     pub timestamp_valid_bits: u32,
     #[cfg(test)]
@@ -301,6 +309,8 @@ impl Context {
             let mut budget_enabled = false;
             #[cfg(not(test))]
             let budget_enabled = false;
+            #[cfg(feature = "vulkan-damage")]
+            let mut incremental_enabled = false;
             if present {
                 let extensions = enumerate(|n, p| {
                     vk::enumerate_device_extension_properties(physical, null(), n, p)
@@ -310,6 +320,12 @@ impl Context {
                     .any(|ext| vulkan_cstr(&ext.extension_name) == swapchain)
                 {
                     return Ok(false);
+                }
+                #[cfg(feature = "vulkan-damage")]
+                {
+                    incremental_enabled = extensions.iter().any(|ext| {
+                        vulkan_cstr(&ext.extension_name) == c"VK_KHR_incremental_present"
+                    });
                 }
                 #[cfg(test)]
                 if self.properties2_enabled
@@ -345,8 +361,31 @@ impl Context {
                 };
                 // The count alone decides how many entries the driver
                 // reads, so the disabled budget entry stays unread.
-                let names = [swapchain.as_ptr(), c"VK_EXT_memory_budget".as_ptr()];
-                let extension_count = present as u32 + budget_enabled as u32;
+                #[cfg(not(feature = "vulkan-damage"))]
+                let (names, extension_count) = (
+                    [swapchain.as_ptr(), c"VK_EXT_memory_budget".as_ptr()],
+                    present as u32 + budget_enabled as u32,
+                );
+                // With damage, entries pack in enablement order,
+                // because any subset of the three can be on.
+                #[cfg(feature = "vulkan-damage")]
+                let (names, extension_count) = {
+                    let mut names = [swapchain.as_ptr(); 3];
+                    let mut count = 0;
+                    if present {
+                        names[count] = swapchain.as_ptr();
+                        count += 1;
+                    }
+                    if incremental_enabled {
+                        names[count] = c"VK_KHR_incremental_present".as_ptr();
+                        count += 1;
+                    }
+                    if budget_enabled {
+                        names[count] = c"VK_EXT_memory_budget".as_ptr();
+                        count += 1;
+                    }
+                    (names, count as u32)
+                };
                 let info = vk::DeviceCreateInfo {
                     queue_create_info_count: 1,
                     p_queue_create_infos: &queue,
@@ -362,6 +401,10 @@ impl Context {
                 }
                 self.physical = physical;
                 self.family = family;
+                #[cfg(feature = "vulkan-damage")]
+                {
+                    self.incremental_present = incremental_enabled;
+                }
                 vk::get_device_queue(self.device, family, 0, &mut self.queue);
                 vk::get_physical_device_properties(physical, &mut self.properties);
                 vk::get_physical_device_memory_properties(physical, &mut self.memory);

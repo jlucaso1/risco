@@ -49,6 +49,11 @@ pub(super) struct Gpu<'a, const N: usize = 3> {
     textures: texture::TextureStore,
     ctx: Context,
     unlocked: bool,
+    /// Reused conversion storage for damage rectangles, kept
+    /// here so a swapchain recreation keeps the allocation.
+    /// Bounded by the rectangle cap in `present_rects`.
+    #[cfg(feature = "vulkan-damage")]
+    damage_rects: Vec<vk::RectLayer>,
     window: &'a Connection,
     #[cfg(test)]
     fail_next: Option<Error>,
@@ -131,6 +136,8 @@ impl<'a, const N: usize> Gpu<'a, N> {
             textures,
             ctx,
             unlocked,
+            #[cfg(feature = "vulkan-damage")]
+            damage_rects: Vec::new(),
             window,
             #[cfg(test)]
             fail_next: None,
@@ -146,7 +153,11 @@ impl<'a, const N: usize> Gpu<'a, N> {
         self.fail_next = Some(error);
     }
 
-    pub fn render(&mut self, scene: &Composition<'_, N>) -> Result<()> {
+    pub fn render(
+        &mut self,
+        scene: &Composition<'_, N>,
+        #[cfg(feature = "vulkan-damage")] damage: Option<&[super::DamageRect]>,
+    ) -> Result<()> {
         #[cfg(test)]
         if let Some(error) = self.fail_next.take() {
             return Err(error);
@@ -219,7 +230,16 @@ impl<'a, const N: usize> Gpu<'a, N> {
             )?;
             #[cfg(test)]
             crate::platform::checks::profile::profile_begin(Phase::Present);
-            let result = self.chain.present(self.ctx.queue, index);
+            let result = self.chain.present(
+                self.ctx.queue,
+                index,
+                #[cfg(feature = "vulkan-damage")]
+                damage,
+                #[cfg(feature = "vulkan-damage")]
+                &mut self.damage_rects,
+                #[cfg(feature = "vulkan-damage")]
+                self.ctx.incremental_present,
+            );
             #[cfg(test)]
             crate::platform::checks::profile::profile_end(Phase::Present);
             match result {
@@ -427,6 +447,81 @@ fn config(
     })
 }
 
+/// Convert caller damage into present rectangles in `scratch`,
+/// clamped to the swapchain extent. Returns whether `scratch`
+/// holds a region to chain. Empty damage, and rectangles that
+/// clamp to nothing, return `false` for a whole-frame present:
+/// the extension encodes zero rectangles as the whole image,
+/// so empty damage cannot be named there. More than 64
+/// surviving rectangles collapse to their bounding box, which
+/// bounds the retained scratch at 64 rectangles and only ever
+/// over-damages.
+#[cfg(feature = "vulkan-damage")]
+fn present_rects(
+    scratch: &mut Vec<vk::RectLayer>,
+    rects: &[super::DamageRect],
+    extent: vk::Extent2D,
+) -> bool {
+    const MAX_RECTS: usize = 64;
+    scratch.clear();
+    // Rectangle offsets are signed. An extent past that range
+    // cannot name its far edge, so present it whole instead of
+    // narrowing an offset.
+    if extent.width > i32::MAX as u32 || extent.height > i32::MAX as u32 {
+        return false;
+    }
+    let mut bounds: Option<[u32; 4]> = None;
+    let mut overflow = false;
+    for rect in rects {
+        let Some(rect) = rect.clamped(extent.width, extent.height) else {
+            continue;
+        };
+        let far = [rect.x + rect.width, rect.y + rect.height];
+        match &mut bounds {
+            Some(bounds) => {
+                bounds[0] = bounds[0].min(rect.x);
+                bounds[1] = bounds[1].min(rect.y);
+                bounds[2] = bounds[2].max(far[0]);
+                bounds[3] = bounds[3].max(far[1]);
+            }
+            None => bounds = Some([rect.x, rect.y, far[0], far[1]]),
+        }
+        if scratch.len() < MAX_RECTS {
+            scratch.push(vk::RectLayer {
+                offset: vk::Offset2D {
+                    x: rect.x as i32,
+                    y: rect.y as i32,
+                },
+                extent: vk::Extent2D {
+                    width: rect.width,
+                    height: rect.height,
+                },
+                layer: 0,
+            });
+        } else {
+            overflow = true;
+        }
+    }
+    let Some(bounds) = bounds else {
+        return false;
+    };
+    if overflow {
+        scratch.clear();
+        scratch.push(vk::RectLayer {
+            offset: vk::Offset2D {
+                x: bounds[0] as i32,
+                y: bounds[1] as i32,
+            },
+            extent: vk::Extent2D {
+                width: bounds[2] - bounds[0],
+                height: bounds[3] - bounds[1],
+            },
+            layer: 0,
+        });
+    }
+    true
+}
+
 struct Chain<const N: usize> {
     device: vk::Device,
     swapchain: vk::Swapchain,
@@ -437,6 +532,12 @@ struct Chain<const N: usize> {
     size: [i32; 2],
     extent: vk::Extent2D,
     stale: bool,
+    /// Whether this swapchain has presented successfully.
+    /// Damage names a difference from the previous present on
+    /// the same swapchain, so the first present widens to the
+    /// whole frame whatever the caller named.
+    #[cfg(feature = "vulkan-damage")]
+    presented: bool,
     #[cfg(test)]
     format: u32,
     #[cfg(test)]
@@ -466,6 +567,8 @@ impl<const N: usize> Chain<N> {
             frames: Vec::new(),
             depth: Default::default(),
             stale: false,
+            #[cfg(feature = "vulkan-damage")]
+            presented: false,
             #[cfg(test)]
             format: info.image_format,
             #[cfg(test)]
@@ -573,8 +676,16 @@ impl<const N: usize> Chain<N> {
         submitted
     }
 
-    fn present(&self, queue: vk::Queue, index: u32) -> i32 {
-        let info = vk::PresentInfo {
+    fn present(
+        &mut self,
+        queue: vk::Queue,
+        index: u32,
+        #[cfg(feature = "vulkan-damage")] damage: Option<&[super::DamageRect]>,
+        #[cfg(feature = "vulkan-damage")] scratch: &mut Vec<vk::RectLayer>,
+        #[cfg(feature = "vulkan-damage")] incremental: bool,
+    ) -> i32 {
+        #[cfg_attr(not(feature = "vulkan-damage"), allow(unused_mut))]
+        let mut info = vk::PresentInfo {
             wait_semaphore_count: 1,
             p_wait_semaphores: &self.frames[index as usize].rendered,
             swapchain_count: 1,
@@ -582,7 +693,42 @@ impl<const N: usize> Chain<N> {
             p_image_indices: &index,
             ..Default::default()
         };
-        unsafe { vk::queue_present(queue, &info) }
+        // The region chain lives in these locals until the
+        // present call returns. Rectangles are framebuffer
+        // coordinates, which the extension reads relative to
+        // the surface current transform; the swapchain
+        // pre-transform is that same transform, so buffer
+        // pixels name the region unchanged. Without the
+        // extension, without a predecessor on this swapchain,
+        // or with damage that clamps to nothing, no chain is
+        // attached and the whole frame presents.
+        #[cfg(feature = "vulkan-damage")]
+        let region;
+        #[cfg(feature = "vulkan-damage")]
+        let regions;
+        #[cfg(feature = "vulkan-damage")]
+        if incremental
+            && self.presented
+            && let Some(rects) = damage
+            && present_rects(scratch, rects, self.extent)
+        {
+            region = vk::PresentRegion {
+                rectangle_count: scratch.len() as u32,
+                p_rectangles: scratch.as_ptr(),
+            };
+            regions = vk::PresentRegions {
+                swapchain_count: 1,
+                p_regions: &region,
+                ..Default::default()
+            };
+            info.p_next = (&regions as *const vk::PresentRegions).cast();
+        }
+        let code = unsafe { vk::queue_present(queue, &info) };
+        #[cfg(feature = "vulkan-damage")]
+        if code == vk::SUCCESS || code == vk::SUBOPTIMAL {
+            self.presented = true;
+        }
+        code
     }
 }
 
@@ -607,6 +753,11 @@ impl<const N: usize> Gpu<'_, N> {
         self.ctx.instance.0 as usize
     }
 
+    #[cfg(feature = "vulkan-damage")]
+    pub(super) fn incremental_present(&self) -> bool {
+        self.ctx.incremental_present
+    }
+
     pub(super) fn image_index(&self) -> usize {
         self.chain.last
     }
@@ -627,7 +778,11 @@ impl<const N: usize> Gpu<'_, N> {
     }
 
     pub(super) fn render_pixels(&mut self, scene: &Composition<'_, N>) -> Result<Vec<u8>> {
-        self.render(scene)?;
+        self.render(
+            scene,
+            #[cfg(feature = "vulkan-damage")]
+            None,
+        )?;
         assert_eq!(self.chain.size, self.window.size());
         self.pixels()
     }
@@ -773,6 +928,69 @@ mod tests {
         }];
         assert!(choose_format(&wrong_color_space, true).is_err());
         assert!(choose_format(&[], false).is_err());
+    }
+
+    #[cfg(feature = "vulkan-damage")]
+    #[test]
+    fn present_rects_clamp_collapse_and_widen() {
+        use super::super::DamageRect;
+        let extent = vk::Extent2D {
+            width: 100,
+            height: 80,
+        };
+        let mut scratch = Vec::new();
+        let shape = |scratch: &Vec<vk::RectLayer>| {
+            scratch
+                .iter()
+                .map(|r| {
+                    [
+                        r.offset.x,
+                        r.offset.y,
+                        r.extent.width as i32,
+                        r.extent.height as i32,
+                        r.layer as i32,
+                    ]
+                })
+                .collect::<Vec<_>>()
+        };
+        // Rectangles clamp to the extent and keep their order.
+        assert!(present_rects(
+            &mut scratch,
+            &[DamageRect::new(90, 70, 30, 30), DamageRect::new(1, 2, 3, 4),],
+            extent
+        ));
+        assert_eq!(shape(&scratch), [[90, 70, 10, 10, 0], [1, 2, 3, 4, 0]]);
+        // Empty damage and rectangles that clamp to nothing
+        // widen to the whole frame: the extension encodes zero
+        // rectangles as the whole image.
+        assert!(!present_rects(&mut scratch, &[], extent));
+        assert!(scratch.is_empty());
+        assert!(!present_rects(
+            &mut scratch,
+            &[DamageRect::new(100, 0, 5, 5), DamageRect::new(0, 0, 0, 9)],
+            extent
+        ));
+        // Exactly at the cap every rectangle survives. One more
+        // collapses to the bounding box of all of them.
+        let rects: Vec<DamageRect> = (0..64)
+            .map(|i| DamageRect::new(i % 10, i / 10, 1, 1))
+            .collect();
+        assert!(present_rects(&mut scratch, &rects, extent));
+        assert_eq!(scratch.len(), 64);
+        let mut rects = rects;
+        rects.push(DamageRect::new(50, 60, 10, 10));
+        assert!(present_rects(&mut scratch, &rects, extent));
+        assert_eq!(shape(&scratch), [[0, 0, 60, 70, 0]]);
+        // An extent past the signed offset range widens instead
+        // of narrowing an offset.
+        assert!(!present_rects(
+            &mut scratch,
+            &[DamageRect::new(0, 0, 1, 1)],
+            vk::Extent2D {
+                width: i32::MAX as u32 + 1,
+                height: 80,
+            }
+        ));
     }
 
     #[test]
