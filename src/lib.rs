@@ -537,8 +537,7 @@ impl Batch {
     pub fn set_vertex_limit(&mut self, limit: Option<usize>) -> DrawResult {
         match limit {
             Some(limit) => {
-                self.vertex_limit =
-                    u32::try_from(limit).map_err(|_| Error::CapacityOverflow)?;
+                self.vertex_limit = u32::try_from(limit).map_err(|_| Error::CapacityOverflow)?;
                 self.vertex_limit_set = true;
             }
             None => self.vertex_limit_set = false,
