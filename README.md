@@ -338,6 +338,45 @@ Line, polyline and Bezier strokes have round caps. Adjacent segments share one c
 
 Points must be finite, stroke widths positive and finite, and radii finite and non-negative. Invalid calls return `Error::InvalidGeometry` and leave the batch unchanged. An empty polyline, a zero circle radius and a zero-area rounded rectangle draw nothing. Duplicate points collapse, and a zero-length line draws a dot. Each call reserves its triangles before writing the first vertex. The methods live on `Canvas` itself, so compute pixel coordinates before the call when a view transform is in use.
 
+## Paint with gradients, textures and custom shaders
+
+The opt-in `paint` feature adds generic `*_paint` counterparts to the canvas fill and stroke calls: `rect_paint`, `triangle_paint`, `quad_paint` and, with `vector`, `line_paint`, `polyline_paint`, `fill_circle_paint`, `fill_rounded_rect_paint`, `quadratic_bezier_paint` and `cubic_bezier_paint`, on the plain, transformed and clipped canvases. A paint implements the `Paint` trait, `fn sample(&self, point: Point) -> Color`, or is a closure with that shape. The calls are generic over the paint type, so sampling monomorphizes and inlines with no vtable, allocation or per-pixel cost: the paint is sampled at each emitted vertex, the sampled straight RGBA bytes land in the batch, and every renderer interpolates them like vertex colors. `Solid(color)` and a bare `Color` are paints, and they emit exactly the vertices the solid calls emit. Callers who never enable the feature compile none of it.
+
+```rust
+#[cfg(feature = "paint")]
+fn main() -> risco::DrawResult {
+    use risco::{Batch, Offscreen, Point, Rect};
+
+    // A consumer shader: any closure or type implementing `Paint`.
+    let checker = |point: Point| {
+        if ((point.x / 8.) as i32 + (point.y / 8.) as i32) % 2 == 0 {
+            [238, 245, 255, 255]
+        } else {
+            [56, 74, 104, 255]
+        }
+    };
+    let mut batch = Batch::default();
+    batch
+        .canvas()
+        .rect_paint_grid(Rect::new(0., 0., 16., 16.), &checker, 4, 4)?;
+    let mut target = Offscreen::new(16, 16)?;
+    target.clear([9, 16, 33, 255]);
+    target.draw_batch(&batch);
+    assert_eq!(target.pixel(2, 2), Some([238, 245, 255, 255]));
+    assert_eq!(target.pixel(10, 2), Some([56, 74, 104, 255]));
+    Ok(())
+}
+
+#[cfg(not(feature = "paint"))]
+fn main() {}
+```
+
+Sampling happens in the coordinate space of the call: batch coordinates on `Canvas`, local coordinates on a transformed or clipped view, so a paint moves with its shape. A paint that is affine over the whole shape is exact at any tessellation, apart from byte rounding at the sampled vertices. A piecewise or nonlinear paint is approximated by the tessellation of the shape, which the antialiased shapes already emit densely; `rect_paint_grid(rect, paint, columns, rows)` subdivides a rectangle at two triangles per cell when a paint needs denser samples. Feather vertices keep the sampled RGB and scale the sampled alpha, matching the solid feather. A sample point can repeat within one call, so `sample` should be a pure function of the point.
+
+`TexturePaint` borrows straight RGBA pixels and maps them onto a rectangle in drawing coordinates, nearest or bilinear with clamped edges, for image fills through the same calls. It is a CPU paint sampled at vertices, not a GPU texture: per-pixel image detail still belongs to `TexturedBatch`, or to a finer `rect_paint_grid`.
+
+The `gradient` feature adds `LinearGradient` and `RadialGradient` paints over borrowed `GradientStop` slices. A linear gradient projects each point onto its start-to-end axis, clamping past either end. Its ramp is only piecewise affine, so vertex sampling is exact only on a shape that stays within one segment between consecutive stops (or one clamped end region); a shape crossing an intermediate stop or a clamp boundary interpolates across the kink, and a rectangle spanning a red-blue-red ramp through `rect_paint` renders solid red because every corner samples red. Subdivide such shapes, ideally with grid lines on the stop positions. A radial gradient falls off from its centre to its radius and follows the tessellation, so a rectangle wants `rect_paint_grid` for a smooth falloff while a filled circle already fans through its centre. Stops must be nonempty, finite and sorted by offset; repeated offsets make hard stops, which subdivision only approximates inside a crossing cell: reproducing one exactly takes geometry split at the stop. Channels interpolate as straight RGBA, matching vertex colors.
+
 ## Update a retained layer
 
 Risco clears transient batches before each callback and keeps their capacity. Call `retain()` after drawing geometry that should survive frame resets. [Prism](examples/prism.rs) tracks a rectangle for its progress bar and saves a mark before the pause controls.

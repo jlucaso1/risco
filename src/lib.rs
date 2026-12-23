@@ -80,6 +80,8 @@ pub use offscreen::SoftState;
 pub use offscreen::{Offscreen, PixelFormat, SurfaceMut};
 #[cfg(feature = "image")]
 mod image;
+#[cfg(any(feature = "paint", feature = "vector"))]
+mod paint;
 #[cfg(feature = "soft")]
 mod soft;
 #[cfg(feature = "soft-executor")]
@@ -92,6 +94,10 @@ mod vector;
 pub use canvas::TextureCanvas;
 #[cfg(feature = "image")]
 pub use image::{Image, ImageRect};
+#[cfg(feature = "gradient")]
+pub use paint::{GradientStop, LinearGradient, RadialGradient};
+#[cfg(feature = "paint")]
+pub use paint::{Paint, PaintFilter, Solid, TexturePaint};
 #[cfg(feature = "textures")]
 pub use texture::{Texture, TexturedBatch, TexturedVertex};
 #[cfg(all(
@@ -584,6 +590,32 @@ impl Batch {
     /// rectangle, which progress bars rely on.
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Color) -> DrawResult {
         let corner = |x, y| Vertex::new([x, y, 0.], color);
+        self.quad([
+            corner(x, y),
+            corner(x + w, y),
+            corner(x + w, y + h),
+            corner(x, y + h),
+        ])
+    }
+
+    /// Append an axis-aligned rectangle painted by sampling `paint`
+    /// at its four corners. Raw like [`Batch::rect`]: values are
+    /// stored as given, including negative sizes and non-finite
+    /// coordinates, and the paint is sampled at the corners as
+    /// written. `Canvas::rect_paint` validates before delegating to
+    /// the checked path. Subdivide with
+    /// `Canvas::rect_paint_grid` when the paint varies piecewise or
+    /// nonlinearly across the rectangle.
+    #[cfg(feature = "paint")]
+    pub fn rect_paint<P: Paint + ?Sized>(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        paint: &P,
+    ) -> DrawResult {
+        let corner = |x, y| Vertex::new([x, y, 0.], paint.sample(Point { x, y }));
         self.quad([
             corner(x, y),
             corner(x + w, y),
