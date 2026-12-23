@@ -2229,11 +2229,7 @@ fn cpu_commit_rects<'a, D: super::DamageArg<'a>>(
     pool_created: bool,
     damage: D,
 ) -> Option<&'a [super::DamageRect]> {
-    if pool_created {
-        None
-    } else {
-        damage.rects()
-    }
+    if pool_created { None } else { damage.rects() }
 }
 
 /// Display socket candidates from a runtime directory.
