@@ -119,12 +119,16 @@ fn advanced_blend_supported(instance: vk::Instance, physical: vk::PhysicalDevice
             std::mem::transmute(get_properties);
         let get_features: vk::GetPhysicalDeviceFeatures2Khr = std::mem::transmute(get_features);
         let mut blend_properties = vk::PhysicalDeviceBlendOperationAdvancedPropertiesEXT::default();
-        let mut properties = vk::PhysicalDeviceProperties2::default();
-        properties.p_next = std::ptr::addr_of_mut!(blend_properties).cast();
+        let mut properties = vk::PhysicalDeviceProperties2 {
+            p_next: std::ptr::addr_of_mut!(blend_properties).cast(),
+            ..Default::default()
+        };
         get_properties(physical, &mut properties);
         let mut blend_features = vk::PhysicalDeviceBlendOperationAdvancedFeaturesEXT::default();
-        let mut features = vk::PhysicalDeviceFeatures2::default();
-        features.p_next = std::ptr::addr_of_mut!(blend_features).cast();
+        let mut features = vk::PhysicalDeviceFeatures2 {
+            p_next: std::ptr::addr_of_mut!(blend_features).cast(),
+            ..Default::default()
+        };
         get_features(physical, &mut features);
         advanced_blend_usable(
             blend_features.advanced_blend_coherent_operations,
