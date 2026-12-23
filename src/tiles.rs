@@ -514,6 +514,12 @@ impl TileRenderer {
         P: TileProvider + ?Sized,
         S: FnMut(Tile, &[u8]) -> DrawResult,
     {
+        // A clean grid answers from the count alone: scanning
+        // the bitset would cost one word per 64 tiles of a
+        // document that may hold millions, every frame.
+        if self.dirty_count == 0 {
+            return Ok(0);
+        }
         let mut delivered = 0;
         for word_index in 0..self.dirty.len() {
             // Snapshot the word: bits clear one by one as tiles
@@ -560,6 +566,9 @@ impl TileRenderer {
         P: TileProvider + ?Sized,
         S: FnMut(Tile, &[u8]) -> DrawResult,
     {
+        if self.dirty_count == 0 {
+            return Ok(0);
+        }
         let Some((columns, rows)) = self.tile_range(x, y, width, height) else {
             return Ok(0);
         };

@@ -225,6 +225,13 @@ fn check_stops(stops: &[GradientStop]) -> DrawResult {
 
 #[cfg(feature = "gradient")]
 fn stops_color(stops: &[GradientStop], t: f64) -> Color {
+    // A NaN position has no stop, matching the texture
+    // paint's transparent answer for a non-finite point; the
+    // drawing calls reject such geometry before sampling. An
+    // infinite position still clamps to the end stop below.
+    if t.is_nan() {
+        return [0; 4];
+    }
     // Constructors guarantee a nonempty sorted list, so the ends
     // exist and every interior segment has positive length or shares
     // an offset, where the later stop wins past the shared point.
@@ -605,6 +612,17 @@ mod tests {
         // One stop is a solid paint through the gradient path.
         let one = LinearGradient::new(pt(0., 0.), pt(1., 0.), &stops).unwrap();
         assert_eq!(one.sample(pt(99., 99.)), [0; 4]);
+        // A NaN point samples transparent, like the texture
+        // paint, instead of whichever stop the comparisons
+        // happen to fall through to.
+        let ramp = [
+            GradientStop::new(0., [255, 0, 0, 255]),
+            GradientStop::new(1., [0, 0, 255, 255]),
+        ];
+        let gradient = LinearGradient::new(pt(0., 0.), pt(1., 0.), &ramp).unwrap();
+        assert_eq!(gradient.sample(pt(f32::NAN, 0.)), [0; 4]);
+        let radial = RadialGradient::new(pt(0., 0.), 1., &ramp).unwrap();
+        assert_eq!(radial.sample(pt(f32::NAN, f32::NAN)), [0; 4]);
     }
 
     #[test]

@@ -289,11 +289,13 @@ impl<P: Pixel> Surface<P> {
     /// `P::from_premultiplied([0.; 4])` everywhere: transparent
     /// black for the RGBA formats, unprinted white for an
     /// alpha-less print format. Zero sizes return
-    /// [`Error::InvalidSize`]. Sizes whose pixel or byte count
+    /// [`Error::InvalidSize`], as does a pixel type with no
+    /// storage or no channels, whose byte count could not
+    /// bound the allocation. Sizes whose pixel or byte count
     /// overflows return [`Error::CapacityOverflow`] before any
     /// allocation is attempted.
     pub fn new(width: u32, height: u32) -> DrawResult<Self> {
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || size_of::<P>() == 0 || P::CHANNELS == 0 {
             return Err(Error::InvalidSize);
         }
         let count = (width as usize)
@@ -1250,6 +1252,41 @@ mod tests {
         assert!(matches!(
             Surface::<Rgba32F>::new(u32::MAX, u32::MAX),
             Err(Error::CapacityOverflow)
+        ));
+        // A pixel with no storage or no channels cannot bound
+        // its allocation by bytes, so it is rejected instead
+        // of sizing a surface by pixel count alone.
+        #[derive(Clone, Copy)]
+        struct Empty;
+        impl Pixel for Empty {
+            const CHANNELS: usize = 4;
+            type State = ();
+            fn from_premultiplied(_premult: [f32; 4]) -> Self {
+                Self
+            }
+            fn to_premultiplied(self) -> [f32; 4] {
+                [0.; 4]
+            }
+        }
+        #[derive(Clone, Copy)]
+        struct NoChannels([u8; 4]);
+        impl Pixel for NoChannels {
+            const CHANNELS: usize = 0;
+            type State = ();
+            fn from_premultiplied(_premult: [f32; 4]) -> Self {
+                Self([0; 4])
+            }
+            fn to_premultiplied(self) -> [f32; 4] {
+                [0.; 4]
+            }
+        }
+        assert!(matches!(
+            Surface::<Empty>::new(u32::MAX, u32::MAX),
+            Err(Error::InvalidSize)
+        ));
+        assert!(matches!(
+            Surface::<NoChannels>::new(4, 4),
+            Err(Error::InvalidSize)
         ));
         let surface = Surface::<Rgba16>::new(3, 2).unwrap();
         assert_eq!((surface.width(), surface.height()), (3, 2));
