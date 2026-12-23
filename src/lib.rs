@@ -99,7 +99,9 @@ pub use offscreen::AlphaMask;
 #[cfg(feature = "soft")]
 pub use offscreen::SoftState;
 #[cfg(feature = "pixel")]
-pub use offscreen::{Bgra8, Bgra8Straight, Pixel, Rgba8, Rgba8Straight, Rgba16, Rgba32F, Surface};
+pub use offscreen::{
+    Bgra8, Bgra8Straight, DrawState, Pixel, Rgba8, Rgba8Straight, Rgba16, Rgba32F, Surface,
+};
 pub use offscreen::{Offscreen, PixelFormat, SurfaceMut};
 #[cfg(feature = "image")]
 mod image;

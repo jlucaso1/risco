@@ -112,7 +112,7 @@ impl SoftTexture {
     /// Straight filtered texel at normalized coordinates, in
     /// `[0, 1]` channels. Coordinates outside the unit square clamp
     /// to the edge texels, as the Vulkan sampler does.
-    fn sample(&self, u: f64, v: f64) -> [f64; 4] {
+    pub(crate) fn sample(&self, u: f64, v: f64) -> [f64; 4] {
         let (x0, x1, fx) = axis(u, self.width);
         let (y0, y1, fy) = axis(v, self.height);
         let t00 = self.texel(x0, y0);
