@@ -58,7 +58,7 @@ mkdir -p target/graphics
 for label in "${labels[@]}"; do
     case $label in
         basic) extra=();;
-        extended) extra=(--no-default-features --features "$(without vulkan-probe)");;
+        extended) extra=(--no-default-features --features "$(without)");;
     esac
     log="target/graphics/$label.log"
     status_file="$runtime/status"

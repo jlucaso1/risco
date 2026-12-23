@@ -26,8 +26,8 @@ test() {
 # Lint each distinct example feature set on its own. An example set
 # is the smallest feature list that example is built with, so a
 # field read only under another feature stays unread in its own
-# set and -D warnings fails the run. The feature graph has 26
-# names, so the full power set would be 67108864 runs. The 15
+# set and -D warnings fails the run. The feature graph has 25
+# names, so the full power set would be 33554432 runs. The 15
 # metadata sets derived below plus the no-default, default, cpu and
 # all-features runs in each branch cover every feature in at least
 # one run where its code compiles. These runs lint only. The
@@ -56,9 +56,12 @@ lint_example_sets() {
 # the two.
 lint_documented() {
     "$cargo" clippy --locked --all-targets --features "soft,soft-present,input,mesh3d,text,vector" -- -D warnings
-    "$cargo" clippy --locked --all-targets --no-default-features --features "window,soft-present" -- -D warnings
+    "$cargo" clippy --locked --all-targets --no-default-features --features "soft-present" -- -D warnings
     "$cargo" clippy --locked --all-targets --no-default-features --features "soft-executor" -- -D warnings
     "$cargo" clippy --locked --all-targets --no-default-features --features "window,vulkan-damage" -- -D warnings
+    for preset in app cpu drawing; do
+        "$cargo" clippy --locked --all-targets --no-default-features --features "$preset" -- -D warnings
+    done
 }
 
 if [[ ${RUNNER_OS:-$(uname -s)} == Windows* || ${OSTYPE:-} == msys* ]]; then
@@ -71,7 +74,7 @@ if [[ ${RUNNER_OS:-$(uname -s)} == Windows* || ${OSTYPE:-} == msys* ]]; then
     # Win32 window and event code, not Vulkan presentation, which no
     # Windows CI job exercises. The GPU readback suite runs on Linux
     # through tools/graphics.sh, outside CI.
-    runtime=$(without window vulkan-probe)
+    runtime=$(without window)
     "$cargo" clippy --locked --all-targets --no-default-features -- -D warnings
     "$cargo" clippy --locked --all-targets --no-default-features --features "$runtime" -- -D warnings
     "$cargo" clippy --locked --all-targets --all-features -- -D warnings
@@ -114,7 +117,7 @@ fi
 ./tools/shaders.sh --check
 ./tools/shaders-test.sh
 ./tools/budget-check-test.sh
-cpu=$(without window vulkan-probe)
+cpu=$(without window)
 
 check() {
     "$cargo" clippy --locked --all-targets "$@" -- -D warnings
@@ -125,15 +128,10 @@ check() {
 check --no-default-features
 check --no-default-features --features "$cpu"
 check
-# The aliases only enable window. Small lib-only runs prove each one
-# resolves, without repeating the whole default job for either.
-for alias in vulkan wayland; do
-    test --locked --release --lib --no-default-features --features "$alias"
-done
 check --all-features
 lint_example_sets
 lint_documented
-# Fail-safe: window alone, with neither alias enabled, must really
+# Fail-safe: window alone must really
 # link the Vulkan loader and no GL library.
 "$cargo" build --locked --release --no-default-features --features window --example panel
 if command -v readelf >/dev/null 2>&1; then
@@ -141,7 +139,7 @@ if command -v readelf >/dev/null 2>&1; then
     grep -q 'libvulkan\.so' <<<"$needed" || { echo "window-only panel does not link libvulkan" >&2; exit 1; }
     ! grep -Eq 'libEGL|libGL|libOpenGL|opengl' <<<"$needed" || { echo "window-only panel linked a GL library" >&2; exit 1; }
 fi
-"$cargo" build --locked --release --no-default-features --features vulkan-probe --examples
+"$cargo" build --locked --release --no-default-features --features std --example vulkan
 for mode in --no-default-features --all-features; do
     "$cargo" rustdoc --locked --lib "$mode" -- -D warnings -D missing-docs
 done

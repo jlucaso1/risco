@@ -4,7 +4,20 @@
 
 Risco is a small Rust drawing library for games and applications on Linux and Windows. A scene is an ordered list of layers. Each nonempty plain layer submits one triangle batch, and each run of matching texture handles submits one draw. The renderer reuses vertex storage across frames.
 
-Risco has no third-party Rust dependencies. It uses the native window system and the system Vulkan loader, `libvulkan` on Linux and `vulkan-1.dll` on Windows. The default `window` feature selects Vulkan with no separate backend choice. The older `wayland` and `vulkan` features are aliases for `window`.
+Risco has no third-party Rust dependencies. It uses the native window system and the system Vulkan loader, `libvulkan` on Linux and `vulkan-1.dll` on Windows. The default `window` feature selects Vulkan with no separate backend choice.
+
+
+## Features
+
+Start with a preset. Name individual features only to pay for less.
+
+| Preset | Use | Expands to |
+|---|---|---|
+| `app` | Windowed game or app | `window`, `input`, `textures`, `drawing` |
+| `cpu` | Headless CPU renderer | `std`, `soft`, `drawing` |
+| `drawing` | Portable drawing core, no window or `std` | `vector`, `paint`, `mesh3d`, `image`, `text` |
+
+The default is `std` plus `window`: a window and the Vulkan renderer, no input. Core features are `std`, `window`, `input`, `textures`, `image`, `text`, `vector`, `paint` (gradients included), `mesh3d`, `soft` and `soft-present`. Advanced opt-ins are `vector-font` (native FreeType), `text-layout`, `font-provider`, `font-atlas`, `soft-executor`, `vulkan-damage`, `wake`, `embed`, `blend`, `blend-gpu`, `mask`, `color-space`, `tiles` and `pixel`. Callers compile only what they name.
 
 Windowed builds migrated from a release with the OpenGL backend now need the system Vulkan loader. The `Error` variants `EglUnavailable`, `UnsupportedProfile`, `ContextCreation` and `DrawFailed` were removed, and `tools/compact.sh` takes no backend argument.
 
@@ -14,7 +27,7 @@ Build with the Rust MSVC or GNU toolchain and install a Vulkan driver. The rende
 
 ```sh
 cargo run --locked --release --example prism
-cargo run --locked --release --features input,text,mesh3d,vector --example sunward
+cargo run --locked --release --features app --example sunward
 ```
 
 Only `vector-font` needs a FreeType DLL on Windows. Put the matching x64 `freetype.dll` beside the executable and pass the font path as the first argument. The Vulkan probe reports working set and private commit on Windows. The rotation comparison is Linux-only.
@@ -43,8 +56,8 @@ cargo run --release --features input,text --example timeline
 [Vkcube](examples/vkcube.rs) redraws the Khronos vkcube demo (the `vkcube` shipped by Linux distributions next to Mesa and the Vulkan loader) through Risco. It uses the same cube geometry, UVs and LunarG texture, the same eye at (0, 3, 5) looking at the origin, the same 0.2 grey clear color and the same spin. The cube turns by its spin angle on every presented frame (4 degrees at startup). Releasing Left or Right adjusts that angle by 0.2 degrees, releasing Space pauses, releasing Escape quits, and a left button press starts a window drag, all as in vkcube. `--width`, `--height` and `--c` mirror the vkcube options. `--unlocked` opens the window with `Pacing::Unlocked`, so the cube keeps presenting ahead of the refresh rate instead of resting on the compositor frame callback. Without it the pacing is the compositor's, as before. The cube geometry is built once and the eye orbits it through `Layer::TexturedWorldView`, so each frame rewrites only the per-face tints. Two parts differ because the public API stops there. Risco projects with focal 2 where vkcube uses 45 degrees (focal 2.414), so the cube is scaled by 1.2071 to keep its angular size at the same eye distance, which changes perspective relief slightly. Risco samples UNORM textures with no sRGB decode or encode stage, so the per-face tint carries vkcube's linear-to-sRGB encode of the light, which factors over the texel product and lands within a few bytes of the vkcube shader. Filtering also happens in gamma space here and in linear space there.
 
 ```sh
-cargo run --locked --release --features input,textures,mesh3d --example vkcube
-cargo run --locked --release --features input,textures,mesh3d --example vkcube -- --width 800 --height 600 --c 600
+cargo run --locked --release --features app --example vkcube
+cargo run --locked --release --features app --example vkcube -- --width 800 --height 600 --c 600
 ```
 
 ## Play Sunward
@@ -52,7 +65,7 @@ cargo run --locked --release --features input,textures,mesh3d --example vkcube -
 [Sunward](examples/sunward/main.rs) is a third-person game. Collect six turquoise shards, avoid the red sentries and return to the gold gate. You have three hearts. The radar rotates with the camera. The white marker points along the character's heading.
 
 ```sh
-cargo run --locked --release --features input,text,vector,mesh3d --example sunward
+cargo run --locked --release --features app --example sunward
 ```
 
 | Action | Controls |
@@ -70,7 +83,7 @@ The [simulation](examples/sunward/sim.rs) runs at 120 ticks per second and owns 
 Run the separate replay example to run a deterministic route and exit:
 
 ```sh
-cargo run --locked --release --features input,text,vector,mesh3d --example sunward-replay
+cargo run --locked --release --features app --example sunward-replay
 ```
 
 Replay runs a deterministic route over two ticks per redraw and exits nonzero if the route does not complete. It prints a legacy per-frame summary (`build_us` for simulation and geometry together, `present_us` for presentation), then cold, warmup and measured distributions under a `sunward-replay-v1` row. Window waits and asset construction stay outside both timers. Use GPU timestamps to measure GPU execution.
@@ -306,14 +319,14 @@ A retained batch (`Batch::retain`) reuses its plan stream across draws. The key 
 The sunward example presents through the CPU renderer with `--soft`. It opens the same window and reuses the same session and painter. The loop renders into an `Offscreen` split over row strips on the available cores (at most sixteen) and presents the stored premultiplied pixels with `Window::present_premultiplied`, so no Vulkan device is created and no straight-alpha conversion pass runs. `Window::present_pixels` remains for straight-alpha frames. `Window::present_with_format` presents a packed frame in any `PixelFormat`, converting inside the presentation copy, so a BGRA or straight-alpha frame needs no conversion pass of the caller's own. For direct rendering, `Window::begin_cpu_frame` keeps its premultiplied RGBA8 contract. `Window::begin_cpu_frame_with_format` asks for one premultiplied layout by name and returns `None` when the backend cannot offer it directly. On Wayland that means the shared-memory format the compositor advertised, ABGR8888 for RGBA8 bytes or ARGB8888 for BGRA8 bytes. `CpuFrame::format` reports the layout the frame was granted, so the caller builds its surface in that layout and fills the buffer with no copy at all. Straight layouts return `Error::UnsupportedFormat` there, because a presentation buffer reads its bytes as premultiplied. Windows returns `None` for direct frames and keeps the copied route. A caller that knows what changed since the previous presented frame can name it: `Window::present_pixels_with_damage`, `Window::present_premultiplied_with_damage` and `Window::present_with_format_and_damage` take a `Damage`, either `Damage::Full`, which is the plain present, or `Damage::Rects` with `DamageRect` values in buffer pixels. Rectangles clamp to the frame, may overlap, and an empty slice presents a frame that changed nothing. Outside the rectangles the frame must be pixel-identical to the previous successfully presented frame at the same size, so the first frame, a frame after a resize and a frame after a failed present go out full. On Wayland the whole frame still copies into the shared-memory buffer and the rectangles reach the compositor as buffer damage, so it recomposites only what changed. On Windows only the rectangles copy into the presentation bitmap and blit. `CpuFrame::present_with_damage` narrows the compositor damage the same way, but the caller still fills the whole buffer, because the buffer half holds the frame from two presents ago. A backend that detects a replaced presentation buffer, on a resize or a layout switch, widens the damage to the whole frame itself. The Vulkan route takes the same damage under the opt-in `vulkan-damage` feature: `Renderer::present_with_damage` and `ExternalRenderer::present_with_damage` name the regions that changed since the previous presented frame, and the whole composition still renders, because damage there narrows only the presentation engine's update through `VK_KHR_incremental_present`, enabled at device creation where the device offers it. Where the extension is absent, and on a borrowed device whose host enablement cannot be queried, the frame presents whole with the same pixels and no error. The first frame on a swapchain and the first after a resize or swapchain recreation widen to the whole frame on their own. Empty damage widens too, because the extension encodes zero rectangles as the whole image, and more than 64 rectangles collapse to their bounding box, which bounds the retained conversion storage. Callers who never enable the feature compile none of it, and the plain `Renderer::present` keeps its path. Raster and presentation are separate features. `soft` gates the SIMD rasterizer and world layers in the core. `soft-present` gates only the CPU window presentation in the platform layer, so a caller that wants a CPU-presented window over the scalar renderer pays no nightly SIMD code, and a caller that wants only the rasterizer compiles no presentation code:
 
 ```sh
-cargo run --locked --features="soft soft-present input mesh3d text vector" --example sunward -- --soft
+cargo run --locked --features="app cpu soft-present" --example sunward -- --soft
 ```
 
 `--unlocked` works on both sunward routes, GPU and `--soft` alike, because the pacing choice lives in the shared window loop plumbing rather than in either presenter. On the soft route the two-buffer pool still bounds the rate at buffer release, so the gain there is the callback off the loop rather than a guaranteed multiple of refresh. Every 300 presented frames the soft route prints one stats line with the frame count, fps and an FNV-1a hash of the presented pixels. Check a soft run in `nvtop` or with MangoHud: the process should show no GPU load and no Vulkan overlay, unlike a plain sunward run. MangoHud does not appear on the `--soft` route at all, which is expected rather than a bug: MangoHud is a Vulkan layer overlay, and the soft route never initializes Vulkan. Building sunward without the `soft` feature excludes the CPU presentation route from the binary. On Wayland the route needs a compositor with `wl_shm`. Each commit is flushed without a roundtrip, and a buffer is rewritten only after its `wl_buffer.release` event. On Windows it blits through GDI.
 
 ## Draw without a window
 
-The drawing core needs no window, GPU or `std`. Store batches and draw into memory you own with `--no-default-features --features text,image,vector,mesh3d`. The `std` feature is on by default and the `window` feature enables it. It adds `std` pieces such as the `std::error::Error` implementation for `Error`. Without it the crate builds as `no_std` with `alloc`, for targets such as `wasm32-unknown-unknown` and `thumbv7em-none-eabihf`. [portable-check.sh](tools/portable-check.sh) compiles the library and a minimal external consumer for both targets in CI, so a change that needs `std` in the core fails the build there.
+The drawing core needs no window, GPU or `std`. Store batches and draw into memory you own with `--no-default-features --features drawing`. The default enables `std` and `window`, and `window` alone enables `std`. It adds `std` pieces such as the `std::error::Error` implementation for `Error`. Without it the crate builds as `no_std` with `alloc`, for targets such as `wasm32-unknown-unknown` and `thumbv7em-none-eabihf`. [portable-check.sh](tools/portable-check.sh) compiles the library and a minimal external consumer for both targets in CI, so a change that needs `std` in the core fails the build there.
 
 There are two ways to get pixels out. Export packed vertices to a renderer you own, or draw into borrowed memory with `SurfaceMut`.
 
@@ -464,7 +477,7 @@ Sampling happens in the coordinate space of the call: batch coordinates on `Canv
 
 `TexturePaint` borrows straight RGBA pixels and maps them onto a rectangle in drawing coordinates, nearest or bilinear with clamped edges, for image fills through the same calls. It is a CPU paint sampled at vertices, not a GPU texture: per-pixel image detail still belongs to `TexturedBatch`, or to a finer `rect_paint_grid`.
 
-The `gradient` feature adds `LinearGradient` and `RadialGradient` paints over borrowed `GradientStop` slices. A linear gradient projects each point onto its start-to-end axis, clamping past either end. Its ramp is only piecewise affine, so vertex sampling is exact only on a shape that stays within one segment between consecutive stops (or one clamped end region); a shape crossing an intermediate stop or a clamp boundary interpolates across the kink, and a rectangle spanning a red-blue-red ramp through `rect_paint` renders solid red because every corner samples red. Subdivide such shapes, ideally with grid lines on the stop positions. A radial gradient falls off from its centre to its radius and follows the tessellation, so a rectangle wants `rect_paint_grid` for a smooth falloff while a filled circle already fans through its centre. Stops must be nonempty, finite and sorted by offset; repeated offsets make hard stops, which subdivision only approximates inside a crossing cell: reproducing one exactly takes geometry split at the stop. Channels interpolate as straight RGBA, matching vertex colors.
+The `paint` feature also adds `LinearGradient` and `RadialGradient` paints over borrowed `GradientStop` slices. A linear gradient projects each point onto its start-to-end axis, clamping past either end. Its ramp is only piecewise affine, so vertex sampling is exact only on a shape that stays within one segment between consecutive stops (or one clamped end region); a shape crossing an intermediate stop or a clamp boundary interpolates across the kink, and a rectangle spanning a red-blue-red ramp through `rect_paint` renders solid red because every corner samples red. Subdivide such shapes, ideally with grid lines on the stop positions. A radial gradient falls off from its centre to its radius and follows the tessellation, so a rectangle wants `rect_paint_grid` for a smooth falloff while a filled circle already fans through its centre. Stops must be nonempty, finite and sorted by offset; repeated offsets make hard stops, which subdivision only approximates inside a crossing cell: reproducing one exactly takes geometry split at the stop. Channels interpolate as straight RGBA, matching vertex colors.
 
 ## Blend beyond source-over
 
@@ -1028,7 +1041,7 @@ The driver checks every output byte before timing, alternates run order on one C
 ## Measure Vulkan initialization
 
 ```sh
-cargo run --locked --release --no-default-features --features vulkan-probe --example vulkan
+cargo run --locked --release --no-default-features --features std --example vulkan
 ```
 
 This optional executable needs the system Vulkan loader. It samples memory before creating an instance, after enumerating physical devices and after opening one graphics queue on the first device. It creates no swapchain and draws no frames. Use Prism to measure the complete renderer.
@@ -1047,7 +1060,7 @@ Forge was the project build tool until 2026-12-20. Its backend codegen measured 
 ./tools/ci.sh
 ```
 
-The script reads the Cargo feature graph. On Linux it checks the bare library, CPU features, the default window build and all features, and builds the `vulkan` and `wayland` aliases without default features. On Windows it runs the CPU-safe tests without the Vulkan loader and FreeType DLLs, then the ignored Win32 window tests. Those drive a real window station and never call Vulkan, so the script supplies an aborting stub `vulkan-1.dll` just so the test process can start. That proves the Win32 window and event code on Windows and nothing about Vulkan presentation, which no CI job exercises. Windows then builds all targets with every feature, linking import stubs without loading them, so that coverage is compile-and-link only. Declare example `required-features` in `Cargo.toml`, and update the script exclusions when a feature needs a separate native runtime.
+The script reads the Cargo feature graph. On Linux it checks the bare library, CPU features, the default window build and all features. On Windows it runs the CPU-safe tests without the Vulkan loader and FreeType DLLs, then the ignored Win32 window tests. Those drive a real window station and never call Vulkan, so the script supplies an aborting stub `vulkan-1.dll` just so the test process can start. That proves the Win32 window and event code on Windows and nothing about Vulkan presentation, which no CI job exercises. Windows then builds all targets with every feature, linking import stubs without loading them, so that coverage is compile-and-link only. Declare example `required-features` in `Cargo.toml`, and update the script exclusions when a feature needs a separate native runtime.
 
 Window builds use this guide for doctests. Run the GPU and instruction checks below separately on suitable hardware.
 

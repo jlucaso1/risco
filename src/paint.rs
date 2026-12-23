@@ -193,7 +193,7 @@ impl Paint for TexturePaint<'_> {
 /// One color stop of a gradient. `offset` is the position along the
 /// gradient axis, conventionally in `0.0..=1.0`; stops outside that
 /// range are allowed and simply extend the ramp.
-#[cfg(feature = "gradient")]
+#[cfg(feature = "paint")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GradientStop {
     /// Position along the gradient axis.
@@ -202,7 +202,7 @@ pub struct GradientStop {
     pub color: Color,
 }
 
-#[cfg(feature = "gradient")]
+#[cfg(feature = "paint")]
 impl GradientStop {
     /// Store the offset and color as given. The gradient
     /// constructors check the stop list.
@@ -211,7 +211,7 @@ impl GradientStop {
     }
 }
 
-#[cfg(feature = "gradient")]
+#[cfg(feature = "paint")]
 fn check_stops(stops: &[GradientStop]) -> DrawResult {
     let sorted = stops
         .windows(2)
@@ -223,7 +223,7 @@ fn check_stops(stops: &[GradientStop]) -> DrawResult {
     }
 }
 
-#[cfg(feature = "gradient")]
+#[cfg(feature = "paint")]
 fn stops_color(stops: &[GradientStop], t: f64) -> Color {
     // A NaN position has no stop, matching the texture
     // paint's transparent answer for a non-finite point; the
@@ -271,7 +271,7 @@ fn stops_color(stops: &[GradientStop], t: f64) -> Color {
 /// stop from a repeated offset is exact only when the geometry
 /// itself is split at the stop. Stops are borrowed, so building the
 /// paint copies nothing.
-#[cfg(feature = "gradient")]
+#[cfg(feature = "paint")]
 #[derive(Debug, Clone, Copy)]
 pub struct LinearGradient<'a> {
     start: Point,
@@ -279,7 +279,7 @@ pub struct LinearGradient<'a> {
     stops: &'a [GradientStop],
 }
 
-#[cfg(feature = "gradient")]
+#[cfg(feature = "paint")]
 impl<'a> LinearGradient<'a> {
     /// Build a gradient from `start` to `end` over `stops`. The
     /// points must be finite and distinct, and the stops nonempty,
@@ -297,7 +297,7 @@ impl<'a> LinearGradient<'a> {
     }
 }
 
-#[cfg(feature = "gradient")]
+#[cfg(feature = "paint")]
 impl Paint for LinearGradient<'_> {
     fn sample(&self, point: Point) -> Color {
         let axis = (
@@ -323,7 +323,7 @@ impl Paint for LinearGradient<'_> {
 /// wants `Canvas::rect_paint_grid`
 /// for a smooth falloff. Stops are borrowed, so building the paint
 /// copies nothing.
-#[cfg(feature = "gradient")]
+#[cfg(feature = "paint")]
 #[derive(Debug, Clone, Copy)]
 pub struct RadialGradient<'a> {
     centre: Point,
@@ -331,7 +331,7 @@ pub struct RadialGradient<'a> {
     stops: &'a [GradientStop],
 }
 
-#[cfg(feature = "gradient")]
+#[cfg(feature = "paint")]
 impl<'a> RadialGradient<'a> {
     /// Build a gradient around `centre` reaching offset 1 at
     /// `radius`. The centre must be finite, the radius positive and
@@ -351,7 +351,7 @@ impl<'a> RadialGradient<'a> {
     }
 }
 
-#[cfg(feature = "gradient")]
+#[cfg(feature = "paint")]
 impl Paint for RadialGradient<'_> {
     fn sample(&self, point: Point) -> Color {
         let dx = f64::from(point.x) - f64::from(self.centre.x);
@@ -528,7 +528,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "gradient")]
+    #[cfg(feature = "paint")]
     #[test]
     fn linear_gradient_projects_clamps_and_mixes_stops() {
         let stops = [
@@ -561,7 +561,7 @@ mod tests {
         assert_eq!(gradient.sample(pt(5.1, 0.)), [0, 0, 255, 255]);
     }
 
-    #[cfg(feature = "gradient")]
+    #[cfg(feature = "paint")]
     #[test]
     fn radial_gradient_falls_off_from_the_centre() {
         let stops = [
@@ -576,7 +576,7 @@ mod tests {
         assert_eq!(gradient.sample(pt(90., 10.)), [0, 0, 0, 255]);
     }
 
-    #[cfg(feature = "gradient")]
+    #[cfg(feature = "paint")]
     #[test]
     fn gradients_reject_bad_stops_and_axes() {
         let stops = [GradientStop::new(0., [0; 4])];
@@ -836,7 +836,7 @@ mod tests {
         assert_eq!(draw(false).vertices(), draw(true).vertices());
     }
 
-    #[cfg(feature = "gradient")]
+    #[cfg(feature = "paint")]
     #[test]
     fn linear_gradient_single_segment_rect_renders_exactly() {
         let stops = [
@@ -862,7 +862,7 @@ mod tests {
         assert!(left < 16 && (120..=136).contains(&middle) && right > 240);
     }
 
-    #[cfg(feature = "gradient")]
+    #[cfg(feature = "paint")]
     #[test]
     fn intermediate_gradient_stops_need_subdivision() {
         // The documented piecewise behaviour: corner sampling alone

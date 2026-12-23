@@ -19,7 +19,7 @@
 # machine with a real loader and driver; the GPU readback suite
 # (platform::checks) runs on Linux through tools/graphics.sh.
 #
-# The feature set is window,input,wake: every ignored Win32 test is
+# The feature set is window,input: every ignored Win32 test is
 # compiled, and vector-font stays out so no FreeType DLL is imported.
 # tools/ci.sh calls this on Windows; run it directly on a Windows
 # desktop for the same check. Under Wine, build the test executable

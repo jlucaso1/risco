@@ -6,7 +6,7 @@ cargo=${CARGO:-cargo}
 read -r name version edition cpu < <(
     "$cargo" metadata --locked --no-deps --format-version 1 |
         jq -er -L tools 'include "features"; .packages[0] |
-            [(.name), (.version), (.edition), (without(["window", "vulkan-probe"]))] | @tsv' |
+            [(.name), (.version), (.edition), (without(["window"]))] | @tsv' |
         tr '\t' ' ')
 
 archive=${1:-"target/package/$name-$version.crate"}

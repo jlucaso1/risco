@@ -125,7 +125,7 @@ mod vector;
 pub use canvas::TextureCanvas;
 #[cfg(feature = "image")]
 pub use image::{Image, ImageRect};
-#[cfg(feature = "gradient")]
+#[cfg(feature = "paint")]
 pub use paint::{GradientStop, LinearGradient, RadialGradient};
 #[cfg(feature = "paint")]
 pub use paint::{Paint, PaintFilter, Solid, TexturePaint};

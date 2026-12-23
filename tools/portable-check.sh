@@ -10,7 +10,7 @@ cargo=${CARGO:-cargo}
 # embedded and wasm callers, or leaves a warning in the no_std
 # configuration fails here instead of on their machines. Checks
 # compile only. Nothing runs on either target.
-features="text,image,vector,mesh3d"
+features="drawing"
 for target in wasm32-unknown-unknown thumbv7em-none-eabihf; do
     "$cargo" clippy --locked --lib --target "$target" \
         --no-default-features --features "$features" -- -D warnings
@@ -25,7 +25,7 @@ version = "0.0.0"
 edition = "2024"
 
 [dependencies]
-risco = { path = "../..", default-features = false, features = ["text", "image", "vector", "mesh3d"] }
+risco = { path = "../..", default-features = false, features = ["drawing"] }
 EOF
 cat > "$consumer/src/lib.rs" <<'EOF'
 //! Minimal external consumer for the portability gate.

@@ -25,7 +25,6 @@ while IFS=$'\t' read -r example features; do
 
     elf="target/$target/release/examples/$example"
     name=$example
-    if [[ $example == vulkan ]]; then name=vulkan-probe; fi
     llvm-objcopy --only-keep-debug "$elf" "$stage/$name.debug"
     llvm-objcopy --strip-all --add-gnu-debuglink="$stage/$name.debug" "$elf" "$stage/$name"
     mv "$stage/$name.debug" "$stage/$name" "$out/"

@@ -6,7 +6,7 @@ Risco is a Linux-first Rust drawing library for games and applications. Prioriti
 
 - Keep the crate free of third-party Rust dependencies. Isolate native calls in the platform backends. Keep the geometry API usable with `--no-default-features`.
 - Trace the existing call path and ownership before changing it. Start with a concrete caller. [Panel](examples/panel.rs) exercises idle drawing and [Prism](examples/prism.rs) exercises animation, retention and partial edits. Check both when changing shared code. Add a workload when neither represents the problem.
-- The only GPU backend is Vulkan, selected by the `window` feature with no separate backend choice. The `wayland` and `vulkan` features are aliases for `window` and must never branch code. Keep native Win32 and Wayland window code around the direct Vulkan surfaces, and keep `vulkan-probe` independent of `window`.
+- The only GPU backend is Vulkan, selected by the `window` feature with no separate backend choice. Keep native Win32 and Wayland window code around the direct Vulkan surfaces. Presets (`app`, `cpu`, `drawing`) are the entry points; advanced features stay opt-in and pay only when named.
 - Prefer borrowed data, reusable storage and bounded metadata. Account for the cost of a new field across many batches and every swapchain image. Keep steady drawing allocation-free after warmup. Keep test counters and pixel readback out of shipping builds.
 - Reproduce bugs with a focused test before fixing them. Use typed errors for recoverable failures. Validate sizes before allocation and preserve the previous batch on failure. For API changes, update callers, tests and the [public guide](README.md) together.
 
