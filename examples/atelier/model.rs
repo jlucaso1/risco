@@ -658,6 +658,16 @@ impl Document {
         }
     }
 
+    /// Ancestor indices, parent first; lazy, stops at a missing parent.
+    pub fn ancestors(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        let mut parent = self.nodes.get(index).and_then(|node| node.parent);
+        std::iter::from_fn(move || {
+            let at = self.index(parent?)?;
+            parent = self.nodes[at].parent;
+            Some(at)
+        })
+    }
+
     /// Recompute unrotated group boxes from their direct
     /// children, bottom-up. A member moved on its own (Layers
     /// selection, click-into-group) must not leave the group's
@@ -681,13 +691,10 @@ impl Document {
     pub fn refit_group_ancestors_of(&mut self, indices: &[usize]) {
         let mut ancestors: Vec<usize> = Vec::new();
         for &index in indices {
-            let mut parent = self.nodes.get(index).and_then(|node| node.parent);
-            while let Some(id) = parent {
-                let Some(at) = self.index(id) else { break };
+            for at in self.ancestors(index) {
                 if !ancestors.contains(&at) {
                     ancestors.push(at);
                 }
-                parent = self.nodes[at].parent;
             }
         }
         ancestors.sort_unstable_by(|a, b| b.cmp(a));

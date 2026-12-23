@@ -1457,30 +1457,17 @@ impl Editor {
     }
 
     fn has_locked_ancestor(&self, index: usize) -> bool {
-        let mut parent = self.doc.nodes[index].parent;
-        while let Some(id) = parent {
-            let Some(at) = self.doc.index(id) else {
-                return false;
-            };
-            if self.doc.nodes[at].locked {
-                return true;
-            }
-            parent = self.doc.nodes[at].parent;
-        }
-        false
+        self.doc
+            .ancestors(index)
+            .any(|at| self.doc.nodes[at].locked)
     }
 
     fn outermost_group(&self, index: usize) -> Option<NodeId> {
-        let mut group = None;
-        let mut parent = self.doc.nodes[index].parent;
-        while let Some(id) = parent {
-            let Some(at) = self.doc.index(id) else { break };
-            if matches!(self.doc.nodes[at].kind, Kind::Group) {
-                group = Some(id);
-            }
-            parent = self.doc.nodes[at].parent;
-        }
-        group
+        self.doc
+            .ancestors(index)
+            .filter(|&at| matches!(self.doc.nodes[at].kind, Kind::Group))
+            .last()
+            .map(|at| self.doc.nodes[at].id)
     }
 
     pub fn hit_node(&mut self, world: Vec2) -> Option<NodeId> {
@@ -4548,6 +4535,20 @@ mod tests {
         (editor, id)
     }
 
+    fn text_editor() -> (Editor, NodeId) {
+        let mut editor = empty_editor();
+        press(&mut editor, Key::T);
+        click(&mut editor, [200., 200.]);
+        let id = editor.text_edit.as_ref().unwrap().id;
+        (editor, id)
+    }
+
+    fn group(editor: &mut Editor, selection: Vec<NodeId>) -> NodeId {
+        editor.selection = selection;
+        editor.group_selection();
+        editor.selection[0]
+    }
+
     #[test]
     fn click_selects_topmost_and_empty_click_clears_via_marquee() {
         let mut editor = demo_fit(SIZE);
@@ -4832,12 +4833,8 @@ mod tests {
 
     #[test]
     fn text_tool_creates_and_edits_with_cursor_and_selection() {
-        let mut editor = empty_editor();
-        press(&mut editor, Key::T);
-        click(&mut editor, [200., 200.]);
-        assert!(editor.text_edit.is_some());
+        let (mut editor, id) = text_editor();
         type_text(&mut editor, SIZE, "hi");
-        let id = editor.text_edit.as_ref().unwrap().id;
         assert_eq!(text_content(&editor, id), "hi");
         press(&mut editor, Key::BACKSPACE);
         assert_eq!(text_content(&editor, id), "h");
@@ -4882,9 +4879,7 @@ mod tests {
             .map(|id| editor.doc.get(*id).unwrap().xform.origin.x)
             .collect();
         assert!((centers[1] - (centers[0] + centers[2]) * 0.5).abs() < 0.01);
-        editor.selection = vec![a, b];
-        editor.group_selection();
-        let group_id = editor.selection[0];
+        let group_id = group(&mut editor, vec![a, b]);
         assert!(matches!(
             editor.doc.get(group_id).unwrap().kind,
             Kind::Group
@@ -4903,9 +4898,7 @@ mod tests {
         let a = add(&mut doc, None, "a", Kind::Rect, [0., 0.], [10., 10.]);
         let b = add(&mut doc, None, "b", Kind::Rect, [20., 0.], [10., 10.]);
         let mut editor = Editor::new(doc);
-        editor.selection = vec![a, b];
-        editor.group_selection();
-        let group_id = editor.selection[0];
+        let group_id = group(&mut editor, vec![a, b]);
         assert!(matches!(
             editor.doc.get(group_id).unwrap().kind,
             Kind::Group
@@ -4962,9 +4955,7 @@ mod tests {
         let a = add(&mut doc, None, "a", Kind::Rect, [100., 100.], [50., 50.]);
         let b = add(&mut doc, None, "b", Kind::Rect, [200., 100.], [50., 50.]);
         let mut editor = Editor::new(doc);
-        editor.selection = vec![a, b];
-        editor.group_selection();
-        let group_id = editor.selection[0];
+        let group_id = group(&mut editor, vec![a, b]);
         // Member selected on its own, moved 200 units right: the
         // group box must follow instead of staying at 250.
         editor.selection = vec![b];
@@ -4996,9 +4987,7 @@ mod tests {
         let a = add(&mut doc, None, "a", Kind::Rect, [100., 100.], [40., 40.]);
         let b = add(&mut doc, None, "b", Kind::Rect, [160., 100.], [40., 40.]);
         let mut editor = Editor::new(doc);
-        editor.selection = vec![a, b];
-        editor.group_selection();
-        let group_id = editor.selection[0];
+        let group_id = group(&mut editor, vec![a, b]);
         editor.fit_all(SIZE);
         editor.finish_marquee(Vec2::new(90., 90.), Vec2::new(210., 150.), false);
         assert_eq!(editor.selection, [group_id]);
@@ -5023,9 +5012,7 @@ mod tests {
         let a = add(&mut doc, None, "a", Kind::Rect, [100., 100.], [40., 40.]);
         let b = add(&mut doc, None, "b", Kind::Rect, [160., 100.], [40., 40.]);
         let mut editor = Editor::new(doc);
-        editor.selection = vec![a, b];
-        editor.group_selection();
-        let group_id = editor.selection[0];
+        let group_id = group(&mut editor, vec![a, b]);
         let group_origin = editor.doc.get(group_id).unwrap().xform.origin;
         editor.doc.get_mut(group_id).unwrap().locked = true;
         editor.doc.touch();
@@ -5186,9 +5173,7 @@ mod tests {
         let a = add(&mut doc, None, "a", Kind::Rect, [100., 100.], [40., 40.]);
         let b = add(&mut doc, None, "b", Kind::Rect, [160., 100.], [40., 40.]);
         let mut editor = Editor::new(doc);
-        editor.selection = vec![a, b];
-        editor.group_selection();
-        let group_id = editor.selection[0];
+        let group_id = group(&mut editor, vec![a, b]);
         editor.doc.get_mut(group_id).unwrap().locked = true;
         editor.doc.touch();
         editor.fit_all(SIZE);
@@ -5430,11 +5415,7 @@ mod tests {
 
     #[test]
     fn canvas_text_word_jump_and_double_click_word_selection() {
-        let mut editor = Editor::new(Document::empty("t"));
-        press(&mut editor, Key::T);
-        click(&mut editor, [200., 200.]);
-        assert!(editor.text_edit.is_some());
-        let id = editor.text_edit.as_ref().unwrap().id;
+        let (mut editor, id) = text_editor();
         type_text(&mut editor, SIZE, "hello world");
         tap_key(&mut editor, SIZE, Key::HOME);
         editor.input(key(Key::LEFT_CONTROL, true), SIZE);
@@ -5639,11 +5620,8 @@ mod tests {
 
     #[test]
     fn ctrl_z_undoes_while_editing_canvas_text() {
-        let mut editor = Editor::new(Document::empty("t"));
-        press(&mut editor, Key::T);
-        click(&mut editor, [200., 200.]);
+        let (mut editor, id) = text_editor();
         type_text(&mut editor, SIZE, "hi");
-        let id = editor.text_edit.as_ref().unwrap().id;
         ctrl_tap(&mut editor, SIZE, Key::Z);
         // Like the toolbar Undo: the pending edit is recorded,
         // then history reverts it.
@@ -5808,14 +5786,11 @@ mod tests {
 
     #[test]
     fn committed_newlines_do_not_double_insert() {
-        let mut editor = empty_editor();
-        press(&mut editor, Key::T);
-        click(&mut editor, [200., 200.]);
+        let (mut editor, id) = text_editor();
         // IME multiline commit: no Enter key, breaks are text.
         for ch in ['a', '\n', 'b', '\r', '\n', 'c'] {
             editor.input(InputEvent::Text(ch), SIZE);
         }
-        let id = editor.text_edit.as_ref().unwrap().id;
         assert_eq!(text_content(&editor, id), "a\nb\nc");
         // Enter key plus its committed scalar inserts one break.
         press(&mut editor, Key::ENTER);
@@ -5825,9 +5800,7 @@ mod tests {
 
     #[test]
     fn altgr_types_text_instead_of_ctrl_shortcuts() {
-        let mut editor = empty_editor();
-        press(&mut editor, Key::T);
-        click(&mut editor, [200., 200.]);
+        let (mut editor, id) = text_editor();
         type_text(&mut editor, SIZE, "hi");
         // Windows AltGr: Left Ctrl + Right Alt + A types ą; it
         // must not select all and replace the content.
@@ -5842,7 +5815,6 @@ mod tests {
             editor.input(InputEvent::Key { key, pressed }, SIZE);
         }
         editor.input(InputEvent::Text('ą'), SIZE);
-        let id = editor.text_edit.as_ref().unwrap().id;
         assert_eq!(text_content(&editor, id), "hią");
     }
 
@@ -5956,13 +5928,10 @@ mod tests {
 
     #[test]
     fn enter_replaces_the_text_selection() {
-        let mut editor = empty_editor();
-        press(&mut editor, Key::T);
-        click(&mut editor, [200., 200.]);
+        let (mut editor, id) = text_editor();
         type_text(&mut editor, SIZE, "hello");
         ctrl_press(&mut editor, Key::A);
         press(&mut editor, Key::ENTER);
-        let id = editor.text_edit.as_ref().unwrap().id;
         assert_eq!(text_content(&editor, id), "\n");
     }
 
