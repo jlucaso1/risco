@@ -7652,12 +7652,25 @@ mod tests {
         }
     }
 
+    /// Snapshot storage of every retained stream in `cache`,
+    /// for tests that pin cache contents across draws.
+    #[cfg(feature = "soft")]
+    fn cache_snapshot_ptrs(
+        cache: &core::cell::UnsafeCell<Vec<crate::soft::PlanCache>>,
+    ) -> Vec<*const Vertex> {
+        // SAFETY: tests read the cache on the owning thread
+        // outside any strip job.
+        let cache = unsafe { &*cache.get() };
+        cache.iter().map(|entry| entry.snapshot.as_ptr()).collect()
+    }
+
     #[cfg(feature = "soft")]
     fn assert_cache_empty(offscreen: &mut Offscreen, context: &str) {
         let target = offscreen.target();
-        // SAFETY: test reads the cache on the owning thread outside any strip job.
-        let cache = unsafe { &*target.cache.get() };
-        assert!(cache.is_empty(), "{context} entry retained");
+        assert!(
+            cache_snapshot_ptrs(target.cache).is_empty(),
+            "{context} entry retained"
+        );
     }
 
     #[cfg(feature = "soft")]
@@ -7684,22 +7697,17 @@ mod tests {
         };
         let full = draw(&mut state, 32, 32);
         let edge = draw(&mut state, 8, 32);
-        // SAFETY: test reads the cache on the owning thread
-        // outside any strip job.
-        let cache = unsafe { &*state.cache.get() };
-        assert_eq!(cache.len(), 2, "one retained stream per extent");
-        let snapshots: Vec<*const Vertex> =
-            cache.iter().map(|entry| entry.snapshot.as_ptr()).collect();
+        let snapshots = cache_snapshot_ptrs(&state.cache);
+        assert_eq!(snapshots.len(), 2, "one retained stream per extent");
         // Alternating again replays both streams: same entries,
         // same snapshot storage, same pixels.
         assert_eq!(draw(&mut state, 32, 32), full);
         assert_eq!(draw(&mut state, 8, 32), edge);
-        // SAFETY: as above.
-        let cache = unsafe { &*state.cache.get() };
-        assert_eq!(cache.len(), 2);
-        for entry in cache {
+        let after = cache_snapshot_ptrs(&state.cache);
+        assert_eq!(after.len(), 2);
+        for ptr in after {
             assert!(
-                snapshots.contains(&entry.snapshot.as_ptr()),
+                snapshots.contains(&ptr),
                 "extent switch rebuilt a retained stream"
             );
         }
