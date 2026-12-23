@@ -79,6 +79,8 @@ mod error;
 pub use error::Error;
 mod float;
 mod offscreen;
+#[cfg(feature = "mask")]
+pub use offscreen::AlphaMask;
 #[cfg(feature = "soft")]
 pub use offscreen::SoftState;
 pub use offscreen::{Offscreen, PixelFormat, SurfaceMut};
