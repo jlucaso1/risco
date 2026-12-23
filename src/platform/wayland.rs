@@ -2220,6 +2220,22 @@ fn cpu_abandon_rolls_back(switched: bool, retired_present: bool) -> bool {
     switched && retired_present
 }
 
+/// The damage rectangles a commit sends, or `None` for the
+/// whole frame. A pool created since the last commit, first
+/// or replacement, widens whatever the caller named: no
+/// previous frame bounds what the compositor must repaint.
+#[cfg(feature = "soft-present")]
+fn cpu_commit_rects<'a, D: super::DamageArg<'a>>(
+    pool_created: bool,
+    damage: D,
+) -> Option<&'a [super::DamageRect]> {
+    if pool_created {
+        None
+    } else {
+        damage.rects()
+    }
+}
+
 /// Display socket candidates from a runtime directory.
 /// Only socket entries named `wayland-*` or `gamescope-*`
 /// qualify, and the `-ei` external-input suffix never does.
@@ -3174,8 +3190,7 @@ impl Connection {
             self.state.cpu_released[index].set(false);
             marshal!(self.surface, 1, version, pool.buffers[index], 0, 0);
             if D::DAMAGED
-                && !switched
-                && let Some(rects) = damage.rects()
+                && let Some(rects) = cpu_commit_rects(switched, damage)
             {
                 // One damage request per rectangle that survives
                 // clamping; the compositor accumulates them.
@@ -3996,6 +4011,27 @@ mod tests {
         // A switched flag without a retired pool has nothing
         // attached to restore.
         assert!(!cpu_abandon_rolls_back(true, false));
+    }
+
+    #[cfg(feature = "soft-present")]
+    #[test]
+    fn first_pool_commit_widens_named_damage_to_the_whole_frame() {
+        use super::{Damage, DamageRect};
+        let rects = [DamageRect::new(1, 2, 3, 4)];
+        // A pool created since the last commit, the first one
+        // included, has no previous frame for the rectangles
+        // to differ from, so the commit damages everything.
+        assert_eq!(cpu_commit_rects(true, Damage::Rects(&rects)), None);
+        assert_eq!(cpu_commit_rects(true, Damage::Full), None);
+        // Once a commit presented through the pool, named
+        // rectangles pass through and full stays full.
+        assert_eq!(
+            cpu_commit_rects(false, Damage::Rects(&rects)),
+            Some(rects.as_slice())
+        );
+        assert_eq!(cpu_commit_rects(false, Damage::Full), None);
+        // The plain presents' argument never narrows either.
+        assert_eq!(cpu_commit_rects(false, super::FullDamage), None);
     }
 
     #[cfg(feature = "soft-present")]
