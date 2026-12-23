@@ -26,8 +26,8 @@ test() {
 # Lint each distinct example feature set on its own. An example set
 # is the smallest feature list that example is built with, so a
 # field read only under another feature stays unread in its own
-# set and -D warnings fails the run. The feature graph has 23
-# names, so the full power set would be 8388608 runs. The 15
+# set and -D warnings fails the run. The feature graph has 24
+# names, so the full power set would be 16777216 runs. The 15
 # metadata sets derived below plus the no-default, default, cpu and
 # all-features runs in each branch cover every feature in at least
 # one run where its code compiles. These runs lint only. The
