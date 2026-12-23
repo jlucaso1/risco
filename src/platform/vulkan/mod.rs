@@ -477,7 +477,7 @@ struct Chain<const N: usize> {
     size: [i32; 2],
     extent: vk::Extent2D,
     stale: bool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "blend-gpu"))]
     format: u32,
     #[cfg(test)]
     last: usize,
@@ -506,7 +506,7 @@ impl<const N: usize> Chain<N> {
             frames: Vec::new(),
             depth: Default::default(),
             stale: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "blend-gpu"))]
             format: info.image_format,
             #[cfg(test)]
             last: 0,
