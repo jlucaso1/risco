@@ -1861,6 +1861,26 @@ pub(super) fn validate_mesh_layers<const N: usize>(
     Ok(())
 }
 
+/// Reject a non-source-over batch before Vulkan submission.
+/// Fixed-function blending cannot express these modes over a
+/// translucent backdrop, so a blended batch is a caller error
+/// here instead of a silent source-over draw. Every submission
+/// route calls this: [`Renderer::present`] (and through it the
+/// external renderer) and the callback loop behind [`run`],
+/// which submits through the GPU directly.
+#[cfg(feature = "blend")]
+fn validate_blend_layers<const N: usize>(frame: &crate::Composition<'_, N>) -> DrawResult {
+    for layer in &frame.layers {
+        if let Some(batch) = (*layer).batch()
+            && !batch.blend_mode().is_source_over()
+            && !batch.vertices().is_empty()
+        {
+            return Err(crate::Error::UnsupportedBlend);
+        }
+    }
+    Ok(())
+}
+
 impl<const N: usize> Renderer<'_, N> {
     /// Backend name for this session. Returns `unknown` after the
     /// session has ended.
@@ -1977,20 +1997,11 @@ impl<const N: usize> Renderer<'_, N> {
     /// this renderer and reopen the window to start a new session.
     pub fn present(&mut self, frame: &crate::Composition<'_, N>) -> DrawResult {
         self.check()?;
-        // Fixed-function blending cannot express a
-        // non-source-over mode over a translucent backdrop, so a
-        // blended batch is a caller error here: reject it before
-        // submission and keep the session usable, like a bad
-        // texture handle, instead of drawing it source-over.
+        // Reject before submission and keep the session usable,
+        // like a bad texture handle: the error returns without
+        // latching `failed`.
         #[cfg(feature = "blend")]
-        for layer in &frame.layers {
-            if let Some(batch) = (*layer).batch()
-                && !batch.blend_mode().is_source_over()
-                && !batch.vertices().is_empty()
-            {
-                return Err(crate::Error::UnsupportedBlend);
-            }
-        }
+        validate_blend_layers(frame)?;
         let result = self.gpu.render(frame);
         self.failed = result.is_err();
         result
@@ -2428,7 +2439,12 @@ pub fn run_with_options(
                 // The frame above borrows the renderer name, so this loop
                 // submits through the GPU directly. An error still ends the
                 // session here, because it propagates out of with_window.
-                renderer.gpu.render(&scene.composition())?;
+                // The blend check `Renderer::present` runs applies here
+                // too, or a callback batch would draw source-over.
+                let composition = scene.composition();
+                #[cfg(feature = "blend")]
+                validate_blend_layers(&composition)?;
+                renderer.gpu.render(&composition)?;
                 presented_once = true;
             }
         }
@@ -2446,6 +2462,44 @@ mod tests {
     };
     use crate::Error;
     use std::time::{Duration, Instant};
+
+    // The shared check both Vulkan submission routes run:
+    // `Renderer::present` and the `run` callback loop. A blended
+    // batch in any layer kind rejects; an empty blended batch
+    // and a source-over batch pass.
+    #[cfg(feature = "blend")]
+    #[test]
+    fn blend_validation_rejects_nonempty_blended_layers() {
+        use super::validate_blend_layers;
+        use crate::{Batch, BlendMode, Camera, Composition, Layer};
+
+        let mut blended = Batch::default();
+        blended.rect(0., 0., 1., 1., [255, 0, 0, 255]).unwrap();
+        blended.set_blend_mode(BlendMode::Multiply);
+        for layer in [
+            Layer::Flat(&blended),
+            Layer::Backdrop(&blended),
+            Layer::World(&blended),
+        ] {
+            let frame = Composition {
+                clear: [0, 0, 0, 255],
+                camera: Camera::default(),
+                layers: [layer],
+            };
+            assert_eq!(validate_blend_layers(&frame), Err(Error::UnsupportedBlend));
+        }
+
+        let mut empty = Batch::default();
+        empty.set_blend_mode(BlendMode::Multiply);
+        let mut over = Batch::default();
+        over.rect(0., 0., 1., 1., [255, 0, 0, 255]).unwrap();
+        let frame = Composition {
+            clear: [0, 0, 0, 255],
+            camera: Camera::default(),
+            layers: [Layer::Flat(&empty), Layer::Flat(&over), Layer::Empty],
+        };
+        assert_eq!(validate_blend_layers(&frame), Ok(()));
+    }
 
     #[cfg(feature = "soft-present")]
     #[test]
