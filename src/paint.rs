@@ -9,13 +9,18 @@ use crate::{DrawResult, Error, Rect};
 /// The `*_paint` drawing calls sample the paint at each vertex they
 /// emit and store the resulting straight RGBA bytes in the batch, so
 /// every renderer interpolates them exactly like vertex colors and no
-/// paint code runs per pixel. A paint whose color varies linearly
-/// with position (a solid color, a linear gradient) is therefore
-/// exact at any tessellation. A nonlinear paint (a radial gradient,
-/// a texture, a consumer shader) is approximated by the tessellation
-/// of the shape: antialiased shapes already emit many vertices, and
-/// `Canvas::rect_paint_grid`
-/// subdivides a rectangle when a paint needs denser samples.
+/// paint code runs per pixel. A paint whose color is an affine
+/// function of position over the whole shape (a solid color, or a
+/// linear gradient within a single stop segment) is therefore exact
+/// at any tessellation, apart from byte rounding at the sampled
+/// vertices. A paint that is only piecewise affine or nonlinear (a
+/// linear gradient crossing an intermediate stop or a clamped end, a
+/// radial gradient, a texture, a consumer shader) is approximated by
+/// the tessellation of the shape: antialiased shapes already emit
+/// many vertices, and `Canvas::rect_paint_grid` subdivides a
+/// rectangle when a paint needs denser samples. Subdivision only
+/// approximates a hard stop inside a cell; reproducing one exactly
+/// takes geometry split at the stop.
 ///
 /// Sampling happens in the coordinate space of the drawing call:
 /// batch coordinates on [`Canvas`](crate::Canvas), local coordinates
@@ -246,9 +251,19 @@ fn stops_color(stops: &[GradientStop], t: f64) -> Color {
 ///
 /// The color at a point projects the point onto the `start` to `end`
 /// axis: `start` sits at offset 0 and `end` at offset 1, and points
-/// past either end clamp to the end stops. Because the ramp is
-/// affine in position, vertex sampling reproduces it exactly on any
-/// shape. Stops are borrowed, so building the paint copies nothing.
+/// past either end clamp to the end stops. The ramp is only
+/// piecewise affine in position, so vertex sampling reproduces it
+/// exactly (apart from byte rounding at the sampled vertices) only
+/// on a shape that stays within one segment between consecutive
+/// stops, or within one clamped end region. A shape crossing an
+/// intermediate stop or a clamp boundary interpolates across the
+/// kink instead: a rectangle spanning a red-blue-red ramp through
+/// `rect_paint` samples red at every corner and renders solid red.
+/// Subdivide such shapes, with `Canvas::rect_paint_grid` for a
+/// rectangle, ideally with grid lines on the stop positions; a hard
+/// stop from a repeated offset is exact only when the geometry
+/// itself is split at the stop. Stops are borrowed, so building the
+/// paint copies nothing.
 #[cfg(feature = "gradient")]
 #[derive(Debug, Clone, Copy)]
 pub struct LinearGradient<'a> {
@@ -690,6 +705,49 @@ mod tests {
         assert_eq!(batch.vertices(), before.as_slice());
     }
 
+    #[test]
+    fn over_capacity_paint_grids_fail_before_point_validation() {
+        let paint = Solid([255; 4]);
+        let rect = Rect::new(0., 0., 1., 1.);
+        let mut batch = Batch::default();
+        batch.canvas().rect(rect, [9; 4]).unwrap();
+        let before = batch.vertices().to_vec();
+        // The triangle arithmetic fits, but the vertex count passes
+        // the `u32` ceiling: the transformed grid must fail on
+        // capacity instead of walking every grid point first.
+        for result in [
+            batch
+                .canvas()
+                .translated(0., 0.)
+                .rect_paint_grid(rect, &paint, usize::MAX / 4, 1),
+            batch
+                .canvas()
+                .rect_paint_grid(rect, &paint, usize::MAX / 4, 1),
+        ] {
+            assert_eq!(result, Err(Error::CapacityOverflow));
+        }
+        // A small vertex limit preflights the same way: capacity
+        // wins over the non-finite transform the point walk would
+        // have rejected, and nothing is sampled or appended.
+        batch.set_vertex_limit(Some(12)).unwrap();
+        assert_eq!(
+            batch
+                .canvas()
+                .translated(f32::INFINITY, 0.)
+                .rect_paint_grid(rect, &paint, 2, 1),
+            Err(Error::CapacityOverflow)
+        );
+        // Within the limit the transform is still validated.
+        assert_eq!(
+            batch
+                .canvas()
+                .translated(f32::INFINITY, 0.)
+                .rect_paint_grid(rect, &paint, 1, 1),
+            Err(Error::InvalidGeometry)
+        );
+        assert_eq!(batch.vertices(), before.as_slice());
+    }
+
     #[cfg(feature = "vector")]
     #[test]
     fn solid_paint_emits_the_solid_vector_vertices() {
@@ -762,7 +820,7 @@ mod tests {
 
     #[cfg(feature = "gradient")]
     #[test]
-    fn linear_gradient_rect_renders_exactly() {
+    fn linear_gradient_single_segment_rect_renders_exactly() {
         let stops = [
             GradientStop::new(0., [0, 0, 0, 255]),
             GradientStop::new(1., [255, 255, 255, 255]),
@@ -773,8 +831,9 @@ mod tests {
             .canvas()
             .rect_paint(Rect::new(0., 0., 16., 4.), &gradient)
             .unwrap();
-        // Two triangles carry the whole ramp: affine interpolation is
-        // exact, so no subdivision is needed or emitted.
+        // Two triangles carry the whole ramp: within one stop
+        // segment the ramp is affine, so no subdivision is needed
+        // or emitted.
         assert_eq!(batch.vertices().len(), 6);
         let mut target = Offscreen::new(16, 4).unwrap();
         target.clear([255, 0, 0, 255]);
@@ -783,5 +842,40 @@ mod tests {
         let middle = target.pixel(8, 2).unwrap()[0];
         let right = target.pixel(15, 2).unwrap()[0];
         assert!(left < 16 && (120..=136).contains(&middle) && right > 240);
+    }
+
+    #[cfg(feature = "gradient")]
+    #[test]
+    fn intermediate_gradient_stops_need_subdivision() {
+        // The documented piecewise behaviour: corner sampling alone
+        // loses the blue midpoint, a grid line on the stop keeps it.
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let stops = [
+            GradientStop::new(0., red),
+            GradientStop::new(0.5, blue),
+            GradientStop::new(1., red),
+        ];
+        let gradient = LinearGradient::new(pt(0., 0.), pt(16., 0.), &stops).unwrap();
+        let rect = Rect::new(0., 0., 16., 4.);
+        let mut batch = Batch::default();
+        batch.canvas().rect_paint(rect, &gradient).unwrap();
+        assert!(batch.vertices().iter().all(|v| v.color == red));
+        let mut target = Offscreen::new(16, 4).unwrap();
+        target.clear([0, 255, 0, 255]);
+        target.draw_batch(&batch);
+        assert_eq!(target.pixel(8, 2), Some(red));
+
+        let mut batch = Batch::default();
+        batch
+            .canvas()
+            .rect_paint_grid(rect, &gradient, 2, 1)
+            .unwrap();
+        assert!(batch.vertices().iter().any(|v| v.color == blue));
+        let mut target = Offscreen::new(16, 4).unwrap();
+        target.clear([0, 255, 0, 255]);
+        target.draw_batch(&batch);
+        let middle = target.pixel(8, 2).unwrap();
+        assert!(middle[2] > 200 && middle[0] < 55, "got {middle:?}");
     }
 }
