@@ -2134,6 +2134,13 @@ impl Editor {
             }
         }
         self.doc.nodes = out;
+        // Clones keep their original parent and are offset, so
+        // ancestor group bounds must expand to enclose them.
+        let indices: Vec<usize> = fresh_roots
+            .iter()
+            .filter_map(|id| self.doc.index(*id))
+            .collect();
+        self.doc.refit_group_ancestors_of(&indices);
         self.doc.touch();
         self.selection = fresh_roots;
     }
@@ -4987,6 +4994,12 @@ mod tests {
         press(&mut editor, Key::ESCAPE);
         let group = editor.doc.get(group_id).unwrap();
         assert_eq!(group.xform.size.x, 350.);
+        // Duplicating the member expands the group box by the
+        // clone offset instead of leaving the clone outside.
+        editor.selection = vec![b];
+        editor.duplicate_selection();
+        let group = editor.doc.get(group_id).unwrap();
+        assert_eq!(group.xform.origin.x + group.xform.size.x, 466.);
     }
 
     #[test]
