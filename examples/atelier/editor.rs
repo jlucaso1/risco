@@ -1726,6 +1726,11 @@ impl Editor {
             }
             _ => {}
         }
+        if revert {
+            // Restored member geometry must shrink ancestor
+            // bounds back too; cancel is rare, refit all groups.
+            self.doc.refit_groups();
+        }
         self.snap_guides.clear();
         if revert {
             self.drag_snapshot = None;
@@ -4973,6 +4978,16 @@ mod tests {
             child.xform.origin.x + child.xform.size.x
         );
         assert_eq!(group.xform.origin.x, 100.);
+        // Canceling a member drag restores the group box too.
+        editor.fit_all(SIZE);
+        let start = screen(&editor, Vec2::new(425., 125.));
+        let moved = screen(&editor, Vec2::new(625., 125.));
+        at(&mut editor, start);
+        editor.input(button(PointerButton::LEFT, true), SIZE);
+        editor.input(motion(moved), SIZE);
+        press(&mut editor, Key::ESCAPE);
+        let group = editor.doc.get(group_id).unwrap();
+        assert_eq!(group.xform.size.x, 350.);
     }
 
     #[test]
