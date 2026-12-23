@@ -671,11 +671,28 @@ impl Document {
     }
 
     pub fn refit_group_ancestors(&mut self, index: usize) {
-        let mut parent = self.nodes.get(index).and_then(|node| node.parent);
-        while let Some(id) = parent {
-            let Some(at) = self.index(id) else { break };
+        self.refit_group_ancestors_of(&[index]);
+    }
+
+    /// Batch form: each affected ancestor refits once, deepest
+    /// first, however many moved members share it. Dragging a
+    /// group moves every descendant, so per-member refits would
+    /// be quadratic in the group size.
+    pub fn refit_group_ancestors_of(&mut self, indices: &[usize]) {
+        let mut ancestors: Vec<usize> = Vec::new();
+        for &index in indices {
+            let mut parent = self.nodes.get(index).and_then(|node| node.parent);
+            while let Some(id) = parent {
+                let Some(at) = self.index(id) else { break };
+                if !ancestors.contains(&at) {
+                    ancestors.push(at);
+                }
+                parent = self.nodes[at].parent;
+            }
+        }
+        ancestors.sort_unstable_by(|a, b| b.cmp(a));
+        for at in ancestors {
             self.refit_group(at);
-            parent = self.nodes[at].parent;
         }
     }
 
@@ -685,11 +702,23 @@ impl Document {
             return;
         }
         let id = group.id;
-        let (start, end) = self.subtree_range(index);
-        let bounds = self.nodes[start + 1..end]
-            .iter()
-            .filter(|node| node.parent == Some(id))
-            .fold(None, |acc, node| union(acc, node.xform.aabb()));
+        // Direct children are the contiguous run after the group
+        // whose parent chain passes through it; one stack scan
+        // over the subtree, no document-wide traversal storage.
+        let mut bounds = None;
+        let mut stack: Vec<NodeId> = vec![id];
+        for node in &self.nodes[index + 1..] {
+            while stack.last().is_some_and(|top| Some(*top) != node.parent) {
+                stack.pop();
+            }
+            if stack.is_empty() {
+                break;
+            }
+            if node.parent == Some(id) {
+                bounds = union(bounds, node.xform.aabb());
+            }
+            stack.push(node.id);
+        }
         if let Some((lo, hi)) = bounds {
             let node = &mut self.nodes[index];
             node.xform.origin = lo;

@@ -570,9 +570,8 @@ fn apply_move_starts(doc: &mut Document, starts: &[(usize, Vec2)], delta: Vec2) 
         }
     }
     if changed {
-        for &(index, _) in starts {
-            doc.refit_group_ancestors(index);
-        }
+        let indices: Vec<usize> = starts.iter().map(|&(index, _)| index).collect();
+        doc.refit_group_ancestors_of(&indices);
         doc.touch();
     }
 }
