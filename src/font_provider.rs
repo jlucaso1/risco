@@ -152,7 +152,10 @@ pub trait FontProvider {
     /// Metrics of one glyph by id, or `None` when the provider
     /// does not hold that glyph, for example after eviction. This
     /// is a lookup for callers that cache or inspect glyphs; the
-    /// draw path does not call it.
+    /// draw path does not call it. A provider may rasterize the
+    /// glyph to answer, moving the atlas revision exactly as
+    /// shaping would, so read [`FontProvider::atlas`] again
+    /// after a lookup that must stay uploaded.
     fn glyph_metrics(&mut self, id: GlyphId) -> Option<GlyphMetrics>;
 
     /// Shape `text` with its first line top at `origin`, in visual
@@ -244,7 +247,16 @@ impl crate::TextureCanvas<'_> {
         tint: crate::Color,
         scratch: &mut Vec<ProviderGlyph>,
     ) -> DrawResult<Size> {
-        let size = provider.shape_run(text, origin, scratch)?;
+        // The trait promises an empty `out` on error; enforce
+        // it here so a provider that leaves garbage behind
+        // cannot hand the caller a scratch that looks shaped.
+        let size = match provider.shape_run(text, origin, scratch) {
+            Ok(size) => size,
+            Err(error) => {
+                scratch.clear();
+                return Err(error);
+            }
+        };
         validate_run(text, size, scratch)?;
         if !(origin.x + size.width).is_finite() || !(origin.y + size.height).is_finite() {
             return Err(Error::CapacityOverflow);
@@ -656,6 +668,54 @@ mod tests {
             );
             assert_eq!(batch.vertices(), before.as_slice());
         }
+        // A provider that errors after filling `out` breaks
+        // the trait promise of an empty output on error; the
+        // draw enforces it so the scratch never looks shaped.
+        struct Failing;
+        impl FontProvider for Failing {
+            fn metrics(&self) -> FontMetrics {
+                FontMetrics {
+                    ascent: 8.,
+                    descent: 2.,
+                    line_height: 12.,
+                }
+            }
+            fn glyph_metrics(&mut self, _id: GlyphId) -> Option<GlyphMetrics> {
+                None
+            }
+            fn shape_run(
+                &mut self,
+                _text: &str,
+                _origin: Point,
+                out: &mut Vec<ProviderGlyph>,
+            ) -> DrawResult<Size> {
+                out.push(ProviderGlyph {
+                    id: GlyphId(65),
+                    cluster: 0..1,
+                    dst: Rect::new(0., 0., 5., 8.),
+                    uv: [0.; 4],
+                });
+                Err(Error::InvalidFont)
+            }
+            fn atlas(&self) -> Option<FontAtlas<'_>> {
+                None
+            }
+        }
+        let mut batch = TexturedBatch::default();
+        let mut scratch = Vec::new();
+        assert_eq!(
+            batch.canvas().draw_provider_text(
+                &mut Failing,
+                Texture::new(1, 0, 0),
+                "A",
+                Point { x: 0., y: 0. },
+                [255; 4],
+                &mut scratch,
+            ),
+            Err(Error::InvalidFont)
+        );
+        assert!(scratch.is_empty());
+        assert!(batch.vertices().is_empty());
     }
 
     #[cfg(all(feature = "soft", feature = "textures", feature = "image"))]
