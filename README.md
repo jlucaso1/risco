@@ -175,7 +175,7 @@ fn main() -> DrawResult {
 
 The Vulkan renderer and `Offscreen` blend straight RGBA input with Porter-Duff source-over. Stored color is `src_rgb * src_alpha + dst_premult * (1 - src_alpha)`, and stored alpha is `src_alpha + dst_alpha * (1 - src_alpha)`. A fully transparent pixel reads back as `[0, 0, 0, 0]`. Low alpha can lose rounding. Convert with `Offscreen::write_straight` before passing pixels to `Image::new`.
 
-`PixelFormat` names the byte layout and alpha form of CPU storage. The default is premultiplied RGBA8, which is what `Offscreen::new` and `SurfaceMut::new` store. `Offscreen::new_with_format` and `SurfaceMut::new_with_format` also accept premultiplied BGRA8 and straight-alpha RGBA8 or BGRA8. Drawing converts at the store, so a caller with a Windows DIB copy or a Wayland shared-memory image draws into it directly instead of converting a copy first. The destination bytes are read in the named format, so no zeroing pass is needed. A transparent source leaves straight storage byte for byte, and an opaque source lands exactly. All four formats carry sRGB-encoded bytes and blend in that encoded space. That matches the `SRGB_NONLINEAR` Vulkan swapchain and the UNORM textures, which have no decode stage. Blending in linear light would change every translucent result. A half blend of black and white encodes to 128 in gamma space and to about 188 in linear light, so the existing hashes would all move, and each fragment would pay a decode and an encode. A caller that needs linear blending has to decode the source and the destination to linear light, blend there, and encode the result back to sRGB bytes itself. Converting the input colors alone does not produce a correctly encoded result, because the stored bytes would still hold linear values in an sRGB format. Risco provides no stage for that conversion.
+`PixelFormat` names the byte layout and alpha form of CPU storage. The default is premultiplied RGBA8, which is what `Offscreen::new` and `SurfaceMut::new` store. `Offscreen::new_with_format` and `SurfaceMut::new_with_format` also accept premultiplied BGRA8 and straight-alpha RGBA8 or BGRA8. Drawing converts at the store, so a caller with a Windows DIB copy or a Wayland shared-memory image draws into it directly instead of converting a copy first. The destination bytes are read in the named format, so no zeroing pass is needed. A transparent source leaves straight storage byte for byte, and an opaque source lands exactly. All four formats carry sRGB-encoded bytes and blend in that encoded space. That matches the `SRGB_NONLINEAR` Vulkan swapchain and the UNORM textures, which have no decode stage. Blending in linear light would change every translucent result. A half blend of black and white encodes to 128 in gamma space and to about 188 in linear light, so the existing hashes would all move, and each fragment would pay a decode and an encode. A caller that needs linear blending has to decode the source and the destination to linear light, blend there, and encode the result back to sRGB bytes itself. Converting the input colors alone does not produce a correctly encoded result, because the stored bytes would still hold linear values in an sRGB format. The core provides no stage for that conversion; the opt-in `color-space` feature below only tags which space a color is expressed in and leaves every conversion to the consumer.
 
 ```rust
 use risco::{DrawResult, Offscreen, PixelFormat};
@@ -422,6 +422,49 @@ fn main() {}
 ```
 
 A non-source-over batch draws flat and backdrop layers on `Offscreen` and `SurfaceMut` through the scalar rasterizer, in every `PixelFormat`, with the same coverage and interpolation as source-over. World layers and the Vulkan renderer reject it with `Error::UnsupportedBlend` before drawing — fixed-function Vulkan blending cannot express these modes over a translucent backdrop — and textured batches stay source-over. The renderer session stays usable after that error. A custom mode implements `Blend` on a zero-sized type and draws through `draw_batch_with_blend`; the call is generic over the type, so the function inlines with no vtable or allocation. `composite` exposes the same per-pixel arithmetic for callers blending their own buffers.
+
+## Color-space tags
+
+The opt-in `color-space` feature names the space a straight RGBA color is expressed in, without converting anything. `Srgb`, `Linear` and `DisplayP3` are zero-sized tag types, `ColorSpaceTag` is the closed runtime enum of the same three names, and `TaggedColor<S>` wraps a `Color` in four bytes with its space in the type, so an sRGB color and a linear color cannot be mixed by accident. A space outside the closed set, such as Lab or CMYK, is a consumer type implementing the `ColorSpace` trait; the core never learns its name. The tags select no primaries, transfer curve or white point in the core, and storage, interpolation and blending keep the encoded-space behavior above: a batch still carries plain bytes, and converting between spaces is the consumer's work, supplied as a `ConvertColor` implementation or a closure. Callers who never enable the feature compile none of it, and enabling it without naming a tag changes no drawing path.
+
+```rust
+#[cfg(all(feature = "color-space", feature = "paint", feature = "blend"))]
+fn main() -> risco::DrawResult {
+    use risco::{
+        Batch, BlendMode, Color, ConvertedBlend, ConvertedPaint, DisplayP3, Linear, Offscreen,
+        Rect, Solid, Srgb, TaggedColor,
+    };
+
+    // A fake consumer conversion: swap red and blue. A real one
+    // would carry the consumer's primaries and transfer curve.
+    let swap_rb = |color: Color| [color[2], color[1], color[0], color[3]];
+    let paint = ConvertedPaint::new(Solid([200, 100, 50, 255]), DisplayP3, Srgb, swap_rb);
+    let mut batch = Batch::default();
+    batch.canvas().rect_paint(Rect::new(0., 0., 4., 4.), &paint)?;
+    let mut target = Offscreen::new(4, 4)?;
+    target.clear([0, 0, 0, 255]);
+    target.draw_batch(&batch);
+    assert_eq!(target.pixel(1, 1), Some([50, 100, 200, 255]));
+
+    // Typed colors convert only through a consumer converter, and
+    // a blend function can run on consumer-decoded channels.
+    let encoded: TaggedColor<Srgb> = TaggedColor::new([200, 100, 50, 255]);
+    let linear: TaggedColor<Linear> = encoded.convert(&swap_rb);
+    assert_eq!(linear.color(), [50, 100, 200, 255]);
+    let blend = ConvertedBlend::new(BlendMode::Screen, Srgb, Linear, |c| c * c, |c| c.sqrt());
+    let mut batch = Batch::default();
+    batch.rect(0., 0., 4., 4., [64, 64, 64, 255])?;
+    target.clear([163, 163, 163, 255]);
+    target.draw_batch_with_blend(&blend, &batch);
+    assert_eq!(target.pixel(1, 1), Some([170, 170, 170, 255]));
+    Ok(())
+}
+
+#[cfg(not(all(feature = "color-space", feature = "paint", feature = "blend")))]
+fn main() {}
+```
+
+`ConvertedPaint` (with `paint`) converts each sample at the emitted vertex, where paint sampling already happens, so the batch carries bytes in the target space. `ConvertedBlend` (with `blend`) evaluates the blend function on channels the consumer decodes and re-encodes, which suits a per-channel transfer curve; the source-over compositing around the function stays in the encoded space. `composite_converted` converts whole colors around `composite` for pixels the consumer owns, at the byte boundary its converters define. Alpha is not part of a color space, so every adapter restores the input alpha after conversion. `AnyTaggedColor` carries the runtime tag beside the color for metadata that arrives as a value, and converts to a `TaggedColor` only when the tag matches.
 
 ## Update a retained layer
 

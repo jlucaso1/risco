@@ -53,6 +53,17 @@ use float::Float as _;
 mod blend;
 #[cfg(feature = "blend")]
 pub use blend::{Blend, BlendMode, composite};
+#[cfg(feature = "color-space")]
+mod color_space;
+#[cfg(all(feature = "color-space", feature = "paint"))]
+pub use color_space::ConvertedPaint;
+#[cfg(feature = "color-space")]
+pub use color_space::{
+    AnyTaggedColor, ColorSpace, ColorSpaceTag, ConvertColor, DisplayP3, Identity, Linear, Srgb,
+    TaggedColor,
+};
+#[cfg(all(feature = "color-space", feature = "blend"))]
+pub use color_space::{ConvertedBlend, composite_converted};
 mod canvas;
 pub use canvas::{
     Canvas, Clipped, Mark, Point, Rect, RectId, RectRun, Size, Transform2D, Transformed,
