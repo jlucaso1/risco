@@ -191,8 +191,9 @@ pub struct Tile {
 /// transparent. With the `soft` feature the surface borrows
 /// the renderer's kept `SoftState`, so depth,
 /// retained streams, texture slots and the strip pool persist
-/// across tiles; retained streams rebuild when an edge tile
-/// changes the surface extent, as they do on a resize.
+/// across tiles; retained streams are keyed by tile extent, so
+/// alternating full and edge tiles keep each extent's plans
+/// instead of rebuilding them per switch.
 ///
 /// Returning an error stops the render that asked for the
 /// tile. The tile stays dirty and a later render asks again,

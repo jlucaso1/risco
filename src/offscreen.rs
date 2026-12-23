@@ -43,7 +43,6 @@ pub struct SoftState {
     scratch: core::cell::UnsafeCell<crate::soft::ScratchPlans>,
     #[cfg(any(feature = "std", feature = "soft-executor"))]
     pool: Option<crate::soft::StripPool>,
-    extent: [u32; 2],
 }
 
 #[cfg(feature = "soft")]
@@ -72,7 +71,6 @@ impl SoftState {
             }),
             #[cfg(any(feature = "std", feature = "soft-executor"))]
             pool: None,
-            extent: [0, 0],
         }
     }
 
@@ -252,17 +250,6 @@ impl SoftState {
     fn texture_index(&self, texture: crate::Texture) -> DrawResult<usize> {
         crate::soft::resolve_texture(&self.textures, self.texture_session, texture)?;
         Ok(texture.slot as usize)
-    }
-
-    /// Drop retained streams when the drawing extent changes.
-    /// Cached plans carry bounds for the old size, so they cannot
-    /// replay at the new one. Scratch capacities stay allocated
-    /// for reuse at any extent.
-    fn adopt_extent(&mut self, width: u32, height: u32) {
-        if self.extent != [width, height] {
-            let _ = core::mem::take(self.cache.get_mut());
-            self.extent = [width, height];
-        }
     }
 }
 
@@ -574,10 +561,7 @@ impl Offscreen {
             #[cfg(not(all(feature = "soft", any(feature = "std", feature = "soft-executor"))))]
             pixels,
             #[cfg(feature = "soft")]
-            state: SoftState {
-                extent: [width, height],
-                ..SoftState::new()
-            },
+            state: SoftState::new(),
             #[cfg(all(feature = "soft", any(feature = "std", feature = "soft-executor")))]
             pending_clear: core::cell::Cell::new(None),
         })
@@ -835,7 +819,6 @@ impl Offscreen {
             // the Vec frees their storage instead of holding it
             // until the next build.
             let _ = core::mem::take(self.state.cache.get_mut());
-            self.state.extent = [width, height];
         }
         Ok(())
     }
@@ -1322,9 +1305,11 @@ impl<'a> SurfaceMut<'a> {
     /// caller presenting through a sequence of buffers draws
     /// through a fresh surface each frame at no extra allocation
     /// after warmup. The state must outlive the surface, and only
-    /// one surface may borrow it at a time. When the extent
-    /// differs from the extent the state last drew at, retained
-    /// streams are dropped, matching [`Offscreen::resize`].
+    /// one surface may borrow it at a time. Retained streams
+    /// are keyed by surface extent, so alternating extents
+    /// through one state, as tile streaming does between full
+    /// and edge tiles, keep each extent's plans within the
+    /// cache ceiling instead of rebuilding them per switch.
     /// Validation matches [`SurfaceMut::new`].
     #[cfg(feature = "soft")]
     pub fn new_with_state(
@@ -1361,7 +1346,6 @@ impl<'a> SurfaceMut<'a> {
         format: PixelFormat,
     ) -> DrawResult<Self> {
         checked_surface(pixels.len(), width, height, stride)?;
-        state.adopt_extent(width, height);
         Ok(Self {
             pixels,
             width,
@@ -7674,6 +7658,51 @@ mod tests {
         // SAFETY: test reads the cache on the owning thread outside any strip job.
         let cache = unsafe { &*target.cache.get() };
         assert!(cache.is_empty(), "{context} entry retained");
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn alternating_extents_keep_each_extents_retained_stream() {
+        // Tile streaming alternates full and edge tile extents
+        // through one state. Each extent's retained stream must
+        // survive the switch, or every pass rebuilds and
+        // reallocates the plans after warmup.
+        let mut batch = Batch::default();
+        batch.rect(0., 0., 32., 32., [200, 30, 60, 255]).unwrap();
+        batch.rect(4., 4., 16., 16., [10, 220, 90, 128]).unwrap();
+        batch.retain();
+        let mut state = SoftState::new();
+        let mut draw = |state: &mut SoftState, width: u32, height: u32| {
+            let mut buffer = vec![0u8; width as usize * height as usize * 4];
+            let mut surface =
+                SurfaceMut::new_with_state(state, &mut buffer, width, height, width as usize * 4)
+                    .unwrap();
+            surface.clear([9, 16, 33, 255]);
+            surface.draw_batch(&batch);
+            drop(surface);
+            buffer
+        };
+        let full = draw(&mut state, 32, 32);
+        let edge = draw(&mut state, 8, 32);
+        // SAFETY: test reads the cache on the owning thread
+        // outside any strip job.
+        let cache = unsafe { &*state.cache.get() };
+        assert_eq!(cache.len(), 2, "one retained stream per extent");
+        let snapshots: Vec<*const Vertex> =
+            cache.iter().map(|entry| entry.snapshot.as_ptr()).collect();
+        // Alternating again replays both streams: same entries,
+        // same snapshot storage, same pixels.
+        assert_eq!(draw(&mut state, 32, 32), full);
+        assert_eq!(draw(&mut state, 8, 32), edge);
+        // SAFETY: as above.
+        let cache = unsafe { &*state.cache.get() };
+        assert_eq!(cache.len(), 2);
+        for entry in cache {
+            assert!(
+                snapshots.contains(&entry.snapshot.as_ptr()),
+                "extent switch rebuilt a retained stream"
+            );
+        }
     }
 
     #[cfg(feature = "soft")]
