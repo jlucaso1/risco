@@ -2,7 +2,7 @@ use crate::editor::{Editor, FieldId, Focus, SWATCHES};
 use crate::layout::{InspectorButton, Layout, PAD, SliderKind, TopButton, rect_contains};
 use crate::model::{Kind, Vec2};
 use crate::render::{Painter, SELECT};
-use risco::{Batch, BitmapFont, Color, DrawResult, Rect};
+use risco::{BitmapFont, Color, DrawResult, Rect};
 use std::fmt::Write as _;
 
 const PANEL_BG: Color = [45, 45, 50, 255];
@@ -17,74 +17,6 @@ const ROW_HOVER: Color = [62, 62, 72, 255];
 const ERROR: Color = [225, 70, 60, 255];
 const GUIDES_NONE: Color = [90, 90, 98, 255];
 
-#[allow(clippy::too_many_arguments)]
-fn draw_fitted(
-    batch: &mut Batch,
-    font: BitmapFont<'_>,
-    text: &str,
-    x: f32,
-    y: f32,
-    scale: f32,
-    max_width: f32,
-    color: Color,
-) -> DrawResult<f32> {
-    if max_width <= 0. || !x.is_finite() || !y.is_finite() {
-        return Ok(0.);
-    }
-    let full = font.measure(text, scale)?.width;
-    if full <= max_width {
-        font.draw(batch, text, x, y, scale, color)?;
-        return Ok(full);
-    }
-    let dot_w = font.measure(".", scale)?.width;
-    // Binary search the longest fitting prefix instead of measuring
-    // every suffix of a long name each frame.
-    let mut lo = 0usize;
-    let mut hi = text.len();
-    while lo < hi {
-        let mut mid = (lo + hi).div_ceil(2);
-        while mid > lo && !text.is_char_boundary(mid) {
-            mid -= 1;
-        }
-        if mid == lo {
-            break;
-        }
-        if font.measure(&text[..mid], scale)?.width + dot_w <= max_width {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-            while hi > lo && !text.is_char_boundary(hi) {
-                hi -= 1;
-            }
-        }
-    }
-    let end = lo;
-    let prefix_w = font.measure(&text[..end], scale)?.width;
-    if end > 0 {
-        font.draw(batch, &text[..end], x, y, scale, color)?;
-    }
-    font.draw(batch, ".", x + prefix_w, y, scale, color)?;
-    Ok(prefix_w + dot_w)
-}
-
-fn border(batch: &mut Batch, rect: Rect, color: Color) -> DrawResult {
-    let (x, y, w, h) = (
-        rect.origin.x,
-        rect.origin.y,
-        rect.size.width,
-        rect.size.height,
-    );
-    for edge in [
-        Rect::new(x, y, w, 1.),
-        Rect::new(x, y + h - 1., w, 1.),
-        Rect::new(x, y, 1., h),
-        Rect::new(x + w - 1., y, 1., h),
-    ] {
-        batch.canvas().rect(edge, color)?;
-    }
-    Ok(())
-}
-
 #[derive(Clone, Copy, Default)]
 struct FieldState {
     focused: bool,
@@ -97,136 +29,202 @@ struct FieldState {
     enabled: bool,
 }
 
-fn draw_field(
-    batch: &mut Batch,
-    font: BitmapFont<'_>,
-    rect: Rect,
-    value: &str,
-    state: FieldState,
-) -> DrawResult {
-    if rect.size.width <= 0. || rect.size.height <= 0. {
-        return Ok(());
-    }
-    batch
-        .canvas()
-        .rect(rect, if state.enabled { FIELD_BG } else { BUTTON_OFF })?;
-    let edge = if state.error {
-        ERROR
-    } else if state.focused {
-        SELECT
-    } else {
-        PANEL_EDGE
-    };
-    border(batch, rect, edge)?;
-    let width_of = |text: &str| font.measure(text, 1.).map_or(0., |measured| measured.width);
-    if state.focused && state.selection.1 > state.selection.0 {
-        let mut line_start = 0usize;
-        for (row, line) in value.split('\n').enumerate() {
-            let line_end = line_start + line.len();
-            let seg_lo = state.selection.0.max(line_start);
-            let seg_hi = state.selection.1.min(line_end);
-            if seg_hi > seg_lo {
-                let before_w = width_of(&value[line_start..seg_lo]);
-                let seg_w = width_of(&value[seg_lo..seg_hi]);
-                batch.canvas().rect(
-                    Rect::new(
-                        rect.origin.x + 6. + before_w,
-                        rect.origin.y + 6. + row as f32 * 12.,
-                        seg_w.max(1.),
-                        10.,
-                    ),
-                    [13, 153, 255, 90],
-                )?;
+impl Painter {
+    fn draw_fitted(
+        &mut self,
+        font: BitmapFont<'_>,
+        text: &str,
+        x: f32,
+        y: f32,
+        max_width: f32,
+        color: Color,
+    ) -> DrawResult<f32> {
+        if max_width <= 0. || !x.is_finite() || !y.is_finite() {
+            return Ok(0.);
+        }
+        let full = font.measure(text, 1.)?.width;
+        if full <= max_width {
+            font.draw(&mut self.ui, text, x, y, 1., color)?;
+            return Ok(full);
+        }
+        let dot_w = font.measure(".", 1.)?.width;
+        // Binary search the longest fitting prefix instead of measuring
+        // every suffix of a long name each frame.
+        let mut lo = 0usize;
+        let mut hi = text.len();
+        while lo < hi {
+            let mut mid = (lo + hi).div_ceil(2);
+            while mid > lo && !text.is_char_boundary(mid) {
+                mid -= 1;
             }
-            line_start = line_end + 1;
-        }
-    }
-    let (shown, color) = if value.is_empty() && !state.focused {
-        ("-", TEXT_DIM)
-    } else if state.enabled {
-        (value, TEXT)
-    } else {
-        (value, TEXT_DIM)
-    };
-    // Multiline values draw one fitted line per row inside the
-    // taller content field instead of overflowing it.
-    for (row, line) in shown.split('\n').enumerate() {
-        let y = rect.origin.y + 8. + row as f32 * 12.;
-        if y + 8. > rect.origin.y + rect.size.height {
-            break;
-        }
-        draw_fitted(
-            batch,
-            font,
-            line,
-            rect.origin.x + 6.,
-            y,
-            1.,
-            rect.size.width - 14.,
-            color,
-        )?;
-    }
-    if state.focused
-        && let Some(caret) = state.caret
-    {
-        let caret = caret.min(value.len());
-        let mut line_start = 0usize;
-        let mut cursor_x = rect.origin.x + 7.;
-        let mut cursor_y = rect.origin.y + 5.;
-        for (row, line) in value.split('\n').enumerate() {
-            let line_end = line_start + line.len();
-            if caret <= line_end {
-                let before_w = width_of(&value[line_start..caret]);
-                cursor_x =
-                    (rect.origin.x + 6. + before_w + 1.).min(rect.origin.x + rect.size.width - 4.);
-                cursor_y = rect.origin.y + 5. + row as f32 * 12.;
+            if mid == lo {
                 break;
             }
-            line_start = line_end + 1;
+            if font.measure(&text[..mid], 1.)?.width + dot_w <= max_width {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+                while hi > lo && !text.is_char_boundary(hi) {
+                    hi -= 1;
+                }
+            }
         }
-        batch.canvas().rect(
-            Rect::new(cursor_x, cursor_y, 1.5, (rect.size.height - 10.).max(1.)),
-            TEXT,
-        )?;
+        let end = lo;
+        let prefix_w = font.measure(&text[..end], 1.)?.width;
+        if end > 0 {
+            font.draw(&mut self.ui, &text[..end], x, y, 1., color)?;
+        }
+        font.draw(&mut self.ui, ".", x + prefix_w, y, 1., color)?;
+        Ok(prefix_w + dot_w)
     }
-    Ok(())
-}
 
-fn draw_button(
-    batch: &mut Batch,
-    font: BitmapFont<'_>,
-    rect: Rect,
-    label: &str,
-    enabled: bool,
-    active: bool,
-) -> DrawResult {
-    if rect.size.width <= 0. || rect.size.height <= 0. {
-        return Ok(());
+    fn border(&mut self, rect: Rect, color: Color) -> DrawResult {
+        let (x, y, w, h) = (
+            rect.origin.x,
+            rect.origin.y,
+            rect.size.width,
+            rect.size.height,
+        );
+        for edge in [
+            Rect::new(x, y, w, 1.),
+            Rect::new(x, y + h - 1., w, 1.),
+            Rect::new(x, y, 1., h),
+            Rect::new(x + w - 1., y, 1., h),
+        ] {
+            self.ui.canvas().rect(edge, color)?;
+        }
+        Ok(())
     }
-    batch.canvas().rect(
-        rect,
-        if active {
+
+    fn draw_field(
+        &mut self,
+        font: BitmapFont<'_>,
+        rect: Rect,
+        value: &str,
+        state: FieldState,
+    ) -> DrawResult {
+        if rect.size.width <= 0. || rect.size.height <= 0. {
+            return Ok(());
+        }
+        self.ui
+            .canvas()
+            .rect(rect, if state.enabled { FIELD_BG } else { BUTTON_OFF })?;
+        let edge = if state.error {
+            ERROR
+        } else if state.focused {
             SELECT
-        } else if enabled {
-            BUTTON_BG
         } else {
-            BUTTON_OFF
-        },
-    )?;
-    if enabled || active {
-        border(batch, rect, PANEL_EDGE)?;
+            PANEL_EDGE
+        };
+        self.border(rect, edge)?;
+        let width_of = |text: &str| font.measure(text, 1.).map_or(0., |measured| measured.width);
+        if state.focused && state.selection.1 > state.selection.0 {
+            let mut line_start = 0usize;
+            for (row, line) in value.split('\n').enumerate() {
+                let line_end = line_start + line.len();
+                let seg_lo = state.selection.0.max(line_start);
+                let seg_hi = state.selection.1.min(line_end);
+                if seg_hi > seg_lo {
+                    let before_w = width_of(&value[line_start..seg_lo]);
+                    let seg_w = width_of(&value[seg_lo..seg_hi]);
+                    self.ui.canvas().rect(
+                        Rect::new(
+                            rect.origin.x + 6. + before_w,
+                            rect.origin.y + 6. + row as f32 * 12.,
+                            seg_w.max(1.),
+                            10.,
+                        ),
+                        [13, 153, 255, 90],
+                    )?;
+                }
+                line_start = line_end + 1;
+            }
+        }
+        let (shown, color) = if value.is_empty() && !state.focused {
+            ("-", TEXT_DIM)
+        } else if state.enabled {
+            (value, TEXT)
+        } else {
+            (value, TEXT_DIM)
+        };
+        // Multiline values draw one fitted line per row inside the
+        // taller content field instead of overflowing it.
+        for (row, line) in shown.split('\n').enumerate() {
+            let y = rect.origin.y + 8. + row as f32 * 12.;
+            if y + 8. > rect.origin.y + rect.size.height {
+                break;
+            }
+            self.draw_fitted(
+                font,
+                line,
+                rect.origin.x + 6.,
+                y,
+                rect.size.width - 14.,
+                color,
+            )?;
+        }
+        if state.focused
+            && let Some(caret) = state.caret
+        {
+            let caret = caret.min(value.len());
+            let mut line_start = 0usize;
+            let mut cursor_x = rect.origin.x + 7.;
+            let mut cursor_y = rect.origin.y + 5.;
+            for (row, line) in value.split('\n').enumerate() {
+                let line_end = line_start + line.len();
+                if caret <= line_end {
+                    let before_w = width_of(&value[line_start..caret]);
+                    cursor_x = (rect.origin.x + 6. + before_w + 1.)
+                        .min(rect.origin.x + rect.size.width - 4.);
+                    cursor_y = rect.origin.y + 5. + row as f32 * 12.;
+                    break;
+                }
+                line_start = line_end + 1;
+            }
+            self.ui.canvas().rect(
+                Rect::new(cursor_x, cursor_y, 1.5, (rect.size.height - 10.).max(1.)),
+                TEXT,
+            )?;
+        }
+        Ok(())
     }
-    let width = font.measure(label, 1.)?.width;
-    let x = rect.origin.x + ((rect.size.width - width) * 0.5).max(0.);
-    font.draw(
-        batch,
-        label,
-        x,
-        rect.origin.y + rect.size.height * 0.5 - 4.,
-        1.,
-        if enabled || active { TEXT } else { TEXT_DIM },
-    )?;
-    Ok(())
+
+    fn draw_button(
+        &mut self,
+        font: BitmapFont<'_>,
+        rect: Rect,
+        label: &str,
+        enabled: bool,
+        active: bool,
+    ) -> DrawResult {
+        if rect.size.width <= 0. || rect.size.height <= 0. {
+            return Ok(());
+        }
+        self.ui.canvas().rect(
+            rect,
+            if active {
+                SELECT
+            } else if enabled {
+                BUTTON_BG
+            } else {
+                BUTTON_OFF
+            },
+        )?;
+        if enabled || active {
+            self.border(rect, PANEL_EDGE)?;
+        }
+        let width = font.measure(label, 1.)?.width;
+        let x = rect.origin.x + ((rect.size.width - width) * 0.5).max(0.);
+        font.draw(
+            &mut self.ui,
+            label,
+            x,
+            rect.origin.y + rect.size.height * 0.5 - 4.,
+            1.,
+            if enabled || active { TEXT } else { TEXT_DIM },
+        )?;
+        Ok(())
+    }
 }
 
 /// Current fill or stroke color of the single selection, shared
@@ -287,11 +285,11 @@ impl Painter {
                 self.text_buf.push_str(" *");
             }
         }
-        draw_field(
-            &mut self.ui,
+        let text = std::mem::take(&mut self.text_buf);
+        self.draw_field(
             font,
             layout_now.doc_name_rect(),
-            &self.text_buf,
+            &text,
             FieldState {
                 focused: doc_focused,
                 selection: if doc_focused {
@@ -304,6 +302,7 @@ impl Painter {
                 ..Default::default()
             },
         )?;
+        self.text_buf = text;
         for (button, label, enabled, active) in [
             (TopButton::Undo, "Undo", editor.can_undo(), false),
             (TopButton::Redo, "Redo", editor.can_redo(), false),
@@ -312,8 +311,7 @@ impl Painter {
             (TopButton::Open, "Open", true, false),
             (TopButton::Export, "Export", true, false),
         ] {
-            draw_button(
-                &mut self.ui,
+            self.draw_button(
                 font,
                 layout_now.top_button_rect(button),
                 label,
@@ -322,13 +320,11 @@ impl Painter {
             )?;
         }
         if !editor.status.is_empty() {
-            draw_fitted(
-                &mut self.ui,
+            self.draw_fitted(
                 font,
                 &editor.status,
                 layout_now.topbar.origin.x + PAD + 544.,
                 layout_now.topbar.origin.y + 16.,
-                1.,
                 220.,
                 TEXT_DIM,
             )?;
@@ -339,21 +335,16 @@ impl Painter {
             "{}%",
             (editor.camera.zoom * 100.).round() as i64
         );
+        let zoom_label = std::mem::take(&mut self.text_buf);
         for (button, label) in [
             (TopButton::ZoomOut, "-"),
-            (TopButton::ZoomPct, self.text_buf.as_str()),
+            (TopButton::ZoomPct, zoom_label.as_str()),
             (TopButton::ZoomIn, "+"),
             (TopButton::Fit, "Fit"),
         ] {
-            draw_button(
-                &mut self.ui,
-                font,
-                layout_now.top_button_rect(button),
-                label,
-                true,
-                false,
-            )?;
+            self.draw_button(font, layout_now.top_button_rect(button), label, true, false)?;
         }
+        self.text_buf = zoom_label;
         let route_x = layout_now.topbar.origin.x + layout_now.topbar.size.width - PAD - 262.;
         font.draw(
             &mut self.ui,
@@ -484,13 +475,11 @@ impl Painter {
             )?;
             let name_x = row_rect.origin.x + 46. + indent;
             let name_w = row_rect.origin.x + row_rect.size.width - PAD - name_x;
-            draw_fitted(
-                &mut self.ui,
+            self.draw_fitted(
                 font,
                 &node.name,
                 name_x,
                 row_rect.origin.y + 9.,
-                1.,
                 name_w,
                 if node.visible { TEXT } else { TEXT_DIM },
             )?;
@@ -525,26 +514,22 @@ impl Painter {
             return Ok(());
         };
         let focused = editor.focus == Focus::Field(field);
-        let enabled = editor.field_applicable(field);
-        let state = if focused {
-            FieldState {
-                focused: true,
-                selection: editor.field_edit.range(editor.edit_buffer.len()),
-                caret: Some(editor.field_edit.caret),
-                error: editor.field_error,
-                enabled,
-            }
-        } else {
-            FieldState {
-                enabled,
-                ..Default::default()
-            }
+        // Selection/caret only draw when focused.
+        let state = FieldState {
+            focused,
+            selection: editor.field_edit.range(editor.edit_buffer.len()),
+            caret: Some(editor.field_edit.caret),
+            error: focused && editor.field_error,
+            enabled: editor.field_applicable(field),
         };
         if focused {
-            return draw_field(&mut self.ui, font, rect, &editor.edit_buffer, state);
+            return self.draw_field(font, rect, &editor.edit_buffer, state);
         }
         editor.write_field_text(field, &mut self.text_buf);
-        draw_field(&mut self.ui, font, rect, &self.text_buf, state)
+        let text = std::mem::take(&mut self.text_buf);
+        let result = self.draw_field(font, rect, &text, state);
+        self.text_buf = text;
+        result
     }
 
     fn draw_slider(&mut self, editor: &Editor, layout_now: Layout, kind: SliderKind) -> DrawResult {
@@ -583,8 +568,7 @@ impl Painter {
                 continue;
             };
             self.ui.canvas().rect(rect, *color)?;
-            border(
-                &mut self.ui,
+            self.border(
                 rect,
                 if current == Some(*color) {
                     SELECT
@@ -615,7 +599,7 @@ impl Painter {
                 )?;
             }
         }
-        border(&mut self.ui, rect, PANEL_EDGE)
+        self.border(rect, PANEL_EDGE)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -642,14 +626,7 @@ impl Painter {
             self.draw_inspector_field(editor, layout_now, FieldId::StrokeWidth, font)?;
         }
         if let Some(rect) = layout_now.inspector_button_rect(none) {
-            draw_button(
-                &mut self.ui,
-                font,
-                rect,
-                "None",
-                editor.single().is_some(),
-                false,
-            )?;
+            self.draw_button(font, rect, "None", editor.single().is_some(), false)?;
         }
         self.draw_swatch_grid(editor, layout_now, fill)
     }
@@ -735,8 +712,7 @@ impl Painter {
             (InspectorButton::TextRight, "R", crate::model::Align::Right),
         ] {
             if let Some(rect) = layout_now.inspector_button_rect(button) {
-                draw_button(
-                    &mut self.ui,
+                self.draw_button(
                     font,
                     rect,
                     label,
@@ -770,7 +746,7 @@ impl Painter {
                         .single()
                         .is_some_and(|node| matches!(node.kind, Kind::Group)));
             if let Some(rect) = layout_now.inspector_button_rect(button) {
-                draw_button(&mut self.ui, font, rect, label, enabled, false)?;
+                self.draw_button(font, rect, label, enabled, false)?;
             }
         }
         if y + 734. > panel.origin.y + panel.size.height {
@@ -787,7 +763,7 @@ impl Painter {
             (crate::editor::AlignMode::Bottom, "B"),
         ] {
             if let Some(rect) = layout_now.inspector_button_rect(InspectorButton::Align(mode)) {
-                draw_button(&mut self.ui, font, rect, label, multi, false)?;
+                self.draw_button(font, rect, label, multi, false)?;
             }
         }
         for (button, label, enabled) in [
@@ -803,7 +779,7 @@ impl Painter {
             ),
         ] {
             if let Some(rect) = layout_now.inspector_button_rect(button) {
-                draw_button(&mut self.ui, font, rect, label, enabled, false)?;
+                self.draw_button(font, rect, label, enabled, false)?;
             }
         }
         Ok(())
@@ -848,14 +824,12 @@ impl Painter {
             return Ok(());
         }
         self.ui.canvas().rect(rect, [24, 24, 28, 245])?;
-        border(&mut self.ui, rect, PANEL_EDGE)?;
-        draw_fitted(
-            &mut self.ui,
+        self.border(rect, PANEL_EDGE)?;
+        self.draw_fitted(
             font,
             &text,
             rect.origin.x + 8.,
             rect.origin.y + 7.,
-            1.,
             rect.size.width - 14.,
             TEXT,
         )?;

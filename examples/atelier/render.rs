@@ -1,4 +1,5 @@
 use crate::editor::{Drag, Editor, Tool};
+use crate::layout::Layout;
 use crate::model::*;
 use risco::{
     Batch, BitmapFont, Camera, Color, Composition, DrawResult, Image, Layer, Point, Rect, Texture,
@@ -661,7 +662,7 @@ impl Painter {
     fn draw_grid(
         batch: &mut Batch,
         camera: Camera2,
-        layout_now: crate::layout::Layout,
+        layout_now: Layout,
         lo: Vec2,
         hi: Vec2,
     ) -> DrawResult {
@@ -689,11 +690,7 @@ impl Painter {
         })
     }
 
-    fn draw_rulers(
-        ui: &mut Batch,
-        camera: Camera2,
-        layout_now: crate::layout::Layout,
-    ) -> DrawResult {
+    fn draw_rulers(ui: &mut Batch, camera: Camera2, layout_now: Layout) -> DrawResult {
         let origin = layout_now.canvas_origin();
         let canvas = layout_now.canvas_size();
         let (w, h) = (canvas.x.max(0.), canvas.y.max(0.));
@@ -1149,11 +1146,7 @@ impl Painter {
         self.draw_preview_rect(a, b)
     }
 
-    pub fn draw_hint(
-        &mut self,
-        layout_now: crate::layout::Layout,
-        font: BitmapFont<'_>,
-    ) -> DrawResult {
+    pub fn draw_hint(&mut self, layout_now: Layout, font: BitmapFont<'_>) -> DrawResult {
         let origin = layout_now.canvas_origin();
         let canvas = layout_now.canvas_size();
         let y = (origin.y + canvas.y - 18.).max(origin.y + RULER_SIZE + 2.);
@@ -1170,7 +1163,7 @@ impl Painter {
 
     fn draw_toolbar(
         &mut self,
-        layout_now: crate::layout::Layout,
+        layout_now: Layout,
         active: Tool,
         font: BitmapFont<'_>,
     ) -> DrawResult {
@@ -1321,11 +1314,7 @@ impl Painter {
         Ok(())
     }
 
-    fn draw_snap_guides(
-        &mut self,
-        editor: &Editor,
-        layout_now: crate::layout::Layout,
-    ) -> DrawResult {
+    fn draw_snap_guides(&mut self, editor: &Editor, layout_now: Layout) -> DrawResult {
         let origin = layout_now.canvas_origin();
         let canvas = layout_now.canvas_size();
         for (vertical, coord) in &editor.snap_guides {
@@ -1363,7 +1352,7 @@ impl Painter {
         let camera = editor.camera;
         if let Some(pen) = &editor.pen {
             let mut previous: Option<Vec2> = None;
-            for anchor in &pen.anchors {
+            for anchor in pen {
                 let at = camera.to_screen(anchor.pos, origin);
                 if let Some(prev) = previous {
                     stroke_segment(&mut self.ui, prev, at, 2., SELECT)?;
@@ -1866,10 +1855,6 @@ mod tests {
             Some(WHITE),
         );
         let (mut editor, mut painter) = harness(doc);
-        editor.camera = Camera2 {
-            origin: Vec2::new(0., 0.),
-            zoom: 1.,
-        };
         render_frame(&mut painter, &mut editor, [800., 600.]);
         assert_eq!(painter.stats.visible, 0);
         assert_eq!(painter.stats.culled, 1);

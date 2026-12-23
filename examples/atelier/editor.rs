@@ -1,6 +1,7 @@
-use crate::layout::{self, InspectorButton, SliderKind, TopButton};
+use crate::layout::{self, InspectorButton, Layout, SliderKind, TopButton};
 use crate::model::*;
-use risco::{BitmapFont, Color, InputEvent, Key, PointerAxis, PointerButton};
+use risco::{BitmapFont, Color, InputEvent, Key, PointerAxis, PointerButton, Rect};
+use std::time::{Duration, Instant};
 
 pub const SWATCHES: [Color; 12] = [
     [255, 255, 255, 255],
@@ -111,19 +112,19 @@ pub enum TooltipTarget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TooltipState {
     Hidden {
-        warm_until: Option<std::time::Instant>,
+        warm_until: Option<Instant>,
     },
     Pending {
         target: TooltipTarget,
-        since: std::time::Instant,
+        since: Instant,
         warm: bool,
     },
     Shown(TooltipTarget),
 }
 
-const TOOLTIP_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
-const TOOLTIP_WARM_DELAY: std::time::Duration = std::time::Duration::from_millis(80);
-const TOOLTIP_WARM_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
+const TOOLTIP_WARM_DELAY: Duration = Duration::from_millis(80);
+const TOOLTIP_WARM_GRACE: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tool {
@@ -296,11 +297,6 @@ impl Drag {
     pub fn is_active(&self) -> bool {
         !matches!(self, Self::None)
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct PenState {
-    pub anchors: Vec<Anchor>,
 }
 
 /// Caret and selection anchor shared by inspector fields and
@@ -512,7 +508,7 @@ pub struct Editor {
     pub pointer: Vec2,
     pub fitted: bool,
     pub quit: bool,
-    pub pen: Option<PenState>,
+    pub pen: Option<Vec<Anchor>>,
     pub text_edit: Option<TextEdit>,
     pub snap_enabled: bool,
     pub snap_guides: Vec<(bool, f32)>,
@@ -555,7 +551,7 @@ pub struct Editor {
     drag_snapshot: Option<Document>,
     clipboard: Vec<Vec<Node>>,
     paste_count: u32,
-    last_press: Option<(Vec2, std::time::Instant)>,
+    last_press: Option<(Vec2, Instant)>,
     tooltip: TooltipState,
     version_counter: u64,
 }
@@ -919,7 +915,7 @@ impl Editor {
         let Some(pen) = &self.pen else {
             return (0, [0, 0]);
         };
-        let bits = pen.anchors.last().map_or([0, 0], |anchor| {
+        let bits = pen.last().map_or([0, 0], |anchor| {
             [
                 anchor.pos.x.to_bits(),
                 anchor
@@ -928,7 +924,7 @@ impl Editor {
                     .to_bits(),
             ]
         });
-        (pen.anchors.len(), bits)
+        (pen.len(), bits)
     }
 
     /// Fill `out` with the current visual key, reusing its
@@ -1020,11 +1016,8 @@ impl Editor {
     /// The chrome control under the pointer and its rect, in
     /// press-handler priority: topbar, toolbar, layers, then
     /// inspector controls before the fields they overlap.
-    fn tooltip_target_at(
-        &self,
-        layout_now: layout::Layout,
-    ) -> Option<(TooltipTarget, risco::Rect)> {
-        let at = |rect: risco::Rect| {
+    fn tooltip_target_at(&self, layout_now: Layout) -> Option<(TooltipTarget, Rect)> {
+        let at = |rect: Rect| {
             (rect.size.width > 0. && layout::rect_contains(rect, self.pointer)).then_some(rect)
         };
         for button in TopButton::ORDER {
@@ -1063,7 +1056,7 @@ impl Editor {
                 if let Some(rect) = layout_now.inspector_slider_rect(kind).and_then(at) {
                     // The knob sticks out of the track; grow the
                     // hover rect to the drawn knob height.
-                    let rect = risco::Rect::new(
+                    let rect = Rect::new(
                         rect.origin.x,
                         rect.origin.y - 4.,
                         rect.size.width,
@@ -1195,7 +1188,7 @@ impl Editor {
         Cow::Borrowed(fixed)
     }
 
-    fn hide_tooltip(&mut self, now: std::time::Instant) {
+    fn hide_tooltip(&mut self, now: Instant) {
         let warm_until = match self.tooltip {
             TooltipState::Shown(_) => Some(now + TOOLTIP_WARM_GRACE),
             TooltipState::Hidden { warm_until } => warm_until,
@@ -1209,7 +1202,7 @@ impl Editor {
     /// small jitter does not restart the delay; entering a new
     /// control while one is shown (or just hid) waits only the
     /// warm delay. Any active gesture or field edit hides it.
-    fn update_tooltip(&mut self, layout_now: layout::Layout, now: std::time::Instant) {
+    fn update_tooltip(&mut self, layout_now: Layout, now: Instant) {
         let busy = self.drag.is_active()
             || self.slider.is_some()
             || self.field_drag
@@ -1251,7 +1244,7 @@ impl Editor {
     /// When the pending tooltip becomes due, for the main
     /// loop's timed wait. `None` means the window can block
     /// indefinitely: no hover, no wakeups.
-    pub fn tooltip_deadline(&self) -> Option<std::time::Instant> {
+    pub fn tooltip_deadline(&self) -> Option<Instant> {
         match self.tooltip {
             TooltipState::Pending { since, warm, .. } => Some(
                 since
@@ -1267,7 +1260,7 @@ impl Editor {
 
     /// Promote a due pending tooltip. Called by the main loop
     /// after every wake, including the timed one.
-    pub fn tooltip_tick(&mut self, now: std::time::Instant) {
+    pub fn tooltip_tick(&mut self, now: Instant) {
         if let TooltipState::Pending { target, .. } = self.tooltip
             && self.tooltip_deadline().is_some_and(|due| now >= due)
         {
@@ -1278,10 +1271,7 @@ impl Editor {
     /// The shown tooltip's text and anchor rect, recomputed
     /// against the current layout so a resize cannot leave it
     /// floating over a control that moved or hid.
-    pub fn shown_tooltip(
-        &self,
-        size: [f32; 2],
-    ) -> Option<(std::borrow::Cow<'static, str>, risco::Rect)> {
+    pub fn shown_tooltip(&self, size: [f32; 2]) -> Option<(std::borrow::Cow<'static, str>, Rect)> {
         let TooltipState::Shown(target) = self.tooltip else {
             return None;
         };
@@ -2454,10 +2444,10 @@ impl Editor {
     fn pen_press(&mut self, world: Vec2) {
         if self.pen.is_some() {
             let pen = self.pen.as_ref().expect("checked above");
-            let first = pen.anchors.first().map(|anchor| anchor.pos);
-            let last = pen.anchors.last().map(|anchor| anchor.pos);
+            let first = pen.first().map(|anchor| anchor.pos);
+            let last = pen.last().map(|anchor| anchor.pos);
             let near = |point: Vec2| (self.pointer - self.to_screen(point)).len() <= 10.;
-            if first.is_some_and(near) && pen.anchors.len() >= 3 {
+            if first.is_some_and(near) && pen.len() >= 3 {
                 self.finish_pen(true);
                 return;
             }
@@ -2466,7 +2456,7 @@ impl Editor {
                 return;
             }
             if let Some(pen) = &mut self.pen {
-                pen.anchors.push(Anchor::plain(world));
+                pen.push(Anchor::plain(world));
             }
             self.drag = Drag::PenNew;
             return;
@@ -2495,27 +2485,25 @@ impl Editor {
             };
             return;
         }
-        self.pen = Some(PenState {
-            anchors: vec![Anchor::plain(world)],
-        });
+        self.pen = Some(vec![Anchor::plain(world)]);
         self.drag = Drag::PenNew;
     }
 
     fn finish_pen(&mut self, closed: bool) {
-        let Some(pen) = self.pen.take() else {
+        let Some(mut local) = self.pen.take() else {
             return;
         };
         self.drag = Drag::None;
         let need = if closed { 3 } else { 2 };
-        if pen.anchors.len() < need {
+        if local.len() < need {
             return;
         }
-        let Some((lo, hi)) = anchors_bounds(&pen.anchors) else {
+        let Some((lo, hi)) = anchors_bounds(&local) else {
             return;
         };
         let Some(id) = self.doc.mint() else { return };
         self.push_undo_before();
-        let mut local = pen.anchors.clone();
+        let parent = self.frame_at(local[0].pos);
         map_anchors(&mut local, |point| point - lo);
         let mut node = Node::new(
             id,
@@ -2533,7 +2521,6 @@ impl Editor {
             color: INK,
             width: 2.,
         });
-        let parent = self.frame_at(pen.anchors[0].pos);
         let _ = self.doc.add(parent, node);
         self.select_only(id);
     }
@@ -2824,16 +2811,12 @@ impl Editor {
         // A locked node stays inspectable but its fields do not
         // edit: selection through Layers must not become a way
         // around the lock.
-        let editable = self
-            .single()
-            .is_some_and(|node| !self.effective_locked(node.id));
+        let node = self.single();
+        let editable = node.is_some_and(|node| !self.effective_locked(node.id));
         match field {
             FieldId::DocName => true,
             FieldId::FontSize | FieldId::TextContent => {
-                editable
-                    && self
-                        .single()
-                        .is_some_and(|node| matches!(node.kind, Kind::Text { .. }))
+                editable && node.is_some_and(|node| matches!(node.kind, Kind::Text { .. }))
             }
             _ => editable,
         }
@@ -2955,7 +2938,7 @@ impl Editor {
         self.field_error = false;
     }
 
-    fn field_rect(&self, field: FieldId, layout_now: layout::Layout) -> Option<risco::Rect> {
+    fn field_rect(&self, field: FieldId, layout_now: Layout) -> Option<Rect> {
         if field == FieldId::DocName {
             let rect = layout_now.doc_name_rect();
             (rect.size.width > 0.).then_some(rect)
@@ -2966,7 +2949,7 @@ impl Editor {
 
     /// Byte caret nearest the pointer inside the focused field,
     /// mirroring the fitted glyph advance the field renderer uses.
-    fn field_caret_at(&self, field: FieldId, layout_now: layout::Layout) -> usize {
+    fn field_caret_at(&self, field: FieldId, layout_now: Layout) -> usize {
         let Some(rect) = self.field_rect(field, layout_now) else {
             return self.edit_buffer.len();
         };
@@ -3018,16 +3001,16 @@ impl Editor {
     /// Whether this press is the second of a double press at the
     /// pointer, consuming the pair so a third press starts fresh.
     fn take_double_press(&mut self) -> bool {
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         let is_double = self.last_press.is_some_and(|(previous, when)| {
             (previous - self.pointer).len() <= 6.
-                && now.duration_since(when) <= std::time::Duration::from_millis(400)
+                && now.duration_since(when) <= Duration::from_millis(400)
         });
         self.last_press = (!is_double).then_some((self.pointer, now));
         is_double
     }
 
-    fn field_press(&mut self, field: FieldId, layout_now: layout::Layout) {
+    fn field_press(&mut self, field: FieldId, layout_now: Layout) {
         let at = self.field_caret_at(field, layout_now);
         let is_double = self.take_double_press();
         let (lo, hi) = if is_double {
@@ -3301,7 +3284,7 @@ impl Editor {
         }
     }
 
-    pub fn ensure_layer_visible(&mut self, layout_now: layout::Layout) {
+    pub fn ensure_layer_visible(&mut self, layout_now: Layout) {
         // Clamp against the current viewport first: enlarging the
         // window until every row fits must not leave a stale
         // scroll offset hiding the leading rows.
@@ -3330,7 +3313,7 @@ impl Editor {
         self.layer_scroll = self.layer_scroll.min(total.saturating_sub(visible));
     }
 
-    fn apply_slider(&mut self, kind: SliderKind, id: NodeId, layout_now: layout::Layout) {
+    fn apply_slider(&mut self, kind: SliderKind, id: NodeId, layout_now: Layout) {
         if self.effective_locked(id) {
             return;
         }
@@ -3388,7 +3371,7 @@ impl Editor {
         }
     }
 
-    fn handle_topbar_press(&mut self, layout_now: layout::Layout, size: [f32; 2]) -> bool {
+    fn handle_topbar_press(&mut self, layout_now: Layout, size: [f32; 2]) -> bool {
         if layout_now.topbar.size.height <= 0. {
             return false;
         }
@@ -3406,7 +3389,7 @@ impl Editor {
         layout::rect_contains(layout_now.topbar, self.pointer)
     }
 
-    fn handle_layers_press(&mut self, layout_now: layout::Layout) -> bool {
+    fn handle_layers_press(&mut self, layout_now: Layout) -> bool {
         let Some(rows) = layout_now.layers_rows_rect() else {
             return false;
         };
@@ -3502,16 +3485,15 @@ impl Editor {
         }
     }
 
-    fn handle_inspector_press(&mut self, layout_now: layout::Layout) -> bool {
+    fn handle_inspector_press(&mut self, layout_now: Layout) -> bool {
         let Some(panel) = layout_now.inspector else {
             return false;
         };
         // Sections below the panel bottom are not drawn; their hit
         // rects must not act either.
         let pointer = self.pointer;
-        let hit = move |rect: Option<risco::Rect>| {
-            rect.is_some_and(|rect| layout::rect_contains(rect, pointer))
-        };
+        let hit =
+            move |rect: Option<Rect>| rect.is_some_and(|rect| layout::rect_contains(rect, pointer));
         if pointer.y > panel.origin.y + panel.size.height {
             return false;
         }
@@ -3581,7 +3563,7 @@ impl Editor {
         match event {
             InputEvent::PointerEnter { position } | InputEvent::PointerMotion { position } => {
                 self.pointer = Vec2::new(position[0], position[1]);
-                self.update_tooltip(layout_now, std::time::Instant::now());
+                self.update_tooltip(layout_now, Instant::now());
                 let world = self.pointer_world();
                 let shift = self.shift_held();
                 if let Some((kind, id, _)) = self.slider {
@@ -3698,7 +3680,7 @@ impl Editor {
                     }
                     Drag::PenNew => {
                         if let Some(pen) = &mut self.pen
-                            && let Some(anchor) = pen.anchors.last_mut()
+                            && let Some(anchor) = pen.last_mut()
                         {
                             anchor.out_handle = Some(world);
                             anchor.in_handle = Some(anchor.pos * 2. - world);
@@ -3770,14 +3752,14 @@ impl Editor {
                 self.drag = drag;
             }
             InputEvent::PointerLeave => {
-                self.hide_tooltip(std::time::Instant::now());
+                self.hide_tooltip(Instant::now());
                 self.cancel_drag(false);
             }
             InputEvent::PointerButton {
                 button,
                 pressed: true,
             } => {
-                self.hide_tooltip(std::time::Instant::now());
+                self.hide_tooltip(Instant::now());
                 if button == PointerButton::LEFT {
                     if let Focus::Field(active) = self.focus {
                         let inside = self
@@ -3980,7 +3962,7 @@ impl Editor {
             }
             InputEvent::PointerButton { .. } => {}
             InputEvent::PointerAxis { axis, value } => {
-                self.hide_tooltip(std::time::Instant::now());
+                self.hide_tooltip(Instant::now());
                 if !value.is_finite() || value == 0. {
                     return;
                 }
@@ -4014,7 +3996,7 @@ impl Editor {
                 }
             }
             InputEvent::KeyboardLeave | InputEvent::Reset => {
-                self.hide_tooltip(std::time::Instant::now());
+                self.hide_tooltip(Instant::now());
                 self.cancel_drag(true);
                 self.slider = None;
                 if matches!(self.focus, Focus::Field(_)) {
@@ -4033,7 +4015,7 @@ impl Editor {
                     self.enter_scalar_pending = false;
                 }
                 if pressed {
-                    self.hide_tooltip(std::time::Instant::now());
+                    self.hide_tooltip(Instant::now());
                     if matches!(self.focus, Focus::Field(_)) {
                         self.field_key(key);
                     } else if self.text_edit.is_some() {
@@ -4437,14 +4419,11 @@ mod tests {
     include!("../shared/events.rs");
 
     fn press(editor: &mut Editor, which: Key) {
-        editor.input(key(which, true), SIZE);
-        editor.input(key(which, false), SIZE);
+        tap_key(editor, SIZE, which);
     }
 
     fn ctrl_press(editor: &mut Editor, which: Key) {
-        editor.input(key(Key::LEFT_CONTROL, true), SIZE);
-        press(editor, which);
-        editor.input(key(Key::LEFT_CONTROL, false), SIZE);
+        ctrl_tap(editor, SIZE, which);
     }
 
     fn at(editor: &mut Editor, position: [f32; 2]) {
@@ -4495,35 +4474,20 @@ mod tests {
         Editor::new(demo_document())
     }
 
-    fn demo_fit() -> Editor {
+    fn demo_fit(size: [f32; 2]) -> Editor {
         let mut editor = demo();
-        editor.fit_all(SIZE);
-        editor
-    }
-
-    fn demo_fit2() -> Editor {
-        let mut editor = demo();
-        editor.fit_all(SIZE2);
+        editor.fit_all(size);
         editor
     }
 
     fn hero_fit2() -> (Editor, NodeId) {
-        let mut editor = demo_fit2();
+        let mut editor = demo_fit(SIZE2);
         let hero_id = select_named(&mut editor, "Hero");
         (editor, hero_id)
     }
 
     fn empty_editor() -> Editor {
         Editor::new(Document::empty("t"))
-    }
-
-    fn empty_cam() -> Editor {
-        let mut editor = empty_editor();
-        editor.camera = Camera2 {
-            origin: Vec2::new(0., 0.),
-            zoom: 1.,
-        };
-        editor
     }
 
     fn blob(editor: &Editor) -> Node {
@@ -4565,7 +4529,7 @@ mod tests {
     }
 
     fn box_editor() -> (Editor, NodeId) {
-        let mut editor = empty_cam();
+        let mut editor = empty_editor();
         let id = add(
             &mut editor.doc,
             None,
@@ -4582,7 +4546,7 @@ mod tests {
 
     #[test]
     fn click_selects_topmost_and_empty_click_clears_via_marquee() {
-        let mut editor = demo_fit();
+        let mut editor = demo_fit(SIZE);
         let point = screen(&editor, Vec2::new(200., 250.));
         click(&mut editor, point);
         let hero_id = named(&editor, "Hero").id;
@@ -4612,7 +4576,7 @@ mod tests {
 
     #[test]
     fn resize_corner_clamps_to_minimum_and_keeps_anchor() {
-        let mut editor = demo_fit();
+        let mut editor = demo_fit(SIZE);
         select_named(&mut editor, "Hero");
         let node = named(&editor, "Hero").clone();
         let se = editor.to_screen(node.xform.corners()[2]);
@@ -4628,7 +4592,7 @@ mod tests {
 
     #[test]
     fn rotate_with_shift_snaps_to_fifteen_degrees() {
-        let mut editor = demo_fit();
+        let mut editor = demo_fit(SIZE);
         select_named(&mut editor, "Hero");
         let handle = editor.rotate_handle_screen(named(&editor, "Hero"));
         down(&mut editor, [handle.x, handle.y]);
@@ -4647,7 +4611,7 @@ mod tests {
 
     #[test]
     fn create_drag_and_plain_click_insert_shapes() {
-        let mut editor = empty_cam();
+        let mut editor = empty_editor();
         press(&mut editor, Key::R);
         assert_eq!(editor.tool, Tool::Rect);
         drag(&mut editor, [100., 80.], [260., 190.]);
@@ -4688,7 +4652,7 @@ mod tests {
 
     #[test]
     fn delete_removes_the_whole_subtree_and_pure_motion_stays_clean() {
-        let mut editor = demo_fit();
+        let mut editor = demo_fit(SIZE);
         editor.mark_presented(SIZE);
         assert!(!editor.visual_dirty(SIZE));
         at(&mut editor, [123., 456.]);
@@ -4705,7 +4669,7 @@ mod tests {
 
     #[test]
     fn escape_cancels_a_move_drag_back_to_its_start() {
-        let mut editor = demo_fit();
+        let mut editor = demo_fit(SIZE);
         select_named(&mut editor, "Hero");
         let origin = named(&editor, "Hero").xform.origin;
         let start = screen(&editor, origin + Vec2::new(20., 20.));
@@ -4722,7 +4686,7 @@ mod tests {
 
     #[test]
     fn middle_button_pan_ends_on_middle_release() {
-        let mut editor = demo_fit();
+        let mut editor = demo_fit(SIZE);
         at(&mut editor, [450., 325.]);
         let canvas_origin = editor.canvas_origin();
         let grabbed = editor.camera.to_world(Vec2::new(450., 325.), canvas_origin);
@@ -4759,7 +4723,7 @@ mod tests {
 
     #[test]
     fn resizing_a_path_scales_its_anchors() {
-        let mut editor = demo_fit();
+        let mut editor = demo_fit(SIZE);
         let blob = blob(&editor);
         let anchors = anchors_of(&blob);
         let first_before = anchors[0].pos;
@@ -4802,7 +4766,7 @@ mod tests {
 
     #[test]
     fn pen_places_anchors_with_mirrored_handles_and_closes() {
-        let mut editor = empty_cam();
+        let mut editor = empty_editor();
         editor.sync_layout([200., 200.]);
         press(&mut editor, Key::P);
         assert_eq!(editor.tool, Tool::Pen);
@@ -4836,7 +4800,7 @@ mod tests {
 
     #[test]
     fn pen_anchor_drag_moves_only_that_anchor() {
-        let mut editor = demo_fit();
+        let mut editor = demo_fit(SIZE);
         press(&mut editor, Key::P);
         let blob = blob(&editor);
         let anchors = anchors_of(&blob);
@@ -5241,7 +5205,7 @@ mod tests {
 
     #[test]
     fn duplicate_copy_paste_and_undo_redo() {
-        let mut editor = demo_fit();
+        let mut editor = demo_fit(SIZE);
         let hero_id = select_named(&mut editor, "Hero");
         editor.duplicate_selection();
         assert_eq!(editor.selection.len(), 1);
@@ -5302,7 +5266,7 @@ mod tests {
 
     const SIZE2: [f32; 2] = [1440., 900.];
 
-    fn tap_rect(editor: &mut Editor, size: [f32; 2], rect: risco::Rect) {
+    fn tap_rect(editor: &mut Editor, size: [f32; 2], rect: Rect) {
         let center = layout::rect_center(rect);
         let center = [center.x, center.y];
         editor.input(enter(center), size);
@@ -5402,7 +5366,7 @@ mod tests {
 
     #[test]
     fn field_word_jump_and_ctrl_z_edit_the_buffer() {
-        let mut editor = demo_fit2();
+        let mut editor = demo_fit(SIZE2);
         editor.doc.name = "hello world demo".to_string();
         let layout_now = crate::layout::compute(SIZE2);
         tap_rect(&mut editor, SIZE2, layout_now.doc_name_rect());
@@ -5489,11 +5453,9 @@ mod tests {
         assert_eq!(editor.hover_cursor(SIZE2), risco::CursorShape::Move);
     }
 
-    fn center(rect: risco::Rect) -> [f32; 2] {
-        [
-            rect.origin.x + rect.size.width * 0.5,
-            rect.origin.y + rect.size.height * 0.5,
-        ]
+    fn center(rect: Rect) -> [f32; 2] {
+        let center = layout::rect_center(rect);
+        [center.x, center.y]
     }
 
     #[test]
@@ -5501,11 +5463,11 @@ mod tests {
         let (mut editor, _) = hero_fit2();
         let layout_now = crate::layout::compute(SIZE2);
         let rect = layout_now.tool_button_rect(Tool::Pen).unwrap();
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         editor.pointer = Vec2::new(center(rect)[0], center(rect)[1]);
         editor.update_tooltip(layout_now, start);
         assert!(editor.shown_tooltip(SIZE2).is_none(), "pending, not shown");
-        editor.tooltip_tick(start + std::time::Duration::from_millis(499));
+        editor.tooltip_tick(start + Duration::from_millis(499));
         assert!(editor.shown_tooltip(SIZE2).is_none(), "delay not met");
         editor.tooltip_tick(start + TOOLTIP_DELAY);
         let (text, anchor) = editor.shown_tooltip(SIZE2).expect("shown after delay");
@@ -5532,13 +5494,13 @@ mod tests {
         assert!(editor.shown_tooltip(SIZE2).is_none(), "click hides");
         editor.input(button(PointerButton::LEFT, false), SIZE2);
         editor.pointer = Vec2::new(center(rect)[0], center(rect)[1]);
-        editor.update_tooltip(layout_now, std::time::Instant::now());
-        editor.tooltip_tick(std::time::Instant::now() + TOOLTIP_DELAY);
+        editor.update_tooltip(layout_now, Instant::now());
+        editor.tooltip_tick(Instant::now() + TOOLTIP_DELAY);
         assert!(editor.shown_tooltip(SIZE2).is_some());
         editor.input(axis(PointerAxis::VERTICAL, 30.), SIZE2);
         assert!(editor.shown_tooltip(SIZE2).is_none(), "scroll hides");
-        editor.update_tooltip(layout_now, std::time::Instant::now());
-        editor.tooltip_tick(std::time::Instant::now() + TOOLTIP_DELAY);
+        editor.update_tooltip(layout_now, Instant::now());
+        editor.tooltip_tick(Instant::now() + TOOLTIP_DELAY);
         assert!(editor.shown_tooltip(SIZE2).is_some());
         editor.input(InputEvent::PointerLeave, SIZE2);
         assert!(editor.shown_tooltip(SIZE2).is_none(), "leave hides");
@@ -5551,7 +5513,7 @@ mod tests {
         let layout_now = crate::layout::compute(SIZE2);
         let field = layout_now.inspector_field_rect(FieldId::X).unwrap();
         editor.input(enter(center(field)), SIZE2);
-        editor.tooltip_tick(std::time::Instant::now() + TOOLTIP_DELAY);
+        editor.tooltip_tick(Instant::now() + TOOLTIP_DELAY);
         assert_eq!(editor.shown_tooltip(SIZE2).unwrap().0, "X position");
         // Clicking into the field starts editing: tooltip gone
         // and hover inside the field does not bring it back.
@@ -5559,7 +5521,7 @@ mod tests {
         editor.input(button(PointerButton::LEFT, false), SIZE2);
         assert_eq!(editor.focus, Focus::Field(FieldId::X));
         editor.input(motion(center(field)), SIZE2);
-        editor.tooltip_tick(std::time::Instant::now() + TOOLTIP_DELAY);
+        editor.tooltip_tick(Instant::now() + TOOLTIP_DELAY);
         assert!(editor.shown_tooltip(SIZE2).is_none());
         assert!(editor.tooltip_deadline().is_none());
     }
@@ -5568,7 +5530,7 @@ mod tests {
     fn every_chrome_control_has_a_tooltip() {
         let (mut editor, _) = hero_fit2();
         let layout_now = crate::layout::compute(SIZE2);
-        let check = |editor: &mut Editor, rect: risco::Rect, what: &str| {
+        let check = |editor: &mut Editor, rect: Rect, what: &str| {
             editor.pointer = Vec2::new(center(rect)[0], center(rect)[1]);
             let (target, _) = editor
                 .tooltip_target_at(layout_now)
@@ -5679,7 +5641,7 @@ mod tests {
 
     #[test]
     fn layers_panel_selects_toggles_eye_and_scrolls() {
-        let mut editor = demo_fit2();
+        let mut editor = demo_fit(SIZE2);
         let layout_now = crate::layout::compute(SIZE2);
         let total = editor.doc.nodes.len();
         let hero_id = named(&editor, "Hero").id;
@@ -5736,7 +5698,7 @@ mod tests {
 
     #[test]
     fn align_button_aligns_the_selection() {
-        let mut editor = demo_fit2();
+        let mut editor = demo_fit(SIZE2);
         let hero_id = named(&editor, "Hero").id;
         let sun_id = named(&editor, "Sun").id;
         editor.selection = vec![hero_id, sun_id];
@@ -5753,7 +5715,7 @@ mod tests {
 
     #[test]
     fn undo_restores_a_fresh_version_so_the_frame_stays_dirty() {
-        let mut editor = demo_fit();
+        let mut editor = demo_fit(SIZE);
         select_named(&mut editor, "Hero");
         press(&mut editor, Key::RIGHT);
         editor.mark_presented(SIZE);
@@ -5765,7 +5727,7 @@ mod tests {
 
     #[test]
     fn pen_anchor_drag_refits_bounds_and_stays_hit_testable() {
-        let mut editor = demo_fit();
+        let mut editor = demo_fit(SIZE);
         press(&mut editor, Key::P);
         let blob = blob(&editor);
         let anchors = anchors_of(&blob);
@@ -5918,7 +5880,7 @@ mod tests {
 
     #[test]
     fn escape_restores_path_anchors_after_resize() {
-        let mut editor = demo_fit();
+        let mut editor = demo_fit(SIZE);
         let blob = blob(&editor);
         editor.selection = vec![blob.id];
         let corner = editor.to_screen(blob.xform.corners()[2]);
@@ -5950,7 +5912,7 @@ mod tests {
 
     #[test]
     fn pen_anchor_drag_beyond_bounds_tracks_the_pointer_and_cancels_clean() {
-        let mut editor = demo_fit();
+        let mut editor = demo_fit(SIZE);
         press(&mut editor, Key::P);
         let blob = blob(&editor);
         let anchors = anchors_of(&blob);
@@ -6105,7 +6067,7 @@ mod tests {
 
     #[test]
     fn text_session_that_only_moves_the_box_records_history() {
-        let mut editor = demo_fit();
+        let mut editor = demo_fit(SIZE);
         let title_id = named(&editor, "Title").id;
         let before = editor.doc.get(title_id).unwrap().xform;
         editor.start_text_edit(title_id, 0);
@@ -6381,7 +6343,7 @@ mod tests {
 
     #[test]
     fn undo_during_a_drag_reverts_the_gesture_not_the_previous_edit() {
-        let mut editor = demo_fit();
+        let mut editor = demo_fit(SIZE);
         editor.snap_enabled = false;
         select_named(&mut editor, "Hero");
         editor.duplicate_selection();
@@ -6420,7 +6382,7 @@ mod tests {
 
     #[test]
     fn tab_scalar_does_not_replace_the_next_field() {
-        let mut editor = demo_fit();
+        let mut editor = demo_fit(SIZE);
         select_named(&mut editor, "Hero");
         editor.start_field(FieldId::X);
         editor.input(key(Key::TAB, true), SIZE);
