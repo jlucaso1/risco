@@ -1277,7 +1277,7 @@ mod tests {
                 Self([0; 4])
             }
             fn to_premultiplied(self) -> [f32; 4] {
-                [0.; 4]
+                [f32::from(self.0[0]) / 255., 0., 0., 0.]
             }
         }
         assert!(matches!(
