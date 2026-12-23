@@ -7680,9 +7680,18 @@ mod tests {
         // through one state. Each extent's retained stream must
         // survive the switch, or every pass rebuilds and
         // reallocates the plans after warmup.
+        // General triangles only: a rect pair keeps the batch
+        // dynamic by design and never reaches the stream cache.
         let mut batch = Batch::default();
-        batch.rect(0., 0., 32., 32., [200, 30, 60, 255]).unwrap();
-        batch.rect(4., 4., 16., 16., [10, 220, 90, 128]).unwrap();
+        for tri in [
+            [[2., 2.], [60., 8.], [10., 58.]],
+            [[50., 50.], [4., 44.], [30., 4.]],
+            [[16., 16.], [48., 20.], [24., 48.]],
+        ] {
+            batch
+                .triangle(tri.map(|[x, y]| Vertex::new([x, y, 0.], [200, 30, 60, 200])))
+                .unwrap();
+        }
         batch.retain();
         let mut state = SoftState::new();
         let draw = |state: &mut SoftState, width: u32, height: u32| {
@@ -7695,14 +7704,14 @@ mod tests {
             drop(surface);
             buffer
         };
-        let full = draw(&mut state, 32, 32);
-        let edge = draw(&mut state, 8, 32);
+        let full = draw(&mut state, 64, 64);
+        let edge = draw(&mut state, 16, 64);
         let snapshots = cache_snapshot_ptrs(&state.cache);
         assert_eq!(snapshots.len(), 2, "one retained stream per extent");
         // Alternating again replays both streams: same entries,
         // same snapshot storage, same pixels.
-        assert_eq!(draw(&mut state, 32, 32), full);
-        assert_eq!(draw(&mut state, 8, 32), edge);
+        assert_eq!(draw(&mut state, 64, 64), full);
+        assert_eq!(draw(&mut state, 16, 64), edge);
         let after = cache_snapshot_ptrs(&state.cache);
         assert_eq!(after.len(), 2);
         for ptr in after {
