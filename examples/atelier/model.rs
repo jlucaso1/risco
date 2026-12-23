@@ -689,13 +689,28 @@ impl Document {
     /// group moves every descendant, so per-member refits would
     /// be quadratic in the group size.
     pub fn refit_group_ancestors_of(&mut self, indices: &[usize]) {
+        // One document pass with an ancestor stack: resolving each
+        // moved node's parent by id search rescans the prefix per
+        // descendant, quadratic on large documents.
+        let mut wanted: Vec<usize> = indices.to_vec();
+        wanted.sort_unstable();
+        wanted.dedup();
         let mut ancestors: Vec<usize> = Vec::new();
-        for &index in indices {
-            for at in self.ancestors(index) {
-                if !ancestors.contains(&at) {
-                    ancestors.push(at);
+        let mut stack: Vec<(NodeId, usize)> = Vec::new();
+        let mut next = 0;
+        for (index, node) in self.nodes.iter().enumerate() {
+            while stack.last().is_some_and(|(id, _)| Some(*id) != node.parent) {
+                stack.pop();
+            }
+            if wanted.get(next) == Some(&index) {
+                next += 1;
+                for &(_, at) in &stack {
+                    if !ancestors.contains(&at) {
+                        ancestors.push(at);
+                    }
                 }
             }
+            stack.push((node.id, index));
         }
         ancestors.sort_unstable_by(|a, b| b.cmp(a));
         for at in ancestors {

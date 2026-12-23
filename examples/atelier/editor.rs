@@ -2547,6 +2547,18 @@ impl Editor {
         self.select_only(id);
     }
 
+    /// Double-click entry: edit the word under the pointer.
+    fn start_text_edit_at(&mut self, id: NodeId, world: Vec2) {
+        let cursor = self.text_cursor_at(id, world);
+        let word = self.word_at(id, cursor);
+        self.select_only(id);
+        self.start_text_edit(id, cursor);
+        if let (Some(edit), Some((lo, hi))) = (&mut self.text_edit, word) {
+            edit.edit.select_range(lo, hi);
+        }
+        self.text_drag = true;
+    }
+
     fn commit_text_edit(&mut self) {
         let Some(edit) = self.text_edit.take() else {
             return;
@@ -3868,6 +3880,20 @@ impl Editor {
                     Tool::Pen => self.pen_press(world),
                     Tool::Move | Tool::Hand => {
                         let is_double = self.take_double_press();
+                        // A recognized text double-click wins over
+                        // transform handles: on a small label the
+                        // handle hit areas cover the whole text.
+                        if is_double
+                            && self.tool == Tool::Move
+                            && let Some(id) = self.hit_node(world)
+                            && self
+                                .doc
+                                .get(id)
+                                .is_some_and(|node| matches!(node.kind, Kind::Text { .. }))
+                        {
+                            self.start_text_edit_at(id, world);
+                            return;
+                        }
                         if self.tool == Tool::Move
                             && let Some(hit) = self.handle_at(self.pointer)
                         {
@@ -3876,24 +3902,6 @@ impl Editor {
                         }
                         match self.hit_node(world) {
                             Some(id) => {
-                                if is_double
-                                    && self
-                                        .doc
-                                        .get(id)
-                                        .is_some_and(|node| matches!(node.kind, Kind::Text { .. }))
-                                {
-                                    let cursor = self.text_cursor_at(id, world);
-                                    let word = self.word_at(id, cursor);
-                                    self.select_only(id);
-                                    self.start_text_edit(id, cursor);
-                                    if let (Some(edit), Some((lo, hi))) =
-                                        (&mut self.text_edit, word)
-                                    {
-                                        edit.edit.select_range(lo, hi);
-                                    }
-                                    self.text_drag = true;
-                                    return;
-                                }
                                 if self.shift_held() {
                                     self.toggle_select(id);
                                     if !self.selection.contains(&id) {
@@ -5431,6 +5439,29 @@ mod tests {
         editor.input(InputEvent::Text('Y'), SIZE);
         assert_eq!(text_content(&editor, id), "Y Xworld");
         press(&mut editor, Key::ESCAPE);
+    }
+
+    #[test]
+    fn double_click_edits_a_label_smaller_than_its_handles() {
+        let mut editor = empty_editor();
+        let id = add(
+            &mut editor.doc,
+            None,
+            "label",
+            Kind::Text {
+                content: "AB".into(),
+                size: 3.,
+                align: Align::Left,
+            },
+            [100., 100.],
+            [11., 8.],
+        );
+        editor.selection = vec![id];
+        editor.sync_layout(SIZE);
+        let center = screen(&editor, Vec2::new(105., 104.));
+        click(&mut editor, center);
+        click(&mut editor, center);
+        assert_eq!(editor.text_edit.as_ref().map(|edit| edit.id), Some(id));
     }
 
     #[test]
