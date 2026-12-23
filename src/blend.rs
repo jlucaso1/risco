@@ -513,4 +513,25 @@ mod tests {
         assert_eq!(Batch::default().blend_mode(), BlendMode::SourceOver);
         assert!(BlendMode::default().is_source_over());
     }
+
+    #[test]
+    fn blend_mode_packs_into_the_batch_tail_padding() {
+        // The mode byte rides in the padding the vertex cap
+        // flag leaves, so a batch is the same size with the
+        // feature as without it: 48 bytes bare, 80 with the
+        // window upload journal, on 64-bit targets.
+        #[cfg(all(
+            target_pointer_width = "64",
+            not(feature = "mesh3d"),
+            not(all(any(target_os = "linux", target_os = "windows"), feature = "window"))
+        ))]
+        assert_eq!(size_of::<Batch>(), 48);
+        #[cfg(all(
+            target_pointer_width = "64",
+            not(feature = "mesh3d"),
+            any(target_os = "linux", target_os = "windows"),
+            feature = "window"
+        ))]
+        assert_eq!(size_of::<Batch>(), 80);
+    }
 }

@@ -276,12 +276,18 @@ const _: () = {
     } else {
         0
     };
-    let blend = if cfg!(feature = "blend") { 8 } else { 0 };
+    let blend = if cfg!(feature = "blend") { 1 } else { 0 };
+    // The vertex cap is a plain u32 plus its set flag, so the
+    // blend byte packs into the same tail padding and a batch
+    // keeps one size with or without the blend feature. The
+    // trailing usize is the alignment slack that rounding the
+    // packed fields up to the Vec alignment can add.
     let batch = size_of::<Vec<Vertex>>()
         + size_of::<usize>()
         + size_of::<Option<NonZeroU32>>()
         + size_of::<u32>()
-        + size_of::<Option<u32>>()
+        + size_of::<u32>()
+        + 1
         + journal
         + scratch
         + blend
@@ -385,10 +391,16 @@ pub struct Batch {
     upload: platform::RetainedUpload,
     key: Option<NonZeroUsize>,
     tracked: u32,
-    // None means no cap beyond the ceiling growth already enforced.
-    vertex_limit: Option<u32>,
+    // The vertex cap, meaningful only while `vertex_limit_set`
+    // holds; unset means no cap beyond the ceiling growth
+    // already enforced. A plain u32 plus the flag packs where
+    // an `Option<u32>` spent eight bytes, leaving room for the
+    // blend byte below in the same tail padding.
+    vertex_limit: u32,
+    vertex_limit_set: bool,
     // Blend mode for the whole batch. Only present with the
-    // `blend` feature, so non-users keep the exact batch layout.
+    // `blend` feature, and packed into the tail padding, so
+    // the batch size is the same with or without it.
     #[cfg(feature = "blend")]
     blend_mode: BlendMode,
 }
@@ -486,7 +498,7 @@ impl Batch {
     /// The vertex cap set with [`Batch::set_vertex_limit`], or `None`
     /// when the batch has no cap past the usual `u32` ceiling.
     pub fn vertex_limit(&self) -> Option<usize> {
-        self.vertex_limit.map(|limit| limit as usize)
+        self.vertex_limit_set.then_some(self.vertex_limit as usize)
     }
 
     /// Blend mode this batch draws with. The default is
@@ -532,9 +544,13 @@ impl Batch {
     /// mesh scratch buffer is sized by the mesh being drawn and is
     /// not counted against the cap.
     pub fn set_vertex_limit(&mut self, limit: Option<usize>) -> DrawResult {
-        self.vertex_limit = limit
-            .map(|limit| u32::try_from(limit).map_err(|_| Error::CapacityOverflow))
-            .transpose()?;
+        match limit {
+            Some(limit) => {
+                self.vertex_limit = u32::try_from(limit).map_err(|_| Error::CapacityOverflow)?;
+                self.vertex_limit_set = true;
+            }
+            None => self.vertex_limit_set = false,
+        }
         Ok(())
     }
 
@@ -545,18 +561,29 @@ impl Batch {
             .len()
             .checked_add(additional)
             .ok_or(Error::CapacityOverflow)?;
-        if required > self.vertex_limit.unwrap_or(u32::MAX) as usize {
+        // An unset cap is the u32 ceiling itself, so callers
+        // may check unconditionally.
+        let limit = if self.vertex_limit_set {
+            self.vertex_limit
+        } else {
+            u32::MAX
+        };
+        if required > limit as usize {
             return Err(Error::CapacityOverflow);
         }
         Ok(())
     }
 
     fn grow_for(&mut self, additional: usize) -> DrawResult {
-        if self.vertex_limit.is_some() {
+        if self.vertex_limit_set {
             self.check_vertex_limit(additional)?;
         }
         if additional > self.vertices.capacity() - self.vertices.len() {
-            let max = self.vertex_limit.unwrap_or(u32::MAX) as usize;
+            let max = if self.vertex_limit_set {
+                self.vertex_limit as usize
+            } else {
+                u32::MAX as usize
+            };
             grow_vertices_capped(&mut self.vertices, additional, max)?;
         }
         Ok(())
@@ -710,7 +737,7 @@ impl Batch {
         if additional == 0 {
             return Ok(());
         }
-        if self.vertex_limit.is_some() {
+        if self.vertex_limit_set {
             self.check_vertex_limit(additional)?;
         }
         if hoist && self.scratch.len() < vertices.len() {
