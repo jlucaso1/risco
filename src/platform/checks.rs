@@ -771,6 +771,180 @@ fn full_opaque_flat_rect_paints_over_the_clear() -> DrawResult {
     })
 }
 
+/// Blend modes on the GPU: where the device offers coherent
+/// advanced blending, every mode lands the CPU reference pixel
+/// in flat, backdrop and world layers; where it does not, the
+/// declared fallback rejects each layer kind before drawing
+/// and the session stays usable. llvmpipe takes the fallback
+/// branch, so the pixel branch needs a device with the
+/// extension to run.
+#[cfg(feature = "blend-gpu")]
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn blend_modes_draw_on_gpu_or_reject_before_drawing() -> DrawResult {
+    use crate::{Batch, BlendMode, Camera, Error, Event, Layer, Vertex, with_window};
+    with_window::<3, _>(c"Blend modes", [64, 48], |window, renderer| {
+        assert!(matches!(window.wait()?, Event::Redraw { .. }));
+        let [w, h] = window.size();
+        let mut blended = Batch::default();
+        blended.rect(0., 0., w as f32, h as f32, [30, 180, 90, 255])?;
+        blended.set_blend_mode(BlendMode::Multiply);
+        if !renderer.blend_modes_supported() {
+            for layer in [
+                Layer::Flat(&blended),
+                Layer::Backdrop(&blended),
+                Layer::World(&blended),
+            ] {
+                let scene = comp(
+                    [200, 100, 50, 255],
+                    Camera::default(),
+                    [layer, Layer::Empty, Layer::Empty],
+                );
+                assert_eq!(renderer.present(&scene), Err(Error::UnsupportedBlend));
+            }
+            // The session stays usable after the rejection.
+            let mut over = Batch::default();
+            over.rect(0., 0., w as f32, h as f32, [30, 180, 90, 255])?;
+            let scene = comp(
+                [200, 100, 50, 255],
+                Camera::default(),
+                [Layer::Flat(&over), Layer::Empty, Layer::Empty],
+            );
+            renderer.present(&scene)?;
+            eprintln!(
+                "blend fallback: {:?} has no coherent advanced blending",
+                renderer.name()
+            );
+            return Ok(());
+        }
+        let center = |pixels: &[u8]| {
+            let index = ((h as usize / 2) * w as usize + w as usize / 2) * 4;
+            <[u8; 4]>::try_from(&pixels[index..index + 4]).unwrap()
+        };
+        let close = |got: [u8; 4], want: [u8; 4], alpha_tolerance: u8, what: &str| {
+            assert!(
+                got[..3].iter().zip(want).all(|(&a, b)| a.abs_diff(b) <= 2)
+                    && got[3].abs_diff(want[3]) <= alpha_tolerance,
+                "{what}: got {got:?}, want {want:?}"
+            );
+        };
+        // Support implies an 8-bit alpha swapchain format, so alpha
+        // gets the same tolerance as color.
+        let alpha_tolerance = 2;
+        let mut render = |renderer: &mut crate::Renderer<'_, 3>,
+                          clear: crate::Color,
+                          layers: [Layer<'_>; 3]|
+         -> DrawResult<Vec<u8>> {
+            window.request_frame()?;
+            let pixels = renderer
+                .gpu
+                .render_pixels(&comp(clear, Camera::default(), layers))?;
+            assert!(matches!(window.wait()?, Event::Redraw { .. }));
+            Ok(pixels)
+        };
+        // Every mode, opaque source over an opaque clear: the
+        // CPU reference table from the blend module. The batch
+        // is alpha-255 throughout, so this also proves a blended
+        // batch never takes the blend-disabled opaque pipeline.
+        const OPAQUE: [[u8; 4]; 12] = [
+            [30, 180, 90, 255],
+            [24, 71, 18, 255],
+            [206, 209, 122, 255],
+            [158, 141, 35, 255],
+            [30, 100, 50, 255],
+            [200, 180, 90, 255],
+            [227, 255, 77, 255],
+            [0, 35, 0, 255],
+            [47, 164, 35, 255],
+            [167, 125, 38, 255],
+            [170, 80, 40, 255],
+            [183, 139, 105, 255],
+        ];
+        for (mode, want) in BlendMode::ALL.into_iter().zip(OPAQUE) {
+            blended.set_blend_mode(mode);
+            let pixels = render(
+                renderer,
+                [200, 100, 50, 255],
+                [Layer::Flat(&blended), Layer::Empty, Layer::Empty],
+            )?;
+            close(center(&pixels), want, alpha_tolerance, "flat mode");
+        }
+        // Translucent source over a translucent clear, the case
+        // fixed-function blending cannot express.
+        for (mode, want) in [
+            (BlendMode::Multiply, [63, 88, 39, 192]),
+            (BlendMode::Screen, [110, 123, 66, 192]),
+        ] {
+            let mut veil = Batch::default();
+            veil.rect(0., 0., w as f32, h as f32, [30, 180, 90, 128])?;
+            veil.set_blend_mode(mode);
+            let pixels = render(
+                renderer,
+                [200, 100, 50, 128],
+                [Layer::Flat(&veil), Layer::Empty, Layer::Empty],
+            )?;
+            close(center(&pixels), want, alpha_tolerance, "translucent");
+        }
+        // Backdrop and world layers blend with their own depth
+        // state. The world triangle covers the center.
+        blended.set_blend_mode(BlendMode::Multiply);
+        let pixels = render(
+            renderer,
+            [200, 100, 50, 255],
+            [Layer::Backdrop(&blended), Layer::Empty, Layer::Empty],
+        )?;
+        close(center(&pixels), OPAQUE[1], alpha_tolerance, "backdrop");
+        let mut world = Batch::default();
+        world.triangle(
+            [[-2., -2., 0.], [2., -2., 0.], [0., 2., 0.]]
+                .map(|p| Vertex::new(p, [30, 180, 90, 255])),
+        )?;
+        world.set_blend_mode(BlendMode::Multiply);
+        let pixels = render(
+            renderer,
+            [200, 100, 50, 255],
+            [Layer::World(&world), Layer::Empty, Layer::Empty],
+        )?;
+        close(center(&pixels), OPAQUE[1], alpha_tolerance, "world");
+        // A retained batch switching modes re-records with the
+        // new pipeline at the same vertex count.
+        blended.retain();
+        for (mode, want) in [
+            (BlendMode::Multiply, OPAQUE[1]),
+            (BlendMode::Screen, OPAQUE[2]),
+        ] {
+            blended.set_blend_mode(mode);
+            for _ in 0..3 {
+                let pixels = render(
+                    renderer,
+                    [200, 100, 50, 255],
+                    [Layer::Flat(&blended), Layer::Empty, Layer::Empty],
+                )?;
+                close(center(&pixels), want, alpha_tolerance, "mode switch");
+            }
+        }
+        // Overlapping blended triangles blend sequentially in
+        // primitive order: two multiply passes of half gray over
+        // white land near quarter gray, not half.
+        let mut twice = Batch::default();
+        twice.rect(0., 0., w as f32, h as f32, [128, 128, 128, 255])?;
+        twice.rect(0., 0., w as f32, h as f32, [128, 128, 128, 255])?;
+        twice.set_blend_mode(BlendMode::Multiply);
+        let pixels = render(
+            renderer,
+            [255, 255, 255, 255],
+            [Layer::Flat(&twice), Layer::Empty, Layer::Empty],
+        )?;
+        close(
+            center(&pixels),
+            [64, 64, 64, 255],
+            alpha_tolerance,
+            "overlap",
+        );
+        Ok(())
+    })
+}
+
 #[cfg(feature = "textures")]
 mod textures;
 

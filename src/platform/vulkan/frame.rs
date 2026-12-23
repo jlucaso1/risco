@@ -38,6 +38,11 @@ struct DrawKey<const N: usize> {
     // Part of the key because an in-place alpha edit changes the
     // pipeline without changing any count.
     opaque: [bool; N],
+    // The layer's blend mode. Part of the key because switching a
+    // retained batch's mode changes the pipeline without changing
+    // any count or vertex.
+    #[cfg(feature = "blend-gpu")]
+    blend: [crate::BlendMode; N],
     // Which attachments the recording's render pass clears. Part of
     // the key because the same draws can stop needing a clear when
     // geometry edits change what the layers prove about coverage.
@@ -193,6 +198,16 @@ fn drawing_mesh<'a>(layer: &crate::Layer<'a>) -> Option<&'a crate::Mesh> {
 fn layer_opaque(layer: &Layer<'_>, cache: &mut Option<(NonZeroUsize, u32, u32, bool)>) -> bool {
     let batch = (*layer).batch();
     if let Some(batch) = batch {
+        // A blended batch blends even at alpha one, where the
+        // blend-disabled variant would write the source unchanged
+        // and skip the mode. It is never proven opaque, which
+        // also keeps the clear-skip proofs from treating its
+        // coverage as source-over paint.
+        #[cfg(feature = "blend-gpu")]
+        if !batch.blend_mode().is_source_over() {
+            *cache = None;
+            return false;
+        }
         if batch.vertices().is_empty() {
             *cache = None;
             return false;
@@ -1217,6 +1232,12 @@ impl<const N: usize> Frame<N> {
         }
         let opaque =
             std::array::from_fn(|i| layer_opaque(&scene.layers[i], &mut self.buffers.opacity[i]));
+        #[cfg(feature = "blend-gpu")]
+        let blend = scene.layers.map(|layer| {
+            layer
+                .batch()
+                .map_or(crate::BlendMode::SourceOver, |b| b.blend_mode())
+        });
         let clear_plan = ClearPlan::new(
             !(first_flat_covers(scene, &opaque, &draws, extent)
                 || backdrop_covers(scene, &opaque, &draws, extent)),
@@ -1228,6 +1249,8 @@ impl<const N: usize> Frame<N> {
             instance_counts,
             space,
             opaque,
+            #[cfg(feature = "blend-gpu")]
+            blend,
             clear_plan,
             clear: scene.clear,
             camera: if uses_camera {
@@ -1270,6 +1293,20 @@ impl<const N: usize> Frame<N> {
             .any(|(&space, &count)| space == Space::Backdrop && count != 0)
         {
             pipes.ensure_backdrop()?;
+        }
+        // Blended variants build on first use, like the opaque
+        // ones. Validation already rejected a blended batch when
+        // the device cannot blend it, so a mode here always has
+        // an advanced pipeline to build.
+        #[cfg(feature = "blend-gpu")]
+        for i in 0..N {
+            if key.counts[i] != 0 && !key.blend[i].is_source_over() {
+                match key.space[i] {
+                    Space::Flat => pipes.ensure_flat_blend(key.blend[i])?,
+                    Space::Backdrop => pipes.ensure_backdrop_blend(key.blend[i])?,
+                    Space::World => pipes.ensure_world_blend(key.blend[i])?,
+                }
+            }
         }
         pipes.ensure_pass(key.clear_plan)?;
         let record_needed = self.recorded != Some(key);
@@ -1462,6 +1499,16 @@ impl<const N: usize> Frame<N> {
                 (Space::Backdrop, false) => pipes.backdrop,
                 (Space::World, true) => pipes.world_opaque,
                 (Space::World, false) => pipes.world,
+            };
+            #[cfg(feature = "blend-gpu")]
+            let pipeline = if key.blend[i].is_source_over() {
+                pipeline
+            } else {
+                match key.space[i] {
+                    Space::Flat => pipes.flat_blend(key.blend[i]),
+                    Space::Backdrop => pipes.backdrop_blend(key.blend[i]),
+                    Space::World => pipes.world_blend(key.blend[i]),
+                }
             };
             binder.bind_layer(
                 pipeline,
@@ -1682,6 +1729,17 @@ mod tests {
         assert!(layer_opaque(&Layer::Backdrop(&full), &mut cache));
         assert!(!layer_opaque(&Layer::Backdrop(&partial), &mut cache));
         assert!(!layer_opaque(&Layer::Empty, &mut cache));
+        // A blended batch is never proven opaque, even at full
+        // alpha: the blend-disabled pipeline would skip its mode.
+        #[cfg(feature = "blend-gpu")]
+        {
+            let mut blended = crate::Batch::default();
+            blended.rect(0., 0., 1., 1., [255, 0, 0, 255]).unwrap();
+            blended.set_blend_mode(crate::BlendMode::Multiply);
+            assert!(!layer_opaque(&Layer::Flat(&blended), &mut cache));
+            assert!(!layer_opaque(&Layer::World(&blended), &mut cache));
+            assert!(!layer_opaque(&Layer::Backdrop(&blended), &mut cache));
+        }
         // A single translucent vertex anywhere keeps the batch on
         // the blending pipeline.
         let mut mixed = batch(255);

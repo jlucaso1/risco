@@ -671,6 +671,13 @@ info! { PipelineColorBlendStateCreateInfo, size = 56, align = 8, s_type = 26;
     blend_constants: [f32; 4],
 }
 
+#[cfg(feature = "blend-gpu")]
+info! { PipelineColorBlendAdvancedStateCreateInfoEXT, size = 32, align = 8, s_type = 1000148002;
+    src_premultiplied: u32,
+    dst_premultiplied: u32,
+    blend_overlap: u32,
+}
+
 plain! { PipelineColorBlendAttachmentState, 32, 4;
     blend_enable: u32,
     src_color_blend_factor: u32,
@@ -941,6 +948,36 @@ info! { PhysicalDeviceMemoryProperties2, size = 536, align = 8, s_type = 1000059
 info! { PhysicalDeviceMemoryBudgetPropertiesEXT, size = 272, align = 8, s_type = 1000237000;
     heap_budget: [u64; 16],
     heap_usage: [u64; 16],
+}
+
+#[cfg(feature = "blend-gpu")]
+info! { PhysicalDeviceProperties2, size = 840, align = 8, s_type = 1000059001;
+    properties: PhysicalDeviceProperties,
+}
+
+#[cfg(feature = "blend-gpu")]
+info! { PhysicalDeviceFeatures2, size = 240, align = 8, s_type = 1000059000;
+    // VkPhysicalDeviceFeatures is 55 VkBool32 fields. Only the
+    // chained extension feature below is read, so the core fields
+    // stay unnamed padding the driver fills, split at the largest
+    // array length with a Default impl.
+    features: [u32; 32],
+    features_tail: [u32; 23],
+}
+
+#[cfg(feature = "blend-gpu")]
+info! { PhysicalDeviceBlendOperationAdvancedFeaturesEXT, size = 24, align = 8, s_type = 1000148000;
+    advanced_blend_coherent_operations: u32,
+}
+
+#[cfg(feature = "blend-gpu")]
+info! { PhysicalDeviceBlendOperationAdvancedPropertiesEXT, size = 40, align = 8, s_type = 1000148001;
+    advanced_blend_max_color_attachments: u32,
+    advanced_blend_independent_blend: u32,
+    advanced_blend_non_premultiplied_src_color: u32,
+    advanced_blend_non_premultiplied_dst_color: u32,
+    advanced_blend_correlated_overlap: u32,
+    advanced_blend_all_operations: u32,
 }
 
 #[cfg_attr(target_os = "linux", link(name = "vulkan"))]
@@ -1403,13 +1440,13 @@ unsafe extern "C" {
             query_pool: QueryPool,
             query: u32,
         ),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "blend-gpu"))]
         enumerate_instance_extension_properties = "vkEnumerateInstanceExtensionProperties"(
             p_layer_name: *const c_char,
             p_property_count: *mut u32,
             p_properties: *mut ExtensionProperties,
         ) -> i32,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "blend-gpu"))]
         get_instance_proc_addr = "vkGetInstanceProcAddr"(
             instance: Instance,
             p_name: *const c_char,
@@ -1420,3 +1457,11 @@ unsafe extern "C" {
 #[cfg(test)]
 pub type GetMemoryProperties2Khr =
     unsafe extern "C" fn(PhysicalDevice, *mut PhysicalDeviceMemoryProperties2);
+
+#[cfg(feature = "blend-gpu")]
+pub type GetPhysicalDeviceProperties2Khr =
+    unsafe extern "C" fn(PhysicalDevice, *mut PhysicalDeviceProperties2);
+
+#[cfg(feature = "blend-gpu")]
+pub type GetPhysicalDeviceFeatures2Khr =
+    unsafe extern "C" fn(PhysicalDevice, *mut PhysicalDeviceFeatures2);

@@ -146,13 +146,16 @@ pub enum Error {
     InvalidTexture,
     /// A batch carries a non-source-over blend mode this target
     /// cannot draw: a world layer on the CPU targets, or any
-    /// layer on the Vulkan renderer, whose fixed-function
-    /// blending cannot express the mode over a translucent
-    /// backdrop. Draw the batch as a flat or backdrop layer on
-    /// `Offscreen` or `SurfaceMut`, or set it back to
-    /// `BlendMode::SourceOver`. The composition is rejected
-    /// before anything draws and the renderer session stays
-    /// usable. Requires the `blend` feature.
+    /// layer on a Vulkan renderer without the `blend-gpu`
+    /// feature or a device offering coherent advanced blending,
+    /// whose fixed-function blending cannot express the mode
+    /// over a translucent backdrop. A renderer on borrowed
+    /// Vulkan handles also reports this, because host enablement
+    /// of the extension cannot be queried. Draw the batch as a
+    /// flat or backdrop layer on `Offscreen` or `SurfaceMut`, or
+    /// set it back to `BlendMode::SourceOver`. The composition
+    /// is rejected before anything draws and the renderer
+    /// session stays usable. Requires the `blend` feature.
     #[cfg(feature = "blend")]
     UnsupportedBlend,
     /// A tile position outside the grid was asked to render.

@@ -148,6 +148,25 @@ impl<'a, const N: usize> Gpu<'a, N> {
         self.ctx.name()
     }
 
+    /// Whether this device blends non-source-over batches. False
+    /// without the `blend-gpu` feature, on a device without the
+    /// advanced blend extension and coherent operations, on
+    /// borrowed host handles whose enablement cannot be queried,
+    /// and on a surface offering only A2 formats, whose two alpha
+    /// bits cannot carry the backdrop coverage advanced blending
+    /// recovers the straight backdrop color from.
+    #[cfg(feature = "blend")]
+    pub fn advanced_blend(&self) -> bool {
+        #[cfg(feature = "blend-gpu")]
+        {
+            self.ctx.advanced_blend && format_blends_advanced(self.chain.format)
+        }
+        #[cfg(not(feature = "blend-gpu"))]
+        {
+            false
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn fail_next(&mut self, error: Error) {
         self.fail_next = Some(error);
@@ -319,11 +338,25 @@ fn choose_present_mode(modes: &[u32], unlocked: bool) -> u32 {
     }
 }
 
-fn choose_format(formats: &[vk::SurfaceFormat], software: bool) -> Result<u32> {
+/// Whether a swapchain format carries enough alpha precision for
+/// advanced blending to recover the straight backdrop color.
+#[cfg(feature = "blend-gpu")]
+fn format_blends_advanced(format: u32) -> bool {
+    matches!(
+        format,
+        vk::FORMAT_B8G8R8A8_UNORM | vk::FORMAT_R8G8B8A8_UNORM
+    )
+}
+
+fn choose_format(formats: &[vk::SurfaceFormat], eight_bit_first: bool) -> Result<u32> {
     // A CPU rasterizer packs and blends every fragment itself, so the
-    // smoother 10-bit gradient costs real time there. Hardware stores
-    // 10 bits in the ROPs for free, so keep the depth on that path.
-    let order: [u32; 4] = if software {
+    // smoother 10-bit gradient costs real time there. Advanced
+    // blending recovers the straight backdrop color from the stored
+    // premultiplied color and alpha, which the two alpha bits of the
+    // A2 formats quantize past use, so a device that blends that way
+    // also takes the 8-bit alpha formats first. Other hardware
+    // stores 10 bits in the ROPs for free, so keep the depth there.
+    let order: [u32; 4] = if eight_bit_first {
         [
             vk::FORMAT_B8G8R8A8_UNORM,
             vk::FORMAT_R8G8B8A8_UNORM,
@@ -408,10 +441,17 @@ fn config(
             vk::get_physical_device_surface_present_modes(physical, surface, n, p)
         })?;
     }
-    let image_format = choose_format(
-        &formats,
-        ctx.properties.device_type == vk::PHYSICAL_DEVICE_TYPE_CPU,
-    )?;
+    let eight_bit_first = ctx.properties.device_type == vk::PHYSICAL_DEVICE_TYPE_CPU || {
+        #[cfg(feature = "blend-gpu")]
+        {
+            ctx.advanced_blend
+        }
+        #[cfg(not(feature = "blend-gpu"))]
+        {
+            false
+        }
+    };
+    let image_format = choose_format(&formats, eight_bit_first)?;
     let image_extent =
         swapchain_extent(&caps, size, ctx.max_image_dimension_2d()).ok_or(Error::OutOfDate)?;
     // The framebuffer holds premultiplied color, so tell the
@@ -544,7 +584,7 @@ struct Chain<const N: usize> {
     /// pixel readback cannot see.
     #[cfg(all(test, feature = "vulkan-damage"))]
     last_region: Option<usize>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "blend-gpu"))]
     format: u32,
     #[cfg(test)]
     last: usize,
@@ -577,7 +617,7 @@ impl<const N: usize> Chain<N> {
             presented: false,
             #[cfg(all(test, feature = "vulkan-damage"))]
             last_region: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "blend-gpu"))]
             format: info.image_format,
             #[cfg(test)]
             last: 0,
@@ -949,6 +989,15 @@ mod tests {
         }];
         assert!(choose_format(&wrong_color_space, true).is_err());
         assert!(choose_format(&[], false).is_err());
+    }
+
+    #[cfg(feature = "blend-gpu")]
+    #[test]
+    fn advanced_blending_needs_eight_bit_alpha() {
+        assert!(format_blends_advanced(vk::FORMAT_B8G8R8A8_UNORM));
+        assert!(format_blends_advanced(vk::FORMAT_R8G8B8A8_UNORM));
+        assert!(!format_blends_advanced(vk::FORMAT_A2R10G10B10_UNORM_PACK32));
+        assert!(!format_blends_advanced(vk::FORMAT_A2B10G10R10_UNORM_PACK32));
     }
 
     #[cfg(feature = "vulkan-damage")]

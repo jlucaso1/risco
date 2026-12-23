@@ -46,12 +46,17 @@ pub trait Blend {
 /// [`BlendMode::SourceOver`] is the default and keeps every
 /// existing fast path. Any other mode draws flat and backdrop
 /// batches on the CPU targets through the scalar rasterizer.
-/// World layers and the Vulkan renderer reject a non-source-over
-/// batch with [`crate::Error::UnsupportedBlend`] instead of
-/// silently drawing it source-over: fixed-function Vulkan
-/// blending cannot express these modes over a translucent
-/// backdrop, and the soft world kernel is source-over only.
-/// Textured batches carry no mode and stay source-over.
+/// CPU world layers reject a non-source-over batch with
+/// [`crate::Error::UnsupportedBlend`], because the soft world
+/// kernel is source-over only. The Vulkan renderer draws flat,
+/// backdrop and world batches in every mode only with the
+/// `blend-gpu` feature on a device offering coherent
+/// `VK_EXT_blend_operation_advanced` blending with a
+/// non-premultiplied source; without that feature or support it
+/// rejects the batch the same way instead of silently drawing
+/// it source-over, since fixed-function blending cannot express
+/// these modes over a translucent backdrop. Textured batches
+/// carry no mode and stay source-over.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BlendMode {
     /// `B = Cs`. The historic Risco blend.

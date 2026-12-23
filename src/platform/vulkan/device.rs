@@ -75,6 +75,69 @@ fn vulkan_cstr(bytes: &[u8]) -> &CStr {
     CStr::from_bytes_until_nul(bytes).unwrap_or(c"")
 }
 
+/// Whether the advanced blend properties Risco needs hold.
+/// Coherent operations make overlapping fragments blend in
+/// primitive order like basic blending and the CPU rasterizer;
+/// without it a memory dependency would have to separate every
+/// overlapping fragment, which one draw cannot express. The
+/// fragment color is straight, so non-premultiplied source
+/// support is required, while the premultiplied destination and
+/// uncorrelated overlap the pipelines use are the defaults no
+/// property gates. The separable modes stay available when
+/// `advancedBlendAllOperations` is false; that property only
+/// gates the Porter-Duff advanced operations Risco never emits.
+#[cfg(feature = "blend-gpu")]
+fn advanced_blend_usable(
+    coherent: u32,
+    non_premultiplied_src: u32,
+    max_color_attachments: u32,
+) -> bool {
+    coherent != 0 && non_premultiplied_src != 0 && max_color_attachments >= 1
+}
+
+/// Query the extension feature and properties through
+/// `VK_KHR_get_physical_device_properties2`, which the caller has
+/// enabled on the instance. Any missing entry point reads as
+/// unsupported instead of failing device creation.
+#[cfg(feature = "blend-gpu")]
+fn advanced_blend_supported(instance: vk::Instance, physical: vk::PhysicalDevice) -> bool {
+    // SAFETY: The names and signatures match vulkan_core.h. Each
+    // pointer is used only when the loader returns one for this
+    // instance, and the chained structs outlive both calls.
+    unsafe {
+        let Some(get_properties) =
+            vk::get_instance_proc_addr(instance, c"vkGetPhysicalDeviceProperties2KHR".as_ptr())
+        else {
+            return false;
+        };
+        let Some(get_features) =
+            vk::get_instance_proc_addr(instance, c"vkGetPhysicalDeviceFeatures2KHR".as_ptr())
+        else {
+            return false;
+        };
+        let get_properties: vk::GetPhysicalDeviceProperties2Khr =
+            std::mem::transmute(get_properties);
+        let get_features: vk::GetPhysicalDeviceFeatures2Khr = std::mem::transmute(get_features);
+        let mut blend_properties = vk::PhysicalDeviceBlendOperationAdvancedPropertiesEXT::default();
+        let mut properties = vk::PhysicalDeviceProperties2 {
+            p_next: std::ptr::addr_of_mut!(blend_properties).cast(),
+            ..Default::default()
+        };
+        get_properties(physical, &mut properties);
+        let mut blend_features = vk::PhysicalDeviceBlendOperationAdvancedFeaturesEXT::default();
+        let mut features = vk::PhysicalDeviceFeatures2 {
+            p_next: std::ptr::addr_of_mut!(blend_features).cast(),
+            ..Default::default()
+        };
+        get_features(physical, &mut features);
+        advanced_blend_usable(
+            blend_features.advanced_blend_coherent_operations,
+            blend_properties.advanced_blend_non_premultiplied_src_color,
+            blend_properties.advanced_blend_max_color_attachments,
+        )
+    }
+}
+
 /// Non-generic retry loop behind [`enumerate`]. Returns the raw
 /// allocation, the count the call reported, and the capacity in
 /// elements. Allocation failure is out of memory, as a failed
@@ -200,8 +263,14 @@ pub(super) struct Context {
     pub timestamp_valid_bits: u32,
     #[cfg(test)]
     pub memory_budget_enabled: bool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "blend-gpu"))]
     pub properties2_enabled: bool,
+    // The device was created with VK_EXT_blend_operation_advanced
+    // and its coherent-operations feature enabled, so advanced
+    // blend pipelines may be built on it. Borrowed devices never
+    // set this: enablement cannot be queried from host handles.
+    #[cfg(feature = "blend-gpu")]
+    pub advanced_blend: bool,
     ownership: Ownership,
 }
 
@@ -213,11 +282,11 @@ impl Context {
             api_version: 1 << 22,
             ..Default::default()
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "blend-gpu"))]
         let mut names: Vec<*const std::ffi::c_char> = ptrs.to_vec();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "blend-gpu"))]
         let mut properties2_enabled = false;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "blend-gpu"))]
         if let Ok(props) =
             enumerate(|n, p| unsafe { vk::enumerate_instance_extension_properties(null(), n, p) })
             && props.iter().any(|ext| {
@@ -227,9 +296,9 @@ impl Context {
             properties2_enabled = true;
             names.push(c"VK_KHR_get_physical_device_properties2".as_ptr());
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "blend-gpu"))]
         let (extension_count, extension_names) = (names.len() as u32, names.as_ptr());
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "blend-gpu")))]
         let (extension_count, extension_names) = (ptrs.len() as u32, ptrs.as_ptr());
         let info = vk::InstanceCreateInfo {
             p_application_info: &app,
@@ -240,9 +309,9 @@ impl Context {
         let make_instance = || create(|out| unsafe { vk::create_instance(&info, null(), out) });
         #[cfg(target_os = "linux")]
         {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "blend-gpu"))]
             let key_properties2 = properties2_enabled;
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "blend-gpu")))]
             let key_properties2 = false;
             // Eligible only for the exact surface configuration the
             // window path requests. Anything else keeps its own
@@ -282,7 +351,7 @@ impl Context {
                 return Ok(Self {
                     instance,
                     ownership: Ownership::Shared,
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "blend-gpu"))]
                     properties2_enabled,
                     ..Self::default()
                 });
@@ -291,7 +360,7 @@ impl Context {
         let instance = make_instance()?;
         Ok(Self {
             instance,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "blend-gpu"))]
             properties2_enabled,
             ..Self::default()
         })
@@ -309,6 +378,8 @@ impl Context {
             let mut budget_enabled = false;
             #[cfg(not(test))]
             let budget_enabled = false;
+            #[cfg(feature = "blend-gpu")]
+            let mut blend_enabled = false;
             #[cfg(feature = "vulkan-damage")]
             let mut incremental_enabled = false;
             if present {
@@ -334,6 +405,15 @@ impl Context {
                         .any(|ext| vulkan_cstr(&ext.extension_name) == c"VK_EXT_memory_budget")
                 {
                     budget_enabled = true;
+                }
+                #[cfg(feature = "blend-gpu")]
+                if self.properties2_enabled
+                    && extensions.iter().any(|ext| {
+                        vulkan_cstr(&ext.extension_name) == c"VK_EXT_blend_operation_advanced"
+                    })
+                    && advanced_blend_supported(self.instance, physical)
+                {
+                    blend_enabled = true;
                 }
             }
             let families = enumerate(|n, p| {
@@ -361,27 +441,35 @@ impl Context {
                 };
                 // The count alone decides how many entries the driver
                 // reads, so the disabled budget entry stays unread.
-                #[cfg(not(feature = "vulkan-damage"))]
+                #[cfg(not(any(feature = "blend-gpu", feature = "vulkan-damage")))]
                 let (names, extension_count) = (
                     [swapchain.as_ptr(), c"VK_EXT_memory_budget".as_ptr()],
                     present as u32 + budget_enabled as u32,
                 );
-                // With damage, entries pack in enablement order,
-                // because any subset of the three can be on.
-                #[cfg(feature = "vulkan-damage")]
+                // With an optional extension, entries pack in
+                // enablement order, because any subset can be on.
+                #[cfg(any(feature = "blend-gpu", feature = "vulkan-damage"))]
                 let (names, extension_count) = {
-                    let mut names = [swapchain.as_ptr(); 3];
+                    let mut names = [swapchain.as_ptr();
+                        2 + cfg!(feature = "blend-gpu") as usize
+                            + cfg!(feature = "vulkan-damage") as usize];
                     let mut count = 0;
                     if present {
                         names[count] = swapchain.as_ptr();
                         count += 1;
                     }
+                    #[cfg(feature = "vulkan-damage")]
                     if incremental_enabled {
                         names[count] = c"VK_KHR_incremental_present".as_ptr();
                         count += 1;
                     }
                     if budget_enabled {
                         names[count] = c"VK_EXT_memory_budget".as_ptr();
+                        count += 1;
+                    }
+                    #[cfg(feature = "blend-gpu")]
+                    if blend_enabled {
+                        names[count] = c"VK_EXT_blend_operation_advanced".as_ptr();
                         count += 1;
                     }
                     (names, count as u32)
@@ -393,7 +481,24 @@ impl Context {
                     pp_enabled_extension_names: names.as_ptr(),
                     ..Default::default()
                 };
+                #[cfg(feature = "blend-gpu")]
+                let blend_features = vk::PhysicalDeviceBlendOperationAdvancedFeaturesEXT {
+                    advanced_blend_coherent_operations: 1,
+                    ..Default::default()
+                };
+                #[cfg(feature = "blend-gpu")]
+                let info = {
+                    let mut info = info;
+                    if blend_enabled {
+                        info.p_next = std::ptr::addr_of!(blend_features).cast();
+                    }
+                    info
+                };
                 self.device = create(|out| vk::create_device(physical, &info, null(), out))?;
+                #[cfg(feature = "blend-gpu")]
+                {
+                    self.advanced_blend = blend_enabled;
+                }
                 #[cfg(test)]
                 {
                     self.timestamp_valid_bits = q.timestamp_valid_bits;
@@ -617,6 +722,16 @@ mod tests {
         want[0] = 67;
         assert_eq!(written, [Pair { bytes: want }]);
         assert_eq!(attempts.get(), 2);
+    }
+
+    #[cfg(feature = "blend-gpu")]
+    #[test]
+    fn advanced_blend_needs_coherence_straight_source_and_one_attachment() {
+        assert!(advanced_blend_usable(1, 1, 1));
+        assert!(advanced_blend_usable(1, 1, 8));
+        assert!(!advanced_blend_usable(0, 1, 1));
+        assert!(!advanced_blend_usable(1, 0, 1));
+        assert!(!advanced_blend_usable(1, 1, 0));
     }
 
     #[test]

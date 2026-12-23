@@ -50,7 +50,10 @@ pub(super) fn projected(size: [i32; 2], view: &crate::Transform3D) -> Matrix {
 /// and avoids the framebuffer read-modify-write. `Backdrop` tests
 /// depth at the far plane without writing it, so a background
 /// placed after opaque world layers only shades the pixels they
-/// left uncovered.
+/// left uncovered. The `Blend*` variants keep their
+/// base variant's depth state and blend with one advanced
+/// operation instead of source-over, so an opaque blended batch
+/// never takes the blend-disabled variant.
 #[derive(Clone, Copy, PartialEq)]
 enum State {
     Flat,
@@ -59,15 +62,58 @@ enum State {
     OpaqueFlat,
     OpaqueBackdrop,
     OpaqueWorld,
+    #[cfg(feature = "blend-gpu")]
+    BlendFlat(crate::BlendMode),
+    #[cfg(feature = "blend-gpu")]
+    BlendBackdrop(crate::BlendMode),
+    #[cfg(feature = "blend-gpu")]
+    BlendWorld(crate::BlendMode),
 }
 
 impl State {
     fn depth_test(self) -> bool {
-        !matches!(self, State::Flat | State::OpaqueFlat)
+        match self {
+            State::Flat | State::OpaqueFlat => false,
+            #[cfg(feature = "blend-gpu")]
+            State::BlendFlat(_) => false,
+            _ => true,
+        }
     }
 
     fn depth_write(self) -> bool {
-        matches!(self, State::World | State::OpaqueWorld)
+        match self {
+            State::World | State::OpaqueWorld => true,
+            #[cfg(feature = "blend-gpu")]
+            State::BlendWorld(_) => true,
+            _ => false,
+        }
+    }
+
+    /// The `VK_EXT_blend_operation_advanced` operation for a
+    /// blended variant, `None` for every source-over variant.
+    /// Values are the `VkBlendOp` enumerants from vulkan_core.h;
+    /// the separable modes run from multiply to exclusion in
+    /// `BlendMode::ALL` order.
+    #[cfg(feature = "blend-gpu")]
+    fn advanced_op(self) -> Option<u32> {
+        let mode = match self {
+            State::BlendFlat(mode) | State::BlendBackdrop(mode) | State::BlendWorld(mode) => mode,
+            _ => return None,
+        };
+        Some(match mode {
+            crate::BlendMode::SourceOver => return None,
+            crate::BlendMode::Multiply => 1_000_148_012,
+            crate::BlendMode::Screen => 1_000_148_013,
+            crate::BlendMode::Overlay => 1_000_148_014,
+            crate::BlendMode::Darken => 1_000_148_015,
+            crate::BlendMode::Lighten => 1_000_148_016,
+            crate::BlendMode::ColorDodge => 1_000_148_017,
+            crate::BlendMode::ColorBurn => 1_000_148_018,
+            crate::BlendMode::HardLight => 1_000_148_019,
+            crate::BlendMode::SoftLight => 1_000_148_020,
+            crate::BlendMode::Difference => 1_000_148_021,
+            crate::BlendMode::Exclusion => 1_000_148_022,
+        })
     }
 
     fn blend(self) -> bool {
@@ -156,6 +202,12 @@ pub(super) struct Pipelines {
     pub flat_opaque: vk::Pipeline,
     pub backdrop_opaque: vk::Pipeline,
     pub world_opaque: vk::Pipeline,
+    // Advanced blend variants by space (flat, backdrop, world)
+    // and non-source-over mode, built on first use like the
+    // opaque variants. A scene that never blends a batch in a
+    // space and mode never pays for that pipeline.
+    #[cfg(feature = "blend-gpu")]
+    blended: [[vk::Pipeline; 11]; 3],
     #[cfg(feature = "mesh3d")]
     pub instanced: vk::Pipeline,
     #[cfg(feature = "mesh3d")]
@@ -166,6 +218,26 @@ pub(super) struct Pipelines {
     pub tex_flat: vk::Pipeline,
     #[cfg(feature = "textures")]
     pub tex_world: vk::Pipeline,
+}
+
+/// Slot of a non-source-over mode in the blended pipeline
+/// table, in `BlendMode::ALL` order past source-over.
+#[cfg(feature = "blend-gpu")]
+fn blend_index(mode: crate::BlendMode) -> Option<usize> {
+    Some(match mode {
+        crate::BlendMode::SourceOver => return None,
+        crate::BlendMode::Multiply => 0,
+        crate::BlendMode::Screen => 1,
+        crate::BlendMode::Overlay => 2,
+        crate::BlendMode::Darken => 3,
+        crate::BlendMode::Lighten => 4,
+        crate::BlendMode::ColorDodge => 5,
+        crate::BlendMode::ColorBurn => 6,
+        crate::BlendMode::HardLight => 7,
+        crate::BlendMode::SoftLight => 8,
+        crate::BlendMode::Difference => 9,
+        crate::BlendMode::Exclusion => 10,
+    })
 }
 
 macro_rules! ensure_pipeline {
@@ -290,6 +362,55 @@ impl Pipelines {
     }
 
     ensure_pipeline!(ensure_world_opaque, world_opaque, State::OpaqueWorld);
+
+    #[cfg(feature = "blend-gpu")]
+    pub(super) fn ensure_flat_blend(&mut self, mode: crate::BlendMode) -> Result<()> {
+        self.ensure_blend(0, State::BlendFlat(mode), mode)
+    }
+
+    #[cfg(feature = "blend-gpu")]
+    pub(super) fn ensure_backdrop_blend(&mut self, mode: crate::BlendMode) -> Result<()> {
+        self.ensure_blend(1, State::BlendBackdrop(mode), mode)
+    }
+
+    #[cfg(feature = "blend-gpu")]
+    pub(super) fn ensure_world_blend(&mut self, mode: crate::BlendMode) -> Result<()> {
+        self.ensure_blend(2, State::BlendWorld(mode), mode)
+    }
+
+    #[cfg(feature = "blend-gpu")]
+    fn ensure_blend(&mut self, space: usize, state: State, mode: crate::BlendMode) -> Result<()> {
+        let Some(index) = blend_index(mode) else {
+            return Ok(());
+        };
+        if self.blended[space][index].0.is_null() {
+            self.blended[space][index] = self.scene_pipeline(state)?;
+        }
+        Ok(())
+    }
+
+    /// The blended variant `ensure_*_blend` built for this space
+    /// and mode. Recording only asks for a non-source-over mode
+    /// it ensured first, so the slot is never null there.
+    #[cfg(feature = "blend-gpu")]
+    pub(super) fn flat_blend(&self, mode: crate::BlendMode) -> vk::Pipeline {
+        self.blend_pipeline(0, mode)
+    }
+
+    #[cfg(feature = "blend-gpu")]
+    pub(super) fn backdrop_blend(&self, mode: crate::BlendMode) -> vk::Pipeline {
+        self.blend_pipeline(1, mode)
+    }
+
+    #[cfg(feature = "blend-gpu")]
+    pub(super) fn world_blend(&self, mode: crate::BlendMode) -> vk::Pipeline {
+        self.blend_pipeline(2, mode)
+    }
+
+    #[cfg(feature = "blend-gpu")]
+    fn blend_pipeline(&self, space: usize, mode: crate::BlendMode) -> vk::Pipeline {
+        blend_index(mode).map_or(self.flat, |index| self.blended[space][index])
+    }
 
     fn scene_pipeline(&self, state: State) -> Result<vk::Pipeline> {
         let vertex = Shader::new(self.device, include_bytes!("scene.vert.spv"))?;
@@ -426,10 +547,40 @@ impl Pipelines {
             color_write_mask: 0xf,
             ..Default::default()
         };
+        // An advanced operation replaces the factor equation for
+        // both color and alpha; the factors above stay valid
+        // enumerants the operation ignores. The fragment color is
+        // straight and the framebuffer premultiplied, and
+        // uncorrelated overlap weights the blend by source and
+        // destination alpha exactly as the CPU composite does.
+        #[cfg(feature = "blend-gpu")]
+        let advanced = vk::PipelineColorBlendAdvancedStateCreateInfoEXT {
+            src_premultiplied: 0,
+            dst_premultiplied: 1,
+            blend_overlap: 0,
+            ..Default::default()
+        };
+        #[cfg(feature = "blend-gpu")]
+        let blend = match state.advanced_op() {
+            Some(op) => vk::PipelineColorBlendAttachmentState {
+                color_blend_op: op,
+                alpha_blend_op: op,
+                ..blend
+            },
+            None => blend,
+        };
         let color = vk::PipelineColorBlendStateCreateInfo {
             attachment_count: 1,
             p_attachments: &blend,
             ..Default::default()
+        };
+        #[cfg(feature = "blend-gpu")]
+        let color = if state.advanced_op().is_some() {
+            let mut color = color;
+            color.p_next = std::ptr::addr_of!(advanced).cast();
+            color
+        } else {
+            color
         };
         let info = vk::GraphicsPipelineCreateInfo {
             stage_count: 2,
@@ -458,6 +609,12 @@ impl Drop for Pipelines {
         {
             destroy_if_present(self.device, self.instanced, vk::destroy_pipeline);
             destroy_if_present(self.device, self.instanced_opaque, vk::destroy_pipeline);
+        }
+        #[cfg(feature = "blend-gpu")]
+        for space in self.blended {
+            for pipeline in space {
+                destroy_if_present(self.device, pipeline, vk::destroy_pipeline);
+            }
         }
         destroy_if_present(self.device, self.world_opaque, vk::destroy_pipeline);
         destroy_if_present(self.device, self.backdrop_opaque, vk::destroy_pipeline);
@@ -581,4 +738,46 @@ fn render_pass(device: vk::Device, format: u32, plan: ClearPlan) -> Result<vk::R
         ..Default::default()
     };
     create(|out| unsafe { vk::create_render_pass(device, &info, null(), out) })
+}
+
+#[cfg(all(test, feature = "blend-gpu"))]
+mod tests {
+    use super::{State, blend_index};
+    use crate::BlendMode;
+
+    #[test]
+    fn advanced_ops_cover_every_non_source_over_mode() {
+        // VkBlendOp values from vulkan_core.h, multiply through
+        // exclusion in BlendMode::ALL order.
+        for (index, mode) in BlendMode::ALL.into_iter().enumerate() {
+            let op = State::BlendWorld(mode).advanced_op();
+            if mode.is_source_over() {
+                assert_eq!(op, None);
+                assert_eq!(blend_index(mode), None);
+            } else {
+                assert_eq!(op, Some(1_000_148_011 + index as u32), "{mode:?}");
+                assert_eq!(blend_index(mode), Some(index - 1), "{mode:?}");
+            }
+            // Every space maps a mode to the same operation.
+            assert_eq!(State::BlendFlat(mode).advanced_op(), op, "{mode:?}");
+            assert_eq!(State::BlendBackdrop(mode).advanced_op(), op, "{mode:?}");
+        }
+        assert_eq!(State::World.advanced_op(), None);
+        assert_eq!(State::OpaqueWorld.advanced_op(), None);
+    }
+
+    #[test]
+    fn blended_variants_keep_their_space_depth_state() {
+        for mode in BlendMode::ALL {
+            assert!(!State::BlendFlat(mode).depth_test());
+            assert!(!State::BlendFlat(mode).depth_write());
+            assert!(State::BlendBackdrop(mode).depth_test());
+            assert!(!State::BlendBackdrop(mode).depth_write());
+            assert!(State::BlendWorld(mode).depth_test());
+            assert!(State::BlendWorld(mode).depth_write());
+            assert!(State::BlendFlat(mode).blend());
+            assert!(State::BlendBackdrop(mode).blend());
+            assert!(State::BlendWorld(mode).blend());
+        }
+    }
 }
