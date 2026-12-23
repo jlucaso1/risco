@@ -4012,7 +4012,7 @@ mod tests {
     #[cfg(feature = "soft-present")]
     #[test]
     fn first_pool_commit_widens_named_damage_to_the_whole_frame() {
-        use super::{Damage, DamageRect};
+        use super::super::{Damage, DamageRect, FullDamage};
         let rects = [DamageRect::new(1, 2, 3, 4)];
         // A pool created since the last commit, the first one
         // included, has no previous frame for the rectangles
@@ -4027,7 +4027,7 @@ mod tests {
         );
         assert_eq!(cpu_commit_rects(false, Damage::Full), None);
         // The plain presents' argument never narrows either.
-        assert_eq!(cpu_commit_rects(false, super::FullDamage), None);
+        assert_eq!(cpu_commit_rects(false, FullDamage), None);
     }
 
     #[cfg(feature = "soft-present")]
