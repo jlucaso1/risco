@@ -1,0 +1,80 @@
+xkb_keymap {
+xkb_keycodes "evdev_aliases(qwerty)" {
+	minimum = 8;
+	maximum = 709;
+	<AD11> = 34;
+	<AC01> = 38;
+	<AC10> = 47;
+	<LFSH> = 50;
+	<CAPS> = 66;
+	<RALT> = 108;
+};
+xkb_types "complete" {
+	virtual_modifiers NumLock,Alt,LevelThree,Super,LevelFive,Meta,Hyper=0x4000,ScrollLock=0x8000;
+	type "ONE_LEVEL" {
+		modifiers= none;
+		level_name[1]= "Any";
+	};
+	type "FOUR_LEVEL" {
+		modifiers= Shift+LevelThree;
+		map[Shift]= 2;
+		map[LevelThree]= 3;
+		map[Shift+LevelThree]= 4;
+		level_name[1]= "Base";
+		level_name[2]= "Shift";
+		level_name[3]= "AltGr";
+		level_name[4]= "Shift AltGr";
+	};
+	type "FOUR_LEVEL_ALPHABETIC" {
+		modifiers= Shift+Lock+LevelThree;
+		map[Shift]= 2;
+		map[Lock]= 2;
+		map[LevelThree]= 3;
+		map[Shift+LevelThree]= 4;
+		map[Lock+LevelThree]= 4;
+		map[Shift+Lock+LevelThree]= 3;
+		level_name[1]= "Base";
+		level_name[2]= "Shift";
+		level_name[3]= "AltGr";
+		level_name[4]= "Shift AltGr";
+	};
+	type "FOUR_LEVEL_SEMIALPHABETIC" {
+		modifiers= Shift+Lock+LevelThree;
+		map[Shift]= 2;
+		map[Lock]= 2;
+		map[LevelThree]= 3;
+		map[Shift+LevelThree]= 4;
+		map[Lock+LevelThree]= 3;
+		preserve[Lock+LevelThree]= Lock;
+		map[Shift+Lock+LevelThree]= 4;
+		preserve[Shift+Lock+LevelThree]= Lock;
+		level_name[1]= "Base";
+		level_name[2]= "Shift";
+		level_name[3]= "AltGr";
+		level_name[4]= "Shift AltGr";
+	};
+};
+xkb_compatibility "complete" {
+	virtual_modifiers NumLock,Alt,LevelThree,Super,LevelFive,Meta,Hyper=0x4000,ScrollLock=0x8000;
+	interpret 0xfe03+AnyOf(all) {
+		virtualModifier= LevelThree;
+		useModMapMods=level1;
+		action= SetMods(modifiers=LevelThree,clearLocks);
+	};
+	interpret 0xfe03+AnyOfOrNone(all) {
+		action= SetMods(modifiers=LevelThree,clearLocks);
+	};
+};
+xkb_symbols "pc_br(abnt2)_inet(evdev)" {
+	name[1]="Portuguese (Brazil)";
+	key <AD11> {	[ 0xfe51, 0xfe50, 0xb4, 0x60 ] };
+	key <AC01> {	[ 0x61, 0x41, 0xe6, 0xc6 ] };
+	key <AC10> {	[ 0xe7, 0xc7, 0xfe51, 0xfe59 ] };
+	key <LFSH> {	[ 0xffe1 ] };
+	key <CAPS> {	[ 0xffe5 ] };
+	key <RALT> {	[ 0xfe03 ] };
+	modifier_map Shift { <LFSH> };
+	modifier_map Lock { <CAPS> };
+	modifier_map Mod5 { <RALT> };
+};
+};

@@ -1,19 +1,14 @@
-//! Pointer and keyboard events plus the bounded queue between the platform
-//! dispatcher and callers. This module is compiled only with the `input`
-//! feature, so the default build keeps the Space and Escape handling that
-//! predates it.
+//! Pointer and keyboard events plus the bounded queue between the
+//! platform dispatcher and callers, compiled only with `input`.
 //!
-//! The queue has a fixed capacity. Pointer motion replaces a motion event
-//! at the tail. When the queue is full, motion and scroll events drop
-//! first. A key or button event evicts the oldest motion or scroll event.
-//! If nothing can be evicted, the queue is cleared and a single
-//! [`InputEvent::Reset`] takes its place instead of dropping the incoming
-//! event. The same reset is queued when the set of held keys or buttons
-//! overflows. A consumer that receives `Reset` must clear every piece of
-//! state it derives from input, such as an active drag, held modifiers and
-//! pressed buttons. That keeps a drag or a stuck key impossible even when
-//! the queue or the held set cannot admit a release or a leave event.
-//! Drops and resets are counted together by [`InputQueue::dropped`].
+//! Motion replaces a motion event at the tail. When the fixed queue
+//! is full, motion and scroll drop first; a key or button evicts the
+//! oldest motion or scroll, or clears the queue to a single
+//! [`InputEvent::Reset`] when nothing can be evicted. Held-set
+//! overflow queues the same reset. On `Reset` a consumer must clear
+//! all input-derived state (drag, modifiers, buttons), so a stuck
+//! key or drag stays impossible. Drops and resets count together in
+//! [`InputQueue::dropped`].
 
 /// Fixed number of events the input queue can hold.
 pub const INPUT_QUEUE_CAPACITY: usize = 64;
@@ -222,15 +217,17 @@ pub enum InputEvent {
         /// True for a press, false for a release.
         pressed: bool,
     },
-    /// One committed text scalar. Wayland delivers these from
-    /// `zwp_text_input_v3.commit_string`, split per scalar, while
-    /// Windows delivers them from `WM_CHAR`. Composition previews
-    /// are not delivered on either platform. Control scalars other
-    /// than `'\r'`, `'\n'` and `'\t'` are dropped, and the physical
-    /// key that produced the text still arrives as its own `Key`
-    /// event, so handle one or the other per key, not both. Under
-    /// queue pressure excess scalars drop and count as dropped
-    /// instead of resetting queued key and button state.
+    /// One committed text scalar. Wayland splits
+    /// `zwp_text_input_v3.commit_string` per scalar and also
+    /// translates presses through the compositor keymap until an
+    /// input method commit is accepted for the focus, so typing
+    /// works without one; a commit repeating a translated press
+    /// is dropped, and without the system keymap library only
+    /// commits deliver text. Windows uses `WM_CHAR`. Composition
+    /// previews are not delivered. Control scalars other than
+    /// `'\r'`, `'\n'` and `'\t'` drop, the physical `Key` still
+    /// arrives (handle one or the other, not both), and excess
+    /// scalars under queue pressure drop counted, without reset.
     Text(char),
     /// Input state became unknowable, through queue overflow or a held set
     /// overflow. Clear drags, held keys and pressed buttons on receipt.
@@ -309,7 +306,7 @@ impl InputQueue {
     /// from a full queue. Other events return true, evicting the oldest
     /// motion or scroll event when needed, or replacing the whole queue
     /// with [`InputEvent::Reset`] when nothing can be evicted.
-    pub fn push(&mut self, event: InputEvent) -> bool {
+    pub fn push(&mut self, mut event: InputEvent) -> bool {
         if event.is_motion()
             && self.len > 0
             && self.at(self.len - 1).is_some_and(InputEvent::is_motion)
@@ -317,7 +314,6 @@ impl InputQueue {
             self.put_at(self.len - 1, Some(event));
             return true;
         }
-        let mut next = event;
         if self.len == INPUT_QUEUE_CAPACITY {
             self.dropped = self.dropped.saturating_add(1);
             if event.is_expendable() {
@@ -327,19 +323,19 @@ impl InputQueue {
                 (0..self.len).find(|&i| self.at(i).is_some_and(InputEvent::is_expendable))
             {
                 self.remove_at(index);
-            } else if matches!(next, InputEvent::Text(_)) {
+            } else if matches!(event, InputEvent::Text(_)) {
                 // Long commits lose their excess here instead of
                 // wiping queued transitions the way Reset does.
                 return false;
             } else {
                 self.head = 0;
                 self.len = 0;
-                next = InputEvent::Reset;
+                event = InputEvent::Reset;
             }
         } else if event == InputEvent::Reset {
             self.dropped = self.dropped.saturating_add(1);
         }
-        self.put_at(self.len, Some(next));
+        self.put_at(self.len, Some(event));
         self.len += 1;
         true
     }
@@ -348,15 +344,33 @@ impl InputQueue {
         if self.len == 0 {
             return None;
         }
-        let event = self.slots[self.head];
-        self.slots[self.head] = None;
+        let event = self.slots[self.head].take();
         self.head = (self.head + 1) % INPUT_QUEUE_CAPACITY;
         self.len -= 1;
         event
     }
 
-    /// Copy up to `out.len()` events in arrival order and remove them.
-    /// Events beyond the capacity of `out` stay queued.
+    /// Multiply queued pointer positions and scroll deltas by a
+    /// per-axis factor, so events queued at the old buffer scale
+    /// still mean the same logical point at the new scale.
+    #[cfg(any(not(windows), test))]
+    pub(crate) fn rescale_positions(&mut self, factor: [f32; 2]) {
+        for index in 0..self.len {
+            let slot = &mut self.slots[(self.head + index) % INPUT_QUEUE_CAPACITY];
+            match slot {
+                Some(
+                    InputEvent::PointerEnter { position } | InputEvent::PointerMotion { position },
+                ) => *position = [position[0] * factor[0], position[1] * factor[1]],
+                Some(InputEvent::PointerAxis { axis, value }) => {
+                    *value *= factor[usize::from(*axis != PointerAxis::HORIZONTAL)];
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Copy up to `out.len()` events in arrival order and remove
+    /// them. Events beyond the capacity of `out` stay queued.
     pub fn drain_into(&mut self, out: &mut [InputEvent]) -> usize {
         let count = out.len().min(self.len);
         for slot in out.iter_mut().take(count) {
@@ -435,11 +449,9 @@ enum EscapePolicy {
 }
 
 /// Held-key, held-button, focus and queue transitions shared by the
-/// platform dispatchers, plus the per-window Escape policy both
-/// dispatchers consult on a fresh press. Platform code owns protocol
-/// decoding and focus snapshots. Accepted events mark the tracker
-/// dirty. Callers fold that into their window state once per pump
-/// through [`InputTracker::take_dirty`].
+/// dispatchers, plus the per-window Escape policy. Platform code owns
+/// protocol decoding and focus snapshots; accepted events mark the
+/// tracker dirty for [`InputTracker::take_dirty`] once per pump.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct InputTracker {
     queue: InputQueue,
@@ -454,9 +466,7 @@ pub(crate) struct InputTracker {
 impl InputTracker {
     pub(crate) fn queue(&mut self, event: InputEvent) -> bool {
         let queued = self.queue.push(event);
-        if queued {
-            self.dirty = true;
-        }
+        self.dirty |= queued;
         queued
     }
 
@@ -469,13 +479,10 @@ impl InputTracker {
         self.queue.dropped()
     }
 
-    /// Whether a fresh Escape press closes this window. Only a
-    /// fresh press consults the policy: repeats, releases, held
-    /// keys reported at focus time and every other close source
-    /// ignore it, and changing it never cancels a close that was
-    /// already received. Each window owns its tracker, so nested
-    /// or successive windows cannot leak the policy into each
-    /// other.
+    /// Whether a fresh Escape press closes this window. Only a fresh
+    /// press consults the policy; repeats, releases, held keys and
+    /// other close sources ignore it, and changing it never cancels a
+    /// close already received. The policy is per window.
     pub(crate) fn close_on_escape(&self) -> bool {
         matches!(self.escape_policy, EscapePolicy::Close)
     }
@@ -490,6 +497,11 @@ impl InputTracker {
 
     pub(crate) fn drain_into(&mut self, out: &mut [InputEvent]) -> usize {
         self.queue.drain_into(out)
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn rescale_queued(&mut self, factor: [f32; 2]) {
+        self.queue.rescale_positions(factor);
     }
 
     pub(crate) fn pointer_focused(&self) -> bool {
@@ -668,9 +680,12 @@ mod tests {
     }
 
     fn key(code: u32) -> InputEvent {
-        InputEvent::Key {
-            key: Key(code),
-            pressed: true,
+        key_ctor(code, true)
+    }
+
+    fn fill(mut push: impl FnMut(InputEvent) -> bool, count: usize) {
+        for i in 0..count {
+            assert!(push(key(30 + i as u32)));
         }
     }
 
@@ -728,9 +743,7 @@ mod tests {
     #[test]
     fn queue_preserves_arrival_order_across_wrap() {
         let mut queue = InputQueue::default();
-        for i in 0..INPUT_QUEUE_CAPACITY {
-            assert!(queue.push(key(i as u32 + 30)));
-        }
+        fill(|event| queue.push(event), INPUT_QUEUE_CAPACITY);
         for i in 0..10 {
             assert_eq!(queue.pop(), Some(key(i + 30)));
         }
@@ -780,9 +793,7 @@ mod tests {
     fn full_queue_drops_motion_and_scroll_before_keys() {
         let mut queue = InputQueue::default();
         assert!(queue.push(motion(1.)));
-        for i in 0..INPUT_QUEUE_CAPACITY - 1 {
-            assert!(queue.push(key(30 + i as u32)));
-        }
+        fill(|event| queue.push(event), INPUT_QUEUE_CAPACITY - 1);
         assert!(!queue.push(motion(9.)));
         assert!(!queue.push(InputEvent::PointerAxis {
             axis: PointerAxis::VERTICAL,
@@ -797,9 +808,7 @@ mod tests {
     #[test]
     fn full_queue_of_keys_resets_instead_of_dropping_a_release() {
         let mut queue = InputQueue::default();
-        for i in 0..INPUT_QUEUE_CAPACITY {
-            assert!(queue.push(key(30 + i as u32)));
-        }
+        fill(|event| queue.push(event), INPUT_QUEUE_CAPACITY);
         let release = InputEvent::Key {
             key: Key::A,
             pressed: false,
@@ -823,9 +832,7 @@ mod tests {
 
         let mut queue = InputQueue::default();
         assert!(queue.push(motion(1.)));
-        for i in 0..INPUT_QUEUE_CAPACITY - 1 {
-            assert!(queue.push(key(30 + i as u32)));
-        }
+        fill(|event| queue.push(event), INPUT_QUEUE_CAPACITY - 1);
         assert!(queue.push(InputEvent::Reset));
         assert_eq!(queue.dropped(), 1);
         assert_eq!(queue.pop(), Some(key(30)));
@@ -1007,9 +1014,7 @@ mod tests {
     fn text_evicts_motion_instead_of_dropping() {
         let mut tracker = InputTracker::default();
         assert!(tracker.queue(motion(1.)));
-        for i in 0..INPUT_QUEUE_CAPACITY - 1 {
-            assert!(tracker.queue(key(30 + i as u32)));
-        }
+        fill(|event| tracker.queue(event), INPUT_QUEUE_CAPACITY - 1);
         assert!(tracker.queue_text('x'));
         let mut events = drained(&mut tracker);
         assert_eq!(events.len(), INPUT_QUEUE_CAPACITY);
@@ -1020,9 +1025,7 @@ mod tests {
     #[test]
     fn excess_text_drops_without_resetting_a_full_queue() {
         let mut queue = InputQueue::default();
-        for i in 0..INPUT_QUEUE_CAPACITY {
-            assert!(queue.push(key(30 + i as u32)));
-        }
+        fill(|event| queue.push(event), INPUT_QUEUE_CAPACITY);
         assert!(!queue.push(InputEvent::Text('x')));
         assert_eq!(queue.dropped(), 1);
         assert_eq!(queue.pop(), Some(key(30)));
@@ -1151,5 +1154,40 @@ mod tests {
         assert!(held.contains(129));
         assert!(!held.contains(130));
         assert!(!held.press(200));
+    }
+
+    #[test]
+    fn rescale_positions_rewrites_queued_pointer_events() {
+        let mut queue = InputQueue::default();
+        queue.push(InputEvent::PointerEnter {
+            position: [600., 400.],
+        });
+        queue.push(InputEvent::PointerAxis {
+            axis: PointerAxis::VERTICAL,
+            value: 30.,
+        });
+        queue.push(InputEvent::PointerAxis {
+            axis: PointerAxis::HORIZONTAL,
+            value: 10.,
+        });
+        queue.rescale_positions([2., 0.5]);
+        let mut out = [InputEvent::Reset; 4];
+        let count = queue.drain_into(&mut out);
+        assert_eq!(
+            &out[..count],
+            [
+                InputEvent::PointerEnter {
+                    position: [1200., 200.],
+                },
+                InputEvent::PointerAxis {
+                    axis: PointerAxis::VERTICAL,
+                    value: 15.,
+                },
+                InputEvent::PointerAxis {
+                    axis: PointerAxis::HORIZONTAL,
+                    value: 20.,
+                },
+            ]
+        );
     }
 }

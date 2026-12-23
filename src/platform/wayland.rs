@@ -627,6 +627,8 @@ struct State {
     #[cfg(feature = "input")]
     text_input_version: Cell<u32>,
     #[cfg(feature = "input")]
+    keys: RefCell<Option<KeymapState>>,
+    #[cfg(feature = "input")]
     cursor_manager: Cell<Ptr>,
     #[cfg(feature = "input")]
     cursor_device: Cell<Ptr>,
@@ -717,8 +719,27 @@ impl State {
         if self.scale120.get() == scale {
             return false;
         }
+        #[cfg(feature = "input")]
+        let axis_factors =
+            |scale120| map_position([1., 1.], self.logical.get(), self.pixels.get(), scale120);
+        #[cfg(feature = "input")]
+        let old_factors = axis_factors(self.scale120.get().0);
         self.scale120.set(scale);
         self.pixels.set(pixel_size(self.logical.get(), scale120));
+        #[cfg(feature = "input")]
+        {
+            // Events queued before this change carry old-scale
+            // buffer pixels. Rescale them so every queued event
+            // means the same logical point at the new scale.
+            let new_factors = axis_factors(scale120);
+            let factor = [
+                new_factors[0] / old_factors[0],
+                new_factors[1] / old_factors[1],
+            ];
+            if factor != [1., 1.] {
+                self.input.borrow_mut().rescale_queued(factor);
+            }
+        }
         // The scale itself is observable in a frame even when rounding
         // keeps the pixel size unchanged, so every change redraws.
         self.dirty.set(true);
@@ -1004,10 +1025,10 @@ fn capped_bind_version(advertised: u32, descriptor_version: i32) -> u32 {
     advertised.clamp(1, descriptor_version.max(1) as u32)
 }
 
-/// Binds pointer and keyboard objects for the reported seat capabilities.
-/// The keyboard binding and the Space and Escape key actions are common to
-/// both feature builds. Pointer binding and the focus loss handling for a removed
-/// capability exist only with the `input` feature.
+/// Binds pointer and keyboard objects for the reported seat
+/// capabilities. Keyboard binding and the Space and Escape actions
+/// are common to both builds; pointer binding and focus loss on a
+/// removed capability exist only with the `input` feature.
 ///
 /// # Safety
 /// `object` must be this connection's `wl_seat` proxy, and the caller must
@@ -1122,11 +1143,446 @@ unsafe fn pointer_event(s: &State, op: u32, args: *const Argument) {
     }
 }
 
-/// Handles one `wl_keyboard` event. Keymap file descriptors are closed in
-/// both feature builds. A fresh Escape press closes subject to the
-/// per-window policy and Space sets the legacy flag in both feature
-/// builds. Focus tracking, enter seeding and queued key events exist only
-/// with the `input` feature.
+#[cfg(feature = "input")]
+mod keymap {
+    use super::*;
+
+    unsafe extern "C" {
+        // dlopen and dlsym come from libc on current glibc and musl.
+        fn dlopen(filename: *const c_char, flags: i32) -> Ptr;
+        fn dlsym(handle: Ptr, symbol: *const c_char) -> Ptr;
+    }
+
+    /// Entry points resolved once from the system keymap library.
+    #[derive(Clone, Copy)]
+    struct XkbFns {
+        context_new: unsafe extern "C" fn(u32) -> Ptr,
+        context_unref: unsafe extern "C" fn(Ptr),
+        keymap_new_from_string: unsafe extern "C" fn(Ptr, *const c_char, u32, u32) -> Ptr,
+        keymap_unref: unsafe extern "C" fn(Ptr),
+        state_new: unsafe extern "C" fn(Ptr) -> Ptr,
+        state_unref: unsafe extern "C" fn(Ptr),
+        state_update_mask: unsafe extern "C" fn(Ptr, u32, u32, u32, u32, u32, u32),
+        state_key_get_utf32: unsafe extern "C" fn(Ptr, u32) -> u32,
+        state_key_get_utf8: unsafe extern "C" fn(Ptr, u32, *mut c_char, usize) -> i32,
+        state_key_get_one_sym: unsafe extern "C" fn(Ptr, u32) -> u32,
+        state_mod_name_is_active: unsafe extern "C" fn(Ptr, *const c_char, u32) -> i32,
+    }
+
+    static XKB_FNS: std::sync::OnceLock<Option<XkbFns>> = std::sync::OnceLock::new();
+
+    /// Resolve the keymap library entry points, or none when it is
+    /// absent: key events still flow and text arrives only from the
+    /// input method, losing typing without losing the window.
+    ///
+    /// # Safety
+    /// Called once through the `OnceLock` on the first keymap.
+    #[allow(clippy::missing_transmute_annotations)]
+    unsafe fn load_xkb_fns() -> Option<XkbFns> {
+        // SAFETY: Static names, immediate binding; a successful
+        // handle is leaked so the pointers outlive keymap states.
+        unsafe {
+            let mut handle = dlopen(c"libxkbcommon.so.0".as_ptr(), 2);
+            if handle.is_null() {
+                handle = dlopen(c"libxkbcommon.so".as_ptr(), 2);
+            }
+            if handle.is_null() {
+                return None;
+            }
+            // The field types in XkbFns pin each transmute target,
+            // so the symbol name alone identifies the entry point.
+            macro_rules! resolve {
+                ($name:literal) => {{
+                    let ptr = dlsym(handle, $name.as_ptr().cast());
+                    (!ptr.is_null()).then(|| std::mem::transmute::<Ptr, _>(ptr))?
+                }};
+            }
+            Some(XkbFns {
+                context_new: resolve!(c"xkb_context_new"),
+                context_unref: resolve!(c"xkb_context_unref"),
+                keymap_new_from_string: resolve!(c"xkb_keymap_new_from_string"),
+                keymap_unref: resolve!(c"xkb_keymap_unref"),
+                state_new: resolve!(c"xkb_state_new"),
+                state_unref: resolve!(c"xkb_state_unref"),
+                state_update_mask: resolve!(c"xkb_state_update_mask"),
+                state_key_get_utf32: resolve!(c"xkb_state_key_get_utf32"),
+                state_key_get_utf8: resolve!(c"xkb_state_key_get_utf8"),
+                state_key_get_one_sym: resolve!(c"xkb_state_key_get_one_sym"),
+                state_mod_name_is_active: resolve!(c"xkb_state_mod_name_is_active"),
+            })
+        }
+    }
+
+    /// The scalars one key press produced. Sixteen scalars cover the
+    /// multi-character strings rare keys emit while staying a stack
+    /// value with no allocation on the dispatch path.
+    #[derive(Clone, Copy, Default)]
+    struct SynthText {
+        chars: [char; 16],
+        len: usize,
+    }
+
+    impl SynthText {
+        fn push(&mut self, ch: char) {
+            if self.len < self.chars.len()
+                && !(ch.is_control() && !matches!(ch, '\r' | '\n' | '\t'))
+            {
+                self.chars[self.len] = ch;
+                self.len += 1;
+            }
+        }
+
+        fn matches(&self, text: &str) -> bool {
+            self.len > 0 && text.chars().eq(self.chars[..self.len].iter().copied())
+        }
+
+        /// Push one character, composing it with a pending dead key
+        /// when there is one. A pair that does not compose keeps the
+        /// dead key's spacing form ahead of the character.
+        fn push_with_dead(&mut self, dead: Option<u32>, ch: char) {
+            if let Some(composed) = dead.and_then(|dead| compose_dead(dead, ch)) {
+                self.push(composed);
+                return;
+            }
+            if let Some(spacing) = dead.and_then(spacing_dead) {
+                self.push(spacing);
+            }
+            self.push(ch);
+        }
+    }
+
+    /// Dead keysyms with their spacing form and the base and
+    /// composed letters they pair, in the same order.
+    const DEAD_KEYS: &[(u32, Option<char>, &str, &str)] = &[
+        (0xfe50, Some('`'), "aeiou", "àèìòù"),
+        (0xfe51, Some('´'), "aceilnorsuyz", "áćéíĺńóŕśúýź"),
+        (0xfe52, Some('^'), "aeiouy", "âêîôûŷ"),
+        (0xfe53, Some('˜'), "ainou", "ãĩñõũ"),
+        (0xfe54, Some('¯'), "aeiouy", "āēīōūȳ"),
+        (0xfe55, Some('˘'), "aegiou", "ăĕğĭŏŭ"),
+        (0xfe56, Some('˙'), "cegz", "ċėġż"),
+        (0xfe57, Some('¨'), "aeiouy", "äëïöüÿ"),
+        (0xfe58, Some('˚'), "au", "åů"),
+        (0xfe59, Some('˝'), "ou", "őű"),
+        (0xfe5a, Some('ˇ'), "cdelnrstz", "čďěľňřšťž"),
+        (0xfe5b, Some('¸'), "cgklnrst", "çģķļņŗşţ"),
+        (0xfe5c, Some('˛'), "aeiou", "ąęįǫų"),
+        (0xfe63, None, "dho", "đħø"),
+        (0xfe60, None, "adeiostuy", "ạḍẹịọṣṭụỵ"),
+        (0xfe66, None, "aeiou", "ȁȅȉȍȕ"),
+        (0xfe6d, None, "aeiou", "ȃȇȋȏȗ"),
+        (0xfe90, Some('_'), "", ""),
+    ];
+    /// Modifier keysyms whose press alone must not cancel a pending
+    /// dead-key composition: users press Shift after the dead key to
+    /// uppercase the accented letter that follows.
+    fn is_modifier_sym(sym: u32) -> bool {
+        // ISO_Level3_Shift, ISO_Level5_Shift, Num_Lock, and the
+        // contiguous Shift_L..Hyper_R block.
+        matches!(sym, 0xfe03 | 0xfe11 | 0xff7f | 0xffe1..=0xffee)
+    }
+
+    fn is_dead_sym(sym: u32) -> bool {
+        matches!(sym, 0xfe50..=0xfe6f | 0xfe80..=0xfe8e | 0xfe90..=0xfe93)
+    }
+
+    fn spacing_dead(dead: u32) -> Option<char> {
+        DEAD_KEYS
+            .iter()
+            .find(|&&(sym, ..)| sym == dead)
+            .and_then(|&(_, spacing, ..)| spacing)
+    }
+
+    /// Compose one dead keysym with the following character over the
+    /// Latin letters the common layouts accent. Uppercase input keeps
+    /// the composed letter uppercase when that stays one scalar.
+    fn compose_dead(dead: u32, base: char) -> Option<char> {
+        if base == ' ' {
+            return spacing_dead(dead);
+        }
+        let mut iter = base.to_lowercase();
+        let lower = iter.next()?;
+        if iter.next().is_some() {
+            return None;
+        }
+        let &(_, _, bases, composed) = DEAD_KEYS.iter().find(|&&(sym, ..)| sym == dead)?;
+        let composed = bases
+            .chars()
+            .position(|candidate| candidate == lower)
+            .and_then(|index| composed.chars().nth(index))?;
+        if base.is_uppercase() {
+            let mut upper = composed.to_uppercase();
+            if let Some(first) = upper.next()
+                && upper.next().is_none()
+            {
+                return Some(first);
+            }
+        }
+        Some(composed)
+    }
+
+    /// Client keymap state fed by the compositor keymap and masks.
+    /// The library owns groups, levels, capitalization and LevelThree;
+    /// dead keys produce no scalar there, so composing them stays here.
+    pub(super) struct KeymapState {
+        fns: XkbFns,
+        context: Ptr,
+        keymap: Ptr,
+        state: Ptr,
+        pending_dead: Option<u32>,
+        dead_held: Option<u32>,
+        pending_synth: SynthText,
+        ime_commits: bool,
+    }
+
+    impl KeymapState {
+        /// Build from a format-1 keymap string. Malformed input
+        /// yields none, keeping key events without text.
+        pub(super) fn new(text: &[u8]) -> Option<Self> {
+            let fns = (*XKB_FNS.get_or_init(|| unsafe { load_xkb_fns() }))?;
+            let text = std::ffi::CString::new(text).ok()?;
+            // SAFETY: Pointers come from these constructors; a partial
+            // value drops through Drop, whose unrefs accept null. The
+            // library handle behind the pointers is never closed.
+            let mut keys = Self {
+                fns,
+                context: null_mut(),
+                keymap: null_mut(),
+                state: null_mut(),
+                pending_dead: None,
+                dead_held: None,
+                pending_synth: SynthText::default(),
+                ime_commits: false,
+            };
+            unsafe {
+                keys.context = (fns.context_new)(0);
+                if !keys.context.is_null() {
+                    keys.keymap = (fns.keymap_new_from_string)(keys.context, text.as_ptr(), 1, 0);
+                }
+                if !keys.keymap.is_null() {
+                    keys.state = (fns.state_new)(keys.keymap);
+                }
+            }
+            (!keys.state.is_null()).then_some(keys)
+        }
+
+        pub(super) fn update_mask(
+            &mut self,
+            depressed: u32,
+            latched: u32,
+            locked: u32,
+            group: u32,
+        ) {
+            // SAFETY: The state pointer comes from this type's own
+            // construction and outlives every call here. The protocol
+            // group is already the effective layout, so it goes in
+            // as the locked component alone. Repeating it in all
+            // three slots would sum the components and select a
+            // different layout on multi-group keymaps.
+            unsafe {
+                (self.fns.state_update_mask)(self.state, depressed, latched, locked, 0, 0, group)
+            };
+        }
+
+        fn pressed_sym(&self, evdev: u32) -> u32 {
+            let Some(keycode) = evdev.checked_add(8) else {
+                return 0;
+            };
+            // SAFETY: The state pointer is owned by this value.
+            unsafe { (self.fns.state_key_get_one_sym)(self.state, keycode) }
+        }
+
+        pub(super) fn release(&mut self, evdev: u32) {
+            let _ = self.dead_held.take_if(|held| *held == evdev);
+        }
+
+        fn mod_active(&self, name: &CStr) -> bool {
+            // SAFETY: The state pointer is owned by this value and the
+            // name is a static string. Component 8 is the effective
+            // mask, depressed, latched and locked combined.
+            unsafe { (self.fns.state_mod_name_is_active)(self.state, name.as_ptr(), 8) == 1 }
+        }
+
+        /// Whether the effective modifiers turn this press into a
+        /// chord instead of typing. AltGr reaches its level through
+        /// Mod3 or the LevelThree virtual modifier, never Mod1, so
+        /// Mod1 stays Alt here.
+        fn chord_active(&self) -> bool {
+            self.mod_active(c"Control") || self.mod_active(c"Mod1") || self.mod_active(c"Mod4")
+        }
+
+        /// Drop a commit repeating what the last translated press
+        /// queued, and report whether it did. Any other commit ends
+        /// client translation for this focus: an input method that
+        /// commits once owns the text from then on.
+        pub(super) fn absorb_commit(&mut self, committed: &str) -> bool {
+            if committed.is_empty() {
+                return false;
+            }
+            let duplicate = self.pending_synth.matches(committed);
+            self.pending_synth = SynthText::default();
+            self.ime_commits = true;
+            duplicate
+        }
+
+        /// Translate one press or repeat by evdev code. The library
+        /// reads the state fed by modifier events, which the protocol
+        /// sends after the key that changed them, so a letter press
+        /// already sees held Shift and locked Caps.
+        fn translate(&mut self, evdev: u32, repeat: bool) -> SynthText {
+            let mut out = SynthText::default();
+            let Some(keycode) = evdev.checked_add(8) else {
+                return out;
+            };
+            let sym = self.pressed_sym(evdev);
+            // SAFETY: The state pointer is owned by this value. The
+            // library only reads its own state and keymap through it.
+            unsafe {
+                if is_dead_sym(sym) {
+                    // An autorepeat of the *held* dead key must not
+                    // flush its spacing form. A fresh press after
+                    // release is a different signal and resolves it.
+                    if repeat && self.pending_dead == Some(sym) && self.dead_held == Some(evdev) {
+                        return out;
+                    }
+                    if let Some(previous) = self.pending_dead.take()
+                        && let Some(spacing) = spacing_dead(previous)
+                    {
+                        out.push(spacing);
+                    }
+                    self.pending_dead = Some(sym);
+                    self.dead_held = Some(evdev);
+                    return out;
+                }
+                let code = (self.fns.state_key_get_utf32)(self.state, keycode);
+                if code != 0
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    out.push_with_dead(self.pending_dead.take(), ch);
+                    return out;
+                }
+                if code == 0 {
+                    // Keys that yield several keysyms report no single
+                    // scalar above. Their UTF-8 form still carries the
+                    // text, which the single-scalar call cannot.
+                    let mut buffer = [0u8; 24];
+                    let count = (self.fns.state_key_get_utf8)(
+                        self.state,
+                        keycode,
+                        buffer.as_mut_ptr().cast(),
+                        buffer.len(),
+                    );
+                    if count > 0
+                        && let Ok(text) =
+                            std::str::from_utf8(&buffer[..(count as usize).min(buffer.len())])
+                    {
+                        let mut pending = self.pending_dead.take();
+                        for ch in text.chars() {
+                            out.push_with_dead(pending.take(), ch);
+                        }
+                        return out;
+                    }
+                }
+            }
+            // A press with no text cancels a pending dead key, the
+            // same way abandoning a composition does. Modifier-only
+            // presses keep it, so Shift can still uppercase the
+            // accented letter that follows the dead key.
+            self.pending_dead = self.pending_dead.filter(|_| is_modifier_sym(sym));
+            out
+        }
+    }
+
+    impl Drop for KeymapState {
+        fn drop(&mut self) {
+            // SAFETY: Constructor pointers, released once innermost
+            // first; the unrefs accept null from partial construction.
+            unsafe {
+                (self.fns.state_unref)(self.state);
+                (self.fns.keymap_unref)(self.keymap);
+                (self.fns.context_unref)(self.context);
+            }
+        }
+    }
+
+    /// Queue one translated press's text, unless an input method owns
+    /// text for this focus or the press is a chord. The scalars stay
+    /// recorded so a matching `commit_string` is dropped, not doubled.
+    pub(super) fn synthesize_key_text(s: &State, evdev: u32, repeat: bool) {
+        let text = {
+            let mut keys = s.keys.borrow_mut();
+            let Some(keys) = keys.as_mut() else {
+                return;
+            };
+            if keys.ime_commits || keys.chord_active() {
+                if !keys.ime_commits && !is_modifier_sym(keys.pressed_sym(evdev)) {
+                    keys.pending_dead = None;
+                }
+                keys.pending_synth = SynthText::default();
+                return;
+            }
+            let text = keys.translate(evdev, repeat);
+            keys.pending_synth = text;
+            text
+        };
+        for &ch in &text.chars[..text.len] {
+            s.input.borrow_mut().queue_text(ch);
+        }
+    }
+
+    /// Forget per-focus translation state at a keyboard enter or
+    /// leave boundary.
+    pub(super) fn reset_key_session(s: &State) {
+        if let Some(keys) = s.keys.borrow_mut().as_mut() {
+            keys.pending_dead = None;
+            keys.dead_held = None;
+            keys.pending_synth = SynthText::default();
+            keys.ime_commits = false;
+        }
+    }
+
+    /// Read a keymap fd with a hard bound. Compositor dumps run to
+    /// tens of kilobytes. Anything past the bound is rejected whole
+    /// rather than allocated against, because the fd contents are
+    /// compositor input, not a trusted local file.
+    pub(super) fn read_keymap(fd: OwnedFd, size: u32) -> Option<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        const MAX_KEYMAP: u64 = 1 << 20;
+        let mut file = std::fs::File::from(fd);
+        if size as u64 > MAX_KEYMAP {
+            return None;
+        }
+        // The compositor writes the keymap into the fd and may leave
+        // its offset at the end, where a plain read returns nothing
+        // and the library rejects the empty string. Readers are
+        // expected to map or seek the fd, so rewind first. A pipe
+        // cannot seek, and its bytes are already at the read end, so
+        // a failed seek just falls through to reading in place.
+        let _ = file.seek(SeekFrom::Start(0));
+        // Read exactly the announced length when there is one. The
+        // dump may carry NUL padding inside that length, which the
+        // trim below drops before the string reaches the library.
+        let limit = if size > 0 {
+            u64::from(size)
+        } else {
+            MAX_KEYMAP + 1
+        };
+        let mut text = Vec::with_capacity((size as usize).min(1 << 16));
+        file.take(limit).read_to_end(&mut text).ok()?;
+        if text.len() as u64 > MAX_KEYMAP {
+            return None;
+        }
+        while text.pop_if(|byte| *byte == 0).is_some() {}
+        Some(text)
+    }
+}
+
+#[cfg(feature = "input")]
+use keymap::{KeymapState, read_keymap, reset_key_session, synthesize_key_text};
+
+/// Handles one `wl_keyboard` event. Keymap fds close in both builds;
+/// a fresh Escape closes per the window policy and Space sets the
+/// legacy flag. Focus tracking, seeding and queued keys need `input`.
 ///
 /// # Safety
 /// `args` must point to the v1 argument array libwayland built for a
@@ -1135,7 +1591,19 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
     unsafe {
         match op {
             0 if (*args.add(1)).int >= 0 => {
-                drop(OwnedFd::from_raw_fd((*args.add(1)).int));
+                // SAFETY: The fd arrived owned by this event; the
+                // guard closes it on every path that does not hand
+                // it to read_keymap.
+                let _fd = OwnedFd::from_raw_fd((*args.add(1)).int);
+                #[cfg(feature = "input")]
+                {
+                    *s.keys.borrow_mut() = if (*args).uint == 1 {
+                        read_keymap(_fd, (*args.add(2)).uint)
+                            .and_then(|text| KeymapState::new(&text))
+                    } else {
+                        None
+                    };
+                }
             }
             #[cfg(feature = "input")]
             1 if (*args.add(1)).object == s.surface.get() => {
@@ -1165,6 +1633,7 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
                     std::slice::from_raw_parts(data, total)
                 };
                 s.input.borrow_mut().seed_keyboard(held.iter().copied());
+                reset_key_session(s);
                 // The manager and seat proxies, when present, belong
                 // to this connection on this thread. Enabling waits
                 // for the text input enter event below.
@@ -1173,6 +1642,18 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
             #[cfg(feature = "input")]
             2 if (*args.add(1)).object == s.surface.get() => {
                 s.input.borrow_mut().lose_keyboard();
+                reset_key_session(s);
+            }
+            #[cfg(feature = "input")]
+            4 => {
+                if let Some(keys) = s.keys.borrow_mut().as_mut() {
+                    keys.update_mask(
+                        (*args.add(1)).uint,
+                        (*args.add(2)).uint,
+                        (*args.add(3)).uint,
+                        (*args.add(4)).uint,
+                    );
+                }
             }
             3 => {
                 #[cfg(feature = "input")]
@@ -1199,9 +1680,13 @@ unsafe fn keyboard_event(s: &State, op: u32, args: *const Argument) {
                 match action {
                     1 | 2 => {
                         s.input.borrow_mut().press_key_event(code);
+                        synthesize_key_text(s, code, action == 2);
                     }
                     0 => {
                         s.input.borrow_mut().release_key(code);
+                        if let Some(keys) = s.keys.borrow_mut().as_mut() {
+                            keys.release(code);
+                        }
                     }
                     _ => {}
                 }
@@ -1223,10 +1708,8 @@ unsafe fn marshal_buffer_scale(s: &State, factor: i32) {
     }
 }
 
-/// Create the text input object once both its manager and the
-/// seat exist, in whichever order the compositor advertised them.
-/// Enabling waits for the text input enter event, which sets the
-/// current surface the enable request refers to.
+/// Create the text input object once manager and seat both exist,
+/// in either advertisement order. Enabling waits for its enter event.
 ///
 /// # Safety
 /// The manager and seat proxies, when present, belong to this
@@ -1285,12 +1768,10 @@ unsafe fn maybe_create_cursor_device(s: &State) {
     }
 }
 
-/// Send `zwp_text_input_v3.enable` or `disable` followed by
-/// `commit`. Both requests are double-buffered and apply only on
-/// the commit. Neither request constructs a new object, so the
-/// interface argument stays null. Passing one would make
-/// libwayland look for a new-id argument, find none, and drop
-/// the request without sending it.
+/// Send `zwp_text_input_v3.enable` or `disable`, then `commit`:
+/// both are double-buffered and apply only on the commit. Neither
+/// constructs an object, so the interface argument stays null;
+/// passing one makes libwayland drop the request unsent.
 ///
 /// # Safety
 /// The text input proxy, when present, belongs to this connection.
@@ -1396,17 +1877,31 @@ unsafe extern "C" fn event(
         #[cfg(feature = "input")]
         if !s.text_input.get().is_null() && object == s.text_input.get() {
             // Enter and leave drive enable and disable, each
-            // followed by commit. Only commit_string reaches the
-            // queue. Preedit previews and surrounding-text edits
-            // stay with the compositor and the input method, by
-            // design.
+            // followed by commit. commit_string reaches the queue
+            // unless it repeats the text the matching key press
+            // already synthesized from the keymap. Preedit previews
+            // and surrounding-text edits stay with the compositor
+            // and the input method, by design.
             match op {
                 0 => set_text_input_enabled(s, true),
-                1 => set_text_input_enabled(s, false),
+                1 => {
+                    set_text_input_enabled(s, false);
+                    reset_key_session(s);
+                }
                 3 if s.input.borrow().keyboard_focused() => {
                     let text = (*args).string;
                     if !text.is_null() {
+                        // SAFETY: The string belongs to this event
+                        // and stays valid for the call.
                         let committed = CStr::from_ptr(text).to_str().unwrap_or_default();
+                        let duplicate = s
+                            .keys
+                            .borrow_mut()
+                            .as_mut()
+                            .is_some_and(|keys| keys.absorb_commit(committed));
+                        if duplicate {
+                            return 0;
+                        }
                         for scalar in committed.chars() {
                             s.input.borrow_mut().queue_text(scalar);
                         }
@@ -2212,15 +2707,23 @@ impl Connection {
         Ok(())
     }
 
+    /// The toplevel proxy, or the invalid-window error every
+    /// toplevel request reports before the window exists.
+    fn toplevel(&self) -> DrawResult<Ptr> {
+        let top = self.state.top.get();
+        if top.is_null() {
+            Err(Error::InvalidWindow)
+        } else {
+            Ok(top)
+        }
+    }
+
     pub fn set_title(&self, title: &CStr) -> DrawResult {
         check_title(title)?;
-        let s = &self.state;
-        if s.top.get().is_null() {
-            return Err(Error::InvalidWindow);
-        }
+        let top = self.toplevel()?;
         // SAFETY: The toplevel belongs to this connection.
         unsafe {
-            marshal!(s.top.get(), 2, s.wm_version.get().max(1), title.as_ptr());
+            marshal!(top, 2, self.state.wm_version.get().max(1), title.as_ptr());
         }
         Ok(())
     }
@@ -2237,9 +2740,7 @@ impl Connection {
             return Ok(());
         }
         let s = &self.state;
-        if s.top.get().is_null() {
-            return Err(Error::InvalidWindow);
-        }
+        self.toplevel()?;
         s.min_size.set(minimum);
         s.max_size.set(maximum);
         let version = s.wm_version.get().max(1);
@@ -2274,13 +2775,11 @@ impl Connection {
 
     pub fn set_maximized(&self, maximized: bool) -> DrawResult {
         let s = &self.state;
-        if s.top.get().is_null() {
-            return Err(Error::InvalidWindow);
-        }
+        let top = self.toplevel()?;
         // SAFETY: The toplevel belongs to this connection.
         unsafe {
             marshal!(
-                s.top.get(),
+                top,
                 if maximized { 9 } else { 10 },
                 s.wm_version.get().max(1)
             );
@@ -2290,34 +2789,24 @@ impl Connection {
 
     pub fn set_fullscreen(&self, fullscreen: bool) -> DrawResult {
         let s = &self.state;
-        if s.top.get().is_null() {
-            return Err(Error::InvalidWindow);
-        }
+        let top = self.toplevel()?;
         // SAFETY: The toplevel belongs to this connection. The
         // output argument is null, so the compositor chooses.
         unsafe {
             if fullscreen {
-                marshal!(
-                    s.top.get(),
-                    11,
-                    s.wm_version.get().max(1),
-                    null_mut::<c_void>()
-                );
+                marshal!(top, 11, s.wm_version.get().max(1), null_mut::<c_void>());
             } else {
-                wl_proxy_marshal_flags(s.top.get(), 12, null(), s.wm_version.get().max(1), 0);
+                wl_proxy_marshal_flags(top, 12, null(), s.wm_version.get().max(1), 0);
             }
         }
         Ok(())
     }
 
     pub fn minimize(&self) -> DrawResult {
-        let s = &self.state;
-        if s.top.get().is_null() {
-            return Err(Error::InvalidWindow);
-        }
+        let top = self.toplevel()?;
         // SAFETY: The toplevel belongs to this connection.
         unsafe {
-            wl_proxy_marshal_flags(s.top.get(), 13, null(), s.wm_version.get().max(1), 0);
+            wl_proxy_marshal_flags(top, 13, null(), self.state.wm_version.get().max(1), 0);
         }
         Ok(())
     }
@@ -3674,11 +4163,18 @@ mod tests {
     }
 
     #[cfg(feature = "input")]
+    fn key_ev(code: Key, pressed: bool) -> InputEvent {
+        InputEvent::Key { key: code, pressed }
+    }
+
+    #[cfg(feature = "input")]
+    fn btn(button: PointerButton, pressed: bool) -> InputEvent {
+        InputEvent::PointerButton { button, pressed }
+    }
+
+    #[cfg(feature = "input")]
     fn escape(pressed: bool) -> InputEvent {
-        InputEvent::Key {
-            key: Key::ESCAPE,
-            pressed,
-        }
+        key_ev(Key::ESCAPE, pressed)
     }
 
     #[test]
@@ -3696,13 +4192,7 @@ mod tests {
         key(57, 0);
         assert!(!s.space.get());
         #[cfg(feature = "input")]
-        assert_eq!(
-            queued(&s),
-            [InputEvent::Key {
-                key: Key::SPACE,
-                pressed: false
-            }]
-        );
+        assert_eq!(queued(&s), [key_ev(Key::SPACE, false)]);
         key(57, 1);
         assert!(s.space.get());
         assert!(!s.close.get());
@@ -3714,18 +4204,9 @@ mod tests {
         assert_eq!(
             queued(&s),
             [
-                InputEvent::Key {
-                    key: Key::SPACE,
-                    pressed: true
-                },
-                InputEvent::Key {
-                    key: Key::SPACE,
-                    pressed: true
-                },
-                InputEvent::Key {
-                    key: Key::ESCAPE,
-                    pressed: true
-                },
+                key_ev(Key::SPACE, true),
+                key_ev(Key::SPACE, true),
+                key_ev(Key::ESCAPE, true),
             ]
         );
         key(57, 0);
@@ -3733,478 +4214,682 @@ mod tests {
         #[cfg(feature = "input")]
         assert_eq!(
             queued(&s),
-            [
-                InputEvent::Key {
-                    key: Key::SPACE,
-                    pressed: false
-                },
-                InputEvent::Key {
-                    key: Key::ESCAPE,
-                    pressed: false
-                },
-            ]
+            [key_ev(Key::SPACE, false), key_ev(Key::ESCAPE, false),]
         );
     }
 
     #[cfg(feature = "input")]
-    #[test]
-    fn disabled_escape_is_an_ordinary_key_and_space_still_fires() {
-        let s = State::default();
-        let keyboard = focused_keyboard(&s);
-        s.input.borrow_mut().set_close_on_escape(false);
-        key(&s, keyboard, 1, 1);
-        key(&s, keyboard, 1, 2);
-        key(&s, keyboard, 1, 0);
-        assert!(!s.close.get());
-        assert_eq!(queued(&s), [escape(true), escape(true), escape(false)]);
-        key(&s, keyboard, 57, 1);
-        assert!(s.space.get());
-        assert!(!s.close.get());
-        assert_eq!(
-            queued(&s),
-            [InputEvent::Key {
-                key: Key::SPACE,
-                pressed: true
-            }]
-        );
-    }
+    mod input_tests {
+        use super::*;
+        use std::io::Write;
+        use std::os::unix::io::IntoRawFd;
 
-    #[cfg(feature = "input")]
-    #[test]
-    fn toggling_escape_policy_while_held_never_closes_on_repeat() {
-        let s = State::default();
-        let keyboard = focused_keyboard(&s);
-        // Press under the disabled policy, enable while held: the
-        // repeat and the release are ordinary, only a fresh press
-        // under the enabled policy closes.
-        s.input.borrow_mut().set_close_on_escape(false);
-        key(&s, keyboard, 1, 1);
-        s.input.borrow_mut().set_close_on_escape(true);
-        key(&s, keyboard, 1, 2);
-        key(&s, keyboard, 1, 0);
-        assert!(!s.close.get());
-        assert_eq!(queued(&s), [escape(true), escape(true), escape(false)]);
-        key(&s, keyboard, 1, 1);
-        assert!(s.close.get());
-        // Disabling after the close was received does not cancel it,
-        // and the release still queues for draining after Close.
-        s.input.borrow_mut().set_close_on_escape(false);
-        assert!(s.close.get());
-        key(&s, keyboard, 1, 0);
-        assert_eq!(queued(&s), [escape(true), escape(false)]);
-    }
-
-    #[cfg(feature = "input")]
-    #[test]
-    fn held_escape_at_focus_never_closes_under_either_policy() {
-        for enabled in [true, false] {
+        #[test]
+        fn disabled_escape_is_an_ordinary_key_and_space_still_fires() {
             let s = State::default();
-            let (keyboard, surface) = keyboard_and_surface(&s);
-            s.input.borrow_mut().set_close_on_escape(enabled);
-            let codes = [1_u32];
-            keyboard_enter(&s, keyboard, surface, &codes);
-            assert!(!s.close.get(), "enabled={enabled}");
+            let keyboard = focused_keyboard(&s);
+            s.input.borrow_mut().set_close_on_escape(false);
+            key(&s, keyboard, 1, 1);
+            key(&s, keyboard, 1, 2);
+            key(&s, keyboard, 1, 0);
+            assert!(!s.close.get());
+            assert_eq!(queued(&s), [escape(true), escape(true), escape(false)]);
+            key(&s, keyboard, 57, 1);
+            assert!(s.space.get());
+            assert!(!s.close.get());
+            assert_eq!(queued(&s), [key_ev(Key::SPACE, true)]);
+        }
+
+        #[test]
+        fn toggling_escape_policy_while_held_never_closes_on_repeat() {
+            let s = State::default();
+            let keyboard = focused_keyboard(&s);
+            // Press under the disabled policy, enable while held: the
+            // repeat and the release are ordinary, only a fresh press
+            // under the enabled policy closes.
+            s.input.borrow_mut().set_close_on_escape(false);
+            key(&s, keyboard, 1, 1);
+            s.input.borrow_mut().set_close_on_escape(true);
+            key(&s, keyboard, 1, 2);
+            key(&s, keyboard, 1, 0);
+            assert!(!s.close.get());
+            assert_eq!(queued(&s), [escape(true), escape(true), escape(false)]);
+            key(&s, keyboard, 1, 1);
+            assert!(s.close.get());
+            // Disabling after the close was received does not cancel it,
+            // and the release still queues for draining after Close.
+            s.input.borrow_mut().set_close_on_escape(false);
+            assert!(s.close.get());
+            key(&s, keyboard, 1, 0);
+            assert_eq!(queued(&s), [escape(true), escape(false)]);
+        }
+
+        #[test]
+        fn held_escape_at_focus_never_closes_under_either_policy() {
+            for enabled in [true, false] {
+                let s = State::default();
+                let (keyboard, surface) = keyboard_and_surface(&s);
+                s.input.borrow_mut().set_close_on_escape(enabled);
+                let codes = [1_u32];
+                keyboard_enter(&s, keyboard, surface, &codes);
+                assert!(!s.close.get(), "enabled={enabled}");
+                assert_eq!(
+                    queued(&s),
+                    [
+                        InputEvent::HeldKey { key: Key::ESCAPE },
+                        InputEvent::KeyboardEnter,
+                    ],
+                    "enabled={enabled}"
+                );
+                // A repeat of the held key is not a fresh press either.
+                key(&s, keyboard, 1, 2);
+                assert!(!s.close.get(), "enabled={enabled}");
+                // Focus loss synthesizes the release before the leave.
+                let leave = [uint(0), object(surface)];
+                // SAFETY: This mirrors wl_keyboard.leave.
+                unsafe { send(&s, keyboard, 2, &leave) };
+                assert!(!s.close.get(), "enabled={enabled}");
+                assert_eq!(
+                    queued(&s),
+                    [escape(true), escape(false), InputEvent::KeyboardLeave],
+                    "enabled={enabled}"
+                );
+                // Without focus a fresh press is dropped whole, policy
+                // or not: no close, no event.
+                s.input.borrow_mut().set_close_on_escape(true);
+                key(&s, keyboard, 1, 1);
+                assert!(!s.close.get(), "enabled={enabled}");
+                assert!(queued(&s).is_empty(), "enabled={enabled}");
+            }
+        }
+
+        #[test]
+        fn commit_string_queues_one_event_per_scalar() {
+            let s = State::default();
+            let text_input = fake(&s, 24);
+            s.text_input.set(text_input);
+            let committed = [Argument {
+                string: c"héllo".as_ptr(),
+            }];
+            // SAFETY: This mirrors commit_string with one string argument.
+            unsafe { send(&s, text_input, 3, &committed) };
+            assert!(queued(&s).is_empty(), "unfocused commits stay dropped");
+            s.input.borrow_mut().set_keyboard_focused(true);
+            // SAFETY: This mirrors commit_string with one string argument.
+            unsafe { send(&s, text_input, 3, &committed) };
             assert_eq!(
                 queued(&s),
                 [
-                    InputEvent::HeldKey { key: Key::ESCAPE },
-                    InputEvent::KeyboardEnter,
-                ],
-                "enabled={enabled}"
+                    InputEvent::Text('h'),
+                    InputEvent::Text('é'),
+                    InputEvent::Text('l'),
+                    InputEvent::Text('l'),
+                    InputEvent::Text('o'),
+                ]
             );
-            // A repeat of the held key is not a fresh press either.
-            key(&s, keyboard, 1, 2);
-            assert!(!s.close.get(), "enabled={enabled}");
-            // Focus loss synthesizes the release before the leave.
+            // Preedit previews never reach the queue.
+            let preedit = [
+                Argument {
+                    string: c"draft".as_ptr(),
+                },
+                int(0),
+                int(5),
+            ];
+            // SAFETY: This mirrors preedit_string with string and two ints.
+            unsafe { send(&s, text_input, 2, &preedit) };
+            assert!(queued(&s).is_empty());
+        }
+
+        // Minimal dump-format keymap in the shape a compositor sends:
+        // evdev keycodes, ALPHABETIC and FOUR_LEVEL types, a dead
+        // acute key and ISO Level3 on Mod3 through the compat mapping
+        // that binds it to the LevelThree virtual modifier.
+        const TEST_KEYMAP: &[u8] = br##"xkb_keymap {
+xkb_keycodes "evdev" {
+		minimum = 8;
+		maximum = 255;
+		<AE01> = 10;
+		<AD11> = 34;
+		<AC01> = 38;
+		<AC02> = 39;
+		<AB08> = 59;
+		<LFSH> = 50;
+		<CAPS> = 66;
+		<LVL3> = 92;
+};
+xkb_types "complete" {
+virtual_modifiers NumLock,Alt,LevelThree,Super,LevelFive,Meta,Hyper=0x4000,ScrollLock=0x8000;
+	type "ONE_LEVEL" { modifiers= none; level_name[1]= "Any"; };
+	type "TWO_LEVEL" { modifiers= Shift; map[Shift]= 2; level_name[1]= "Base"; level_name[2]= "Shift"; };
+	type "ALPHABETIC" { modifiers= Shift+Lock; map[Shift]= 2; map[Lock]= 2; level_name[1]= "Base"; level_name[2]= "Caps"; };
+	type "FOUR_LEVEL" { modifiers= Shift+LevelThree; map[Shift]= 2; map[LevelThree]= 3; map[Shift+LevelThree]= 4; level_name[1]= "Base"; level_name[2]= "Shift"; level_name[3]= "AltGr"; level_name[4]= "ShiftAltGr"; };
+};
+xkb_symbols "test" {
+	key <AE01> { [ 1, exclam ] };
+	key <AD11> { [ dead_acute, dead_grave ] };
+	key <AC01> { [ a, A ], symbols[Group2] = [ b, B ], symbols[Group3] = [ c, C ] };
+	key <AC02> { [ s, S ] };
+	key <AB08> { [ comma, less, degree, paragraph ] };
+	key <LFSH> { [ Shift_L ] };
+	key <CAPS> { [ Caps_Lock ] };
+	key <LVL3> { [ ISO_Level3_Shift ] };
+modifier_map Shift { <LFSH> };
+modifier_map Lock { <CAPS> };
+modifier_map Mod3 { <LVL3> };
+};
+xkb_compat "complete" {
+	interpret ISO_Level3_Shift+Mod3 { virtualModifier = LevelThree; action = SetMods(modifiers = LevelThree); };
+};
+};
+"##;
+
+        /// Press and release one key, expecting the press to queue
+        /// its key event plus `text` when it types, and the release
+        /// to queue its key event alone.
+        fn tap_expect(s: &State, keyboard: Ptr, code: Key, text: Option<char>) {
+            key(s, keyboard, code.0, 1);
+            let mut expected = vec![key_ev(code, true)];
+            expected.extend(text.map(InputEvent::Text));
+            assert_eq!(queued(s), expected);
+            key(s, keyboard, code.0, 0);
+            assert_eq!(queued(s), [key_ev(code, false)]);
+        }
+
+        fn send_keymap_fd(s: &State, keyboard: Ptr, fd: i32, size: u32) {
+            let args = [uint(1), int(fd), uint(size)];
+            // SAFETY: This mirrors wl_keyboard.keymap with format 1.
+            unsafe { send(s, keyboard, 0, &args) };
+        }
+
+        fn send_keymap(s: &State, keyboard: Ptr, keymap: &[u8]) {
+            let (mut write, read) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+            write.write_all(keymap).expect("keymap write");
+            drop(write);
+            send_keymap_fd(s, keyboard, read.into_raw_fd(), keymap.len() as u32);
+        }
+
+        /// Send a keymap held in a regular file whose offset sits at
+        /// the end, the way a compositor leaves a memfd it wrote the
+        /// keymap into, with NUL padding inside the announced size.
+        fn send_keymap_at_eof(s: &State, keyboard: Ptr, contents: &[u8]) {
+            let path =
+                std::env::temp_dir().join(format!("risco-keymap-test-{}", std::process::id()));
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .expect("keymap test file");
+            file.write_all(contents).expect("keymap write");
+            file.write_all(&[0, 0, 0]).expect("keymap padding");
+            send_keymap_fd(s, keyboard, file.into_raw_fd(), (contents.len() + 3) as u32);
+            let _ = std::fs::remove_file(&path);
+        }
+
+        fn send_modifiers(
+            s: &State,
+            keyboard: Ptr,
+            depressed: u32,
+            latched: u32,
+            locked: u32,
+            group: u32,
+        ) {
+            let args = [
+                uint(0),
+                uint(depressed),
+                uint(latched),
+                uint(locked),
+                uint(group),
+            ];
+            // SAFETY: This mirrors wl_keyboard.modifiers.
+            unsafe { send(s, keyboard, 4, &args) };
+        }
+
+        fn send_commit(s: &State, text_input: Ptr, text: &CStr) {
+            let args = [Argument {
+                string: text.as_ptr(),
+            }];
+            // SAFETY: This mirrors commit_string with one string argument.
+            unsafe { send(s, text_input, 3, &args) };
+        }
+
+        #[test]
+        fn key_press_types_through_keymap_without_text_input() {
+            let s = State::default();
+            let keyboard = focused_keyboard(&s);
+            send_keymap(&s, keyboard, TEST_KEYMAP);
+            // Plain press: the evdev code alone queues Key and Text.
+            tap_expect(&s, keyboard, Key::A, Some('a'));
+            // Shift comes through the modifiers event that follows the
+            // shift key event, as the protocol orders them.
+            key(&s, keyboard, Key::LEFT_SHIFT.0, 1);
+            assert_eq!(queued(&s), [key_ev(Key::LEFT_SHIFT, true)]);
+            send_modifiers(&s, keyboard, 1, 0, 0, 0);
+            tap_expect(&s, keyboard, Key::A, Some('A'));
+            send_modifiers(&s, keyboard, 0, 0, 0, 0);
+            key(&s, keyboard, Key::LEFT_SHIFT.0, 0);
+            assert_eq!(queued(&s), [key_ev(Key::LEFT_SHIFT, false)]);
+            // Caps Lock arrives as a locked mask and capitalizes letters
+            // without turning digits into their shifted symbols.
+            send_modifiers(&s, keyboard, 0, 0, 2, 0);
+            tap_expect(&s, keyboard, Key::A, Some('A'));
+            send_modifiers(&s, keyboard, 0, 0, 0, 0);
+            // AltGr is Mod3 in this keymap and reaches level three.
+            send_modifiers(&s, keyboard, 32, 0, 0, 0);
+            tap_expect(&s, keyboard, Key::COMMA, Some('°'));
+            send_modifiers(&s, keyboard, 0, 0, 0, 0);
+            // A dead key queues nothing alone. The next letter comes
+            // out composed.
+            tap_expect(&s, keyboard, Key::LEFT_BRACE, None);
+            tap_expect(&s, keyboard, Key::A, Some('á'));
+            // Control held turns the same press into a shortcut chord
+            // with no text.
+            send_modifiers(&s, keyboard, 4, 0, 0, 0);
+            tap_expect(&s, keyboard, Key::A, None);
+        }
+
+        #[test]
+        fn real_abnt2_keymap_at_eof_types_c_cedilla_dead_and_altgr() {
+            // Excerpt of the evdev/br/abnt2 dump a compositor sends
+            // in format 1, trimmed to the keys this test presses.
+            let dump = include_str!("test_keymap_abnt2.txt");
+            let s = State::default();
+            let keyboard = focused_keyboard(&s);
+            send_keymap_at_eof(&s, keyboard, dump.as_bytes());
+            // ABNT2 home-row c-cedilla key at its physical position.
+            tap_expect(&s, keyboard, Key::SEMICOLON, Some('ç'));
+            // Dead acute composes with the next letter.
+            tap_expect(&s, keyboard, Key::LEFT_BRACE, None);
+            tap_expect(&s, keyboard, Key::A, Some('á'));
+            // LevelThree is virtual modifier bit 10 in this keymap,
+            // the mask the compositor reports while AltGr is held.
+            send_modifiers(&s, keyboard, 1 << 10, 0, 0, 0);
+            tap_expect(&s, keyboard, Key::A, Some('æ'));
+            send_modifiers(&s, keyboard, 0, 0, 0, 0);
+        }
+
+        #[test]
+        fn malformed_keymap_keeps_key_events_without_text() {
+            let s = State::default();
+            let keyboard = focused_keyboard(&s);
+            send_keymap(&s, keyboard, b"not a keymap");
+            tap_expect(&s, keyboard, Key::A, None);
+        }
+
+        #[test]
+        fn dead_key_survives_a_modifier_press_before_its_letter() {
+            let s = State::default();
+            let keyboard = focused_keyboard(&s);
+            send_keymap(&s, keyboard, TEST_KEYMAP);
+            tap_expect(&s, keyboard, Key::LEFT_BRACE, None);
+            // Shift tapped after the dead key, then held for the
+            // letter: composing must still see the pending accent.
+            key(&s, keyboard, Key::LEFT_SHIFT.0, 1);
+            assert_eq!(queued(&s), [key_ev(Key::LEFT_SHIFT, true)]);
+            send_modifiers(&s, keyboard, 1, 0, 0, 0);
+            tap_expect(&s, keyboard, Key::A, Some('Á'));
+            send_modifiers(&s, keyboard, 0, 0, 0, 0);
+            key(&s, keyboard, Key::LEFT_SHIFT.0, 0);
+            assert_eq!(queued(&s), [key_ev(Key::LEFT_SHIFT, false)]);
+        }
+
+        #[test]
+        fn repeated_dead_key_differs_from_second_press() {
+            let s = State::default();
+            let keyboard = focused_keyboard(&s);
+            send_keymap(&s, keyboard, TEST_KEYMAP);
+            // First press arms the accent. An autorepeat of the
+            // held key must not flush it.
+            key(&s, keyboard, Key::LEFT_BRACE.0, 1);
+            assert_eq!(queued(&s), [key_ev(Key::LEFT_BRACE, true)]);
+            key(&s, keyboard, Key::LEFT_BRACE.0, 2);
+            assert_eq!(queued(&s), [key_ev(Key::LEFT_BRACE, true)]);
+            key(&s, keyboard, Key::LEFT_BRACE.0, 0);
+            assert_eq!(queued(&s), [key_ev(Key::LEFT_BRACE, false)]);
+            // A fresh press after release resolves the pending
+            // accent to its spacing form, then arms the new one.
+            key(&s, keyboard, Key::LEFT_BRACE.0, 1);
+            assert_eq!(
+                queued(&s),
+                [key_ev(Key::LEFT_BRACE, true), InputEvent::Text('´')]
+            );
+            key(&s, keyboard, Key::LEFT_BRACE.0, 0);
+            assert_eq!(queued(&s), [key_ev(Key::LEFT_BRACE, false)]);
+            tap_expect(&s, keyboard, Key::A, Some('á'));
+        }
+
+        #[test]
+        fn effective_group_selects_one_layout_only() {
+            let s = State::default();
+            let keyboard = focused_keyboard(&s);
+            send_keymap(&s, keyboard, TEST_KEYMAP);
+            // The protocol group is the effective layout. Group 1
+            // must land on the second layout alone, not on the sum
+            // of the depressed, latched and locked components.
+            for (group, expected) in [(1_u32, 'b'), (2, 'c'), (0, 'a')] {
+                send_modifiers(&s, keyboard, 0, 0, 0, group);
+                key(&s, keyboard, Key::A.0, 1);
+                assert_eq!(
+                    queued(&s),
+                    [key_ev(Key::A, true), InputEvent::Text(expected)],
+                    "group {group}"
+                );
+                key(&s, keyboard, Key::A.0, 0);
+                assert_eq!(queued(&s), [key_ev(Key::A, false)], "group {group}");
+            }
+        }
+
+        #[test]
+        fn commit_string_matching_synthesized_text_is_not_duplicated() {
+            let s = State::default();
+            let keyboard = focused_keyboard(&s);
+            let text_input = fake(&s, 24);
+            s.text_input.set(text_input);
+            send_keymap(&s, keyboard, TEST_KEYMAP);
+            key(&s, keyboard, Key::A.0, 1);
+            assert_eq!(queued(&s), [key_ev(Key::A, true), InputEvent::Text('a')]);
+            // The input method commits the same character the key press
+            // already produced. It must not be queued a second time.
+            send_commit(&s, text_input, c"a");
+            assert!(queued(&s).is_empty());
+            key(&s, keyboard, Key::A.0, 0);
+            assert_eq!(queued(&s), [key_ev(Key::A, false)]);
+            // Once a commit has been seen the input method owns text:
+            // later presses synthesize nothing and their commits queue.
+            key(&s, keyboard, Key::S.0, 1);
+            assert_eq!(queued(&s), [key_ev(Key::S, true)]);
+            send_commit(&s, text_input, c"s");
+            assert_eq!(queued(&s), [InputEvent::Text('s')]);
+            key(&s, keyboard, Key::S.0, 0);
+            assert_eq!(queued(&s), [key_ev(Key::S, false)]);
+        }
+
+        #[test]
+        fn cursor_shape_wire_values_match_the_protocol() {
+            use super::CursorShape;
+            assert_eq!(wayland_cursor_shape(CursorShape::Default), Some(1));
+            assert_eq!(wayland_cursor_shape(CursorShape::Pointer), Some(4));
+            assert_eq!(wayland_cursor_shape(CursorShape::Text), Some(9));
+            assert_eq!(wayland_cursor_shape(CursorShape::Move), Some(13));
+            assert_eq!(wayland_cursor_shape(CursorShape::ResizeEw), Some(26));
+            assert_eq!(wayland_cursor_shape(CursorShape::ResizeNs), Some(27));
+            assert_eq!(wayland_cursor_shape(CursorShape::ResizeNesw), Some(28));
+            assert_eq!(wayland_cursor_shape(CursorShape::ResizeNwse), Some(29));
+            assert_eq!(wayland_cursor_shape(CursorShape::Hidden), None);
+        }
+
+        #[test]
+        fn full_queue_escape_resets_and_only_closes_when_enabled() {
+            for enabled in [false, true] {
+                let s = State::default();
+                let keyboard = focused_keyboard(&s);
+                s.input.borrow_mut().set_close_on_escape(enabled);
+                for _ in 0..INPUT_QUEUE_CAPACITY {
+                    s.input.borrow_mut().queue(key_ev(Key::A, true));
+                }
+                key(&s, keyboard, 1, 1);
+                assert_eq!(s.close.get(), enabled, "enabled={enabled}");
+                assert_eq!(queued(&s), [InputEvent::Reset], "enabled={enabled}");
+                assert_eq!(s.input.borrow().dropped(), 1, "enabled={enabled}");
+            }
+        }
+
+        #[test]
+        fn escape_policy_is_per_window_and_compositor_close_ignores_it() {
+            let disabled = State::default();
+            let disabled_keyboard = focused_keyboard(&disabled);
+            disabled.input.borrow_mut().set_close_on_escape(false);
+            let plain = State::default();
+            let plain_keyboard = focused_keyboard(&plain);
+            key(&disabled, disabled_keyboard, 1, 1);
+            key(&plain, plain_keyboard, 1, 1);
+            assert!(!disabled.close.get());
+            assert!(plain.close.get());
+            assert_eq!(queued(&disabled), [escape(true)]);
+            assert_eq!(queued(&plain), [escape(true)]);
+            // The compositor close request closes even the window that
+            // disabled Escape, exactly like the close button does.
+            let top = fake(&disabled, 24);
+            disabled.top.set(top);
+            let args = [uint(0)];
+            // SAFETY: This mirrors xdg_toplevel.close with no arguments
+            // the handler reads.
+            unsafe { send(&disabled, top, 1, &args) };
+            assert!(disabled.close.get());
+        }
+
+        #[test]
+        fn escape_and_redraw_together_deliver_by_policy() {
+            // Disabled: the pending redraw is delivered and Escape is
+            // in its events, so the caller can cancel an action and
+            // present the result in the same frame.
+            let connection = fake_connection();
+            let s = &connection.state;
+            s.set_logical([320, 240]);
+            connection.set_close_on_escape(false);
+            let keyboard = focused_keyboard(s);
+            s.dirty.set(true);
+            key(s, keyboard, 1, 1);
+            assert!(matches!(connection.pending(), Event::Redraw { .. }));
+            let mut events = [InputEvent::PointerLeave; 4];
+            let drained = connection.drain_input(&mut events);
+            assert_eq!(drained, [escape(true)]);
+            // Enabled: close precedes the same pending redraw, and the
+            // Escape event remains drainable after Close.
+            connection.set_close_on_escape(true);
+            key(s, keyboard, 1, 0);
+            s.dirty.set(true);
+            key(s, keyboard, 1, 1);
+            assert_eq!(connection.pending(), Event::Close);
+            let drained = connection.drain_input(&mut events);
+            assert_eq!(drained, [escape(false), escape(true)]);
+            // The null display was never connected, so Drop must not run.
+            std::mem::forget(connection);
+        }
+
+        #[test]
+        fn keys_without_keyboard_focus_are_dropped() {
+            let s = State::default();
+            let keyboard = fake(&s, 8);
+            s.keyboard.set(keyboard);
+            let args = [uint(0), uint(0), uint(57), uint(1)];
+            // SAFETY: This mirrors wl_keyboard.key.
+            unsafe { send(&s, keyboard, 3, &args) };
+            assert!(!s.space.get());
+            assert!(queued(&s).is_empty());
+        }
+
+        #[test]
+        fn keyboard_enter_seeds_held_keys_and_leave_releases_them_first() {
+            let s = State::default();
+            let (keyboard, surface) = keyboard_and_surface(&s);
+            let codes = [57_u32, 30];
+            keyboard_enter(&s, keyboard, surface, &codes);
+            assert!(s.input.borrow().keyboard_focused());
+            assert!(s.input.borrow().held_keys().contains(57));
+            assert!(s.input.borrow().held_keys().contains(30));
+            keyboard_enter(&s, keyboard, fake(&s, 24), &codes);
+            assert_eq!(
+                queued(&s),
+                [
+                    InputEvent::HeldKey { key: Key::SPACE },
+                    InputEvent::HeldKey { key: Key::A },
+                    InputEvent::KeyboardEnter,
+                ]
+            );
             let leave = [uint(0), object(surface)];
             // SAFETY: This mirrors wl_keyboard.leave.
             unsafe { send(&s, keyboard, 2, &leave) };
-            assert!(!s.close.get(), "enabled={enabled}");
+            assert!(!s.input.borrow().keyboard_focused());
             assert_eq!(
                 queued(&s),
-                [escape(true), escape(false), InputEvent::KeyboardLeave],
-                "enabled={enabled}"
+                [
+                    key_ev(Key::SPACE, false),
+                    key_ev(Key::A, false),
+                    InputEvent::KeyboardLeave,
+                ]
             );
-            // Without focus a fresh press is dropped whole, policy
-            // or not: no close, no event.
-            s.input.borrow_mut().set_close_on_escape(true);
-            key(&s, keyboard, 1, 1);
-            assert!(!s.close.get(), "enabled={enabled}");
-            assert!(queued(&s).is_empty(), "enabled={enabled}");
         }
-    }
 
-    #[cfg(feature = "input")]
-    #[test]
-    fn commit_string_queues_one_event_per_scalar() {
-        let s = State::default();
-        let text_input = fake(&s, 24);
-        s.text_input.set(text_input);
-        let committed = [Argument {
-            string: c"héllo".as_ptr(),
-        }];
-        // SAFETY: This mirrors commit_string with one string argument.
-        unsafe { send(&s, text_input, 3, &committed) };
-        assert!(queued(&s).is_empty(), "unfocused commits stay dropped");
-        s.input.borrow_mut().set_keyboard_focused(true);
-        // SAFETY: This mirrors commit_string with one string argument.
-        unsafe { send(&s, text_input, 3, &committed) };
-        assert_eq!(
-            queued(&s),
-            [
-                InputEvent::Text('h'),
-                InputEvent::Text('é'),
-                InputEvent::Text('l'),
-                InputEvent::Text('l'),
-                InputEvent::Text('o'),
-            ]
-        );
-        // Preedit previews never reach the queue.
-        let preedit = [
-            Argument {
-                string: c"draft".as_ptr(),
-            },
-            int(0),
-            int(5),
-        ];
-        // SAFETY: This mirrors preedit_string with string and two ints.
-        unsafe { send(&s, text_input, 2, &preedit) };
-        assert!(queued(&s).is_empty());
-    }
-
-    #[cfg(feature = "input")]
-    #[test]
-    fn cursor_shape_wire_values_match_the_protocol() {
-        use super::CursorShape;
-        assert_eq!(wayland_cursor_shape(CursorShape::Default), Some(1));
-        assert_eq!(wayland_cursor_shape(CursorShape::Pointer), Some(4));
-        assert_eq!(wayland_cursor_shape(CursorShape::Text), Some(9));
-        assert_eq!(wayland_cursor_shape(CursorShape::Move), Some(13));
-        assert_eq!(wayland_cursor_shape(CursorShape::ResizeEw), Some(26));
-        assert_eq!(wayland_cursor_shape(CursorShape::ResizeNs), Some(27));
-        assert_eq!(wayland_cursor_shape(CursorShape::ResizeNesw), Some(28));
-        assert_eq!(wayland_cursor_shape(CursorShape::ResizeNwse), Some(29));
-        assert_eq!(wayland_cursor_shape(CursorShape::Hidden), None);
-    }
-
-    #[cfg(feature = "input")]
-    #[test]
-    fn full_queue_escape_resets_and_only_closes_when_enabled() {
-        for enabled in [false, true] {
+        #[test]
+        fn keyboard_reenter_resyncs_the_consumer_visible_held_set() {
             let s = State::default();
-            let keyboard = focused_keyboard(&s);
-            s.input.borrow_mut().set_close_on_escape(enabled);
-            for _ in 0..INPUT_QUEUE_CAPACITY {
-                s.input.borrow_mut().queue(InputEvent::Key {
-                    key: Key::A,
-                    pressed: true,
-                });
+            let (keyboard, surface) = keyboard_and_surface(&s);
+            s.input.borrow_mut().held_keys_mut().seed(&[42, 30]);
+            let codes = [30_u32, 57];
+            keyboard_enter(&s, keyboard, surface, &codes);
+            assert_eq!(
+                queued(&s),
+                [
+                    key_ev(Key::LEFT_SHIFT, false),
+                    InputEvent::HeldKey { key: Key::SPACE },
+                    InputEvent::KeyboardEnter,
+                ]
+            );
+            assert!(!s.input.borrow().held_keys().contains(42));
+            assert!(s.input.borrow().held_keys().contains(30));
+            assert!(s.input.borrow().held_keys().contains(57));
+        }
+
+        #[test]
+        fn pointer_sequence_coalesces_motion_and_leave_releases_buttons_first() {
+            let s = State::default();
+            let (pointer, surface) = pointer_and_surface(&s);
+            let enter = [uint(0), object(surface), fixed(10.5), fixed(20.25)];
+            // SAFETY: This mirrors wl_pointer.enter.
+            unsafe { send(&s, pointer, 0, &enter) };
+            for x in [11., 12.] {
+                let motion = [uint(0), fixed(x), fixed(21.)];
+                // SAFETY: This mirrors wl_pointer.motion.
+                unsafe { send(&s, pointer, 2, &motion) };
             }
-            key(&s, keyboard, 1, 1);
-            assert_eq!(s.close.get(), enabled, "enabled={enabled}");
-            assert_eq!(queued(&s), [InputEvent::Reset], "enabled={enabled}");
-            assert_eq!(s.input.borrow().dropped(), 1, "enabled={enabled}");
+            let press = [uint(0), uint(0), uint(0x110), uint(1)];
+            // SAFETY: This mirrors wl_pointer.button.
+            unsafe { send(&s, pointer, 3, &press) };
+            let axis = [uint(0), uint(0), fixed(15.)];
+            // SAFETY: This mirrors wl_pointer.axis.
+            unsafe { send(&s, pointer, 4, &axis) };
+            let leave = [uint(0), object(surface)];
+            // SAFETY: This mirrors wl_pointer.leave.
+            unsafe { send(&s, pointer, 1, &leave) };
+            assert_eq!(
+                queued(&s),
+                [
+                    InputEvent::PointerEnter {
+                        position: [10.5, 20.25]
+                    },
+                    InputEvent::PointerMotion {
+                        position: [12., 21.]
+                    },
+                    btn(PointerButton::LEFT, true),
+                    InputEvent::PointerAxis {
+                        axis: PointerAxis::VERTICAL,
+                        value: 15.
+                    },
+                    btn(PointerButton::LEFT, false),
+                    InputEvent::PointerLeave,
+                ]
+            );
         }
-    }
 
-    #[cfg(feature = "input")]
-    #[test]
-    fn escape_policy_is_per_window_and_compositor_close_ignores_it() {
-        let disabled = State::default();
-        let disabled_keyboard = focused_keyboard(&disabled);
-        disabled.input.borrow_mut().set_close_on_escape(false);
-        let plain = State::default();
-        let plain_keyboard = focused_keyboard(&plain);
-        key(&disabled, disabled_keyboard, 1, 1);
-        key(&plain, plain_keyboard, 1, 1);
-        assert!(!disabled.close.get());
-        assert!(plain.close.get());
-        assert_eq!(queued(&disabled), [escape(true)]);
-        assert_eq!(queued(&plain), [escape(true)]);
-        // The compositor close request closes even the window that
-        // disabled Escape, exactly like the close button does.
-        let top = fake(&disabled, 24);
-        disabled.top.set(top);
-        let args = [uint(0)];
-        // SAFETY: This mirrors xdg_toplevel.close with no arguments
-        // the handler reads.
-        unsafe { send(&disabled, top, 1, &args) };
-        assert!(disabled.close.get());
-    }
-
-    #[cfg(feature = "input")]
-    #[test]
-    fn escape_and_redraw_together_deliver_by_policy() {
-        // Disabled: the pending redraw is delivered and Escape is
-        // in its events, so the caller can cancel an action and
-        // present the result in the same frame.
-        let connection = fake_connection();
-        let s = &connection.state;
-        s.set_logical([320, 240]);
-        connection.set_close_on_escape(false);
-        let keyboard = focused_keyboard(s);
-        s.dirty.set(true);
-        key(s, keyboard, 1, 1);
-        assert!(matches!(connection.pending(), Event::Redraw { .. }));
-        let mut events = [InputEvent::PointerLeave; 4];
-        let drained = connection.drain_input(&mut events);
-        assert_eq!(drained, [escape(true)]);
-        // Enabled: close precedes the same pending redraw, and the
-        // Escape event remains drainable after Close.
-        connection.set_close_on_escape(true);
-        key(s, keyboard, 1, 0);
-        s.dirty.set(true);
-        key(s, keyboard, 1, 1);
-        assert_eq!(connection.pending(), Event::Close);
-        let drained = connection.drain_input(&mut events);
-        assert_eq!(drained, [escape(false), escape(true)]);
-        // The null display was never connected, so Drop must not run.
-        std::mem::forget(connection);
-    }
-
-    #[cfg(feature = "input")]
-    #[test]
-    fn keys_without_keyboard_focus_are_dropped() {
-        let s = State::default();
-        let keyboard = fake(&s, 8);
-        s.keyboard.set(keyboard);
-        let args = [uint(0), uint(0), uint(57), uint(1)];
-        // SAFETY: This mirrors wl_keyboard.key.
-        unsafe { send(&s, keyboard, 3, &args) };
-        assert!(!s.space.get());
-        assert!(queued(&s).is_empty());
-    }
-
-    #[cfg(feature = "input")]
-    #[test]
-    fn keyboard_enter_seeds_held_keys_and_leave_releases_them_first() {
-        let s = State::default();
-        let (keyboard, surface) = keyboard_and_surface(&s);
-        let codes = [57_u32, 30];
-        keyboard_enter(&s, keyboard, surface, &codes);
-        assert!(s.input.borrow().keyboard_focused());
-        assert!(s.input.borrow().held_keys().contains(57));
-        assert!(s.input.borrow().held_keys().contains(30));
-        keyboard_enter(&s, keyboard, fake(&s, 24), &codes);
-        assert_eq!(
-            queued(&s),
-            [
-                InputEvent::HeldKey { key: Key::SPACE },
-                InputEvent::HeldKey { key: Key::A },
-                InputEvent::KeyboardEnter,
-            ]
-        );
-        let leave = [uint(0), object(surface)];
-        // SAFETY: This mirrors wl_keyboard.leave.
-        unsafe { send(&s, keyboard, 2, &leave) };
-        assert!(!s.input.borrow().keyboard_focused());
-        assert_eq!(
-            queued(&s),
-            [
-                InputEvent::Key {
-                    key: Key::SPACE,
-                    pressed: false
-                },
-                InputEvent::Key {
-                    key: Key::A,
-                    pressed: false
-                },
-                InputEvent::KeyboardLeave,
-            ]
-        );
-    }
-
-    #[cfg(feature = "input")]
-    #[test]
-    fn keyboard_reenter_resyncs_the_consumer_visible_held_set() {
-        let s = State::default();
-        let (keyboard, surface) = keyboard_and_surface(&s);
-        s.input.borrow_mut().held_keys_mut().seed(&[42, 30]);
-        let codes = [30_u32, 57];
-        keyboard_enter(&s, keyboard, surface, &codes);
-        assert_eq!(
-            queued(&s),
-            [
-                InputEvent::Key {
-                    key: Key::LEFT_SHIFT,
-                    pressed: false
-                },
-                InputEvent::HeldKey { key: Key::SPACE },
-                InputEvent::KeyboardEnter,
-            ]
-        );
-        assert!(!s.input.borrow().held_keys().contains(42));
-        assert!(s.input.borrow().held_keys().contains(30));
-        assert!(s.input.borrow().held_keys().contains(57));
-    }
-
-    #[cfg(feature = "input")]
-    #[test]
-    fn pointer_sequence_coalesces_motion_and_leave_releases_buttons_first() {
-        let s = State::default();
-        let (pointer, surface) = pointer_and_surface(&s);
-        let enter = [uint(0), object(surface), fixed(10.5), fixed(20.25)];
-        // SAFETY: This mirrors wl_pointer.enter.
-        unsafe { send(&s, pointer, 0, &enter) };
-        for x in [11., 12.] {
-            let motion = [uint(0), fixed(x), fixed(21.)];
-            // SAFETY: This mirrors wl_pointer.motion.
+        #[test]
+        fn pointer_events_outside_focus_or_on_other_surfaces_are_dropped() {
+            let s = State::default();
+            let (pointer, _surface) = pointer_and_surface(&s);
+            let motion = [uint(0), fixed(1.), fixed(2.)];
+            // SAFETY: This mirrors a wl_pointer.motion before any enter.
             unsafe { send(&s, pointer, 2, &motion) };
+            let foreign_enter = [uint(0), object(fake(&s, 24)), fixed(1.), fixed(2.)];
+            // SAFETY: This mirrors a wl_pointer.enter for another surface.
+            unsafe { send(&s, pointer, 0, &foreign_enter) };
+            assert!(!s.input.borrow().pointer_focused());
+            assert!(queued(&s).is_empty());
         }
-        let press = [uint(0), uint(0), uint(0x110), uint(1)];
-        // SAFETY: This mirrors wl_pointer.button.
-        unsafe { send(&s, pointer, 3, &press) };
-        let axis = [uint(0), uint(0), fixed(15.)];
-        // SAFETY: This mirrors wl_pointer.axis.
-        unsafe { send(&s, pointer, 4, &axis) };
-        let leave = [uint(0), object(surface)];
-        // SAFETY: This mirrors wl_pointer.leave.
-        unsafe { send(&s, pointer, 1, &leave) };
-        assert_eq!(
-            queued(&s),
-            [
-                InputEvent::PointerEnter {
-                    position: [10.5, 20.25]
-                },
-                InputEvent::PointerMotion {
-                    position: [12., 21.]
-                },
-                InputEvent::PointerButton {
-                    button: PointerButton::LEFT,
-                    pressed: true
-                },
-                InputEvent::PointerAxis {
-                    axis: PointerAxis::VERTICAL,
-                    value: 15.
-                },
-                InputEvent::PointerButton {
-                    button: PointerButton::LEFT,
-                    pressed: false
-                },
-                InputEvent::PointerLeave,
-            ]
-        );
-    }
 
-    #[cfg(feature = "input")]
-    #[test]
-    fn pointer_events_outside_focus_or_on_other_surfaces_are_dropped() {
-        let s = State::default();
-        let (pointer, _surface) = pointer_and_surface(&s);
-        let motion = [uint(0), fixed(1.), fixed(2.)];
-        // SAFETY: This mirrors a wl_pointer.motion before any enter.
-        unsafe { send(&s, pointer, 2, &motion) };
-        let foreign_enter = [uint(0), object(fake(&s, 24)), fixed(1.), fixed(2.)];
-        // SAFETY: This mirrors a wl_pointer.enter for another surface.
-        unsafe { send(&s, pointer, 0, &foreign_enter) };
-        assert!(!s.input.borrow().pointer_focused());
-        assert!(queued(&s).is_empty());
-    }
+        #[test]
+        fn unknown_button_and_key_states_are_dropped() {
+            let s = State::default();
+            let pointer = fake(&s, 8);
+            let keyboard = fake(&s, 16);
+            s.pointer.set(pointer);
+            s.keyboard.set(keyboard);
+            s.input.borrow_mut().set_pointer_focused(true);
+            s.input.borrow_mut().set_keyboard_focused(true);
+            let button = [uint(0), uint(0), uint(0x110), uint(7)];
+            // SAFETY: This mirrors wl_pointer.button with an unknown state.
+            unsafe { send(&s, pointer, 3, &button) };
+            let key = [uint(0), uint(0), uint(30), uint(9)];
+            // SAFETY: This mirrors wl_keyboard.key with an unknown state.
+            unsafe { send(&s, keyboard, 3, &key) };
+            assert!(queued(&s).is_empty());
+            assert!(!s.input.borrow().held_buttons().contains(0x110));
+            assert!(!s.input.borrow().held_keys().contains(30));
+        }
 
-    #[cfg(feature = "input")]
-    #[test]
-    fn unknown_button_and_key_states_are_dropped() {
-        let s = State::default();
-        let pointer = fake(&s, 8);
-        let keyboard = fake(&s, 16);
-        s.pointer.set(pointer);
-        s.keyboard.set(keyboard);
-        s.input.borrow_mut().set_pointer_focused(true);
-        s.input.borrow_mut().set_keyboard_focused(true);
-        let button = [uint(0), uint(0), uint(0x110), uint(7)];
-        // SAFETY: This mirrors wl_pointer.button with an unknown state.
-        unsafe { send(&s, pointer, 3, &button) };
-        let key = [uint(0), uint(0), uint(30), uint(9)];
-        // SAFETY: This mirrors wl_keyboard.key with an unknown state.
-        unsafe { send(&s, keyboard, 3, &key) };
-        assert!(queued(&s).is_empty());
-        assert!(!s.input.borrow().held_buttons().contains(0x110));
-        assert!(!s.input.borrow().held_keys().contains(30));
-    }
+        #[test]
+        fn losing_seat_releases_held_inputs_before_leave_events() {
+            let s = State::default();
+            s.input.borrow_mut().set_pointer_focused(true);
+            s.input.borrow_mut().set_keyboard_focused(true);
+            s.input
+                .borrow_mut()
+                .held_buttons_mut()
+                .seed(&[0x110, 0x112]);
+            s.input.borrow_mut().held_keys_mut().seed(&[42, 30]);
+            s.input.borrow_mut().lose_pointer();
+            s.input.borrow_mut().lose_keyboard();
+            assert_eq!(
+                queued(&s),
+                [
+                    btn(PointerButton::LEFT, false),
+                    btn(PointerButton::MIDDLE, false),
+                    InputEvent::PointerLeave,
+                    key_ev(Key::LEFT_SHIFT, false),
+                    key_ev(Key::A, false),
+                    InputEvent::KeyboardLeave,
+                ]
+            );
+            s.input.borrow_mut().lose_pointer();
+            s.input.borrow_mut().lose_keyboard();
+            assert!(queued(&s).is_empty());
+        }
 
-    #[cfg(feature = "input")]
-    #[test]
-    fn losing_seat_releases_held_inputs_before_leave_events() {
-        let s = State::default();
-        s.input.borrow_mut().set_pointer_focused(true);
-        s.input.borrow_mut().set_keyboard_focused(true);
-        s.input
-            .borrow_mut()
-            .held_buttons_mut()
-            .seed(&[0x110, 0x112]);
-        s.input.borrow_mut().held_keys_mut().seed(&[42, 30]);
-        s.input.borrow_mut().lose_pointer();
-        s.input.borrow_mut().lose_keyboard();
-        assert_eq!(
-            queued(&s),
-            [
-                InputEvent::PointerButton {
-                    button: PointerButton::LEFT,
-                    pressed: false
-                },
-                InputEvent::PointerButton {
-                    button: PointerButton::MIDDLE,
-                    pressed: false
-                },
-                InputEvent::PointerLeave,
-                InputEvent::Key {
-                    key: Key::LEFT_SHIFT,
-                    pressed: false
-                },
-                InputEvent::Key {
-                    key: Key::A,
-                    pressed: false
-                },
-                InputEvent::KeyboardLeave,
-            ]
-        );
-        s.input.borrow_mut().lose_pointer();
-        s.input.borrow_mut().lose_keyboard();
-        assert!(queued(&s).is_empty());
-    }
+        #[test]
+        fn held_key_overflow_queues_reset_and_clears_the_set() {
+            let s = State::default();
+            let keyboard = fake(&s, 8);
+            s.keyboard.set(keyboard);
+            s.input.borrow_mut().set_keyboard_focused(true);
+            s.input
+                .borrow_mut()
+                .held_keys_mut()
+                .seed(&(0..(INPUT_QUEUE_CAPACITY / 2) as u32).collect::<Vec<_>>());
+            let args = [uint(0), uint(0), uint(999), uint(1)];
+            // SAFETY: This mirrors wl_keyboard.key for a 33rd distinct key.
+            unsafe { send(&s, keyboard, 3, &args) };
+            assert_eq!(queued(&s), [InputEvent::Reset]);
+            assert_eq!(s.input.borrow().dropped(), 1);
+            assert!(!s.input.borrow().held_keys().contains(0));
+            assert!(!s.input.borrow().held_keys().contains(999));
+            let release = [uint(0), uint(0), uint(999), uint(0)];
+            // SAFETY: This mirrors the release arriving after the reset.
+            unsafe { send(&s, keyboard, 3, &release) };
+            assert_eq!(queued(&s), [key_ev(Key(999), false)]);
+        }
 
-    #[cfg(feature = "input")]
-    #[test]
-    fn held_key_overflow_queues_reset_and_clears_the_set() {
-        let s = State::default();
-        let keyboard = fake(&s, 8);
-        s.keyboard.set(keyboard);
-        s.input.borrow_mut().set_keyboard_focused(true);
-        s.input
-            .borrow_mut()
-            .held_keys_mut()
-            .seed(&(0..(INPUT_QUEUE_CAPACITY / 2) as u32).collect::<Vec<_>>());
-        let args = [uint(0), uint(0), uint(999), uint(1)];
-        // SAFETY: This mirrors wl_keyboard.key for a 33rd distinct key.
-        unsafe { send(&s, keyboard, 3, &args) };
-        assert_eq!(queued(&s), [InputEvent::Reset]);
-        assert_eq!(s.input.borrow().dropped(), 1);
-        assert!(!s.input.borrow().held_keys().contains(0));
-        assert!(!s.input.borrow().held_keys().contains(999));
-        let release = [uint(0), uint(0), uint(999), uint(0)];
-        // SAFETY: This mirrors the release arriving after the reset.
-        unsafe { send(&s, keyboard, 3, &release) };
-        assert_eq!(
-            queued(&s),
-            [InputEvent::Key {
-                key: Key(999),
-                pressed: false
-            }]
-        );
-    }
-
-    #[cfg(feature = "input")]
-    #[test]
-    fn keyboard_enter_with_more_held_keys_than_the_set_holds_queues_a_counted_reset() {
-        let s = State::default();
-        let (keyboard, surface) = keyboard_and_surface(&s);
-        let codes: Vec<u32> = (0..(INPUT_QUEUE_CAPACITY / 2 + 1) as u32).collect();
-        keyboard_enter(&s, keyboard, surface, &codes);
-        assert_eq!(queued(&s), [InputEvent::Reset, InputEvent::KeyboardEnter]);
-        assert_eq!(s.input.borrow().dropped(), 1);
-        assert!(s.input.borrow().keyboard_focused());
-        assert!(!s.input.borrow().held_keys().contains(0));
-        assert!(!s.input.borrow().held_keys().contains(32));
+        #[test]
+        fn keyboard_enter_with_more_held_keys_than_the_set_holds_queues_a_counted_reset() {
+            let s = State::default();
+            let (keyboard, surface) = keyboard_and_surface(&s);
+            let codes: Vec<u32> = (0..(INPUT_QUEUE_CAPACITY / 2 + 1) as u32).collect();
+            keyboard_enter(&s, keyboard, surface, &codes);
+            assert_eq!(queued(&s), [InputEvent::Reset, InputEvent::KeyboardEnter]);
+            assert_eq!(s.input.borrow().dropped(), 1);
+            assert!(s.input.borrow().keyboard_focused());
+            assert!(!s.input.borrow().held_keys().contains(0));
+            assert!(!s.input.borrow().held_keys().contains(32));
+        }
     }
 
     #[test]
@@ -4371,10 +5056,7 @@ mod tests {
         let connection = fake_connection();
         let s = &connection.state;
         s.callback.set(fake(s, 8));
-        s.input.borrow_mut().queue(InputEvent::Key {
-            key: Key::A,
-            pressed: true,
-        });
+        s.input.borrow_mut().queue(key_ev(Key::A, true));
         assert_eq!(connection.pending(), Event::Idle);
         s.callback.set(null_mut());
         assert!(matches!(connection.pending(), Event::Redraw { .. }));
@@ -4598,14 +5280,8 @@ mod tests {
                 InputEvent::PointerEnter {
                     position: [20., 20.]
                 },
-                InputEvent::PointerButton {
-                    button: PointerButton::LEFT,
-                    pressed: true
-                },
-                InputEvent::PointerButton {
-                    button: PointerButton::LEFT,
-                    pressed: false
-                },
+                btn(PointerButton::LEFT, true),
+                btn(PointerButton::LEFT, false),
                 InputEvent::PointerAxis {
                     axis: PointerAxis::VERTICAL,
                     value: 1.
