@@ -1861,15 +1861,23 @@ pub(super) fn validate_mesh_layers<const N: usize>(
     Ok(())
 }
 
-/// Reject a non-source-over batch before Vulkan submission.
-/// Fixed-function blending cannot express these modes over a
-/// translucent backdrop, so a blended batch is a caller error
-/// here instead of a silent source-over draw. Every submission
-/// route calls this: [`Renderer::present`] (and through it the
+/// Reject a non-source-over batch before Vulkan submission when
+/// the device cannot blend it. Fixed-function blending cannot
+/// express these modes over a translucent backdrop, so without
+/// the `blend-gpu` feature and a device offering coherent
+/// advanced blending a blended batch is a caller error here
+/// instead of a silent source-over draw. Every submission route
+/// calls this: [`Renderer::present`] (and through it the
 /// external renderer) and the callback loop behind [`run`],
 /// which submits through the GPU directly.
 #[cfg(feature = "blend")]
-fn validate_blend_layers<const N: usize>(frame: &crate::Composition<'_, N>) -> DrawResult {
+fn validate_blend_layers<const N: usize>(
+    frame: &crate::Composition<'_, N>,
+    supported: bool,
+) -> DrawResult {
+    if supported {
+        return Ok(());
+    }
     for layer in &frame.layers {
         if let Some(batch) = (*layer).batch()
             && !batch.blend_mode().is_source_over()
@@ -1889,6 +1897,19 @@ impl<const N: usize> Renderer<'_, N> {
             return c"unknown";
         }
         self.gpu.renderer()
+    }
+
+    /// Whether this renderer draws non-source-over blend modes.
+    /// True only when the device offers coherent
+    /// `VK_EXT_blend_operation_advanced` blending with a
+    /// non-premultiplied source. When false, presenting a
+    /// blended batch returns [`crate::Error::UnsupportedBlend`]
+    /// before drawing and the session stays usable, so a caller
+    /// can fall back to source-over or the CPU targets. Requires
+    /// the `blend-gpu` feature.
+    #[cfg(feature = "blend-gpu")]
+    pub fn blend_modes_supported(&self) -> bool {
+        !self.failed && self.gpu.advanced_blend()
     }
 
     fn check(&self) -> DrawResult {
@@ -2001,7 +2022,7 @@ impl<const N: usize> Renderer<'_, N> {
         // like a bad texture handle: the error returns without
         // latching `failed`.
         #[cfg(feature = "blend")]
-        validate_blend_layers(frame)?;
+        validate_blend_layers(frame, self.gpu.advanced_blend())?;
         let result = self.gpu.render(frame);
         self.failed = result.is_err();
         result
@@ -2229,6 +2250,19 @@ impl<'a, const N: usize> ExternalRenderer<'a, N> {
         self.renderer.name()
     }
 
+    /// Whether this renderer draws non-source-over blend modes,
+    /// as [`Renderer::blend_modes_supported`]. A renderer on
+    /// borrowed Vulkan handles always reports false: whether the
+    /// host enabled the advanced blend extension and its
+    /// coherent-operations feature cannot be queried from the
+    /// handles, so a blended batch there returns
+    /// [`crate::Error::UnsupportedBlend`]. Requires the
+    /// `blend-gpu` feature.
+    #[cfg(feature = "blend-gpu")]
+    pub fn blend_modes_supported(&self) -> bool {
+        self.renderer.blend_modes_supported()
+    }
+
     /// Buffer size in pixels presentations target.
     pub fn size(&self) -> [i32; 2] {
         self.window.size()
@@ -2443,7 +2477,7 @@ pub fn run_with_options(
                 // too, or a callback batch would draw source-over.
                 let composition = scene.composition();
                 #[cfg(feature = "blend")]
-                validate_blend_layers(&composition)?;
+                validate_blend_layers(&composition, renderer.gpu.advanced_blend())?;
                 renderer.gpu.render(&composition)?;
                 presented_once = true;
             }
@@ -2464,9 +2498,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     // The shared check both Vulkan submission routes run:
-    // `Renderer::present` and the `run` callback loop. A blended
-    // batch in any layer kind rejects; an empty blended batch
-    // and a source-over batch pass.
+    // `Renderer::present` and the `run` callback loop. On a
+    // device that cannot blend, a blended batch in any layer
+    // kind rejects; an empty blended batch and a source-over
+    // batch pass. A device that can blend accepts every kind.
     #[cfg(feature = "blend")]
     #[test]
     fn blend_validation_rejects_nonempty_blended_layers() {
@@ -2486,7 +2521,11 @@ mod tests {
                 camera: Camera::default(),
                 layers: [layer],
             };
-            assert_eq!(validate_blend_layers(&frame), Err(Error::UnsupportedBlend));
+            assert_eq!(
+                validate_blend_layers(&frame, false),
+                Err(Error::UnsupportedBlend)
+            );
+            assert_eq!(validate_blend_layers(&frame, true), Ok(()));
         }
 
         let mut empty = Batch::default();
@@ -2498,7 +2537,7 @@ mod tests {
             camera: Camera::default(),
             layers: [Layer::Flat(&empty), Layer::Flat(&over), Layer::Empty],
         };
-        assert_eq!(validate_blend_layers(&frame), Ok(()));
+        assert_eq!(validate_blend_layers(&frame, false), Ok(()));
     }
 
     #[cfg(feature = "soft-present")]

@@ -141,6 +141,22 @@ impl<'a, const N: usize> Gpu<'a, N> {
         self.ctx.name()
     }
 
+    /// Whether this device blends non-source-over batches. False
+    /// without the `blend-gpu` feature, on a device without the
+    /// advanced blend extension and coherent operations, and on
+    /// borrowed host handles whose enablement cannot be queried.
+    #[cfg(feature = "blend")]
+    pub fn advanced_blend(&self) -> bool {
+        #[cfg(feature = "blend-gpu")]
+        {
+            self.ctx.advanced_blend
+        }
+        #[cfg(not(feature = "blend-gpu"))]
+        {
+            false
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn fail_next(&mut self, error: Error) {
         self.fail_next = Some(error);

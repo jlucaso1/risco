@@ -497,10 +497,13 @@ impl Batch {
     /// uploads nothing and the next draw uses the new mode, so a
     /// retained batch can switch modes between frames. A
     /// non-source-over mode draws flat and backdrop layers on the
-    /// CPU targets through the scalar rasterizer; world layers
-    /// and the Vulkan renderer reject it with
-    /// [`Error::UnsupportedBlend`] before drawing. Clearing the
-    /// batch keeps the mode, like the vertex limit.
+    /// CPU targets through the scalar rasterizer. CPU world
+    /// layers reject it with [`Error::UnsupportedBlend`] before
+    /// drawing, and so does the Vulkan renderer unless the
+    /// `blend-gpu` feature is enabled and the device offers
+    /// coherent advanced blending, where flat, backdrop and
+    /// world layers all draw in the mode. Clearing the batch
+    /// keeps the mode, like the vertex limit.
     #[cfg(feature = "blend")]
     pub fn set_blend_mode(&mut self, mode: BlendMode) {
         self.blend_mode = mode;
