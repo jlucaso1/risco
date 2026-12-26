@@ -12,7 +12,14 @@ pub(crate) use crate::image::{UploadPlan, next_id};
 /// linear filtering. Callers build it per upload. Nothing stores it.
 /// Shared by the built-in font atlases and provider atlases, which
 /// reach the same single-channel upload.
-#[cfg(any(feature = "vector-font", feature = "font-atlas"))]
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        feature = "window",
+        any(feature = "vector-font", feature = "font-atlas")
+    ),
+    all(test, feature = "vector-font")
+))]
 pub(crate) fn coverage_to_rgba(coverage: &[u8]) -> DrawResult<Vec<u8>> {
     let bytes = coverage.len().checked_mul(4).ok_or(Error::InvalidFont)?;
     let mut rgba: Vec<u8> = Vec::new();
@@ -172,6 +179,10 @@ impl TexturedBatch {
     /// into a consumer that already holds the batch at that revision.
     /// Returns None when the journal no longer covers every change
     /// after `since` and the consumer must copy the whole batch.
+    #[cfg(any(
+        all(any(target_os = "linux", target_os = "windows"), feature = "window"),
+        test
+    ))]
     pub(crate) fn upload_plan(&self, since: u64) -> Option<[(u32, u32); 2]> {
         if since < self.covered_from {
             return None;
@@ -776,6 +787,7 @@ mod tests {
             layers: [crate::Layer::TexturedFlat(&batch)],
         };
         first.draw_composition(&scene)?;
+        #[cfg(feature = "std")]
         let want = first.pixels().to_vec();
         #[cfg(feature = "std")]
         {

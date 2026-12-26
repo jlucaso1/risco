@@ -17,7 +17,7 @@ Start with a preset. Name individual features only to pay for less.
 | `cpu` | Headless CPU renderer | `std`, `soft`, `drawing` |
 | `drawing` | Portable drawing core, no window or `std` | `vector`, `paint`, `mesh3d`, `image`, `text` |
 
-The default is `std` plus `window`: a window and the Vulkan renderer, no input. Core features are `std`, `window`, `input`, `textures`, `image`, `text`, `vector`, `paint` (gradients included), `mesh3d`, `soft` and `soft-present`. Advanced opt-ins are `vector-font` (native FreeType), `text-layout`, `font-provider`, `font-atlas`, `soft-executor`, `vulkan-damage`, `wake`, `embed`, `blend`, `blend-gpu`, `mask`, `color-space`, `tiles` and `pixel`. Callers compile only what they name.
+The default is `std` plus `window`: a window and the Vulkan renderer, no input. Core features are `std`, `window`, `input`, `textures`, `image`, `text`, `vector`, `paint` (gradients included), `mesh3d`, `soft` and `soft-present`. Advanced opt-ins are `vector-font` (native FreeType), `text-layout`, `font-provider`, `font-atlas`, `soft-executor`, `vulkan-damage`, `wake`, `embed`, `blend`, `blend-gpu`, `mask`, `color-space`, `tiles`, `pixel`, `clipboard`, `external-image` and `image-decode`. `textures`, `font-atlas` and `vector-font` no longer force `window`: a headless CPU build names `soft,textures` and compiles no window or Vulkan code, and `image` alone is plain CPU pixel ownership. Callers compile only what they name.
 
 Windowed builds migrated from a release with the OpenGL backend now need the system Vulkan loader. The `Error` variants `EglUnavailable`, `UnsupportedProfile`, `ContextCreation` and `DrawFailed` were removed, and `tools/compact.sh` takes no backend argument.
 
@@ -643,7 +643,7 @@ One Unicode scalar maps to one glyph. There is no shaping or grapheme clustering
 The optional `vector-font` feature uses FreeType on Linux and enables `textures`, `image` and `window`. Supply a font path, or let [vector-text](examples/vector-text.rs) look for a system font. The `image` feature alone owns and edits straight RGBA pixels on the CPU. That ownership is covered under [Draw textures](#draw-textures).
 
 ```sh
-cargo run --locked --release --features vector-font --example vector-text /path/to/font.ttf
+cargo run --locked --release --features window,vector-font --example vector-text /path/to/font.ttf
 ```
 
 `VectorFont::load(path, pixel_size, charset, fallback)` rasterizes up to 1,024 characters at a size of 1 to 256 pixels. The atlas uses one coverage byte per texel and leaves a one-pixel margin around each glyph. Each side is limited to 4,096 pixels. Read its dimensions and bytes with `font.coverage()`.
@@ -939,14 +939,14 @@ Two limits belong to the compositor and no API can move them. Wayland gives the 
 
 ## External OS integration
 
-The core implements no clipboard, drag and drop or accessibility. A caller that needs them gets `window.native_handle()` inside the `with_window` body and talks to the platform itself. On Wayland the handle carries the `wl_display` and the surface. On Windows it carries the `HWND`. The handle borrows the window, so the type stops it from outliving the call, and the pointers stay valid until `with_window` returns.
+Enable `clipboard` for text copy and paste through the window: `window.set_clipboard_text(text)` publishes a selection and `window.clipboard_text(&mut buffer)` reads one into a reused buffer, returning `false` when no usable text selection exists. Payloads cap at 4 MiB and invalid text returns `Error::Clipboard`; the window stays usable. Wayland uses the data device of the window seat and needs a recent input serial, so copy from a key or button handler. Windows uses `CF_UNICODETEXT`. Committed text still arrives as `InputEvent::Text`, and physical Ctrl+C, Ctrl+V, Ctrl+X and Ctrl+A presses still arrive as `Key` events for the caller to interpret. Whoever does not enable `clipboard` compiles none of it. The core implements no drag and drop or accessibility. A caller that needs them gets `window.native_handle()` inside the `with_window` body and talks to the platform itself. On Wayland the handle carries the `wl_display` and the surface. On Windows it carries the `HWND`. The handle borrows the window, so the type stops it from outliving the call, and the pointers stay valid until `with_window` returns.
 
 The contract has four rules. Use the pointers only on the thread that runs the `with_window` body, between `wait` calls. Never destroy, release or resize an object the core owns. Create peer objects from the display or the window yourself, and destroy each one before the body returns. Dispatch stays with the core, because its loop owns the connection. An extra `wl_display_roundtrip` on the window thread between waits only flushes queued requests and dispatches pending events into the same queues, which is how a paste reads its pipe after asking for it.
 
-[External](examples/external.rs) walks the whole route. It keeps a text buffer, copies and pastes through its own Wayland data device or Win32 clipboard, asks for the text or pointer shape by hit test, lays out from `window.buffer_scale()`, and wakes an idle loop after a worker thread publishes text. It needs the manual loop, so `run` users who need a handle or a cursor shape switch to `with_window` as they already do for Escape as input.
+[External](examples/external.rs) walks the route that remains external. It keeps a text buffer, copies and pastes through the core `clipboard` feature, asks for the text or pointer shape by hit test, lays out from `window.buffer_scale()`, and wakes an idle loop after a worker thread publishes text. It needs the manual loop, so `run` users who need a handle or a cursor shape switch to `with_window` as they already do for Escape as input.
 
 ```sh
-cargo run --locked --release --features input,wake --example external
+cargo run --locked --release --features clipboard,wake --example external
 ```
 
 ## Embedding in a foreign window and loop
@@ -1002,7 +1002,7 @@ The queue holds 64 events and coalesces consecutive motion. Under pressure it dr
 The [textures example](examples/textures.rs) uploads an RGBA image, draws it under a flat overlay and changes its colors on Space.
 
 ```sh
-cargo run --locked --release --features textures --example textures
+cargo run --locked --release --features window,textures --example textures
 ```
 
 `Image::new(width, height, pixels)` copies packed straight RGBA bytes, top row first. `Image::from_vec` adopts a `Vec<u8>` without copying when capacity equals length. Excess capacity is released on adoption and that shrink can copy once, so reserve exactly for the no-copy path. Straight bytes are not premultiplied like `Offscreen` storage. Convert with `Offscreen::write_straight` first. Dimensions must be nonzero and the byte count must be exactly four per pixel. This ownership needs only the `image` feature and runs on the CPU. For a GPU texture, enable `textures` and create it once with `renderer.create_texture(&image)`. The renderer checks the device size limit. The soft CPU renderer takes the same call on the target, `target.create_texture(&image)`, with slot rules that mirror the GPU ones. See the soft renderer section above.
@@ -1025,6 +1025,10 @@ fn crop(batch: &mut risco::TexturedBatch, image: risco::Texture) -> risco::DrawR
 ```
 
 For a smaller upload or a CPU-only region edit, use `image.write_rect(ImageRect::new(x, y, width, height), pixels)` for tight rows or `image.edit_rect(rect, |row| ...)` once per row. Both validate the rectangle and byte count before changing any pixel and return `Error::InvalidImage` on bad input. The image keeps the last two edited rectangles. `update_texture` uploads the smallest rectangle covering every edit since that texture's last upload, separately per texture. A texture that missed more edits than the history holds takes a full upload. Editing through `pixels_mut()` counts as the whole image. Vulkan retains up to 4 MiB of staging storage for updates, and creating a static texture leaves it unchanged.
+
+Enable `external-image` to draw frames another producer owns, such as a video decoder or a camera, without adopting their pixels. `ExternalImage::new(width, height, stride_bytes, format, pixels)` borrows straight-alpha RGBA8 or BGRA8 rows with any stride at or past the tight row size, and `ImageLease::new(image, release)` lends the frame with a release callback that runs exactly once, on explicit `release()` or on drop, including error and panic paths. Consumers borrow the lease and never release it. On the CPU, `target.draw_external_image(&lease, dst, tint)` samples the leased rows in place with the same bilinear clamp-to-edge rule as soft textures: no slot copy and no allocation. On Vulkan, `renderer.create_external_texture(&lease)` and `renderer.update_external_texture(texture, &lease)` copy the leased rows straight into the existing staging storage, swizzling BGRA during that copy, so no owned `Image` or intermediate frame is built; the slot size is fixed at creation and the format may change between frames. The upload completes before the call returns, so the producer may reuse the frame afterwards. This is a lease plus direct upload, not DMA-BUF, D3D shared-handle or Vulkan external-memory import; a protected frame that must never become a sampleable texture stays with the platform compositor.
+
+Enable `image-decode` for bounded image intake with no third-party decoder. `probe_image(bytes)` reads only the header and reports format and dimensions for PNG, JPEG, WebP, GIF, BMP and PPM/PGM, rejecting truncated or inconsistent headers without allocating. `decode_image(bytes, limits)` decodes uncompressed BMP and binary PPM/PGM into straight RGBA under `DecodeLimits`, which cap width, height and pixel count before any allocation. Formats that need a real codec, such as JPEG and PNG backdrops, plug in through the object-safe `ImageDecoder` trait: `decode_image_with(&decoder, bytes, limits)` checks probed dimensions against the limits before the decoder runs and validates the returned image against both, so a consumer decoder backed by a platform codec or FFmpeg inherits the same bounds. Whoever enables neither feature compiles none of it.
 
 ## Compare CPU rotation
 

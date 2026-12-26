@@ -5,7 +5,7 @@ use crate::PixelFormat;
 #[cfg(all(feature = "soft-executor", not(feature = "std"), not(test)))]
 use crate::float::Float as _;
 use crate::offscreen::{
-    Node, Span, Target, blend_over_stored_straight, clamp_ceil_u32, clamp_floor_u32,
+    Node, Span, Target, blend_straight_over_stored, clamp_ceil_u32, clamp_floor_u32,
     covered_weights, ordered_nodes, rect_span_z, src_from_weights, weights_at,
 };
 #[cfg(any(feature = "std", feature = "soft-executor"))]
@@ -17,23 +17,6 @@ use alloc::vec::Vec;
 use core::simd::Simd;
 #[cfg(all(target_arch = "x86_64", any(feature = "std", target_feature = "avx2")))]
 use core::simd::prelude::*;
-
-/// Blend one premultiplied destination pixel source-over with a
-/// straight f64 source in `[0, 1]` channels. This is the f64 blend
-/// the scalar gradient path uses, with the source supplied
-/// directly so world triangles can feed perspective-correct colors.
-pub(crate) fn blend_src_over(pixel: &mut [u8; 4], src: [f64; 4]) {
-    let alpha = src[3].clamp(0., 1.);
-    let rest = 1. - alpha;
-    for (channel, &source) in src[..3].iter().enumerate() {
-        let dst = f64::from(pixel[channel]) / 255.;
-        let blended = (source.clamp(0., 1.) * alpha + dst * rest).clamp(0., 1.);
-        pixel[channel] = (blended * 255. + 0.5) as u8;
-    }
-    let dst_alpha = f64::from(pixel[3]) / 255.;
-    let blended = (alpha + dst_alpha * rest).clamp(0., 1.);
-    pixel[3] = (blended * 255. + 0.5) as u8;
-}
 
 /// Round to the nearest integer with the libm `round` result,
 /// without the call. Callers feed it resync values bounded by
@@ -4040,17 +4023,7 @@ impl Target<'_> {
         }
         let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
         let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
-        match self.format {
-            PixelFormat::Rgba8Premultiplied => blend_src_over(pixel, src),
-            PixelFormat::Bgra8Premultiplied => {
-                let mut logical = self.format.load_premultiplied(*pixel);
-                blend_src_over(&mut logical, src);
-                *pixel = self.format.store_premultiplied(logical);
-            }
-            PixelFormat::Rgba8Straight | PixelFormat::Bgra8Straight => {
-                blend_over_stored_straight(pixel, src, self.format.swap_rb());
-            }
-        }
+        blend_straight_over_stored(pixel, src, self.format);
         self.depth[depth_index] = depth32;
         if depth32 < self.depth_min {
             self.depth_min = depth32;

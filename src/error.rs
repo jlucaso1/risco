@@ -164,6 +164,13 @@ pub enum Error {
     /// was drawn or delivered. Requires the `tiles` feature.
     #[cfg(feature = "tiles")]
     InvalidTile,
+    /// The clipboard could not be read or written: no selection,
+    /// an unsupported or oversized payload, invalid text, or the
+    /// platform refused the transfer. The window stays usable;
+    /// retry after a fresh focus or press. Requires the
+    /// `clipboard` feature.
+    #[cfg(feature = "clipboard")]
+    Clipboard,
 }
 
 impl core::fmt::Display for Error {
@@ -227,6 +234,10 @@ impl core::fmt::Display for Error {
             }
             #[cfg(feature = "tiles")]
             Self::InvalidTile => "invalid tile. The tile position is outside the grid",
+            #[cfg(feature = "clipboard")]
+            Self::Clipboard => {
+                "clipboard transfer failed. No usable selection or the platform refused it"
+            }
         };
         f.write_str(text)
     }

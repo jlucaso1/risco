@@ -1214,3 +1214,60 @@ fn texture_churn_keeps_stale_handles_invalid() -> DrawResult {
         gpu.update_texture(tail_new, &image)
     })
 }
+
+#[cfg(feature = "external-image")]
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn external_lease_uploads_strided_bgra_and_replaces_whole() -> DrawResult {
+    use crate::{ExternalFormat, ExternalImage, ImageLease};
+    use core::cell::Cell;
+    Connection::with_window(c"Risco external texture test", [320, 240], |window| {
+        let mut gpu = Gpu::open(window)?;
+        // 2x2 BGRA at stride 12 with poisoned padding. Logical
+        // texels: red, green / blue, white.
+        let bgra: [u8; 20] = [
+            0, 0, 255, 255, 0, 255, 0, 255, 0xEE, 0xEE, 0xEE, 0xEE, //
+            255, 0, 0, 255, 255, 255, 255, 255,
+        ];
+        let releases = Cell::new(0);
+        let lease = ImageLease::new(
+            ExternalImage::new(2, 2, 12, ExternalFormat::Bgra8, &bgra)?,
+            || releases.set(releases.get() + 1),
+        );
+        let texture = gpu.create_external_texture(&lease)?;
+        assert_eq!(releases.get(), 0, "the consumer never releases");
+        lease.release();
+        assert_eq!(releases.get(), 1);
+        let shown = render_texture(&mut gpu, window, texture)?;
+        assert!(close_texel(texel(&shown, window, 0, 0), [255, 0, 0]));
+        assert!(close_texel(texel(&shown, window, 1, 0), [0, 255, 0]));
+        assert!(close_texel(texel(&shown, window, 0, 1), [0, 0, 255]));
+        assert!(close_texel(texel(&shown, window, 1, 1), [255, 255, 255]));
+
+        // The next frame may switch byte order at the same size.
+        let rgba = [0u8, 255, 255, 255].repeat(4);
+        let lease =
+            ImageLease::without_release(ExternalImage::new(2, 2, 8, ExternalFormat::Rgba8, &rgba)?);
+        gpu.update_external_texture(texture, &lease)?;
+        let shown = render_texture(&mut gpu, window, texture)?;
+        assert!(close_texel(texel(&shown, window, 0, 0), [0, 255, 255]));
+
+        // A size mismatch rejects before upload and the slot
+        // keeps the previous frame.
+        let wrong = [255u8; 4];
+        let lease = ImageLease::without_release(ExternalImage::new(
+            1,
+            1,
+            4,
+            ExternalFormat::Rgba8,
+            &wrong,
+        )?);
+        assert_eq!(
+            gpu.update_external_texture(texture, &lease),
+            Err(crate::Error::InvalidImage)
+        );
+        let shown = render_texture(&mut gpu, window, texture)?;
+        assert!(close_texel(texel(&shown, window, 0, 0), [0, 255, 255]));
+        gpu.destroy_texture(texture)
+    })
+}

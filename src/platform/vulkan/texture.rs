@@ -4,6 +4,8 @@ use super::{
     memory::{self, Buffer},
 };
 use crate::{Composition, DrawResult, Error, Image, ImageRect, Texture};
+#[cfg(feature = "external-image")]
+use crate::{ExternalImage, ImageLease};
 
 // Retained staging never grows past this. Bigger uploads use a one-off
 // buffer, so a single large image cannot pin a large staging allocation
@@ -23,9 +25,10 @@ struct SlotSpec {
 /// What a slot holds. An image slot tracks the image id. A font slot
 /// tracks its owning dynamic font, and only vector-font builds can
 /// create one. A provider slot holds a generic coverage page whose
-/// bytes the caller replaces whole. A fixed font slot owns neither
-/// and never updates. The revision last uploaded sits beside the
-/// identity.
+/// bytes the caller replaces whole. An external slot holds leased
+/// producer frames of one fixed size, replaced whole per lease. A
+/// fixed font slot owns neither and never updates. The revision
+/// last uploaded sits beside the identity.
 #[derive(Clone, Copy, Default)]
 enum SlotIdentity {
     Image {
@@ -37,6 +40,8 @@ enum SlotIdentity {
     },
     #[cfg(feature = "font-atlas")]
     Provider,
+    #[cfg(feature = "external-image")]
+    External,
     #[default]
     FixedFont,
 }
@@ -67,10 +72,80 @@ impl UploadKind {
 
 struct UploadSpec<'a> {
     source: &'a [u8],
-    source_width: u32,
+    /// Byte distance between source row starts. Packed sources
+    /// pass `width * bytes_per_texel`; a leased external frame
+    /// passes its producer stride, padding included.
+    source_stride: usize,
     bytes_per_texel: usize,
+    /// Swap red and blue per texel during the staging copy, for
+    /// BGRA external frames. The slot format stays
+    /// `R8G8B8A8_UNORM` either way, so a later frame may change
+    /// byte order without recreating the texture, and no extra
+    /// full-frame allocation ever appears.
+    swap_rb: bool,
     rect: ImageRect,
     kind: UploadKind,
+}
+
+/// Copy validated upload rows into tight staging bytes. The
+/// caller proved the rectangle fits the source stride and
+/// length; `dst` holds exactly `rect.width * rect.height *
+/// bytes_per_texel` bytes. Padding between source rows is never
+/// read, and `swap_rb` exchanges red and blue in place during
+/// the copy, so BGRA costs no intermediate frame.
+fn copy_upload_rows(
+    dst: &mut [u8],
+    source: &[u8],
+    source_stride: usize,
+    rect: ImageRect,
+    bytes_per_texel: usize,
+    swap_rb: bool,
+) {
+    let row_bytes = rect.width as usize * bytes_per_texel;
+    if !swap_rb && rect.x == 0 && row_bytes == source_stride {
+        // Full-width packed rows are contiguous in the source, so
+        // one copy replaces the per-row loop.
+        let start = rect.y as usize * source_stride;
+        dst.copy_from_slice(&source[start..start + dst.len()]);
+        return;
+    }
+    for row in 0..rect.height as usize {
+        let start = (rect.y as usize + row) * source_stride + rect.x as usize * bytes_per_texel;
+        let src = &source[start..start + row_bytes];
+        let dst = &mut dst[row * row_bytes..(row + 1) * row_bytes];
+        if swap_rb {
+            for (dst, src) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0)
+            {
+                *dst = [src[2], src[1], src[0], src[3]];
+            }
+        } else {
+            dst.copy_from_slice(src);
+        }
+    }
+}
+
+/// Whether one slot may take a leased frame: external slots
+/// only, at the size the slot was created with. Byte order may
+/// change between frames because the staging copy swizzles into
+/// the one slot format. Checked before any upload work, so a
+/// rejected frame leaves the slot and the device untouched.
+#[cfg(feature = "external-image")]
+fn validate_external_update(
+    identity: SlotIdentity,
+    slot_width: u32,
+    slot_height: u32,
+    image: ExternalImage<'_>,
+) -> DrawResult {
+    match identity {
+        SlotIdentity::External if slot_width == image.width() && slot_height == image.height() => {
+            Ok(())
+        }
+        _ => Err(Error::InvalidImage),
+    }
 }
 
 #[derive(Default)]
@@ -372,8 +447,9 @@ impl TextureStore {
     fn upload(&mut self, ctx: &Context, image: vk::Image, spec: UploadSpec<'_>) -> Result<()> {
         let UploadSpec {
             source,
-            source_width,
+            source_stride,
             bytes_per_texel,
+            swap_rb,
             rect,
             kind,
         } = spec;
@@ -384,17 +460,18 @@ impl TextureStore {
         // Every offset and length the copy below touches is checked
         // in u64 before any pointer arithmetic. The last touched
         // source byte bounds both copy shapes, contiguous and per row.
-        let right = u64::from(rect.x) + u64::from(rect.width);
+        let right_bytes = (u64::from(rect.x) + u64::from(rect.width)) * bytes_per_texel as u64;
         let bottom = u64::from(rect.y) + u64::from(rect.height);
-        let stride = u64::from(source_width) * bytes_per_texel as u64;
+        let stride = source_stride as u64;
         let last_row_end = bottom
             .checked_mul(stride)
             .and_then(|rows| rows.checked_sub(stride))
-            .and_then(|skip| skip.checked_add(right * bytes_per_texel as u64));
+            .and_then(|skip| skip.checked_add(right_bytes));
         if bytes_per_texel == 0
+            || (swap_rb && bytes_per_texel != 4)
             || rect.width == 0
             || rect.height == 0
-            || right > u64::from(source_width)
+            || right_bytes > stride
             || last_row_end.is_none_or(|end| end > source.len() as u64)
         {
             return Err(Error::InvalidImage);
@@ -424,32 +501,22 @@ impl TextureStore {
             return Err(Error::InvalidImage);
         }
         // SAFETY: The staging allocation is host visible with capacity at
-        // least `bytes` of mapped storage. Each row copy initializes its
-        // slice of that storage from the validated source rows without
-        // forming a reference to uninitialized bytes. Both staging forms
-        // live until the fence wait below, and fresh images cannot be bound
-        // by any submission yet.
-        unsafe {
-            let row_bytes = rect.width as usize * bytes_per_texel;
-            let stride = source_width as usize * bytes_per_texel;
-            if rect.x == 0 && rect.width == source_width {
-                // Full-width rows are contiguous in the source, so one
-                // copy replaces the per-row loop.
-                let src = source.as_ptr().add(rect.y as usize * stride);
-                std::ptr::copy_nonoverlapping(src, staging.data, bytes);
-            } else {
-                for row in 0..rect.height as usize {
-                    let src = source.as_ptr().add(
-                        ((rect.y as usize + row) * stride) + rect.x as usize * bytes_per_texel,
-                    );
-                    std::ptr::copy_nonoverlapping(
-                        src,
-                        staging.data.add(row * row_bytes),
-                        row_bytes,
-                    );
-                }
-            }
-        }
+        // least `bytes` of mapped storage, so the slice below covers
+        // exactly the bytes this upload writes. The row copy initializes
+        // it from the validated source rows. Both staging forms live
+        // until the fence wait below, and fresh images cannot be bound
+        // by any submission yet. The leased source bytes, when the
+        // source is an external frame, are read only in this copy, so
+        // the producer may reuse its frame once the call returns.
+        let staging_bytes = unsafe { std::slice::from_raw_parts_mut(staging.data, bytes) };
+        copy_upload_rows(
+            staging_bytes,
+            source,
+            source_stride,
+            rect,
+            bytes_per_texel,
+            swap_rb,
+        );
         let cmd = self.handles.upload_command;
         let fence = self.handles.upload_fence;
         let subresource = memory::subresource_range(vk::IMAGE_ASPECT_COLOR_BIT);
@@ -574,8 +641,9 @@ impl<const N: usize> super::Gpu<'_, N> {
         slot: LiveSlot,
         reuse: Option<usize>,
         source: &[u8],
-        source_width: u32,
+        source_stride: usize,
         bytes_per_texel: usize,
+        swap_rb: bool,
     ) -> DrawResult<Texture> {
         let full = ImageRect::new(0, 0, slot.width, slot.height);
         self.textures.upload(
@@ -583,8 +651,9 @@ impl<const N: usize> super::Gpu<'_, N> {
             slot.image,
             UploadSpec {
                 source,
-                source_width,
+                source_stride,
                 bytes_per_texel,
+                swap_rb,
                 rect: full,
                 kind: UploadKind::Fresh,
             },
@@ -609,7 +678,14 @@ impl<const N: usize> super::Gpu<'_, N> {
                 components: vk::ComponentMapping::default(),
             },
         )?;
-        self.upload_and_install(slot, reuse, image.pixels(), image.width(), 4)
+        self.upload_and_install(
+            slot,
+            reuse,
+            image.pixels(),
+            image.width() as usize * 4,
+            4,
+            false,
+        )
     }
 
     #[cfg(feature = "vector-font")]
@@ -697,7 +773,14 @@ impl<const N: usize> super::Gpu<'_, N> {
                 components,
             },
         )?;
-        self.upload_and_install(slot, reuse, &source, width, bytes_per_texel)
+        self.upload_and_install(
+            slot,
+            reuse,
+            &source,
+            width as usize * bytes_per_texel,
+            bytes_per_texel,
+            false,
+        )
     }
 
     /// Copy the atlas rectangle dirtied since this texture last
@@ -720,6 +803,8 @@ impl<const N: usize> super::Gpu<'_, N> {
             let slot = self.textures.slot(texture)?;
             match slot.identity {
                 SlotIdentity::Image { .. } => return Err(Error::InvalidTexture),
+                #[cfg(feature = "external-image")]
+                SlotIdentity::External => return Err(Error::InvalidTexture),
                 // A fixed font slot owns no dynamic font id, so it fails
                 // the font check the zero id used to fail.
                 SlotIdentity::FixedFont => return Err(Error::InvalidFont),
@@ -759,8 +844,9 @@ impl<const N: usize> super::Gpu<'_, N> {
             image_handle,
             UploadSpec {
                 source: &source,
-                source_width: font.atlas_width(),
+                source_stride: font.atlas_width() as usize * bytes_per_texel,
                 bytes_per_texel,
+                swap_rb: false,
                 rect,
                 kind: UploadKind::Update,
             },
@@ -814,6 +900,8 @@ impl<const N: usize> super::Gpu<'_, N> {
             let slot = self.textures.slot(texture)?;
             match slot.identity {
                 SlotIdentity::Image { .. } => return Err(Error::InvalidTexture),
+                #[cfg(feature = "external-image")]
+                SlotIdentity::External => return Err(Error::InvalidTexture),
                 SlotIdentity::FixedFont => return Err(Error::InvalidFont),
                 #[cfg(feature = "vector-font")]
                 SlotIdentity::Font { .. } => return Err(Error::InvalidFont),
@@ -841,8 +929,9 @@ impl<const N: usize> super::Gpu<'_, N> {
             image_handle,
             UploadSpec {
                 source: &source,
-                source_width: atlas.width,
+                source_stride: atlas.width as usize * bytes_per_texel,
                 bytes_per_texel,
+                swap_rb: false,
                 rect: ImageRect::new(0, 0, atlas.width, atlas.height),
                 kind: UploadKind::Update,
             },
@@ -877,8 +966,9 @@ impl<const N: usize> super::Gpu<'_, N> {
             image_handle,
             UploadSpec {
                 source: image.pixels(),
-                source_width: image.width(),
+                source_stride: image.width() as usize * 4,
                 bytes_per_texel: 4,
+                swap_rb: false,
                 rect,
                 kind: UploadKind::Update,
             },
@@ -887,6 +977,85 @@ impl<const N: usize> super::Gpu<'_, N> {
             slot.revision = image.revision;
         }
         Ok(())
+    }
+
+    /// Upload one leased external frame into a new texture slot.
+    /// The leased rows copy straight into staging at the
+    /// producer stride, BGRA swizzling during that copy, and the
+    /// upload fence is waited before returning, so on `Ok` the
+    /// upload has completed and the producer may reuse or
+    /// release the frame at once. On error no slot is installed
+    /// and the leased bytes are likewise never read again. The
+    /// lease itself is borrowed and never released here.
+    #[cfg(feature = "external-image")]
+    pub(crate) fn create_external_texture<R: FnOnce()>(
+        &mut self,
+        lease: &ImageLease<'_, R>,
+    ) -> DrawResult<Texture> {
+        #[cfg(test)]
+        if let Some(error) = self.fail_next.take() {
+            return Err(error);
+        }
+        let image = lease.image();
+        let reuse = self.reuse_slot()?;
+        let slot = self.textures.create_slot(
+            &self.ctx,
+            SlotSpec {
+                width: image.width(),
+                height: image.height(),
+                identity: SlotIdentity::External,
+                revision: 0,
+                format: vk::FORMAT_R8G8B8A8_UNORM,
+                components: vk::ComponentMapping::default(),
+            },
+        )?;
+        self.upload_and_install(
+            slot,
+            reuse,
+            image.pixels(),
+            image.stride_bytes(),
+            4,
+            image.format().swap_rb(),
+        )
+    }
+
+    /// Replace an external texture whole from the next leased
+    /// frame. The texture must come from
+    /// `create_external_texture` at the same size; byte order
+    /// may change between frames. Handle and size are validated
+    /// before any upload work, so a rejected frame leaves the
+    /// slot untouched. Completion and lease rules match
+    /// `create_external_texture`: the fence wait settles before
+    /// returning, on success and on failure alike the leased
+    /// bytes are never read again.
+    #[cfg(feature = "external-image")]
+    pub(crate) fn update_external_texture<R: FnOnce()>(
+        &mut self,
+        texture: Texture,
+        lease: &ImageLease<'_, R>,
+    ) -> DrawResult {
+        #[cfg(test)]
+        if let Some(error) = self.fail_next.take() {
+            return Err(error);
+        }
+        let image = lease.image();
+        let image_handle = {
+            let slot = self.textures.slot(texture)?;
+            validate_external_update(slot.identity, slot.width, slot.height, image)?;
+            slot.image
+        };
+        self.textures.upload(
+            &self.ctx,
+            image_handle,
+            UploadSpec {
+                source: image.pixels(),
+                source_stride: image.stride_bytes(),
+                bytes_per_texel: 4,
+                swap_rb: image.format().swap_rb(),
+                rect: ImageRect::new(0, 0, image.width(), image.height()),
+                kind: UploadKind::Update,
+            },
+        )
     }
 
     // Resident retained staging bytes. Creation leaves this at zero.
@@ -924,8 +1093,8 @@ impl<const N: usize> super::Gpu<'_, N> {
 
 #[cfg(test)]
 mod tests {
-    use super::upload_outcome;
-    use crate::Error;
+    use super::{copy_upload_rows, upload_outcome};
+    use crate::{Error, ImageRect};
 
     #[test]
     fn idle_device_loss_overrides_the_wait_error() {
@@ -950,5 +1119,87 @@ mod tests {
             upload_outcome(Err(Error::OutOfMemory), None, false),
             Err(Error::OutOfMemory)
         );
+    }
+
+    #[test]
+    fn staging_copy_honors_stride_padding_and_bgra_swap() {
+        // 2x2 BGRA at stride 12 with poisoned padding: staging
+        // receives tight RGBA, padding never read.
+        let source: [u8; 20] = [
+            30, 20, 10, 255, 70, 60, 50, 128, 0xEE, 0xEE, 0xEE, 0xEE, //
+            110, 100, 90, 64, 150, 140, 130, 0,
+        ];
+        let mut dst = [0u8; 16];
+        copy_upload_rows(&mut dst, &source, 12, ImageRect::new(0, 0, 2, 2), 4, true);
+        assert_eq!(
+            dst,
+            [
+                10, 20, 30, 255, 50, 60, 70, 128, //
+                90, 100, 110, 64, 130, 140, 150, 0,
+            ]
+        );
+
+        // The same rows without the swap copy verbatim, and a
+        // sub-rectangle reads only its own texels.
+        let mut dst = [0u8; 8];
+        copy_upload_rows(&mut dst, &source, 12, ImageRect::new(1, 0, 1, 2), 4, false);
+        assert_eq!(dst, [70, 60, 50, 128, 150, 140, 130, 0]);
+
+        // Packed full-width rows take the contiguous copy.
+        let packed: [u8; 16] = core::array::from_fn(|i| i as u8);
+        let mut dst = [0u8; 16];
+        copy_upload_rows(&mut dst, &packed, 8, ImageRect::new(0, 0, 2, 2), 4, false);
+        assert_eq!(dst, packed);
+    }
+
+    #[cfg(feature = "external-image")]
+    #[test]
+    fn external_update_validation_rejects_before_upload() {
+        use super::{SlotIdentity, validate_external_update};
+        use crate::{ExternalFormat, ExternalImage};
+        let pixels = [0u8; 64];
+        let frame = |width, height, format| {
+            ExternalImage::new(width, height, width as usize * 4, format, &pixels).unwrap()
+        };
+        // Same size in either byte order is accepted, repeatedly:
+        // format may change between leased frames.
+        for _ in 0..2 {
+            assert_eq!(
+                validate_external_update(
+                    SlotIdentity::External,
+                    2,
+                    2,
+                    frame(2, 2, ExternalFormat::Rgba8)
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                validate_external_update(
+                    SlotIdentity::External,
+                    2,
+                    2,
+                    frame(2, 2, ExternalFormat::Bgra8)
+                ),
+                Ok(())
+            );
+        }
+        // Size mismatch and non-external slots reject, which the
+        // caller checks before any upload work begins.
+        for (identity, width, height) in [
+            (SlotIdentity::External, 3, 2),
+            (SlotIdentity::External, 2, 1),
+            (SlotIdentity::Image { id: 1 }, 2, 2),
+            (SlotIdentity::FixedFont, 2, 2),
+        ] {
+            assert_eq!(
+                validate_external_update(
+                    identity,
+                    2,
+                    2,
+                    frame(width, height, ExternalFormat::Rgba8)
+                ),
+                Err(Error::InvalidImage)
+            );
+        }
     }
 }

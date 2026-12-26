@@ -519,6 +519,47 @@ pub(crate) fn blend_over_stored_straight(pixel: &mut [u8; 4], src: [f64; 4], swa
     *pixel = out;
 }
 
+/// Source-over one straight f64 source, in `[0, 1]` channels,
+/// over a premultiplied RGBA stored pixel. This is the f64 blend
+/// the scalar gradient path uses, with the source supplied
+/// directly so textured and external fragments can feed filtered
+/// colors.
+#[cfg(any(feature = "soft", feature = "external-image"))]
+pub(crate) fn blend_over_stored_premultiplied(pixel: &mut [u8; 4], src: [f64; 4]) {
+    let alpha = src[3].clamp(0., 1.);
+    let rest = 1. - alpha;
+    for (channel, &source) in src[..3].iter().enumerate() {
+        let dst = f64::from(pixel[channel]) / 255.;
+        let blended = (source.clamp(0., 1.) * alpha + dst * rest).clamp(0., 1.);
+        pixel[channel] = (blended * 255. + 0.5) as u8;
+    }
+    let dst_alpha = f64::from(pixel[3]) / 255.;
+    let blended = (alpha + dst_alpha * rest).clamp(0., 1.);
+    pixel[3] = (blended * 255. + 0.5) as u8;
+}
+
+/// Source-over one straight f64 source over a stored pixel,
+/// converting by the target storage format. Premultiplied
+/// storage blends in logical RGBA order and converts back on
+/// store. Straight storage enters the blend unmodified, so a
+/// fully transparent source leaves its bytes alone. The soft
+/// textured sampler and the external-image draw share this one
+/// decision, so their pixels cannot drift apart by format.
+#[cfg(any(feature = "soft", feature = "external-image"))]
+pub(crate) fn blend_straight_over_stored(pixel: &mut [u8; 4], src: [f64; 4], format: PixelFormat) {
+    match format {
+        PixelFormat::Rgba8Premultiplied => blend_over_stored_premultiplied(pixel, src),
+        PixelFormat::Bgra8Premultiplied => {
+            let mut logical = format.load_premultiplied(*pixel);
+            blend_over_stored_premultiplied(&mut logical, src);
+            *pixel = format.store_premultiplied(logical);
+        }
+        PixelFormat::Rgba8Straight | PixelFormat::Bgra8Straight => {
+            blend_over_stored_straight(pixel, src, format.swap_rb());
+        }
+    }
+}
+
 /// A reusable RGBA8 image that draws flat batches on the CPU.
 ///
 /// Rows run from the top of the image. Each pixel is four bytes in red,
@@ -1018,6 +1059,42 @@ impl Offscreen {
     /// draws nothing and costs no per-pixel work.
     pub fn draw_batch(&mut self, batch: &Batch) {
         self.target().draw_batch_z::<false>(batch);
+    }
+
+    /// Draw one leased external frame into `dst`, sampling the
+    /// borrowed pixels in place. Requires the `external-image`
+    /// feature; the `soft` feature is not needed.
+    ///
+    /// Sampling is bilinear with clamp to edge over the straight
+    /// leased texels, stride padding never read and BGRA swapped
+    /// per texel, matching the soft textured sampler and the
+    /// Vulkan sampler state. The straight `tint` multiplies
+    /// every sampled channel, alpha included, and the product
+    /// composites source-over into this target's storage format.
+    /// A destination pixel is covered when its center lies in
+    /// the half-open `dst`, and pixels outside the target clip
+    /// away. No slot copy is made and nothing allocates: the
+    /// only writes are the destination pixels.
+    ///
+    /// The lease is borrowed, never released here; after this
+    /// call returns, success or failure, the leased bytes are
+    /// never read again and the producer may reuse the frame.
+    /// A negative or non-finite `dst` extent returns
+    /// [`Error::InvalidGeometry`] before anything is touched,
+    /// so the target keeps its pixels. A zero extent and a
+    /// fully offscreen `dst` draw nothing and return `Ok`.
+    #[cfg(feature = "external-image")]
+    pub fn draw_external_image<R: FnOnce()>(
+        &mut self,
+        lease: &crate::ImageLease<'_, R>,
+        dst: crate::Rect,
+        tint: Color,
+    ) -> DrawResult {
+        // Validate before materializing a deferred clear, so an
+        // invalid destination mutates nothing at all.
+        crate::external_image::validate_dst(dst)?;
+        self.materialize_pending();
+        crate::external_image::draw_into(&mut self.target(), lease.image(), dst, tint)
     }
 
     /// Draw one batch with a compile-time blend function, with
@@ -1655,6 +1732,22 @@ impl<'a> SurfaceMut<'a> {
     /// surface format.
     pub fn draw_batch(&mut self, batch: &Batch) {
         self.target().draw_batch_z::<false>(batch);
+    }
+
+    /// Draw one leased external frame into `dst`, as
+    /// [`Offscreen::draw_external_image`] describes, blending
+    /// against the bytes already in the borrowed memory read in
+    /// the surface format. Padding bytes stay untouched and
+    /// nothing allocates. Requires the `external-image`
+    /// feature.
+    #[cfg(feature = "external-image")]
+    pub fn draw_external_image<R: FnOnce()>(
+        &mut self,
+        lease: &crate::ImageLease<'_, R>,
+        dst: crate::Rect,
+        tint: Color,
+    ) -> DrawResult {
+        crate::external_image::draw_into(&mut self.target(), lease.image(), dst, tint)
     }
 
     /// Draw one batch with a compile-time blend function, as

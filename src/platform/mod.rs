@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod checks;
+#[cfg(feature = "clipboard")]
+mod clipboard;
 #[cfg(feature = "input")]
 mod input;
 mod vulkan;
@@ -791,8 +793,8 @@ pub enum Event {
 }
 
 /// Borrowed native objects of the open window, for suites the core
-/// does not implement such as clipboard, drag and drop or a custom
-/// text input client. Get one from [`Window::native_handle`]. The
+/// does not implement such as drag and drop or a custom text
+/// input client. Get one from [`Window::native_handle`]. The
 /// pointers stay owned by the core for the whole `with_window`
 /// call and must never be destroyed, released or freed by the
 /// caller. Use them only on the thread that runs the `with_window`
@@ -1176,6 +1178,52 @@ impl Window<'_> {
     #[cfg(feature = "input")]
     pub fn set_close_on_escape(&mut self, enabled: bool) {
         self.0.set_close_on_escape(enabled);
+    }
+
+    /// Publish `text` as the clipboard selection, replacing any
+    /// previous one. Call it while handling the press that asked
+    /// for the copy, such as Ctrl+C, Ctrl+X or a copy button:
+    /// Wayland matches the request to the latest input serial
+    /// and can refuse it without one, which returns
+    /// [`crate::Error::Clipboard`]. The text is offered as
+    /// `text/plain;charset=utf-8` and `text/plain` on Wayland
+    /// and as `CF_UNICODETEXT` on Windows. This window stays
+    /// the Wayland selection owner until another selection
+    /// replaces it or the window closes, serving each paste
+    /// from the stored copy, so later edits to the caller's
+    /// string do not change what pastes. Payloads over 4 MiB
+    /// of UTF-8 fail with [`crate::Error::Clipboard`] and leave
+    /// the previous selection in place. Requires the
+    /// `clipboard` feature.
+    #[cfg(feature = "clipboard")]
+    pub fn set_clipboard_text(&mut self, text: &str) -> DrawResult {
+        self.0.set_clipboard_text(text)
+    }
+
+    /// Read the clipboard selection as text into `out`, reusing
+    /// its buffer, and report whether a usable text selection
+    /// existed. `Ok(false)` means the clipboard is empty or
+    /// holds no text this backend can read, and `out` is left
+    /// unchanged; an empty text selection is `Ok(true)` with
+    /// `out` cleared. Call it while handling the press that
+    /// asked for the paste, such as Ctrl+V. Pasting this
+    /// window's own selection returns the text it published,
+    /// through the compositor when it offers the selection
+    /// back and from the stored copy when it does not. A
+    /// payload over 4 MiB of UTF-8, invalid text, a stalled
+    /// owner or a refused transfer fails with
+    /// [`crate::Error::Clipboard`] and leaves `out` unchanged;
+    /// the wait for the owner is bounded and display events
+    /// keep dispatching during it, so input queued meanwhile
+    /// still arrives through `drain_input`. The physical
+    /// Ctrl+C, Ctrl+V, Ctrl+X and Ctrl+A presses arrive as
+    /// `InputEvent::Key` like any other key and never also as
+    /// `InputEvent::Text`, so a handler can act on the press
+    /// without the chord typing into the field. Requires the
+    /// `clipboard` feature.
+    #[cfg(feature = "clipboard")]
+    pub fn clipboard_text(&mut self, out: &mut String) -> DrawResult<bool> {
+        self.0.clipboard_text(out)
     }
 
     /// Request one more redraw after the frame about to be presented.
@@ -1947,6 +1995,35 @@ impl<const N: usize> Renderer<'_, N> {
         self.latch_loss(result)
     }
 
+    /// Upload one leased external frame into a new GPU texture
+    /// slot owned by this renderer. Requires the
+    /// `external-image` feature.
+    ///
+    /// The leased rows copy directly into the upload staging
+    /// buffer at the producer stride, BGRA swizzling during
+    /// that copy; no owned image or intermediate frame copy is
+    /// built, and the slot format is the same RGBA8 every image
+    /// texture uses. This is a direct upload, not a GPU memory
+    /// import. The upload fence is waited before returning, so
+    /// on `Ok` the upload has completed and the producer may
+    /// reuse or release the frame at once. On error no slot is
+    /// installed and the leased bytes are likewise never read
+    /// again. The lease is borrowed and never released here;
+    /// release stays the producer's exactly-once step. A frame
+    /// past the device texture limit returns
+    /// `Error::InvalidImage`. The handle follows the same rules
+    /// as [`Renderer::create_texture`], and later frames reach
+    /// it through [`Renderer::update_external_texture`].
+    #[cfg(feature = "external-image")]
+    pub fn create_external_texture<R: FnOnce()>(
+        &mut self,
+        lease: &crate::ImageLease<'_, R>,
+    ) -> DrawResult<crate::Texture> {
+        self.check()?;
+        let result = self.gpu.create_external_texture(lease);
+        self.latch_loss(result)
+    }
+
     /// Upload an immutable coverage atlas. Sampling yields white RGB
     /// and glyph coverage in alpha. Hardware without single-channel
     /// filtering gets an RGBA copy. Destroy the handle with
@@ -2045,6 +2122,35 @@ impl<const N: usize> Renderer<'_, N> {
     pub fn update_texture(&mut self, texture: crate::Texture, image: &crate::Image) -> DrawResult {
         self.check()?;
         let result = self.gpu.update_texture(texture, image);
+        self.latch_loss(result)
+    }
+
+    /// Replace an external texture whole from the next leased
+    /// frame. Requires the `external-image` feature.
+    ///
+    /// The texture must come from
+    /// [`Renderer::create_external_texture`] on this renderer
+    /// at the same size; the byte order may change between
+    /// frames, RGBA one lease and BGRA the next, because the
+    /// staging copy swizzles into the one slot format. Destroy
+    /// and recreate the texture to change its size. A stale or
+    /// foreign handle returns `Error::InvalidTexture` and a
+    /// size mismatch or a texture that is not external returns
+    /// `Error::InvalidImage`; both are checked before any
+    /// upload work, so a rejected frame leaves the slot
+    /// untouched and the renderer usable. Completion and lease
+    /// rules match [`Renderer::create_external_texture`]: the
+    /// upload fence settles before returning, and after the
+    /// call the leased bytes are never read again, success or
+    /// failure.
+    #[cfg(feature = "external-image")]
+    pub fn update_external_texture<R: FnOnce()>(
+        &mut self,
+        texture: crate::Texture,
+        lease: &crate::ImageLease<'_, R>,
+    ) -> DrawResult {
+        self.check()?;
+        let result = self.gpu.update_external_texture(texture, lease);
         self.latch_loss(result)
     }
 
@@ -2457,11 +2563,36 @@ impl<'a, const N: usize> ExternalRenderer<'a, N> {
         self.renderer.create_texture(image)
     }
 
+    /// Upload one leased external frame into a GPU texture
+    /// owned by this renderer. The rules match
+    /// [`Renderer::create_external_texture`]. Requires the
+    /// `external-image` feature.
+    #[cfg(feature = "external-image")]
+    pub fn create_external_texture<R: FnOnce()>(
+        &mut self,
+        lease: &crate::ImageLease<'_, R>,
+    ) -> DrawResult<crate::Texture> {
+        self.renderer.create_external_texture(lease)
+    }
+
     /// Re-upload an image whose revision changed. The rules
     /// match [`Renderer::update_texture`].
     #[cfg(feature = "textures")]
     pub fn update_texture(&mut self, texture: crate::Texture, image: &crate::Image) -> DrawResult {
         self.renderer.update_texture(texture, image)
+    }
+
+    /// Replace an external texture whole from the next leased
+    /// frame. The rules match
+    /// [`Renderer::update_external_texture`]. Requires the
+    /// `external-image` feature.
+    #[cfg(feature = "external-image")]
+    pub fn update_external_texture<R: FnOnce()>(
+        &mut self,
+        texture: crate::Texture,
+        lease: &crate::ImageLease<'_, R>,
+    ) -> DrawResult {
+        self.renderer.update_external_texture(texture, lease)
     }
 
     /// Free a texture slot. The rules match
