@@ -24,7 +24,7 @@ drawing = ["vector", "paint", "mesh3d", "image", "text"]
 std = []
 window = ["std"]
 input = ["window"]
-textures = ["image", "window"]
+textures = ["image"]
 image = []
 text = []
 vector = []
@@ -33,7 +33,7 @@ mesh3d = []
 soft = []
 soft-present = ["window"]
 # Advanced opt-ins: native deps, niche surfaces, embedding seams.
-vector-font = ["textures", "text-layout"]
+vector-font = ["textures", "text-layout", "std"]
 text-layout = []
 font-provider = []
 font-atlas = ["font-provider", "textures"]
@@ -47,6 +47,9 @@ mask = []
 color-space = []
 tiles = []
 pixel = []
+clipboard = ["input"]
+external-image = ["textures"]
+image-decode = ["image"]
 
 [[example]]
 name = "prism"
@@ -73,7 +76,7 @@ required-features = ["window", "input"]
 [[example]]
 name = "external"
 test = true
-required-features = ["window", "input", "wake"]
+required-features = ["window", "clipboard", "wake"]
 
 [[example]]
 name = "embed"

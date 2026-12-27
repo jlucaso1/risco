@@ -125,6 +125,17 @@ mod vector;
 pub use canvas::TextureCanvas;
 #[cfg(feature = "image")]
 pub use image::{Image, ImageRect};
+#[cfg(feature = "external-image")]
+mod external_image;
+#[cfg(feature = "external-image")]
+pub use external_image::{ExternalFormat, ExternalImage, ImageLease};
+#[cfg(feature = "image-decode")]
+mod image_decode;
+#[cfg(feature = "image-decode")]
+pub use image_decode::{
+    DecodeLimits, ImageDecoder, ImageFormat, ImageInfo, decode_image, decode_image_with,
+    probe_image,
+};
 #[cfg(feature = "paint")]
 pub use paint::{GradientStop, LinearGradient, RadialGradient};
 #[cfg(feature = "paint")]

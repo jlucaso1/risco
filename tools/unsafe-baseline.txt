@@ -4,6 +4,7 @@ src/offscreen.rs 3 0
 src/offscreen/pixel.rs 1 0
 src/offscreen/pixel/scene.rs 3 0
 src/platform/checks.rs 1 0
+src/platform/clipboard.rs 12 0
 src/platform/mod.rs 3 3
 src/platform/vulkan/device.rs 19 2
 src/platform/vulkan/evidence.rs 4 0
@@ -13,10 +14,10 @@ src/platform/vulkan/memory.rs 5 1
 src/platform/vulkan/mod.rs 10 0
 src/platform/vulkan/pipeline.rs 6 0
 src/platform/vulkan/readback.rs 2 1
-src/platform/vulkan/texture.rs 8 0
-src/platform/wayland.rs 114 22
+src/platform/vulkan/texture.rs 12 0
+src/platform/wayland.rs 123 28
 src/platform/wayland/wake.rs 3 0
-src/platform/win32.rs 59 3
+src/platform/win32.rs 62 4
 src/soft/kernel.rs 29 4
 src/soft/pool.rs 4 2
 src/soft/target.rs 41 3

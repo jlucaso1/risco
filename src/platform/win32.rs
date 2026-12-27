@@ -357,6 +357,18 @@ unsafe extern "system" {
     fn GetCapture() -> Hwnd;
     #[cfg(feature = "input")]
     fn ReleaseCapture() -> i32;
+    #[cfg(feature = "clipboard")]
+    fn OpenClipboard(owner: Hwnd) -> i32;
+    #[cfg(feature = "clipboard")]
+    fn CloseClipboard() -> i32;
+    #[cfg(feature = "clipboard")]
+    fn EmptyClipboard() -> i32;
+    #[cfg(feature = "clipboard")]
+    fn SetClipboardData(format: u32, data: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    #[cfg(feature = "clipboard")]
+    fn GetClipboardData(format: u32) -> *mut std::ffi::c_void;
+    #[cfg(feature = "clipboard")]
+    fn IsClipboardFormatAvailable(format: u32) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -375,6 +387,16 @@ unsafe extern "system" {
     fn SetEvent(event: RawHandle) -> i32;
     #[cfg(feature = "wake")]
     fn ResetEvent(event: RawHandle) -> i32;
+    #[cfg(feature = "clipboard")]
+    fn GlobalAlloc(flags: u32, bytes: usize) -> *mut std::ffi::c_void;
+    #[cfg(feature = "clipboard")]
+    fn GlobalLock(data: *mut std::ffi::c_void) -> *mut u8;
+    #[cfg(feature = "clipboard")]
+    fn GlobalUnlock(data: *mut std::ffi::c_void) -> i32;
+    #[cfg(feature = "clipboard")]
+    fn GlobalFree(data: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    #[cfg(feature = "clipboard")]
+    fn GlobalSize(data: *mut std::ffi::c_void) -> usize;
 }
 
 #[cfg(feature = "wake")]
@@ -1159,6 +1181,139 @@ impl Connection {
     pub fn set_cursor(&self, shape: CursorShape) {
         self.state.cursor.set(shape);
         self.state.apply_cursor();
+    }
+
+    /// Open the clipboard with this window as owner. Another
+    /// application holding it open is the common transient
+    /// failure, so a bounded retry absorbs that contention
+    /// instead of failing the copy or paste that raced it.
+    ///
+    /// # Safety
+    /// `hwnd` must be this connection's live window on this
+    /// thread. A successful open must pair with one close.
+    #[cfg(feature = "clipboard")]
+    unsafe fn open_clipboard(hwnd: Hwnd) -> bool {
+        for attempt in 0..10 {
+            // SAFETY: The caller contract covers the window.
+            if unsafe { OpenClipboard(hwnd) } != 0 {
+                return true;
+            }
+            if attempt + 1 < 10 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        false
+    }
+
+    /// Publish `text` as `CF_UNICODETEXT`. The global block is
+    /// allocated and filled before the clipboard opens, so
+    /// every failure before `EmptyClipboard` leaves the
+    /// previous contents in place. Ownership of the block
+    /// transfers only when `SetClipboardData` succeeds; every
+    /// other path frees it exactly once.
+    #[cfg(feature = "clipboard")]
+    pub fn set_clipboard_text(&self, text: &str) -> DrawResult {
+        const CF_UNICODETEXT: u32 = 13;
+        const GMEM_MOVEABLE: u32 = 0x0002;
+        let units = super::clipboard::encode_utf16(text)?;
+        if self.hwnd.is_null() {
+            return Err(Error::Clipboard);
+        }
+        // SAFETY: Every call takes documented values on the
+        // window thread. The block is locked only while filled
+        // and unlocked before it can transfer, as the clipboard
+        // requires. GlobalUnlock also returns zero when the
+        // lock count reaches zero, so its result decides
+        // nothing here.
+        unsafe {
+            let data = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2);
+            if data.is_null() {
+                return Err(Error::Clipboard);
+            }
+            let locked = GlobalLock(data);
+            if locked.is_null() {
+                GlobalFree(data);
+                return Err(Error::Clipboard);
+            }
+            std::slice::from_raw_parts_mut(locked.cast::<u16>(), units.len())
+                .copy_from_slice(&units);
+            GlobalUnlock(data);
+            if !Self::open_clipboard(self.hwnd) {
+                GlobalFree(data);
+                return Err(Error::Clipboard);
+            }
+            if EmptyClipboard() == 0 {
+                GlobalFree(data);
+                CloseClipboard();
+                return Err(Error::Clipboard);
+            }
+            if SetClipboardData(CF_UNICODETEXT, data).is_null() {
+                GlobalFree(data);
+                CloseClipboard();
+                return Err(Error::Clipboard);
+            }
+            // The system owns the block from here. Freeing it
+            // would corrupt the clipboard, and a close failure
+            // cannot unpublish what already transferred.
+            CloseClipboard();
+        }
+        Ok(())
+    }
+
+    /// Read `CF_UNICODETEXT` into `out`. Windows synthesizes
+    /// that format from `CF_TEXT`, so one format check covers
+    /// both. No text format is `Ok(false)`; a format that
+    /// vanishes, text over the cap, a block with no terminator
+    /// inside the bounded scan or a lone surrogate is
+    /// `Error::Clipboard` with `out` unchanged. `GlobalSize`
+    /// is the block's capacity, which may exceed the text, so
+    /// it bounds the scan and never rejects by itself. The
+    /// block stays system-owned throughout: it is locked,
+    /// copied out and unlocked, never freed.
+    #[cfg(feature = "clipboard")]
+    pub fn clipboard_text(&self, out: &mut String) -> DrawResult<bool> {
+        const CF_UNICODETEXT: u32 = 13;
+        if self.hwnd.is_null() {
+            return Err(Error::Clipboard);
+        }
+        // SAFETY: Every call takes documented values on the
+        // window thread, the lock is released before the
+        // clipboard closes on every path, and the slice never
+        // outlives the lock.
+        unsafe {
+            if !Self::open_clipboard(self.hwnd) {
+                return Err(Error::Clipboard);
+            }
+            if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+                CloseClipboard();
+                return Ok(false);
+            }
+            let data = GetClipboardData(CF_UNICODETEXT);
+            if data.is_null() {
+                CloseClipboard();
+                return Err(Error::Clipboard);
+            }
+            let size = GlobalSize(data);
+            let locked = GlobalLock(data);
+            if locked.is_null() {
+                CloseClipboard();
+                return Err(Error::Clipboard);
+            }
+            // Scan at most one unit past the cap, the
+            // terminator of a payload exactly at the cap, and
+            // never past the capacity `GlobalSize` reported.
+            // Padding after the terminator is not text and
+            // cannot make the selection oversized; no
+            // terminator inside the scan fails in the decoder
+            // with `out` unchanged, as a zero-size block does.
+            let scan = (size / 2).min(super::clipboard::MAX_PAYLOAD + 1);
+            let words = std::slice::from_raw_parts(locked.cast::<u16>(), scan);
+            let result = super::clipboard::decode_utf16_block_into(out, words);
+            GlobalUnlock(data);
+            CloseClipboard();
+            result?;
+        }
+        Ok(true)
     }
 
     /// Rebuild the normal window style from the stored choices
@@ -2609,6 +2764,37 @@ mod tests {
         state.input.borrow_mut().seed_keyboard([]);
         drained(&state);
         state
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn clipboard_chords_queue_keys_without_control_text() {
+        // Ctrl+C, Ctrl+V, Ctrl+X and Ctrl+A reach the handler as
+        // physical keys. TranslateMessage also turns each chord
+        // into a WM_CHAR control scalar (0x03, 0x16, 0x18, 0x01),
+        // which must never queue as text beside the key.
+        let state = focused_state();
+        for (key, control) in [
+            (Key::C, 0x03u16),
+            (Key::V, 0x16),
+            (Key::X, 0x18),
+            (Key::A, 0x01),
+        ] {
+            state.ordinary_key_down(key.0, false);
+            state.queue_wm_char(control);
+            state.key_up(key.0);
+            assert_eq!(
+                drained(&state),
+                [
+                    InputEvent::Key { key, pressed: true },
+                    InputEvent::Key {
+                        key,
+                        pressed: false
+                    },
+                ],
+                "{key:?}"
+            );
+        }
     }
 
     #[cfg(feature = "input")]

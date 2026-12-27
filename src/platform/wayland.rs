@@ -44,6 +44,7 @@ union Argument {
     string: *const c_char,
     object: Ptr,
     array: *mut WlArray,
+    fd: i32,
 }
 
 #[repr(C)]
@@ -466,6 +467,102 @@ static CURSOR_MANAGER: Interface = interface(
     &[],
 );
 
+// Clipboard selection through wl_data_device, the same local
+// descriptor pattern as above. Requests and events stay in wire
+// order; only the ones the backend sends or reads carry a real
+// signature, and the rest keep their opcode slot. The types
+// tables name the interface of each object or new-id argument by
+// argument position, which is how libwayland indexes them.
+#[cfg(feature = "clipboard")]
+static DATA_SOURCE: Interface = interface(
+    c"wl_data_source",
+    &[msg(c"offer", c"s"), DESTROY, msg(c"set_actions", c"u")],
+    &[
+        msg(c"target", c"s"),
+        msg(c"send", c"sh"),
+        msg(c"cancelled", c""),
+        msg(c"dnd_drop_performed", c""),
+        msg(c"dnd_finished", c""),
+        msg(c"action", c"u"),
+    ],
+);
+#[cfg(feature = "clipboard")]
+static DATA_OFFER: Interface = interface(
+    c"wl_data_offer",
+    &[
+        msg(c"accept", c"us"),
+        msg(c"receive", c"sh"),
+        DESTROY,
+        msg(c"finish", c""),
+        msg(c"set_actions", c"uu"),
+    ],
+    &[
+        msg(c"offer", c"s"),
+        msg(c"source_actions", c"u"),
+        msg(c"action", c"u"),
+    ],
+);
+#[cfg(feature = "clipboard")]
+static DATA_SOURCE_TYPES: [&Interface; 1] = [&DATA_SOURCE];
+#[cfg(feature = "clipboard")]
+static DATA_OFFER_TYPES: [&Interface; 1] = [&DATA_OFFER];
+// The enter event carries objects at argument positions 1 and 4.
+#[cfg(feature = "clipboard")]
+static DATA_ENTER_TYPES: [&Interface; 5] = [
+    &DATA_DEVICE,
+    SURFACE_IFACE,
+    &DATA_DEVICE,
+    &DATA_DEVICE,
+    &DATA_OFFER,
+];
+#[cfg(feature = "clipboard")]
+static DATA_DEVICE: Interface = interface(
+    c"wl_data_device",
+    &[
+        msg(c"start_drag", c"oous"),
+        Message {
+            types: DATA_SOURCE_TYPES.as_ptr().cast(),
+            ..msg(c"set_selection", c"ou")
+        },
+        msg(c"release", c""),
+    ],
+    &[
+        Message {
+            types: DATA_OFFER_TYPES.as_ptr().cast(),
+            ..msg(c"data_offer", c"n")
+        },
+        Message {
+            types: DATA_ENTER_TYPES.as_ptr().cast(),
+            ..msg(c"enter", c"uoffo")
+        },
+        msg(c"leave", c""),
+        msg(c"motion", c"uff"),
+        msg(c"drop", c""),
+        Message {
+            types: DATA_OFFER_TYPES.as_ptr().cast(),
+            ..msg(c"selection", c"?o")
+        },
+    ],
+);
+#[cfg(feature = "clipboard")]
+static DATA_DEVICE_TYPES: [&Interface; 2] = [&DATA_DEVICE, unsafe { &wl_seat_interface }];
+#[cfg(feature = "clipboard")]
+static DATA_MANAGER: Interface = interface(
+    c"wl_data_device_manager",
+    &[
+        Message {
+            types: DATA_SOURCE_TYPES.as_ptr().cast(),
+            ..msg(c"create_data_source", c"n")
+        },
+        Message {
+            types: DATA_DEVICE_TYPES.as_ptr().cast(),
+            ..msg(c"get_data_device", c"no")
+        },
+        msg(c"release", c""),
+    ],
+    &[],
+);
+
 /// Wire value of one shape in `wp_cursor_shape_device_v1.set_shape`.
 /// `Hidden` has no shape value and hides through the classic
 /// `wl_pointer.set_cursor` path instead.
@@ -636,6 +733,56 @@ struct State {
     pointer_serial: Cell<u32>,
     #[cfg(feature = "input")]
     cursor_shape: Cell<CursorShape>,
+    // Clipboard selection state. The current offer is the
+    // selection the compositor last announced; a pending offer
+    // has been created but not yet assigned by a selection or
+    // enter event, and a drag offer is the pending one a drag
+    // claimed. Keeping them apart stops a drag over the window
+    // from clobbering the pasteable selection. Mime ranks come
+    // from `super::clipboard::mime_rank`. The payload is the
+    // text this window published while its source is alive.
+    #[cfg(feature = "clipboard")]
+    data_manager: Cell<Ptr>,
+    #[cfg(feature = "clipboard")]
+    data_manager_version: Cell<u32>,
+    #[cfg(feature = "clipboard")]
+    data_manager_name: Cell<u32>,
+    #[cfg(feature = "clipboard")]
+    data_device: Cell<Ptr>,
+    #[cfg(feature = "clipboard")]
+    data_source: Cell<Ptr>,
+    #[cfg(feature = "clipboard")]
+    data_offer: Cell<Ptr>,
+    #[cfg(feature = "clipboard")]
+    pending_offer: Cell<Ptr>,
+    #[cfg(feature = "clipboard")]
+    drag_offer: Cell<Ptr>,
+    #[cfg(feature = "clipboard")]
+    offer_mime: Cell<Option<u8>>,
+    #[cfg(feature = "clipboard")]
+    pending_mime: Cell<Option<u8>>,
+    #[cfg(feature = "clipboard")]
+    clipboard_payload: RefCell<String>,
+    // The previous source and its payload, retained while a
+    // newer submission is unconfirmed. The protocol has no
+    // acceptance reply, so a submission the compositor
+    // silently ignores leaves this source as the selection;
+    // destroying it at submission time would clear that
+    // selection instead. It dies when the compositor cancels
+    // it, which is how a selection change away from it is
+    // announced, whether the successor is ours or another
+    // client's. A submission accepted in the usual way is
+    // therefore retired only until the roundtrip after it
+    // dispatches the cancellation.
+    #[cfg(feature = "clipboard")]
+    retired_source: Cell<Ptr>,
+    #[cfg(feature = "clipboard")]
+    retired_payload: RefCell<String>,
+    // Incomplete delivery of the transfer a paste is reading,
+    // keyed to that transfer's pipe so another client's short
+    // read of the same source cannot reject a complete paste.
+    #[cfg(feature = "clipboard")]
+    clipboard_serve_failures: std::sync::Arc<super::clipboard::ServeFailures>,
     pending_size: Cell<[i32; 2]>,
     logical: Cell<[i32; 2]>,
     pixels: Cell<[i32; 2]>,
@@ -1789,6 +1936,302 @@ unsafe fn set_text_input_enabled(s: &State, enabled: bool) {
     }
 }
 
+/// Destroy one clipboard proxy through its destructor request
+/// when the bound version has one, so the compositor releases
+/// its side at once instead of at disconnect. The source and
+/// offer destroy requests exist from version 1 and the device
+/// `release` from version 2, but the manager `release` exists
+/// only from version 4, past the version 3 this backend binds,
+/// so the manager always destroys locally: sending its opcode
+/// to a version 3 compositor is a protocol error that would
+/// disconnect the window over a clipboard teardown.
+///
+/// # Safety
+/// `proxy` must be a live clipboard proxy of this connection, or
+/// null, and `opcode` its destructor opcode.
+#[cfg(feature = "clipboard")]
+unsafe fn destroy_data_proxy(proxy: Ptr, opcode: u32, version: u32, request_since: u32) {
+    if proxy.is_null() {
+        return;
+    }
+    // SAFETY: The caller contract covers the proxy. Flag 1 is
+    // WL_MARSHAL_FLAG_DESTROY, which frees the local proxy after
+    // sending the request.
+    unsafe {
+        if version >= request_since {
+            wl_proxy_marshal_flags(proxy, opcode, null(), version.max(1), 1);
+        } else {
+            wl_proxy_destroy(proxy);
+        }
+    }
+}
+
+/// Watch one clipboard proxy without poisoning the connection
+/// on failure: a clipboard that cannot register its dispatcher
+/// reports `Error::Clipboard` on use and the window stays
+/// usable, unlike a core proxy whose loss ends the session.
+///
+/// # Safety
+/// `proxy` must be newly created on this connection, or null,
+/// and the state must outlive it.
+#[cfg(feature = "clipboard")]
+unsafe fn watch_data(s: &State, slot: &Cell<Ptr>, proxy: Ptr) -> bool {
+    // SAFETY: The caller contract covers the proxy and state.
+    let watched = !proxy.is_null()
+        && unsafe {
+            wl_proxy_add_dispatcher(proxy, event, std::ptr::from_ref(s).cast(), null_mut())
+        } == 0;
+    if watched {
+        slot.set(proxy);
+    } else if !proxy.is_null() {
+        // SAFETY: The proxy was created by this call site and
+        // never stored, so destroying it here leaks nothing.
+        unsafe { wl_proxy_destroy(proxy) };
+    }
+    watched
+}
+
+/// Create the data device once manager and seat both exist, in
+/// either advertisement order.
+///
+/// # Safety
+/// The manager and seat proxies, when present, belong to this
+/// connection and the caller dispatches on its owning thread.
+#[cfg(feature = "clipboard")]
+unsafe fn maybe_create_data_device(s: &State) {
+    if !s.data_device.get().is_null() || s.data_manager.get().is_null() || s.seat.get().is_null() {
+        return;
+    }
+    let version = s.data_manager_version.get().clamp(1, 3);
+    // SAFETY: The caller contract covers the manager and seat.
+    unsafe {
+        let device = wl_proxy_marshal_flags(
+            s.data_manager.get(),
+            1,
+            &DATA_DEVICE,
+            version,
+            0,
+            null_mut::<c_void>(),
+            s.seat.get(),
+        );
+        watch_data(s, &s.data_device, device);
+    }
+}
+
+/// Forget the current selection offer, destroying its proxy.
+/// The pending and drag offers are separate objects and stay.
+///
+/// # Safety
+/// The offer proxy, when present, belongs to this connection.
+#[cfg(feature = "clipboard")]
+unsafe fn clear_data_offer(s: &State) {
+    s.offer_mime.set(None);
+    // SAFETY: The caller contract covers the offer proxy.
+    unsafe {
+        destroy_data_proxy(
+            s.data_offer.replace(null_mut()),
+            2,
+            s.data_manager_version.get(),
+            1,
+        );
+    }
+}
+
+/// Tear down every clipboard object tied to the seat: source,
+/// offers and device, children first. The manager stays when
+/// `keep_manager` holds, so a replacement seat gets a fresh
+/// device from the same manager; losing the manager global
+/// itself tears that down too. The published payload dies with
+/// its source either way.
+///
+/// # Safety
+/// Every clipboard proxy present belongs to this connection
+/// and the caller dispatches on its owning thread.
+#[cfg(feature = "clipboard")]
+unsafe fn clear_data_device(s: &State, keep_manager: bool) {
+    let version = s.data_manager_version.get();
+    s.clipboard_payload.borrow_mut().clear();
+    s.retired_payload.borrow_mut().clear();
+    s.offer_mime.set(None);
+    s.pending_mime.set(None);
+    // SAFETY: The caller contract covers every proxy below.
+    // Slots clear before destruction, so an event already
+    // queued for a dying proxy matches no slot and is ignored,
+    // and a repeated teardown destroys nothing twice.
+    unsafe {
+        destroy_data_proxy(s.data_source.replace(null_mut()), 1, version, 1);
+        destroy_data_proxy(s.retired_source.replace(null_mut()), 1, version, 1);
+        destroy_data_proxy(s.data_offer.replace(null_mut()), 2, version, 1);
+        let pending = s.pending_offer.replace(null_mut());
+        let drag = s.drag_offer.replace(null_mut());
+        destroy_data_proxy(pending, 2, version, 1);
+        if drag != pending {
+            destroy_data_proxy(drag, 2, version, 1);
+        }
+        destroy_data_proxy(s.data_device.replace(null_mut()), 2, version, 2);
+        if !keep_manager {
+            destroy_data_proxy(s.data_manager.replace(null_mut()), 2, version, 4);
+            s.data_manager_name.set(0);
+            s.data_manager_version.set(0);
+        }
+    }
+}
+
+/// Handle one clipboard event: device, offer or source. The
+/// dispatcher routes here by proxy identity, so `object` is one
+/// of the clipboard slots and `op` its wire opcode.
+///
+/// # Safety
+/// `args` must point to the argument array libwayland built for
+/// this event, and `s` must be the owning state.
+#[cfg(feature = "clipboard")]
+unsafe fn data_event(s: &State, object: Ptr, op: u32, args: *const Argument) {
+    // SAFETY: The caller contract covers the argument layouts
+    // read below, one per wire signature in the descriptors.
+    unsafe {
+        if object == s.data_device.get() {
+            match op {
+                // data_offer: a new offer whose role the next
+                // selection or enter event decides. It replaces
+                // any unassigned predecessor, never the current
+                // selection.
+                0 => {
+                    let offer = (*args).object;
+                    let stale = s.pending_offer.replace(null_mut());
+                    s.pending_mime.set(None);
+                    if stale != s.data_offer.get() && stale != s.drag_offer.get() {
+                        destroy_data_proxy(stale, 2, s.data_manager_version.get(), 1);
+                    }
+                    watch_data(s, &s.pending_offer, offer);
+                }
+                // enter: the drag claims the pending offer. It
+                // is not the selection and must not become it.
+                1 => {
+                    s.drag_offer.set((*args.add(4)).object);
+                }
+                // leave and drop end the drag. This backend
+                // accepts no drag, so the offer dies here
+                // instead of lingering as a stale pending one.
+                2 | 4 => {
+                    let drag = s.drag_offer.replace(null_mut());
+                    if s.pending_offer.get() == drag {
+                        s.pending_offer.set(null_mut());
+                        s.pending_mime.set(None);
+                    }
+                    if drag != s.data_offer.get() {
+                        destroy_data_proxy(drag, 2, s.data_manager_version.get(), 1);
+                    }
+                }
+                // selection: the announced offer becomes the
+                // pasteable one, with the mime rank its offer
+                // events already reported. Null means no
+                // selection is available to this window now;
+                // our own source, when alive, still owns the
+                // clipboard for other windows and for the local
+                // paste fallback.
+                5 => {
+                    let offered = (*args).object;
+                    if offered.is_null() {
+                        clear_data_offer(s);
+                    } else if offered != s.data_offer.get() {
+                        let rank = if offered == s.pending_offer.get() {
+                            s.pending_offer.set(null_mut());
+                            s.pending_mime.replace(None)
+                        } else {
+                            None
+                        };
+                        clear_data_offer(s);
+                        s.data_offer.set(offered);
+                        s.offer_mime.set(rank);
+                    }
+                }
+                _ => {}
+            }
+        } else if object == s.data_source.get() || object == s.retired_source.get() {
+            // The current source serves the published payload
+            // and the retired one the payload it was submitted
+            // with: while a submission is unconfirmed the
+            // compositor may still be selecting either, and a
+            // send names the one it chose.
+            let retired = object == s.retired_source.get() && object != s.data_source.get();
+            match op {
+                // send: serve the stored payload to the
+                // request descriptor without blocking dispatch.
+                // An unadvertised type gets an empty reply by
+                // closing the descriptor.
+                1 => {
+                    let mime = (*args).string;
+                    let fd = (*args.add(1)).fd;
+                    let accepted = !mime.is_null()
+                        && super::clipboard::mime_rank(CStr::from_ptr(mime).to_bytes())
+                            .is_some_and(|rank| rank < 2);
+                    if accepted {
+                        let payload = if retired {
+                            s.retired_payload.borrow()
+                        } else {
+                            s.clipboard_payload.borrow()
+                        };
+                        super::clipboard::serve(
+                            fd,
+                            payload.as_bytes(),
+                            &s.clipboard_serve_failures,
+                        );
+                    } else {
+                        super::clipboard::serve(fd, &[], &s.clipboard_serve_failures);
+                    }
+                }
+                // cancelled: another selection replaced this
+                // source, whether it was the current submission
+                // or the retired predecessor a newer submission
+                // has now displaced. The source and its payload
+                // die together, so a later paste cannot
+                // resurrect stale text.
+                2 => {
+                    if retired {
+                        s.retired_payload.borrow_mut().clear();
+                        destroy_data_proxy(
+                            s.retired_source.replace(null_mut()),
+                            1,
+                            s.data_manager_version.get(),
+                            1,
+                        );
+                    } else {
+                        s.clipboard_payload.borrow_mut().clear();
+                        destroy_data_proxy(
+                            s.data_source.replace(null_mut()),
+                            1,
+                            s.data_manager_version.get(),
+                            1,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            // An offer advertising one mime type. The rank only
+            // ever improves, so a plain type listed after the
+            // UTF-8 one cannot downgrade the selection.
+            if op == 0 {
+                let mime = (*args).string;
+                if !mime.is_null() {
+                    let advertised = CStr::from_ptr(mime).to_bytes();
+                    if object == s.pending_offer.get() {
+                        s.pending_mime.set(super::clipboard::better_mime(
+                            s.pending_mime.get(),
+                            advertised,
+                        ));
+                    } else if object == s.data_offer.get() {
+                        s.offer_mime.set(super::clipboard::better_mime(
+                            s.offer_mime.get(),
+                            advertised,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Bind one recorded output global that has no proxy yet.
 ///
 /// # Safety
@@ -1817,6 +2260,11 @@ unsafe fn seat_global_removed(s: &State, name: u32) {
         s.seat_name.set(0);
         s.input.borrow_mut().lose_pointer();
         s.input.borrow_mut().lose_keyboard();
+        // The data device belongs to the seat, so it and its
+        // source and offers die before the seat does. The
+        // manager survives for a replacement seat.
+        #[cfg(feature = "clipboard")]
+        clear_data_device(s, true);
         // Children first, then the devices and the seat itself.
         for slot in [
             &s.text_input,
@@ -1872,6 +2320,17 @@ unsafe extern "C" fn event(
         #[cfg(feature = "input")]
         if object == s.pointer.get() {
             pointer_event(s, op, args);
+            return 0;
+        }
+        #[cfg(feature = "clipboard")]
+        if (!s.data_device.get().is_null() && object == s.data_device.get())
+            || (!s.data_source.get().is_null() && object == s.data_source.get())
+            || (!s.retired_source.get().is_null() && object == s.retired_source.get())
+            || (!s.data_offer.get().is_null() && object == s.data_offer.get())
+            || (!s.pending_offer.get().is_null() && object == s.pending_offer.get())
+            || (!s.drag_offer.get().is_null() && object == s.drag_offer.get())
+        {
+            data_event(s, object, op, args);
             return 0;
         }
         #[cfg(feature = "input")]
@@ -1989,6 +2448,12 @@ unsafe extern "C" fn event(
                 // keyboard focus here, before any later event can arrive.
                 #[cfg(feature = "input")]
                 seat_global_removed(s, (*args).uint);
+                // Losing the data device manager ends the
+                // clipboard with it, manager included.
+                #[cfg(feature = "clipboard")]
+                if s.data_manager_name.get() != 0 && (*args).uint == s.data_manager_name.get() {
+                    clear_data_device(s, false);
+                }
                 let (proxy, factor) = s.remove_output((*args).uint);
                 if let Some(proxy) = proxy {
                     let version = wl_proxy_get_version(proxy);
@@ -2009,6 +2474,8 @@ unsafe extern "C" fn event(
                 let is_text_input_manager = name.to_bytes() == b"zwp_text_input_manager_v3";
                 #[cfg(feature = "input")]
                 let is_cursor_manager = name.to_bytes() == b"wp_cursor_shape_manager_v1";
+                #[cfg(feature = "clipboard")]
+                let is_data_manager = name.to_bytes() == b"wl_data_device_manager";
                 let is_compositor = name.to_bytes() == b"wl_compositor";
                 let is_wm = name.to_bytes() == b"xdg_wm_base";
                 let is_decoration_manager = name.to_bytes() == b"zxdg_decoration_manager_v1";
@@ -2054,6 +2521,10 @@ unsafe extern "C" fn event(
                     ),
                     #[cfg(feature = "input")]
                     b"wp_cursor_shape_manager_v1" => (&s.cursor_manager, &CURSOR_MANAGER, 1),
+                    #[cfg(feature = "clipboard")]
+                    b"wl_data_device_manager" => {
+                        (&s.data_manager, &DATA_MANAGER, advertised.clamp(1, 3))
+                    }
                     _ => return 0,
                 };
                 // A slot that already holds a proxy keeps its first
@@ -2082,6 +2553,16 @@ unsafe extern "C" fn event(
                         s.decoration_version.set(bind_version);
                     }
                     let proxy = bind_global(object, api, bind_version, (*args).uint);
+                    // A clipboard manager that cannot bind must
+                    // not poison the window: clipboard calls
+                    // report the failure and drawing continues.
+                    #[cfg(feature = "clipboard")]
+                    if is_data_manager {
+                        watch_data(s, slot, proxy);
+                    } else {
+                        s.watch(slot, proxy);
+                    }
+                    #[cfg(not(feature = "clipboard"))]
                     s.watch(slot, proxy);
                     #[cfg(feature = "input")]
                     registry_input_bound(
@@ -2091,6 +2572,17 @@ unsafe extern "C" fn event(
                         is_cursor_manager,
                         bind_version,
                     );
+                    // The manager and the seat can arrive in
+                    // either order. Creating after each bind
+                    // covers the last arrival, as above.
+                    #[cfg(feature = "clipboard")]
+                    {
+                        if is_data_manager {
+                            s.data_manager_name.set((*args).uint);
+                            s.data_manager_version.set(bind_version);
+                        }
+                        maybe_create_data_device(s);
+                    }
                 }
             }
         } else if object == s.wm.get() && op == 0 {
@@ -2667,6 +3159,208 @@ impl Connection {
         // proxies, and `set_cursor` runs on the window thread that
         // dispatches them, between `wait` calls.
         unsafe { self.state.apply_cursor() };
+    }
+
+    /// Submit `text` as the selection. The serial is the
+    /// latest press or focus serial the input path recorded,
+    /// which is what a copy chord or button press supplies; a
+    /// pointer enter serial is the fallback for a copy asked
+    /// from hover.
+    ///
+    /// The protocol has no acceptance reply and no event
+    /// names the source a selection came from, so nothing
+    /// here can confirm ownership and success never claims
+    /// it: success means the request was submitted and no
+    /// cancellation of the new source had been observed when
+    /// the sync roundtrip after it answered. A compositor may
+    /// silently ignore a stale serial, leaving the previous
+    /// selection in place and this source alive but
+    /// unselected; the previous source and its payload are
+    /// therefore retained, still serving pastes, until the
+    /// compositor cancels it, so a silently ignored
+    /// submission leaves the previous selection pasteable
+    /// instead of clearing it. A cancellation the roundtrip
+    /// does observe is the error returned here. Events
+    /// dispatched by the roundtrip queue as usual for the
+    /// next redraw.
+    #[cfg(feature = "clipboard")]
+    pub fn set_clipboard_text(&self, text: &str) -> DrawResult {
+        use super::clipboard::{OFFERED_MIMES, check_set_text};
+        check_set_text(text)?;
+        let s = &self.state;
+        let serial = match s.drag_serial.get() {
+            0 => s.pointer_serial.get(),
+            serial => serial,
+        };
+        if s.data_manager.get().is_null() || s.data_device.get().is_null() || serial == 0 {
+            return Err(Error::Clipboard);
+        }
+        let version = s.data_manager_version.get().clamp(1, 3);
+        // SAFETY: The manager, device and new source belong to
+        // this connection on the window thread. Marshaling only
+        // queues requests, so no dispatch re-enters here; the
+        // roundtrip below is the first dispatch and the payload
+        // and source slots are already in place for it.
+        unsafe {
+            let source = wl_proxy_marshal_flags(
+                s.data_manager.get(),
+                0,
+                &DATA_SOURCE,
+                version,
+                0,
+                null_mut::<c_void>(),
+            );
+            if source.is_null()
+                || wl_proxy_add_dispatcher(source, event, std::ptr::from_ref(s).cast(), null_mut())
+                    != 0
+            {
+                if !source.is_null() {
+                    wl_proxy_destroy(source);
+                }
+                return Err(Error::Clipboard);
+            }
+            // No set_actions: that request belongs to
+            // drag-and-drop sources, and this source owns the
+            // selection. Offer and set_selection construct
+            // nothing, so their interface stays null.
+            for mime in OFFERED_MIMES {
+                wl_proxy_marshal_flags(source, 0, null(), version, 0, mime.as_ptr());
+            }
+            // Decide what the new submission displaces. A
+            // retired source still alive here has no observed
+            // cancellation, so the submission after it was
+            // never accepted as far as dispatch has seen:
+            // acceptance cancels the predecessor before the
+            // roundtrip that followed that submission answered.
+            // The retired source is then still the selection
+            // and stays retained, while the unselected current
+            // source is the one this submission displaces; a
+            // cancellation merely queued undispatched is
+            // dispatched by the roundtrip below and ends the
+            // retention there. With no retired source, the
+            // current one retires with its payload until the
+            // compositor cancels it.
+            let displaced = if s.retired_source.get().is_null() {
+                let previous = s.data_source.replace(source);
+                let mut retired = s.retired_payload.borrow_mut();
+                let mut payload = s.clipboard_payload.borrow_mut();
+                std::mem::swap(&mut *retired, &mut *payload);
+                payload.clear();
+                payload.push_str(text);
+                s.retired_source.set(previous);
+                null_mut()
+            } else {
+                let previous = s.data_source.replace(source);
+                let mut payload = s.clipboard_payload.borrow_mut();
+                payload.clear();
+                payload.push_str(text);
+                previous
+            };
+            wl_proxy_marshal_flags(s.data_device.get(), 1, null(), version, 0, source, serial);
+            // A displaced unselected source dies only after its
+            // replacement is queued. The retired source is not
+            // destroyed here at all: only its cancellation,
+            // dispatched by the roundtrip below when this
+            // submission is accepted, ends its retention.
+            destroy_data_proxy(displaced, 1, version, 1);
+            // A surviving source after the roundtrip proves
+            // only that no cancellation was observed, never
+            // that the compositor accepted the submission: it
+            // may have silently ignored the serial, in which
+            // case the retired source above remains the
+            // selection. The check exists to surface the
+            // cancellation that was observed, nothing more.
+            if wl_display_roundtrip(self.display) < 0 || s.data_source.get() != source {
+                return Err(Error::Clipboard);
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the selection into `out`. A pending selection or
+    /// cancellation is dispatched first, so the answer never
+    /// uses a selection that already changed. The announced
+    /// offer wins when it carries text, including our own
+    /// selection offered back; with no offer but a live own
+    /// source, the stored payload answers locally, which
+    /// covers compositors that do not offer a window its own
+    /// selection and focus changes that withdraw the offer.
+    /// That local answer is the published text, not proof the
+    /// compositor accepted it. The transfer itself is bounded
+    /// in size, idle time and total time, dispatches the
+    /// display while waiting, and fails whole when this
+    /// window's own serve of this transfer delivered only a
+    /// prefix; another client's short read of the same source
+    /// during the paste is a different transfer and does not
+    /// reject a complete reply.
+    #[cfg(feature = "clipboard")]
+    pub fn clipboard_text(&self, out: &mut String) -> DrawResult<bool> {
+        use super::clipboard::{
+            decode_utf8_into, make_pipe, mime_for_rank, read_reply, transfer_token,
+        };
+        use std::os::fd::AsRawFd;
+        let s = &self.state;
+        self.dispatch_timed(Some(Duration::ZERO), None)
+            .map_err(|_| Error::Clipboard)?;
+        let (offer, rank) = (s.data_offer.get(), s.offer_mime.get());
+        if offer.is_null() || rank.is_none() {
+            if !s.data_source.get().is_null() && offer.is_null() {
+                let payload = s.clipboard_payload.borrow();
+                decode_utf8_into(out, payload.as_bytes())?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        let Some(rank) = rank else {
+            return Ok(false);
+        };
+        let (read_end, write_end) = make_pipe().ok_or(Error::Clipboard)?;
+        // Watch this transfer's pipe before requesting it, so
+        // the serve answering the request can record a short
+        // delivery against the watch and no other transfer
+        // can: the serving end reports the same pipe identity
+        // however the compositor duplicated the descriptor,
+        // while another client's request is a different pipe.
+        s.clipboard_serve_failures.watch(transfer_token(&read_end));
+        let version = s.data_manager_version.get().clamp(1, 3);
+        // SAFETY: The offer belongs to this connection. The
+        // write end transfers to the compositor in the receive
+        // request and our copy closes right after marshaling,
+        // so end of file means the owner finished or died.
+        unsafe {
+            wl_proxy_marshal_flags(
+                offer,
+                1,
+                null(),
+                version,
+                0,
+                mime_for_rank(rank).as_ptr(),
+                write_end.as_raw_fd(),
+            );
+        }
+        // libwayland duplicates the descriptor into the request,
+        // so our copy closes here and only the owner's remains.
+        drop(write_end);
+        let bytes = read_reply(
+            &read_end,
+            Duration::from_secs(1),
+            Duration::from_secs(10),
+            &mut || self.dispatch_timed(Some(Duration::ZERO), None).is_ok(),
+        );
+        // The failure record is made before the serving
+        // descriptor closes, so by the time end of file was
+        // observed it is already here to refuse the truncated
+        // prefix. The watch ends on every path, so a writer
+        // finishing after this paste records nothing against
+        // the next one.
+        let short_delivery = s.clipboard_serve_failures.failed();
+        s.clipboard_serve_failures.finish();
+        let bytes = bytes?;
+        if short_delivery {
+            return Err(Error::Clipboard);
+        }
+        decode_utf8_into(out, &bytes)?;
+        Ok(true)
     }
 
     pub fn decorations(&self) -> Option<Decorations> {
@@ -3765,15 +4459,11 @@ impl Connection {
 
 impl Connection {
     pub fn poll(&self) -> DrawResult<Event> {
-        #[link(name = "wayland-client")]
-        unsafe extern "C" {
-            fn wl_display_dispatch_timeout(display: Ptr, timeout: *const Timespec) -> i32;
-        }
-        if unsafe { wl_display_dispatch_timeout(self.display, &Timespec { sec: 0, nsec: 0 }) } < 0
-            || self.state.failed.get()
-        {
-            return Err(Error::Disconnected);
-        }
+        // The prepare/flush/poll/read turn at zero timeout, not
+        // wl_display_dispatch_timeout: that symbol only exists
+        // in libwayland 1.24 and newer, and linking against an
+        // older system library must keep working.
+        self.dispatch_timed(Some(Duration::ZERO), None)?;
         #[cfg(feature = "wake")]
         if self.state.callback.get().is_null() && self.state.wake.poll()? {
             self.state.dirty.set(true);
@@ -3878,6 +4568,13 @@ impl Drop for Connection {
                 unsafe { self.destroy_cpu_pool(&pool) };
             }
         }
+        // A drag offer is the pending offer it claimed, so the
+        // two slots can name one proxy. Clear the alias before
+        // the destroy list below reads both.
+        #[cfg(feature = "clipboard")]
+        if s.drag_offer.get() == s.pending_offer.get() {
+            s.drag_offer.set(null_mut());
+        }
         unsafe {
             for slot in &s.outputs.borrow().slots {
                 if !slot.proxy.is_null() {
@@ -3900,7 +4597,24 @@ impl Drop for Connection {
                 s.keyboard.get(),
                 #[cfg(feature = "input")]
                 s.pointer.get(),
+                // Clipboard children die before the seat and
+                // manager they were created from. Plain proxy
+                // destruction is enough at disconnect.
+                #[cfg(feature = "clipboard")]
+                s.data_source.get(),
+                #[cfg(feature = "clipboard")]
+                s.retired_source.get(),
+                #[cfg(feature = "clipboard")]
+                s.data_offer.get(),
+                #[cfg(feature = "clipboard")]
+                s.pending_offer.get(),
+                #[cfg(feature = "clipboard")]
+                s.drag_offer.get(),
+                #[cfg(feature = "clipboard")]
+                s.data_device.get(),
                 s.seat.get(),
+                #[cfg(feature = "clipboard")]
+                s.data_manager.get(),
                 s.wm.get(),
                 s.decoration_manager.get(),
                 s.fractional_manager.get(),
@@ -4515,9 +5229,15 @@ xkb_compat "complete" {
             tap_expect(&s, keyboard, Key::LEFT_BRACE, None);
             tap_expect(&s, keyboard, Key::A, Some('á'));
             // Control held turns the same press into a shortcut chord
-            // with no text.
+            // with no text. The clipboard chords are the load
+            // bearing case: the physical key must arrive for the
+            // handler to act on, and no control scalar or letter
+            // may also type into the field.
             send_modifiers(&s, keyboard, 4, 0, 0, 0);
-            tap_expect(&s, keyboard, Key::A, None);
+            for chord in [Key::C, Key::V, Key::X, Key::A] {
+                tap_expect(&s, keyboard, chord, None);
+            }
+            send_modifiers(&s, keyboard, 0, 0, 0, 0);
         }
 
         #[test]

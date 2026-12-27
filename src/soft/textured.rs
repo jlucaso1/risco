@@ -24,33 +24,12 @@
 //! behind the camera plane draws nothing, as plain world does.
 
 use crate::offscreen::{
-    PixelFormat, Target, blend_over_stored_straight, clamp_ceil_u32, clamp_floor_u32, edge_xy,
-    top_left_xy, weights_at,
+    Target, blend_straight_over_stored, clamp_ceil_u32, clamp_floor_u32, edge_xy, top_left_xy,
+    weights_at,
 };
 use crate::{DrawResult, Error, Texture, TexturedBatch, TexturedVertex};
 
-use super::target::blend_src_over;
 use alloc::vec::Vec;
-
-/// Source-over one straight textured fragment over a stored
-/// pixel, converting by the target storage format the way the
-/// scalar world pixel does. Premultiplied storage blends in
-/// logical RGBA order and converts back on store. Straight
-/// storage enters the blend unmodified, so a fully transparent
-/// fragment leaves its bytes alone.
-fn blend_textured(pixel: &mut [u8; 4], src: [f64; 4], format: PixelFormat) {
-    match format {
-        PixelFormat::Rgba8Premultiplied => blend_src_over(pixel, src),
-        PixelFormat::Bgra8Premultiplied => {
-            let mut logical = format.load_premultiplied(*pixel);
-            blend_src_over(&mut logical, src);
-            *pixel = format.store_premultiplied(logical);
-        }
-        PixelFormat::Rgba8Straight | PixelFormat::Bgra8Straight => {
-            blend_over_stored_straight(pixel, src, format.swap_rb());
-        }
-    }
-}
 
 /// What a soft texture slot holds. Image slots track their source
 /// image. Coverage slots hold a built-in font page and never
@@ -103,7 +82,9 @@ fn axis(coord: f64, size: u32) -> (usize, usize, f64) {
         return (0, 0, 0.);
     }
     let scaled = (coord * f64::from(size) - 0.5).clamp(0., f64::from(size - 1));
-    let low = scaled.floor() as usize;
+    // Clamped nonnegative above, so truncation is the floor.
+    // This keeps the soft path usable without std.
+    let low = scaled as usize;
     let high = (low + 1).min(size as usize - 1);
     (low, high, scaled - low as f64)
 }
@@ -352,7 +333,7 @@ impl Target<'_> {
                 let src = core::array::from_fn(|c| texel[c] * tint[c]);
                 let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
                 let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
-                blend_textured(pixel, src, self.format);
+                blend_straight_over_stored(pixel, src, self.format);
             }
         }
     }
@@ -487,7 +468,7 @@ impl Target<'_> {
                 }
                 let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
                 let pixel = &mut self.pixels[index..index + 4].as_chunks_mut::<4>().0[0];
-                blend_textured(pixel, src, self.format);
+                blend_straight_over_stored(pixel, src, self.format);
                 self.depth[depth_index] = depth32;
                 if depth32 < self.depth_min {
                     self.depth_min = depth32;

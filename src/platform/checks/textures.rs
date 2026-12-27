@@ -21,7 +21,23 @@ fn render_texture(gpu: &mut Gpu, window: &Connection, texture: Texture) -> DrawR
 
 #[cfg(feature = "textures")]
 fn texel(pixels: &[u8], window: &Connection, x: usize, y: usize) -> [u8; 3] {
-    sample_rgb(pixels, window, 32 + x * 16 + 8, 16 + y * 16 + 8)
+    texel_in(pixels, window, 8, x, y)
+}
+
+/// Sample the center of texel `(x, y)` of an `across` by `across`
+/// texture drawn by [`render_texture`] into the 128x128 rect at
+/// (32, 16). The spacing follows the texture size: an 8x8 texture
+/// has 16-pixel texels, a 2x2 has 64-pixel texels, and sampling
+/// one with the other's spacing lands in the wrong texel.
+#[cfg(feature = "textures")]
+fn texel_in(pixels: &[u8], window: &Connection, across: usize, x: usize, y: usize) -> [u8; 3] {
+    let half = 64 / across;
+    sample_rgb(
+        pixels,
+        window,
+        32 + (2 * x + 1) * half,
+        16 + (2 * y + 1) * half,
+    )
 }
 
 #[cfg(feature = "textures")]
@@ -1212,5 +1228,71 @@ fn texture_churn_keeps_stale_handles_invalid() -> DrawResult {
             );
         }
         gpu.update_texture(tail_new, &image)
+    })
+}
+
+#[cfg(feature = "external-image")]
+#[test]
+#[ignore = "requires a Wayland compositor and GPU readback"]
+fn external_lease_uploads_strided_bgra_and_replaces_whole() -> DrawResult {
+    use crate::{ExternalFormat, ExternalImage, ImageLease};
+    use core::cell::Cell;
+    Connection::with_window(c"Risco external texture test", [320, 240], |window| {
+        let mut gpu = Gpu::open(window)?;
+        // 2x2 BGRA at stride 12 with poisoned padding. Logical
+        // texels: red, green / blue, white.
+        let bgra: [u8; 20] = [
+            0, 0, 255, 255, 0, 255, 0, 255, 0xEE, 0xEE, 0xEE, 0xEE, //
+            255, 0, 0, 255, 255, 255, 255, 255,
+        ];
+        let releases = Cell::new(0);
+        let lease = ImageLease::new(
+            ExternalImage::new(2, 2, 12, ExternalFormat::Bgra8, &bgra)?,
+            || releases.set(releases.get() + 1),
+        );
+        let texture = gpu.create_external_texture(&lease)?;
+        assert_eq!(releases.get(), 0, "the consumer never releases");
+        lease.release();
+        assert_eq!(releases.get(), 1);
+        let shown = render_texture(&mut gpu, window, texture)?;
+        assert!(close_texel(texel_in(&shown, window, 2, 0, 0), [255, 0, 0]));
+        assert!(close_texel(texel_in(&shown, window, 2, 1, 0), [0, 255, 0]));
+        assert!(close_texel(texel_in(&shown, window, 2, 0, 1), [0, 0, 255]));
+        assert!(close_texel(
+            texel_in(&shown, window, 2, 1, 1),
+            [255, 255, 255]
+        ));
+
+        // The next frame may switch byte order at the same size.
+        let rgba = [0u8, 255, 255, 255].repeat(4);
+        let lease =
+            ImageLease::without_release(ExternalImage::new(2, 2, 8, ExternalFormat::Rgba8, &rgba)?);
+        gpu.update_external_texture(texture, &lease)?;
+        let shown = render_texture(&mut gpu, window, texture)?;
+        assert!(close_texel(
+            texel_in(&shown, window, 2, 0, 0),
+            [0, 255, 255]
+        ));
+
+        // A size mismatch rejects before upload and the slot
+        // keeps the previous frame.
+        let wrong = [255u8; 4];
+        let lease = ImageLease::without_release(ExternalImage::new(
+            1,
+            1,
+            4,
+            ExternalFormat::Rgba8,
+            &wrong,
+        )?);
+        assert_eq!(
+            gpu.update_external_texture(texture, &lease),
+            Err(crate::Error::InvalidImage)
+        );
+        let shown = render_texture(&mut gpu, window, texture)?;
+        assert!(close_texel(
+            texel_in(&shown, window, 2, 0, 0),
+            [0, 255, 255]
+        ));
+        gpu.destroy_texture(texture)
     })
 }
