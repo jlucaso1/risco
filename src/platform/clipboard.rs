@@ -145,17 +145,27 @@ pub(super) fn better_mime(held: Option<u8>, advertised: &[u8]) -> Option<u8> {
     }
 }
 
-/// Incomplete deliveries of this window's own selection, keyed
-/// to the source generation that served them. A serve that
-/// cannot deliver the whole payload still closes its
-/// descriptor, so the reader sees end of file after a prefix
-/// and would accept a truncated paste; recording the failure
-/// here lets the same window's paste path refuse that prefix
-/// instead. Generations start at 1 and advance on every new
-/// source and every loss of the old one, so a writer thread
-/// still draining a replaced selection cannot poison a paste
-/// of its successor, and the count lets a paste tell a failure
-/// during its own transfer from one an earlier reader caused.
+/// Incomplete delivery of the one transfer a paste is reading.
+/// A serve that cannot deliver the whole payload still closes
+/// its descriptor, so the reader sees end of file after a
+/// prefix and would accept a truncated paste; recording the
+/// failure here lets the paste refuse that prefix instead.
+///
+/// The failure is keyed to the transfer itself, identified by
+/// the pipe token both ends of the paste pipe share (see
+/// `transfer_token`), never to the source that served it:
+/// another client's cancelled or short read of the same source
+/// during this window's paste is a different pipe and must not
+/// reject a complete local paste, and a writer still draining
+/// an earlier transfer cannot poison its successor. The paste
+/// watches its token before asking for the transfer, so the
+/// only serve that can record against the watch is its own;
+/// serves with no watch running record nothing and retain
+/// nothing. Token 0 means the pipe could not be identified, on
+/// either side: an unidentified serve records against any
+/// watch and an unidentified watch accepts any serve, which
+/// can refuse a complete paste but never accept a truncated
+/// one.
 #[cfg(any(target_os = "linux", test))]
 #[derive(Default)]
 pub(super) struct ServeFailures {
@@ -165,8 +175,8 @@ pub(super) struct ServeFailures {
 #[cfg(any(target_os = "linux", test))]
 #[derive(Default)]
 struct ServeFailureState {
-    current: u64,
-    failed_generation: u64,
+    watching: bool,
+    token: u64,
     failures: u64,
 }
 
@@ -182,36 +192,41 @@ impl ServeFailures {
         }
     }
 
-    /// Make `generation` the one whose failures count. The
-    /// previous record stays readable, so a paste that started
-    /// under the old generation can still see its failure.
-    pub(super) fn advance(&self, generation: u64) {
-        self.lock().current = generation;
-    }
-
-    /// Record one incomplete delivery by `generation`. A stale
-    /// generation's writer finishing late records nothing.
-    pub(super) fn mark(&self, generation: u64) {
+    /// Watch the transfer identified by `token`, forgetting any
+    /// earlier watch. Called before the transfer is requested,
+    /// so no serve of it can precede the watch.
+    pub(super) fn watch(&self, token: u64) {
         let mut state = self.lock();
-        if generation == 0 || generation != state.current {
-            return;
-        }
-        if state.failed_generation == generation {
+        state.watching = true;
+        state.token = token;
+        state.failures = 0;
+    }
+
+    /// Record one incomplete delivery of the transfer
+    /// identified by `token`. A transfer nobody watches, or one
+    /// the current watch does not name, records nothing.
+    pub(super) fn mark(&self, token: u64) {
+        let mut state = self.lock();
+        if state.watching && (state.token == 0 || token == 0 || token == state.token) {
             state.failures += 1;
-        } else {
-            state.failed_generation = generation;
-            state.failures = 1;
         }
     }
 
-    /// Incomplete deliveries recorded for `generation` so far.
-    pub(super) fn count(&self, generation: u64) -> u64 {
-        let state = self.lock();
-        if generation != 0 && state.failed_generation == generation {
-            state.failures
-        } else {
-            0
-        }
+    /// Whether the watched transfer has recorded an incomplete
+    /// delivery. The record is made before the serving
+    /// descriptor closes, so a reader that has seen end of
+    /// file always sees the failure that truncated it.
+    pub(super) fn failed(&self) -> bool {
+        self.lock().failures > 0
+    }
+
+    /// End the watch. A writer finishing after its paste has
+    /// already answered records nothing against the next one.
+    pub(super) fn finish(&self) {
+        let mut state = self.lock();
+        state.watching = false;
+        state.token = 0;
+        state.failures = 0;
     }
 }
 
@@ -243,6 +258,25 @@ mod pipe {
         revents: i16,
     }
 
+    /// The head of `struct stat` on 64-bit Linux, where the
+    /// device and inode lead and the whole structure is 144
+    /// bytes under both glibc and musl. Only the inode is read:
+    /// both ends of one pipe share it, and no other live pipe
+    /// does, which makes it the transfer identity
+    /// [`ServeFailures`] keys on. The opaque tail is sized so
+    /// the kernel never writes past the buffer.
+    #[repr(C)]
+    struct Stat {
+        dev: u64,
+        ino: u64,
+        rest: [u64; 16],
+    }
+
+    const _: () = {
+        assert!(size_of::<Stat>() == 144);
+        assert!(std::mem::offset_of!(Stat, ino) == 8);
+    };
+
     unsafe extern "C" {
         fn pipe2(fds: *mut i32, flags: i32) -> i32;
         fn read(fd: i32, buffer: *mut c_void, count: usize) -> isize;
@@ -250,6 +284,34 @@ mod pipe {
         fn close(fd: i32) -> i32;
         fn poll(fds: *mut PollFd, count: usize, timeout_ms: i32) -> i32;
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        fn fstat(fd: i32, stat: *mut Stat) -> i32;
+    }
+
+    /// Identity of the pipe one descriptor belongs to, shared
+    /// by its read and write ends and by no other live pipe,
+    /// or 0 when the descriptor cannot be identified.
+    fn pipe_token(fd: i32) -> u64 {
+        let mut stat = Stat {
+            dev: 0,
+            ino: 0,
+            rest: [0; 16],
+        };
+        // SAFETY: stat is owned storage of the full structure
+        // size the kernel writes.
+        if unsafe { fstat(fd, &mut stat) } != 0 {
+            0
+        } else {
+            stat.ino
+        }
+    }
+
+    /// Identity of the transfer a paste reads from `fd`, for
+    /// [`ServeFailures::watch`]. The serving end of the same
+    /// pipe reports the same token however the compositor
+    /// duplicated the descriptor on its way back.
+    pub(in crate::platform) fn transfer_token(fd: &OwnedFd) -> u64 {
+        use std::os::fd::AsRawFd;
+        pipe_token(fd.as_raw_fd())
     }
 
     /// One close-on-exec pipe as owned read and write ends.
@@ -381,21 +443,18 @@ mod pipe {
     /// costs one thread for seconds, not forever, and pending
     /// writers are bounded by [`WRITER_BUDGET`]. Every path
     /// that closes the descriptor short of the whole payload
-    /// records the failure against `generation`, so this
-    /// window's own paste refuses the truncated prefix the
-    /// close would otherwise present as a complete reply.
-    pub(in crate::platform) fn serve(
-        fd: i32,
-        payload: &[u8],
-        failures: &Arc<ServeFailures>,
-        generation: u64,
-    ) {
+    /// records the failure against this transfer's pipe token
+    /// before the close, so a paste reading this transfer
+    /// refuses the truncated prefix the close would otherwise
+    /// present as a complete reply, while a paste reading any
+    /// other transfer is untouched by it.
+    pub(in crate::platform) fn serve(fd: i32, payload: &[u8], failures: &Arc<ServeFailures>) {
         serve_with(
             fd,
             payload,
             failures,
-            generation,
             &WRITER_BUDGET,
+            Duration::from_secs(5),
             &mut |job| {
                 std::thread::Builder::new()
                     .name("risco-clipboard-writer".into())
@@ -409,17 +468,23 @@ mod pipe {
         fd: i32,
         payload: &[u8],
         failures: &Arc<ServeFailures>,
-        generation: u64,
         budget: &'static WriterBudget,
+        idle: Duration,
         spawn: Spawner<'_>,
     ) {
+        // The transfer identity is read while the descriptor is
+        // certainly open; every short-delivery record below
+        // names it, and the writer thread carries it with the
+        // remainder.
+        let token = pipe_token(fd);
         if !set_nonblocking(fd) {
             // A descriptor that cannot go nonblocking could
             // wedge dispatch on a full pipe. An empty reply
             // beats a hung window thread, and a non-empty
-            // payload records why the reply is short.
+            // payload records why the reply is short, before
+            // the close presents it as end of file.
             if !payload.is_empty() {
-                failures.mark(generation);
+                failures.mark(token);
             }
             // SAFETY: This descriptor is ours to close.
             unsafe { close(fd) };
@@ -460,9 +525,7 @@ mod pipe {
                         // long as the retained remainder it
                         // bounds.
                         let _reservation = reservation;
-                        if !write_remainder(fd, &rest) {
-                            failures.mark(generation);
-                        }
+                        write_remainder(fd, &rest, &failures, token, idle);
                     });
                     if spawn(job) {
                         return;
@@ -474,7 +537,7 @@ mod pipe {
                     // the short delivery before the close
                     // below presents it as end of file.
                 }
-                failures.mark(generation);
+                failures.mark(token);
                 recorded = true;
             }
             break;
@@ -482,8 +545,9 @@ mod pipe {
         if offset < payload.len() && !recorded {
             // A plain write error after a prefix is the same
             // truncated reply as the spawn and budget paths
-            // above, and records the same way.
-            failures.mark(generation);
+            // above, and records the same way, before the
+            // close below.
+            failures.mark(token);
         }
         // SAFETY: This descriptor is ours to close on every path
         // that did not hand it to the writer thread. Closing is
@@ -492,9 +556,18 @@ mod pipe {
     }
 
     /// Drain one remainder on the writer thread, waiting for
-    /// pipe room with an idle bound between progress, and
-    /// report whether the whole remainder reached the reader.
-    fn write_remainder(fd: i32, payload: &[u8]) -> bool {
+    /// pipe room with an idle bound between progress. A short
+    /// delivery records its failure before the descriptor
+    /// closes: closing first would let the reader see end of
+    /// file, check the record and accept the truncated prefix
+    /// in the gap before the record landed.
+    fn write_remainder(
+        fd: i32,
+        payload: &[u8],
+        failures: &ServeFailures,
+        token: u64,
+        idle: Duration,
+    ) {
         let mut offset = 0usize;
         let mut last_progress = Instant::now();
         while offset < payload.len() {
@@ -516,7 +589,7 @@ mod pipe {
                 io::ErrorKind::WouldBlock => {}
                 _ => break,
             }
-            if last_progress.elapsed() >= Duration::from_secs(5) {
+            if last_progress.elapsed() >= idle {
                 break;
             }
             let mut pfd = PollFd {
@@ -531,9 +604,11 @@ mod pipe {
                 break;
             }
         }
+        if offset < payload.len() {
+            failures.mark(token);
+        }
         // SAFETY: The writer thread owns this descriptor.
         unsafe { close(fd) };
-        offset == payload.len()
     }
 
     /// Read one paste reply to end of file, bounded by the
@@ -623,7 +698,7 @@ mod pipe {
 #[cfg(all(target_os = "linux", test))]
 pub(super) use pipe::{WriterBudget, into_raw, serve_with};
 #[cfg(target_os = "linux")]
-pub(super) use pipe::{make_pipe, read_reply, serve};
+pub(super) use pipe::{make_pipe, read_reply, serve, transfer_token};
 
 #[cfg(test)]
 mod tests {
@@ -757,25 +832,38 @@ mod tests {
     }
 
     #[test]
-    fn serve_failures_count_only_the_current_generation() {
+    fn serve_failures_key_on_the_watched_transfer() {
         let failures = ServeFailures::default();
-        failures.mark(1);
-        assert_eq!(failures.count(1), 0, "no generation is current yet");
-        failures.advance(1);
-        failures.mark(1);
-        failures.mark(1);
-        assert_eq!(failures.count(1), 2, "repeated failures keep counting");
-        failures.advance(2);
-        assert_eq!(failures.count(2), 0);
-        assert_eq!(failures.count(1), 2, "the old record stays readable");
-        // A writer from the replaced generation finishing late
-        // records nothing against its successor.
-        failures.mark(1);
-        assert_eq!(failures.count(1), 2);
-        assert_eq!(failures.count(2), 0);
-        failures.mark(2);
-        assert_eq!(failures.count(2), 1);
-        assert_eq!(failures.count(0), 0);
+        failures.mark(7);
+        assert!(!failures.failed(), "no watch is running yet");
+        for cycle in 0..3 {
+            failures.watch(7);
+            assert!(!failures.failed(), "cycle {cycle}: a fresh watch is clean");
+            // Another transfer of the same source failing during
+            // this paste records nothing against it.
+            failures.mark(9);
+            assert!(
+                !failures.failed(),
+                "cycle {cycle}: foreign transfer ignored"
+            );
+            failures.mark(7);
+            assert!(failures.failed(), "cycle {cycle}: own transfer records");
+            failures.finish();
+            // A writer from the finished transfer landing late
+            // records nothing against the next watch.
+            failures.mark(7);
+            assert!(!failures.failed(), "cycle {cycle}: late writer ignored");
+        }
+        // An unidentified serve can refuse a watched paste but
+        // an unidentified watch accepts any serve: both err
+        // toward refusing, never toward accepting a prefix.
+        failures.watch(7);
+        failures.mark(0);
+        assert!(failures.failed());
+        failures.watch(0);
+        failures.mark(9);
+        assert!(failures.failed());
+        failures.finish();
     }
 
     #[test]
@@ -831,7 +919,6 @@ mod tests {
         let idle = Duration::from_secs(2);
         let total = Duration::from_secs(10);
         let failures = std::sync::Arc::new(ServeFailures::default());
-        failures.advance(1);
         for payload in [
             Vec::new(),
             b"small".to_vec(),
@@ -841,22 +928,57 @@ mod tests {
             vec![b'y'; MAX_PAYLOAD],
         ] {
             let (read_end, write_end) = make_pipe().unwrap();
-            serve(into_raw(write_end), &payload, &failures, 1);
+            // Both ends of one pipe name the same transfer, and
+            // no other live pipe shares the name.
+            assert_ne!(transfer_token(&read_end), 0);
+            assert_eq!(transfer_token(&read_end), transfer_token(&write_end));
+            let (other_read, _other_write) = make_pipe().unwrap();
+            assert_ne!(transfer_token(&read_end), transfer_token(&other_read));
+            failures.watch(transfer_token(&read_end));
+            serve(into_raw(write_end), &payload, &failures);
             let got = read_reply(&read_end, idle, total, &mut || true).unwrap();
             assert_eq!(got, payload);
+            assert!(!failures.failed(), "complete deliveries record nothing");
+            failures.finish();
         }
-        assert_eq!(failures.count(1), 0, "complete deliveries record nothing");
         let (read_end, write_end) = make_pipe().unwrap();
-        serve(
-            into_raw(write_end),
-            &vec![b'z'; MAX_PAYLOAD + 1],
-            &failures,
-            1,
-        );
+        failures.watch(transfer_token(&read_end));
+        serve(into_raw(write_end), &vec![b'z'; MAX_PAYLOAD + 1], &failures);
         assert_eq!(
             read_reply(&read_end, idle, total, &mut || true),
             Err(Error::Clipboard)
         );
+        failures.finish();
+    }
+
+    /// Reserve a full set of writer slots, waiting bounded for
+    /// a writer thread that has recorded its failure but not
+    /// yet released its reservation to exit. Recording happens
+    /// before the descriptor closes and the reservation drops
+    /// only as the thread returns, so reserving immediately
+    /// after the record races the release.
+    #[cfg(target_os = "linux")]
+    fn wait_for_writer_budget(budget: &'static WriterBudget) {
+        use std::time::{Duration, Instant};
+        let started = Instant::now();
+        loop {
+            let mut held = Vec::new();
+            while held.len() < 4 {
+                match budget.reserve(1) {
+                    Some(reservation) => held.push(reservation),
+                    None => break,
+                }
+            }
+            if held.len() == 4 {
+                return;
+            }
+            drop(held);
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "writer reservation never released"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -906,19 +1028,21 @@ mod tests {
         let payload = vec![b'x'; 256 * 1024];
         for cycle in 0..3 {
             let failures = std::sync::Arc::new(ServeFailures::default());
-            failures.advance(1);
             let budget: &'static WriterBudget = Box::leak(Box::new(WriterBudget::new()));
             let (read_end, write_end) = make_pipe().unwrap();
+            failures.watch(transfer_token(&read_end));
             // The spawn fails after the prefix is in the pipe:
             // the reader sees end of file on a truncated reply,
-            // and the recorded failure is what lets the paste
-            // path refuse it instead of accepting the prefix.
+            // and the failure recorded before the close is what
+            // lets the paste path refuse it instead of accepting
+            // the prefix. It is already recorded when end of
+            // file is observed, with no polling.
             serve_with(
                 into_raw(write_end),
                 &payload,
                 &failures,
-                1,
                 budget,
+                Duration::from_secs(5),
                 &mut |_job| false,
             );
             let got = read_reply(&read_end, idle, total, &mut || true).unwrap();
@@ -926,31 +1050,32 @@ mod tests {
                 !got.is_empty() && got.len() < payload.len(),
                 "cycle {cycle}: only the prefix arrived"
             );
-            assert_eq!(failures.count(1), 1, "cycle {cycle}");
+            assert!(failures.failed(), "cycle {cycle}");
+            failures.finish();
             // The failed spawn released its reservation, so the
             // budget admits a full set of writers again.
-            let held: Vec<_> = (0..4).map(|_| budget.reserve(1).unwrap()).collect();
-            drop(held);
+            wait_for_writer_budget(budget);
         }
         // An exhausted budget closes the excess request without
         // retaining its remainder, and records the same short
-        // delivery.
+        // delivery before the close.
         let failures = std::sync::Arc::new(ServeFailures::default());
-        failures.advance(1);
         let budget: &'static WriterBudget = Box::leak(Box::new(WriterBudget::new()));
         let held: Vec<_> = (0..4).map(|_| budget.reserve(1).unwrap()).collect();
         let (read_end, write_end) = make_pipe().unwrap();
+        failures.watch(transfer_token(&read_end));
         serve_with(
             into_raw(write_end),
             &payload,
             &failures,
-            1,
             budget,
+            Duration::from_secs(5),
             &mut |_job| panic!("an excess request must not spawn"),
         );
         let got = read_reply(&read_end, idle, total, &mut || true).unwrap();
         assert!(!got.is_empty() && got.len() < payload.len());
-        assert_eq!(failures.count(1), 1);
+        assert!(failures.failed());
+        failures.finish();
         drop(held);
     }
 
@@ -959,16 +1084,16 @@ mod tests {
     fn writer_thread_short_delivery_records_the_failure() {
         use std::time::{Duration, Instant};
         let failures = std::sync::Arc::new(ServeFailures::default());
-        failures.advance(1);
         let budget: &'static WriterBudget = Box::leak(Box::new(WriterBudget::new()));
         let payload = vec![b'x'; 256 * 1024];
         let (read_end, write_end) = make_pipe().unwrap();
+        failures.watch(transfer_token(&read_end));
         serve_with(
             into_raw(write_end),
             &payload,
             &failures,
-            1,
             budget,
+            Duration::from_secs(5),
             &mut |job| {
                 std::thread::Builder::new()
                     .name("risco-clipboard-writer-test".into())
@@ -981,16 +1106,172 @@ mod tests {
         // payload and records it.
         drop(read_end);
         let started = Instant::now();
-        while failures.count(1) == 0 {
+        while !failures.failed() {
             assert!(
                 started.elapsed() < Duration::from_secs(5),
                 "writer never recorded its short delivery"
             );
             std::thread::sleep(Duration::from_millis(5));
         }
-        // Its reservation released with the thread.
-        let held: Vec<_> = (0..4).map(|_| budget.reserve(1).unwrap()).collect();
-        drop(held);
+        failures.finish();
+        // Its reservation releases as the thread returns, which
+        // can trail the record, so wait for the budget instead
+        // of reserving against the still-live reservation.
+        wait_for_writer_budget(budget);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn writer_idle_timeout_records_before_end_of_file() {
+        use std::time::Duration;
+        // The ordering the paste relies on, over repeated
+        // cycles: when the reader observes end of file on a
+        // truncated reply, the failure is already recorded,
+        // with no polling or settling after the read. The
+        // reader stalls in dispatch while the writer's idle
+        // bound expires, so the writer closes short of the
+        // whole payload.
+        let payload = vec![b'x'; 256 * 1024];
+        for cycle in 0..4 {
+            let failures = std::sync::Arc::new(ServeFailures::default());
+            let budget: &'static WriterBudget = Box::leak(Box::new(WriterBudget::new()));
+            let (read_end, write_end) = make_pipe().unwrap();
+            failures.watch(transfer_token(&read_end));
+            serve_with(
+                into_raw(write_end),
+                &payload,
+                &failures,
+                budget,
+                Duration::from_millis(20),
+                &mut |job| {
+                    std::thread::Builder::new()
+                        .name("risco-clipboard-writer-test".into())
+                        .spawn(job)
+                        .is_ok()
+                },
+            );
+            let mut stalled = false;
+            let got = read_reply(
+                &read_end,
+                Duration::from_secs(2),
+                Duration::from_secs(10),
+                &mut || {
+                    if !stalled {
+                        stalled = true;
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    true
+                },
+            )
+            .unwrap();
+            assert!(
+                !got.is_empty() && got.len() < payload.len(),
+                "cycle {cycle}: only the prefix arrived"
+            );
+            assert!(
+                failures.failed(),
+                "cycle {cycle}: failure recorded before end of file"
+            );
+            failures.finish();
+            wait_for_writer_budget(budget);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn foreign_short_delivery_does_not_reject_own_paste() {
+        use std::time::Duration;
+        // Repeated cycles of the two transfers sharing one
+        // source: another client's short read during this
+        // window's paste must not reject its complete reply,
+        // and this window's own short read must refuse its
+        // truncated prefix even while a foreign transfer
+        // completes beside it.
+        let payload = vec![b'x'; 256 * 1024];
+        for cycle in 0..3 {
+            let failures = std::sync::Arc::new(ServeFailures::default());
+            let budget: &'static WriterBudget = Box::leak(Box::new(WriterBudget::new()));
+            // Own paste watches its pipe before either serve.
+            let (own_read, own_write) = make_pipe().unwrap();
+            failures.watch(transfer_token(&own_read));
+            // The foreign transfer fails short the way a
+            // cancelled read does: its reader vanishes with the
+            // remainder still queued on the writer thread, which
+            // records the failure against the foreign pipe while
+            // the own paste is still being read.
+            let (foreign_read, foreign_write) = make_pipe().unwrap();
+            serve_with(
+                into_raw(foreign_write),
+                &payload,
+                &failures,
+                budget,
+                Duration::from_secs(5),
+                &mut |job| {
+                    std::thread::Builder::new()
+                        .name("risco-clipboard-writer-test".into())
+                        .spawn(job)
+                        .is_ok()
+                },
+            );
+            drop(foreign_read);
+            // The budget returning whole proves the writer ran
+            // to its short delivery and recorded it.
+            wait_for_writer_budget(budget);
+            assert!(
+                !failures.failed(),
+                "cycle {cycle}: foreign failure must not reject own paste"
+            );
+            // Own transfer then completes whole and is accepted.
+            serve(into_raw(own_write), b"own text", &failures);
+            let own = read_reply(
+                &own_read,
+                Duration::from_secs(2),
+                Duration::from_secs(10),
+                &mut || true,
+            )
+            .unwrap();
+            assert_eq!(own, b"own text", "cycle {cycle}");
+            assert!(!failures.failed(), "cycle {cycle}");
+            failures.finish();
+
+            // The mirror cycle: own transfer fails short while
+            // a foreign one completes, and the truncated prefix
+            // is refused.
+            let (own_read, own_write) = make_pipe().unwrap();
+            failures.watch(transfer_token(&own_read));
+            let (foreign_read, foreign_write) = make_pipe().unwrap();
+            serve(into_raw(foreign_write), b"foreign text", &failures);
+            serve_with(
+                into_raw(own_write),
+                &payload,
+                &failures,
+                budget,
+                Duration::from_secs(5),
+                &mut |_job| false,
+            );
+            let own = read_reply(
+                &own_read,
+                Duration::from_secs(2),
+                Duration::from_secs(10),
+                &mut || true,
+            )
+            .unwrap();
+            assert!(own.len() < payload.len(), "cycle {cycle}");
+            assert!(
+                failures.failed(),
+                "cycle {cycle}: own failure refuses the prefix"
+            );
+            let foreign = read_reply(
+                &foreign_read,
+                Duration::from_secs(2),
+                Duration::from_secs(10),
+                &mut || true,
+            )
+            .unwrap();
+            assert_eq!(foreign, b"foreign text", "cycle {cycle}");
+            failures.finish();
+            wait_for_writer_budget(budget);
+        }
     }
 
     #[cfg(target_os = "linux")]

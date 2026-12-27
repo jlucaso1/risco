@@ -1187,23 +1187,28 @@ impl Window<'_> {
     /// and can refuse it without one, which returns
     /// [`crate::Error::Clipboard`]. The text is offered as
     /// `text/plain;charset=utf-8` and `text/plain` on Wayland
-    /// and as `CF_UNICODETEXT` on Windows. This window stays
-    /// the Wayland selection owner until another selection
-    /// replaces it or the window closes, serving each paste
-    /// from the stored copy, so later edits to the caller's
-    /// string do not change what pastes.
+    /// and as `CF_UNICODETEXT` on Windows. An accepted Wayland
+    /// submission is served from the stored copy until another
+    /// selection replaces it or the window closes, so later
+    /// edits to the caller's string do not change what pastes.
     ///
     /// Success is not the same proof on both platforms. On
     /// Windows the system takes ownership of the published
-    /// block. The Wayland protocol has no acceptance reply, so
+    /// block. The Wayland protocol has no acceptance reply and
+    /// no event names the source a selection came from, so
     /// there success means only that the request was submitted
     /// and no cancellation had been observed when the roundtrip
-    /// after it answered: a compositor may silently ignore a
-    /// stale serial and leave the previous selection in place.
-    /// Do not destroy the only copy of the text on success
-    /// alone, as a cut that clears its field would; keep it
-    /// until ownership is confirmed independently of this
-    /// call, because neither this result nor reading the
+    /// after it answered, never confirmed ownership: a
+    /// compositor may silently ignore a stale serial and leave
+    /// the previous selection in place, and a source surviving
+    /// the roundtrip does not distinguish that from acceptance.
+    /// The previous selection is kept alive and serving until
+    /// the compositor cancels it, so a silently ignored
+    /// submission leaves it pasteable instead of clearing the
+    /// clipboard. Do not destroy the only copy of the text on
+    /// success alone, as a cut that clears its field would;
+    /// keep it until ownership is confirmed independently of
+    /// this call, because neither this result nor reading the
     /// selection back through this window proves acceptance.
     ///
     /// Payloads over 4 MiB of UTF-8 and text with an embedded
