@@ -290,8 +290,10 @@ pub fn decode_image_with(
 /// Decode an image with the built-in zero-dependency decoders.
 ///
 /// Supported natively: uncompressed BMP (`BI_RGB`, one plane,
-/// 24 bpp with alpha forced opaque or 32 bpp with its alpha byte,
-/// bottom-up or top-down, row padding skipped) and binary PPM/PGM
+/// 24 bpp, or 32 bpp keeping its alpha byte only when a
+/// V3-or-later header declares the standard alpha mask and
+/// opaque otherwise, bottom-up or top-down, row padding
+/// skipped) and binary PPM/PGM
 /// (P6/P5 at `maxval` 255, comments allowed in the header, exactly
 /// one whitespace byte between `maxval` and the raster, and a
 /// raster of exactly the declared size: trailing bytes are
@@ -458,20 +460,23 @@ fn probe_webp(bytes: &[u8]) -> Option<ImageInfo> {
             .checked_add(alpha_size)?
             .checked_add(alpha_size & 1)?;
     }
-    let fourcc = bytes.get(chunk..chunk + 4)?;
+    // A hostile ALPH size can land `chunk` near `usize::MAX` on
+    // a 32-bit target, so every offset derived from it is checked
+    // rather than added directly.
+    let fourcc = bytes.get(chunk..chunk.checked_add(4)?)?;
     // ALPH only ever precedes a lossy frame chunk; VP8L carries
     // its own alpha and VP8X leads an extended file.
     if after_alpha && fourcc != b"VP8 " {
         return None;
     }
-    let chunk_size = le_u32(bytes, chunk + 4)?;
-    let data = chunk + 8;
+    let chunk_size = le_u32(bytes, chunk.checked_add(4)?)?;
+    let data = chunk.checked_add(8)?;
     let (width, height) = match fourcc {
         b"VP8 " => {
             if chunk_size < 10 {
                 return None;
             }
-            let frame = bytes.get(data..data + 10)?;
+            let frame = bytes.get(data..data.checked_add(10)?)?;
             // Frame tag: bit 0 is the frame type, 0 for the
             // keyframe a still image starts with. Then the
             // 9D 01 2A start code, then 14-bit dimensions each
@@ -487,7 +492,7 @@ fn probe_webp(bytes: &[u8]) -> Option<ImageInfo> {
             if chunk_size < 5 {
                 return None;
             }
-            let data = bytes.get(data..data + 5)?;
+            let data = bytes.get(data..data.checked_add(5)?)?;
             if data[0] != 0x2F {
                 return None;
             }
@@ -503,7 +508,7 @@ fn probe_webp(bytes: &[u8]) -> Option<ImageInfo> {
             if chunk_size < 10 {
                 return None;
             }
-            let data = bytes.get(data..data + 10)?;
+            let data = bytes.get(data..data.checked_add(10)?)?;
             // Flags and three reserved bytes, then 24-bit
             // canvas width-1 and height-1. The canvas size is
             // authoritative for an extended file.
@@ -635,20 +640,15 @@ fn decode_bmp(bytes: &[u8]) -> DrawResult<Image> {
     if header.compression != 0 || !matches!(header.bits_per_pixel, 24 | 32) {
         return Err(Error::InvalidImage);
     }
-    // A V2-or-later header can declare a channel order other than
-    // the default BGRA byte layout. Decoding it as BGRA would
-    // silently swap channels, so non-default masks are rejected.
-    // An alpha mask of zero means unspecified and keeps the 32 bpp
-    // alpha byte.
-    if header.bits_per_pixel == 32
-        && let Some([red, green, blue, alpha]) = header.masks
-        && (red != 0x00FF_0000
-            || green != 0x0000_FF00
-            || blue != 0x0000_00FF
-            || !matches!(alpha, 0 | 0xFF00_0000))
-    {
-        return Err(Error::InvalidImage);
-    }
+    // BI_RGB defines the fixed BGR(A) byte layout; the RGB mask
+    // fields are valid only under BI_BITFIELDS, so masks in a
+    // V2-or-later header are ignored here even when zero or
+    // swapped. The one exception is alpha: the 32 bpp high byte
+    // is unused unless a V3-or-later header declares the standard
+    // alpha mask, and writers leave it zero, so it is kept only
+    // under that declaration and forced opaque otherwise.
+    let declared_alpha =
+        header.bits_per_pixel == 32 && matches!(header.masks, Some([_, _, _, 0xFF00_0000]));
     let bytes_per_pixel = usize::from(header.bits_per_pixel / 8);
     let width = info.width as usize;
     // Rows are padded to a four-byte boundary. Every size is
@@ -685,11 +685,11 @@ fn decode_bmp(bytes: &[u8]) -> DrawResult<Image> {
     // Bottom-up files store the last image row first.
     if header.top_down {
         for (dest, src) in dest_rows.zip(src_rows) {
-            convert_bmp_row(dest, src, bytes_per_pixel);
+            convert_bmp_row(dest, src, bytes_per_pixel, declared_alpha);
         }
     } else {
         for (dest, src) in dest_rows.rev().zip(src_rows) {
-            convert_bmp_row(dest, src, bytes_per_pixel);
+            convert_bmp_row(dest, src, bytes_per_pixel, declared_alpha);
         }
     }
     Image::from_vec(info.width, info.height, pixels)
@@ -698,7 +698,7 @@ fn decode_bmp(bytes: &[u8]) -> DrawResult<Image> {
 /// Expand one BMP row of BGR(A) texels into straight RGBA. The
 /// caller sized both slices from the same width, so the chunk
 /// zips cover every texel exactly.
-fn convert_bmp_row(dest: &mut [u8], src: &[u8], bytes_per_pixel: usize) {
+fn convert_bmp_row(dest: &mut [u8], src: &[u8], bytes_per_pixel: usize, declared_alpha: bool) {
     for (dest, src) in dest
         .as_chunks_mut::<4>()
         .0
@@ -708,7 +708,7 @@ fn convert_bmp_row(dest: &mut [u8], src: &[u8], bytes_per_pixel: usize) {
         dest[0] = src[2];
         dest[1] = src[1];
         dest[2] = src[0];
-        dest[3] = if bytes_per_pixel == 4 { src[3] } else { 255 };
+        dest[3] = if declared_alpha { src[3] } else { 255 };
     }
 }
 
@@ -843,30 +843,30 @@ fn alloc_rgba(info: ImageInfo) -> DrawResult<Vec<u8>> {
 
 fn be_u16(bytes: &[u8], offset: usize) -> Option<u16> {
     Some(u16::from_be_bytes(
-        bytes.get(offset..offset + 2)?.try_into().ok()?,
+        bytes.get(offset..offset.checked_add(2)?)?.try_into().ok()?,
     ))
 }
 
 fn be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_be_bytes(
-        bytes.get(offset..offset + 4)?.try_into().ok()?,
+        bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?,
     ))
 }
 
 fn le_u16(bytes: &[u8], offset: usize) -> Option<u16> {
     Some(u16::from_le_bytes(
-        bytes.get(offset..offset + 2)?.try_into().ok()?,
+        bytes.get(offset..offset.checked_add(2)?)?.try_into().ok()?,
     ))
 }
 
 fn le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes(
-        bytes.get(offset..offset + 4)?.try_into().ok()?,
+        bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?,
     ))
 }
 
 fn le_u24(bytes: &[u8], offset: usize) -> Option<u32> {
-    let b = bytes.get(offset..offset + 3)?;
+    let b = bytes.get(offset..offset.checked_add(3)?)?;
     Some(u32::from(b[0]) | u32::from(b[1]) << 8 | u32::from(b[2]) << 16)
 }
 
@@ -1155,6 +1155,15 @@ mod tests {
             None
         );
         assert_eq!(probe_image(&webp(b"ANIM", &[0; 6])), None);
+        // A hostile ALPH size lands the next chunk offset near
+        // `usize::MAX` on 32-bit targets; reading that chunk's
+        // header must return `None`, not overflow.
+        let mut hostile_alph = Vec::from(*b"RIFF");
+        hostile_alph.extend_from_slice(&[0; 4]);
+        hostile_alph.extend_from_slice(b"WEBP");
+        hostile_alph.extend_from_slice(b"ALPH");
+        hostile_alph.extend_from_slice(&0xFFFF_FFEA_u32.to_le_bytes());
+        assert_eq!(probe_image(&hostile_alph), None);
         // GIF zero dimension.
         assert_eq!(probe_image(&gif(b"GIF89a", 0, 3)), None);
         // BMP: negative width, i32::MIN height, two planes, a DIB
@@ -1241,16 +1250,23 @@ mod tests {
         let image = decode_image(&bmp_3x2(), DecodeLimits::default()).unwrap();
         assert_eq!((image.width(), image.height()), (3, 2));
         assert_eq!(image.pixels(), BMP_3X2_PIXELS);
-        // 32 bpp top-down keeps the alpha byte, rows in file order.
+        // 32 bpp top-down, rows in file order. A 40-byte header
+        // declares no alpha mask, so the high byte is unused and
+        // every texel is opaque whatever it holds.
         let raster = [
-            30, 20, 10, 40, 70, 60, 50, 80, // top row BGRA
-            1, 2, 3, 4, 5, 6, 7, 8, // bottom row BGRA
+            30, 20, 10, 40, 70, 60, 50, 80, // top row BGRx
+            1, 2, 3, 4, 5, 6, 7, 8, // bottom row BGRx
         ];
         let image = decode_image(&bmp(2, -2, 32, 0, &raster), DecodeLimits::default()).unwrap();
         assert_eq!(
             image.pixels(),
-            [10, 20, 30, 40, 50, 60, 70, 80, 3, 2, 1, 4, 7, 6, 5, 8]
+            [10, 20, 30, 255, 50, 60, 70, 255, 3, 2, 1, 255, 7, 6, 5, 255]
         );
+        // The common writer shape: red with a zero high byte
+        // decodes opaque, not invisible.
+        let image =
+            decode_image(&bmp(1, -1, 32, 0, &[0, 0, 255, 0]), DecodeLimits::default()).unwrap();
+        assert_eq!(image.pixels(), [255, 0, 0, 255]);
         // BITMAPCOREHEADER 24 bpp, bottom-up, one row of padding.
         let mut core = Vec::from(*b"BM");
         core.extend_from_slice(&30_u32.to_le_bytes());
@@ -1310,8 +1326,11 @@ mod tests {
             decode_image(&huge_offset, limits).err(),
             Some(Error::InvalidImage)
         );
-        // A V3 header declaring swapped red/blue masks must not
-        // decode as default BGRA; default masks decode fine.
+        // BI_RGB ignores the RGB mask fields (valid only under
+        // BI_BITFIELDS): swapped and zero masks still decode as
+        // the fixed BGRA layout. Only a declared standard alpha
+        // mask keeps the high byte; a zero or non-standard alpha
+        // mask leaves the texel opaque.
         let v3 = |masks: [u32; 4]| {
             let mut bytes = Vec::from(*b"BM");
             bytes.extend_from_slice(&74_u32.to_le_bytes());
@@ -1330,13 +1349,20 @@ mod tests {
             bytes
         };
         let swapped = v3([0x0000_00FF, 0x0000_FF00, 0x00FF_0000, 0xFF00_0000]);
-        assert_eq!(
-            decode_image(&swapped, limits).err(),
-            Some(Error::InvalidImage)
-        );
+        let image = decode_image(&swapped, limits).unwrap();
+        assert_eq!(image.pixels(), [10, 20, 30, 40]);
+        let zero_masks = v3([0, 0, 0, 0]);
+        let image = decode_image(&zero_masks, limits).unwrap();
+        assert_eq!(image.pixels(), [10, 20, 30, 255]);
         let default_masks = v3([0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000]);
         let image = decode_image(&default_masks, limits).unwrap();
         assert_eq!(image.pixels(), [10, 20, 30, 40]);
+        let zero_alpha = v3([0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0]);
+        let image = decode_image(&zero_alpha, limits).unwrap();
+        assert_eq!(image.pixels(), [10, 20, 30, 255]);
+        let stray_alpha = v3([0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0x00FF_0000]);
+        let image = decode_image(&stray_alpha, limits).unwrap();
+        assert_eq!(image.pixels(), [10, 20, 30, 255]);
     }
 
     #[test]

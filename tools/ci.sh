@@ -74,7 +74,12 @@ if [[ ${RUNNER_OS:-$(uname -s)} == Windows* || ${OSTYPE:-} == msys* ]]; then
     # Win32 window and event code, not Vulkan presentation, which no
     # Windows CI job exercises. The GPU readback suite runs on Linux
     # through tools/graphics.sh, outside CI.
-    runtime=$(without window)
+    # vector-font no longer forces window, so without window alone
+    # would pull it into this run set and its tests would import
+    # the absent freetype.dll. Exclude it here; the clippy passes
+    # below still compile it with window, and the Linux cpu set
+    # keeps it headless because that runner installs libfreetype.
+    runtime=$(without window vector-font)
     "$cargo" clippy --locked --all-targets --no-default-features -- -D warnings
     "$cargo" clippy --locked --all-targets --no-default-features --features "$runtime" -- -D warnings
     "$cargo" clippy --locked --all-targets --all-features -- -D warnings

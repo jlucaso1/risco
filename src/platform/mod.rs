@@ -1191,10 +1191,26 @@ impl Window<'_> {
     /// the Wayland selection owner until another selection
     /// replaces it or the window closes, serving each paste
     /// from the stored copy, so later edits to the caller's
-    /// string do not change what pastes. Payloads over 4 MiB
-    /// of UTF-8 fail with [`crate::Error::Clipboard`] and leave
-    /// the previous selection in place. Requires the
-    /// `clipboard` feature.
+    /// string do not change what pastes.
+    ///
+    /// Success is not the same proof on both platforms. On
+    /// Windows the system takes ownership of the published
+    /// block. The Wayland protocol has no acceptance reply, so
+    /// there success means only that the request was submitted
+    /// and no cancellation had been observed when the roundtrip
+    /// after it answered: a compositor may silently ignore a
+    /// stale serial and leave the previous selection in place.
+    /// Do not destroy the only copy of the text on success
+    /// alone, as a cut that clears its field would; keep it
+    /// until ownership is confirmed independently of this
+    /// call, because neither this result nor reading the
+    /// selection back through this window proves acceptance.
+    ///
+    /// Payloads over 4 MiB of UTF-8 and text with an embedded
+    /// NUL, which a Windows reader would truncate at, fail
+    /// with [`crate::Error::Clipboard`] before the clipboard
+    /// is touched and leave the previous selection in place.
+    /// Requires the `clipboard` feature.
     #[cfg(feature = "clipboard")]
     pub fn set_clipboard_text(&mut self, text: &str) -> DrawResult {
         self.0.set_clipboard_text(text)
@@ -1209,7 +1225,9 @@ impl Window<'_> {
     /// asked for the paste, such as Ctrl+V. Pasting this
     /// window's own selection returns the text it published,
     /// through the compositor when it offers the selection
-    /// back and from the stored copy when it does not. A
+    /// back and from the stored copy when it does not, so that
+    /// answer alone does not prove the compositor accepted the
+    /// selection; see [`Window::set_clipboard_text`]. A
     /// payload over 4 MiB of UTF-8, invalid text, a stalled
     /// owner or a refused transfer fails with
     /// [`crate::Error::Clipboard`] and leaves `out` unchanged;

@@ -21,7 +21,23 @@ fn render_texture(gpu: &mut Gpu, window: &Connection, texture: Texture) -> DrawR
 
 #[cfg(feature = "textures")]
 fn texel(pixels: &[u8], window: &Connection, x: usize, y: usize) -> [u8; 3] {
-    sample_rgb(pixels, window, 32 + x * 16 + 8, 16 + y * 16 + 8)
+    texel_in(pixels, window, 8, x, y)
+}
+
+/// Sample the center of texel `(x, y)` of an `across` by `across`
+/// texture drawn by [`render_texture`] into the 128x128 rect at
+/// (32, 16). The spacing follows the texture size: an 8x8 texture
+/// has 16-pixel texels, a 2x2 has 64-pixel texels, and sampling
+/// one with the other's spacing lands in the wrong texel.
+#[cfg(feature = "textures")]
+fn texel_in(pixels: &[u8], window: &Connection, across: usize, x: usize, y: usize) -> [u8; 3] {
+    let half = 64 / across;
+    sample_rgb(
+        pixels,
+        window,
+        32 + (2 * x + 1) * half,
+        16 + (2 * y + 1) * half,
+    )
 }
 
 #[cfg(feature = "textures")]
@@ -1239,10 +1255,13 @@ fn external_lease_uploads_strided_bgra_and_replaces_whole() -> DrawResult {
         lease.release();
         assert_eq!(releases.get(), 1);
         let shown = render_texture(&mut gpu, window, texture)?;
-        assert!(close_texel(texel(&shown, window, 0, 0), [255, 0, 0]));
-        assert!(close_texel(texel(&shown, window, 1, 0), [0, 255, 0]));
-        assert!(close_texel(texel(&shown, window, 0, 1), [0, 0, 255]));
-        assert!(close_texel(texel(&shown, window, 1, 1), [255, 255, 255]));
+        assert!(close_texel(texel_in(&shown, window, 2, 0, 0), [255, 0, 0]));
+        assert!(close_texel(texel_in(&shown, window, 2, 1, 0), [0, 255, 0]));
+        assert!(close_texel(texel_in(&shown, window, 2, 0, 1), [0, 0, 255]));
+        assert!(close_texel(
+            texel_in(&shown, window, 2, 1, 1),
+            [255, 255, 255]
+        ));
 
         // The next frame may switch byte order at the same size.
         let rgba = [0u8, 255, 255, 255].repeat(4);
@@ -1250,7 +1269,10 @@ fn external_lease_uploads_strided_bgra_and_replaces_whole() -> DrawResult {
             ImageLease::without_release(ExternalImage::new(2, 2, 8, ExternalFormat::Rgba8, &rgba)?);
         gpu.update_external_texture(texture, &lease)?;
         let shown = render_texture(&mut gpu, window, texture)?;
-        assert!(close_texel(texel(&shown, window, 0, 0), [0, 255, 255]));
+        assert!(close_texel(
+            texel_in(&shown, window, 2, 0, 0),
+            [0, 255, 255]
+        ));
 
         // A size mismatch rejects before upload and the slot
         // keeps the previous frame.
@@ -1267,7 +1289,10 @@ fn external_lease_uploads_strided_bgra_and_replaces_whole() -> DrawResult {
             Err(crate::Error::InvalidImage)
         );
         let shown = render_texture(&mut gpu, window, texture)?;
-        assert!(close_texel(texel(&shown, window, 0, 0), [0, 255, 255]));
+        assert!(close_texel(
+            texel_in(&shown, window, 2, 0, 0),
+            [0, 255, 255]
+        ));
         gpu.destroy_texture(texture)
     })
 }

@@ -1263,10 +1263,13 @@ impl Connection {
     /// Read `CF_UNICODETEXT` into `out`. Windows synthesizes
     /// that format from `CF_TEXT`, so one format check covers
     /// both. No text format is `Ok(false)`; a format that
-    /// vanishes, an oversized block or a lone surrogate is
-    /// `Error::Clipboard` with `out` unchanged. The block
-    /// stays system-owned throughout: it is locked, copied
-    /// out and unlocked, never freed.
+    /// vanishes, text over the cap, a block with no terminator
+    /// inside the bounded scan or a lone surrogate is
+    /// `Error::Clipboard` with `out` unchanged. `GlobalSize`
+    /// is the block's capacity, which may exceed the text, so
+    /// it bounds the scan and never rejects by itself. The
+    /// block stays system-owned throughout: it is locked,
+    /// copied out and unlocked, never freed.
     #[cfg(feature = "clipboard")]
     pub fn clipboard_text(&self, out: &mut String) -> DrawResult<bool> {
         const CF_UNICODETEXT: u32 = 13;
@@ -1291,25 +1294,21 @@ impl Connection {
                 return Err(Error::Clipboard);
             }
             let size = GlobalSize(data);
-            // One unit past the cap is the terminator of a
-            // payload exactly at the cap; more is oversized
-            // before any locking or copying. A zero size is a
-            // broken block, not an empty selection.
-            if size == 0 || size / 2 > super::clipboard::MAX_PAYLOAD + 1 {
-                CloseClipboard();
-                return Err(Error::Clipboard);
-            }
             let locked = GlobalLock(data);
             if locked.is_null() {
                 CloseClipboard();
                 return Err(Error::Clipboard);
             }
-            let words = std::slice::from_raw_parts(locked.cast::<u16>(), size / 2);
-            let end = words
-                .iter()
-                .position(|&unit| unit == 0)
-                .unwrap_or(words.len());
-            let result = super::clipboard::decode_utf16_into(out, &words[..end]);
+            // Scan at most one unit past the cap, the
+            // terminator of a payload exactly at the cap, and
+            // never past the capacity `GlobalSize` reported.
+            // Padding after the terminator is not text and
+            // cannot make the selection oversized; no
+            // terminator inside the scan fails in the decoder
+            // with `out` unchanged, as a zero-size block does.
+            let scan = (size / 2).min(super::clipboard::MAX_PAYLOAD + 1);
+            let words = std::slice::from_raw_parts(locked.cast::<u16>(), scan);
+            let result = super::clipboard::decode_utf16_block_into(out, words);
             GlobalUnlock(data);
             CloseClipboard();
             result?;

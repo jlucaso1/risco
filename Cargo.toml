@@ -33,7 +33,7 @@ mesh3d = []
 soft = []
 soft-present = ["window"]
 # Advanced opt-ins: native deps, niche surfaces, embedding seams.
-vector-font = ["textures", "text-layout"]
+vector-font = ["textures", "text-layout", "std"]
 text-layout = []
 font-provider = []
 font-atlas = ["font-provider", "textures"]

@@ -175,7 +175,13 @@ pub struct DynGlyphInfo {
     pub uv: [f32; 4],
 }
 
-/// What one dynamic atlas upload must copy for one texture.
+/// What one dynamic atlas upload must copy for one texture. Only
+/// the Vulkan renderer plans partial uploads; the CPU provider
+/// path copies the whole page when the revision moves.
+#[cfg(any(
+    test,
+    all(any(target_os = "linux", target_os = "windows"), feature = "window")
+))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AtlasUpload {
     Unchanged,
@@ -258,6 +264,7 @@ pub struct DynamicFont {
     cache: HashMap<(u32, u32), usize>,
     kern_cache: HashMap<(u32, u32, u32), f32>,
     fallback: Option<char>,
+    #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
     font_id: u64,
     pixel_size: u32,
     ascent: f32,
@@ -301,7 +308,9 @@ const MAX_KERN_ENTRIES: usize = 8192;
 /// Process-wide font identity. Texture slots record the identity of
 /// the font their revision counter belongs to, so updating a slot
 /// from a different font never reads one font's journal against
-/// another's revision.
+/// another's revision. Only Vulkan texture slots record it, so
+/// headless fonts mint no identity.
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
 static NEXT_FONT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 type AtlasRect = (u32, u32, u32, u32);
@@ -314,6 +323,7 @@ fn rect_union(a: AtlasRect, b: AtlasRect) -> AtlasRect {
     (x0, y0, x1 - x0, y1 - y0)
 }
 
+#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
 fn mint_font_id() -> DrawResult<u64> {
     use std::sync::atomic::Ordering;
     // fetch_add always lands, unlike a single-attempt compare
@@ -352,6 +362,7 @@ impl DynamicFont {
             return Err(Error::InvalidFont);
         }
         budget.validate()?;
+        #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
         let font_id = mint_font_id()?;
         let library = Library::init()?;
         let face = Face::new(&library, path)?;
@@ -391,6 +402,7 @@ impl DynamicFont {
             cache: HashMap::new(),
             kern_cache: HashMap::new(),
             fallback,
+            #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
             font_id,
             pixel_size,
             ascent,
@@ -487,18 +499,32 @@ impl DynamicFont {
         }
     }
 
+    #[cfg(any(
+        feature = "font-provider",
+        all(any(target_os = "linux", target_os = "windows"), feature = "window")
+    ))]
     pub(crate) fn atlas_pixels(&self) -> &[u8] {
         &self.coverage
     }
 
+    #[cfg(any(
+        test,
+        feature = "font-provider",
+        all(any(target_os = "linux", target_os = "windows"), feature = "window")
+    ))]
     pub(crate) fn atlas_revision(&self) -> u64 {
         self.revision
     }
 
+    #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
     pub(crate) const fn font_id(&self) -> u64 {
         self.font_id
     }
 
+    #[cfg(any(
+        test,
+        all(any(target_os = "linux", target_os = "windows"), feature = "window")
+    ))]
     pub(crate) fn atlas_upload_since(&self, since: u64) -> AtlasUpload {
         if since == self.revision {
             return AtlasUpload::Unchanged;

@@ -11,6 +11,7 @@ use crate::{ExternalImage, ImageLease};
 // buffer, so a single large image cannot pin a large staging allocation
 // for the life of the renderer.
 const MAX_STAGING: usize = 4 * 1024 * 1024;
+use std::mem::MaybeUninit;
 use std::ptr::null;
 
 struct SlotSpec {
@@ -93,8 +94,12 @@ struct UploadSpec<'a> {
 /// bytes_per_texel` bytes. Padding between source rows is never
 /// read, and `swap_rb` exchanges red and blue in place during
 /// the copy, so BGRA costs no intermediate frame.
+///
+/// `dst` is uninitialized mapped staging memory, so it is taken
+/// as [`MaybeUninit`] and every byte is written before anything
+/// reads it; no `&mut [u8]` ever covers the uninitialized bytes.
 fn copy_upload_rows(
-    dst: &mut [u8],
+    dst: &mut [MaybeUninit<u8>],
     source: &[u8],
     source_stride: usize,
     rect: ImageRect,
@@ -106,7 +111,7 @@ fn copy_upload_rows(
         // Full-width packed rows are contiguous in the source, so
         // one copy replaces the per-row loop.
         let start = rect.y as usize * source_stride;
-        dst.copy_from_slice(&source[start..start + dst.len()]);
+        write_uninit(dst, &source[start..start + dst.len()]);
         return;
     }
     for row in 0..rect.height as usize {
@@ -120,11 +125,30 @@ fn copy_upload_rows(
                 .iter_mut()
                 .zip(src.as_chunks::<4>().0)
             {
-                *dst = [src[2], src[1], src[0], src[3]];
+                *dst = [
+                    MaybeUninit::new(src[2]),
+                    MaybeUninit::new(src[1]),
+                    MaybeUninit::new(src[0]),
+                    MaybeUninit::new(src[3]),
+                ];
             }
         } else {
-            dst.copy_from_slice(src);
+            write_uninit(dst, src);
         }
+    }
+}
+
+/// Initialize `dst` with `src`, which the caller sliced to the
+/// same length.
+fn write_uninit(dst: &mut [MaybeUninit<u8>], src: &[u8]) {
+    assert_eq!(dst.len(), src.len());
+    // SAFETY: Both slices are valid for `src.len()` bytes (the
+    // destination for writes through the `&mut`, the source for
+    // reads), `u8` alignment is 1, and `ptr::copy` permits
+    // overlap. The bytes written are exactly the source bytes,
+    // so `dst` is initialized on return.
+    unsafe {
+        std::ptr::copy(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len());
     }
 }
 
@@ -501,14 +525,20 @@ impl TextureStore {
             return Err(Error::InvalidImage);
         }
         // SAFETY: The staging allocation is host visible with capacity at
-        // least `bytes` of mapped storage, so the slice below covers
-        // exactly the bytes this upload writes. The row copy initializes
-        // it from the validated source rows. Both staging forms live
-        // until the fence wait below, and fresh images cannot be bound
-        // by any submission yet. The leased source bytes, when the
-        // source is an external frame, are read only in this copy, so
-        // the producer may reuse its frame once the call returns.
-        let staging_bytes = unsafe { std::slice::from_raw_parts_mut(staging.data, bytes) };
+        // least `bytes` of mapped storage (checked just above, and the
+        // pointer is non-null), so the slice below covers exactly the
+        // bytes this upload writes. It is a `MaybeUninit` slice because
+        // the mapped bytes may be uninitialized; the row copy writes
+        // every one of them from the validated source rows before the
+        // copy command below reads them, and no other reference aliases
+        // the staging allocation during the copy. Both staging forms
+        // live until the fence wait below, and fresh images cannot be
+        // bound by any submission yet. The leased source bytes, when
+        // the source is an external frame, are read only in this copy,
+        // so the producer may reuse its frame once the call returns.
+        let staging_bytes = unsafe {
+            std::slice::from_raw_parts_mut(staging.data.cast::<MaybeUninit<u8>>(), bytes)
+        };
         copy_upload_rows(
             staging_bytes,
             source,
@@ -1093,7 +1123,7 @@ impl<const N: usize> super::Gpu<'_, N> {
 
 #[cfg(test)]
 mod tests {
-    use super::{copy_upload_rows, upload_outcome};
+    use super::{MaybeUninit, copy_upload_rows, upload_outcome};
     use crate::{Error, ImageRect};
 
     #[test]
@@ -1124,16 +1154,19 @@ mod tests {
     #[test]
     fn staging_copy_honors_stride_padding_and_bgra_swap() {
         // 2x2 BGRA at stride 12 with poisoned padding: staging
-        // receives tight RGBA, padding never read.
+        // receives tight RGBA, padding never read. The destination
+        // starts uninitialized, as mapped staging does; each copy
+        // below writes every byte of it, which is what makes the
+        // `assume_init_ref` reads sound.
         let source: [u8; 20] = [
             30, 20, 10, 255, 70, 60, 50, 128, 0xEE, 0xEE, 0xEE, 0xEE, //
             110, 100, 90, 64, 150, 140, 130, 0,
         ];
-        let mut dst = [0u8; 16];
+        let mut dst = [MaybeUninit::uninit(); 16];
         copy_upload_rows(&mut dst, &source, 12, ImageRect::new(0, 0, 2, 2), 4, true);
         assert_eq!(
-            dst,
-            [
+            unsafe { dst.assume_init_ref() },
+            &[
                 10, 20, 30, 255, 50, 60, 70, 128, //
                 90, 100, 110, 64, 130, 140, 150, 0,
             ]
@@ -1141,15 +1174,18 @@ mod tests {
 
         // The same rows without the swap copy verbatim, and a
         // sub-rectangle reads only its own texels.
-        let mut dst = [0u8; 8];
+        let mut dst = [MaybeUninit::uninit(); 8];
         copy_upload_rows(&mut dst, &source, 12, ImageRect::new(1, 0, 1, 2), 4, false);
-        assert_eq!(dst, [70, 60, 50, 128, 150, 140, 130, 0]);
+        assert_eq!(
+            unsafe { dst.assume_init_ref() },
+            &[70, 60, 50, 128, 150, 140, 130, 0]
+        );
 
         // Packed full-width rows take the contiguous copy.
         let packed: [u8; 16] = core::array::from_fn(|i| i as u8);
-        let mut dst = [0u8; 16];
+        let mut dst = [MaybeUninit::uninit(); 16];
         copy_upload_rows(&mut dst, &packed, 8, ImageRect::new(0, 0, 2, 2), 4, false);
-        assert_eq!(dst, packed);
+        assert_eq!(unsafe { dst.assume_init_ref() }, &packed);
     }
 
     #[cfg(feature = "external-image")]

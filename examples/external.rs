@@ -1,5 +1,5 @@
-//! Minimal editor built only on the public window API. Copy,
-//! cut and paste go through the core clipboard, and the loop
+//! Minimal editor built only on the public window API. Copy
+//! and paste go through the core clipboard, and the loop
 //! wakes through `RedrawHandle` when a worker thread publishes
 //! text.
 //! Drawing renders each character as one block, so the text field
@@ -150,9 +150,20 @@ fn main() -> DrawResult {
                                     let _ = window.set_clipboard_text(&app.text);
                                 }
                                 Key::X if app.control() && pressed => {
-                                    if window.set_clipboard_text(&app.text).is_ok() {
-                                        app.text.clear();
-                                    }
+                                    // A cut submits the text but
+                                    // keeps it in the field:
+                                    // success on Wayland means
+                                    // submitted with no
+                                    // cancellation observed, not
+                                    // confirmed ownership, so
+                                    // clearing here could destroy
+                                    // the only copy when a
+                                    // compositor silently ignores
+                                    // the request. Delete the
+                                    // text only once the paste is
+                                    // confirmed outside this
+                                    // window.
+                                    let _ = window.set_clipboard_text(&app.text);
                                 }
                                 Key::V if app.control() && pressed => {
                                     if window.clipboard_text(&mut app.paste) == Ok(true) {

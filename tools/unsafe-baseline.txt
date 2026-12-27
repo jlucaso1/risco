@@ -14,7 +14,7 @@ src/platform/vulkan/memory.rs 5 1
 src/platform/vulkan/mod.rs 10 0
 src/platform/vulkan/pipeline.rs 6 0
 src/platform/vulkan/readback.rs 2 1
-src/platform/vulkan/texture.rs 8 0
+src/platform/vulkan/texture.rs 12 0
 src/platform/wayland.rs 123 28
 src/platform/wayland/wake.rs 3 0
 src/platform/win32.rs 62 4

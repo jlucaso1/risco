@@ -763,6 +763,13 @@ struct State {
     pending_mime: Cell<Option<u8>>,
     #[cfg(feature = "clipboard")]
     clipboard_payload: RefCell<String>,
+    // The source generation incomplete serves are recorded
+    // against, so a writer thread draining a replaced
+    // selection cannot fail a paste of its successor.
+    #[cfg(feature = "clipboard")]
+    clipboard_generation: Cell<u64>,
+    #[cfg(feature = "clipboard")]
+    clipboard_serve_failures: std::sync::Arc<super::clipboard::ServeFailures>,
     pending_size: Cell<[i32; 2]>,
     logical: Cell<[i32; 2]>,
     pixels: Cell<[i32; 2]>,
@@ -1918,9 +1925,13 @@ unsafe fn set_text_input_enabled(s: &State, enabled: bool) {
 
 /// Destroy one clipboard proxy through its destructor request
 /// when the bound version has one, so the compositor releases
-/// its side at once instead of at disconnect. `release` on the
-/// device and manager exists only from version 2; the source
-/// and offer destroy requests exist from version 1.
+/// its side at once instead of at disconnect. The source and
+/// offer destroy requests exist from version 1 and the device
+/// `release` from version 2, but the manager `release` exists
+/// only from version 4, past the version 3 this backend binds,
+/// so the manager always destroys locally: sending its opcode
+/// to a version 3 compositor is a protocol error that would
+/// disconnect the window over a clipboard teardown.
 ///
 /// # Safety
 /// `proxy` must be a live clipboard proxy of this connection, or
@@ -2013,6 +2024,19 @@ unsafe fn clear_data_offer(s: &State) {
     }
 }
 
+/// Advance the clipboard source generation, so incomplete
+/// serves by the outgoing source stop counting against pastes
+/// of whatever replaces it.
+#[cfg(feature = "clipboard")]
+fn advance_clipboard_generation(s: &State) {
+    let generation = match s.clipboard_generation.get().wrapping_add(1) {
+        0 => 1,
+        generation => generation,
+    };
+    s.clipboard_generation.set(generation);
+    s.clipboard_serve_failures.advance(generation);
+}
+
 /// Tear down every clipboard object tied to the seat: source,
 /// offers and device, children first. The manager stays when
 /// `keep_manager` holds, so a replacement seat gets a fresh
@@ -2026,6 +2050,7 @@ unsafe fn clear_data_offer(s: &State) {
 #[cfg(feature = "clipboard")]
 unsafe fn clear_data_device(s: &State, keep_manager: bool) {
     let version = s.data_manager_version.get();
+    advance_clipboard_generation(s);
     s.clipboard_payload.borrow_mut().clear();
     s.offer_mime.set(None);
     s.pending_mime.set(None);
@@ -2044,7 +2069,7 @@ unsafe fn clear_data_device(s: &State, keep_manager: bool) {
         }
         destroy_data_proxy(s.data_device.replace(null_mut()), 2, version, 2);
         if !keep_manager {
-            destroy_data_proxy(s.data_manager.replace(null_mut()), 2, version, 2);
+            destroy_data_proxy(s.data_manager.replace(null_mut()), 2, version, 4);
             s.data_manager_name.set(0);
             s.data_manager_version.set(0);
         }
@@ -2133,11 +2158,17 @@ unsafe fn data_event(s: &State, object: Ptr, op: u32, args: *const Argument) {
                     let accepted = !mime.is_null()
                         && super::clipboard::mime_rank(CStr::from_ptr(mime).to_bytes())
                             .is_some_and(|rank| rank < 2);
+                    let generation = s.clipboard_generation.get();
                     if accepted {
                         let payload = s.clipboard_payload.borrow();
-                        super::clipboard::serve(fd, payload.as_bytes());
+                        super::clipboard::serve(
+                            fd,
+                            payload.as_bytes(),
+                            &s.clipboard_serve_failures,
+                            generation,
+                        );
                     } else {
-                        super::clipboard::serve(fd, &[]);
+                        super::clipboard::serve(fd, &[], &s.clipboard_serve_failures, generation);
                     }
                 }
                 // cancelled: another selection replaced ours.
@@ -2145,6 +2176,7 @@ unsafe fn data_event(s: &State, object: Ptr, op: u32, args: *const Argument) {
                 // later paste cannot resurrect stale text.
                 2 => {
                     s.clipboard_payload.borrow_mut().clear();
+                    advance_clipboard_generation(s);
                     destroy_data_proxy(
                         s.data_source.replace(null_mut()),
                         1,
@@ -3107,20 +3139,23 @@ impl Connection {
         unsafe { self.state.apply_cursor() };
     }
 
-    /// Publish `text` as the selection. The serial is the
+    /// Submit `text` as the selection. The serial is the
     /// latest press or focus serial the input path recorded,
     /// which is what a copy chord or button press supplies; a
     /// pointer enter serial is the fallback for a copy asked
-    /// from hover. A sync roundtrip after the request makes
-    /// the result honest: a compositor that refuses the serial
-    /// cancels the source before the sync answers, and that
-    /// refusal is the error returned here instead of a copy
-    /// that silently never happened. Events dispatched by the
-    /// roundtrip queue as usual for the next redraw.
+    /// from hover. The protocol has no acceptance reply, so
+    /// success means the request was submitted and no
+    /// cancellation had been observed when the sync roundtrip
+    /// after it answered, never confirmed ownership: a
+    /// compositor may silently ignore a stale serial, leaving
+    /// the previous selection in place and this source alive
+    /// but unselected, and a cancellation the roundtrip does
+    /// observe is the error returned here. Events dispatched
+    /// by the roundtrip queue as usual for the next redraw.
     #[cfg(feature = "clipboard")]
     pub fn set_clipboard_text(&self, text: &str) -> DrawResult {
-        use super::clipboard::{OFFERED_MIMES, check_payload};
-        check_payload(text.len())?;
+        use super::clipboard::{OFFERED_MIMES, check_set_text};
+        check_set_text(text)?;
         let s = &self.state;
         let serial = match s.drag_serial.get() {
             0 => s.pointer_serial.get(),
@@ -3160,6 +3195,10 @@ impl Connection {
             for mime in OFFERED_MIMES {
                 wl_proxy_marshal_flags(source, 0, null(), version, 0, mime.as_ptr());
             }
+            // The new source serves under a fresh generation,
+            // so a writer still draining the previous selection
+            // cannot record its failure against this one.
+            advance_clipboard_generation(s);
             let previous = s.data_source.replace(source);
             {
                 let mut payload = s.clipboard_payload.borrow_mut();
@@ -3187,8 +3226,11 @@ impl Connection {
     /// source, the stored payload answers locally, which
     /// covers compositors that do not offer a window its own
     /// selection and focus changes that withdraw the offer.
-    /// The transfer itself is bounded in size, idle time and
-    /// total time, and dispatches the display while waiting.
+    /// That local answer is the published text, not proof the
+    /// compositor accepted it. The transfer itself is bounded
+    /// in size, idle time and total time, dispatches the
+    /// display while waiting, and fails whole when this
+    /// window's own serve of it delivered only a prefix.
     #[cfg(feature = "clipboard")]
     pub fn clipboard_text(&self, out: &mut String) -> DrawResult<bool> {
         use super::clipboard::{decode_utf8_into, make_pipe, mime_for_rank, read_reply};
@@ -3208,6 +3250,13 @@ impl Connection {
         let Some(rank) = rank else {
             return Ok(false);
         };
+        // Snapshot this generation's incomplete serves, so a
+        // failure during the transfer below refuses the
+        // truncated prefix its close presents as end of file,
+        // while one an earlier reader caused does not block
+        // this paste.
+        let generation = s.clipboard_generation.get();
+        let failures_before = s.clipboard_serve_failures.count(generation);
         let (read_end, write_end) = make_pipe().ok_or(Error::Clipboard)?;
         let version = s.data_manager_version.get().clamp(1, 3);
         // SAFETY: The offer belongs to this connection. The
@@ -3234,6 +3283,9 @@ impl Connection {
             Duration::from_secs(10),
             &mut || self.dispatch_timed(Some(Duration::ZERO), None).is_ok(),
         )?;
+        if s.clipboard_serve_failures.count(generation) > failures_before {
+            return Err(Error::Clipboard);
+        }
         decode_utf8_into(out, &bytes)?;
         Ok(true)
     }
