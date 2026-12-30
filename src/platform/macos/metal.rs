@@ -150,6 +150,13 @@ pub(in crate::platform) struct Gpu<'a, const N: usize> {
     depth: Option<Owned>,
     extent: [i32; 2],
     slots: [Slot; IN_FLIGHT],
+    #[cfg(all(
+        risco_smoke,
+        target_os = "macos",
+        feature = "metal",
+        all(feature = "soft", feature = "mesh3d", feature = "font-atlas")
+    ))]
+    capture: Option<readback::Capture>,
     current: usize,
     #[cfg(feature = "mesh3d")]
     mesh: Owned,
@@ -202,6 +209,13 @@ impl<'a, const N: usize> Gpu<'a, N> {
             depth: None,
             extent: [0; 2],
             slots: Default::default(),
+            #[cfg(all(
+                risco_smoke,
+                target_os = "macos",
+                feature = "metal",
+                all(feature = "soft", feature = "mesh3d", feature = "font-atlas")
+            ))]
+            capture: None,
             current: 0,
             #[cfg(feature = "mesh3d")]
             mesh: pipeline(d, lib.0, c"mesh_vertex", c"solid")?,
@@ -300,6 +314,15 @@ impl<'a, const N: usize> Gpu<'a, N> {
         let result = self.encode(encoder, frame, &mut Upload { buffer, offset: 0 });
         send!(encoder, c"endEncoding");
         result?;
+        #[cfg(all(
+            risco_smoke,
+            target_os = "macos",
+            feature = "metal",
+            all(feature = "soft", feature = "mesh3d", feature = "font-atlas")
+        ))]
+        if let Some(capture) = &self.capture {
+            capture.encode(command, target)?;
+        }
         send!(command,c"presentDrawable:",Id=>drawable);
         self.slots[self.current].pending = Some(Owned::new(send!(command,c"retain";Id))?);
         send!(command, c"commit");
@@ -422,3 +445,12 @@ impl<const N: usize> Drop for Gpu<'_, N> {
         }
     }
 }
+
+#[cfg(all(
+    risco_smoke,
+    target_os = "macos",
+    feature = "metal",
+    all(feature = "soft", feature = "mesh3d", feature = "font-atlas")
+))]
+#[path = "metal/readback.rs"]
+mod readback;

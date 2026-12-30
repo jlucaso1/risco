@@ -3437,3 +3437,18 @@ mod frame_limit;
 mod macos;
 #[cfg(feature = "metal-host")]
 pub use macos::{MetalRenderer, MetalTarget};
+
+#[cfg(any(
+    all(
+        risco_smoke,
+        target_os = "macos",
+        feature = "metal",
+        all(feature = "soft", feature = "mesh3d", feature = "font-atlas")
+    ),
+    all(
+        test,
+        not(target_os = "macos"),
+        all(feature = "soft", feature = "mesh3d", feature = "font-atlas")
+    )
+))]
+mod check_pixels;

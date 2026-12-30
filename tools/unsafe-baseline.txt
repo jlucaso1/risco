@@ -12,6 +12,7 @@ src/platform/macos/host.rs 1 1
 src/platform/macos/ime.rs 2 0
 src/platform/macos/input.rs 2 0
 src/platform/macos/metal.rs 2 0
+src/platform/macos/metal/readback.rs 1 0
 src/platform/macos/objc.rs 9 0
 src/platform/mod.rs 3 3
 src/platform/vulkan/device.rs 19 2

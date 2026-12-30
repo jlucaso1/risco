@@ -61,4 +61,4 @@ libraries, feature presets, external hosts and packaging.
 - [Text, font providers and atlases](docs/text.md)
 - [Testing, benchmarks and size budgets](docs/testing.md)
 
-[MIT license](LICENSE)
+[MIT license](./LICENSE)

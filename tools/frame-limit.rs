@@ -13,6 +13,15 @@ pub(super) fn run(
     else {
         return super::run_with_options(WindowOptions::new(title, size), paint);
     };
+    #[cfg(all(
+        risco_smoke,
+        target_os = "macos",
+        feature = "metal",
+        all(feature = "soft", feature = "mesh3d", feature = "font-atlas")
+    ))]
+    if std::env::var_os("RISCO_COMPARE_PIXELS").is_some() {
+        super::check_pixels::verify()?;
+    }
     let mut options = WindowOptions::new(title, size);
     if std::env::var_os("RISCO_UNLOCKED").is_some() {
         options.pacing = Pacing::Unlocked;

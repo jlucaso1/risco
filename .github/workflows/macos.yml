@@ -24,7 +24,7 @@ jobs:
         run: |
           cargo check --locked --target x86_64-apple-darwin --all-targets --all-features
           cargo check --locked --all-targets --all-features
-          cargo test --locked --release --lib --features soft,input
+          cargo test --locked --release --lib --features soft,input,ime,gestures
       - name: Exercise CPU, Metal and the signed bundle
         run: tools/macos-check.sh
   clipboard:
