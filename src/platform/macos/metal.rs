@@ -278,18 +278,18 @@ impl<'a, const N: usize> Gpu<'a, N> {
         let buffer = self.slots[self.current].prepare(self.device.0, count.offset)?;
         let drawable = send!(self.layer.0,c"nextDrawable";Id);
         if drawable == NIL {
-            // CAMetalLayer can time out while the compositor holds every
-            // drawable. Preserve the session and retry on the next frame.
-            #[cfg(all(target_os = "macos", feature = "metal"))]
-            match self.window {
-                Target::Window(window) => window.request_frame()?,
+            return match self.window {
+                #[cfg(all(target_os = "macos", feature = "metal"))]
+                Target::Window(window) => {
+                    if cfg!(risco_smoke) {
+                        Err(Error::Presentation)
+                    } else {
+                        window.request_frame()
+                    }
+                }
                 #[cfg(feature = "metal-host")]
-                Target::Host(_) => {}
-            }
-            #[cfg(risco_smoke)]
-            return Err(Error::Presentation);
-            #[cfg(not(risco_smoke))]
-            return Ok(());
+                Target::Host(_) => Err(Error::DrawableUnavailable),
+            };
         }
         let pass = send!(get(c"MTLRenderPassDescriptor"),c"renderPassDescriptor";Id);
         let color = attachment(pass);

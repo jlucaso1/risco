@@ -73,7 +73,7 @@ pub fn run() {
                 1.,
                 &Composition::flat(&batch, [8, 23, 44, 255]),
             )
-            .unwrap();
+            .expect("each smoke frame must acquire a drawable and submit");
     }
     renderer.finish().unwrap();
     println!("Metal APE presented 30 frames");

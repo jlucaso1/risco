@@ -128,8 +128,11 @@ Enable `metal-host` without the default features when an application
 already controls a CAMetalLayer. The host owns the event loop and keeps
 the layer attached. Construct a `MetalTarget` on the main thread, then
 lend it exclusively to `MetalRenderer::open`. Pass the backing size,
-scale and borrowed composition to each `present`. Call `finish` before
-ending the session to catch asynchronous failures.
+scale and borrowed composition to each `present`. If the layer has no
+drawable, `present` returns `Error::DrawableUnavailable`. Keep the frame
+pending and retry on the next display update. Call `finish` before ending
+the session to catch asynchronous failures. Device loss ends the session
+even when a texture update or `finish` detects it first.
 
 A native Apple build links Metal directly. For a portable executable,
 the host loads AppKit, QuartzCore, Metal and libobjc, then supplies

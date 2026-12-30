@@ -43,6 +43,7 @@ jobs:
           if-no-files-found: error
       - name: Check software and Vulkan on Linux
         run: |
+          set -o pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq xvfb xauth mesa-vulkan-drivers libvulkan1
           export VK_DRIVER_FILES

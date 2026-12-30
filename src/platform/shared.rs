@@ -135,6 +135,22 @@ pub(super) fn validate_blend_layers<const N: usize>(
     Ok(())
 }
 
+#[cfg(any(
+    feature = "metal-host",
+    all(feature = "vulkan-host", feature = "textures")
+))]
+pub(super) fn device_op<G, T>(
+    gpu: &mut Option<G>,
+    op: impl FnOnce(&mut G) -> crate::DrawResult<T>,
+) -> crate::DrawResult<T> {
+    use crate::Error;
+    let result = op(gpu.as_mut().ok_or(Error::Presentation)?);
+    if matches!(result, Err(Error::DeviceLost | Error::SurfaceLost)) {
+        *gpu = None;
+    }
+    result
+}
+
 #[cfg(all(
     feature = "textures",
     any(feature = "vulkan-host", feature = "metal-host")
@@ -237,3 +253,19 @@ macro_rules! texture_methods {
     any(feature = "vulkan-host", feature = "metal-host")
 ))]
 pub(super) use texture_methods;
+
+#[cfg(all(test, feature = "metal-host"))]
+#[test]
+fn lost_devices_reject_later_operations_without_calling_the_driver() {
+    use crate::Error;
+    for loss in [Error::DeviceLost, Error::SurfaceLost] {
+        let mut gpu = Some(());
+        let retry = Error::DrawableUnavailable;
+        assert_eq!(device_op(&mut gpu, |_| Err::<(), _>(retry)), Err(retry));
+        assert_eq!(device_op(&mut gpu, |_| Err::<(), _>(loss)), Err(loss));
+        assert_eq!(
+            device_op::<_, ()>(&mut gpu, |_| unreachable!()),
+            Err(Error::Presentation)
+        );
+    }
+}

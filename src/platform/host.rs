@@ -103,11 +103,7 @@ impl<'a, const N: usize> VulkanRenderer<'a, N> {
         op: impl FnOnce(&mut Gpu<'_, N>) -> DrawResult<T>,
     ) -> DrawResult<T> {
         scoped(&self.target.api, || {
-            let result = op(self.gpu.as_mut().ok_or(Error::Presentation)?);
-            if matches!(result, Err(Error::DeviceLost | Error::SurfaceLost)) {
-                self.gpu = None;
-            }
-            result
+            super::shared::device_op(&mut self.gpu, op)
         })
     }
 

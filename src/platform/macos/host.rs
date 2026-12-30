@@ -1,4 +1,5 @@
 use super::*;
+use crate::platform::shared::device_op;
 use std::{cell::Cell, ffi::c_void};
 
 /// A host-owned CAMetalLayer. The host drives its event loop and supplies
@@ -47,9 +48,8 @@ impl MetalTarget {
 
 /// Metal renderer borrowing a host layer on the main thread.
 pub struct MetalRenderer<'a, const N: usize = 3> {
-    gpu: metal::Gpu<'a, N>,
+    gpu: Option<metal::Gpu<'a, N>>,
     target: &'a MetalTarget,
-    failed: bool,
 }
 impl<'a, const N: usize> MetalRenderer<'a, N> {
     /// Set up the layer and its draw pipelines. Request synchronization
@@ -58,29 +58,27 @@ impl<'a, const N: usize> MetalRenderer<'a, N> {
         let layer = Owned::new(send!(target.layer.0,c"retain";Id))?;
         let gpu = metal::Gpu::create(metal::Target::Host(target), layer, synchronized)?;
         Ok(Self {
-            gpu,
+            gpu: Some(gpu),
             target,
-            failed: false,
         })
     }
     /// Await outstanding frames and report asynchronous command errors.
     pub fn finish(&mut self) -> DrawResult {
-        self.gpu.finish()
+        device_op(&mut self.gpu, metal::Gpu::finish)
     }
     /// Name of the active backend.
     pub fn name(&self) -> &CStr {
-        self.gpu.renderer()
+        self.gpu.as_ref().map_or(c"unknown", metal::Gpu::renderer)
     }
-    /// Present in backing pixels at the host's current scale.
+    /// Present in backing pixels at the host's current scale. On
+    /// [Error::DrawableUnavailable], keep the frame pending and retry later.
     pub fn present(
         &mut self,
         size: [i32; 2],
         scale: f64,
         frame: &crate::Composition<'_, N>,
     ) -> DrawResult {
-        if self.failed {
-            return Err(Error::Presentation);
-        }
+        let gpu = self.gpu.as_mut().ok_or(Error::Presentation)?;
         if !scale.is_finite() || scale <= 0. || size.iter().any(|&d| d <= 0) {
             return Err(Error::InvalidWindow);
         }
@@ -88,12 +86,14 @@ impl<'a, const N: usize> MetalRenderer<'a, N> {
         super::super::shared::validate_blend_layers(frame, false)?;
         self.target.size.set(size);
         self.target.scale.set(scale);
-        let result = self.gpu.render(
+        let result = gpu.render(
             frame,
             #[cfg(feature = "vulkan-damage")]
             None,
         );
-        self.failed = result.is_err();
+        if result.is_err_and(|e| e != Error::DrawableUnavailable) {
+            self.gpu = None;
+        }
         result
     }
 
@@ -102,10 +102,7 @@ impl<'a, const N: usize> MetalRenderer<'a, N> {
         &mut self,
         op: impl FnOnce(&mut metal::Gpu<'_, N>) -> DrawResult<T>,
     ) -> DrawResult<T> {
-        if self.failed {
-            return Err(Error::Presentation);
-        }
-        op(&mut self.gpu)
+        device_op(&mut self.gpu, op)
     }
     #[cfg(feature = "textures")]
     crate::platform::shared::texture_methods!();

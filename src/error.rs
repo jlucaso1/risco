@@ -1,6 +1,6 @@
 /// A drawing, allocation or platform error.
 ///
-/// A failed presentation ends the session. Texture operations also end it on
+/// A failed submission ends the session. Texture operations also end it on
 /// [device loss](Self::DeviceLost) or [surface loss](Self::SurfaceLost).
 /// Later calls return [`Presentation`](Self::Presentation). To recover, reopen
 /// the window and recreate its textures. Geometry validation errors and
@@ -100,8 +100,11 @@ pub enum Error {
     /// handles there. [`Error::DeviceLost`] and [`Error::SurfaceLost`] end
     /// the session the same way when they come from a texture operation.
     Presentation,
-    /// No Vulkan physical device met the requirements for opening. Use a
-    /// machine with a supported Vulkan device and driver, then open again.
+    /// The host layer has no drawable available. No frame was submitted.
+    /// Keep the renderer and retry the frame on the next display update.
+    #[cfg(feature = "metal-host")]
+    DrawableUnavailable,
+    /// No compatible GPU was found. Check the device and driver before retrying.
     /// No renderer was created.
     NoDevice,
     /// The Vulkan swapchain no longer matches the surface, and recreating
@@ -212,7 +215,9 @@ impl core::fmt::Display for Error {
             Self::Presentation => {
                 "presentation failed or the session has ended. Reopen the window to recover"
             }
-            Self::NoDevice => "no Vulkan device met the requirements",
+            #[cfg(feature = "metal-host")]
+            Self::DrawableUnavailable => "no drawable available. Retry the frame",
+            Self::NoDevice => "no compatible GPU found",
             Self::OutOfDate => {
                 "the swapchain stayed out of date. Reopen at the current window size"
             }
