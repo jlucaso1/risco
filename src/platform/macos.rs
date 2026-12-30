@@ -295,9 +295,10 @@ impl Connection {
             if state.is_activated() != input.keyboard_focused() {
                 if state.is_activated() {
                     let flags = send!(get(c"NSEvent"),c"modifierFlags";usize);
-                    input.seed_keyboard(
-                        super::apple_keys::held_modifiers(flags).chain(input::held_positions()),
-                    );
+                    input.seed_keyboard(super::apple_keys::held_positions(
+                        flags,
+                        input::session_key,
+                    ));
                 } else {
                     self.drag.borrow_mut().take();
                     input.lose_keyboard();

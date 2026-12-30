@@ -15,59 +15,132 @@ pub(super) fn evdev(key: u16) -> u32 {
     }
 }
 
-// IOLLEvent.h defines separate device bits for left and right modifiers.
-// Some event sources expose only the device-independent aggregate.
-const MODIFIERS: [(u16, usize, usize, usize); 10] = [
-    (56, 1 << 17, 2, 4),
-    (60, 1 << 17, 4, 2),
-    (59, 1 << 18, 1, 0x2000),
-    (62, 1 << 18, 0x2000, 1),
-    (58, 1 << 19, 32, 64),
-    (61, 1 << 19, 64, 32),
-    (55, 1 << 20, 8, 16),
-    (54, 1 << 20, 16, 8),
-    (57, 1 << 16, 0, 0),
-    (63, 1 << 23, 0, 0),
-];
+const MODIFIERS: core::ops::RangeInclusive<u16> = 54..=63;
 
-pub(super) fn modifier(key: u16, flags: usize, held: bool) -> bool {
-    let Some(&(_, aggregate, side, other)) = MODIFIERS.iter().find(|&&(code, ..)| code == key)
-    else {
-        return false;
+// IOLLEvent.h supplies left and right bits. When only the aggregate is
+// present the other side may still be down, even after a queue reset.
+fn modifier(key: u16, flags: usize, session: impl FnOnce(u16) -> Option<bool>) -> Option<bool> {
+    let (aggregate, side, other) = match key {
+        54 => (1 << 20, 16, 8),
+        55 => (1 << 20, 8, 16),
+        56 => (1 << 17, 2, 4),
+        57 => return Some(flags & (1 << 16) != 0),
+        58 => (1 << 19, 32, 64),
+        59 => (1 << 18, 1, 0x2000),
+        60 => (1 << 17, 4, 2),
+        61 => (1 << 19, 64, 32),
+        62 => (1 << 18, 0x2000, 1),
+        63 => return Some(flags & (1 << 23) != 0),
+        _ => return None,
     };
     if flags & aggregate == 0 {
-        return false;
+        Some(false)
+    } else if flags & (side | other) != 0 {
+        Some(flags & side != 0)
+    } else {
+        session(key)
     }
-    if side == 0 {
-        return true;
-    }
-    if flags & (side | other) != 0 {
-        return flags & side != 0;
-    }
-    !held
 }
 
-pub(super) fn held_modifiers(flags: usize) -> impl Iterator<Item = u32> {
-    MODIFIERS
-        .into_iter()
-        .filter(move |&(_, aggregate, side, _)| {
-            flags & aggregate != 0 && (side == 0 || flags & side != 0)
+#[cfg(feature = "input")]
+pub(super) fn flags_changed(
+    input: &mut super::input::InputTracker,
+    key: u16,
+    flags: usize,
+    session: impl FnOnce(u16) -> Option<bool>,
+) {
+    match modifier(key, flags, session) {
+        Some(true) => {
+            input.press_key_event(evdev(key));
+        }
+        Some(false) => {
+            input.release_key(evdev(key));
+        }
+        None => {}
+    }
+}
+
+pub(super) fn held_positions(
+    flags: usize,
+    session: impl Fn(u16) -> Option<bool>,
+) -> impl Iterator<Item = u32> {
+    (0..128u16)
+        .filter(move |&key| {
+            let down = if MODIFIERS.contains(&key) {
+                modifier(key, flags, &session)
+            } else {
+                session(key)
+            };
+            down == Some(true)
         })
-        .map(|(key, ..)| evdev(key))
+        .map(evdev)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn releasing_a_modifier_held_before_focus_does_not_press_it() {
+    fn event_bits_take_precedence_over_the_session_snapshot() {
         let shift = 1 << 17;
-        assert_eq!(held_modifiers(shift | 2).collect::<Vec<_>>(), [42]);
-        assert!(!modifier(56, 0, false));
-        assert!(!modifier(56, shift | 4, true));
-        assert!(modifier(60, shift | 4, false));
-        assert_eq!(held_modifiers((1 << 18) | 0x2000).collect::<Vec<_>>(), [97]);
+        let unused = |_| panic!("the event determines the modifier state");
+        assert_eq!(modifier(56, 0, unused), Some(false));
+        assert_eq!(modifier(56, shift | 4, unused), Some(false));
+        assert_eq!(modifier(60, shift | 4, unused), Some(true));
+        assert_eq!(modifier(57, 1 << 16, unused), Some(true));
+        assert_eq!(modifier(63, 0, unused), Some(false));
+        assert_eq!(
+            held_positions((1 << 18) | 0x2000, |_| None).collect::<Vec<_>>(),
+            [97]
+        );
     }
+
+    #[test]
+    fn aggregate_flags_preserve_the_held_side_at_focus() {
+        for (flags, left, right) in [
+            (1 << 17, 56, 60),
+            (1 << 18, 59, 62),
+            (1 << 19, 58, 61),
+            (1 << 20, 55, 54),
+        ] {
+            for (up, down) in [(left, right), (right, left)] {
+                let session = |key| Some(key == down);
+                assert_eq!(modifier(up, flags, session), Some(false));
+                assert_eq!(modifier(down, flags, session), Some(true));
+                assert_eq!(
+                    held_positions(flags, session).collect::<Vec<_>>(),
+                    [evdev(down)]
+                );
+            }
+            assert_eq!(modifier(left, flags, |_| None), None);
+            assert_eq!(held_positions(flags, |_| None).next(), None);
+        }
+    }
+
+    #[cfg(feature = "input")]
+    #[test]
+    fn releasing_left_shift_after_reset_while_right_shift_stays_down() {
+        use super::super::input::{InputEvent, InputTracker, Key};
+
+        let mut input = InputTracker::default();
+        let mut events = [InputEvent::Reset; 4];
+        let shift = 1 << 17;
+        input.seed_keyboard(held_positions(shift, |key| Some(matches!(key, 56 | 60))));
+        assert_eq!(input.drain_into(&mut events), 3);
+        input.queue_reset();
+        flags_changed(&mut input, 56, shift, |key| Some(key == 60));
+        assert_eq!(input.drain_into(&mut events), 2);
+        assert_eq!(events[0], InputEvent::Reset);
+        assert_eq!(
+            events[1],
+            InputEvent::Key {
+                key: Key::LEFT_SHIFT,
+                pressed: false
+            }
+        );
+        assert!(!input.held_keys().contains(Key::LEFT_SHIFT.0));
+    }
+
     #[test]
     fn positions_do_not_alias_modifiers_or_keypad() {
         assert_eq!(

@@ -1,29 +1,26 @@
 use super::*;
-use crate::platform::{PointerAxis, apple_keys::evdev};
+use crate::platform::{PointerAxis, apple_keys};
 
-pub(super) fn held_positions() -> impl Iterator<Item = u32> {
-    use std::ffi::{c_char, c_void};
+pub(super) fn session_key(key: u16) -> Option<bool> {
+    use std::{
+        ffi::{c_char, c_void},
+        sync::OnceLock,
+    };
     type KeyState = unsafe extern "C" fn(i32, u16) -> bool;
     unsafe extern "C" {
         fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
     }
-    // Darwin's RTLD_DEFAULT searches AppKit's loaded frameworks.
-    // Cocotron has no session key snapshot. Modifier flags still work.
-    // SAFETY: This symbol has the CGEventSourceKeyState signature and
-    // remains loaded for the lifetime of the application.
-    let key_state = unsafe {
-        let ptr = dlsym((-2isize) as *mut c_void, c"CGEventSourceKeyState".as_ptr());
-        (!ptr.is_null()).then(|| std::mem::transmute::<*mut c_void, KeyState>(ptr))
-    };
-    (0..128u16)
-        .filter(move |k| {
-            !(54..=63).contains(k)
-                && key_state.is_some_and(|query| {
-                    // SAFETY: Zero selects the combined session and k is a virtual key code.
-                    unsafe { query(0, *k) }
-                })
-        })
-        .map(evdev)
+    // Cocotron lacks this symbol. AppKit loads Core Graphics for the process lifetime.
+    static QUERY: OnceLock<Option<KeyState>> = OnceLock::new();
+    let query = QUERY.get_or_init(|| {
+        // SAFETY: Darwin's RTLD_DEFAULT looks up the native CGEventSourceKeyState ABI.
+        unsafe {
+            let ptr = dlsym((-2isize) as *mut c_void, c"CGEventSourceKeyState".as_ptr());
+            (!ptr.is_null()).then(|| std::mem::transmute::<*mut c_void, KeyState>(ptr))
+        }
+    });
+    // SAFETY: Zero selects the combined session and key is a virtual key code.
+    query.map(|state| unsafe { state(0, key) })
 }
 
 pub(super) enum Drag {
@@ -116,38 +113,35 @@ impl Connection {
             input.queue(InputEvent::Gesture { phase, gesture });
         }
         match kind {
-            10..=12 => {
-                let key = send!(event,c"keyCode";u16);
-                let code = evdev(key);
-                let flags = send!(event,c"modifierFlags";usize);
-                let pressed = match kind {
-                    12 => crate::platform::apple_keys::modifier(key, flags, input.key_down(code)),
-                    10 => true,
-                    _ => false,
-                };
-                if pressed {
-                    if kind == 12 || !yes(event, c"isARepeat") {
-                        input.press_key_event(code);
+            10 => {
+                if !yes(event, c"isARepeat") {
+                    input.press_key_event(apple_keys::evdev(send!(event,c"keyCode";u16)));
+                }
+                if send!(event,c"modifierFlags";usize) & ((1 << 20) | (1 << 18)) == 0 {
+                    #[cfg(feature = "ime")]
+                    if input.ime.is_some() {
+                        return;
                     }
-                    if kind == 10 && flags & ((1 << 20) | (1 << 18)) == 0 {
-                        #[cfg(feature = "ime")]
-                        if input.ime.is_some() {
-                            return;
+                    let text = send!(event,c"characters";Id);
+                    with_text(text, |chars| {
+                        for ch in chars
+                            .chars()
+                            .filter(|c| !('\u{f700}'..='\u{f8ff}').contains(c))
+                        {
+                            input.queue_text(ch);
                         }
-                        let text = send!(event,c"characters";Id);
-                        with_text(text, |chars| {
-                            for ch in chars
-                                .chars()
-                                .filter(|c| !('\u{f700}'..='\u{f8ff}').contains(c))
-                            {
-                                input.queue_text(ch);
-                            }
-                        });
-                    }
-                } else {
-                    input.release_key(code);
+                    });
                 }
             }
+            11 => {
+                input.release_key(apple_keys::evdev(send!(event,c"keyCode";u16)));
+            }
+            12 => apple_keys::flags_changed(
+                &mut input,
+                send!(event,c"keyCode";u16),
+                send!(event,c"modifierFlags";usize),
+                session_key,
+            ),
             9 if input.held_buttons().codes().is_empty() => {
                 input.lose_pointer();
             }
