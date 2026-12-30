@@ -502,7 +502,7 @@ impl TextureStore {
         }
         let offset_x = i32::try_from(rect.x).map_err(|_| Error::InvalidImage)?;
         let offset_y = i32::try_from(rect.y).map_err(|_| Error::InvalidImage)?;
-        #[cfg(all(test, feature = "window"))]
+        #[cfg(all(test, feature = "window", not(target_os = "macos")))]
         crate::platform::checks::texture_upload(bytes);
         let device = ctx.device;
         let mut temp = Buffer::default();
@@ -692,7 +692,7 @@ impl<const N: usize> super::Gpu<'_, N> {
     }
 
     pub(crate) fn create_texture(&mut self, image: &Image) -> DrawResult<Texture> {
-        #[cfg(all(test, feature = "window"))]
+        #[cfg(all(test, feature = "window", not(target_os = "macos")))]
         if let Some(error) = self.fail_next.take() {
             return Err(error);
         }
@@ -760,7 +760,7 @@ impl<const N: usize> super::Gpu<'_, N> {
         identity: SlotIdentity,
         revision: u64,
     ) -> DrawResult<Texture> {
-        #[cfg(all(test, feature = "window"))]
+        #[cfg(all(test, feature = "window", not(target_os = "macos")))]
         if let Some(error) = self.fail_next.take() {
             return Err(error);
         }
@@ -825,7 +825,7 @@ impl<const N: usize> super::Gpu<'_, N> {
         texture: Texture,
         font: &crate::DynamicFont,
     ) -> DrawResult {
-        #[cfg(all(test, feature = "window"))]
+        #[cfg(all(test, feature = "window", not(target_os = "macos")))]
         if let Some(error) = self.fail_next.take() {
             return Err(error);
         }
@@ -922,7 +922,7 @@ impl<const N: usize> super::Gpu<'_, N> {
         atlas: crate::FontAtlas<'_>,
     ) -> DrawResult {
         atlas.validate()?;
-        #[cfg(all(test, feature = "window"))]
+        #[cfg(all(test, feature = "window", not(target_os = "macos")))]
         if let Some(error) = self.fail_next.take() {
             return Err(error);
         }
@@ -973,7 +973,7 @@ impl<const N: usize> super::Gpu<'_, N> {
     }
 
     pub(crate) fn update_texture(&mut self, texture: Texture, image: &Image) -> DrawResult {
-        #[cfg(all(test, feature = "window"))]
+        #[cfg(all(test, feature = "window", not(target_os = "macos")))]
         if let Some(error) = self.fail_next.take() {
             return Err(error);
         }
@@ -1022,7 +1022,7 @@ impl<const N: usize> super::Gpu<'_, N> {
         &mut self,
         lease: &ImageLease<'_, R>,
     ) -> DrawResult<Texture> {
-        #[cfg(all(test, feature = "window"))]
+        #[cfg(all(test, feature = "window", not(target_os = "macos")))]
         if let Some(error) = self.fail_next.take() {
             return Err(error);
         }
@@ -1064,7 +1064,7 @@ impl<const N: usize> super::Gpu<'_, N> {
         texture: Texture,
         lease: &ImageLease<'_, R>,
     ) -> DrawResult {
-        #[cfg(all(test, feature = "window"))]
+        #[cfg(all(test, feature = "window", not(target_os = "macos")))]
         if let Some(error) = self.fail_next.take() {
             return Err(error);
         }
@@ -1089,13 +1089,13 @@ impl<const N: usize> super::Gpu<'_, N> {
     }
 
     // Resident retained staging bytes. Creation leaves this at zero.
-    #[cfg(all(test, feature = "window"))]
+    #[cfg(all(test, feature = "window", not(target_os = "macos")))]
     pub(crate) fn texture_staging_bytes(&self) -> usize {
         self.textures.staging.bytes
     }
 
     pub(crate) fn destroy_texture(&mut self, texture: Texture) -> DrawResult {
-        #[cfg(all(test, feature = "window"))]
+        #[cfg(all(test, feature = "window", not(target_os = "macos")))]
         if let Some(error) = self.fail_next.take() {
             return Err(error);
         }
@@ -1121,7 +1121,7 @@ impl<const N: usize> super::Gpu<'_, N> {
     }
 }
 
-#[cfg(all(test, feature = "window"))]
+#[cfg(all(test, feature = "window", not(target_os = "macos")))]
 mod tests {
     use super::{MaybeUninit, copy_upload_rows, upload_outcome};
     use crate::{Error, ImageRect};

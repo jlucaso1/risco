@@ -1,6 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use risco::{Control, Point, Rect, Transform2D, run};
+use risco::{Control, Point, Rect, Transform2D};
 #[cfg(feature = "input")]
 use risco::{InputEvent, PointerButton};
 
@@ -72,3 +72,11 @@ fn main() -> risco::DrawResult {
         },
     )
 }
+
+#[cfg(target_os = "macos")]
+#[path = "support/apple.rs"]
+mod apple;
+#[cfg(target_os = "macos")]
+use apple::run;
+#[cfg(not(target_os = "macos"))]
+use risco::run;

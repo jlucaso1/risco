@@ -37,7 +37,7 @@ pub struct SoftState {
     // session zero until the first create, so a state that never
     // draws textured pays two words.
     #[cfg(feature = "textures")]
-    textures: Vec<crate::soft::SoftTexture>,
+    pub(crate) textures: Vec<crate::soft::SoftTexture>,
     #[cfg(feature = "textures")]
     texture_session: u64,
     cache: core::cell::UnsafeCell<Vec<crate::soft::PlanCache>>,
@@ -144,7 +144,7 @@ impl SoftState {
     #[cfg(all(
         feature = "textures",
         feature = "vector-font",
-        any(target_os = "linux", target_os = "windows")
+        any(target_os = "linux", target_os = "windows", target_os = "macos")
     ))]
     pub fn create_font_texture(&mut self, font: &crate::VectorFont) -> DrawResult<crate::Texture> {
         let coverage = font.coverage();
@@ -221,7 +221,7 @@ impl SoftState {
     }
 
     #[cfg(feature = "textures")]
-    fn install_texture(
+    pub(crate) fn install_texture(
         &mut self,
         image_id: u64,
         revision: u64,
@@ -317,7 +317,7 @@ impl SoftState {
     }
 
     #[cfg(feature = "textures")]
-    fn texture_index(&self, texture: crate::Texture) -> DrawResult<usize> {
+    pub(crate) fn texture_index(&self, texture: crate::Texture) -> DrawResult<usize> {
         crate::soft::resolve_texture(&self.textures, self.texture_session, texture)?;
         Ok(texture.slot as usize)
     }
@@ -799,7 +799,7 @@ impl Offscreen {
         feature = "soft",
         feature = "textures",
         feature = "vector-font",
-        any(target_os = "linux", target_os = "windows")
+        any(target_os = "linux", target_os = "windows", target_os = "macos")
     ))]
     pub fn create_font_texture(&mut self, font: &crate::VectorFont) -> DrawResult<crate::Texture> {
         self.state.create_font_texture(font)
@@ -1609,7 +1609,7 @@ impl<'a> SurfaceMut<'a> {
         feature = "soft",
         feature = "textures",
         feature = "vector-font",
-        any(target_os = "linux", target_os = "windows")
+        any(target_os = "linux", target_os = "windows", target_os = "macos")
     ))]
     pub fn create_font_texture(&mut self, font: &crate::VectorFont) -> DrawResult<crate::Texture> {
         self.state.get_mut().create_font_texture(font)

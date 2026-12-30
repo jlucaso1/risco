@@ -2,10 +2,23 @@
 
 ![Budgets](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fjlucaso1%2Frisco%2Fmain%2Fbench%2Fbudget-badge.json)
 
-Risco is a small Rust drawing library for games and applications on Linux and Windows. A scene is an ordered list of layers. Each nonempty plain layer submits one triangle batch, and each run of matching texture handles submits one draw. The renderer reuses vertex storage across frames.
+Risco is a small Rust drawing library for games and applications on Linux, Windows and macOS. A scene is an ordered list of layers. Each nonempty plain layer submits one triangle batch, and each run of matching texture handles submits one draw. The renderer reuses vertex storage across frames.
 
-Risco has no third-party Rust dependencies. It uses the native window system and the system Vulkan loader, `libvulkan` on Linux and `vulkan-1.dll` on Windows. The default `window` feature selects Vulkan with no separate backend choice.
+Risco has no third-party Rust dependencies. It uses the native window system and the system Vulkan loader, `libvulkan` on Linux and `vulkan-1.dll` on Windows. On Linux and Windows the default `window` feature selects Vulkan.
 
+
+## macOS 12 and later
+
+Open AppKit windows from the process main thread. A window reports logical dimensions in points. Its frame size and pointer events use backing pixels. For a flat CPU canvas, use the default features. Add `soft` for world layers and CPU textures. Enable `metal` for a native CAMetalLayer and Metal pipelines. A host that supplies Vulkan itself can still opt into `vulkan-host`.
+
+```sh
+cargo run --release --example panel --features input
+cargo run --release --example prism --features soft,input
+cargo run --release --example prism --features metal,input
+tools/macos-bundle.sh target/release/examples/prism Prism.app org.example.prism 1.0.0
+```
+
+The bundle tool accepts an optional final icon path ending in `.icns`. It creates a new bundle and checks an ad-hoc signature for local use. For public distribution, sign with a Developer ID Application certificate and the hardened runtime, submit the signed archive with `xcrun notarytool submit --wait`, then staple the ticket with `xcrun stapler staple`. This requires Apple Developer Program membership.
 
 ## Features
 

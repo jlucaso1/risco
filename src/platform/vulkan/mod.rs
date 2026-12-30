@@ -18,12 +18,12 @@ macro_rules! drop_on_device {
 
 // The standalone probe also includes device.rs and ffi.rs, but always
 // uses the system loader. Only the host-only library omits these imports.
-#[cfg(feature = "window")]
+#[cfg(all(feature = "window", not(target_os = "macos")))]
 macro_rules! linked {
     (@fallback $call:expr) => { return $call };
     ($($tokens:tt)*) => { $($tokens)* };
 }
-#[cfg(not(feature = "window"))]
+#[cfg(any(not(feature = "window"), target_os = "macos"))]
 macro_rules! linked {
     (@fallback $call:expr) => {
         unreachable!("missing host dispatch scope")
@@ -32,23 +32,23 @@ macro_rules! linked {
 }
 
 mod device;
-#[cfg(all(test, feature = "window"))]
+#[cfg(all(test, feature = "window", not(target_os = "macos")))]
 mod evidence;
 pub(super) mod ffi;
 mod frame;
 mod memory;
 mod pipeline;
-#[cfg(all(test, feature = "window"))]
+#[cfg(all(test, feature = "window", not(target_os = "macos")))]
 mod readback;
 #[cfg(feature = "textures")]
 mod texture;
 
-#[cfg(feature = "window")]
+#[cfg(all(feature = "window", not(target_os = "macos")))]
 use super::Connection;
 
 #[derive(Clone, Copy)]
 enum Target<'a> {
-    #[cfg(feature = "window")]
+    #[cfg(all(feature = "window", not(target_os = "macos")))]
     Native(&'a Connection),
     #[cfg(feature = "vulkan-host")]
     Host(&'a super::VulkanTarget),
@@ -56,14 +56,14 @@ enum Target<'a> {
 impl Target<'_> {
     fn size(self) -> [i32; 2] {
         match self {
-            #[cfg(feature = "window")]
+            #[cfg(all(feature = "window", not(target_os = "macos")))]
             Self::Native(window) => window.size(),
             #[cfg(feature = "vulkan-host")]
             Self::Host(window) => window.size(),
         }
     }
     fn note_presented(self) {
-        #[cfg(feature = "window")]
+        #[cfg(all(feature = "window", not(target_os = "macos")))]
         match self {
             Self::Native(window) => window.note_presented(),
             #[cfg(feature = "vulkan-host")]
@@ -71,7 +71,7 @@ impl Target<'_> {
         }
     }
 }
-#[cfg(all(test, feature = "window"))]
+#[cfg(all(test, feature = "window", not(target_os = "macos")))]
 use crate::platform::checks::profile::Phase;
 use crate::{Composition, Error};
 use device::{Context, Result, check, create, enumerate};
@@ -98,11 +98,11 @@ pub(super) struct Gpu<'a, const N: usize = 3> {
     #[cfg(feature = "vulkan-damage")]
     damage_rects: Vec<vk::RectLayer>,
     window: Target<'a>,
-    #[cfg(all(test, feature = "window"))]
+    #[cfg(all(test, feature = "window", not(target_os = "macos")))]
     fail_next: Option<Error>,
 }
 
-#[cfg(feature = "window")]
+#[cfg(all(feature = "window", not(target_os = "macos")))]
 fn create_surface(ctx: &Context, window: &Connection) -> Result<vk::Surface> {
     #[cfg(target_os = "linux")]
     {
@@ -136,7 +136,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
         Err(Error::NoDevice)
     }
 
-    #[cfg(feature = "window")]
+    #[cfg(all(feature = "window", not(target_os = "macos")))]
     pub fn open(window: &'a Connection) -> Result<Self> {
         #[cfg(target_os = "windows")]
         let surface_ext = c"VK_KHR_win32_surface";
@@ -160,7 +160,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
     /// Renderer over host-owned Vulkan handles on a host window. The
     /// swapchain, pipelines and buffers stay owned here and drop
     /// before the borrowed context releases nothing.
-    #[cfg(feature = "embed")]
+    #[cfg(all(feature = "embed", not(target_os = "macos")))]
     pub fn open_borrowed(
         window: &'a Connection,
         vulkan: &super::BorrowedVulkan<'_>,
@@ -205,7 +205,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
             #[cfg(feature = "vulkan-damage")]
             damage_rects: Vec::new(),
             window,
-            #[cfg(all(test, feature = "window"))]
+            #[cfg(all(test, feature = "window", not(target_os = "macos")))]
             fail_next: None,
         })
     }
@@ -238,7 +238,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
         }
     }
 
-    #[cfg(all(test, feature = "window"))]
+    #[cfg(all(test, feature = "window", not(target_os = "macos")))]
     pub(super) fn fail_next(&mut self, error: Error) {
         self.fail_next = Some(error);
     }
@@ -248,7 +248,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
         scene: &Composition<'_, N>,
         #[cfg(feature = "vulkan-damage")] damage: Option<&[super::DamageRect]>,
     ) -> Result<()> {
-        #[cfg(all(test, feature = "window"))]
+        #[cfg(all(test, feature = "window", not(target_os = "macos")))]
         if let Some(error) = self.fail_next.take() {
             return Err(error);
         }
@@ -287,7 +287,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
                 )?;
             }
             let mut index = 0;
-            #[cfg(all(test, feature = "window"))]
+            #[cfg(all(test, feature = "window", not(target_os = "macos")))]
             crate::platform::checks::profile::profile_begin(Phase::Acquire);
             let acquired = unsafe {
                 vk::acquire_next_image(
@@ -299,7 +299,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
                     &mut index,
                 )
             };
-            #[cfg(all(test, feature = "window"))]
+            #[cfg(all(test, feature = "window", not(target_os = "macos")))]
             crate::platform::checks::profile::profile_end(Phase::Acquire);
             match acquired {
                 vk::ERROR_OUT_OF_DATE => {
@@ -318,7 +318,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
                 #[cfg(feature = "textures")]
                 &self.textures,
             )?;
-            #[cfg(all(test, feature = "window"))]
+            #[cfg(all(test, feature = "window", not(target_os = "macos")))]
             crate::platform::checks::profile::profile_begin(Phase::Present);
             let result = self.chain.present(
                 self.ctx.queue,
@@ -330,7 +330,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
                 #[cfg(feature = "vulkan-damage")]
                 self.ctx.incremental_present,
             );
-            #[cfg(all(test, feature = "window"))]
+            #[cfg(all(test, feature = "window", not(target_os = "macos")))]
             crate::platform::checks::profile::profile_end(Phase::Present);
             match result {
                 vk::ERROR_OUT_OF_DATE => self.chain.stale = true,
@@ -356,10 +356,10 @@ impl<'a, const N: usize> Gpu<'a, N> {
 /// borrowed-path check. The check hands its handles to guest
 /// renderers one at a time, which is the single-surface use a
 /// borrowing host makes.
-#[cfg(all(test, feature = "embed"))]
+#[cfg(all(test, feature = "embed", not(target_os = "macos")))]
 pub(super) struct Lender(device::Context);
 
-#[cfg(all(test, feature = "embed"))]
+#[cfg(all(test, feature = "embed", not(target_os = "macos")))]
 impl Lender {
     pub(super) fn borrowed(&self) -> super::BorrowedVulkan<'_> {
         super::BorrowedVulkan {
@@ -374,7 +374,7 @@ impl Lender {
     }
 }
 
-#[cfg(all(test, feature = "embed"))]
+#[cfg(all(test, feature = "embed", not(target_os = "macos")))]
 pub(super) fn lender(window: &Connection) -> Result<Lender> {
     #[cfg(target_os = "windows")]
     let surface_ext = c"VK_KHR_win32_surface";
@@ -535,7 +535,7 @@ fn config(
     .find(|bit| caps.supported_composite_alpha & bit != 0)
     .ok_or(Error::UnsupportedFormat)?;
     let image_usage = vk::IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    #[cfg(all(test, feature = "window"))]
+    #[cfg(all(test, feature = "window", not(target_os = "macos")))]
     let image_usage = image_usage | vk::IMAGE_USAGE_TRANSFER_SRC_BIT;
     if caps.supported_usage_flags & image_usage != image_usage {
         return Err(Error::UnsupportedFormat);
@@ -655,9 +655,12 @@ struct Chain<const N: usize> {
     /// pixel readback cannot see.
     #[cfg(all(test, feature = "vulkan-damage"))]
     last_region: Option<usize>,
-    #[cfg(any(all(test, feature = "window"), feature = "blend-gpu"))]
+    #[cfg(any(
+        all(test, feature = "window", not(target_os = "macos")),
+        feature = "blend-gpu"
+    ))]
     format: u32,
-    #[cfg(all(test, feature = "window"))]
+    #[cfg(all(test, feature = "window", not(target_os = "macos")))]
     last: usize,
 }
 
@@ -688,9 +691,12 @@ impl<const N: usize> Chain<N> {
             presented: false,
             #[cfg(all(test, feature = "vulkan-damage"))]
             last_region: None,
-            #[cfg(any(all(test, feature = "window"), feature = "blend-gpu"))]
+            #[cfg(any(
+                all(test, feature = "window", not(target_os = "macos")),
+                feature = "blend-gpu"
+            ))]
             format: info.image_format,
-            #[cfg(all(test, feature = "window"))]
+            #[cfg(all(test, feature = "window", not(target_os = "macos")))]
             last: 0,
         };
         let images;
@@ -783,17 +789,17 @@ impl<const N: usize> Chain<N> {
             p_signal_semaphores: &frame.rendered,
             ..Default::default()
         };
-        #[cfg(all(test, feature = "window"))]
+        #[cfg(all(test, feature = "window", not(target_os = "macos")))]
         {
             self.last = index as usize;
         }
-        #[cfg(all(test, feature = "window"))]
+        #[cfg(all(test, feature = "window", not(target_os = "macos")))]
         crate::platform::checks::profile::profile_begin(Phase::Submit);
         let submitted = unsafe {
             check(vk::reset_fences(ctx.device, 1, &frame.fence))?;
             check(vk::queue_submit(ctx.queue, 1, &info, frame.fence))
         };
-        #[cfg(all(test, feature = "window"))]
+        #[cfg(all(test, feature = "window", not(target_os = "macos")))]
         crate::platform::checks::profile::profile_end(Phase::Submit);
         submitted
     }
@@ -844,7 +850,7 @@ impl<const N: usize> Chain<N> {
                 ..Default::default()
             };
             info.p_next = (&regions as *const vk::PresentRegions).cast();
-            #[cfg(all(test, feature = "window"))]
+            #[cfg(all(test, feature = "window", not(target_os = "macos")))]
             {
                 self.last_region = Some(scratch.len());
             }
@@ -872,7 +878,7 @@ impl<const N: usize> Drop for Chain<N> {
     });
 }
 
-#[cfg(all(test, feature = "window"))]
+#[cfg(all(test, feature = "window", not(target_os = "macos")))]
 impl<const N: usize> Gpu<'_, N> {
     pub(super) fn invalidate(&mut self) {
         self.chain.stale = true;
@@ -923,7 +929,7 @@ impl<const N: usize> Gpu<'_, N> {
     }
 }
 
-#[cfg(all(test, feature = "window"))]
+#[cfg(all(test, feature = "window", not(target_os = "macos")))]
 mod tests {
     use super::*;
 

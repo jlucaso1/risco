@@ -8,7 +8,9 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use risco::{DrawResult, ExternalRenderer, Scene};
+#[cfg(not(target_os = "macos"))]
+use risco::ExternalRenderer;
+use risco::{DrawResult, Scene};
 
 const CLEAR: [u8; 4] = [16, 24, 40, 255];
 const PANEL: [u8; 4] = [87, 248, 206, 255];
@@ -103,6 +105,7 @@ fn draw(scene: &mut Scene, size: [i32; 2]) -> DrawResult {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn present_frame(renderer: &mut ExternalRenderer<'_, 3>, scene: &mut Scene) -> DrawResult {
     draw(scene, renderer.size())?;
     renderer.present(&scene.composition())

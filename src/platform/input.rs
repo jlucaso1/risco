@@ -552,6 +552,11 @@ impl InputTracker {
     /// Track a press and queue its event. A code already held counts
     /// as pressed, as on repeat. The reset queues only when a new
     /// code cannot join a full held set.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn key_down(&self, code: u32) -> bool {
+        self.held_keys.contains(code)
+    }
+
     pub(crate) fn press_key_event(&mut self, code: u32) -> bool {
         if self.held_keys.contains(code) || self.held_keys.press(code) {
             self.queue(key_ctor(code, true))

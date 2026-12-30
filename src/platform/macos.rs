@@ -1,0 +1,535 @@
+//! AppKit runs on the calling main thread. The application owns its
+//! process-wide event queue. A window session owns only its own objects.
+mod objc;
+#[cfg(feature = "input")]
+use super::{CursorShape, InputEvent, ResizeEdge, input::InputTracker};
+use super::{
+    Decorations, Event, NativeHandle, Pacing, WindowCapabilities, WindowOptions, WindowState,
+    check_bound, check_bound_pair, options_bounds,
+};
+use crate::{DrawResult, Error};
+use objc::*;
+use std::{
+    cell::{Cell, RefCell},
+    ffi::CStr,
+    marker::PhantomData,
+    time::{Duration, Instant},
+};
+
+#[cfg(not(feature = "metal"))]
+mod cpu;
+#[cfg(not(feature = "metal"))]
+pub(super) use cpu::Gpu;
+#[cfg(feature = "metal")]
+mod metal;
+#[cfg(feature = "metal")]
+pub(super) use metal::Gpu;
+
+struct State {
+    pixels: Cell<[i32; 2]>,
+    logical: Cell<[i32; 2]>,
+    min_size: Cell<[i32; 2]>,
+    max_size: Cell<[i32; 2]>,
+    close: Cell<bool>,
+    dirty: Cell<bool>,
+    space: Cell<bool>,
+    #[cfg(feature = "input")]
+    input: RefCell<InputTracker>,
+    #[cfg(feature = "wake")]
+    wake: super::wake::Wake,
+}
+impl State {
+    escape_pressed_method!();
+    #[cfg(feature = "input")]
+    sync_input_dirty_method!();
+}
+
+pub(super) struct Connection {
+    app: Id,
+    window: Owned,
+    view: Owned,
+    state: State,
+    scale: Cell<f32>,
+    pacing: Pacing,
+    next: Cell<Option<Instant>>,
+    status: Cell<WindowState>,
+    #[cfg(feature = "input")]
+    hidden: Cell<bool>,
+    #[cfg(feature = "input")]
+    drag: RefCell<Option<Owned>>,
+    #[cfg(any(not(feature = "metal"), feature = "soft-present"))]
+    bitmap: RefCell<Option<Bitmap>>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let _pool = Pool::new();
+        #[cfg(feature = "input")]
+        self.set_cursor(CursorShape::Default);
+        send!(self.window.0,c"orderOut:",Id=>NIL);
+        send!(self.window.0, c"close");
+    }
+}
+
+fn style(decorations: Decorations, resizable: bool) -> usize {
+    let base = match decorations {
+        Decorations::ServerSide => 7,
+        Decorations::ClientSide => 0,
+    };
+    base | if resizable { 8 } else { 0 }
+}
+fn dimensions(size: [i32; 2]) -> Size {
+    Size {
+        width: f64::from(size[0]),
+        height: f64::from(size[1]),
+    }
+}
+impl Connection {
+    connection_methods!(store_bounds);
+
+    pub fn with_window_options<T>(
+        options: &WindowOptions<'_>,
+        body: impl FnOnce(&Self) -> DrawResult<T>,
+    ) -> DrawResult<T> {
+        options.validate()?;
+        if !yes(get(c"NSThread"), c"isMainThread") {
+            return Err(Error::InvalidWindow);
+        }
+        let _pool = Pool::new();
+        let app = send!(get(c"NSApplication"),c"sharedApplication";Id);
+        if app == NIL {
+            return Err(Error::InvalidWindow);
+        }
+        if !yes(app, c"isRunning") {
+            send!(app,c"setActivationPolicy:",isize=>0;i8);
+            send!(app, c"finishLaunching");
+        }
+        let size = options.size.map(i32::from);
+        let bounds = Rect {
+            origin: Point::default(),
+            size: dimensions(size),
+        };
+        let window = Owned::new(
+            send!(alloc(c"NSWindow"),c"initWithContentRect:styleMask:backing:defer:",Rect=>bounds,usize=>style(options.decorations,options.resizable),usize=>2,i8=>0;Id),
+        )?;
+        flag(window.0, c"setReleasedWhenClosed:", false);
+        flag(window.0, c"setAcceptsMouseMovedEvents:", true);
+        let view = Owned::new(send!(alloc(c"NSImageView"),c"initWithFrame:",Rect=>bounds;Id))?;
+        send!(view.0,c"setImageScaling:",usize=>2);
+        send!(view.0,c"setAutoresizingMask:",usize=>18);
+        send!(window.0,c"setContentView:",Id=>view.0);
+        let connection = Self {
+            app,
+            window,
+            view,
+            state: State {
+                pixels: Cell::new(size),
+                logical: Cell::new(size),
+                min_size: Cell::default(),
+                max_size: Cell::default(),
+                close: Cell::default(),
+                dirty: Cell::new(true),
+                space: Cell::default(),
+                #[cfg(feature = "input")]
+                input: RefCell::default(),
+                #[cfg(feature = "wake")]
+                wake: super::wake::Wake::default(),
+            },
+            scale: Cell::new(1.),
+            pacing: options.pacing,
+            next: Cell::default(),
+            status: Cell::default(),
+            #[cfg(feature = "input")]
+            hidden: Cell::default(),
+            #[cfg(feature = "input")]
+            drag: RefCell::default(),
+            #[cfg(any(not(feature = "metal"), feature = "soft-present"))]
+            bitmap: RefCell::default(),
+        };
+        let (min, max) = options_bounds(options);
+        connection.store_bounds(min, max)?;
+        connection.set_title(options.title)?;
+        #[cfg(feature = "input")]
+        connection.track()?;
+        let win = connection.window.0;
+        send!(win, c"center");
+        send!(win,c"makeKeyAndOrderFront:",Id=>NIL);
+        flag(app, c"activateIgnoringOtherApps:", true);
+        if options.fullscreen {
+            connection.set_fullscreen(true)?;
+        }
+        if options.maximized {
+            connection.set_maximized(true)?;
+        }
+        connection.refresh()?;
+        body(&connection)
+    }
+    fn refresh(&self) -> DrawResult {
+        let win = self.window.0;
+        let minimized = yes(win, c"isMiniaturized");
+        if !minimized && !yes(win, c"isVisible") {
+            self.state.close.set(true);
+            return Ok(());
+        }
+        let mut state = WindowState::default();
+        if minimized {
+            state |= WindowState::SUSPENDED;
+        }
+        if yes(win, c"isKeyWindow") {
+            state |= WindowState::ACTIVATED;
+        }
+        if yes(win, c"isZoomed") {
+            state |= WindowState::MAXIMIZED;
+        }
+        if yes(self.view.0, c"inLiveResize") {
+            state |= WindowState::RESIZING;
+        }
+        if self.fullscreen() {
+            state |= WindowState::FULLSCREEN;
+        }
+        if self.status.replace(state) != state {
+            self.state.dirty.set(true);
+        }
+        #[cfg(feature = "input")]
+        {
+            let mut input = self.state.input.borrow_mut();
+            if state.is_activated() != input.keyboard_focused() {
+                if state.is_activated() {
+                    input.seed_keyboard([]);
+                } else {
+                    input.lose_keyboard();
+                    input.lose_pointer();
+                    input.queue_reset();
+                }
+            }
+        }
+        let bounds = rect(self.view.0, c"bounds").size;
+        let scale = if responds(win, c"backingScaleFactor") {
+            send!(win,c"backingScaleFactor";f64)
+        } else {
+            1.
+        };
+        if !scale.is_finite() || scale <= 0. {
+            return Err(Error::InvalidWindow);
+        }
+        let logical = [bounds.width, bounds.height].map(|v| v.round() as i32);
+        let pixels = [bounds.width, bounds.height].map(|v| (v * scale).round() as i32);
+        if pixels.iter().all(|v| *v > 0)
+            && (pixels != self.size()
+                || logical != self.logical_size()
+                || self.scale.get() != scale as f32)
+        {
+            #[cfg(feature = "input")]
+            self.state
+                .input
+                .borrow_mut()
+                .rescale_queued([scale as f32 / self.scale.get(); 2]);
+            self.state.logical.set(logical);
+            self.state.pixels.set(pixels);
+            self.scale.set(scale as f32);
+            self.state.dirty.set(true);
+        }
+        Ok(())
+    }
+    pub fn native_handle(&self) -> NativeHandle<'_> {
+        NativeHandle::AppKit {
+            window: self.window.0.0,
+            view: self.view.0.0,
+            _borrow: PhantomData,
+        }
+    }
+    pub fn buffer_scale(&self) -> f32 {
+        self.scale.get()
+    }
+    pub fn set_title(&self, title: &CStr) -> DrawResult {
+        super::check_title(title)?;
+        let _pool = Pool::new();
+        send!(self.window.0,c"setTitle:",Id=>string(title));
+        Ok(())
+    }
+    pub fn decorations(&self) -> Option<Decorations> {
+        Some(if send!(self.window.0,c"styleMask";usize) & 1 == 0 {
+            Decorations::ClientSide
+        } else {
+            Decorations::ServerSide
+        })
+    }
+    pub fn set_decorations(&self, value: Decorations) -> DrawResult {
+        let mask = send!(self.window.0,c"styleMask";usize);
+        send!(self.window.0,c"setStyleMask:",usize=>(mask & !7)|style(value,false));
+        Ok(())
+    }
+    fn store_bounds(&self, min: [i32; 2], max: [i32; 2]) -> DrawResult {
+        check_bound_pair(min, max)?;
+        send!(self.window.0,c"setContentMinSize:",Size=>dimensions(min));
+        send!(self.window.0,c"setContentMaxSize:",Size=>dimensions(max.map(|n|if n==0{i32::MAX}else{n})));
+        self.state.min_size.set(min);
+        self.state.max_size.set(max);
+        Ok(())
+    }
+    pub fn set_resizable(&self, resizable: bool) -> DrawResult {
+        let mask = send!(self.window.0,c"styleMask";usize);
+        send!(self.window.0,c"setStyleMask:",usize=>if resizable{mask|8}else{mask & !8});
+        let size = if resizable {
+            [0; 2]
+        } else {
+            self.logical_size()
+        };
+        self.store_bounds(size, size)
+    }
+    pub fn set_maximized(&self, value: bool) -> DrawResult {
+        if yes(self.window.0, c"isZoomed") != value {
+            send!(self.window.0,c"zoom:",Id=>NIL);
+        }
+        Ok(())
+    }
+    fn fullscreen(&self) -> bool {
+        send!(self.window.0,c"styleMask";usize) & (1 << 14) != 0
+    }
+    pub fn set_fullscreen(&self, value: bool) -> DrawResult {
+        if self.fullscreen() != value {
+            send!(self.window.0,c"toggleFullScreen:",Id=>NIL);
+        }
+        Ok(())
+    }
+    pub fn minimize(&self) -> DrawResult {
+        send!(self.window.0,c"miniaturize:",Id=>NIL);
+        Ok(())
+    }
+    pub fn window_state(&self) -> WindowState {
+        self.status.get()
+    }
+    pub fn capabilities(&self) -> Option<WindowCapabilities> {
+        Some(
+            WindowCapabilities::MAXIMIZE
+                | WindowCapabilities::MINIMIZE
+                | WindowCapabilities::FULLSCREEN,
+        )
+    }
+    pub fn configure_bounds(&self) -> [i32; 2] {
+        [0, 0]
+    }
+    pub fn request_frame(&self) -> DrawResult {
+        if self.state.close.get() {
+            return Err(Error::Disconnected);
+        }
+        if self.next.get().is_none() {
+            let mut now = Instant::now();
+            if self.pacing == Pacing::Compositor {
+                let screen = send!(self.window.0,c"screen";Id);
+                let hz = if responds(screen, c"maximumFramesPerSecond") {
+                    send!(screen,c"maximumFramesPerSecond";isize)
+                } else {
+                    0
+                };
+                now += Duration::from_secs_f64(1. / if hz > 0 { hz as f64 } else { 60. });
+            }
+            self.next.set(Some(now));
+        }
+        Ok(())
+    }
+    fn pump(&self, deadline: Option<Instant>) -> DrawResult<Event> {
+        loop {
+            let _pool = Pool::new();
+            let s = &self.state;
+            self.refresh()?;
+            if s.close.get() {
+                #[cfg(feature = "wake")]
+                s.wake.close();
+                return Ok(Event::Close);
+            }
+            #[cfg(feature = "wake")]
+            if s.wake.poll()? {
+                s.dirty.set(true)
+            }
+            #[cfg(feature = "input")]
+            s.sync_input_dirty();
+            let suspended = self.status.get().is_suspended();
+            let now = Instant::now();
+            let frame = self.next.get().filter(|_| !suspended);
+            let redraw = !suspended && (s.dirty.get() || frame.is_some_and(|t| t <= now));
+            let until = if redraw {
+                Some(now)
+            } else {
+                deadline.into_iter().chain(frame).min()
+            };
+            let date = match until {
+                None => send!(get(c"NSDate"),c"distantFuture";Id),
+                Some(t) => {
+                    send!(get(c"NSDate"),c"dateWithTimeIntervalSinceNow:",f64=>t.saturating_duration_since(now).as_secs_f64();Id)
+                }
+            };
+            let event = send!(self.app,c"nextEventMatchingMask:untilDate:inMode:dequeue:",usize=>usize::MAX,Id=>date,Id=>string(c"kCFRunLoopDefaultMode"),i8=>1;Id);
+            if event != NIL {
+                self.dispatch(event);
+                continue;
+            }
+            if redraw {
+                s.dirty.set(false);
+                self.next.set(None);
+                return Ok(Event::Redraw {
+                    size: self.size(),
+                    space_pressed: s.space.replace(false),
+                });
+            }
+            if deadline.is_some_and(|t| Instant::now() >= t) {
+                return Ok(Event::Idle);
+            }
+        }
+    }
+    pub fn wait(&self) -> DrawResult<Event> {
+        self.pump(None)
+    }
+    pub fn wait_until(&self, deadline: Instant) -> DrawResult<Event> {
+        self.pump(Some(deadline))
+    }
+    pub fn poll(&self) -> DrawResult<Event> {
+        self.pump(Some(Instant::now()))
+    }
+    fn dispatch(&self, event: Id) {
+        if send!(event,c"window";Id) == self.window.0 {
+            let kind = send!(event,c"type";usize);
+            if kind == 10 && !yes(event, c"isARepeat") {
+                match send!(event,c"keyCode";u16) {
+                    53 => self.state.escape_pressed(),
+                    49 => self.state.space.set(true),
+                    _ => {}
+                }
+                self.state.dirty.set(true);
+            }
+            #[cfg(feature = "input")]
+            self.input(event, kind);
+        }
+        send!(self.app,c"sendEvent:",Id=>event);
+        send!(self.app, c"updateWindows");
+    }
+}
+
+#[cfg(feature = "input")]
+mod input;
+
+#[cfg(any(not(feature = "metal"), feature = "soft-present"))]
+struct Bitmap {
+    rep: Owned,
+    image: Owned,
+    size: [u32; 2],
+    len: usize,
+}
+#[cfg(any(not(feature = "metal"), feature = "soft-present"))]
+impl Bitmap {
+    fn new([w, h]: [u32; 2]) -> DrawResult<Self> {
+        let len = super::present_len(w, h)?;
+        let rep = Owned::new(
+            send!(alloc(c"NSBitmapImageRep"),c"initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bitmapFormat:bytesPerRow:bitsPerPixel:",
+            *mut *mut u8=>std::ptr::null_mut(),isize=>w as isize,isize=>h as isize,isize=>8,isize=>4,i8=>1,i8=>0,Id=>string(c"NSDeviceRGBColorSpace"),usize=>0,isize=>w as isize*4,isize=>32;Id),
+        )?;
+        if send!(rep.0,c"bytesPerRow";isize) != w as isize * 4 {
+            return Err(Error::Presentation);
+        }
+        let image = Owned::new(
+            send!(alloc(c"NSImage"),c"initWithSize:",Size=>dimensions([w as i32,h as i32]);Id),
+        )?;
+        send!(image.0,c"setCacheMode:",usize=>3);
+        send!(image.0,c"addRepresentation:",Id=>rep.0);
+        let mut bitmap = Self {
+            rep,
+            image,
+            size: [w, h],
+            len,
+        };
+        bitmap.bytes()?.fill(0);
+        Ok(bitmap)
+    }
+    fn bytes(&mut self) -> DrawResult<&mut [u8]> {
+        let ptr = send!(self.rep.0,c"bitmapData";*mut u8);
+        if ptr.is_null() {
+            return Err(Error::Presentation);
+        }
+        // SAFETY: The retained, nonplanar representation owns height rows
+        // of the checked stride. Only the main-thread paint borrow writes.
+        Ok(unsafe { std::slice::from_raw_parts_mut(ptr, self.len) })
+    }
+}
+#[cfg(any(not(feature = "metal"), feature = "soft-present"))]
+impl Connection {
+    fn paint(&self, size: [u32; 2], draw: impl FnOnce(&mut [u8]) -> DrawResult) -> DrawResult {
+        if self.size().map(|v| v as u32) != size {
+            return Err(Error::InvalidSize);
+        }
+        let _pool = Pool::new();
+        let mut storage = self
+            .bitmap
+            .try_borrow_mut()
+            .map_err(|_| Error::Presentation)?;
+        if storage.as_ref().is_none_or(|b| b.size != size) {
+            *storage = Some(Bitmap::new(size)?);
+        }
+        let bitmap = storage.as_mut().unwrap();
+        draw(bitmap.bytes()?)?;
+        send!(self.view.0,c"setImage:",Id=>bitmap.image.0);
+        flag(self.view.0, c"setNeedsDisplay:", true);
+        send!(self.view.0, c"displayIfNeeded");
+        Ok(())
+    }
+}
+#[cfg(feature = "soft-present")]
+impl Connection {
+    pub fn present_frame<'a, D: super::DamageArg<'a>>(
+        &self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        format: crate::PixelFormat,
+        damage: D,
+    ) -> DrawResult {
+        let _ = damage.rects();
+        self.paint([width, height], |dst| {
+            super::copy_present_pixels(dst, pixels, format, false);
+            Ok(())
+        })
+    }
+    pub fn cpu_begin(&self, w: u32, h: u32) -> DrawResult<Option<super::CpuBufferToken>> {
+        self.cpu_begin_with_format(w, h, crate::PixelFormat::Rgba8Premultiplied)
+    }
+    pub fn cpu_begin_with_format(
+        &self,
+        _w: u32,
+        _h: u32,
+        _format: crate::PixelFormat,
+    ) -> DrawResult<Option<super::CpuBufferToken>> {
+        Ok(None)
+    }
+    pub fn cpu_commit<'a, D: super::DamageArg<'a>>(
+        &self,
+        _token: &super::CpuBufferToken,
+        _damage: D,
+    ) -> DrawResult {
+        Err(Error::InvalidWindow)
+    }
+    pub fn cpu_abandon(&self) {}
+}
+
+#[cfg(feature = "wake")]
+pub(super) struct Signal(usize);
+#[cfg(feature = "wake")]
+impl Signal {
+    pub fn new() -> DrawResult<Self> {
+        let app = send!(get(c"NSApplication"),c"sharedApplication";Id);
+        if app == NIL {
+            return Err(Error::Wake);
+        }
+        Ok(Self(app.0 as usize))
+    }
+    pub fn set(&self) -> DrawResult {
+        let _pool = Pool::new();
+        let event = send!(get(c"NSEvent"),c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:",usize=>15,Point=>Point::default(),usize=>0,f64=>0.,isize=>0,Id=>NIL,i16=>0,isize=>0,isize=>0;Id);
+        if event == NIL {
+            return Err(Error::Wake);
+        }
+        send!(Id(self.0 as *mut _),c"postEvent:atStart:",Id=>event,i8=>0);
+        Ok(())
+    }
+    pub fn reset(&self) -> DrawResult {
+        Ok(())
+    }
+}

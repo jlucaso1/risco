@@ -1,6 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use risco::{Batch, Color, Control, DrawResult, Mark, Rect, RectId, RotationY, Scene, Vertex, run};
+use risco::{Batch, Color, Control, DrawResult, Mark, Rect, RectId, RotationY, Scene, Vertex};
 use std::{f32::consts::TAU, time::Instant};
 
 const MINT: Color = [87, 248, 206, 255];
@@ -292,3 +292,11 @@ mod tests {
 #[cfg(test)]
 #[path = "../bench/budgets.rs"]
 mod budgets;
+
+#[cfg(target_os = "macos")]
+#[path = "support/apple.rs"]
+mod apple;
+#[cfg(target_os = "macos")]
+use apple::run;
+#[cfg(not(target_os = "macos"))]
+use risco::run;

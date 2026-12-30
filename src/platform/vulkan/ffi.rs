@@ -5,7 +5,7 @@ use std::ffi::{c_char, c_void};
 #[cfg(any(
     feature = "textures",
     feature = "mesh3d",
-    all(test, feature = "window")
+    all(test, feature = "window", not(target_os = "macos"))
 ))]
 macro_rules! consts {
     ($($name:ident: $ty:ty = $value:expr),* $(,)?) => {$(
@@ -81,7 +81,7 @@ consts! {
     INDEX_TYPE_UINT32: u32 = 1,
     VERTEX_INPUT_RATE_INSTANCE: u32 = 1,
 }
-#[cfg(all(test, feature = "window"))]
+#[cfg(all(test, feature = "window", not(target_os = "macos")))]
 consts! {
     IMAGE_USAGE_TRANSFER_SRC_BIT: u32 = 1,
     IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: u32 = 6,
@@ -109,12 +109,18 @@ pub const PIPELINE_BIND_POINT_GRAPHICS: u32 = 0;
 pub const PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT: u32 = 1024;
 pub const PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT: u32 = 256;
 pub const PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT: u32 = 512;
-#[cfg(any(all(test, feature = "window"), feature = "textures"))]
+#[cfg(any(
+    all(test, feature = "window", not(target_os = "macos")),
+    feature = "textures"
+))]
 pub const PIPELINE_STAGE_TRANSFER_BIT: u32 = 4096;
 pub const ACCESS_COLOR_ATTACHMENT_WRITE_BIT: u32 = 256;
 pub const ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT: u32 = 1024;
 pub const ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT: u32 = 512;
-#[cfg(any(all(test, feature = "window"), feature = "textures"))]
+#[cfg(any(
+    all(test, feature = "window", not(target_os = "macos")),
+    feature = "textures"
+))]
 pub const ACCESS_TRANSFER_WRITE_BIT: u32 = 4096;
 pub const SHADER_STAGE_VERTEX_BIT: u32 = 1;
 pub const SHADER_STAGE_FRAGMENT_BIT: u32 = 16;
@@ -347,7 +353,7 @@ handles!(
 );
 #[cfg(feature = "textures")]
 handles!(DescriptorPool, DescriptorSet, Sampler);
-#[cfg(all(test, feature = "window"))]
+#[cfg(all(test, feature = "window", not(target_os = "macos")))]
 handles!(QueryPool);
 info! { InstanceCreateInfo, size = 64, align = 8, s_type = 1;
     flags: u32,
@@ -1049,7 +1055,7 @@ info! { SamplerCreateInfo, size = 80, align = 8, s_type = 31;
     unnormalized_coordinates: u32,
 }
 
-#[cfg(all(test, feature = "window"))]
+#[cfg(all(test, feature = "window", not(target_os = "macos")))]
 info! { QueryPoolCreateInfo, size = 32, align = 8, s_type = 11;
     flags: u32,
     query_type: u32,
@@ -1057,12 +1063,12 @@ info! { QueryPoolCreateInfo, size = 32, align = 8, s_type = 11;
     pipeline_statistics: u32,
 }
 
-#[cfg(all(test, feature = "window"))]
+#[cfg(all(test, feature = "window", not(target_os = "macos")))]
 info! { PhysicalDeviceMemoryProperties2, size = 536, align = 8, s_type = 1000059006;
     memory_properties: PhysicalDeviceMemoryProperties,
 }
 
-#[cfg(all(test, feature = "window"))]
+#[cfg(all(test, feature = "window", not(target_os = "macos")))]
 info! { PhysicalDeviceMemoryBudgetPropertiesEXT, size = 272, align = 8, s_type = 1000237000;
     heap_budget: [u64; 16],
     heap_usage: [u64; 16],
@@ -1429,7 +1435,7 @@ vk_fns! {
             p_submits: *const SubmitInfo,
             fence: Fence,
         ) -> i32,
-    #[cfg(all(test, feature="window"))]
+    #[cfg(all(test,feature="window",not(target_os="macos")))]
         cmd_copy_image_to_buffer = "vkCmdCopyImageToBuffer"(
             command_buffer: CommandBuffer,
             src_image: Image,
@@ -1438,7 +1444,7 @@ vk_fns! {
             region_count: u32,
             p_regions: *const BufferImageCopy,
         ),
-    #[cfg(any(all(test,feature="window"), feature = "textures"))]
+    #[cfg(any(all(test,feature="window",not(target_os="macos")), feature = "textures"))]
         cmd_pipeline_barrier = "vkCmdPipelineBarrier"(
             command_buffer: CommandBuffer,
             src_stage_mask: u32,
@@ -1526,16 +1532,16 @@ vk_fns! {
             format: u32,
             p_format_properties: *mut PhysicalDeviceFormatProperties,
         ),
-    #[cfg(all(test, feature="window"))]
+    #[cfg(all(test,feature="window",not(target_os="macos")))]
         create_query_pool = "vkCreateQueryPool"(
             device: Device,
             p_create_info: *const QueryPoolCreateInfo,
             p_allocator: *const c_void,
             p_query_pool: *mut QueryPool,
         ) -> i32,
-    #[cfg(all(test, feature="window"))]
+    #[cfg(all(test,feature="window",not(target_os="macos")))]
         destroy_query_pool = "vkDestroyQueryPool"(device: Device, query_pool: QueryPool, p_allocator: *const c_void),
-    #[cfg(all(test, feature="window"))]
+    #[cfg(all(test,feature="window",not(target_os="macos")))]
         get_query_pool_results = "vkGetQueryPoolResults"(
             device: Device,
             query_pool: QueryPool,
@@ -1546,34 +1552,34 @@ vk_fns! {
             stride: u64,
             flags: u32,
         ) -> i32,
-    #[cfg(all(test, feature="window"))]
+    #[cfg(all(test,feature="window",not(target_os="macos")))]
         cmd_reset_query_pool = "vkCmdResetQueryPool"(
             command_buffer: CommandBuffer,
             query_pool: QueryPool,
             first_query: u32,
             query_count: u32,
         ),
-    #[cfg(all(test, feature="window"))]
+    #[cfg(all(test,feature="window",not(target_os="macos")))]
         cmd_write_timestamp = "vkCmdWriteTimestamp"(
             command_buffer: CommandBuffer,
             pipeline_stage: u32,
             query_pool: QueryPool,
             query: u32,
         ),
-    #[cfg(any(all(test,feature="window"), feature = "blend-gpu"))]
+    #[cfg(any(all(test,feature="window",not(target_os="macos")), feature = "blend-gpu"))]
         enumerate_instance_extension_properties = "vkEnumerateInstanceExtensionProperties"(
             p_layer_name: *const c_char,
             p_property_count: *mut u32,
             p_properties: *mut ExtensionProperties,
         ) -> i32,
-    #[cfg(any(all(test,feature="window"), feature = "blend-gpu"))]
+    #[cfg(any(all(test,feature="window",not(target_os="macos")), feature = "blend-gpu"))]
         get_instance_proc_addr = "vkGetInstanceProcAddr"(
             instance: Instance,
             p_name: *const c_char,
         ) -> Option<unsafe extern "C" fn()>,
 }
 
-#[cfg(all(test, feature = "window"))]
+#[cfg(all(test, feature = "window", not(target_os = "macos")))]
 pub type GetMemoryProperties2Khr =
     unsafe extern "C" fn(PhysicalDevice, *mut PhysicalDeviceMemoryProperties2);
 

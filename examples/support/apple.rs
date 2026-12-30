@@ -1,0 +1,43 @@
+use risco::{Control, DrawResult, Frame, Pacing, Scene, WindowOptions};
+use std::{ffi::CStr, time::Instant};
+
+pub fn run(
+    title: &CStr,
+    size: [u16; 2],
+    mut paint: impl FnMut(Frame<'_>, &mut Scene) -> DrawResult<Control>,
+) -> DrawResult {
+    let Some(count) = std::env::var("RISCO_SMOKE_FRAMES")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|n| *n > 0)
+    else {
+        return risco::run(title, size, paint);
+    };
+    let mut options = WindowOptions::new(title, size);
+    if std::env::var_os("RISCO_UNLOCKED").is_some() {
+        options.pacing = Pacing::Unlocked;
+    }
+    let start = Instant::now();
+    let mut first = None;
+    let mut presented = 0;
+    risco::run_with_options(options, |frame, scene| {
+        let first = first.get_or_insert_with(Instant::now);
+        if presented == count {
+            println!(
+                "smoke ok frames={presented} renderer={:?} pixels={:?} startup_ms={:.2} fps={:.2}",
+                frame.renderer,
+                frame.size,
+                first.duration_since(start).as_secs_f64() * 1000.,
+                f64::from(count) / first.elapsed().as_secs_f64()
+            );
+            return Ok(Control::Exit);
+        }
+        paint(frame, scene)?;
+        presented += 1;
+        Ok(Control::Animate)
+    })?;
+    if presented != count {
+        return Err(risco::Error::Disconnected);
+    }
+    Ok(())
+}

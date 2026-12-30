@@ -29,7 +29,6 @@ pub(super) fn check_payload(len: usize) -> DrawResult {
 /// truncate at the Windows reader, which stops at the first
 /// NUL, so both backends refuse it for one contract instead of
 /// publishing text that pastes back shorter on one platform.
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(super) fn check_set_text(text: &str) -> DrawResult {
     check_payload(text.len())?;
     if text.contains('\0') {

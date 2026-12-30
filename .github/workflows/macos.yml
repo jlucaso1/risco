@@ -1,0 +1,29 @@
+name: AppKit and Metal
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: apple-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  desktop:
+    runs-on: macos-latest
+    timeout-minutes: 35
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      RUSTUP_TOOLCHAIN: nightly-2026-11-13
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust and the Intel standard library
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target x86_64-apple-darwin --component clippy
+      - name: Check Intel and Apple silicon
+        run: |
+          cargo check --locked --target x86_64-apple-darwin --all-targets --all-features
+          cargo check --locked --all-targets --all-features
+          cargo test --locked --release --lib --features soft,input
+      - name: Exercise CPU, Metal and the signed bundle
+        run: tools/macos-check.sh

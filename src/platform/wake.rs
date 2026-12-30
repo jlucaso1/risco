@@ -4,6 +4,8 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
+#[cfg(target_os = "macos")]
+use super::macos::Signal;
 #[cfg(target_os = "linux")]
 use super::wayland::Signal;
 #[cfg(target_os = "windows")]

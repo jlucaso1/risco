@@ -1,4 +1,6 @@
-#[cfg(test)]
+#[cfg(any(target_os = "macos", test))]
+mod apple_keys;
+#[cfg(all(test, not(target_os = "macos")))]
 mod checks;
 #[cfg(feature = "clipboard")]
 mod clipboard;
@@ -6,6 +8,7 @@ mod clipboard;
 mod host;
 #[cfg(feature = "input")]
 mod input;
+#[cfg(any(not(target_os = "macos"), feature = "vulkan-host"))]
 mod vulkan;
 #[cfg(feature = "vulkan-host")]
 pub use host::{CallingConvention, VulkanRenderer, VulkanTarget};
@@ -150,7 +153,13 @@ use std::{
     marker::PhantomData,
     time::{Duration, Instant},
 };
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos::{Connection, Gpu};
+#[cfg(not(target_os = "macos"))]
 use vulkan::Gpu;
+#[cfg(any(not(target_os = "macos"), feature = "vulkan-host"))]
 pub(crate) use vulkan::RetainedUpload;
 #[cfg(target_os = "windows")]
 use win32::Connection;
@@ -809,6 +818,16 @@ pub enum Event {
 /// integration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeHandle<'a> {
+    /// An AppKit window and its drawing view, valid on the main thread.
+    #[cfg(target_os = "macos")]
+    AppKit {
+        /// Borrowed NSWindow.
+        window: *mut c_void,
+        /// Borrowed NSView.
+        view: *mut c_void,
+        #[doc(hidden)]
+        _borrow: PhantomData<&'a std::rc::Rc<()>>,
+    },
     /// Wayland display and surface proxies on this connection.
     #[cfg(target_os = "linux")]
     Wayland {
@@ -1658,7 +1677,10 @@ impl Drop for CpuFrame<'_> {
 /// dimensions (the Wayland pool also takes a signed byte size,
 /// doubled for its two buffers), so anything past those ranges is
 /// rejected here instead of narrowing inside a native call.
-#[cfg(feature = "soft-present")]
+#[cfg(any(
+    feature = "soft-present",
+    all(target_os = "macos", not(feature = "metal"))
+))]
 fn present_len(width: u32, height: u32) -> DrawResult<usize> {
     if width == 0 || height == 0 {
         return Err(crate::Error::InvalidSize);
@@ -2146,13 +2168,13 @@ impl<const N: usize> Renderer<'_, N> {
 /// borrow ties the
 /// window lifetime to the renderer, so the host objects must
 /// outlive every renderer built on them.
-#[cfg(feature = "embed")]
+#[cfg(all(feature = "embed", not(target_os = "macos")))]
 pub struct ExternalWindow<'a> {
     connection: Box<Connection>,
     _borrow: PhantomData<&'a std::rc::Rc<()>>,
 }
 
-#[cfg(feature = "embed")]
+#[cfg(all(feature = "embed", not(target_os = "macos")))]
 impl<'a> ExternalWindow<'a> {
     /// Wrap a host `wl_display` and `wl_surface` pair at a buffer
     /// size in pixels. A null pointer or a nonpositive dimension
@@ -2235,7 +2257,7 @@ impl<'a> ExternalWindow<'a> {
 /// swapchain and pipelines on them and destroys none of them.
 /// The `'a` borrow ties the handles to the renderer, so the
 /// host must drop the renderer before destroying any of them.
-#[cfg(feature = "embed")]
+#[cfg(all(feature = "embed", not(target_os = "macos")))]
 #[derive(Clone, Copy, Debug)]
 pub struct BorrowedVulkan<'a> {
     instance: *mut c_void,
@@ -2247,7 +2269,7 @@ pub struct BorrowedVulkan<'a> {
     _borrow: PhantomData<&'a std::rc::Rc<()>>,
 }
 
-#[cfg(feature = "embed")]
+#[cfg(all(feature = "embed", not(target_os = "macos")))]
 impl<'a> BorrowedVulkan<'a> {
     /// Bundle host Vulkan handles. A null instance, physical
     /// device, device or surface returns
@@ -2302,7 +2324,7 @@ impl<'a> BorrowedVulkan<'a> {
 /// Whether one host-driven present is due. A zero or negative
 /// dimension never presents, so a minimized host window rests
 /// until its restore resize instead of ending the session.
-#[cfg(feature = "embed")]
+#[cfg(all(feature = "embed", not(target_os = "macos")))]
 fn embed_should_present(size: [i32; 2], damaged: bool) -> bool {
     damaged && size[0] > 0 && size[1] > 0
 }
@@ -2315,13 +2337,13 @@ fn embed_should_present(size: [i32; 2], damaged: bool) -> bool {
 /// embedded panel presents without stealing input from the host.
 /// Dropping it destroys the swapchain and pipelines before the
 /// host window or borrowed handles are released.
-#[cfg(feature = "embed")]
+#[cfg(all(feature = "embed", not(target_os = "macos")))]
 pub struct ExternalRenderer<'a, const N: usize = 3> {
     renderer: Renderer<'a, N>,
     window: &'a ExternalWindow<'a>,
 }
 
-#[cfg(feature = "embed")]
+#[cfg(all(feature = "embed", not(target_os = "macos")))]
 impl<'a, const N: usize> ExternalRenderer<'a, N> {
     /// Open a renderer that creates its own Vulkan instance,
     /// device and surface from the host window. Both handles
@@ -3257,7 +3279,7 @@ mod tests {
         assert_eq!(check_bound_pair([-1, 0], [0, 0]), Err(invalid));
     }
 
-    #[cfg(feature = "embed")]
+    #[cfg(all(feature = "embed", not(target_os = "macos")))]
     #[test]
     fn external_window_tracks_host_resize_and_damage_without_a_gpu() {
         use super::{ExternalWindow, embed_should_present};
@@ -3317,7 +3339,7 @@ mod tests {
         drop(window);
     }
 
-    #[cfg(feature = "embed")]
+    #[cfg(all(feature = "embed", not(target_os = "macos")))]
     #[test]
     fn borrowed_vulkan_rejects_null_required_handles() {
         use super::BorrowedVulkan;

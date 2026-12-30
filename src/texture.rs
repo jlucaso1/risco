@@ -144,7 +144,7 @@ impl TexturedBatch {
 
     #[cfg(any(
         all(
-            any(target_os = "linux", target_os = "windows"),
+            any(target_os = "linux", target_os = "windows", target_os = "macos"),
             feature = "vector-font"
         ),
         feature = "font-provider"

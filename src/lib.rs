@@ -1,11 +1,14 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![cfg_attr(feature = "soft", feature(portable_simd))]
 #![cfg_attr(
-    all(any(target_os = "linux", target_os = "windows"), feature = "window"),
+    all(any(target_os = "linux", target_os = "windows", target_os = "macos"), feature = "window"),
     doc = include_str!("../README.md")
 )]
 #![cfg_attr(
-    not(all(any(target_os = "linux", target_os = "windows"), feature = "window")),
+    not(all(
+        any(target_os = "linux", target_os = "windows", target_os = "macos"),
+        feature = "window"
+    )),
     doc = "Retained 2D and 3D drawing batches, with optional native windows \
            and a Vulkan renderer."
 )]
@@ -13,35 +16,47 @@
 
 extern crate alloc;
 
-#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows", target_os = "macos"),
+    feature = "window"
+))]
 mod platform;
 #[cfg(all(
-    any(target_os = "linux", target_os = "windows"),
+    any(target_os = "linux", target_os = "windows", target_os = "macos"),
     feature = "window",
     feature = "soft-present"
 ))]
 pub use platform::CpuFrame;
-#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "wake"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows", target_os = "macos"),
+    feature = "wake"
+))]
 pub use platform::RedrawHandle;
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "embed"))]
 pub use platform::{BorrowedVulkan, ExternalRenderer, ExternalWindow};
-#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows", target_os = "macos"),
+    feature = "window"
+))]
 pub use platform::{
     Control, Decorations, Event, Frame, NativeHandle, Pacing, Renderer, Window, WindowCapabilities,
     WindowOptions, WindowState, run, run_with_options, with_window, with_window_options,
 };
-#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "input"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows", target_os = "macos"),
+    feature = "input"
+))]
 pub use platform::{
     CursorShape, INPUT_QUEUE_CAPACITY, InputEvent, Key, PointerAxis, PointerButton, ResizeEdge,
 };
 #[cfg(all(
-    any(target_os = "linux", target_os = "windows"),
+    any(target_os = "linux", target_os = "windows", target_os = "macos"),
     feature = "window",
     any(feature = "soft-present", feature = "vulkan-damage")
 ))]
 pub use platform::{Damage, DamageRect};
 #[cfg(all(
-    any(target_os = "linux", target_os = "windows"),
+    any(target_os = "linux", target_os = "windows", target_os = "macos"),
     feature = "window",
     feature = "soft-present"
 ))]
@@ -149,12 +164,12 @@ pub use paint::{Paint, PaintFilter, Solid, TexturePaint};
 #[cfg(feature = "textures")]
 pub use texture::{Texture, TexturedBatch, TexturedVertex};
 #[cfg(all(
-    any(target_os = "linux", target_os = "windows"),
+    any(target_os = "linux", target_os = "windows", target_os = "macos"),
     feature = "vector-font"
 ))]
 mod vector_font;
 #[cfg(all(
-    any(target_os = "linux", target_os = "windows"),
+    any(target_os = "linux", target_os = "windows", target_os = "macos"),
     feature = "vector-font"
 ))]
 pub use vector_font::{
@@ -1080,6 +1095,7 @@ impl<'a> Layer<'a> {
 
 #[cfg(any(
     feature = "vulkan-host",
+    all(target_os = "macos", feature = "metal"),
     all(any(target_os = "linux", target_os = "windows"), feature = "window")
 ))]
 impl<'a> Layer<'a> {

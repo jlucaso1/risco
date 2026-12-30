@@ -240,7 +240,7 @@ enum Ownership {
     Host,
     #[cfg(all(target_os = "linux", feature = "window"))]
     Shared,
-    #[cfg(feature = "embed")]
+    #[cfg(all(feature = "embed", not(target_os = "macos")))]
     Borrowed,
 }
 
@@ -262,11 +262,14 @@ pub(super) struct Context {
     /// chains there.
     #[cfg(feature = "vulkan-damage")]
     pub incremental_present: bool,
-    #[cfg(all(test, feature = "window"))]
+    #[cfg(all(test, feature = "window", not(target_os = "macos")))]
     pub timestamp_valid_bits: u32,
-    #[cfg(all(test, feature = "window"))]
+    #[cfg(all(test, feature = "window", not(target_os = "macos")))]
     pub memory_budget_enabled: bool,
-    #[cfg(any(all(test, feature = "window"), feature = "blend-gpu"))]
+    #[cfg(any(
+        all(test, feature = "window", not(target_os = "macos")),
+        feature = "blend-gpu"
+    ))]
     pub properties2_enabled: bool,
     // The device was created with VK_EXT_blend_operation_advanced
     // and its coherent-operations feature enabled, so advanced
@@ -275,7 +278,10 @@ pub(super) struct Context {
     #[cfg(feature = "blend-gpu")]
     pub advanced_blend: bool,
     #[cfg_attr(
-        all(feature = "vulkan-host", not(feature = "window")),
+        all(
+            feature = "vulkan-host",
+            any(not(feature = "window"), target_os = "macos")
+        ),
         allow(dead_code)
     )]
     ownership: Ownership,
@@ -395,9 +401,9 @@ impl Context {
         let present = !self.surface.0.is_null();
         let swapchain = c"VK_KHR_swapchain";
         unsafe {
-            #[cfg(all(test, feature = "window"))]
+            #[cfg(all(test, feature = "window", not(target_os = "macos")))]
             let mut budget_enabled = false;
-            #[cfg(not(all(test, feature = "window")))]
+            #[cfg(not(all(test, feature = "window", not(target_os = "macos"))))]
             let budget_enabled = false;
             #[cfg(feature = "blend-gpu")]
             let mut blend_enabled = false;
@@ -427,7 +433,7 @@ impl Context {
                         vulkan_cstr(&ext.extension_name) == c"VK_KHR_incremental_present"
                     });
                 }
-                #[cfg(all(test, feature = "window"))]
+                #[cfg(all(test, feature = "window", not(target_os = "macos")))]
                 if self.properties2_enabled
                     && extensions
                         .iter()
@@ -542,7 +548,7 @@ impl Context {
                 {
                     self.advanced_blend = blend_enabled;
                 }
-                #[cfg(all(test, feature = "window"))]
+                #[cfg(all(test, feature = "window", not(target_os = "macos")))]
                 {
                     self.timestamp_valid_bits = q.timestamp_valid_bits;
                     self.memory_budget_enabled = budget_enabled;
@@ -573,7 +579,7 @@ impl Context {
     }
 }
 
-#[cfg(feature = "embed")]
+#[cfg(all(feature = "embed", not(target_os = "macos")))]
 impl Context {
     /// A context over instance, device and surface handles the host
     /// owns. Validation reads extension and present support and
@@ -646,7 +652,7 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
-        #[cfg(feature = "embed")]
+        #[cfg(all(feature = "embed", not(target_os = "macos")))]
         if self.ownership == Ownership::Borrowed {
             return;
         }
@@ -663,7 +669,7 @@ impl Drop for Context {
             match self.ownership {
                 #[cfg(feature="vulkan-host")]
                 Ownership::Host=>{},
-                #[cfg(feature = "embed")]
+                #[cfg(all(feature = "embed", not(target_os = "macos")))]
                 Ownership::Borrowed => {}
                 #[cfg(all(target_os = "linux",feature="window"))]
                 Ownership::Shared => {

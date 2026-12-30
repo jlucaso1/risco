@@ -1,0 +1,268 @@
+use super::*;
+use crate::{Image, Texture};
+
+#[repr(C)]
+struct Region {
+    origin: [usize; 3],
+    size: [usize; 3],
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Source {
+    Image(u64),
+    #[cfg(feature = "vector-font")]
+    Font,
+    #[cfg(feature = "vector-font")]
+    Dynamic(u64),
+    #[cfg(feature = "font-atlas")]
+    Atlas,
+    #[cfg(feature = "external-image")]
+    External,
+}
+struct Pixels<'a> {
+    source: Source,
+    revision: u64,
+    width: u32,
+    height: u32,
+    bytes: &'a [u8],
+    stride: usize,
+    format: usize,
+}
+impl<'a> Pixels<'a> {
+    fn image(image: &'a Image) -> Self {
+        Self {
+            source: Source::Image(image.id),
+            revision: image.revision,
+            width: image.width(),
+            height: image.height(),
+            bytes: image.pixels(),
+            stride: image.width() as usize * 4,
+            format: 70,
+        }
+    }
+    #[cfg(feature = "external-image")]
+    fn external(image: crate::ExternalImage<'a>) -> Self {
+        Self {
+            source: Source::External,
+            revision: 0,
+            width: image.width(),
+            height: image.height(),
+            bytes: image.pixels(),
+            stride: image.stride_bytes(),
+            format: if image.format().swap_rb() { BGRA8 } else { 70 },
+        }
+    }
+    #[cfg(any(feature = "font-atlas", feature = "vector-font"))]
+    fn coverage(source: Source, width: u32, height: u32, bytes: &'a [u8], revision: u64) -> Self {
+        Self {
+            source,
+            revision,
+            width,
+            height,
+            bytes,
+            stride: width as usize,
+            format: 10,
+        }
+    }
+    #[cfg(feature = "vector-font")]
+    fn dynamic(font: &'a crate::DynamicFont) -> Self {
+        Self::coverage(
+            Source::Dynamic(font.font_id()),
+            font.atlas_width(),
+            font.atlas_height(),
+            font.atlas_pixels(),
+            font.atlas_revision(),
+        )
+    }
+    #[cfg(feature = "font-atlas")]
+    fn atlas(atlas: crate::FontAtlas<'a>) -> DrawResult<Self> {
+        atlas.validate()?;
+        Ok(Self::coverage(
+            Source::Atlas,
+            atlas.width,
+            atlas.height,
+            atlas.pixels,
+            atlas.revision,
+        ))
+    }
+    fn upload(&self, device: Id) -> DrawResult<Resource> {
+        let _pool = Pool::new();
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let row = w
+            .checked_mul(if self.format == 10 { 1 } else { 4 })
+            .ok_or(Error::CapacityOverflow)?;
+        if w == 0
+            || h == 0
+            || row > self.stride
+            || (h - 1)
+                .checked_mul(self.stride)
+                .and_then(|n| n.checked_add(row))
+                .is_none_or(|n| n > self.bytes.len())
+        {
+            return Err(Error::InvalidImage);
+        }
+        // The descriptor chooses a CPU-accessible default (shared on
+        // Apple silicon, managed on discrete Macs). Never replace bytes
+        // in a texture that an earlier command buffer can still sample.
+        let desc = send!(get(c"MTLTextureDescriptor"),c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:",usize=>self.format,usize=>w,usize=>h,i8=>0;Id);
+        send!(desc,c"setUsage:",usize=>1);
+        let tex = Owned::new(send!(device,c"newTextureWithDescriptor:",Id=>desc;Id))?;
+        send!(tex.0,c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:",Region=>Region{origin:[0;3],size:[w,h,1]},usize=>0,*const u8=>self.bytes.as_ptr(),usize=>self.stride);
+        Ok(Resource {
+            source: self.source,
+            revision: self.revision,
+            tex,
+            coverage: u32::from(self.format == 10),
+            size: [self.width, self.height],
+        })
+    }
+}
+struct Resource {
+    source: Source,
+    revision: u64,
+    tex: Owned,
+    coverage: u32,
+    size: [u32; 2],
+}
+struct Entry {
+    generation: u32,
+    resource: Option<Resource>,
+}
+pub(super) struct Store {
+    session: u64,
+    entries: Vec<Entry>,
+}
+impl Store {
+    pub(super) fn new() -> DrawResult<Self> {
+        Ok(Self {
+            session: crate::texture::next_id()?,
+            entries: Vec::new(),
+        })
+    }
+    fn index(&self, texture: Texture) -> DrawResult<usize> {
+        let i = texture.slot as usize;
+        if texture.session != self.session
+            || !self.entries.get(i).is_some_and(|slot| {
+                slot.resource.is_some() && slot.generation == texture.generation
+            })
+        {
+            return Err(Error::InvalidTexture);
+        }
+        Ok(i)
+    }
+    pub(super) fn get(&self, texture: Texture) -> DrawResult<(Id, u32)> {
+        let item = self.entries[self.index(texture)?]
+            .resource
+            .as_ref()
+            .unwrap();
+        Ok((item.tex.0, item.coverage))
+    }
+}
+impl<const N: usize> Gpu<'_, N> {
+    fn install(&mut self, pixels: Pixels<'_>) -> DrawResult<Texture> {
+        let slots = &mut self.textures.entries;
+        let index = slots
+            .iter()
+            .position(|slot| slot.resource.is_none() && slot.generation < u32::MAX)
+            .unwrap_or(slots.len());
+        let slot = u32::try_from(index).map_err(|_| Error::CapacityOverflow)?;
+        let resource = Some(pixels.upload(self.device.0)?);
+        if index == slots.len() {
+            slots.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+            slots.push(Entry {
+                generation: 1,
+                resource,
+            });
+        } else {
+            slots[index].generation += 1;
+            slots[index].resource = resource;
+        }
+        Ok(Texture::new(
+            self.textures.session,
+            slot,
+            slots[index].generation,
+        ))
+    }
+    fn replace(&mut self, texture: Texture, pixels: Pixels<'_>) -> DrawResult {
+        let index = self.textures.index(texture)?;
+        let slot = self.textures.entries[index].resource.as_mut().unwrap();
+        if slot.source != pixels.source || slot.size != [pixels.width, pixels.height] {
+            return Err(match pixels.source {
+                #[cfg(feature = "vector-font")]
+                Source::Dynamic(_) => Error::InvalidFont,
+                #[cfg(feature = "font-atlas")]
+                Source::Atlas => Error::InvalidFont,
+                _ => Error::InvalidImage,
+            });
+        }
+        if matches!(slot.source, Source::Image(_)) && pixels.revision == slot.revision {
+            return Ok(());
+        }
+        *slot = pixels.upload(self.device.0)?;
+        Ok(())
+    }
+    pub fn destroy_texture(&mut self, texture: Texture) -> DrawResult {
+        let i = self.textures.index(texture)?;
+        self.textures.entries[i].resource = None;
+        Ok(())
+    }
+    pub fn create_texture(&mut self, image: &Image) -> DrawResult<Texture> {
+        self.install(Pixels::image(image))
+    }
+    pub fn update_texture(&mut self, texture: Texture, image: &Image) -> DrawResult {
+        self.replace(texture, Pixels::image(image))
+    }
+    #[cfg(feature = "external-image")]
+    pub fn create_external_texture<R: FnOnce()>(
+        &mut self,
+        lease: &crate::ImageLease<'_, R>,
+    ) -> DrawResult<Texture> {
+        self.install(Pixels::external(lease.image()))
+    }
+    #[cfg(feature = "external-image")]
+    pub fn update_external_texture<R: FnOnce()>(
+        &mut self,
+        t: Texture,
+        lease: &crate::ImageLease<'_, R>,
+    ) -> DrawResult {
+        self.replace(t, Pixels::external(lease.image()))
+    }
+    #[cfg(feature = "vector-font")]
+    pub fn create_font_texture(&mut self, font: &crate::FontCoverage) -> DrawResult<Texture> {
+        self.install(Pixels::coverage(
+            Source::Font,
+            font.width(),
+            font.height(),
+            font.pixels(),
+            0,
+        ))
+    }
+    #[cfg(feature = "vector-font")]
+    pub fn create_dynamic_font_texture(
+        &mut self,
+        font: &crate::DynamicFont,
+    ) -> DrawResult<Texture> {
+        self.install(Pixels::dynamic(font))
+    }
+    #[cfg(feature = "vector-font")]
+    pub fn update_dynamic_font_texture(
+        &mut self,
+        t: Texture,
+        font: &crate::DynamicFont,
+    ) -> DrawResult {
+        self.replace(t, Pixels::dynamic(font))
+    }
+    #[cfg(feature = "font-atlas")]
+    pub fn create_provider_texture(&mut self, atlas: crate::FontAtlas<'_>) -> DrawResult<Texture> {
+        self.install(Pixels::atlas(atlas)?)
+    }
+    #[cfg(feature = "font-atlas")]
+    pub fn update_provider_texture(
+        &mut self,
+        t: Texture,
+        atlas: crate::FontAtlas<'_>,
+    ) -> DrawResult {
+        self.replace(t, Pixels::atlas(atlas)?)
+    }
+}
