@@ -1,0 +1,84 @@
+use super::*;
+
+pub fn verify() -> DrawResult {
+    for (key, decorations) in [
+        ("w", Decorations::ClientSide),
+        ("q", Decorations::ServerSide),
+    ] {
+        let mut options = WindowOptions::new(c"AppKit checks", [160, 100]);
+        options.decorations = decorations;
+        Connection::with_window_options(&options, |window| {
+            window.poll()?;
+            check_scaling(window)?;
+            window.set_ime_cursor(Some([12, 12, 1, 16]))?;
+            invoke(window.app, "a");
+            let mut events = [InputEvent::Reset; 32];
+            assert!(
+                window
+                    .drain_input(&mut events)
+                    .iter()
+                    .any(|event| matches!(event, InputEvent::Edit(crate::EditCommand::SelectAll)))
+            );
+            send!(window.app,c"hide:",Id=>NIL);
+            window.refresh()?;
+            assert!(window.status.get().is_suspended() && !window.state.close.get());
+            send!(window.app,c"unhide:",Id=>NIL);
+            send!(window.window.0,c"makeKeyAndOrderFront:",Id=>NIL);
+            window.refresh()?;
+            assert!(!window.status.get().is_suspended() && !window.state.close.get());
+            window.set_decorations(Decorations::ClientSide)?;
+            invoke(window.app, key);
+            assert!(matches!(window.poll()?, Event::Close));
+            Ok(())
+        })?;
+    }
+    println!("AppKit scaling, visibility and menu checks passed");
+    Ok(())
+}
+
+fn invoke(app: Id, key: &str) {
+    let main = send!(app,c"mainMenu";Id);
+    for i in 0..send!(main,c"numberOfItems";isize) {
+        let item = send!(main,c"itemAtIndex:",isize=>i;Id);
+        let menu = send!(item,c"submenu";Id);
+        for j in 0..send!(menu,c"numberOfItems";isize) {
+            let entry = send!(menu,c"itemAtIndex:",isize=>j;Id);
+            if with_text(send!(entry,c"keyEquivalent";Id), |s| s == key) == Some(true) {
+                let action = send!(entry,c"action";Sel);
+                assert!(
+                    send!(app,c"sendAction:to:from:",Sel=>action,Id=>NIL,Id=>entry;ObjBool) != NO
+                );
+                return;
+            }
+        }
+    }
+    panic!("missing Command+{key}");
+}
+
+fn check_scaling(window: &Connection) -> DrawResult {
+    let [w, h] = window.logical_size().map(|n| n as u32 * 2);
+    let mut bitmap = Bitmap::new([w, h])?;
+    // A centered crop loses both white margins on a 1x or 2x screen.
+    for row in bitmap.bytes()?.chunks_exact_mut(w as usize * 4) {
+        for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let white = x < w as usize / 4 || x >= w as usize * 3 / 4;
+            *pixel = if white { [255; 4] } else { [0, 0, 0, 255] };
+        }
+    }
+    window.display(&bitmap);
+    let view = window.view.0;
+    let bounds = rect(view, c"bounds");
+    let rep = send!(view,c"bitmapImageRepForCachingDisplayInRect:",Rect=>bounds;Id);
+    assert!(rep != NIL);
+    send!(view,c"cacheDisplayInRect:toBitmapImageRep:",Rect=>bounds,Id=>rep);
+    let width = send!(rep,c"pixelsWide";isize);
+    let y = send!(rep,c"pixelsHigh";isize) / 2;
+    let space = send!(get(c"NSColorSpace"),c"sRGBColorSpace";Id);
+    for (x, white) in [(width / 8, true), (width / 2, false), (width * 7 / 8, true)] {
+        let color = send!(rep,c"colorAtX:y:",isize=>x,isize=>y;Id);
+        let rgb = send!(color,c"colorUsingColorSpace:",Id=>space;Id);
+        assert!(rgb != NIL);
+        assert_eq!(send!(rgb,c"redComponent";f64) > 0.5, white, "pixel {x}");
+    }
+    Ok(())
+}

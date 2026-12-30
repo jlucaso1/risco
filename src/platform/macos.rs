@@ -1,5 +1,8 @@
 //! AppKit runs on the calling main thread. The application owns its
 //! process-wide event queue. A window session owns only its own objects.
+#[cfg(all(risco_smoke, feature = "ime", not(feature = "metal")))]
+#[path = "../../tools/appkit-check.rs"]
+pub(super) mod check_window;
 mod menu;
 mod objc;
 #[cfg(feature = "input")]

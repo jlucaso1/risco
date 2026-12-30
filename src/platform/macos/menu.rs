@@ -17,10 +17,10 @@ pub(super) fn install(app: Id) -> DrawResult {
     }
     let main = Owned::new(send!(alloc(c"NSMenu"),c"initWithTitle:",Id=>string(c"");Id))?;
     let application = submenu(main.0, c"Application")?;
-    // Return control to the window owner instead of terminating the process
-    // from inside AppKit and skipping Rust destructors.
-    command(application.0, c"Quit", c"performClose:", c"q");
-    #[cfg(feature = "clipboard")]
+    // performClose: requires a native close button. Ordering the window
+    // out lets the event pump report Close and the owner release it.
+    command(application.0, c"Quit", c"orderOut:", c"q");
+    #[cfg(feature = "ime")]
     {
         let edit = submenu(main.0, c"Edit")?;
         for (title, action, key) in [
@@ -33,7 +33,7 @@ pub(super) fn install(app: Id) -> DrawResult {
         }
     }
     let window = submenu(main.0, c"Window")?;
-    command(window.0, c"Close", c"performClose:", c"w");
+    command(window.0, c"Close", c"orderOut:", c"w");
     command(window.0, c"Minimize", c"performMiniaturize:", c"m");
     command(window.0, c"Zoom", c"performZoom:", c"");
     let fullscreen = command(window.0, c"Enter Full Screen", c"toggleFullScreen:", c"f");

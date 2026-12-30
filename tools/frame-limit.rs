@@ -22,6 +22,10 @@ pub(super) fn run(
     if std::env::var_os("RISCO_COMPARE_PIXELS").is_some() {
         super::check_pixels::verify()?;
     }
+    #[cfg(all(target_os = "macos", feature = "ime", not(feature = "metal")))]
+    if std::env::var_os("RISCO_VERIFY_WINDOW").is_some() {
+        super::macos::check_window::verify()?;
+    }
     let mut options = WindowOptions::new(title, size);
     if std::env::var_os("RISCO_UNLOCKED").is_some() {
         options.pacing = Pacing::Unlocked;

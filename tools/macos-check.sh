@@ -41,5 +41,7 @@ for mode in soft metal; do
     if [[ $mode == soft ]]; then
         tools/macos-bundle.sh "$target/release/examples/panel" "$tmp/Panel.app" org.risco.panel 1.0.0
         run "$tmp/Panel.app/Contents/MacOS/launch"
+        RUSTFLAGS="${RUSTFLAGS:-} --cfg risco_smoke" cargo build --locked --release --features soft,ime --example panel
+        RISCO_VERIFY_WINDOW=1 run "$target/release/examples/panel"
     fi
 done
