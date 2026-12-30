@@ -1,0 +1,135 @@
+/// One damaged rectangle of a presented frame, in buffer
+/// pixels with the first row at the top, like the frame itself.
+/// `DamageRect::new` only stores the values. The present calls
+/// clamp the rectangle to the frame, so a rectangle may extend
+/// past an edge, and a zero width or height damages nothing.
+/// Exists with the `soft-present` feature for the CPU presents
+/// and with the `vulkan-damage` feature for the Vulkan present.
+#[cfg(any(feature = "soft-present", feature = "vulkan-damage"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DamageRect {
+    /// Left column.
+    pub x: u32,
+    /// Top row.
+    pub y: u32,
+    /// Columns per row.
+    pub width: u32,
+    /// Rows.
+    pub height: u32,
+}
+
+#[cfg(any(feature = "soft-present", feature = "vulkan-damage"))]
+impl DamageRect {
+    /// Store a damage rectangle with its top-left corner at
+    /// (`x`, `y`) and the given size in buffer pixels.
+    pub const fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// This rectangle intersected with a `width` by `height`
+    /// frame, or `None` when nothing of it lies inside. The far
+    /// edges saturate instead of wrapping, so a rectangle that
+    /// starts inside the frame and extends past it clamps to
+    /// the edge it crosses.
+    pub(crate) fn clamped(self, width: u32, height: u32) -> Option<Self> {
+        let right = self.x.saturating_add(self.width).min(width);
+        let bottom = self.y.saturating_add(self.height).min(height);
+        if self.x >= right || self.y >= bottom {
+            return None;
+        }
+        Some(Self {
+            x: self.x,
+            y: self.y,
+            width: right - self.x,
+            height: bottom - self.y,
+        })
+    }
+}
+
+/// Which regions of a presented frame changed since the
+/// previous successfully presented frame at the same size.
+/// Pass one to the `*_with_damage` present calls. The default,
+/// [`Damage::Full`], is what the plain present calls already
+/// do, so naming damage is opt-in per frame and a caller that
+/// never names it presents exactly as before. Exists with the
+/// `soft-present` feature for the CPU presents and with the
+/// `vulkan-damage` feature for the Vulkan present.
+#[cfg(any(feature = "soft-present", feature = "vulkan-damage"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Damage<'a> {
+    /// The whole frame changed, or there is no previous frame
+    /// to differ from.
+    #[default]
+    Full,
+    /// Only these rectangles changed. Outside them the frame is
+    /// pixel-identical to the previous presented frame.
+    /// Rectangles may overlap, may extend past the frame edges
+    /// and are clamped before use. An empty slice names a frame
+    /// that changed nothing. A backend that cannot encode empty
+    /// damage widens it to the whole frame, which shows the same
+    /// pixels and only costs the compositor the full update.
+    Rects(&'a [DamageRect]),
+}
+
+/// Validate explicit views and instance transforms for layers that
+/// would draw. The renderer calls this before clearing, so a bad
+/// transform fails before any layer is submitted.
+#[cfg(feature = "mesh3d")]
+pub(super) fn validate_mesh_layers<const N: usize>(
+    scene: &crate::Composition<'_, N>,
+) -> crate::DrawResult {
+    for layer in &scene.layers {
+        if let Some((view, nonempty)) = (*layer).explicit_view()
+            && nonempty
+        {
+            view.validate().map_err(|_| crate::Error::InvalidCamera)?;
+        }
+        match layer {
+            crate::Layer::IndexedWorld(mesh, instances, view)
+                if !instances.is_empty() && !mesh.indices().is_empty() =>
+            {
+                if let Some(view) = view {
+                    view.validate().map_err(|_| crate::Error::InvalidCamera)?;
+                }
+                for instance in *instances {
+                    instance.validate()?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Reject a non-source-over batch before Vulkan submission when
+/// the device cannot blend it. Fixed-function blending cannot
+/// express these modes over a translucent backdrop, so without
+/// the `blend-gpu` feature and a device offering coherent
+/// advanced blending a blended batch is a caller error here
+/// instead of a silent source-over draw. Every submission route
+/// calls this: `Renderer::present` (and through it the
+/// external renderer) and the callback loop behind `run`,
+/// which submits through the GPU directly.
+#[cfg(feature = "blend")]
+pub(super) fn validate_blend_layers<const N: usize>(
+    frame: &crate::Composition<'_, N>,
+    supported: bool,
+) -> crate::DrawResult {
+    if supported {
+        return Ok(());
+    }
+    for layer in &frame.layers {
+        if let Some(batch) = (*layer).batch()
+            && !batch.blend_mode().is_source_over()
+            && !batch.vertices().is_empty()
+        {
+            return Err(crate::Error::UnsupportedBlend);
+        }
+    }
+    Ok(())
+}

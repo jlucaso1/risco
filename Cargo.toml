@@ -165,3 +165,6 @@ required-features = ["std"]
 [profile.release]
 panic = "abort"
 strip = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(cosmo)'] }

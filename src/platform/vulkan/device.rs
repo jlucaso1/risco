@@ -1,6 +1,6 @@
 use super::ffi as vk;
 use crate::Error;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(cosmo)))]
 use std::sync::Mutex;
 use std::{
     alloc::{Layout, alloc, dealloc},
@@ -15,7 +15,7 @@ use std::{
 // sessions share an instance and the last owner destroys it after its
 // own device and surface are gone. Creation and last-owner destruction
 // both run under this lock, so they cannot race each other.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(cosmo)))]
 struct SharedInstance {
     instance: vk::Instance,
     properties2: bool,
@@ -24,9 +24,9 @@ struct SharedInstance {
 // SAFETY: SharedInstance values are only created, read, and destroyed
 // while holding the SHARED_INSTANCE lock, so the instance handle never
 // crosses threads outside that synchronization.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(cosmo)))]
 unsafe impl Send for SharedInstance {}
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(cosmo)))]
 static SHARED_INSTANCE: Mutex<Option<SharedInstance>> = Mutex::new(None);
 
 pub(super) type Result<T> = std::result::Result<T, Error>;
@@ -231,11 +231,12 @@ pub(super) fn enumerate<T: Default + Copy>(
 /// Who owns the instance and device handles. A shared instance is
 /// released by the last owner under the shared lock. Borrowed handles
 /// belong to the host, so drop destroys nothing.
+#[cfg(not(cosmo))]
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Ownership {
     #[default]
     Owned,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(cosmo)))]
     Shared,
     #[cfg(feature = "embed")]
     Borrowed,
@@ -271,10 +272,21 @@ pub(super) struct Context {
     // set this: enablement cannot be queried from host handles.
     #[cfg(feature = "blend-gpu")]
     pub advanced_blend: bool,
+    #[cfg(not(cosmo))]
     ownership: Ownership,
 }
 
 impl Context {
+    #[cfg(cosmo)]
+    pub fn host(instance: vk::Instance, surface: vk::Surface) -> Self {
+        Self {
+            instance,
+            surface,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(not(cosmo))]
     pub fn new<const N: usize>(extensions: [&CStr; N]) -> Result<Self> {
         let ptrs = extensions.map(CStr::as_ptr);
         let app = vk::ApplicationInfo {
@@ -307,7 +319,7 @@ impl Context {
             ..Default::default()
         };
         let make_instance = || create(|out| unsafe { vk::create_instance(&info, null(), out) });
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(cosmo)))]
         {
             #[cfg(any(test, feature = "blend-gpu"))]
             let key_properties2 = properties2_enabled;
@@ -382,6 +394,8 @@ impl Context {
             let mut blend_enabled = false;
             #[cfg(feature = "vulkan-damage")]
             let mut incremental_enabled = false;
+            #[cfg(cosmo)]
+            let mut portability = false;
             if present {
                 let extensions = enumerate(|n, p| {
                     vk::enumerate_device_extension_properties(physical, null(), n, p)
@@ -391,6 +405,12 @@ impl Context {
                     .any(|ext| vulkan_cstr(&ext.extension_name) == swapchain)
                 {
                     return Ok(false);
+                }
+                #[cfg(cosmo)]
+                {
+                    portability = extensions.iter().any(|ext| {
+                        vulkan_cstr(&ext.extension_name) == c"VK_KHR_portability_subset"
+                    });
                 }
                 #[cfg(feature = "vulkan-damage")]
                 {
@@ -441,17 +461,18 @@ impl Context {
                 };
                 // The count alone decides how many entries the driver
                 // reads, so the disabled budget entry stays unread.
-                #[cfg(not(any(feature = "blend-gpu", feature = "vulkan-damage")))]
+                #[cfg(not(any(cosmo, feature = "blend-gpu", feature = "vulkan-damage")))]
                 let (names, extension_count) = (
                     [swapchain.as_ptr(), c"VK_EXT_memory_budget".as_ptr()],
                     present as u32 + budget_enabled as u32,
                 );
                 // With an optional extension, entries pack in
                 // enablement order, because any subset can be on.
-                #[cfg(any(feature = "blend-gpu", feature = "vulkan-damage"))]
+                #[cfg(any(cosmo, feature = "blend-gpu", feature = "vulkan-damage"))]
                 let (names, extension_count) = {
                     let mut names = [swapchain.as_ptr();
-                        2 + cfg!(feature = "blend-gpu") as usize
+                        2 + cfg!(cosmo) as usize
+                            + cfg!(feature = "blend-gpu") as usize
                             + cfg!(feature = "vulkan-damage") as usize];
                     let mut count = 0;
                     if present {
@@ -461,6 +482,11 @@ impl Context {
                     #[cfg(feature = "vulkan-damage")]
                     if incremental_enabled {
                         names[count] = c"VK_KHR_incremental_present".as_ptr();
+                        count += 1;
+                    }
+                    #[cfg(cosmo)]
+                    if portability {
+                        names[count] = c"VK_KHR_portability_subset".as_ptr();
                         count += 1;
                     }
                     if budget_enabled {
@@ -530,7 +556,7 @@ impl Context {
     }
 }
 
-#[cfg(feature = "embed")]
+#[cfg(all(feature = "embed", not(cosmo)))]
 impl Context {
     /// A context over instance, device and surface handles the host
     /// owns. Validation reads extension and present support and
@@ -603,7 +629,7 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
-        #[cfg(feature = "embed")]
+        #[cfg(all(feature = "embed", not(cosmo)))]
         if self.ownership == Ownership::Borrowed {
             return;
         }
@@ -611,13 +637,15 @@ impl Drop for Context {
             if !self.device.0.is_null() {
                 vk::destroy_device(self.device, null());
             }
+            #[cfg(not(cosmo))]
             if !self.surface.0.is_null() {
                 vk::destroy_surface(self.instance, self.surface, null());
             }
+            #[cfg(not(cosmo))]
             match self.ownership {
                 #[cfg(feature = "embed")]
                 Ownership::Borrowed => {}
-                #[cfg(target_os = "linux")]
+                #[cfg(all(target_os = "linux", not(cosmo)))]
                 Ownership::Shared => {
                     if !self.instance.0.is_null() {
                         // Destroy under the lock so a concurrent creation

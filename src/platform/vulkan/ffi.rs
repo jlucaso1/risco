@@ -182,14 +182,87 @@ macro_rules! info {
     };
 }
 
+#[cfg(cosmo)]
+#[derive(Clone, Copy)]
+pub enum CallingConvention {
+    C,
+    #[cfg(target_arch = "x86_64")]
+    Win64,
+}
+
+#[cfg(cosmo)]
+std::thread_local! {
+    static ACTIVE: std::cell::RefCell<Option<std::rc::Rc<Dispatch>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(cosmo)]
+pub fn scoped<T>(api: &std::rc::Rc<Dispatch>, action: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::rc::Rc<Dispatch>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ACTIVE.set(self.0.take());
+        }
+    }
+    let _restore = Restore(ACTIVE.replace(Some(api.clone())));
+    action()
+}
+
+#[cfg(cosmo)]
 macro_rules! vk_fns {
     ($($( #[$attr:meta])* $name:ident = $link:literal
         ($($param:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?,)*) => {
+        pub struct Dispatch {
+            abi: CallingConvention,
+            $($(#[$attr])* $name: std::ptr::NonNull<c_void>,)*
+        }
+
+        impl Dispatch {
+            pub fn load(abi: CallingConvention, mut resolve: impl FnMut(&std::ffi::CStr) -> *mut c_void) -> Option<Self> {
+                Some(Self {
+                    abi,
+                    $($(#[$attr])* $name: std::ptr::NonNull::new(resolve(
+                        std::ffi::CStr::from_bytes_with_nul(concat!($link, "\0").as_bytes()).ok()?
+                    ))?,)*
+                })
+            }
+        }
+
         $(
             $(#[$attr])*
-            #[link_name = $link]
-            pub fn $name($($param: $ty),*) $(-> $ret)?;
+            pub unsafe extern "C" fn $name($($param: $ty),*) $(-> $ret)? {
+                let (abi, address) = ACTIVE.with_borrow(|active| {
+                    let api = active.as_ref().expect("Vulkan call outside renderer scope");
+                    (api.abi, api.$name.as_ptr())
+                });
+                // SAFETY: The host supplies instance-specific addresses with this
+                // ABI. The signatures come from the same list as native imports.
+                unsafe {
+                    match abi {
+                        CallingConvention::C =>
+                            std::mem::transmute::<*mut c_void, unsafe extern "C" fn($($ty),*) $(-> $ret)?>(address)($($param),*),
+                        #[cfg(target_arch = "x86_64")]
+                        CallingConvention::Win64 =>
+                            std::mem::transmute::<*mut c_void, unsafe extern "win64" fn($($ty),*) $(-> $ret)?>(address)($($param),*),
+                    }
+                }
+            }
         )*
+    };
+}
+
+#[cfg(not(cosmo))]
+macro_rules! vk_fns {
+    ($($( #[$attr:meta])* $name:ident = $link:literal
+        ($($param:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?,)*) => {
+        #[cfg_attr(target_os = "linux", link(name = "vulkan"))]
+        #[cfg_attr(target_os = "windows", link(name = "vulkan-1", kind = "raw-dylib"))]
+        unsafe extern "C" {
+            $(
+                $(#[$attr])*
+                #[link_name = $link]
+                pub fn $name($($param: $ty),*) $(-> $ret)?;
+            )*
+        }
     };
 }
 
@@ -231,6 +304,7 @@ handles!(
 handles!(DescriptorPool, DescriptorSet, Sampler);
 #[cfg(test)]
 handles!(QueryPool);
+#[cfg(not(cosmo))]
 info! { InstanceCreateInfo, size = 64, align = 8, s_type = 1;
     flags: u32,
     p_application_info: *const ApplicationInfo,
@@ -240,6 +314,7 @@ info! { InstanceCreateInfo, size = 64, align = 8, s_type = 1;
     pp_enabled_extension_names: *const *const c_char,
 }
 
+#[cfg(not(cosmo))]
 info! { ApplicationInfo, size = 48, align = 8, s_type = 0;
     p_application_name: *const c_char,
     application_version: u32,
@@ -357,7 +432,7 @@ info! { DeviceQueueCreateInfo, size = 40, align = 8, s_type = 2;
     p_queue_priorities: *const f32,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(cosmo)))]
 info! { WaylandSurfaceCreateInfo, size = 40, align = 8, s_type = 1000006000;
     flags: u32,
     display: *mut c_void,
@@ -980,15 +1055,14 @@ info! { PhysicalDeviceBlendOperationAdvancedPropertiesEXT, size = 40, align = 8,
     advanced_blend_all_operations: u32,
 }
 
-#[cfg_attr(target_os = "linux", link(name = "vulkan"))]
-#[cfg_attr(target_os = "windows", link(name = "vulkan-1", kind = "raw-dylib"))]
-unsafe extern "C" {
-    vk_fns! {
+vk_fns! {
+    #[cfg(not(cosmo))]
         create_instance = "vkCreateInstance"(
             p_create_info: *const InstanceCreateInfo,
             p_allocator: *const c_void,
             p_instance: *mut Instance,
         ) -> i32,
+    #[cfg(not(cosmo))]
         destroy_instance = "vkDestroyInstance"(instance: Instance, p_allocator: *const c_void),
         enumerate_physical_devices = "vkEnumeratePhysicalDevices"(
             instance: Instance,
@@ -1022,7 +1096,7 @@ unsafe extern "C" {
             p_queue: *mut Queue,
         ),
         device_wait_idle = "vkDeviceWaitIdle"(device: Device) -> i32,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(cosmo)))]
         create_wayland_surface = "vkCreateWaylandSurfaceKHR"(
             instance: Instance,
             p_create_info: *const WaylandSurfaceCreateInfo,
@@ -1036,6 +1110,7 @@ unsafe extern "C" {
             p_allocator: *const c_void,
             p_surface: *mut Surface,
         ) -> i32,
+    #[cfg(not(cosmo))]
         destroy_surface = "vkDestroySurfaceKHR"(instance: Instance, surface: Surface, p_allocator: *const c_void),
         get_physical_device_surface_support = "vkGetPhysicalDeviceSurfaceSupportKHR"(
             physical_device: PhysicalDevice,
@@ -1451,7 +1526,6 @@ unsafe extern "C" {
             instance: Instance,
             p_name: *const c_char,
         ) -> Option<unsafe extern "C" fn()>,
-        }
 }
 
 #[cfg(test)]

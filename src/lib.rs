@@ -14,22 +14,30 @@
 extern crate alloc;
 
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+#[cfg_attr(cosmo, path = "platform/portable.rs")]
 mod platform;
+#[cfg(not(cosmo))]
 #[cfg(all(
     any(target_os = "linux", target_os = "windows"),
     feature = "window",
     feature = "soft-present"
 ))]
 pub use platform::CpuFrame;
+#[cfg(not(cosmo))]
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "wake"))]
 pub use platform::RedrawHandle;
+#[cfg(not(cosmo))]
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "embed"))]
 pub use platform::{BorrowedVulkan, ExternalRenderer, ExternalWindow};
+#[cfg(all(cosmo, feature = "window"))]
+pub use platform::{CallingConvention, VulkanRenderer, VulkanTarget};
+#[cfg(not(cosmo))]
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
 pub use platform::{
     Control, Decorations, Event, Frame, NativeHandle, Pacing, Renderer, Window, WindowCapabilities,
     WindowOptions, WindowState, run, run_with_options, with_window, with_window_options,
 };
+#[cfg(not(cosmo))]
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "input"))]
 pub use platform::{
     CursorShape, INPUT_QUEUE_CAPACITY, InputEvent, Key, PointerAxis, PointerButton, ResizeEdge,
@@ -40,6 +48,7 @@ pub use platform::{
     any(feature = "soft-present", feature = "vulkan-damage")
 ))]
 pub use platform::{Damage, DamageRect};
+#[cfg(not(cosmo))]
 #[cfg(all(
     any(target_os = "linux", target_os = "windows"),
     feature = "window",

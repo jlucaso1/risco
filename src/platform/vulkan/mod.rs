@@ -19,7 +19,7 @@ macro_rules! drop_on_device {
 mod device;
 #[cfg(test)]
 mod evidence;
-mod ffi;
+pub(super) mod ffi;
 mod frame;
 mod memory;
 mod pipeline;
@@ -59,6 +59,7 @@ pub(super) struct Gpu<'a, const N: usize = 3> {
     fail_next: Option<Error>,
 }
 
+#[cfg(not(cosmo))]
 fn create_surface(ctx: &Context, window: &Connection) -> Result<vk::Surface> {
     #[cfg(target_os = "linux")]
     {
@@ -81,6 +82,18 @@ fn create_surface(ctx: &Context, window: &Connection) -> Result<vk::Surface> {
 }
 
 impl<'a, const N: usize> Gpu<'a, N> {
+    #[cfg(cosmo)]
+    pub fn open(window: &'a Connection) -> Result<Self> {
+        let mut ctx = Context::host(vk::Instance(window.instance), vk::Surface(window.surface));
+        for physical in ctx.devices()? {
+            if ctx.connect(physical)? {
+                return Self::finish(window, ctx, true);
+            }
+        }
+        Err(Error::NoDevice)
+    }
+
+    #[cfg(not(cosmo))]
     pub fn open(window: &'a Connection) -> Result<Self> {
         #[cfg(target_os = "windows")]
         let surface_ext = c"VK_KHR_win32_surface";
@@ -99,7 +112,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
     /// Renderer over host-owned Vulkan handles on a host window. The
     /// swapchain, pipelines and buffers stay owned here and drop
     /// before the borrowed context releases nothing.
-    #[cfg(feature = "embed")]
+    #[cfg(all(feature = "embed", not(cosmo)))]
     pub fn open_borrowed(
         window: &'a Connection,
         vulkan: &super::BorrowedVulkan<'_>,
