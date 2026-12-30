@@ -27,13 +27,13 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: jlucaso1/cosmo-gui-example
-          ref: 859c63a973716afdc4cc9f01a1c853bb5c92665d
+          ref: 88d007b33ecef4b6755760829bc31fff251fbcf3
           path: consumer
           persist-credentials: false
       - name: Build the external application
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rust-src
-          cargo install --git https://github.com/jlucaso1/cosmo-rs --rev 074025d914769e4ed4ae9debcda068695d98f186 --locked cargo-cosmo
+          cargo install --git https://github.com/jlucaso1/cosmo-rs --rev 1fc38a05f4a22d26035fdacaf64d2148cfd429c9 --locked cargo-cosmo
           (cd consumer && cargo cosmo init)
           .github/compat/build.sh consumer
       - uses: actions/upload-artifact@v4
@@ -82,12 +82,19 @@ jobs:
       - name: Check CPU and native Metal on Apple silicon
         run: |
           test "$(uname -m)" = arm64
-          chmod +x *.com
+          chmod +x cpu.com portable.com
           python3 - <<'PY'
           import subprocess
+          failures = []
           for mode, marker in [('cpu', 'closed after 30 frames'), ('portable', 'Metal APE presented 30 frames')]:
-              result = subprocess.run(['sh', './'+mode+'.com'], stdout=subprocess.PIPE, text=True, timeout=60)
+              try:
+                  result = subprocess.run(['sh', f'./{mode}.com'], stdout=subprocess.PIPE, text=True, timeout=60)
+              except subprocess.TimeoutExpired:
+                  failures.append(f'{mode} timed out')
+                  continue
               print(result.stdout)
               if result.returncode or marker not in result.stdout:
-                  raise SystemExit(f'{mode} failed with status {result.returncode}')
+                  failures.append(f'{mode} exited with {result.returncode}, expected {marker!r}')
+          if failures:
+              raise SystemExit('\n'.join(failures))
           PY
