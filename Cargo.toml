@@ -5,13 +5,13 @@ edition = "2024"
 # No rust-version field. The pinned nightly in rust-toolchain.toml
 # (nightly-2026-11-13) replaces the numeric MSRV, and the README
 # Test section documents the pin.
-description = "Retained 2D and 3D drawing with native windows, Vulkan and CPU rasterization"
+description = "Portable 2D and 3D drawing with native windows, CPU, Vulkan and Metal"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/jlucaso1/risco"
-keywords = ["graphics", "wayland", "windows", "vulkan"]
+keywords = ["graphics", "rasterization", "vulkan", "metal"]
 categories = ["graphics", "rendering"]
-include = ["/src/**", "/examples/**", "/bench/**", "/tools/**", "/README.md", "/LICENSE", "/rust-toolchain.toml"]
+include = ["/src/**", "/examples/**", "/bench/**", "/tools/**", "/README.md", "/docs/**", "/LICENSE", "/rust-toolchain.toml"]
 
 [features]
 # Presets: start here. `app` is a windowed game or app, `cpu` is the
@@ -23,8 +23,12 @@ drawing = ["vector", "paint", "mesh3d", "image", "text"]
 # Core capabilities, for callers who want less than a preset.
 std = []
 window = ["std"]
+metal = ["window"]
+metal-host = ["std"]
 vulkan-host = ["std"]
 input = ["window"]
+ime = ["input"]
+gestures = ["input"]
 textures = ["image"]
 image = []
 text = []
@@ -49,6 +53,7 @@ color-space = []
 tiles = []
 pixel = []
 clipboard = ["input"]
+clipboard-image = ["clipboard", "image-decode"]
 external-image = ["textures"]
 image-decode = ["image"]
 
@@ -60,6 +65,10 @@ required-features = ["window"]
 [[example]]
 name = "panel"
 required-features = ["window"]
+
+[[example]]
+name = "composition"
+required-features = ["ime","clipboard"]
 
 [[example]]
 name = "editor"
@@ -166,3 +175,11 @@ required-features = ["std"]
 [profile.release]
 panic = "abort"
 strip = true
+
+[[example]]
+name = "desktop-check"
+path = "tools/desktop-check.rs"
+required-features = ["clipboard-image", "soft-present"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(risco_smoke)"] }

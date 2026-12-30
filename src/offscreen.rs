@@ -37,7 +37,7 @@ pub struct SoftState {
     // session zero until the first create, so a state that never
     // draws textured pays two words.
     #[cfg(feature = "textures")]
-    textures: Vec<crate::soft::SoftTexture>,
+    pub(crate) textures: Vec<crate::soft::SoftTexture>,
     #[cfg(feature = "textures")]
     texture_session: u64,
     cache: core::cell::UnsafeCell<Vec<crate::soft::PlanCache>>,
@@ -144,7 +144,7 @@ impl SoftState {
     #[cfg(all(
         feature = "textures",
         feature = "vector-font",
-        any(target_os = "linux", target_os = "windows")
+        any(target_os = "linux", target_os = "windows", target_os = "macos")
     ))]
     pub fn create_font_texture(&mut self, font: &crate::VectorFont) -> DrawResult<crate::Texture> {
         let coverage = font.coverage();
@@ -221,7 +221,7 @@ impl SoftState {
     }
 
     #[cfg(feature = "textures")]
-    fn install_texture(
+    pub(crate) fn install_texture(
         &mut self,
         image_id: u64,
         revision: u64,
@@ -280,7 +280,7 @@ impl SoftState {
     pub fn update_texture(&mut self, texture: crate::Texture, image: &crate::Image) -> DrawResult {
         let index = self.texture_index(texture)?;
         let slot = &mut self.textures[index];
-        if slot.image_id != image.id {
+        if slot.kind != crate::soft::SoftTextureKind::Image || slot.image_id != image.id {
             return Err(Error::InvalidImage);
         }
         if slot.pixels.len() != image.pixels().len() {
@@ -317,7 +317,7 @@ impl SoftState {
     }
 
     #[cfg(feature = "textures")]
-    fn texture_index(&self, texture: crate::Texture) -> DrawResult<usize> {
+    pub(crate) fn texture_index(&self, texture: crate::Texture) -> DrawResult<usize> {
         crate::soft::resolve_texture(&self.textures, self.texture_session, texture)?;
         Ok(texture.slot as usize)
     }
@@ -799,7 +799,7 @@ impl Offscreen {
         feature = "soft",
         feature = "textures",
         feature = "vector-font",
-        any(target_os = "linux", target_os = "windows")
+        any(target_os = "linux", target_os = "windows", target_os = "macos")
     ))]
     pub fn create_font_texture(&mut self, font: &crate::VectorFont) -> DrawResult<crate::Texture> {
         self.state.create_font_texture(font)
@@ -1609,7 +1609,7 @@ impl<'a> SurfaceMut<'a> {
         feature = "soft",
         feature = "textures",
         feature = "vector-font",
-        any(target_os = "linux", target_os = "windows")
+        any(target_os = "linux", target_os = "windows", target_os = "macos")
     ))]
     pub fn create_font_texture(&mut self, font: &crate::VectorFont) -> DrawResult<crate::Texture> {
         self.state.get_mut().create_font_texture(font)
@@ -4265,6 +4265,27 @@ fn crossing(previous: Node, current: Node, dp: f64, dc: f64) -> Node {
 mod tests {
     use super::*;
     use crate::{Camera, Scene, TestRng, Vertex};
+
+    #[cfg(all(feature = "soft", feature = "textures"))]
+    #[test]
+    fn coverage_identity_cannot_alias_an_image_with_the_same_byte_count() {
+        let mut state = SoftState::new();
+        let image = crate::Image::new(1, 1, &[1, 2, 3, 255]).unwrap();
+        let handle = state
+            .install_texture(
+                image.id,
+                0,
+                2,
+                2,
+                crate::soft::SoftTextureKind::Coverage,
+                vec![0; 4],
+            )
+            .unwrap();
+        assert_eq!(
+            state.update_texture(handle, &image),
+            Err(Error::InvalidImage)
+        );
+    }
 
     #[test]
     fn pixel_bounds_saturate_before_rounding_can_overflow() {

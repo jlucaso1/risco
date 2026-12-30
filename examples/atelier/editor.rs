@@ -4031,6 +4031,12 @@ impl Editor {
                     }
                 }
             }
+            #[cfg(feature = "gestures")]
+            InputEvent::Gesture { .. } => {}
+            #[cfg(feature = "ime")]
+            InputEvent::Edit(_)
+            | InputEvent::TextCommit { .. }
+            | InputEvent::TextPreedit { .. } => {}
             InputEvent::Text(ch) => {
                 if matches!(self.focus, Focus::Field(_)) {
                     // Tab also arrives as a committed scalar on

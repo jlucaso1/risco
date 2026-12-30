@@ -1,11 +1,22 @@
-#[cfg(test)]
+#[cfg(any(all(target_os = "macos", feature = "input"), test))]
+mod apple_keys;
+#[cfg(all(test, not(target_os = "macos")))]
 mod checks;
 #[cfg(feature = "clipboard")]
 mod clipboard;
+#[cfg(feature = "gestures")]
+mod gestures;
 #[cfg(feature = "vulkan-host")]
 mod host;
 #[cfg(feature = "input")]
 mod input;
+#[cfg(feature = "gestures")]
+pub use gestures::{Gesture, GesturePhase};
+#[cfg(feature = "ime")]
+mod ime;
+#[cfg(feature = "ime")]
+pub use ime::{EditCommand, TextChunk};
+#[cfg(any(not(target_os = "macos"), feature = "vulkan-host"))]
 mod vulkan;
 #[cfg(feature = "vulkan-host")]
 pub use host::{CallingConvention, VulkanRenderer, VulkanTarget};
@@ -101,7 +112,7 @@ macro_rules! connection_methods {
             self.$apply(self.state.min_size.get(), maximum)
         }
 
-        #[cfg(test)]
+        #[cfg(all(test, not(target_os = "macos")))]
         pub fn with_window<T>(
             title: &CStr,
             size: [u16; 2],
@@ -150,12 +161,18 @@ use std::{
     marker::PhantomData,
     time::{Duration, Instant},
 };
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos::{Connection, Gpu};
+#[cfg(not(target_os = "macos"))]
 use vulkan::Gpu;
+#[cfg(any(not(target_os = "macos"), feature = "vulkan-host"))]
 pub(crate) use vulkan::RetainedUpload;
 #[cfg(target_os = "windows")]
 use win32::Connection;
 
-/// Title and initial size checks shared by both window backends.
+/// Title and initial size checks shared by window backends.
 /// An empty dimension, an overlong title, or a title that is not
 /// valid UTF-8 fails before any native connection is attempted.
 pub(super) fn check_window(title: &CStr, [w, h]: [u16; 2]) -> DrawResult {
@@ -329,7 +346,7 @@ impl<'a> WindowOptions<'a> {
 
 /// Effective size bounds for validated options, as signed logical
 /// dimensions. A zero dimension means unconstrained, which is how
-/// both backends store the pair. A fixed window bounds itself.
+/// the backends store the pair. A fixed window bounds itself.
 pub(super) fn options_bounds(options: &WindowOptions<'_>) -> ([i32; 2], [i32; 2]) {
     if !options.resizable {
         let size = [i32::from(options.size[0]), i32::from(options.size[1])];
@@ -611,6 +628,7 @@ pub enum ResizeEdge {
 /// Zero is not a usable size, so the renderer rejects it with
 /// `InvalidWindow` before allocating, rather than presenting a
 /// buffer whose size is not the logical size times the scale.
+#[cfg(not(target_os = "macos"))]
 fn pixel_dimension(logical: i32, numerator: u64, denominator: u64) -> i32 {
     if logical <= 0 || numerator == 0 || denominator == 0 {
         return logical;
@@ -641,7 +659,7 @@ fn remaining(deadline: Instant, now: Instant) -> Option<Duration> {
 /// backends whose timeout takes a duration. The caller recomputes
 /// the remainder after a capped wait, so the cap is invisible
 /// except as an extra wakeup every 24.8 days.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn capped_wait(left: Duration) -> Duration {
     left.min(Duration::from_millis(u64::from(MAX_WAIT_MS)))
 }
@@ -743,7 +761,7 @@ pub struct Frame<'a> {
     /// fullscreen or activated. Query it to adapt drawing or to
     /// pause work the compositor suspended.
     pub window_state: WindowState,
-    /// Name of the Vulkan device presenting this frame.
+    /// Name of the active renderer or graphics device.
     pub renderer: &'a CStr,
     /// Pointer and keyboard events dispatched before this redraw, in
     /// arrival order. The slice is drained from the window queue, so each
@@ -809,6 +827,16 @@ pub enum Event {
 /// integration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeHandle<'a> {
+    /// An AppKit window and its drawing view, valid on the main thread.
+    #[cfg(target_os = "macos")]
+    AppKit {
+        /// Borrowed NSWindow.
+        window: *mut c_void,
+        /// Borrowed NSView.
+        view: *mut c_void,
+        #[doc(hidden)]
+        _borrow: PhantomData<&'a std::rc::Rc<()>>,
+    },
     /// Wayland display and surface proxies on this connection.
     #[cfg(target_os = "linux")]
     Wayland {
@@ -1016,8 +1044,10 @@ impl Window<'_> {
     /// press. On Wayland the request fails with
     /// [`crate::Error::InvalidWindow`] when no press serial has
     /// been seen yet. On Windows the call enters the system move
-    /// loop and returns when it ends. The compositor may ignore
-    /// the request for a maximized or fullscreen window.
+    /// loop and returns when it ends. AppKit starts the move and
+    /// returns immediately. Keep processing events to receive the
+    /// button release. The compositor may ignore the request for a
+    /// maximized or fullscreen window.
     #[cfg(feature = "input")]
     pub fn start_drag(&mut self) -> DrawResult {
         self.0.start_drag()
@@ -1129,6 +1159,15 @@ impl Window<'_> {
         self.0.redraw_handle()
     }
 
+    /// Remove the oldest pending input event without polling the OS.
+    /// Use this when handling one event at a time. The returned event
+    /// owns its data, so its handler can call window methods immediately.
+    #[cfg(feature = "input")]
+    pub fn next_input(&mut self) -> Option<InputEvent> {
+        let mut slot = [InputEvent::Reset];
+        self.drain_input(&mut slot).first().copied()
+    }
+
     /// Remove queued input events in arrival order and return the
     /// drained slice of `out`. Events beyond `out` stay queued. Call
     /// this after `wait` or `poll` reports a redraw, and also after
@@ -1158,9 +1197,9 @@ impl Window<'_> {
     /// like any other key, including `HeldKey` when Escape is
     /// already down as focus arrives, a synthesized release when
     /// focus leaves, and `Reset` under queue pressure. Repeat
-    /// delivery follows each platform's rule for every key, so
-    /// Wayland queues repeats as further presses and Windows
-    /// suppresses them.
+    /// delivery follows the platform. AppKit and Wayland queue
+    /// repeats as further presses. Windows suppresses repeated
+    /// physical key events.
     ///
     /// The policy is per window, never global, and applies to
     /// Escape presses dispatched after the call. Call it before the
@@ -1184,6 +1223,32 @@ impl Window<'_> {
         self.0.set_close_on_escape(enabled);
     }
 
+    /// Enable composition at a caret in buffer pixels (x, y, width, height).
+    /// Pass None to restore scalar Text events. Updates then use
+    /// TextPreedit and TextCommit. Calling this with an unchanged caret is free.
+    #[cfg(feature = "ime")]
+    pub fn set_ime_cursor(&mut self, rect: Option<[i32; 4]>) -> DrawResult {
+        if let Some([x, y, w, h]) = rect
+            && (w < 0 || h < 0 || x.checked_add(w).is_none() || y.checked_add(h).is_none())
+        {
+            return Err(crate::Error::InvalidGeometry);
+        }
+        self.0.set_ime_cursor(rect)
+    }
+
+    /// Publish straight RGBA pixels on the system clipboard. The encoded
+    /// payload must fit in four MiB. Wayland requires an input serial.
+    #[cfg(feature = "clipboard-image")]
+    pub fn set_clipboard_image(&mut self, image: &crate::Image) -> DrawResult {
+        self.0.set_clipboard_image(image)
+    }
+
+    /// Read a supported image selection, or None when no image is offered.
+    #[cfg(feature = "clipboard-image")]
+    pub fn clipboard_image(&mut self) -> DrawResult<Option<crate::Image>> {
+        self.0.clipboard_image()
+    }
+
     /// Publish `text` as the clipboard selection, replacing any
     /// previous one. Call it while handling the press that asked
     /// for the copy, such as Ctrl+C, Ctrl+X or a copy button:
@@ -1196,7 +1261,7 @@ impl Window<'_> {
     /// selection replaces it or the window closes, so later
     /// edits to the caller's string do not change what pastes.
     ///
-    /// Success is not the same proof on both platforms. On
+    /// Transfer completion depends on the desktop. AppKit publishes to the general pasteboard. On
     /// Windows the system takes ownership of the published
     /// block. The Wayland protocol has no acceptance reply and
     /// no event names the source a selection came from, so
@@ -1297,7 +1362,7 @@ impl Window<'_> {
     /// previous frame on screen.
     ///
     /// This is the presentation route for the `soft` CPU renderer.
-    /// It needs no Vulkan device. Get the window from
+    /// It needs no GPU device. Get the window from
     /// [`with_cpu_window`].
     ///
     /// If the window size changed since the caller rendered
@@ -1447,7 +1512,8 @@ impl Window<'_> {
     /// the shared-memory format whose bytes already run red,
     /// green, blue, alpha, which is the layout the CPU
     /// rasterizer writes. Filling the buffer and presenting it
-    /// needs no copy at all. Other backends return `None`.
+    /// needs no copy at all. AppKit lends an RGBA bitmap distinct from
+    /// the displayed one. Win32 uses the copied presentation route.
     ///
     /// The returned frame waits for the chosen buffer release
     /// exactly like a copied present does, so a compositor that
@@ -1527,6 +1593,7 @@ pub(crate) trait DamageArg<'a>: Copy {
     /// Whether this argument can narrow the damage. Constant
     /// per type, so the plain path folds every damage branch
     /// away.
+    #[cfg(not(target_os = "macos"))]
     const DAMAGED: bool;
     /// The named rectangles, or `None` for the whole frame.
     fn rects(self) -> Option<&'a [DamageRect]>;
@@ -1540,6 +1607,7 @@ pub(crate) struct FullDamage;
 
 #[cfg(feature = "soft-present")]
 impl<'a> DamageArg<'a> for FullDamage {
+    #[cfg(not(target_os = "macos"))]
     const DAMAGED: bool = false;
 
     fn rects(self) -> Option<&'a [DamageRect]> {
@@ -1549,6 +1617,7 @@ impl<'a> DamageArg<'a> for FullDamage {
 
 #[cfg(feature = "soft-present")]
 impl<'a> DamageArg<'a> for Damage<'a> {
+    #[cfg(not(target_os = "macos"))]
     const DAMAGED: bool = true;
 
     fn rects(self) -> Option<&'a [DamageRect]> {
@@ -1658,7 +1727,10 @@ impl Drop for CpuFrame<'_> {
 /// dimensions (the Wayland pool also takes a signed byte size,
 /// doubled for its two buffers), so anything past those ranges is
 /// rejected here instead of narrowing inside a native call.
-#[cfg(feature = "soft-present")]
+#[cfg(any(
+    feature = "soft-present",
+    all(target_os = "macos", not(feature = "metal"))
+))]
 fn present_len(width: u32, height: u32) -> DrawResult<usize> {
     if width == 0 || height == 0 {
         return Err(crate::Error::InvalidSize);
@@ -1826,7 +1898,7 @@ pub(crate) fn damage_to_logical(rect: DamageRect, buffer: [u32; 2], logical: [i3
     [x, y, width, height]
 }
 
-/// GPU renderer bound to one window session. Get one from the
+/// Renderer bound to one window session. Get one from the
 /// `with_window` callback. Dropping it ends the session and releases
 /// every texture it owns.
 pub struct Renderer<'a, const N: usize = 3> {
@@ -2146,13 +2218,13 @@ impl<const N: usize> Renderer<'_, N> {
 /// borrow ties the
 /// window lifetime to the renderer, so the host objects must
 /// outlive every renderer built on them.
-#[cfg(feature = "embed")]
+#[cfg(all(feature = "embed", not(target_os = "macos")))]
 pub struct ExternalWindow<'a> {
     connection: Box<Connection>,
     _borrow: PhantomData<&'a std::rc::Rc<()>>,
 }
 
-#[cfg(feature = "embed")]
+#[cfg(all(feature = "embed", not(target_os = "macos")))]
 impl<'a> ExternalWindow<'a> {
     /// Wrap a host `wl_display` and `wl_surface` pair at a buffer
     /// size in pixels. A null pointer or a nonpositive dimension
@@ -2235,7 +2307,7 @@ impl<'a> ExternalWindow<'a> {
 /// swapchain and pipelines on them and destroys none of them.
 /// The `'a` borrow ties the handles to the renderer, so the
 /// host must drop the renderer before destroying any of them.
-#[cfg(feature = "embed")]
+#[cfg(all(feature = "embed", not(target_os = "macos")))]
 #[derive(Clone, Copy, Debug)]
 pub struct BorrowedVulkan<'a> {
     instance: *mut c_void,
@@ -2247,7 +2319,7 @@ pub struct BorrowedVulkan<'a> {
     _borrow: PhantomData<&'a std::rc::Rc<()>>,
 }
 
-#[cfg(feature = "embed")]
+#[cfg(all(feature = "embed", not(target_os = "macos")))]
 impl<'a> BorrowedVulkan<'a> {
     /// Bundle host Vulkan handles. A null instance, physical
     /// device, device or surface returns
@@ -2302,7 +2374,7 @@ impl<'a> BorrowedVulkan<'a> {
 /// Whether one host-driven present is due. A zero or negative
 /// dimension never presents, so a minimized host window rests
 /// until its restore resize instead of ending the session.
-#[cfg(feature = "embed")]
+#[cfg(all(feature = "embed", not(target_os = "macos")))]
 fn embed_should_present(size: [i32; 2], damaged: bool) -> bool {
     damaged && size[0] > 0 && size[1] > 0
 }
@@ -2315,13 +2387,13 @@ fn embed_should_present(size: [i32; 2], damaged: bool) -> bool {
 /// embedded panel presents without stealing input from the host.
 /// Dropping it destroys the swapchain and pipelines before the
 /// host window or borrowed handles are released.
-#[cfg(feature = "embed")]
+#[cfg(all(feature = "embed", not(target_os = "macos")))]
 pub struct ExternalRenderer<'a, const N: usize = 3> {
     renderer: Renderer<'a, N>,
     window: &'a ExternalWindow<'a>,
 }
 
-#[cfg(feature = "embed")]
+#[cfg(all(feature = "embed", not(target_os = "macos")))]
 impl<'a, const N: usize> ExternalRenderer<'a, N> {
     /// Open a renderer that creates its own Vulkan instance,
     /// device and surface from the host window. Both handles
@@ -2527,13 +2599,18 @@ pub fn with_window_options<const N: usize, T>(
             gpu: Gpu::open(connection)?,
             failed: false,
         };
-        body(&mut Window(connection), &mut renderer)
+        let result = body(&mut Window(connection), &mut renderer);
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        if result.is_ok() {
+            renderer.gpu.finish()?;
+        }
+        result
     })
 }
 
 /// Open a window for CPU presentation with `title` and logical
 /// `size`, decorated and resizable like [`with_window`], but never
-/// create a Vulkan device. The body presents frames with
+/// create a GPU device. The body presents frames with
 /// [`Window::present_pixels`] instead of a [`Renderer`]. Input,
 /// wait and frame-request semantics match `with_window`. On
 /// Wayland a compositor without `wl_shm` fails the open with
@@ -2597,6 +2674,9 @@ pub fn run(
     size: [u16; 2],
     paint: impl FnMut(Frame<'_>, &mut Scene) -> DrawResult<Control>,
 ) -> DrawResult {
+    #[cfg(risco_smoke)]
+    return frame_limit::run(title, size, paint);
+    #[cfg(not(risco_smoke))]
     run_with_options(WindowOptions::new(title, size), paint)
 }
 
@@ -2648,6 +2728,14 @@ pub fn run_with_options(
                 let composition = scene.composition();
                 #[cfg(feature = "blend")]
                 validate_blend_layers(&composition, renderer.gpu.advanced_blend())?;
+                #[cfg(all(target_os = "macos", feature = "metal"))]
+                if !window
+                    .0
+                    .submit_scene(|| renderer.gpu.submit(&composition))?
+                {
+                    break;
+                }
+                #[cfg(not(all(target_os = "macos", feature = "metal")))]
                 renderer.gpu.render(
                     &composition,
                     #[cfg(feature = "vulkan-damage")]
@@ -2659,6 +2747,34 @@ pub fn run_with_options(
         Ok(())
     })
 }
+
+#[cfg(risco_smoke)]
+#[path = "../../tools/frame-limit.rs"]
+mod frame_limit;
+
+#[cfg(all(
+    feature = "metal-host",
+    not(all(feature = "window", target_os = "macos"))
+))]
+#[path = "macos/host_only.rs"]
+mod macos;
+#[cfg(feature = "metal-host")]
+pub use macos::{MetalRenderer, MetalTarget};
+
+#[cfg(any(
+    all(
+        risco_smoke,
+        target_os = "macos",
+        feature = "metal",
+        all(feature = "soft", feature = "mesh3d", feature = "font-atlas")
+    ),
+    all(
+        test,
+        not(target_os = "macos"),
+        all(feature = "soft", feature = "mesh3d", feature = "font-atlas")
+    )
+))]
+mod check_pixels;
 
 #[cfg(test)]
 mod tests {
@@ -3257,7 +3373,7 @@ mod tests {
         assert_eq!(check_bound_pair([-1, 0], [0, 0]), Err(invalid));
     }
 
-    #[cfg(feature = "embed")]
+    #[cfg(all(feature = "embed", not(target_os = "macos")))]
     #[test]
     fn external_window_tracks_host_resize_and_damage_without_a_gpu() {
         use super::{ExternalWindow, embed_should_present};
@@ -3317,7 +3433,7 @@ mod tests {
         drop(window);
     }
 
-    #[cfg(feature = "embed")]
+    #[cfg(all(feature = "embed", not(target_os = "macos")))]
     #[test]
     fn borrowed_vulkan_rejects_null_required_handles() {
         use super::BorrowedVulkan;

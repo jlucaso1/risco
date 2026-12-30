@@ -18,14 +18,17 @@ done
 
 consumer=target/portable-consumer
 mkdir -p "$consumer/src"
-cat > "$consumer/Cargo.toml" <<'EOF'
+# A shared cache can put target outside the checkout.
+cp rust-toolchain.toml "$consumer/"
+root=$(pwd -P | jq -Rs 'rtrimstr("\n")')
+cat > "$consumer/Cargo.toml" <<EOF
 [package]
 name = "risco-portable-consumer"
 version = "0.0.0"
 edition = "2024"
 
 [dependencies]
-risco = { path = "../..", default-features = false, features = ["drawing"] }
+risco = { path = $root, default-features = false, features = ["drawing"] }
 EOF
 cat > "$consumer/src/lib.rs" <<'EOF'
 //! Minimal external consumer for the portability gate.

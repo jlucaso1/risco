@@ -8,10 +8,7 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use risco::{
-    Color, CursorShape, DrawResult, Event, INPUT_QUEUE_CAPACITY, InputEvent, Key, Scene,
-    with_window,
-};
+use risco::{Color, CursorShape, DrawResult, Event, InputEvent, Key, Scene, with_window};
 use std::time::Duration;
 
 const CLEAR: Color = [12, 18, 30, 255];
@@ -104,8 +101,8 @@ fn main() -> DrawResult {
             let _ = wake.request_redraw();
         });
         let mut scene = Scene::default();
-        let mut events = [InputEvent::PointerLeave; INPUT_QUEUE_CAPACITY];
         let mut pointer = [0.; 2];
+        let mut events = [InputEvent::Reset; risco::INPUT_QUEUE_CAPACITY];
         loop {
             match window.wait()? {
                 Event::Close => break,
@@ -146,23 +143,8 @@ fn main() -> DrawResult {
                             InputEvent::Key { key, pressed } => match key {
                                 Key::LEFT_CONTROL => app.left_control = pressed,
                                 Key::RIGHT_CONTROL => app.right_control = pressed,
-                                Key::C if app.control() && pressed => {
-                                    let _ = window.set_clipboard_text(&app.text);
-                                }
-                                Key::X if app.control() && pressed => {
-                                    // A cut submits the text but
-                                    // keeps it in the field:
-                                    // success on Wayland means
-                                    // submitted with no
-                                    // cancellation observed, not
-                                    // confirmed ownership, so
-                                    // clearing here could destroy
-                                    // the only copy when a
-                                    // compositor silently ignores
-                                    // the request. Delete the
-                                    // text only once the paste is
-                                    // confirmed outside this
-                                    // window.
+                                Key::C | Key::X if app.control() && pressed => {
+                                    // Clipboard submission cannot confirm ownership on Wayland.
                                     let _ = window.set_clipboard_text(&app.text);
                                 }
                                 Key::V if app.control() && pressed => {

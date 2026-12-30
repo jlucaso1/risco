@@ -1933,3 +1933,10 @@ fn indexed_world_with_explicit_view_matches_expanded() -> DrawResult {
         Ok(())
     })
 }
+
+#[cfg(all(feature = "soft", feature = "mesh3d", feature = "font-atlas"))]
+#[test]
+#[ignore = "requires a presentation device"]
+fn portable_scene_matches_cpu_after_texture_edit() -> DrawResult {
+    super::check_pixels::verify()
+}

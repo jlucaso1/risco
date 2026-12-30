@@ -4,6 +4,8 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
+#[cfg(target_os = "macos")]
+use super::macos::Signal;
 #[cfg(target_os = "linux")]
 use super::wayland::Signal;
 #[cfg(target_os = "windows")]
@@ -81,6 +83,7 @@ impl Wake {
         Ok(RedrawHandle(Arc::downgrade(shared)))
     }
 
+    #[cfg(any(test, not(target_os = "macos")))]
     pub fn signal(&self) -> Option<&Signal> {
         self.0.get().map(|s| &s.signal)
     }
@@ -90,12 +93,18 @@ impl Wake {
             return Ok(false);
         };
         // A sender in progress leaves the signal armed for the next poll or wait.
+        #[cfg(not(target_os = "macos"))]
         let Ok(mut status) = shared.status.try_lock() else {
             return Ok(false);
         };
+        // AppKit dequeues its one-shot event before the next poll. Wait
+        // for a posting sender to publish Pending before going back to sleep.
+        #[cfg(target_os = "macos")]
+        let mut status = shared.status.lock().unwrap();
         shared.consume(&mut status)
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn acknowledge(&self) -> DrawResult {
         if let Some(shared) = self.0.get() {
             shared.consume(&mut shared.status.lock().unwrap())?;

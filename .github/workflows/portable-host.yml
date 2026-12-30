@@ -1,0 +1,101 @@
+name: Portable host
+on:
+  pull_request:
+    paths:
+      - '.github/compat/**'
+      - '.github/workflows/portable-host.yml'
+      - 'src/platform/macos/**'
+      - 'src/platform/host.rs'
+      - 'src/platform/portable.rs'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: portable-host-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COSMO_GUI_SMOKE: '30'
+      RUSTUP_TOOLCHAIN: nightly-2026-11-13
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: jlucaso1/cosmo-gui-example
+          ref: 88d007b33ecef4b6755760829bc31fff251fbcf3
+          path: consumer
+          persist-credentials: false
+      - name: Build the external application
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rust-src
+          cargo install --git https://github.com/jlucaso1/cosmo-rs --rev 1fc38a05f4a22d26035fdacaf64d2148cfd429c9 --locked cargo-cosmo
+          (cd consumer && cargo cosmo init)
+          .github/compat/build.sh consumer
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable
+          path: consumer/binaries/*.com
+          if-no-files-found: error
+      - name: Check software and Vulkan on Linux
+        run: |
+          set -o pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb xauth mesa-vulkan-drivers libvulkan1
+          export VK_DRIVER_FILES
+          VK_DRIVER_FILES=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
+          test -f "$VK_DRIVER_FILES"
+          for mode in cpu portable; do
+            timeout 60 xvfb-run -a sh "consumer/binaries/$mode.com" | tee "$mode.log"
+            grep -F 'closed after 30 frames' "$mode.log"
+          done
+          grep -i 'Vulkan device llvmpipe' portable.log
+  windows:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 5
+    env:
+      COSMO_GUI_SMOKE: '30'
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: portable
+      - shell: pwsh
+        run: |
+          .\cpu.com | Tee-Object -Variable result
+          if ($LASTEXITCODE -ne 0 -or $result -notcontains 'closed after 30 frames') {
+            throw 'CPU presentation failed'
+          }
+  macos:
+    needs: build
+    runs-on: macos-latest
+    timeout-minutes: 10
+    env:
+      COSMO_GUI_SMOKE: '30'
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: portable
+      - name: Check CPU and native Metal on Apple silicon
+        run: |
+          test "$(uname -m)" = arm64
+          chmod +x cpu.com portable.com
+          python3 - <<'PY'
+          import subprocess
+          failures = []
+          for mode, marker in [('cpu', 'closed after 30 frames'), ('portable', 'Metal APE presented 30 frames')]:
+              try:
+                  result = subprocess.run(['sh', f'./{mode}.com'], stdout=subprocess.PIPE, text=True, timeout=60)
+              except subprocess.TimeoutExpired:
+                  failures.append(f'{mode} timed out')
+                  continue
+              print(result.stdout)
+              if result.returncode or marker not in result.stdout:
+                  failures.append(f'{mode} exited with {result.returncode}, expected {marker!r}')
+          if failures:
+              raise SystemExit('\n'.join(failures))
+          PY

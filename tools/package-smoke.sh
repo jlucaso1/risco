@@ -20,6 +20,7 @@ scratch=$(mktemp -d "target/package-smoke.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 tar -xzf "$archive" -C "$scratch"
 mkdir -p "$scratch/consumer/src"
+cp rust-toolchain.toml "$scratch/consumer/"
 features=""
 [[ -z $cpu ]] || features=", features = [\"${cpu//,/\", \"}\"]"
 cat >"$scratch/consumer/Cargo.toml" <<EOF

@@ -730,6 +730,8 @@ enum FramePhase {
 
 #[derive(Default)]
 struct State {
+    #[cfg(feature = "gestures")]
+    gestures: gestures::Tracker,
     #[cfg(feature = "wake")]
     wake: super::wake::Wake,
     logical: Cell<[i32; 2]>,
@@ -1102,6 +1104,8 @@ impl Connection {
         // These are plain visibility calls on our own live window.
         // SAFETY: The window exists and its proc read the same pointer.
         unsafe {
+            #[cfg(feature = "gestures")]
+            gestures::enable(hwnd);
             this.state.dpi.set(GetDpiForWindow(hwnd).max(1));
             this.fit_client([i32::from(w), i32::from(h)]);
             if options.fullscreen {
@@ -1213,9 +1217,21 @@ impl Connection {
     /// other path frees it exactly once.
     #[cfg(feature = "clipboard")]
     pub fn set_clipboard_text(&self, text: &str) -> DrawResult {
-        const CF_UNICODETEXT: u32 = 13;
-        const GMEM_MOVEABLE: u32 = 0x0002;
         let units = super::clipboard::encode_utf16(text)?;
+        self.write_clipboard(13, &units)
+    }
+
+    #[cfg(feature = "clipboard-image")]
+    pub fn set_clipboard_image(&self, image: &crate::Image) -> DrawResult {
+        let mut bytes = super::clipboard::bitmap::encode(image)?;
+        // CF_DIBV5 starts at the DIB header, with explicit channel masks.
+        bytes[30..34].copy_from_slice(&3u32.to_le_bytes());
+        self.write_clipboard(17, &bytes[14..])
+    }
+
+    #[cfg(feature = "clipboard")]
+    fn write_clipboard<T: Copy>(&self, format: u32, units: &[T]) -> DrawResult {
+        const GMEM_MOVEABLE: u32 = 2;
         if self.hwnd.is_null() {
             return Err(Error::Clipboard);
         }
@@ -1226,7 +1242,7 @@ impl Connection {
         // lock count reaches zero, so its result decides
         // nothing here.
         unsafe {
-            let data = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2);
+            let data = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(units));
             if data.is_null() {
                 return Err(Error::Clipboard);
             }
@@ -1235,8 +1251,7 @@ impl Connection {
                 GlobalFree(data);
                 return Err(Error::Clipboard);
             }
-            std::slice::from_raw_parts_mut(locked.cast::<u16>(), units.len())
-                .copy_from_slice(&units);
+            std::ptr::copy_nonoverlapping(units.as_ptr(), locked.cast::<T>(), units.len());
             GlobalUnlock(data);
             if !Self::open_clipboard(self.hwnd) {
                 GlobalFree(data);
@@ -1247,7 +1262,7 @@ impl Connection {
                 CloseClipboard();
                 return Err(Error::Clipboard);
             }
-            if SetClipboardData(CF_UNICODETEXT, data).is_null() {
+            if SetClipboardData(format, data).is_null() {
                 GlobalFree(data);
                 CloseClipboard();
                 return Err(Error::Clipboard);
@@ -1272,7 +1287,28 @@ impl Connection {
     /// copied out and unlocked, never freed.
     #[cfg(feature = "clipboard")]
     pub fn clipboard_text(&self, out: &mut String) -> DrawResult<bool> {
-        const CF_UNICODETEXT: u32 = 13;
+        self.read_clipboard(13, |bytes| {
+            let (units, _) = bytes.as_chunks::<2>();
+            let words = units.as_ptr().cast::<u16>();
+            // SAFETY: GlobalLock returns an aligned block, and trailing
+            // odd padding is excluded by as_chunks.
+            let units = unsafe { std::slice::from_raw_parts(words, units.len()) };
+            super::clipboard::decode_utf16_block_into(out, units)
+        })
+        .map(|v| v.is_some())
+    }
+
+    #[cfg(feature = "clipboard-image")]
+    pub fn clipboard_image(&self) -> DrawResult<Option<crate::Image>> {
+        self.read_clipboard(17, super::clipboard::bitmap::from_dib)
+    }
+
+    #[cfg(feature = "clipboard")]
+    fn read_clipboard<T>(
+        &self,
+        format: u32,
+        decode: impl FnOnce(&[u8]) -> DrawResult<T>,
+    ) -> DrawResult<Option<T>> {
         if self.hwnd.is_null() {
             return Err(Error::Clipboard);
         }
@@ -1284,11 +1320,11 @@ impl Connection {
             if !Self::open_clipboard(self.hwnd) {
                 return Err(Error::Clipboard);
             }
-            if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+            if IsClipboardFormatAvailable(format) == 0 {
                 CloseClipboard();
-                return Ok(false);
+                return Ok(None);
             }
-            let data = GetClipboardData(CF_UNICODETEXT);
+            let data = GetClipboardData(format);
             if data.is_null() {
                 CloseClipboard();
                 return Err(Error::Clipboard);
@@ -1299,26 +1335,21 @@ impl Connection {
                 CloseClipboard();
                 return Err(Error::Clipboard);
             }
-            // Scan at most one unit past the cap, the
-            // terminator of a payload exactly at the cap, and
-            // never past the capacity `GlobalSize` reported.
-            // Padding after the terminator is not text and
-            // cannot make the selection oversized; no
-            // terminator inside the scan fails in the decoder
-            // with `out` unchanged, as a zero-size block does.
-            let scan = (size / 2).min(super::clipboard::MAX_PAYLOAD + 1);
-            let words = std::slice::from_raw_parts(locked.cast::<u16>(), scan);
-            let result = super::clipboard::decode_utf16_block_into(out, words);
+            let limit = if format == 13 {
+                2 * (super::clipboard::MAX_PAYLOAD + 1)
+            } else {
+                super::clipboard::MAX_PAYLOAD + 1
+            };
+            let result = decode(std::slice::from_raw_parts(
+                locked.cast::<u8>(),
+                size.min(limit),
+            ));
             GlobalUnlock(data);
             CloseClipboard();
-            result?;
+            result.map(Some)
         }
-        Ok(true)
     }
 
-    /// Rebuild the normal window style from the stored choices
-    /// and keep the current logical client size. A fullscreen
-    /// window keeps its popup style until fullscreen ends.
     fn apply_style(&self) {
         if self.state.fullscreen.get() {
             return;
@@ -2391,6 +2422,8 @@ unsafe extern "system" fn window_proc(
         }
         let state: &State = &*(raw as *const State);
         match msg {
+            #[cfg(feature = "gestures")]
+            0x0119 if gestures::dispatch(state, l_param) => 0,
             WM_GETMINMAXINFO => {
                 let result = DefWindowProcW(hwnd, msg, w_param, l_param);
                 let info = &mut *(l_param as *mut MinMaxInfo);
@@ -2517,6 +2550,19 @@ unsafe extern "system" fn window_proc(
                 } else {
                     DefWindowProcW(hwnd, msg, w_param, l_param)
                 }
+            }
+            #[cfg(feature = "ime")]
+            0x010d..=0x010f if state.input.borrow().ime.is_some() => {
+                if msg == 0x010d {
+                    let rect = state.input.borrow().ime;
+                    ime::apply(hwnd, rect);
+                } else if msg == 0x010e || ime::cancelled(l_param) {
+                    state.input.borrow_mut().preedit("", None);
+                } else if l_param & (8 | 0x80) != 0 {
+                    ime::composition(hwnd, state);
+                }
+                // DefWindowProc delivers committed text through WM_CHAR.
+                DefWindowProcW(hwnd, msg, w_param, l_param)
             }
             #[cfg(feature = "input")]
             WM_CHAR => {
@@ -2798,7 +2844,27 @@ mod tests {
     }
 
     #[cfg(feature = "input")]
+    #[cfg(feature = "ime")]
     #[test]
+    fn portuguese_wm_char_commits_in_ime_mode() {
+        let s = focused_state();
+        s.input.borrow_mut().ime = Some([1, 2, 1, 16]);
+        for unit in "ação".encode_utf16() {
+            s.queue_wm_char(unit);
+        }
+        let mut out = [InputEvent::Reset; 8];
+        let n = s.input.borrow_mut().drain_into(&mut out);
+        let mut result = String::new();
+        for event in &out[..n] {
+            if let InputEvent::TextCommit { text } = event {
+                result.push_str(text.as_str());
+            }
+        }
+        assert_eq!(result, "ação");
+    }
+
+    #[test]
+    #[cfg(feature = "input")]
     fn wm_char_combines_surrogates_and_drops_lone_units() {
         let state = focused_state();
         state.queue_wm_char(0xd83d);
@@ -3589,3 +3655,9 @@ mod tests {
         assert_eq!(point_from_lparam(packed), [-5., 300.]);
     }
 }
+
+#[cfg(feature = "ime")]
+mod ime;
+
+#[cfg(feature = "gestures")]
+mod gestures;

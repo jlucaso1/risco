@@ -665,6 +665,8 @@ impl Outputs {
 
 #[derive(Default)]
 struct State {
+    #[cfg(feature = "gestures")]
+    gestures: gestures::Devices,
     #[cfg(feature = "wake")]
     wake: super::wake::Wake,
     registry: Cell<Ptr>,
@@ -721,6 +723,10 @@ struct State {
     text_input_manager: Cell<Ptr>,
     #[cfg(feature = "input")]
     text_input: Cell<Ptr>,
+    #[cfg(feature = "ime")]
+    composition: RefCell<composition::Pending>,
+    #[cfg(feature = "ime")]
+    text_input_focused: Cell<bool>,
     #[cfg(feature = "input")]
     text_input_version: Cell<u32>,
     #[cfg(feature = "input")]
@@ -758,11 +764,11 @@ struct State {
     #[cfg(feature = "clipboard")]
     drag_offer: Cell<Ptr>,
     #[cfg(feature = "clipboard")]
-    offer_mime: Cell<Option<u8>>,
+    offer_mime: Cell<super::clipboard::Formats>,
     #[cfg(feature = "clipboard")]
-    pending_mime: Cell<Option<u8>>,
+    pending_mime: Cell<super::clipboard::Formats>,
     #[cfg(feature = "clipboard")]
-    clipboard_payload: RefCell<String>,
+    clipboard_payload: RefCell<super::clipboard::Payload>,
     // The previous source and its payload, retained while a
     // newer submission is unconfirmed. The protocol has no
     // acceptance reply, so a submission the compositor
@@ -777,7 +783,7 @@ struct State {
     #[cfg(feature = "clipboard")]
     retired_source: Cell<Ptr>,
     #[cfg(feature = "clipboard")]
-    retired_payload: RefCell<String>,
+    retired_payload: RefCell<super::clipboard::Payload>,
     // Incomplete delivery of the transfer a paste is reading,
     // keyed to that transfer's pipe so another client's short
     // read of the same source cannot reject a complete paste.
@@ -853,6 +859,13 @@ impl State {
         self.pixels.set(pixel_size(logical, self.scale120.get().0));
     }
 
+    #[cfg(feature = "ime")]
+    fn refresh_caret(&self) {
+        if self.text_input_focused.get() && self.input.borrow().ime.is_some() {
+            update_text_input(self, TextInputUpdate::MoveCaret);
+        }
+    }
+
     /// Take effect the state from the latest toplevel configure.
     /// The caller is the matching surface configure handler, so
     /// callers only observe the state on the redraw that the
@@ -885,6 +898,8 @@ impl State {
             ];
             if factor != [1., 1.] {
                 self.input.borrow_mut().rescale_queued(factor);
+                #[cfg(feature = "ime")]
+                self.refresh_caret();
             }
         }
         // The scale itself is observable in a frame even when rounding
@@ -1066,7 +1081,7 @@ impl State {
             match (wayland_cursor_shape(shape), device.is_null()) {
                 (Some(value), false) => {
                     // Null interface for the same reason as in
-                    // set_text_input_enabled. This request
+                    // update_text_input. This request
                     // constructs nothing.
                     wl_proxy_marshal_flags(device, 1, null(), 1, 0, serial, value);
                 }
@@ -1198,8 +1213,12 @@ unsafe fn seat_capabilities(s: &State, object: Ptr, capabilities: u32) {
                         None,
                     );
                     maybe_create_cursor_device(s);
+                    #[cfg(feature = "gestures")]
+                    s.gestures.bind(s);
                 }
             } else if !s.pointer.get().is_null() {
+                #[cfg(feature = "gestures")]
+                s.gestures.clear(s);
                 s.input.borrow_mut().lose_pointer();
                 let device = s.cursor_device.replace(null_mut());
                 if !device.is_null() {
@@ -1656,6 +1675,10 @@ mod keymap {
     /// text for this focus or the press is a chord. The scalars stay
     /// recorded so a matching `commit_string` is dropped, not doubled.
     pub(super) fn synthesize_key_text(s: &State, evdev: u32, repeat: bool) {
+        #[cfg(feature = "ime")]
+        if s.composition.borrow().active() {
+            return;
+        }
         let text = {
             let mut keys = s.keys.borrow_mut();
             let Some(keys) = keys.as_mut() else {
@@ -1680,6 +1703,8 @@ mod keymap {
     /// Forget per-focus translation state at a keyboard enter or
     /// leave boundary.
     pub(super) fn reset_key_session(s: &State) {
+        #[cfg(feature = "ime")]
+        s.composition.borrow_mut().cancel(&mut s.input.borrow_mut());
         if let Some(keys) = s.keys.borrow_mut().as_mut() {
             keys.pending_dead = None;
             keys.dead_held = None;
@@ -1915,24 +1940,42 @@ unsafe fn maybe_create_cursor_device(s: &State) {
     }
 }
 
-/// Send `zwp_text_input_v3.enable` or `disable`, then `commit`:
-/// both are double-buffered and apply only on the commit. Neither
-/// constructs an object, so the interface argument stays null;
-/// passing one makes libwayland drop the request unsent.
-///
-/// # Safety
-/// The text input proxy, when present, belongs to this connection.
 #[cfg(feature = "input")]
-unsafe fn set_text_input_enabled(s: &State, enabled: bool) {
-    let text_input = s.text_input.get();
-    if text_input.is_null() {
+enum TextInputUpdate {
+    Enable,
+    Disable,
+    #[cfg(feature = "ime")]
+    MoveCaret,
+}
+
+#[cfg(feature = "input")]
+fn update_text_input(s: &State, update: TextInputUpdate) {
+    let proxy = s.text_input.get();
+    if proxy.is_null() {
         return;
     }
     let version = s.text_input_version.get().clamp(1, 2);
-    // SAFETY: The caller contract covers the text input proxy.
+    // SAFETY: The connection owns this proxy. These requests create no
+    // objects and apply together on commit.
     unsafe {
-        wl_proxy_marshal_flags(text_input, if enabled { 1 } else { 2 }, null(), version, 0);
-        wl_proxy_marshal_flags(text_input, 7, null(), version, 0);
+        match update {
+            TextInputUpdate::Enable => {
+                wl_proxy_marshal_flags(proxy, 1, null(), version, 0);
+            }
+            TextInputUpdate::Disable => {
+                wl_proxy_marshal_flags(proxy, 2, null(), version, 0);
+            }
+            #[cfg(feature = "ime")]
+            TextInputUpdate::MoveCaret => {}
+        }
+        #[cfg(feature = "ime")]
+        if !matches!(update, TextInputUpdate::Disable)
+            && let Some(rect) = s.input.borrow().ime
+        {
+            let [x, y, w, h] = logical_caret(s, rect);
+            wl_proxy_marshal_flags(proxy, 6, null(), version, 0, x, y, w, h);
+        }
+        wl_proxy_marshal_flags(proxy, 7, null(), version, 0);
     }
 }
 
@@ -2025,7 +2068,7 @@ unsafe fn maybe_create_data_device(s: &State) {
 /// The offer proxy, when present, belongs to this connection.
 #[cfg(feature = "clipboard")]
 unsafe fn clear_data_offer(s: &State) {
-    s.offer_mime.set(None);
+    s.offer_mime.set(Default::default());
     // SAFETY: The caller contract covers the offer proxy.
     unsafe {
         destroy_data_proxy(
@@ -2052,8 +2095,8 @@ unsafe fn clear_data_device(s: &State, keep_manager: bool) {
     let version = s.data_manager_version.get();
     s.clipboard_payload.borrow_mut().clear();
     s.retired_payload.borrow_mut().clear();
-    s.offer_mime.set(None);
-    s.pending_mime.set(None);
+    s.offer_mime.set(Default::default());
+    s.pending_mime.set(Default::default());
     // SAFETY: The caller contract covers every proxy below.
     // Slots clear before destruction, so an event already
     // queued for a dying proxy matches no slot and is ignored,
@@ -2098,7 +2141,7 @@ unsafe fn data_event(s: &State, object: Ptr, op: u32, args: *const Argument) {
                 0 => {
                     let offer = (*args).object;
                     let stale = s.pending_offer.replace(null_mut());
-                    s.pending_mime.set(None);
+                    s.pending_mime.set(Default::default());
                     if stale != s.data_offer.get() && stale != s.drag_offer.get() {
                         destroy_data_proxy(stale, 2, s.data_manager_version.get(), 1);
                     }
@@ -2116,7 +2159,7 @@ unsafe fn data_event(s: &State, object: Ptr, op: u32, args: *const Argument) {
                     let drag = s.drag_offer.replace(null_mut());
                     if s.pending_offer.get() == drag {
                         s.pending_offer.set(null_mut());
-                        s.pending_mime.set(None);
+                        s.pending_mime.set(Default::default());
                     }
                     if drag != s.data_offer.get() {
                         destroy_data_proxy(drag, 2, s.data_manager_version.get(), 1);
@@ -2136,9 +2179,9 @@ unsafe fn data_event(s: &State, object: Ptr, op: u32, args: *const Argument) {
                     } else if offered != s.data_offer.get() {
                         let rank = if offered == s.pending_offer.get() {
                             s.pending_offer.set(null_mut());
-                            s.pending_mime.replace(None)
+                            s.pending_mime.take()
                         } else {
-                            None
+                            Default::default()
                         };
                         clear_data_offer(s);
                         s.data_offer.set(offered);
@@ -2162,23 +2205,18 @@ unsafe fn data_event(s: &State, object: Ptr, op: u32, args: *const Argument) {
                 1 => {
                     let mime = (*args).string;
                     let fd = (*args.add(1)).fd;
-                    let accepted = !mime.is_null()
-                        && super::clipboard::mime_rank(CStr::from_ptr(mime).to_bytes())
-                            .is_some_and(|rank| rank < 2);
-                    if accepted {
-                        let payload = if retired {
-                            s.retired_payload.borrow()
-                        } else {
-                            s.clipboard_payload.borrow()
-                        };
-                        super::clipboard::serve(
-                            fd,
-                            payload.as_bytes(),
-                            &s.clipboard_serve_failures,
-                        );
+                    let payload = if retired {
+                        s.retired_payload.borrow()
                     } else {
-                        super::clipboard::serve(fd, &[], &s.clipboard_serve_failures);
-                    }
+                        s.clipboard_payload.borrow()
+                    };
+                    let accepted =
+                        !mime.is_null() && payload.mimes().contains(&CStr::from_ptr(mime));
+                    super::clipboard::serve(
+                        fd,
+                        if accepted { payload.bytes() } else { &[] },
+                        &s.clipboard_serve_failures,
+                    );
                 }
                 // cancelled: another selection replaced this
                 // source, whether it was the current submission
@@ -2216,15 +2254,9 @@ unsafe fn data_event(s: &State, object: Ptr, op: u32, args: *const Argument) {
                 if !mime.is_null() {
                     let advertised = CStr::from_ptr(mime).to_bytes();
                     if object == s.pending_offer.get() {
-                        s.pending_mime.set(super::clipboard::better_mime(
-                            s.pending_mime.get(),
-                            advertised,
-                        ));
+                        s.pending_mime.set(s.pending_mime.get().add(advertised));
                     } else if object == s.data_offer.get() {
-                        s.offer_mime.set(super::clipboard::better_mime(
-                            s.offer_mime.get(),
-                            advertised,
-                        ));
+                        s.offer_mime.set(s.offer_mime.get().add(advertised));
                     }
                 }
             }
@@ -2258,6 +2290,10 @@ unsafe fn seat_global_removed(s: &State, name: u32) {
             return;
         }
         s.seat_name.set(0);
+        #[cfg(feature = "ime")]
+        s.text_input_focused.set(false);
+        #[cfg(feature = "gestures")]
+        s.gestures.clear(s);
         s.input.borrow_mut().lose_pointer();
         s.input.borrow_mut().lose_keyboard();
         // The data device belongs to the seat, so it and its
@@ -2317,6 +2353,10 @@ unsafe extern "C" fn event(
 ) -> i32 {
     unsafe {
         let s = &*data.cast::<State>();
+        #[cfg(feature = "gestures")]
+        if s.gestures.dispatch(s, object, op, args) {
+            return 0;
+        }
         #[cfg(feature = "input")]
         if object == s.pointer.get() {
             pointer_event(s, op, args);
@@ -2335,17 +2375,38 @@ unsafe extern "C" fn event(
         }
         #[cfg(feature = "input")]
         if !s.text_input.get().is_null() && object == s.text_input.get() {
-            // Enter and leave drive enable and disable, each
-            // followed by commit. commit_string reaches the queue
-            // unless it repeats the text the matching key press
-            // already synthesized from the keymap. Preedit previews
-            // and surrounding-text edits stay with the compositor
-            // and the input method, by design.
             match op {
-                0 => set_text_input_enabled(s, true),
+                0 => {
+                    #[cfg(feature = "ime")]
+                    s.text_input_focused.set(true);
+                    update_text_input(s, TextInputUpdate::Enable);
+                }
                 1 => {
-                    set_text_input_enabled(s, false);
+                    #[cfg(feature = "ime")]
+                    s.text_input_focused.set(false);
+                    update_text_input(s, TextInputUpdate::Disable);
                     reset_key_session(s);
+                }
+                #[cfg(feature = "ime")]
+                2 if s.input.borrow().keyboard_focused() && s.input.borrow().ime.is_some() => {
+                    let raw = (*args).string;
+                    let text = if raw.is_null() {
+                        ""
+                    } else {
+                        CStr::from_ptr(raw).to_str().unwrap_or_default()
+                    };
+                    let selection = match (
+                        usize::try_from((*args.add(1)).int),
+                        usize::try_from((*args.add(2)).int),
+                    ) {
+                        (Ok(a), Ok(b)) => Some([a, b]),
+                        _ => None,
+                    };
+                    s.composition.borrow_mut().preview(text, selection);
+                }
+                #[cfg(feature = "ime")]
+                5 if s.input.borrow().keyboard_focused() && s.input.borrow().ime.is_some() => {
+                    s.composition.borrow_mut().done(&mut s.input.borrow_mut());
                 }
                 3 if s.input.borrow().keyboard_focused() => {
                     let text = (*args).string;
@@ -2361,6 +2422,13 @@ unsafe extern "C" fn event(
                         if duplicate {
                             return 0;
                         }
+                        #[cfg(feature = "ime")]
+                        if s.input.borrow().ime.is_some() {
+                            s.composition.borrow_mut().commit(committed);
+                        } else {
+                            s.input.borrow_mut().commit_text(committed);
+                        }
+                        #[cfg(not(feature = "ime"))]
                         for scalar in committed.chars() {
                             s.input.borrow_mut().queue_text(scalar);
                         }
@@ -2448,6 +2516,8 @@ unsafe extern "C" fn event(
                 // keyboard focus here, before any later event can arrive.
                 #[cfg(feature = "input")]
                 seat_global_removed(s, (*args).uint);
+                #[cfg(feature = "gestures")]
+                s.gestures.remove(s, (*args).uint);
                 // Losing the data device manager ends the
                 // clipboard with it, manager included.
                 #[cfg(feature = "clipboard")]
@@ -2521,6 +2591,8 @@ unsafe extern "C" fn event(
                     ),
                     #[cfg(feature = "input")]
                     b"wp_cursor_shape_manager_v1" => (&s.cursor_manager, &CURSOR_MANAGER, 1),
+                    #[cfg(feature = "gestures")]
+                    b"zwp_pointer_gestures_v1" => (&s.gestures.manager, &gestures::MANAGER, 1),
                     #[cfg(feature = "clipboard")]
                     b"wl_data_device_manager" => {
                         (&s.data_manager, &DATA_MANAGER, advertised.clamp(1, 3))
@@ -2572,6 +2644,11 @@ unsafe extern "C" fn event(
                         is_cursor_manager,
                         bind_version,
                     );
+                    #[cfg(feature = "gestures")]
+                    if name.to_bytes() == b"zwp_pointer_gestures_v1" {
+                        s.gestures.global.set((*args).uint);
+                        s.gestures.bind(s);
+                    }
                     // The manager and the seat can arrive in
                     // either order. Creating after each bind
                     // covers the last arrival, as above.
@@ -2626,6 +2703,10 @@ unsafe extern "C" fn event(
                 }
             }
             s.set_logical(logical);
+            #[cfg(feature = "ime")]
+            if logical != before {
+                s.refresh_caret();
+            }
             // The viewport destination is the logical size. Sending a
             // zero or negative pair raises a protocol error, and the
             // initial destination was set when the viewport was created.
@@ -3142,6 +3223,30 @@ impl Connection {
         None
     }
 
+    #[cfg(feature = "ime")]
+    pub fn set_ime_cursor(&self, rect: Option<[i32; 4]>) -> DrawResult {
+        let s = &self.state;
+        let old = s.input.borrow().ime;
+        if old == rect {
+            return Ok(());
+        }
+        if old.is_some() && rect.is_none() {
+            s.composition.borrow_mut().cancel(&mut s.input.borrow_mut());
+        }
+        s.input.borrow_mut().ime = rect;
+        if s.text_input_focused.get() {
+            // The first commit after enable determines whether the compositor
+            // accepts cursor rectangles. Moving a live caret must not reset IME.
+            let update = if old.is_some() && rect.is_some() {
+                TextInputUpdate::MoveCaret
+            } else {
+                TextInputUpdate::Enable
+            };
+            update_text_input(s, update);
+        }
+        Ok(())
+    }
+
     connection_methods!(apply_bounds);
 
     pub fn native_handle(&self) -> NativeHandle<'_> {
@@ -3185,8 +3290,31 @@ impl Connection {
     /// next redraw.
     #[cfg(feature = "clipboard")]
     pub fn set_clipboard_text(&self, text: &str) -> DrawResult {
-        use super::clipboard::{OFFERED_MIMES, check_set_text};
-        check_set_text(text)?;
+        super::clipboard::check_set_text(text)?;
+        use super::clipboard::Payload;
+        let mut bytes = String::new();
+        if self.state.retired_source.get().is_null()
+            && let Payload::Text(old) = &mut *self.state.retired_payload.borrow_mut()
+        {
+            std::mem::swap(old, &mut bytes);
+            bytes.clear();
+        }
+        bytes
+            .try_reserve(text.len())
+            .map_err(|_| Error::OutOfMemory)?;
+        bytes.push_str(text);
+        self.publish(Payload::Text(bytes))
+    }
+
+    #[cfg(feature = "clipboard-image")]
+    pub fn set_clipboard_image(&self, image: &crate::Image) -> DrawResult {
+        self.publish(super::clipboard::Payload::Bitmap(
+            super::clipboard::bitmap::encode(image)?,
+        ))
+    }
+
+    #[cfg(feature = "clipboard")]
+    fn publish(&self, value: super::clipboard::Payload) -> DrawResult {
         let s = &self.state;
         let serial = match s.drag_serial.get() {
             0 => s.pointer_serial.get(),
@@ -3223,7 +3351,7 @@ impl Connection {
             // drag-and-drop sources, and this source owns the
             // selection. Offer and set_selection construct
             // nothing, so their interface stays null.
-            for mime in OFFERED_MIMES {
+            for mime in value.mimes() {
                 wl_proxy_marshal_flags(source, 0, null(), version, 0, mime.as_ptr());
             }
             // Decide what the new submission displaces. A
@@ -3245,15 +3373,13 @@ impl Connection {
                 let mut retired = s.retired_payload.borrow_mut();
                 let mut payload = s.clipboard_payload.borrow_mut();
                 std::mem::swap(&mut *retired, &mut *payload);
-                payload.clear();
-                payload.push_str(text);
+                *payload = value;
                 s.retired_source.set(previous);
                 null_mut()
             } else {
                 let previous = s.data_source.replace(source);
                 let mut payload = s.clipboard_payload.borrow_mut();
-                payload.clear();
-                payload.push_str(text);
+                *payload = value;
                 previous
             };
             wl_proxy_marshal_flags(s.data_device.get(), 1, null(), version, 0, source, serial);
@@ -3295,24 +3421,45 @@ impl Connection {
     /// reject a complete reply.
     #[cfg(feature = "clipboard")]
     pub fn clipboard_text(&self, out: &mut String) -> DrawResult<bool> {
-        use super::clipboard::{
-            decode_utf8_into, make_pipe, mime_for_rank, read_reply, transfer_token,
-        };
+        let value = self.receive(
+            |formats| formats.text.map(super::clipboard::mime_for_rank),
+            c"text/plain",
+            |bytes| super::clipboard::decode_utf8_into(out, bytes),
+        )?;
+        Ok(value.is_some())
+    }
+
+    #[cfg(feature = "clipboard-image")]
+    pub fn clipboard_image(&self) -> DrawResult<Option<crate::Image>> {
+        self.receive(
+            |formats| formats.bitmap.then_some(c"image/bmp"),
+            c"image/bmp",
+            super::clipboard::bitmap::decode,
+        )
+    }
+
+    #[cfg(feature = "clipboard")]
+    fn receive<T>(
+        &self,
+        select: impl FnOnce(super::clipboard::Formats) -> Option<&'static CStr>,
+        local: &CStr,
+        decode: impl FnOnce(&[u8]) -> DrawResult<T>,
+    ) -> DrawResult<Option<T>> {
+        use super::clipboard::{make_pipe, read_reply, transfer_token};
         use std::os::fd::AsRawFd;
         let s = &self.state;
         self.dispatch_timed(Some(Duration::ZERO), None)
             .map_err(|_| Error::Clipboard)?;
-        let (offer, rank) = (s.data_offer.get(), s.offer_mime.get());
-        if offer.is_null() || rank.is_none() {
-            if !s.data_source.get().is_null() && offer.is_null() {
-                let payload = s.clipboard_payload.borrow();
-                decode_utf8_into(out, payload.as_bytes())?;
-                return Ok(true);
+        let offer = s.data_offer.get();
+        if offer.is_null() {
+            let payload = s.clipboard_payload.borrow();
+            if !s.data_source.get().is_null() && payload.mimes().contains(&local) {
+                return decode(payload.bytes()).map(Some);
             }
-            return Ok(false);
+            return Ok(None);
         }
-        let Some(rank) = rank else {
-            return Ok(false);
+        let Some(mime) = select(s.offer_mime.get()) else {
+            return Ok(None);
         };
         let (read_end, write_end) = make_pipe().ok_or(Error::Clipboard)?;
         // Watch this transfer's pipe before requesting it, so
@@ -3334,7 +3481,7 @@ impl Connection {
                 null(),
                 version,
                 0,
-                mime_for_rank(rank).as_ptr(),
+                mime.as_ptr(),
                 write_end.as_raw_fd(),
             );
         }
@@ -3359,8 +3506,7 @@ impl Connection {
         if short_delivery {
             return Err(Error::Clipboard);
         }
-        decode_utf8_into(out, &bytes)?;
-        Ok(true)
+        decode(&bytes).map(Some)
     }
 
     pub fn decorations(&self) -> Option<Decorations> {
@@ -4582,6 +4728,12 @@ impl Drop for Connection {
                 }
             }
             for proxy in [
+                #[cfg(feature = "gestures")]
+                s.gestures.swipe.get(),
+                #[cfg(feature = "gestures")]
+                s.gestures.pinch.get(),
+                #[cfg(feature = "gestures")]
+                s.gestures.manager.get(),
                 s.callback.get(),
                 // The decoration object must die before its toplevel.
                 s.decoration.get(),
@@ -4636,6 +4788,27 @@ impl Drop for Connection {
         }
     }
 }
+
+#[cfg(feature = "ime")]
+fn logical_caret(s: &State, [x, y, w, h]: [i32; 4]) -> [i32; 4] {
+    let [pw, ph] = s.pixels.get();
+    let [lw, lh] = s.logical.get();
+    let map = |v: i32, p: i32, l: i32| {
+        (i64::from(v) * i64::from(l) / i64::from(p.max(1)))
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    };
+    [
+        map(x, pw, lw),
+        map(y, ph, lh),
+        map(w, pw, lw).max(1),
+        map(h, ph, lh).max(1),
+    ]
+}
+
+#[cfg(feature = "ime")]
+mod composition;
+#[cfg(feature = "gestures")]
+mod gestures;
 
 #[cfg(test)]
 mod tests {
@@ -4865,6 +5038,103 @@ mod tests {
         (keyboard, surface)
     }
 
+    #[cfg(any(feature = "ime", feature = "gestures"))]
+    fn private_wire(interface: &'static Interface, run: impl FnOnce(&Connection, Ptr)) -> Vec<u8> {
+        use std::{io::Read, os::fd::IntoRawFd, os::unix::net::UnixStream};
+        unsafe extern "C" {
+            fn wl_display_connect_to_fd(fd: i32) -> Ptr;
+            fn wl_proxy_create(factory: Ptr, interface: *const Interface) -> Ptr;
+        }
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let mut bytes = Vec::new();
+        // SAFETY: The private socket transfers to libwayland. The connection
+        // owns the display and its proxy until all requests have been flushed.
+        unsafe {
+            let display = wl_display_connect_to_fd(client.into_raw_fd());
+            assert!(!display.is_null());
+            let mut connection = fake_connection();
+            connection.display = display;
+            let proxy = wl_proxy_create(display, interface);
+            assert!(!proxy.is_null());
+            run(&connection, proxy);
+            assert!(wl_display_flush(display) >= 0);
+        }
+        peer.read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[cfg(feature = "gestures")]
+    #[test]
+    fn removing_gesture_manager_cancels_active_swipe_once() {
+        use crate::{Gesture, GesturePhase};
+        private_wire(&gestures::SWIPE, |connection, swipe| {
+            let s = &connection.state;
+            s.gestures.swipe.set(swipe);
+            s.gestures.global.set(17);
+            s.registry.set(fake(s, 8));
+            s.surface.set(fake(s, 16));
+            // SAFETY: The begin and registry removal payloads match their wire layouts.
+            unsafe {
+                send(
+                    s,
+                    swipe,
+                    0,
+                    &[uint(1), uint(2), object(s.surface.get()), uint(3)],
+                );
+                send(s, s.registry.get(), 1, &[uint(17)]);
+                send(s, s.registry.get(), 1, &[uint(17)]);
+            }
+            s.registry.set(null_mut());
+            assert_eq!(
+                queued(s),
+                [GesturePhase::Begin, GesturePhase::Cancel].map(|phase| InputEvent::Gesture {
+                    phase,
+                    gesture: Gesture::Swipe { delta: [0.; 2] }
+                })
+            );
+        });
+    }
+
+    #[cfg(feature = "ime")]
+    #[test]
+    fn first_caret_joins_enable_and_motion_preserves_composition() {
+        // SAFETY: Enter and leave each carry one opaque surface argument.
+        let bytes = private_wire(&TEXT_INPUT, |connection, proxy| unsafe {
+            let s = &connection.state;
+            s.text_input.set(proxy);
+            s.set_logical([100, 100]);
+            send(s, proxy, 0, &[object(fake(s, 16))]);
+            connection.set_ime_cursor(Some([3, 4, 1, 16])).unwrap();
+            connection.set_ime_cursor(Some([5, 4, 1, 16])).unwrap();
+            s.set_scale120(240);
+            connection.set_ime_cursor(Some([5, 4, 1, 16])).unwrap();
+            connection.set_ime_cursor(None).unwrap();
+            send(s, proxy, 1, &[object(fake(s, 16))]);
+            connection.set_ime_cursor(Some([7, 4, 1, 16])).unwrap();
+            send(s, proxy, 0, &[object(fake(s, 16))]);
+        });
+        let mut wire = bytes.as_slice();
+        let mut ops = Vec::new();
+        while !wire.is_empty() {
+            let header = u32::from_ne_bytes(wire[4..8].try_into().unwrap());
+            if ops.len() == 7 {
+                assert_eq!(header as u16, 6);
+                let coords = wire[8..24]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(i32::from_ne_bytes);
+                assert!(coords.eq([2, 2, 1, 8]));
+            }
+            ops.push(header as u16);
+            let len = (header >> 16) as usize;
+            assert!(len >= 8);
+            wire = &wire[len..];
+        }
+        assert_eq!(ops, [1, 7, 1, 6, 7, 6, 7, 6, 7, 1, 7, 2, 7, 1, 6, 7]);
+    }
+
     fn fake_connection() -> Connection {
         Connection {
             display: null_mut(),
@@ -5046,6 +5316,127 @@ mod tests {
                 assert!(!s.close.get(), "enabled={enabled}");
                 assert!(queued(&s).is_empty(), "enabled={enabled}");
             }
+        }
+
+        #[cfg(feature = "gestures")]
+        #[test]
+        fn pinch_is_relative_and_scoped_to_the_surface() {
+            use crate::{Gesture, GesturePhase};
+            let s = State::default();
+            let (_, surface) = keyboard_and_surface(&s);
+            let pinch = fake(&s, 32);
+            s.gestures.pinch.set(pinch);
+            let update = [uint(3), fixed(0.), fixed(0.), fixed(1.5), fixed(90.)];
+            // SAFETY: Each argument array follows the v1 pinch descriptor.
+            unsafe {
+                send(&s, pinch, 1, &update);
+                assert!(queued(&s).is_empty());
+                send(&s, pinch, 0, &[uint(1), uint(2), object(surface), uint(2)]);
+                send(&s, pinch, 1, &update);
+                send(&s, pinch, 1, &update);
+                send(&s, pinch, 2, &[uint(4), uint(5), int(1)]);
+            }
+            let events = queued(&s);
+            assert_eq!(events.len(), 4);
+            assert!(matches!(
+                events[0],
+                InputEvent::Gesture {
+                    phase: GesturePhase::Begin,
+                    ..
+                }
+            ));
+            assert!(
+                matches!(events[1],InputEvent::Gesture{gesture:Gesture::Pinch{scale:1.5,rotation,..},..} if rotation==std::f32::consts::FRAC_PI_2)
+            );
+            assert!(matches!(
+                events[2],
+                InputEvent::Gesture {
+                    gesture: Gesture::Pinch { scale: 1., .. },
+                    ..
+                }
+            ));
+            assert!(matches!(
+                events[3],
+                InputEvent::Gesture {
+                    phase: GesturePhase::Cancel,
+                    ..
+                }
+            ));
+        }
+
+        #[cfg(feature = "ime")]
+        #[test]
+        fn portuguese_ime_commit_follows_preedit() {
+            let s = State::default();
+            focused_keyboard(&s);
+            s.input.borrow_mut().ime = Some([0, 0, 1, 20]);
+            let input = fake(&s, 24);
+            s.text_input.set(input);
+            // SAFETY: Text input v3 strings are live C strings for the dispatch.
+            unsafe {
+                send(
+                    &s,
+                    input,
+                    2,
+                    &[
+                        Argument {
+                            string: c"ã".as_ptr(),
+                        },
+                        int(0),
+                        int(2),
+                    ],
+                );
+                assert!(queued(&s).is_empty());
+                send(&s, input, 5, &[uint(1)]);
+                send(
+                    &s,
+                    input,
+                    3,
+                    &[Argument {
+                        string: c"ação".as_ptr(),
+                    }],
+                );
+                send(&s, input, 5, &[uint(2)]);
+            }
+            let events = queued(&s);
+            assert!(
+                matches!(events[0],InputEvent::TextPreedit{text,selection:Some([0,2])} if text.as_str()=="ã")
+            );
+            assert!(matches!(events[2],InputEvent::TextCommit{text} if text.as_str()=="ação"));
+        }
+
+        #[cfg(feature = "clipboard-image")]
+        #[test]
+        fn data_source_serves_bitmap_through_a_real_pipe() {
+            use crate::platform::clipboard::{Payload, bitmap, make_pipe};
+            use std::io::Read;
+            use std::os::fd::IntoRawFd;
+            let s = State::default();
+            let source = fake(&s, 24);
+            s.data_source.set(source);
+            let image = crate::Image::new(1, 1, &[8, 32, 115, 42]).unwrap();
+            s.clipboard_payload
+                .replace(Payload::Bitmap(bitmap::encode(&image).unwrap()));
+            let (rd, wr) = make_pipe().unwrap();
+            // SAFETY: send consumes the write descriptor just as a compositor does.
+            unsafe {
+                send(
+                    &s,
+                    source,
+                    1,
+                    &[
+                        Argument {
+                            string: c"image/bmp".as_ptr(),
+                        },
+                        Argument {
+                            fd: wr.into_raw_fd(),
+                        },
+                    ],
+                );
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::from(rd).read_to_end(&mut bytes).unwrap();
+            assert_eq!(bitmap::decode(&bytes).unwrap().pixels(), image.pixels());
         }
 
         #[test]

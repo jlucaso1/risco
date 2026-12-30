@@ -7,8 +7,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use risco::{
-    Color, Decorations, DrawResult, Event, INPUT_QUEUE_CAPACITY, InputEvent, Key, PointerButton,
-    ResizeEdge, Scene, WindowOptions, with_window_options,
+    Color, Decorations, DrawResult, Event, InputEvent, Key, PointerButton, ResizeEdge, Scene,
+    WindowOptions, with_window_options,
 };
 
 const BAR: Color = [31, 41, 66, 255];
@@ -44,7 +44,6 @@ fn main() -> DrawResult {
     with_window_options::<3, _>(options, |window, renderer| {
         window.set_close_on_escape(false);
         let mut scene = Scene::default();
-        let mut events = [InputEvent::PointerLeave; INPUT_QUEUE_CAPACITY];
         let mut pointer: Option<[f32; 2]> = None;
         let mut server_decorations = false;
         let mut fullscreen = false;
@@ -53,7 +52,7 @@ fn main() -> DrawResult {
             // A custom title bar only makes sense while the
             // compositor is not drawing its own frame.
             let client_frame = window.decorations() != Some(Decorations::ServerSide);
-            for &event in window.drain_input(&mut events) {
+            while let Some(event) = window.next_input() {
                 match event {
                     InputEvent::PointerEnter { position }
                     | InputEvent::PointerMotion { position } => pointer = Some(position),

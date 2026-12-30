@@ -182,7 +182,11 @@ pub struct DynGlyphInfo {
     test,
     any(
         feature = "vulkan-host",
-        all(any(target_os = "linux", target_os = "windows"), feature = "window")
+        feature = "metal-host",
+        all(
+            any(target_os = "linux", target_os = "windows", target_os = "macos"),
+            feature = "window"
+        )
     )
 ))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,7 +273,11 @@ pub struct DynamicFont {
     fallback: Option<char>,
     #[cfg(any(
         feature = "vulkan-host",
-        all(any(target_os = "linux", target_os = "windows"), feature = "window")
+        feature = "metal-host",
+        all(
+            any(target_os = "linux", target_os = "windows", target_os = "macos"),
+            feature = "window"
+        )
     ))]
     font_id: u64,
     pixel_size: u32,
@@ -318,7 +326,11 @@ const MAX_KERN_ENTRIES: usize = 8192;
 /// headless fonts mint no identity.
 #[cfg(any(
     feature = "vulkan-host",
-    all(any(target_os = "linux", target_os = "windows"), feature = "window")
+    feature = "metal-host",
+    all(
+        any(target_os = "linux", target_os = "windows", target_os = "macos"),
+        feature = "window"
+    )
 ))]
 static NEXT_FONT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -334,7 +346,11 @@ fn rect_union(a: AtlasRect, b: AtlasRect) -> AtlasRect {
 
 #[cfg(any(
     feature = "vulkan-host",
-    all(any(target_os = "linux", target_os = "windows"), feature = "window")
+    feature = "metal-host",
+    all(
+        any(target_os = "linux", target_os = "windows", target_os = "macos"),
+        feature = "window"
+    )
 ))]
 fn mint_font_id() -> DrawResult<u64> {
     use std::sync::atomic::Ordering;
@@ -376,7 +392,11 @@ impl DynamicFont {
         budget.validate()?;
         #[cfg(any(
             feature = "vulkan-host",
-            all(any(target_os = "linux", target_os = "windows"), feature = "window")
+            feature = "metal-host",
+            all(
+                any(target_os = "linux", target_os = "windows", target_os = "macos"),
+                feature = "window"
+            )
         ))]
         let font_id = mint_font_id()?;
         let library = Library::init()?;
@@ -419,7 +439,11 @@ impl DynamicFont {
             fallback,
             #[cfg(any(
                 feature = "vulkan-host",
-                all(any(target_os = "linux", target_os = "windows"), feature = "window")
+                feature = "metal-host",
+                all(
+                    any(target_os = "linux", target_os = "windows", target_os = "macos"),
+                    feature = "window"
+                )
             ))]
             font_id,
             pixel_size,
@@ -521,7 +545,11 @@ impl DynamicFont {
         feature = "font-provider",
         any(
             feature = "vulkan-host",
-            all(any(target_os = "linux", target_os = "windows"), feature = "window")
+            feature = "metal-host",
+            all(
+                any(target_os = "linux", target_os = "windows", target_os = "macos"),
+                feature = "window"
+            )
         )
     ))]
     pub(crate) fn atlas_pixels(&self) -> &[u8] {
@@ -533,7 +561,11 @@ impl DynamicFont {
         feature = "font-provider",
         any(
             feature = "vulkan-host",
-            all(any(target_os = "linux", target_os = "windows"), feature = "window")
+            feature = "metal-host",
+            all(
+                any(target_os = "linux", target_os = "windows", target_os = "macos"),
+                feature = "window"
+            )
         )
     ))]
     pub(crate) fn atlas_revision(&self) -> u64 {
@@ -542,7 +574,11 @@ impl DynamicFont {
 
     #[cfg(any(
         feature = "vulkan-host",
-        all(any(target_os = "linux", target_os = "windows"), feature = "window")
+        feature = "metal-host",
+        all(
+            any(target_os = "linux", target_os = "windows", target_os = "macos"),
+            feature = "window"
+        )
     ))]
     pub(crate) const fn font_id(&self) -> u64 {
         self.font_id
@@ -552,7 +588,11 @@ impl DynamicFont {
         test,
         any(
             feature = "vulkan-host",
-            all(any(target_os = "linux", target_os = "windows"), feature = "window")
+            feature = "metal-host",
+            all(
+                any(target_os = "linux", target_os = "windows", target_os = "macos"),
+                feature = "window"
+            )
         )
     ))]
     pub(crate) fn atlas_upload_since(&self, since: u64) -> AtlasUpload {

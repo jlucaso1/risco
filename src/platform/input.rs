@@ -13,9 +13,9 @@
 /// Fixed number of events the input queue can hold.
 pub const INPUT_QUEUE_CAPACITY: usize = 64;
 
-/// A key by its Linux evdev code from `linux/input-event-codes.h`. Both
+/// A key by its Linux evdev code from `linux/input-event-codes.h`. The
 /// platform dispatchers translate physical keys to these values, so the
-/// constants mean the same key on Linux and Windows. Codes without a
+/// constants mean the same key on Linux, Windows and macOS. Codes without a
 /// named constant stay usable as `Key(code)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Key(pub u32);
@@ -182,7 +182,7 @@ pub enum InputEvent {
         axis: PointerAxis,
         /// Scroll delta in buffer pixels, the same unit as pointer
         /// positions. Positive vertical means down and positive
-        /// horizontal means right on both platforms. Each event keeps
+        /// horizontal means right on all platforms. Each event keeps
         /// its own delta, fractional values included.
         ///
         /// On Wayland the protocol value is already in surface-local
@@ -223,12 +223,37 @@ pub enum InputEvent {
     /// input method commit is accepted for the focus, so typing
     /// works without one; a commit repeating a translated press
     /// is dropped, and without the system keymap library only
-    /// commits deliver text. Windows uses `WM_CHAR`. Composition
-    /// previews are not delivered. Control scalars other than
+    /// commits deliver text. Windows uses `WM_CHAR`. AppKit uses the active keyboard layout.
+    /// A configured IME cursor switches to composition events. Control scalars other than
     /// `'\r'`, `'\n'` and `'\t'` drop, the physical `Key` still
     /// arrives (handle one or the other, not both), and excess
     /// scalars under queue pressure drop counted, without reset.
     Text(char),
+    /// Trackpad or touch input from the native gesture recognizer.
+    #[cfg(feature = "gestures")]
+    Gesture {
+        /// Movement or transform.
+        gesture: super::Gesture,
+        /// Boundary, update or inertial motion.
+        phase: super::GesturePhase,
+    },
+    /// A native menu or editing shortcut requested an action.
+    #[cfg(feature = "ime")]
+    Edit(super::EditCommand),
+    /// Confirmed text for a window with an active IME cursor.
+    #[cfg(feature = "ime")]
+    TextCommit {
+        /// One part of the committed string.
+        text: super::TextChunk,
+    },
+    /// Replace composition text. An empty string removes the preview.
+    #[cfg(feature = "ime")]
+    TextPreedit {
+        /// One part of the preview.
+        text: super::TextChunk,
+        /// Anchor and cursor in UTF-8 bytes of the whole preview.
+        selection: Option<[u32; 2]>,
+    },
     /// Input state became unknowable, through queue overflow or a held set
     /// overflow. Clear drags, held keys and pressed buttons on receipt.
     Reset,
@@ -240,6 +265,16 @@ impl InputEvent {
     }
 
     fn is_expendable(self) -> bool {
+        #[cfg(feature = "gestures")]
+        if matches!(
+            self,
+            Self::Gesture {
+                phase: super::GesturePhase::Update | super::GesturePhase::Momentum,
+                ..
+            }
+        ) {
+            return true;
+        }
         matches!(self, Self::PointerMotion { .. } | Self::PointerAxis { .. })
     }
 }
@@ -350,7 +385,7 @@ impl InputQueue {
         event
     }
 
-    /// Multiply queued pointer positions and scroll deltas by a
+    /// Multiply queued positions and pixel deltas by a
     /// per-axis factor, so events queued at the old buffer scale
     /// still mean the same logical point at the new scale.
     #[cfg(any(not(windows), test))]
@@ -361,6 +396,15 @@ impl InputQueue {
                 Some(
                     InputEvent::PointerEnter { position } | InputEvent::PointerMotion { position },
                 ) => *position = [position[0] * factor[0], position[1] * factor[1]],
+                #[cfg(feature = "gestures")]
+                Some(InputEvent::Gesture { gesture, .. }) => {
+                    let delta = match gesture {
+                        super::Gesture::Pinch { delta, .. } => delta,
+                        super::Gesture::Swipe { delta } if !cfg!(target_os = "macos") => delta,
+                        _ => continue,
+                    };
+                    *delta = [delta[0] * factor[0], delta[1] * factor[1]];
+                }
                 Some(InputEvent::PointerAxis { axis, value }) => {
                     *value *= factor[usize::from(*axis != PointerAxis::HORIZONTAL)];
                 }
@@ -460,10 +504,28 @@ pub(crate) struct InputTracker {
     pointer_focused: bool,
     keyboard_focused: bool,
     dirty: bool,
+    #[cfg(feature = "ime")]
+    pub(super) ime: Option<[i32; 4]>,
     escape_policy: EscapePolicy,
 }
 
 impl InputTracker {
+    #[cfg(feature = "ime")]
+    pub(super) fn admit_text(&mut self, needed: usize) -> bool {
+        let free = INPUT_QUEUE_CAPACITY - self.queue.len;
+        if needed <= free {
+            return true;
+        }
+        let disposable = (0..self.queue.len)
+            .filter(|&i| self.queue.at(i).is_some_and(InputEvent::is_expendable))
+            .count();
+        if needed <= free + disposable {
+            return true;
+        }
+        self.queue.dropped = self.queue.dropped.saturating_add(1);
+        false
+    }
+
     pub(crate) fn queue(&mut self, event: InputEvent) -> bool {
         let queued = self.queue.push(event);
         self.dirty |= queued;
@@ -527,7 +589,7 @@ impl InputTracker {
         &self.held_keys
     }
 
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) fn held_buttons(&self) -> &HeldCodes {
         &self.held_buttons
     }
@@ -554,7 +616,25 @@ impl InputTracker {
     /// code cannot join a full held set.
     pub(crate) fn press_key_event(&mut self, code: u32) -> bool {
         if self.held_keys.contains(code) || self.held_keys.press(code) {
-            self.queue(key_ctor(code, true))
+            let queued = self.queue(key_ctor(code, true));
+            #[cfg(all(feature = "ime", not(target_os = "macos")))]
+            if self.ime.is_some()
+                && (self.held_keys.contains(Key::LEFT_CONTROL.0)
+                    || self.held_keys.contains(Key::RIGHT_CONTROL.0))
+                && !self.held_keys.contains(Key::RIGHT_ALT.0)
+                && !self.held_keys.contains(Key::LEFT_ALT.0)
+            {
+                use super::EditCommand;
+                let command = match Key(code) {
+                    Key::X => EditCommand::Cut,
+                    Key::C => EditCommand::Copy,
+                    Key::V => EditCommand::Paste,
+                    Key::A => EditCommand::SelectAll,
+                    _ => return queued,
+                };
+                self.queue(InputEvent::Edit(command));
+            }
+            queued
         } else {
             self.queue_reset()
         }
@@ -574,6 +654,11 @@ impl InputTracker {
     pub(crate) fn queue_text(&mut self, text: char) -> bool {
         if text.is_control() && !matches!(text, '\r' | '\n' | '\t') {
             return false;
+        }
+        #[cfg(feature = "ime")]
+        if self.ime.is_some() {
+            self.commit_text(text.encode_utf8(&mut [0; 4]));
+            return true;
         }
         self.queue(InputEvent::Text(text))
     }
@@ -687,6 +772,22 @@ mod tests {
         for i in 0..count {
             assert!(push(key(30 + i as u32)));
         }
+    }
+
+    #[cfg(all(feature = "ime", not(target_os = "macos")))]
+    #[test]
+    fn shortcuts_are_typed_only_for_active_text_fields() {
+        let mut input = InputTracker::default();
+        input.press_key_event(Key::LEFT_CONTROL.0);
+        input.press_key_event(Key::C.0);
+        input.ime = Some([0, 0, 2, 14]);
+        input.press_key_event(Key::V.0);
+        let mut events = [InputEvent::Reset; 6];
+        assert_eq!(input.drain_into(&mut events), 4);
+        assert_eq!(
+            events[3],
+            InputEvent::Edit(super::super::EditCommand::Paste)
+        );
     }
 
     #[test]
@@ -1154,6 +1255,39 @@ mod tests {
         assert!(held.contains(129));
         assert!(!held.contains(130));
         assert!(!held.press(200));
+    }
+
+    #[cfg(feature = "gestures")]
+    #[test]
+    fn queued_gesture_units_follow_the_backend() {
+        use crate::{Gesture, GesturePhase};
+        let mut queue = InputQueue::default();
+        let events = |pinch, swipe| {
+            [
+                Gesture::Pinch {
+                    scale: 1.5,
+                    rotation: 0.5,
+                    delta: pinch,
+                },
+                Gesture::Swipe { delta: swipe },
+            ]
+            .map(|gesture| InputEvent::Gesture {
+                gesture,
+                phase: GesturePhase::Update,
+            })
+        };
+        for e in events([3., 4.], [1., -1.]) {
+            queue.push(e);
+        }
+        queue.rescale_positions([2., 0.5]);
+        let mut out = [InputEvent::Reset; 2];
+        assert_eq!(queue.drain_into(&mut out), 2);
+        let swipe = if cfg!(target_os = "macos") {
+            [1., -1.]
+        } else {
+            [2., -0.5]
+        };
+        assert_eq!(out, events([6., 2.], swipe));
     }
 
     #[test]

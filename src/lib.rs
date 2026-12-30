@@ -1,57 +1,87 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![cfg_attr(feature = "soft", feature(portable_simd))]
 #![cfg_attr(
-    all(any(target_os = "linux", target_os = "windows"), feature = "window"),
+    all(any(target_os = "linux", target_os = "windows", target_os = "macos"), feature = "window"),
     doc = include_str!("../README.md")
 )]
 #![cfg_attr(
-    not(all(any(target_os = "linux", target_os = "windows"), feature = "window")),
+    not(all(
+        any(target_os = "linux", target_os = "windows", target_os = "macos"),
+        feature = "window"
+    )),
     doc = "Retained 2D and 3D drawing batches, with optional native windows \
-           and a Vulkan renderer."
+           and CPU, Vulkan and Metal renderers."
 )]
 #![cfg_attr(all(not(feature = "std"), not(test)), no_std)]
 
 extern crate alloc;
 
-#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows", target_os = "macos"),
+    feature = "window"
+))]
 mod platform;
 #[cfg(all(
-    any(target_os = "linux", target_os = "windows"),
+    any(target_os = "linux", target_os = "windows", target_os = "macos"),
     feature = "window",
     feature = "soft-present"
 ))]
 pub use platform::CpuFrame;
-#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "wake"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows", target_os = "macos"),
+    feature = "wake"
+))]
 pub use platform::RedrawHandle;
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "embed"))]
 pub use platform::{BorrowedVulkan, ExternalRenderer, ExternalWindow};
-#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows", target_os = "macos"),
+    feature = "window"
+))]
 pub use platform::{
     Control, Decorations, Event, Frame, NativeHandle, Pacing, Renderer, Window, WindowCapabilities,
     WindowOptions, WindowState, run, run_with_options, with_window, with_window_options,
 };
-#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "input"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows", target_os = "macos"),
+    feature = "input"
+))]
 pub use platform::{
     CursorShape, INPUT_QUEUE_CAPACITY, InputEvent, Key, PointerAxis, PointerButton, ResizeEdge,
 };
 #[cfg(all(
-    any(target_os = "linux", target_os = "windows"),
+    any(target_os = "linux", target_os = "windows", target_os = "macos"),
     feature = "window",
     any(feature = "soft-present", feature = "vulkan-damage")
 ))]
 pub use platform::{Damage, DamageRect};
 #[cfg(all(
-    any(target_os = "linux", target_os = "windows"),
+    any(target_os = "macos", target_os = "linux", windows),
+    feature = "ime"
+))]
+pub use platform::{EditCommand, TextChunk};
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", windows),
+    feature = "gestures"
+))]
+pub use platform::{Gesture, GesturePhase};
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows", target_os = "macos"),
     feature = "window",
     feature = "soft-present"
 ))]
 pub use platform::{with_cpu_window, with_cpu_window_options};
 
-#[cfg(all(feature = "vulkan-host", not(feature = "window")))]
+#[cfg(all(
+    any(feature = "metal-host", feature = "vulkan-host"),
+    not(feature = "window")
+))]
 #[path = "platform/portable.rs"]
 mod platform;
 #[cfg(feature = "vulkan-host")]
 pub use platform::{CallingConvention, VulkanRenderer, VulkanTarget};
+#[cfg(feature = "metal-host")]
+pub use platform::{MetalRenderer, MetalTarget};
 
 use alloc::vec::Vec;
 use core::{
@@ -149,12 +179,12 @@ pub use paint::{Paint, PaintFilter, Solid, TexturePaint};
 #[cfg(feature = "textures")]
 pub use texture::{Texture, TexturedBatch, TexturedVertex};
 #[cfg(all(
-    any(target_os = "linux", target_os = "windows"),
+    any(target_os = "linux", target_os = "windows", target_os = "macos"),
     feature = "vector-font"
 ))]
 mod vector_font;
 #[cfg(all(
-    any(target_os = "linux", target_os = "windows"),
+    any(target_os = "linux", target_os = "windows", target_os = "macos"),
     feature = "vector-font"
 ))]
 pub use vector_font::{
@@ -253,7 +283,10 @@ pub(crate) fn color01(color: Color) -> [f64; 4] {
 
 /// Every vertex alpha is 255. Interpolated fragment alpha is then
 /// exactly one, where source-over writes the source unchanged.
-#[cfg(any(feature = "vulkan-host", feature = "window"))]
+#[cfg(any(
+    feature = "vulkan-host",
+    all(feature = "window", not(target_os = "macos"))
+))]
 #[inline]
 pub(crate) fn vertices_opaque(vertices: &[Vertex]) -> bool {
     vertices.iter().all(|vertex| vertex.color[3] == 255)
@@ -464,7 +497,11 @@ pub(crate) fn checked_rgba_bytes(width: u32, height: u32) -> Option<usize> {
     feature = "textures",
     all(
         feature = "mesh3d",
-        any(feature = "vulkan-host", feature = "window", test)
+        any(
+            feature = "vulkan-host",
+            all(feature = "window", not(target_os = "macos")),
+            test
+        )
     )
 ))]
 pub(crate) fn mint_id(counter: &core::sync::atomic::AtomicU64) -> DrawResult<u64> {
@@ -932,22 +969,53 @@ impl Camera {
 }
 
 /// Near plane of the shared camera projection.
-#[cfg(any(feature = "vulkan-host", feature = "window", feature = "soft"))]
+#[cfg(any(
+    feature = "metal-host",
+    feature = "vulkan-host",
+    all(feature = "window", not(target_os = "macos")),
+    feature = "metal",
+    feature = "soft"
+))]
 pub(crate) const NEAR: f64 = 1.;
 /// Far plane of the shared camera projection.
-#[cfg(any(feature = "vulkan-host", feature = "window", feature = "soft"))]
+#[cfg(any(
+    feature = "metal-host",
+    feature = "vulkan-host",
+    all(feature = "window", not(target_os = "macos")),
+    feature = "metal",
+    feature = "soft"
+))]
 pub(crate) const FAR: f64 = 64.;
 /// Half-height of the shared camera projection at unit distance.
-#[cfg(any(feature = "vulkan-host", feature = "window", feature = "soft"))]
+#[cfg(any(
+    feature = "metal-host",
+    feature = "vulkan-host",
+    all(feature = "window", not(target_os = "macos")),
+    feature = "metal",
+    feature = "soft"
+))]
 pub(crate) const HALF_HEIGHT: f64 = 0.5;
 /// Backdrop depth test value shared by the Vulkan pipelines and
 /// the soft CPU renderer. One D16 step below the depth clear
 /// value, so it passes where nothing wrote depth and fails
 /// behind any world fragment closer than the far plane.
-#[cfg(any(feature = "vulkan-host", feature = "window", feature = "soft"))]
+#[cfg(any(
+    feature = "metal-host",
+    feature = "vulkan-host",
+    all(feature = "window", not(target_os = "macos")),
+    feature = "metal",
+    feature = "soft",
+    all(feature = "pixel", feature = "window")
+))]
 pub(crate) const BACKDROP_DEPTH: f32 = 65534. / 65535.;
 
-#[cfg(any(feature = "vulkan-host", feature = "window", feature = "soft"))]
+#[cfg(any(
+    feature = "metal-host",
+    feature = "vulkan-host",
+    all(feature = "window", not(target_os = "macos")),
+    feature = "metal",
+    feature = "soft"
+))]
 fn half_width(width: u32, height: u32) -> f64 {
     HALF_HEIGHT * f64::from(width) / f64::from(height)
 }
@@ -956,7 +1024,13 @@ fn half_width(width: u32, height: u32) -> f64 {
 /// and the soft CPU renderer, so both targets project with the
 /// same math. Near 1 and far 64. The Y axis flips for the Vulkan
 /// framebuffer convention the pipelines use.
-#[cfg(any(feature = "vulkan-host", feature = "window", feature = "soft"))]
+#[cfg(any(
+    feature = "metal-host",
+    feature = "vulkan-host",
+    all(feature = "window", not(target_os = "macos")),
+    feature = "metal",
+    feature = "soft"
+))]
 pub(crate) fn perspective_matrix(width: u32, height: u32, camera: Camera) -> [[f32; 4]; 4] {
     let (s, c) = camera.pitch_degrees.to_radians().sin_cos();
     let d = camera.distance;
@@ -975,7 +1049,13 @@ pub(crate) fn perspective_matrix(width: u32, height: u32, camera: Camera) -> [[f
 /// `camera.view()`, which the Vulkan tests pin.
 #[cfg(all(
     feature = "mesh3d",
-    any(feature = "vulkan-host", feature = "window", feature = "soft")
+    any(
+        feature = "metal-host",
+        feature = "vulkan-host",
+        all(feature = "window", not(target_os = "macos")),
+        feature = "metal",
+        feature = "soft"
+    )
 ))]
 pub(crate) fn projected_matrix(width: u32, height: u32, view: &Transform3D) -> [[f32; 4]; 4] {
     let z = (FAR / (FAR - NEAR)) as f32;
@@ -992,7 +1072,13 @@ pub(crate) fn projected_matrix(width: u32, height: u32, view: &Transform3D) -> [
 /// Column-major matrix product `a * b`, shared as above.
 #[cfg(all(
     feature = "mesh3d",
-    any(feature = "vulkan-host", feature = "window", feature = "soft")
+    any(
+        feature = "metal-host",
+        feature = "vulkan-host",
+        all(feature = "window", not(target_os = "macos")),
+        feature = "metal",
+        feature = "soft"
+    )
 ))]
 #[inline]
 pub(crate) fn multiply_matrix(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
@@ -1060,7 +1146,13 @@ pub enum Layer<'a> {
     IndexedWorld(&'a Mesh, &'a [Transform3D], Option<&'a Transform3D>),
 }
 
-#[cfg(any(feature = "vulkan-host", feature = "window", feature = "soft"))]
+#[cfg(any(
+    feature = "metal-host",
+    feature = "vulkan-host",
+    all(feature = "window", any(not(target_os = "macos"), feature = "blend")),
+    feature = "metal",
+    feature = "soft"
+))]
 impl<'a> Layer<'a> {
     fn batch(self) -> Option<&'a Batch> {
         match self {
@@ -1080,6 +1172,8 @@ impl<'a> Layer<'a> {
 
 #[cfg(any(
     feature = "vulkan-host",
+    all(target_os = "macos", feature = "metal"),
+    feature = "metal-host",
     all(any(target_os = "linux", target_os = "windows"), feature = "window")
 ))]
 impl<'a> Layer<'a> {
@@ -1586,3 +1680,16 @@ mod tests {
         assert_eq!(ptr, scene.overlay.vertices().as_ptr());
     }
 }
+
+// Keep the guide examples under rustdoc without duplicating the full
+// reference manual on the crate landing page.
+#[cfg(all(
+    doctest,
+    feature = "window",
+    any(target_os = "linux", windows, target_os = "macos")
+))]
+#[doc = include_str!("../docs/drawing.md")]
+#[doc = include_str!("../docs/windows.md")]
+#[doc = include_str!("../docs/text.md")]
+#[doc = include_str!("../docs/platforms.md")]
+mod guide_examples {}

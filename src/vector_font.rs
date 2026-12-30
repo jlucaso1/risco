@@ -23,7 +23,11 @@ use ft::{Face, Library, StagedGlyph};
 
 #[cfg(any(
     feature = "vulkan-host",
-    all(any(target_os = "linux", target_os = "windows"), feature = "window")
+    feature = "metal-host",
+    all(
+        any(target_os = "linux", target_os = "windows", target_os = "macos"),
+        feature = "window"
+    )
 ))]
 pub(crate) use dynamic::AtlasUpload;
 pub use dynamic::{CacheStats, DynGlyphInfo, DynamicFont, FontBudget, ShapedGlyph};

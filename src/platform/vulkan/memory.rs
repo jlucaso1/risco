@@ -22,7 +22,7 @@ pub(super) fn allocate(
             requirements.memory_type_bits & (1 << i) != 0 && t.property_flags & flags == flags
         })
         .ok_or(Error::UnsupportedMemory)?;
-    #[cfg(all(test, feature = "window"))]
+    #[cfg(all(test, feature = "window", not(target_os = "macos")))]
     crate::platform::checks::requested(requirements.size, types[index].heap_index);
     let info = vk::MemoryAllocateInfo {
         allocation_size: requirements.size,
@@ -74,7 +74,10 @@ pub(super) fn subresource_range(aspect: u32) -> vk::ImageSubresourceRange {
     }
 }
 
-#[cfg(any(feature = "textures", all(test, feature = "window")))]
+#[cfg(any(
+    feature = "textures",
+    all(test, feature = "window", not(target_os = "macos"))
+))]
 pub(super) fn image_copy(width: u32, height: u32, x: i32, y: i32) -> vk::BufferImageCopy {
     vk::BufferImageCopy {
         image_subresource: vk::ImageSubresourceLayers {
@@ -97,7 +100,10 @@ pub(super) fn image_copy(width: u32, height: u32, x: i32, y: i32) -> vk::BufferI
 /// # Safety
 /// The caller must be recording into `cmd`, and every barrier in
 /// `memory` and `images` must stay valid for the call.
-#[cfg(any(feature = "textures", all(test, feature = "window")))]
+#[cfg(any(
+    feature = "textures",
+    all(test, feature = "window", not(target_os = "macos"))
+))]
 pub(super) unsafe fn barrier(
     cmd: vk::CommandBuffer,
     src_stage: u32,

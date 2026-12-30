@@ -19,7 +19,7 @@ fn main() -> risco::DrawResult {
                 angle = (angle + now.duration_since(previous).as_secs_f32() * 0.7) % TAU;
             }
         } else {
-            eprintln!("Vulkan {:?}", frame.renderer);
+            eprintln!("Device {:?}", frame.renderer);
         }
         paused ^= frame.space_pressed;
         draw(scene, frame.size, angle, paused, &mut dial)?;

@@ -394,6 +394,12 @@ impl Timeline {
                 Key::RIGHT_SHIFT => self.right_shift = true,
                 _ => {}
             },
+            #[cfg(feature = "gestures")]
+            InputEvent::Gesture { .. } => {}
+            #[cfg(feature = "ime")]
+            InputEvent::Edit(_)
+            | InputEvent::TextCommit { .. }
+            | InputEvent::TextPreedit { .. } => {}
             InputEvent::Text(_) => {}
         }
     }
