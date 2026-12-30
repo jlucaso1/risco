@@ -100,6 +100,10 @@ pub(super) struct Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         let _pool = Pool::new();
+        let center = send!(get(c"NSNotificationCenter"),c"defaultCenter";Id);
+        for (name, source) in self.restore_notifications() {
+            send!(center,c"removeObserver:name:object:",Id=>self.window.0,Id=>name,Id=>source);
+        }
         #[cfg(feature = "input")]
         self.set_cursor(CursorShape::Default);
         #[cfg(feature = "ime")]
@@ -211,6 +215,11 @@ impl Connection {
             #[cfg(feature = "soft-present")]
             back: RefCell::default(),
         };
+        let center = send!(get(c"NSNotificationCenter"),c"defaultCenter";Id);
+        let restored = sel(RESTORED);
+        for (name, source) in connection.restore_notifications() {
+            send!(center,c"addObserver:selector:name:object:",Id=>connection.window.0,Sel=>restored,Id=>name,Id=>source);
+        }
         let (min, max) = options_bounds(options);
         connection.store_bounds(min, max)?;
         connection.set_title(options.title)?;
@@ -231,6 +240,20 @@ impl Connection {
         connection.refresh()?;
         body(&connection)
     }
+    fn restore_notifications(&self) -> [(Id, Id); 2] {
+        unsafe extern "C" {
+            static NSApplicationDidUnhideNotification: Id;
+            static NSWindowDidDeminiaturizeNotification: Id;
+        }
+        // SAFETY: AppKit owns both immutable notification names for the process lifetime.
+        unsafe {
+            [
+                (NSApplicationDidUnhideNotification, self.app),
+                (NSWindowDidDeminiaturizeNotification, self.window.0),
+            ]
+        }
+    }
+
     fn refresh(&self) -> DrawResult {
         if menu::take_close() {
             self.state.close.set(true);
@@ -477,7 +500,9 @@ impl Connection {
                     space_pressed: s.space.replace(false),
                 });
             }
-            if deadline.is_some_and(|t| Instant::now() >= t) {
+            // Only report Idle from a snapshot taken at or after the deadline.
+            // AppKit may run callbacks during the wait without returning an NSEvent.
+            if deadline.is_some_and(|t| now >= t) {
                 return Ok(Event::Idle);
             }
             budget = 256;
@@ -686,6 +711,24 @@ impl Connection {
     }
 }
 
+const RESTORED: &CStr = c"riscoWindowRestored:";
+
+// Restore notifications can run inside nextEventMatchingMask: while the
+// suspended window has no frame deadline. Wake the pump to refresh its state.
+extern "C" fn restored(_: Id, _: Sel, _: Id) {
+    let app = send!(get(c"NSApplication"),c"sharedApplication";Id);
+    post_wake(app);
+}
+
+fn post_wake(app: Id) -> bool {
+    let event = send!(get(c"NSEvent"),c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:",usize=>15,Point=>Point::default(),usize=>0,f64=>0.,isize=>0,Id=>NIL,i16=>0,isize=>0,isize=>0;Id);
+    if event == NIL {
+        return false;
+    }
+    send!(app,c"postEvent:atStart:",Id=>event,ObjBool=>NO);
+    true
+}
+
 #[cfg(feature = "wake")]
 pub(super) struct Signal(usize);
 #[cfg(feature = "wake")]
@@ -699,11 +742,9 @@ impl Signal {
     }
     pub fn set(&self) -> DrawResult {
         let _pool = Pool::new();
-        let event = send!(get(c"NSEvent"),c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:",usize=>15,Point=>Point::default(),usize=>0,f64=>0.,isize=>0,Id=>NIL,i16=>0,isize=>0,isize=>0;Id);
-        if event == NIL {
+        if !post_wake(Id(self.0 as *mut _)) {
             return Err(Error::Wake);
         }
-        send!(Id(self.0 as *mut _),c"postEvent:atStart:",Id=>event,ObjBool=>NO);
         Ok(())
     }
     pub fn reset(&self) -> DrawResult {

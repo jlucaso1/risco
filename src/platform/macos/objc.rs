@@ -220,8 +220,8 @@ pub(super) fn window_class() -> DrawResult<Id> {
         return Ok(known);
     }
     // SAFETY: Registration is serialized on the AppKit thread. Both BOOL
-    // methods take only self and _cmd. The class action takes one sender
-    // and returns void. Its target outlives all instances of this class.
+    // methods take only self and _cmd. The restore observer and menu action
+    // each take one Objective-C object and return void.
     unsafe {
         let cls = objc_allocateClassPair(class(c"NSWindow"), name.as_ptr(), 0);
         if cls.0.is_null() {
@@ -239,11 +239,17 @@ pub(super) fn window_class() -> DrawResult<Id> {
             }
         }
         if class_addMethod(
-            object_getClass(Id(cls.0)),
-            sel(super::menu::CLOSE_ACTION),
-            (super::menu::request_close as *const ()).cast(),
+            cls,
+            sel(super::RESTORED),
+            (super::restored as *const ()).cast(),
             c"v@:@".as_ptr(),
         ) == NO
+            || class_addMethod(
+                object_getClass(Id(cls.0)),
+                sel(super::menu::CLOSE_ACTION),
+                (super::menu::request_close as *const ()).cast(),
+                c"v@:@".as_ptr(),
+            ) == NO
         {
             return Err(Error::InvalidWindow);
         }

@@ -18,7 +18,10 @@ pub fn verify() -> DrawResult {
                     && send!(window.app,c"keyWindow";Id) == window.window.0
             })?;
             let now = Instant::now();
-            assert!(window.frame_deadline(now) > now);
+            window.request_frame()?;
+            let due = window.next.get().unwrap();
+            assert!(due > now);
+            assert!(matches!(window.wait_until(due)?, Event::Redraw { .. }));
             if minimize {
                 window.minimize()?;
                 wait_for(window, "minimization", || {
@@ -67,11 +70,17 @@ fn check_restore(window: &Connection) -> DrawResult {
         "hidden window did not stay idle"
     );
 
-    send!(window.app, c"unhideWithoutActivation");
+    // Run the restore while the event pump is waiting, with no input to wake it.
+    send!(window.app,c"performSelector:withObject:afterDelay:",
+        Sel=>sel(c"unhideWithoutActivation"),Id=>NIL,f64=>0.);
     let event = window.wait_until(Instant::now() + TIMEOUT)?;
     assert!(
         matches!(event, Event::Redraw { size, .. } if size == window.size()),
-        "expected redraw after restoring the window, got {event:?}"
+        "expected redraw after restore, got {event:?}, hidden={}, visible={}, minimized={}, suspended={}",
+        yes(window.app, c"isHidden"),
+        yes(window.window.0, c"isVisible"),
+        yes(window.window.0, c"isMiniaturized"),
+        window.status.get().is_suspended()
     );
     assert!(!yes(window.app, c"isHidden"));
     assert!(yes(window.window.0, c"isVisible"));
