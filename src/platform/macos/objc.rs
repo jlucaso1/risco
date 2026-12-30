@@ -1,11 +1,28 @@
 use crate::{DrawResult, Error};
 use std::ffi::{CStr, c_char, c_void};
 
+// Apple's BOOL uses a signed byte on Intel and C bool on arm64.
+#[cfg(target_arch = "aarch64")]
+pub(super) type ObjBool = bool;
+#[cfg(not(target_arch = "aarch64"))]
+pub(super) type ObjBool = i8;
+#[cfg(target_arch = "aarch64")]
+pub(super) const fn objc_bool(value: bool) -> ObjBool {
+    value
+}
+#[cfg(not(target_arch = "aarch64"))]
+pub(super) const fn objc_bool(value: bool) -> ObjBool {
+    value as i8
+}
+pub(super) const NO: ObjBool = objc_bool(false);
+#[cfg(all(feature = "window", target_os = "macos"))]
+pub(super) const YES: ObjBool = objc_bool(true);
+
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Id(pub(super) *mut c_void);
 #[repr(transparent)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Sel(*mut c_void);
 #[repr(transparent)]
 #[derive(Clone, Copy)]
@@ -56,7 +73,7 @@ unsafe extern "C" {
         sel: Sel,
         imp: *const c_void,
         types: *const c_char,
-    ) -> i8;
+    ) -> ObjBool;
 }
 
 pub(super) fn class(name: &CStr) -> Class {
@@ -142,10 +159,10 @@ pub(super) fn string(text: &CStr) -> Id {
 }
 #[cfg(all(target_os = "macos", feature = "window"))]
 pub(super) fn yes(id: Id, name: &CStr) -> bool {
-    send!(id,name; i8) != 0
+    send!(id,name; ObjBool) != NO
 }
 pub(super) fn flag(id: Id, name: &CStr, value: bool) {
-    send!(id,name,i8=>i8::from(value));
+    send!(id,name,ObjBool=>objc_bool(value));
 }
 
 #[cfg(any(feature = "input", feature = "metal", feature = "metal-host"))]
@@ -167,7 +184,7 @@ pub(super) fn with_text<T>(value: Id, visit: impl FnOnce(&str) -> T) -> Option<T
 
 #[cfg(all(target_os = "macos", feature = "window"))]
 pub(super) fn responds(id: Id, name: &CStr) -> bool {
-    send!(id,c"respondsToSelector:",Sel=>sel(name);i8) != 0
+    send!(id,c"respondsToSelector:",Sel=>sel(name);ObjBool) != NO
 }
 
 #[cfg(all(target_os = "macos", feature = "ime"))]
@@ -185,15 +202,15 @@ pub(super) fn screen_rect(window: Id, bounds: Rect) -> Rect {
     }
 }
 
-#[cfg(any(feature = "metal", feature = "clipboard", feature = "metal-host"))]
+#[cfg(any(feature = "metal", feature = "metal-host"))]
 pub(super) fn utf8(value: Id) -> Option<String> {
     with_text(value, str::to_owned)
 }
 
 #[cfg(all(target_os = "macos", feature = "window"))]
 pub(super) fn window_class() -> DrawResult<Id> {
-    extern "C" fn allow(_: Id, _: Sel) -> i8 {
-        1
+    extern "C" fn allow(_: Id, _: Sel) -> ObjBool {
+        YES
     }
     let name = c"RiscoApplicationWindow";
     let known = get(name);
@@ -212,8 +229,8 @@ pub(super) fn window_class() -> DrawResult<Id> {
                 cls,
                 sel(method),
                 (allow as *const ()).cast(),
-                bool_signature(),
-            ) == 0
+                bool_signature().as_ptr(),
+            ) == NO
             {
                 return Err(Error::InvalidWindow);
             }
@@ -224,11 +241,11 @@ pub(super) fn window_class() -> DrawResult<Id> {
 }
 
 #[cfg(all(target_os = "macos", feature = "window"))]
-pub(super) fn bool_signature() -> *const c_char {
+pub(super) fn bool_signature() -> &'static CStr {
     if cfg!(target_arch = "aarch64") {
-        c"B@:".as_ptr()
+        c"B@:"
     } else {
-        c"c@:".as_ptr()
+        c"c@:"
     }
 }
 

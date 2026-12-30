@@ -15,7 +15,7 @@ pub use gestures::{Gesture, GesturePhase};
 #[cfg(feature = "ime")]
 mod ime;
 #[cfg(feature = "ime")]
-pub use ime::TextChunk;
+pub use ime::{EditCommand, TextChunk};
 #[cfg(any(not(target_os = "macos"), feature = "vulkan-host"))]
 mod vulkan;
 #[cfg(feature = "vulkan-host")]
@@ -1510,7 +1510,8 @@ impl Window<'_> {
     /// the shared-memory format whose bytes already run red,
     /// green, blue, alpha, which is the layout the CPU
     /// rasterizer writes. Filling the buffer and presenting it
-    /// needs no copy at all. Other backends return `None`.
+    /// needs no copy at all. AppKit lends an RGBA bitmap distinct from
+    /// the displayed one. Win32 uses the copied presentation route.
     ///
     /// The returned frame waits for the chosen buffer release
     /// exactly like a copied present does, so a compositor that

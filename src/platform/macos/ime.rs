@@ -20,6 +20,7 @@ const NONE: Range = Range {
 pub(super) struct Client {
     pub input: RefCell<InputTracker>,
     marked: Cell<Range>,
+    marked_text: RefCell<Option<Owned>>,
     selection: Cell<Range>,
 }
 
@@ -49,11 +50,11 @@ fn client(view: Id) -> Option<Rc<Client>> {
         .flatten()
 }
 
-extern "C" fn accepts(_: Id, _: Sel) -> i8 {
-    1
+extern "C" fn accepts(_: Id, _: Sel) -> ObjBool {
+    YES
 }
-extern "C" fn has_marked(view: Id, _: Sel) -> i8 {
-    i8::from(client(view).is_some_and(|c| c.marked.get().len != 0))
+extern "C" fn has_marked(view: Id, _: Sel) -> ObjBool {
+    objc_bool(client(view).is_some_and(|c| c.marked.get().len != 0))
 }
 extern "C" fn marked(view: Id, _: Sel) -> Range {
     client(view)
@@ -70,8 +71,50 @@ extern "C" fn attributes(_: Id, _: Sel) -> Id {
 extern "C" fn character(_: Id, _: Sel, _: Point) -> usize {
     NONE.start
 }
-extern "C" fn substring(_: Id, _: Sel, _: Range, _: *mut Range) -> Id {
-    NIL
+extern "C" fn substring(view: Id, _: Sel, requested: Range, actual: *mut Range) -> Id {
+    let Some(c) = client(view) else { return NIL };
+    let Ok(held) = c.marked_text.try_borrow() else {
+        return NIL;
+    };
+    let Some(text) = held.as_ref() else {
+        return NIL;
+    };
+    let count = c.marked.get().len;
+    if requested.start >= count {
+        return NIL;
+    }
+    let range = Range {
+        start: requested.start,
+        len: requested.len.min(count - requested.start),
+    };
+    let sub = send!(text.0,c"substringWithRange:",Range=>range;Id);
+    if sub == NIL {
+        return NIL;
+    }
+    if !actual.is_null() {
+        // SAFETY: AppKit supplies optional writable NSRange storage.
+        unsafe { actual.write(range) }
+    }
+    let result = send!(alloc(c"NSAttributedString"),c"initWithString:",Id=>sub;Id);
+    send!(result,c"autorelease";Id)
+}
+extern "C" fn edit(view: Id, action: Sel, _: Id) {
+    use crate::EditCommand;
+    if let Some(c) = client(view)
+        && let Ok(mut input) = c.input.try_borrow_mut()
+        && input.ime.is_some()
+    {
+        let command = if action == sel(c"copy:") {
+            EditCommand::Copy
+        } else if action == sel(c"cut:") {
+            EditCommand::Cut
+        } else if action == sel(c"paste:") {
+            EditCommand::Paste
+        } else {
+            EditCommand::SelectAll
+        };
+        input.queue(InputEvent::Edit(command));
+    }
 }
 extern "C" fn command(_: Id, _: Sel, _: Sel) {}
 extern "C" fn unmark(view: Id, _: Sel) {
@@ -79,6 +122,7 @@ extern "C" fn unmark(view: Id, _: Sel) {
         && c.marked.take().len != 0
     {
         c.selection.set(Range::default());
+        c.marked_text.take();
         if let Ok(mut input) = c.input.try_borrow_mut() {
             input.preedit("", None);
         }
@@ -103,7 +147,10 @@ extern "C" fn set_marked(view: Id, _: Sel, value: Id, selected: Range, _: Range)
     if let Some(c) = client(view)
         && let Ok(mut input) = c.input.try_borrow_mut()
     {
-        with_text(plain(value), |text| {
+        let value = plain(value);
+        c.marked_text
+            .replace(Owned::new(send!(value,c"copy";Id)).ok());
+        with_text(value, |text| {
             let range = utf16_byte(text, selected.start).zip(
                 selected
                     .start
@@ -167,7 +214,11 @@ pub(super) fn view_class() -> DrawResult<Id> {
             return Err(Error::InvalidWindow);
         }
         for (selector, imp, encoding) in [
-            (c"acceptsFirstResponder", accepts as *const (), c"c@:"),
+            (
+                c"acceptsFirstResponder",
+                accepts as *const (),
+                bool_signature(),
+            ),
             (
                 c"insertText:replacementRange:",
                 insert as *const (),
@@ -179,7 +230,7 @@ pub(super) fn view_class() -> DrawResult<Id> {
                 c"v@:@{_NSRange=QQ}{_NSRange=QQ}",
             ),
             (c"unmarkText", unmark as *const (), c"v@:"),
-            (c"hasMarkedText", has_marked as *const (), c"c@:"),
+            (c"hasMarkedText", has_marked as *const (), bool_signature()),
             (c"markedRange", marked as *const (), c"{_NSRange=QQ}@:"),
             (c"selectedRange", selection as *const (), c"{_NSRange=QQ}@:"),
             (
@@ -203,14 +254,18 @@ pub(super) fn view_class() -> DrawResult<Id> {
                 c"{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}",
             ),
             (c"doCommandBySelector:", command as *const (), c"v@::"),
+            (c"cut:", edit as *const (), c"v@:@"),
+            (c"copy:", edit as *const (), c"v@:@"),
+            (c"paste:", edit as *const (), c"v@:@"),
+            (c"selectAll:", edit as *const (), c"v@:@"),
         ] {
-            if class_addMethod(cls, sel(selector), imp.cast(), encoding.as_ptr()) == 0 {
+            if class_addMethod(cls, sel(selector), imp.cast(), encoding.as_ptr()) == NO {
                 return Err(Error::InvalidWindow);
             }
         }
         unsafe extern "C" {
             fn objc_getProtocol(name: *const c_char) -> Id;
-            fn class_addProtocol(cls: Class, protocol: Id) -> i8;
+            fn class_addProtocol(cls: Class, protocol: Id) -> ObjBool;
         }
         let protocol = objc_getProtocol(c"NSTextInputClient".as_ptr());
         if protocol != NIL {
@@ -232,7 +287,7 @@ impl Connection {
         }
         self.state.input.borrow_mut().ime = rect;
         if rect.is_some() {
-            send!(self.window.0,c"makeFirstResponder:",Id=>view;i8);
+            send!(self.window.0,c"makeFirstResponder:",Id=>view;ObjBool);
         }
         let ctx = send!(view,c"inputContext";Id);
         if rect.is_some() {

@@ -153,7 +153,7 @@ impl<'a> Pixels<'a> {
         // The descriptor chooses a CPU-accessible default (shared on
         // Apple silicon, managed on discrete Macs). Never replace bytes
         // in a texture that an earlier command buffer can still sample.
-        let desc = send!(get(c"MTLTextureDescriptor"),c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:",usize=>self.format,usize=>w,usize=>h,i8=>0;Id);
+        let desc = send!(get(c"MTLTextureDescriptor"),c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:",usize=>self.format,usize=>w,usize=>h,ObjBool=>NO;Id);
         send!(desc,c"setUsage:",usize=>1);
         let tex = Owned::new(send!(device,c"newTextureWithDescriptor:",Id=>desc;Id))?;
         self.write(tex.0, ImageRect::new(0, 0, self.width, self.height));

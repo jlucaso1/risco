@@ -2,14 +2,27 @@ use super::*;
 use crate::platform::{PointerAxis, apple_keys::evdev};
 
 pub(super) fn held_positions() -> impl Iterator<Item = u32> {
-    #[link(name = "CoreGraphics", kind = "framework")]
+    use std::ffi::{c_char, c_void};
+    type KeyState = unsafe extern "C" fn(i32, u16) -> bool;
     unsafe extern "C" {
-        fn CGEventSourceKeyState(source: i32, code: u16) -> bool;
+        fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
     }
-    // SAFETY: Query each non-modifier position once when the window
-    // becomes key. Device flags supply modifier sides separately.
+    // Darwin's RTLD_DEFAULT searches AppKit's loaded frameworks.
+    // Cocotron has no session key snapshot. Modifier flags still work.
+    // SAFETY: This symbol has the CGEventSourceKeyState signature and
+    // remains loaded for the lifetime of the application.
+    let key_state = unsafe {
+        let ptr = dlsym((-2isize) as *mut c_void, c"CGEventSourceKeyState".as_ptr());
+        (!ptr.is_null()).then(|| std::mem::transmute::<*mut c_void, KeyState>(ptr))
+    };
     (0..128u16)
-        .filter(|k| !(54..=63).contains(k) && unsafe { CGEventSourceKeyState(0, *k) })
+        .filter(move |k| {
+            !(54..=63).contains(k)
+                && key_state.is_some_and(|query| {
+                    // SAFETY: Zero selects the combined session and k is a virtual key code.
+                    unsafe { query(0, *k) }
+                })
+        })
         .map(evdev)
 }
 
@@ -285,7 +298,7 @@ impl Connection {
             }
             frame.size.height = height;
         }
-        send!(self.window.0,c"setFrame:display:",Rect=>frame,i8=>1);
+        send!(self.window.0,c"setFrame:display:",Rect=>frame,ObjBool=>YES);
         true
     }
     pub fn show_window_menu(&self, position: [f32; 2]) -> DrawResult {
@@ -305,7 +318,7 @@ impl Connection {
                 rect(self.view.0, c"bounds").size.height - y
             },
         };
-        send!(menu,c"popUpMenuPositioningItem:atLocation:inView:",Id=>NIL,Point=>point,Id=>self.view.0;i8);
+        send!(menu,c"popUpMenuPositioningItem:atLocation:inView:",Id=>NIL,Point=>point,Id=>self.view.0;ObjBool);
         Ok(())
     }
 }
@@ -315,32 +328,46 @@ impl Connection {
     pub fn set_clipboard_text(&self, text: &str) -> DrawResult {
         crate::platform::clipboard::check_set_text(text)?;
         let _pool = Pool::new();
+        let value = send!(get(c"NSData"),c"dataWithBytes:length:",*const u8=>text.as_ptr(),usize=>text.len();Id);
+        Self::publish(value, c"public.utf8-plain-text")
+    }
+
+    fn publish(data: Id, mime: &CStr) -> DrawResult {
+        if data == NIL {
+            return Err(Error::Clipboard);
+        }
         let board = send!(get(c"NSPasteboard"),c"generalPasteboard";Id);
-        let value = Owned::new(
-            send!(alloc(c"NSString"),c"initWithBytes:length:encoding:",*const u8=>text.as_ptr(),usize=>text.len(),usize=>4;Id),
-        )?;
         send!(board,c"clearContents";isize);
-        if send!(board,c"setString:forType:",Id=>value.0,Id=>string(c"public.utf8-plain-text");i8)
-            == 0
-        {
+        if send!(board,c"setData:forType:",Id=>data,Id=>string(mime);ObjBool) == NO {
             return Err(Error::Clipboard);
         }
         Ok(())
     }
+
     pub fn clipboard_text(&self, out: &mut String) -> DrawResult<bool> {
         let _pool = Pool::new();
         let board = send!(get(c"NSPasteboard"),c"generalPasteboard";Id);
-        let value = send!(board,c"stringForType:",Id=>string(c"public.utf8-plain-text");Id);
-        if value == NIL {
+        let data = send!(board,c"dataForType:",Id=>string(c"public.utf8-plain-text");Id);
+        if data == NIL {
             return Ok(false);
         }
-        crate::platform::clipboard::check_payload(
-            send!(value,c"lengthOfBytesUsingEncoding:",usize=>4;usize),
-        )?;
-        let text = utf8(value).ok_or(Error::Clipboard)?;
-        crate::platform::clipboard::check_set_text(&text)?;
-        out.clear();
-        out.push_str(&text);
+        let len = send!(data,c"length";usize);
+        crate::platform::clipboard::check_payload(len)?;
+        let ptr = send!(data,c"bytes";*const u8);
+        let bytes = if len == 0 {
+            &[][..]
+        } else {
+            if ptr.is_null() {
+                return Err(Error::Clipboard);
+            }
+            // SAFETY: The immutable NSData retains its bytes through this
+            // pool and the size is bounded before creating the view.
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        if bytes.contains(&0) {
+            return Err(Error::Clipboard);
+        }
+        crate::platform::clipboard::decode_utf8_into(out, bytes)?;
         Ok(true)
     }
 }
@@ -365,12 +392,7 @@ impl Connection {
             return Err(Error::Clipboard);
         }
         check_payload(send!(png,c"length";usize))?;
-        let board = send!(get(c"NSPasteboard"),c"generalPasteboard";Id);
-        send!(board,c"clearContents";isize);
-        if send!(board,c"setData:forType:",Id=>png,Id=>string(c"public.png");i8) == 0 {
-            return Err(Error::Clipboard);
-        }
-        Ok(())
+        Self::publish(png, c"public.png")
     }
     pub fn clipboard_image(&self) -> DrawResult<Option<crate::Image>> {
         let _pool = Pool::new();
@@ -401,16 +423,46 @@ impl Connection {
             if (samples == 4) != alpha {
                 return Err(Error::Clipboard);
             }
+            if yes(rep, c"isPlanar") || send!(rep,c"bitsPerPixel";isize) != samples * 8 {
+                return Err(Error::Clipboard);
+            }
+            let stride =
+                usize::try_from(send!(rep,c"bytesPerRow";isize)).map_err(|_| Error::Clipboard)?;
+            let visible = w as usize * samples as usize;
+            let extent = stride.checked_mul(h as usize).ok_or(Error::Clipboard)?;
+            let ptr = send!(rep,c"bitmapData";*const u8);
+            if ptr.is_null() || stride < visible || extent > isize::MAX as usize {
+                return Err(Error::Clipboard);
+            }
             let mut pixels = crate::try_vec_filled(total, 0u8)?;
-            for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let mut channels = [255usize; 4];
-                send!(rep,c"getPixel:atX:y:",*mut usize=>channels.as_mut_ptr(),isize=>(i%w as usize) as isize,isize=>(i/w as usize) as isize);
-                *p = channels.map(|c| c as u8);
-                if alpha && flags & 1 != 0 {
-                    p.rotate_left(1);
+            for (y, row) in pixels.chunks_exact_mut(w as usize * 4).enumerate() {
+                // SAFETY: The nonplanar representation owns these rows through
+                // the autorelease pool. Exclude uninitialized alignment padding.
+                let source = unsafe { std::slice::from_raw_parts(ptr.add(y * stride), visible) };
+                if alpha && flags == 2 {
+                    row.copy_from_slice(source);
+                    continue;
                 }
-                if alpha && flags & 2 == 0 {
-                    *p = crate::straight_bytes(*p);
+                for (dst, src) in row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(source.chunks_exact(samples as usize))
+                {
+                    if !alpha {
+                        *dst = [src[0], src[1], src[2], 255];
+                        continue;
+                    }
+                    dst.copy_from_slice(src);
+                    if flags & (1 << 9) != 0 {
+                        dst.reverse();
+                    }
+                    if flags & 1 != 0 {
+                        dst.rotate_left(1);
+                    }
+                    if flags & 2 == 0 {
+                        *dst = crate::straight_bytes(*dst);
+                    }
                 }
             }
             return crate::Image::from_vec(w, h, pixels).map(Some);

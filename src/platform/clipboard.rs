@@ -99,7 +99,7 @@ pub(super) fn check_set_text(text: &str) -> DrawResult {
 
 /// Replace `out` with the UTF-8 payload in `bytes`. Invalid or
 /// oversized input fails and leaves `out` unchanged.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(super) fn decode_utf8_into(out: &mut String, bytes: &[u8]) -> DrawResult {
     check_payload(bytes.len())?;
     let text = std::str::from_utf8(bytes).map_err(|_| Error::Clipboard)?;

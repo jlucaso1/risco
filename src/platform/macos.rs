@@ -78,6 +78,8 @@ pub(super) struct Connection {
     drag: RefCell<Option<input::Drag>>,
     #[cfg(any(not(feature = "metal"), feature = "soft-present"))]
     bitmap: RefCell<Option<Bitmap>>,
+    #[cfg(feature = "soft-present")]
+    back: RefCell<Back>,
 }
 
 impl Drop for Connection {
@@ -122,7 +124,7 @@ impl Connection {
             return Err(Error::InvalidWindow);
         }
         if !yes(app, c"isRunning") {
-            send!(app,c"setActivationPolicy:",isize=>0;i8);
+            send!(app,c"setActivationPolicy:",isize=>0;ObjBool);
             send!(app, c"finishLaunching");
         }
         menu::install(app)?;
@@ -132,7 +134,7 @@ impl Connection {
             size: dimensions(size),
         };
         let window = Owned::new(
-            send!(send!(window_class()?,c"alloc";Id),c"initWithContentRect:styleMask:backing:defer:",Rect=>bounds,usize=>style(options.decorations,options.resizable),usize=>2,i8=>0;Id),
+            send!(send!(window_class()?,c"alloc";Id),c"initWithContentRect:styleMask:backing:defer:",Rect=>bounds,usize=>style(options.decorations,options.resizable),usize=>2,ObjBool=>NO;Id),
         )?;
         flag(window.0, c"setReleasedWhenClosed:", false);
         flag(window.0, c"setAcceptsMouseMovedEvents:", true);
@@ -176,6 +178,8 @@ impl Connection {
             drag: RefCell::default(),
             #[cfg(any(not(feature = "metal"), feature = "soft-present"))]
             bitmap: RefCell::default(),
+            #[cfg(feature = "soft-present")]
+            back: RefCell::default(),
         };
         let (min, max) = options_bounds(options);
         connection.store_bounds(min, max)?;
@@ -406,7 +410,7 @@ impl Connection {
                 _ => NIL,
             };
             if budget > 0 {
-                let event = send!(self.app,c"nextEventMatchingMask:untilDate:inMode:dequeue:",usize=>usize::MAX,Id=>date,Id=>self.mode.0,i8=>1;Id);
+                let event = send!(self.app,c"nextEventMatchingMask:untilDate:inMode:dequeue:",usize=>usize::MAX,Id=>date,Id=>self.mode.0,ObjBool=>YES;Id);
                 if event != NIL {
                     budget -= 1;
                     self.dispatch(event);
@@ -491,13 +495,19 @@ impl Bitmap {
         )?;
         send!(image.0,c"setCacheMode:",usize=>3);
         send!(image.0,c"addRepresentation:",Id=>rep.0);
-        let mut bitmap = Self {
+        let bitmap = Self {
             rep,
             image,
             size: [w, h],
             len,
         };
-        bitmap.bytes()?.fill(0);
+        let ptr = send!(bitmap.rep.0,c"bitmapData";*mut u8);
+        if ptr.is_null() {
+            return Err(Error::Presentation);
+        }
+        // SAFETY: Initialize the entire verified allocation before exposing
+        // any Rust slice, even if AppKit returned uninitialized storage.
+        unsafe { ptr.write_bytes(0, len) }
         Ok(bitmap)
     }
     fn bytes(&mut self) -> DrawResult<&mut [u8]> {
@@ -516,6 +526,10 @@ impl Connection {
         if self.size().map(|v| v as u32) != size {
             return Err(Error::InvalidSize);
         }
+        #[cfg(feature = "soft-present")]
+        if matches!(*self.back.borrow(), Back::Lent(_)) {
+            return Err(Error::Presentation);
+        }
         let _pool = Pool::new();
         let mut storage = self
             .bitmap
@@ -526,12 +540,24 @@ impl Connection {
         }
         let bitmap = storage.as_mut().unwrap();
         draw(bitmap.bytes()?)?;
+        self.display(bitmap);
+        Ok(())
+    }
+    fn display(&self, bitmap: &Bitmap) {
         send!(self.view.0,c"setImage:",Id=>bitmap.image.0);
         flag(self.view.0, c"setNeedsDisplay:", true);
         send!(self.view.0, c"displayIfNeeded");
-        Ok(())
     }
 }
+#[cfg(feature = "soft-present")]
+#[derive(Default)]
+enum Back {
+    #[default]
+    Empty,
+    Available(Bitmap),
+    Lent(Bitmap),
+}
+
 #[cfg(feature = "soft-present")]
 impl Connection {
     pub fn present_frame<'a, D: super::DamageArg<'a>>(
@@ -556,20 +582,63 @@ impl Connection {
     }
     pub fn cpu_begin_with_format(
         &self,
-        _w: u32,
-        _h: u32,
-        _format: crate::PixelFormat,
+        w: u32,
+        h: u32,
+        format: crate::PixelFormat,
     ) -> DrawResult<Option<super::CpuBufferToken>> {
-        Ok(None)
+        if self.size().map(|v| v as u32) != [w, h]
+            || format != crate::PixelFormat::Rgba8Premultiplied
+        {
+            return Ok(None);
+        }
+        let _pool = Pool::new();
+        let mut back = self
+            .back
+            .try_borrow_mut()
+            .map_err(|_| Error::Presentation)?;
+        if matches!(*back, Back::Lent(_)) {
+            return Err(Error::Presentation);
+        }
+        let mut bitmap = match std::mem::take(&mut *back) {
+            Back::Available(bitmap) if bitmap.size == [w, h] => bitmap,
+            _ => Bitmap::new([w, h])?,
+        };
+        let ptr = bitmap.bytes()?.as_mut_ptr();
+        let len = bitmap.len;
+        *back = Back::Lent(bitmap);
+        Ok(Some(super::CpuBufferToken {
+            ptr,
+            len,
+            width: w,
+            height: h,
+            index: 0,
+            format: 0x3432_4241,
+        }))
     }
+
     pub fn cpu_commit<'a, D: super::DamageArg<'a>>(
         &self,
         _token: &super::CpuBufferToken,
         _damage: D,
     ) -> DrawResult {
-        Err(Error::InvalidWindow)
+        let _pool = Pool::new();
+        let Back::Lent(bitmap) = self.back.take() else {
+            return Err(Error::Presentation);
+        };
+        if self.size().map(|v| v as u32) != bitmap.size {
+            return Ok(());
+        }
+        self.display(&bitmap);
+        if let Some(previous) = self.bitmap.replace(Some(bitmap)) {
+            self.back.replace(Back::Available(previous));
+        }
+        Ok(())
     }
-    pub fn cpu_abandon(&self) {}
+    pub fn cpu_abandon(&self) {
+        if let Back::Lent(bitmap) = self.back.take() {
+            self.back.replace(Back::Available(bitmap));
+        }
+    }
 }
 
 #[cfg(feature = "wake")]
@@ -589,7 +658,7 @@ impl Signal {
         if event == NIL {
             return Err(Error::Wake);
         }
-        send!(Id(self.0 as *mut _),c"postEvent:atStart:",Id=>event,i8=>0);
+        send!(Id(self.0 as *mut _),c"postEvent:atStart:",Id=>event,ObjBool=>NO);
         Ok(())
     }
     pub fn reset(&self) -> DrawResult {
@@ -605,7 +674,7 @@ impl Signal {
 fn bitmap_rep(w: u32, h: u32, straight: bool) -> DrawResult<Owned> {
     let rep = Owned::new(
         send!(alloc(c"NSBitmapImageRep"),c"initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bitmapFormat:bytesPerRow:bitsPerPixel:",
-            *mut *mut u8=>std::ptr::null_mut(),isize=>w as isize,isize=>h as isize,isize=>8,isize=>4,i8=>1,i8=>0,Id=>string(c"NSDeviceRGBColorSpace"),usize=>if straight{2}else{0},isize=>w as isize*4,isize=>32;Id),
+            *mut *mut u8=>std::ptr::null_mut(),isize=>w as isize,isize=>h as isize,isize=>8,isize=>4,ObjBool=>YES,ObjBool=>NO,Id=>string(c"NSDeviceRGBColorSpace"),usize=>if straight{2}else{0},isize=>w as isize*4,isize=>32;Id),
     )?;
     if send!(rep.0,c"bytesPerRow";isize) != w as isize * 4 {
         return Err(Error::Presentation);

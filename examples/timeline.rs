@@ -397,7 +397,9 @@ impl Timeline {
             #[cfg(feature = "gestures")]
             InputEvent::Gesture { .. } => {}
             #[cfg(feature = "ime")]
-            InputEvent::TextCommit { .. } | InputEvent::TextPreedit { .. } => {}
+            InputEvent::Edit(_)
+            | InputEvent::TextCommit { .. }
+            | InputEvent::TextPreedit { .. } => {}
             InputEvent::Text(_) => {}
         }
     }

@@ -1,6 +1,20 @@
 //! Inline, scalar-aligned chunks keep the event queue allocation-free.
 use super::input::{InputEvent, InputTracker};
 
+/// An editing request for the focused text field. The caller owns the
+/// selection, validates clipboard reads and decides when a cut is safe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditCommand {
+    /// Copy the selection and remove it after a successful transfer.
+    Cut,
+    /// Copy the selection.
+    Copy,
+    /// Insert the current clipboard contents.
+    Paste,
+    /// Select the full editable range.
+    SelectAll,
+}
+
 /// Part of an input method update. Concatenate until [Self::more] is false.
 /// A reset discards any incomplete update.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

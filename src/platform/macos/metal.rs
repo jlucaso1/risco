@@ -247,7 +247,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
         if self.extent == size {
             return Ok(());
         }
-        let desc = send!(get(c"MTLTextureDescriptor"),c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:",usize=>DEPTH,usize=>size[0] as usize,usize=>size[1] as usize,i8=>0;Id);
+        let desc = send!(get(c"MTLTextureDescriptor"),c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:",usize=>DEPTH,usize=>size[0] as usize,usize=>size[1] as usize,ObjBool=>NO;Id);
         send!(desc,c"setStorageMode:",usize=>2);
         send!(desc,c"setUsage:",usize=>4);
         self.depth = Some(Owned::new(

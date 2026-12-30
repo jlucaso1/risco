@@ -32,11 +32,6 @@ pub use platform::CpuFrame;
     feature = "wake"
 ))]
 pub use platform::RedrawHandle;
-#[cfg(all(
-    any(target_os = "macos", target_os = "linux", windows),
-    feature = "ime"
-))]
-pub use platform::TextChunk;
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "embed"))]
 pub use platform::{BorrowedVulkan, ExternalRenderer, ExternalWindow};
 #[cfg(all(
@@ -60,6 +55,11 @@ pub use platform::{
     any(feature = "soft-present", feature = "vulkan-damage")
 ))]
 pub use platform::{Damage, DamageRect};
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", windows),
+    feature = "ime"
+))]
+pub use platform::{EditCommand, TextChunk};
 #[cfg(all(
     any(target_os = "macos", target_os = "linux", windows),
     feature = "gestures"
@@ -972,7 +972,8 @@ impl Camera {
 #[cfg(any(
     feature = "metal-host",
     feature = "vulkan-host",
-    feature = "window",
+    all(feature = "window", not(target_os = "macos")),
+    feature = "metal",
     feature = "soft"
 ))]
 pub(crate) const NEAR: f64 = 1.;
@@ -980,7 +981,8 @@ pub(crate) const NEAR: f64 = 1.;
 #[cfg(any(
     feature = "metal-host",
     feature = "vulkan-host",
-    feature = "window",
+    all(feature = "window", not(target_os = "macos")),
+    feature = "metal",
     feature = "soft"
 ))]
 pub(crate) const FAR: f64 = 64.;
@@ -988,7 +990,8 @@ pub(crate) const FAR: f64 = 64.;
 #[cfg(any(
     feature = "metal-host",
     feature = "vulkan-host",
-    feature = "window",
+    all(feature = "window", not(target_os = "macos")),
+    feature = "metal",
     feature = "soft"
 ))]
 pub(crate) const HALF_HEIGHT: f64 = 0.5;
@@ -999,15 +1002,18 @@ pub(crate) const HALF_HEIGHT: f64 = 0.5;
 #[cfg(any(
     feature = "metal-host",
     feature = "vulkan-host",
-    feature = "window",
-    feature = "soft"
+    all(feature = "window", not(target_os = "macos")),
+    feature = "metal",
+    feature = "soft",
+    all(feature = "pixel", feature = "window")
 ))]
 pub(crate) const BACKDROP_DEPTH: f32 = 65534. / 65535.;
 
 #[cfg(any(
     feature = "metal-host",
     feature = "vulkan-host",
-    feature = "window",
+    all(feature = "window", not(target_os = "macos")),
+    feature = "metal",
     feature = "soft"
 ))]
 fn half_width(width: u32, height: u32) -> f64 {
@@ -1021,7 +1027,8 @@ fn half_width(width: u32, height: u32) -> f64 {
 #[cfg(any(
     feature = "metal-host",
     feature = "vulkan-host",
-    feature = "window",
+    all(feature = "window", not(target_os = "macos")),
+    feature = "metal",
     feature = "soft"
 ))]
 pub(crate) fn perspective_matrix(width: u32, height: u32, camera: Camera) -> [[f32; 4]; 4] {
@@ -1045,7 +1052,8 @@ pub(crate) fn perspective_matrix(width: u32, height: u32, camera: Camera) -> [[f
     any(
         feature = "metal-host",
         feature = "vulkan-host",
-        feature = "window",
+        all(feature = "window", not(target_os = "macos")),
+        feature = "metal",
         feature = "soft"
     )
 ))]
@@ -1067,7 +1075,8 @@ pub(crate) fn projected_matrix(width: u32, height: u32, view: &Transform3D) -> [
     any(
         feature = "metal-host",
         feature = "vulkan-host",
-        feature = "window",
+        all(feature = "window", not(target_os = "macos")),
+        feature = "metal",
         feature = "soft"
     )
 ))]
@@ -1140,7 +1149,8 @@ pub enum Layer<'a> {
 #[cfg(any(
     feature = "metal-host",
     feature = "vulkan-host",
-    feature = "window",
+    all(feature = "window", any(not(target_os = "macos"), feature = "blend")),
+    feature = "metal",
     feature = "soft"
 ))]
 impl<'a> Layer<'a> {

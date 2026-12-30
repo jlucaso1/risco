@@ -237,6 +237,9 @@ pub enum InputEvent {
         /// Boundary, update or inertial motion.
         phase: super::GesturePhase,
     },
+    /// A native menu or editing shortcut requested an action.
+    #[cfg(feature = "ime")]
+    Edit(super::EditCommand),
     /// Confirmed text for a window with an active IME cursor.
     #[cfg(feature = "ime")]
     TextCommit {
@@ -609,7 +612,25 @@ impl InputTracker {
 
     pub(crate) fn press_key_event(&mut self, code: u32) -> bool {
         if self.held_keys.contains(code) || self.held_keys.press(code) {
-            self.queue(key_ctor(code, true))
+            let queued = self.queue(key_ctor(code, true));
+            #[cfg(all(feature = "ime", not(target_os = "macos")))]
+            if self.ime.is_some()
+                && (self.held_keys.contains(Key::LEFT_CONTROL.0)
+                    || self.held_keys.contains(Key::RIGHT_CONTROL.0))
+                && !self.held_keys.contains(Key::RIGHT_ALT.0)
+                && !self.held_keys.contains(Key::LEFT_ALT.0)
+            {
+                use super::EditCommand;
+                let command = match Key(code) {
+                    Key::X => EditCommand::Cut,
+                    Key::C => EditCommand::Copy,
+                    Key::V => EditCommand::Paste,
+                    Key::A => EditCommand::SelectAll,
+                    _ => return queued,
+                };
+                self.queue(InputEvent::Edit(command));
+            }
+            queued
         } else {
             self.queue_reset()
         }
@@ -747,6 +768,22 @@ mod tests {
         for i in 0..count {
             assert!(push(key(30 + i as u32)));
         }
+    }
+
+    #[cfg(all(feature = "ime", not(target_os = "macos")))]
+    #[test]
+    fn shortcuts_are_typed_only_for_active_text_fields() {
+        let mut input = InputTracker::default();
+        input.press_key_event(Key::LEFT_CONTROL.0);
+        input.press_key_event(Key::C.0);
+        input.ime = Some([0, 0, 2, 14]);
+        input.press_key_event(Key::V.0);
+        let mut events = [InputEvent::Reset; 6];
+        assert_eq!(input.drain_into(&mut events), 4);
+        assert_eq!(
+            events[3],
+            InputEvent::Edit(super::super::EditCommand::Paste)
+        );
     }
 
     #[test]

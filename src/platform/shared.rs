@@ -36,6 +36,7 @@ impl DamageRect {
     /// edges saturate instead of wrapping, so a rectangle that
     /// starts inside the frame and extends past it clamps to
     /// the edge it crosses.
+    #[cfg(any(not(target_os = "macos"), feature = "vulkan-host", test))]
     pub(crate) fn clamped(self, width: u32, height: u32) -> Option<Self> {
         let right = self.x.saturating_add(self.width).min(width);
         let bottom = self.y.saturating_add(self.height).min(height);

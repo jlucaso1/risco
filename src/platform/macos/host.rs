@@ -33,7 +33,7 @@ impl MetalTarget {
         #[cfg(target_os = "macos")]
         let _ = resolve;
         let _pool = Pool::new();
-        if send!(get(c"NSThread"),c"isMainThread";i8) == 0 {
+        if send!(get(c"NSThread"),c"isMainThread";ObjBool) == NO {
             return Err(Error::InvalidWindow);
         }
         let layer = Owned::new(send!(Id(layer),c"retain";Id))?;
