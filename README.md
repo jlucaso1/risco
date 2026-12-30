@@ -33,7 +33,7 @@ Open a `VulkanRenderer` with a mutable borrow of the target. Pass the
 current drawable size and a `Composition` to each `present`. The renderer
 owns its device, swapchain and drawing resources. Drop it before the target,
 then destroy the surface and instance. The host handles input, resize
-events and pacing. This route supports plain batches and uses the same
+events and pacing. This route supports batches and optional texture uploads with the same
 Vulkan pipelines as native builds. Enable `window` as well to retain the native window API and its loader imports.
 
 ## Windows x64

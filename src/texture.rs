@@ -14,8 +14,10 @@ pub(crate) use crate::image::{UploadPlan, next_id};
 /// reach the same single-channel upload.
 #[cfg(any(
     all(
-        any(target_os = "linux", target_os = "windows"),
-        feature = "window",
+        any(
+            feature = "vulkan-host",
+            all(any(target_os = "linux", target_os = "windows"), feature = "window")
+        ),
         any(feature = "vector-font", feature = "font-atlas")
     ),
     all(test, feature = "vector-font")

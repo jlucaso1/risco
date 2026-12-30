@@ -79,7 +79,7 @@ if [[ ${RUNNER_OS:-$(uname -s)} == Windows* || ${OSTYPE:-} == msys* ]]; then
     # the absent freetype.dll. Exclude it here; the clippy passes
     # below still compile it with window, and the Linux cpu set
     # keeps it headless because that runner installs libfreetype.
-    runtime=$(without window vulkan-host vector-font)
+    runtime=$(without window vector-font)
     "$cargo" clippy --locked --all-targets --no-default-features -- -D warnings
     "$cargo" clippy --locked --all-targets --no-default-features --features "$runtime" -- -D warnings
     "$cargo" clippy --locked --all-targets --all-features -- -D warnings
@@ -122,7 +122,7 @@ fi
 ./tools/shaders.sh --check
 ./tools/shaders-test.sh
 ./tools/budget-check-test.sh
-cpu=$(without window vulkan-host)
+cpu=$(without window)
 
 check() {
     "$cargo" clippy --locked --all-targets "$@" -- -D warnings

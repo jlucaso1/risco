@@ -21,7 +21,10 @@ mod ft;
 use atlas::{cell_size, pack};
 use ft::{Face, Library, StagedGlyph};
 
-#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+#[cfg(any(
+    feature = "vulkan-host",
+    all(any(target_os = "linux", target_os = "windows"), feature = "window")
+))]
 pub(crate) use dynamic::AtlasUpload;
 pub use dynamic::{CacheStats, DynGlyphInfo, DynamicFont, FontBudget, ShapedGlyph};
 
