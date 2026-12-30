@@ -426,6 +426,8 @@ impl Connection {
                 s.dirty.set(true)
             }
             #[cfg(feature = "input")]
+            let moving = self.sync_move();
+            #[cfg(feature = "input")]
             s.sync_input_dirty();
             let suspended = self.status.get().is_suspended();
             let now = Instant::now();
@@ -435,6 +437,13 @@ impl Connection {
                 Some(now)
             } else {
                 deadline.into_iter().chain(frame).min()
+            };
+            #[cfg(feature = "input")]
+            let until = if moving && !redraw {
+                let check = now + Duration::from_millis(16);
+                Some(until.map_or(check, |at| at.min(check)))
+            } else {
+                until
             };
             let left = until.and_then(|at| super::remaining(at, now));
             let date = match (until, left) {

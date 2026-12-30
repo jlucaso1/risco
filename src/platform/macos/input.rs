@@ -27,12 +27,36 @@ pub(super) fn held_positions() -> impl Iterator<Item = u32> {
 }
 
 pub(super) enum Drag {
-    Pressed(Owned),
+    Pressed {
+        event: Owned,
+        button: u32,
+    },
+    Moving(u32),
     Resize {
+        button: u32,
         frame: Rect,
         origin: Point,
         edge: ResizeEdge,
     },
+}
+
+impl Drag {
+    fn button(&self) -> u32 {
+        match *self {
+            Self::Pressed { button, .. } | Self::Moving(button) | Self::Resize { button, .. } => {
+                button
+            }
+        }
+    }
+}
+
+fn move_pending(input: &mut InputTracker, button: u32, pressed: usize) -> bool {
+    let code = 0x110 + button;
+    if pressed & (1 << button) == 0 {
+        input.release_button(code);
+        return false;
+    }
+    input.held_buttons().contains(code)
 }
 
 fn screen_point(window: Id, event: Id) -> Point {
@@ -124,61 +148,47 @@ impl Connection {
                     input.release_key(code);
                 }
             }
-            9 => {
+            9 if input.held_buttons().codes().is_empty() => {
                 input.lose_pointer();
             }
             1..=8 | 22 | 25..=27 => {
-                let window_point = send!(event,c"locationInWindow";Point);
-                let p =
-                    send!(self.view.0,c"convertPoint:fromView:",Point=>window_point,Id=>NIL;Point);
-                let scale = self.buffer_scale();
-                let y = if yes(self.view.0, c"isFlipped") {
-                    p.y
-                } else {
-                    rect(self.view.0, c"bounds").size.height - p.y
-                };
-                let [width, height] = self.logical_size().map(f64::from);
-                if !(0.0..width).contains(&p.x) || !(0.0..height).contains(&y) {
+                let (position, inside) =
+                    self.content_position(send!(event,c"locationInWindow";Point));
+                if !inside && !matches!(kind, 6 | 7 | 27) {
                     if matches!(kind, 2 | 4 | 26) {
-                        let number = send!(event,c"buttonNumber";isize);
-                        if (0..=31).contains(&number) {
-                            input.release_button(0x110 + number as u32);
-                        }
-                        self.drag.borrow_mut().take();
+                        self.release_button(&mut input, send!(event,c"buttonNumber";isize));
                     }
-                    if !matches!(kind, 6 | 7 | 27) {
+                    if input.held_buttons().codes().is_empty() {
                         input.lose_pointer();
-                        return;
                     }
+                    return;
                 }
-                let position = [p.x as f32 * scale, y as f32 * scale];
                 if !input.pointer_focused() {
                     input.enter_pointer(position);
                 } else {
                     input.queue(InputEvent::PointerMotion { position });
                 }
                 match kind {
-                    1..=4 | 25 | 26 => {
+                    1 | 3 | 25 => {
                         let number = send!(event,c"buttonNumber";isize);
-                        if !(0..=31).contains(&number) {
-                            return;
+                        if (0..=31).contains(&number) {
+                            let button = number as u32;
+                            if matches!(*self.drag.borrow(), None | Some(Drag::Pressed { .. })) {
+                                *self.drag.borrow_mut() = Owned::new(send!(event,c"retain";Id))
+                                    .ok()
+                                    .map(|event| Drag::Pressed { event, button });
+                            }
+                            input.press_button_event(0x110 + button);
                         }
-                        let code = 0x110 + number as u32;
-                        if matches!(kind, 1 | 3 | 25) {
-                            *self.drag.borrow_mut() = Owned::new(send!(event,c"retain";Id))
-                                .ok()
-                                .map(Drag::Pressed);
-                            input.press_button_event(code);
-                        } else {
-                            self.drag.borrow_mut().take();
-                            input.release_button(code);
-                        }
+                    }
+                    2 | 4 | 26 => {
+                        self.release_button(&mut input, send!(event,c"buttonNumber";isize))
                     }
                     22 => {
                         let unit = if yes(event, c"hasPreciseScrollingDeltas") {
-                            scale
+                            self.buffer_scale()
                         } else {
-                            15. * scale
+                            15. * self.buffer_scale()
                         };
                         for (axis, delta) in [
                             (PointerAxis::HORIZONTAL, send!(event,c"scrollingDeltaX";f64)),
@@ -223,28 +233,91 @@ impl Connection {
         let cursor = send!(class,name;Id);
         send!(cursor, c"set");
     }
-    pub fn start_drag(&self) -> DrawResult {
-        let Some(Drag::Pressed(event)) = self.drag.borrow_mut().take() else {
-            return Err(Error::InvalidWindow);
+    fn content_position(&self, point: Point) -> ([f32; 2], bool) {
+        let p = send!(self.view.0,c"convertPoint:fromView:",Point=>point,Id=>NIL;Point);
+        let y = if yes(self.view.0, c"isFlipped") {
+            p.y
+        } else {
+            rect(self.view.0, c"bounds").size.height - p.y
         };
-        let button = send!(event.0,c"buttonNumber";isize);
+        let [width, height] = self.logical_size().map(f64::from);
+        let inside = (0.0..width).contains(&p.x) && (0.0..height).contains(&y);
+        let scale = self.buffer_scale();
+        ([p.x as f32 * scale, y as f32 * scale], inside)
+    }
+
+    fn release_button(&self, input: &mut InputTracker, number: isize) {
+        if !(0..=31).contains(&number) {
+            return;
+        }
+        let button = number as u32;
+        input.release_button(0x110 + button);
+        if self
+            .drag
+            .borrow()
+            .as_ref()
+            .is_some_and(|drag| drag.button() == button)
+        {
+            self.drag.take();
+        }
+    }
+
+    fn take_press(&self) -> DrawResult<(Owned, u32)> {
+        match self.drag.take() {
+            Some(Drag::Pressed { event, button }) => {
+                if self
+                    .state
+                    .input
+                    .borrow()
+                    .held_buttons()
+                    .contains(0x110 + button)
+                {
+                    Ok((event, button))
+                } else {
+                    Err(Error::InvalidWindow)
+                }
+            }
+            other => {
+                self.drag.replace(other);
+                Err(Error::InvalidWindow)
+            }
+        }
+    }
+
+    pub fn start_drag(&self) -> DrawResult {
+        let (event, button) = self.take_press()?;
+        self.drag.replace(Some(Drag::Moving(button)));
         send!(self.window.0,c"performWindowDragWithEvent:",Id=>event.0);
-        self.state
-            .input
-            .borrow_mut()
-            .release_button(0x110 + button as u32);
         Ok(())
     }
+
+    // WindowServer takes over the drag asynchronously and may consume mouse-up.
+    pub(super) fn sync_move(&self) -> bool {
+        let Some(Drag::Moving(button)) = *self.drag.borrow() else {
+            return false;
+        };
+        let pressed = send!(get(c"NSEvent"),c"pressedMouseButtons";usize);
+        let mut input = self.state.input.borrow_mut();
+        if move_pending(&mut input, button, pressed) {
+            return true;
+        }
+        let point = send!(self.window.0,c"mouseLocationOutsideOfEventStream";Point);
+        if input.held_buttons().codes().is_empty() && !self.content_position(point).1 {
+            input.lose_pointer();
+        }
+        self.drag.take();
+        false
+    }
+
     pub fn start_resize(&self, edge: ResizeEdge) -> DrawResult {
         if self.fullscreen() || send!(self.window.0,c"styleMask";usize) & 8 == 0 {
             return Err(Error::InvalidWindow);
         }
-        let Some(Drag::Pressed(event)) = self.drag.borrow_mut().take() else {
-            return Err(Error::InvalidWindow);
-        };
+        let (event, button) = self.take_press()?;
         let frame = rect(self.window.0, c"frame");
         let origin = screen_point(self.window.0, event.0);
         self.drag.replace(Some(Drag::Resize {
+            button,
             frame,
             origin,
             edge,
@@ -257,6 +330,7 @@ impl Connection {
             mut frame,
             origin,
             edge,
+            ..
         }) = *self.drag.borrow()
         else {
             return false;
@@ -469,4 +543,28 @@ impl Connection {
         }
         Ok(None)
     }
+}
+
+#[test]
+fn window_move_tracks_its_button_until_release_or_reset() {
+    use crate::PointerButton;
+    let mut input = InputTracker::default();
+    let left = PointerButton::LEFT.0;
+    input.press_button_event(left);
+    assert!(move_pending(&mut input, 0, 3));
+    assert!(move_pending(&mut input, 0, 1));
+    assert!(!move_pending(&mut input, 0, 2));
+    assert!(!input.release_button(left));
+    let mut events = [InputEvent::Reset; 3];
+    assert_eq!(input.drain_into(&mut events), 2);
+    assert_eq!(
+        events[1],
+        InputEvent::PointerButton {
+            button: PointerButton::LEFT,
+            pressed: false,
+        }
+    );
+    input.press_button_event(left);
+    input.queue_reset();
+    assert!(!move_pending(&mut input, 0, 1));
 }

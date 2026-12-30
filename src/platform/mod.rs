@@ -1044,8 +1044,10 @@ impl Window<'_> {
     /// press. On Wayland the request fails with
     /// [`crate::Error::InvalidWindow`] when no press serial has
     /// been seen yet. On Windows the call enters the system move
-    /// loop and returns when it ends. The compositor may ignore
-    /// the request for a maximized or fullscreen window.
+    /// loop and returns when it ends. AppKit starts the move and
+    /// returns immediately. Keep processing events to receive the
+    /// button release. The compositor may ignore the request for a
+    /// maximized or fullscreen window.
     #[cfg(feature = "input")]
     pub fn start_drag(&mut self) -> DrawResult {
         self.0.start_drag()

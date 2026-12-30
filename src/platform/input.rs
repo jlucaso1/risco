@@ -589,7 +589,7 @@ impl InputTracker {
         &self.held_keys
     }
 
-    #[cfg(any(target_os = "windows", all(test, not(target_os = "macos"))))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) fn held_buttons(&self) -> &HeldCodes {
         &self.held_buttons
     }
