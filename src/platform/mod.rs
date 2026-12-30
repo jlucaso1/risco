@@ -2728,6 +2728,14 @@ pub fn run_with_options(
                 let composition = scene.composition();
                 #[cfg(feature = "blend")]
                 validate_blend_layers(&composition, renderer.gpu.advanced_blend())?;
+                #[cfg(all(target_os = "macos", feature = "metal"))]
+                if !window
+                    .0
+                    .submit_scene(|| renderer.gpu.submit(&composition))?
+                {
+                    break;
+                }
+                #[cfg(not(all(target_os = "macos", feature = "metal")))]
                 renderer.gpu.render(
                     &composition,
                     #[cfg(feature = "vulkan-damage")]

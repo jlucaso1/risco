@@ -37,6 +37,8 @@ mod metal;
 pub use host::{MetalRenderer, MetalTarget};
 #[cfg(feature = "metal")]
 pub(super) use metal::Gpu;
+#[cfg(feature = "metal")]
+use metal::Submission;
 
 #[cfg(feature = "ime")]
 mod ime;
@@ -418,14 +420,17 @@ impl Connection {
             return Err(Error::Disconnected);
         }
         if self.next.get().is_none() {
-            self.next.set(Some(self.frame_deadline(Instant::now())));
+            let now = Instant::now();
+            self.next
+                .set(Some(if self.driver.get() == FrameDriver::Timer {
+                    self.refresh_deadline(now)
+                } else {
+                    now
+                }));
         }
         Ok(())
     }
-    fn frame_deadline(&self, now: Instant) -> Instant {
-        if self.driver.get() != FrameDriver::Timer {
-            return now;
-        }
+    fn refresh_deadline(&self, now: Instant) -> Instant {
         let screen = send!(self.window.0,c"screen";Id);
         let hz = if responds(screen, c"maximumFramesPerSecond") {
             send!(screen,c"maximumFramesPerSecond";isize)
@@ -509,6 +514,29 @@ impl Connection {
             budget = 256;
         }
     }
+    #[cfg(feature = "metal")]
+    fn defer_frame(&self) -> Submission {
+        // With no drawable the layer cannot pace retries.
+        self.next.set(Some(self.refresh_deadline(Instant::now())));
+        Submission::Deferred
+    }
+
+    #[cfg(feature = "metal")]
+    pub(super) fn submit_scene(
+        &self,
+        mut submit: impl FnMut() -> DrawResult<Submission>,
+    ) -> DrawResult<bool> {
+        while let Submission::Deferred = submit()? {
+            let Event::Redraw { space_pressed, .. } = self.wait()? else {
+                return Ok(false);
+            };
+            // Keep input and the redraw for the callback after the retry.
+            self.state.space.set(space_pressed);
+            self.state.dirty.set(true);
+        }
+        Ok(true)
+    }
+
     pub fn wait(&self) -> DrawResult<Event> {
         self.pump(None)
     }

@@ -138,6 +138,12 @@ impl Target<'_> {
     }
 }
 
+pub(in crate::platform) enum Submission {
+    Submitted,
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    Deferred,
+}
+
 pub(in crate::platform) struct Gpu<'a, const N: usize> {
     window: Target<'a>,
     layer: Owned,
@@ -265,6 +271,13 @@ impl<'a, const N: usize> Gpu<'a, N> {
         frame: &Composition<'_, N>,
         #[cfg(feature = "vulkan-damage")] _damage: Option<&[crate::DamageRect]>,
     ) -> DrawResult {
+        self.submit(frame).map(drop)
+    }
+
+    pub(in crate::platform) fn submit(
+        &mut self,
+        frame: &Composition<'_, N>,
+    ) -> DrawResult<Submission> {
         let _pool = Pool::new();
         let size = self.window.size();
         if size.iter().any(|&v| v <= 0) {
@@ -283,13 +296,9 @@ impl<'a, const N: usize> Gpu<'a, N> {
         if drawable == NIL {
             return match self.window {
                 #[cfg(all(target_os = "macos", feature = "metal"))]
-                Target::Window(window) => {
-                    if cfg!(risco_smoke) {
-                        Err(Error::Presentation)
-                    } else {
-                        window.request_frame()
-                    }
-                }
+                Target::Window(_) if cfg!(risco_smoke) => Err(Error::Presentation),
+                #[cfg(all(target_os = "macos", feature = "metal"))]
+                Target::Window(window) => Ok(window.defer_frame()),
                 #[cfg(feature = "metal-host")]
                 Target::Host(_) => Err(Error::DrawableUnavailable),
             };
@@ -330,7 +339,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
         self.slots[self.current].pending = Some(Owned::new(send!(command,c"retain";Id))?);
         send!(command, c"commit");
         self.current = (self.current + 1) % IN_FLIGHT;
-        Ok(())
+        Ok(Submission::Submitted)
     }
 
     fn encode(&self, encoder: Id, frame: &Composition<'_, N>, upload: &mut Upload) -> DrawResult {

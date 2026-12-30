@@ -28,6 +28,8 @@ pub fn verify() -> DrawResult {
                 assert!(matches!(window.poll()?, Event::Close));
                 return Ok(());
             }
+            #[cfg(feature = "metal")]
+            check_deferred_submission(window)?;
             window.set_ime_cursor(Some([12, 12, 1, 16]))?;
             assert!(
                 send!(window.window.0,c"firstResponder";Id) == window.view.0,
@@ -177,5 +179,28 @@ fn check_scaling(window: &Connection) -> DrawResult {
         assert!(rgb != NIL);
         assert_eq!(send!(rgb,c"redComponent";f64) > 0.5, white, "pixel {x}");
     }
+    Ok(())
+}
+
+#[cfg(feature = "metal")]
+fn check_deferred_submission(window: &Connection) -> DrawResult {
+    let mut attempts = 0;
+    window.state.space.set(true);
+    assert!(window.submit_scene(|| {
+        attempts += 1;
+        Ok(if attempts < 3 {
+            window.defer_frame()
+        } else {
+            Submission::Submitted
+        })
+    })?);
+    assert_eq!(attempts, 3);
+    assert!(matches!(
+        window.poll()?,
+        Event::Redraw {
+            space_pressed: true,
+            ..
+        }
+    ));
     Ok(())
 }
