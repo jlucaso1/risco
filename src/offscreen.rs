@@ -2761,12 +2761,17 @@ impl Target<'_> {
             y_end_raw,
             uniform_color,
         };
-        // Non-default formats convert at the store inside the
-        // scalar scan. The thin, stepped and soft paths below
-        // write premultiplied RGBA8 directly and stay exclusive
-        // to the default format.
+        // A shared blend color can be reordered once per row. Opaque
+        // fills, gradients and SIMD stores below still expect RGBA.
         if self.format != PixelFormat::Rgba8Premultiplied {
-            self.scan_rows(&span, uniform, y_start, y_end);
+            if self.format == PixelFormat::Bgra8Premultiplied
+                && uniform_color.is_some()
+                && thin_eligible(&span, y_end - y_start)
+            {
+                self.rasterize_thin(&span, None, y_start, y_end);
+            } else {
+                self.scan_rows(&span, uniform, y_start, y_end);
+            }
             return;
         }
         // Span setup is roughly constant per row while the per-pixel
@@ -2934,9 +2939,11 @@ impl Target<'_> {
                 continue;
             }
             if let Some(fg) = span.uniform_color {
-                for x in start..end {
-                    let index = (y - self.y_offset) as usize * self.stride + x as usize * 4;
-                    self.blend_uniform_color_at(index, fg);
+                let base = (y - self.y_offset) as usize * self.stride;
+                let row = &mut self.pixels[base + start as usize * 4..base + end as usize * 4];
+                let source = self.format.swapped(fg);
+                for pixel in row.as_chunks_mut::<4>().0 {
+                    blend_over_stored(pixel, source);
                 }
                 continue;
             }
@@ -3419,29 +3426,17 @@ fn ceil_f64(value: f64) -> f64 {
 /// after the clamp.
 #[inline]
 pub(crate) fn clamp_floor_u32(value: f64, max: u32) -> u32 {
-    if value <= 0. {
-        0
-    } else if value >= f64::from(max) {
-        max
-    } else {
-        value as u32
-    }
+    (value as u32).min(max)
 }
 
 /// `ceil(value)` clamped to `0..=max` as an index.
 #[inline]
 pub(crate) fn clamp_ceil_u32(value: f64, max: u32) -> u32 {
-    if value <= 0. {
-        0
-    } else if value >= f64::from(max) {
+    let truncated = value as u32;
+    if truncated >= max {
         max
     } else {
-        let truncated = value as u32;
-        if value > f64::from(truncated) {
-            truncated + 1
-        } else {
-            truncated
-        }
+        truncated + u32::from(value > f64::from(truncated))
     }
 }
 
@@ -3537,13 +3532,14 @@ fn corrected_row_span(
         }
     }
     let inside = |x: u32| covered(v0, v1, v2, top_left, f64::from(x) + 0.5, py);
+    let mut start_covered = start < end && inside(start);
     // A covered center sits at or past `lower - lower_margin` and at
     // or before `upper + upper_margin`, so when the guess is empty,
     // or narrow with both ends uncovered, only the centers in that
     // window can be covered. Small margins keep the window to a few
     // dozen probes; an empty window proves the row empty outright,
     // which also covers intervals lying wholly outside the box.
-    if start >= end || (end - start <= 32 && !inside(start) && !inside(end - 1)) {
+    if start >= end || (end - start <= 32 && !start_covered && !inside(end - 1)) {
         if lower_margin > 16. || upper_margin > 16. {
             if start >= end {
                 return RowSpan::Fallback;
@@ -3572,54 +3568,43 @@ fn corrected_row_span(
                 return RowSpan::Empty;
             };
             start = first;
+            start_covered = true;
             end = last;
         }
     }
     let mut steps = 0u32;
-    let mut failed = false;
     while start > x_start && inside(start - 1) {
         start -= 1;
+        start_covered = true;
         steps += 1;
         if steps > MAX_CORRECTION {
-            failed = true;
-            break;
+            return RowSpan::Fallback;
         }
     }
-    while !failed && start < x_end && !inside(start) {
+    while !start_covered {
         start += 1;
         steps += 1;
-        if steps > MAX_CORRECTION {
-            failed = true;
-            break;
+        if start >= x_end || steps > MAX_CORRECTION {
+            return RowSpan::Fallback;
         }
+        start_covered = inside(start);
     }
-    if !failed && start >= x_end {
-        failed = true;
-    }
-    if !failed && end <= start {
-        end = start + 1;
-    }
-    while !failed && end < x_end && inside(end) {
+    end = end.max(start + 1);
+    while end < x_end && inside(end) {
         end += 1;
         steps += 1;
         if steps > MAX_CORRECTION {
-            failed = true;
-            break;
+            return RowSpan::Fallback;
         }
     }
-    while !failed && end > start && !inside(end - 1) {
+    while end > start + 1 && !inside(end - 1) {
         end -= 1;
         steps += 1;
         if steps > MAX_CORRECTION {
-            failed = true;
-            break;
+            return RowSpan::Fallback;
         }
     }
-    if failed || end <= start {
-        RowSpan::Fallback
-    } else {
-        RowSpan::Span(start, end)
-    }
+    RowSpan::Span(start, end)
 }
 
 /// Estimated wasted and covered pixels in the clipped box, scaling
@@ -4280,6 +4265,36 @@ fn crossing(previous: Node, current: Node, dp: f64, dc: f64) -> Node {
 mod tests {
     use super::*;
     use crate::{Camera, Scene, TestRng, Vertex};
+
+    #[test]
+    fn pixel_bounds_saturate_before_rounding_can_overflow() {
+        for max in [0, 1, 800, u32::MAX] {
+            let limit = f64::from(max);
+            for value in [
+                f64::NEG_INFINITY,
+                -1.,
+                -0.,
+                0.,
+                f64::EPSILON,
+                0.5,
+                1.,
+                limit - 0.5,
+                limit,
+                limit + 0.5,
+                f64::INFINITY,
+                f64::NAN,
+            ] {
+                assert_eq!(
+                    clamp_floor_u32(value, max),
+                    value.floor().clamp(0., limit) as u32
+                );
+                assert_eq!(
+                    clamp_ceil_u32(value, max),
+                    value.ceil().clamp(0., limit) as u32
+                );
+            }
+        }
+    }
 
     fn target(width: u32, height: u32, clear: Color) -> Offscreen {
         let mut offscreen = Offscreen::new(width, height).unwrap();
@@ -5259,6 +5274,43 @@ mod tests {
             expected.write_straight(&mut expected_straight).unwrap();
             assert_eq!(straight, expected_straight, "{format:?}");
         }
+    }
+
+    #[test]
+    fn bgra_solid_spans_match_per_triangle_coverage_and_preserve_padding() {
+        const FORMAT: PixelFormat = PixelFormat::Bgra8Premultiplied;
+        const STRIDE: usize = 97 * 4 + 3;
+        let mut batch = Batch::default();
+        for alpha in [255, 1, 128, 254] {
+            let color = [211, 67, 9, alpha];
+            batch
+                .triangle(
+                    [(-2., 0.5), (93.5, 21.), (86., 23.)]
+                        .map(|(x, y)| Vertex::new([x, y, 0.], color)),
+                )
+                .unwrap();
+            batch.rect(1.5, 2.5, 90., 20., color).unwrap();
+            batch.rect(-1e30, -1e30, 2e30, 2e30, color).unwrap();
+        }
+        let mut actual = vec![33; STRIDE * 24 + 2];
+        let mut expected = actual.clone();
+        for tri in batch.vertices().as_chunks::<3>().0 {
+            let points = tri.map(|v| (f64::from(v.position[0]), f64::from(v.position[1])));
+            for y in 0..24 {
+                for x in 0..97 {
+                    if reference_covered(&points, x as f64 + 0.5, y as f64 + 0.5) {
+                        let i = 1 + y * STRIDE + x * 4;
+                        let dst = FORMAT.load_premultiplied(expected[i..i + 4].try_into().unwrap());
+                        let blended = reference_blend(dst, tri[0].color);
+                        expected[i..i + 4].copy_from_slice(&FORMAT.store_premultiplied(blended));
+                    }
+                }
+            }
+        }
+        SurfaceMut::new_with_format(&mut actual[1..], 97, 24, STRIDE, FORMAT)
+            .unwrap()
+            .draw_batch(&batch);
+        assert_eq!(actual, expected);
     }
 
     #[test]
