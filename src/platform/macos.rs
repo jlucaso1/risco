@@ -139,12 +139,22 @@ impl Connection {
         if app == NIL {
             return Err(Error::InvalidWindow);
         }
-        if !yes(app, c"isRunning") {
-            send!(app,c"setActivationPolicy:",isize=>0;ObjBool);
-            send!(app, c"finishLaunching");
+        // A manual event loop never calls NSApplication.run, so isRunning
+        // alone cannot tell whether an earlier window finished launching.
+        thread_local! {
+            static LAUNCHED: Cell<bool> = const { Cell::new(false) };
         }
         let class = window_class()?;
+        let launch = !LAUNCHED.get() && !yes(app, c"isRunning");
+        if launch {
+            send!(app,c"setActivationPolicy:",isize=>0;ObjBool);
+        }
+        // AppKit can supply a default menu during finishLaunching.
         menu::install(app, class)?;
+        if launch {
+            LAUNCHED.set(true);
+            send!(app, c"finishLaunching");
+        }
         let size = options.size.map(i32::from);
         let bounds = Rect {
             origin: Point::default(),

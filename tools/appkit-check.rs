@@ -66,6 +66,8 @@ fn invoke(app: Id, key: &str) {
             }
         }
     }
+    let menu = send!(main,c"description";Id);
+    with_text(menu, |description| eprintln!("{description}"));
     panic!("missing Command+{key}");
 }
 

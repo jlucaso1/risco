@@ -28,7 +28,8 @@ pub(super) fn take_close() -> bool {
 pub(super) const CLOSE_ACTION: &CStr = c"riscoRequestClose:";
 
 pub(super) fn install(app: Id, target: Id) -> DrawResult {
-    if send!(app,c"mainMenu";Id) != NIL {
+    let existing = send!(app,c"mainMenu";Id);
+    if existing != NIL && (yes(app, c"isRunning") || send!(existing,c"numberOfItems";isize) > 0) {
         return Ok(());
     }
     let main = Owned::new(send!(alloc(c"NSMenu"),c"initWithTitle:",Id=>string(c"");Id))?;
@@ -54,7 +55,7 @@ pub(super) fn install(app: Id, target: Id) -> DrawResult {
     command(window.0, c"Zoom", c"performZoom:", c"");
     let fullscreen = command(window.0, c"Enter Full Screen", c"toggleFullScreen:", c"f");
     send!(fullscreen,c"setKeyEquivalentModifierMask:",usize=>(1<<20)|(1<<18));
-    send!(app,c"setWindowsMenu:",Id=>window.0);
     send!(app,c"setMainMenu:",Id=>main.0);
+    send!(app,c"setWindowsMenu:",Id=>window.0);
     Ok(())
 }
