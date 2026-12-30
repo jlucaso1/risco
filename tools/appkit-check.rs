@@ -1,20 +1,22 @@
 use super::*;
 
+const TIMEOUT: Duration = Duration::from_secs(3);
+
 pub fn verify() -> DrawResult {
+    // Hide last. Restoring a window need not bring the process to the foreground.
     for (key, decorations, minimize) in [
-        ("w", Decorations::ClientSide, false),
-        ("q", Decorations::ServerSide, false),
         ("w", Decorations::ServerSide, true),
         ("q", Decorations::ServerSide, true),
+        ("q", Decorations::ServerSide, false),
+        ("w", Decorations::ClientSide, false),
     ] {
         let mut options = WindowOptions::new(c"AppKit checks", [160, 100]);
         options.decorations = decorations;
         Connection::with_window_options(&options, |window| {
-            let key_window = || {
+            wait_for(window, "initial focus", || {
                 window.status.get().is_activated()
                     && send!(window.app,c"keyWindow";Id) == window.window.0
-            };
-            wait_for(window, "initial focus", key_window)?;
+            })?;
             let now = Instant::now();
             assert!(window.frame_deadline(now) > now);
             if minimize {
@@ -26,7 +28,6 @@ pub fn verify() -> DrawResult {
                 assert!(matches!(window.poll()?, Event::Close));
                 return Ok(());
             }
-            check_scaling(window)?;
             window.set_ime_cursor(Some([12, 12, 1, 16]))?;
             assert!(
                 send!(window.window.0,c"firstResponder";Id) == window.view.0,
@@ -40,16 +41,13 @@ pub fn verify() -> DrawResult {
                     .iter()
                     .any(|event| matches!(event, InputEvent::Edit(crate::EditCommand::SelectAll)))
             );
-            invoke(window.app, "h");
-            wait_for(window, "application hiding", || {
-                yes(window.app, c"isHidden") && window.status.get().is_suspended()
-            })?;
-            send!(window.app,c"unhide:",Id=>NIL);
-            send!(window.window.0,c"makeKeyAndOrderFront:",Id=>NIL);
-            wait_for(window, "focus after unhide", || {
-                key_window() && !window.status.get().is_suspended()
-            })?;
-            window.set_decorations(Decorations::ClientSide)?;
+            if decorations == Decorations::ClientSide {
+                check_restore(window)?;
+            }
+            check_scaling(window)?;
+            if decorations == Decorations::ServerSide {
+                window.set_decorations(Decorations::ClientSide)?;
+            }
             invoke(window.app, key);
             assert!(matches!(window.poll()?, Event::Close));
             Ok(())
@@ -59,10 +57,32 @@ pub fn verify() -> DrawResult {
     Ok(())
 }
 
+fn check_restore(window: &Connection) -> DrawResult {
+    invoke(window.app, "h");
+    wait_for(window, "application hiding", || {
+        yes(window.app, c"isHidden") && window.status.get().is_suspended()
+    })?;
+    assert!(
+        matches!(window.poll()?, Event::Idle),
+        "hidden window did not stay idle"
+    );
+
+    send!(window.app, c"unhideWithoutActivation");
+    let event = window.wait_until(Instant::now() + TIMEOUT)?;
+    assert!(
+        matches!(event, Event::Redraw { size, .. } if size == window.size()),
+        "expected redraw after restoring the window, got {event:?}"
+    );
+    assert!(!yes(window.app, c"isHidden"));
+    assert!(yes(window.window.0, c"isVisible"));
+    assert!(!window.status.get().is_suspended());
+    Ok(())
+}
+
 // AppKit can finish activation after makeKeyAndOrderFront: returns.
 // Dispatch events until the requested state is observable on this window.
 fn wait_for(window: &Connection, state: &str, ready: impl Fn() -> bool) -> DrawResult {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + TIMEOUT;
     loop {
         window.refresh()?;
         assert!(!window.state.close.get(), "window closed during {state}");
