@@ -64,12 +64,15 @@ unsafe extern "C" {
     fn objc_getClass(name: *const c_char) -> Class;
     fn sel_registerName(name: *const c_char) -> Sel;
     pub(super) fn objc_msgSend();
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(feature = "window", target_arch = "x86_64"))]
     fn objc_msgSend_stret();
     fn objc_autoreleasePoolPush() -> *mut c_void;
     fn objc_autoreleasePoolPop(pool: *mut c_void);
+    #[cfg(feature = "window")]
     pub(super) fn objc_allocateClassPair(base: Class, name: *const c_char, extra: usize) -> Class;
+    #[cfg(feature = "window")]
     pub(super) fn objc_registerClassPair(class: Class);
+    #[cfg(feature = "window")]
     pub(super) fn class_addMethod(
         class: Class,
         sel: Sel,
