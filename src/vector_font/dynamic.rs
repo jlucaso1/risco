@@ -182,6 +182,7 @@ pub struct DynGlyphInfo {
     test,
     any(
         feature = "vulkan-host",
+        feature = "metal-host",
         all(
             any(target_os = "linux", target_os = "windows", target_os = "macos"),
             feature = "window"
@@ -272,6 +273,7 @@ pub struct DynamicFont {
     fallback: Option<char>,
     #[cfg(any(
         feature = "vulkan-host",
+        feature = "metal-host",
         all(
             any(target_os = "linux", target_os = "windows", target_os = "macos"),
             feature = "window"
@@ -324,6 +326,7 @@ const MAX_KERN_ENTRIES: usize = 8192;
 /// headless fonts mint no identity.
 #[cfg(any(
     feature = "vulkan-host",
+    feature = "metal-host",
     all(
         any(target_os = "linux", target_os = "windows", target_os = "macos"),
         feature = "window"
@@ -343,6 +346,7 @@ fn rect_union(a: AtlasRect, b: AtlasRect) -> AtlasRect {
 
 #[cfg(any(
     feature = "vulkan-host",
+    feature = "metal-host",
     all(
         any(target_os = "linux", target_os = "windows", target_os = "macos"),
         feature = "window"
@@ -388,6 +392,7 @@ impl DynamicFont {
         budget.validate()?;
         #[cfg(any(
             feature = "vulkan-host",
+            feature = "metal-host",
             all(
                 any(target_os = "linux", target_os = "windows", target_os = "macos"),
                 feature = "window"
@@ -434,6 +439,7 @@ impl DynamicFont {
             fallback,
             #[cfg(any(
                 feature = "vulkan-host",
+                feature = "metal-host",
                 all(
                     any(target_os = "linux", target_os = "windows", target_os = "macos"),
                     feature = "window"
@@ -539,6 +545,7 @@ impl DynamicFont {
         feature = "font-provider",
         any(
             feature = "vulkan-host",
+            feature = "metal-host",
             all(
                 any(target_os = "linux", target_os = "windows", target_os = "macos"),
                 feature = "window"
@@ -554,6 +561,7 @@ impl DynamicFont {
         feature = "font-provider",
         any(
             feature = "vulkan-host",
+            feature = "metal-host",
             all(
                 any(target_os = "linux", target_os = "windows", target_os = "macos"),
                 feature = "window"
@@ -566,6 +574,7 @@ impl DynamicFont {
 
     #[cfg(any(
         feature = "vulkan-host",
+        feature = "metal-host",
         all(
             any(target_os = "linux", target_os = "windows", target_os = "macos"),
             feature = "window"
@@ -579,6 +588,7 @@ impl DynamicFont {
         test,
         any(
             feature = "vulkan-host",
+            feature = "metal-host",
             all(
                 any(target_os = "linux", target_os = "windows", target_os = "macos"),
                 feature = "window"

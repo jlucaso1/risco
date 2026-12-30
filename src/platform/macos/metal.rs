@@ -1,6 +1,7 @@
 use super::*;
 use crate::{Composition, Layer};
 #[cfg(feature = "textures")]
+#[path = "metal/texture.rs"]
 mod texture;
 
 type Matrix = [[f32; 4]; 4];
@@ -8,6 +9,7 @@ const BGRA8: usize = 80;
 const DEPTH: usize = 250;
 const IN_FLIGHT: usize = 3;
 
+#[cfg(target_os = "macos")]
 #[link(name = "Metal", kind = "framework")]
 unsafe extern "C" {
     fn MTLCreateSystemDefaultDevice() -> Id;
@@ -111,8 +113,33 @@ fn advance(at: usize, bytes: usize) -> DrawResult<usize> {
         .ok_or(Error::CapacityOverflow)
 }
 
+pub(super) enum Target<'a> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    Window(&'a Connection),
+    #[cfg(feature = "metal-host")]
+    Host(&'a MetalTarget),
+}
+impl Target<'_> {
+    fn size(&self) -> [i32; 2] {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Window(w) => w.size(),
+            #[cfg(feature = "metal-host")]
+            Self::Host(h) => h.size.get(),
+        }
+    }
+    fn scale(&self) -> f64 {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Window(w) => f64::from(w.scale.get()),
+            #[cfg(feature = "metal-host")]
+            Self::Host(h) => h.scale.get(),
+        }
+    }
+}
+
 pub(in crate::platform) struct Gpu<'a, const N: usize> {
-    window: &'a Connection,
+    window: Target<'a>,
     layer: Owned,
     device: Owned,
     queue: Owned,
@@ -133,22 +160,32 @@ pub(in crate::platform) struct Gpu<'a, const N: usize> {
 }
 
 impl<'a, const N: usize> Gpu<'a, N> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
     pub fn open(window: &'a Connection) -> DrawResult<Self> {
+        let _pool = Pool::new();
+        let layer = Owned::new(send!(alloc(c"CAMetalLayer"),c"init";Id))?;
+        let gpu = Self::create(
+            Target::Window(window),
+            layer,
+            window.pacing == Pacing::Compositor,
+        )?;
+        send!(window.view.0,c"setLayer:",Id=>gpu.layer.0);
+        flag(window.view.0, c"setWantsLayer:", true);
+        Ok(gpu)
+    }
+
+    pub(super) fn create(window: Target<'a>, layer: Owned, synchronized: bool) -> DrawResult<Self> {
         let _pool = Pool::new();
         // SAFETY: Metal returns a retained default device or nil.
         let device =
             Owned::new(unsafe { MTLCreateSystemDefaultDevice() }).map_err(|_| Error::NoDevice)?;
         let d = device.0;
         let queue = Owned::new(send!(d,c"newCommandQueue";Id))?;
-        let layer = Owned::new(send!(alloc(c"CAMetalLayer"),c"init";Id))?;
+
         send!(layer.0,c"setDevice:",Id=>d);
         send!(layer.0,c"setPixelFormat:",usize=>BGRA8);
         send!(layer.0,c"setMaximumDrawableCount:",usize=>IN_FLIGHT);
-        flag(
-            layer.0,
-            c"setDisplaySyncEnabled:",
-            window.pacing == Pacing::Compositor,
-        );
+        flag(layer.0, c"setDisplaySyncEnabled:", synchronized);
         let source =
             CStr::from_bytes_with_nul(concat!(include_str!("metal/scene.metal"), "\0").as_bytes())
                 .unwrap();
@@ -174,20 +211,25 @@ impl<'a, const N: usize> Gpu<'a, N> {
             textures: texture::Store::new()?,
             device,
         };
-        send!(window.view.0,c"setLayer:",Id=>gpu.layer.0);
-        flag(window.view.0, c"setWantsLayer:", true);
         Ok(gpu)
     }
+    pub fn finish(&mut self) -> DrawResult {
+        for slot in &mut self.slots {
+            slot.retire()?;
+        }
+        Ok(())
+    }
+
     pub fn renderer(&self) -> &CStr {
         c"metal"
     }
-    #[cfg(feature = "blend")]
+    #[cfg(all(target_os = "macos", feature = "metal", feature = "blend"))]
     pub fn advanced_blend(&self) -> bool {
         false
     }
 
     fn resize(&mut self, size: [i32; 2]) -> DrawResult {
-        send!(self.layer.0,c"setContentsScale:",f64=>f64::from(self.window.scale.get()));
+        send!(self.layer.0,c"setContentsScale:",f64=>self.window.scale());
         if self.extent == size {
             return Ok(());
         }
@@ -222,7 +264,18 @@ impl<'a, const N: usize> Gpu<'a, N> {
         let buffer = self.slots[self.current].prepare(self.device.0, count.offset)?;
         let drawable = send!(self.layer.0,c"nextDrawable";Id);
         if drawable == NIL {
+            // CAMetalLayer can time out while the compositor holds every
+            // drawable. Preserve the session and retry on the next frame.
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            match self.window {
+                Target::Window(window) => window.request_frame()?,
+                #[cfg(feature = "metal-host")]
+                Target::Host(_) => {}
+            }
+            #[cfg(risco_smoke)]
             return Err(Error::Presentation);
+            #[cfg(not(risco_smoke))]
+            return Ok(());
         }
         let pass = send!(get(c"MTLRenderPassDescriptor"),c"renderPassDescriptor";Id);
         let color = attachment(pass);
@@ -361,6 +414,11 @@ impl<const N: usize> Drop for Gpu<'_, N> {
         for slot in &mut self.slots {
             let _ = slot.retire();
         }
-        send!(self.window.view.0,c"setLayer:",Id=>NIL);
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        match self.window {
+            Target::Window(window) => send!(window.view.0,c"setLayer:",Id=>NIL),
+            #[cfg(feature = "metal-host")]
+            Target::Host(_) => {}
+        }
     }
 }

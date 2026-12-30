@@ -12,6 +12,7 @@ pub(super) struct Sel(*mut c_void);
 pub(super) struct Class(pub(super) *mut c_void);
 pub(super) const NIL: Id = Id(std::ptr::null_mut());
 
+#[cfg(all(target_os = "macos", feature = "window"))]
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 pub(super) struct Point {
@@ -24,6 +25,7 @@ pub(super) struct Size {
     pub width: f64,
     pub height: f64,
 }
+#[cfg(all(target_os = "macos", feature = "window"))]
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 pub(super) struct Rect {
@@ -31,11 +33,13 @@ pub(super) struct Rect {
     pub size: Size,
 }
 
+#[cfg(target_os = "macos")]
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {}
-#[cfg(feature = "metal")]
+#[cfg(all(target_os = "macos", any(feature = "metal", feature = "metal-host")))]
 #[link(name = "QuartzCore", kind = "framework")]
 unsafe extern "C" {}
+#[cfg(target_os = "macos")]
 #[link(name = "objc")]
 unsafe extern "C" {
     fn objc_getClass(name: *const c_char) -> Class;
@@ -76,13 +80,14 @@ macro_rules! send {
         // SAFETY: Objective-C dispatch takes the receiver and selector first.
         // Argument and return types must match the method at this call site.
         let call: extern "C" fn(Id, Sel $(, $ty)*) -> $ret = unsafe {
-            std::mem::transmute(objc_msgSend as *const ())
+            std::mem::transmute(message_address())
         };
         call(receiver, selector $(, $arg)*)
     }};
 }
 pub(super) use send;
 
+#[cfg(all(target_os = "macos", feature = "window"))]
 pub(super) fn rect(receiver: Id, name: &CStr) -> Rect {
     #[cfg(target_arch = "x86_64")]
     {
@@ -135,6 +140,7 @@ pub(super) fn alloc(name: &CStr) -> Id {
 pub(super) fn string(text: &CStr) -> Id {
     send!(get(c"NSString"), c"stringWithUTF8String:", *const c_char => text.as_ptr(); Id)
 }
+#[cfg(all(target_os = "macos", feature = "window"))]
 pub(super) fn yes(id: Id, name: &CStr) -> bool {
     send!(id,name; i8) != 0
 }
@@ -142,7 +148,7 @@ pub(super) fn flag(id: Id, name: &CStr, value: bool) {
     send!(id,name,i8=>i8::from(value));
 }
 
-#[cfg(any(feature = "input", feature = "metal"))]
+#[cfg(any(feature = "input", feature = "metal", feature = "metal-host"))]
 pub(super) fn with_text<T>(value: Id, visit: impl FnOnce(&str) -> T) -> Option<T> {
     if value == NIL {
         return None;
@@ -159,11 +165,12 @@ pub(super) fn with_text<T>(value: Id, visit: impl FnOnce(&str) -> T) -> Option<T
         .map(visit)
 }
 
+#[cfg(all(target_os = "macos", feature = "window"))]
 pub(super) fn responds(id: Id, name: &CStr) -> bool {
     send!(id,c"respondsToSelector:",Sel=>sel(name);i8) != 0
 }
 
-#[cfg(feature = "ime")]
+#[cfg(all(target_os = "macos", feature = "ime"))]
 pub(super) fn screen_rect(window: Id, bounds: Rect) -> Rect {
     #[cfg(target_arch = "x86_64")]
     {
@@ -178,11 +185,12 @@ pub(super) fn screen_rect(window: Id, bounds: Rect) -> Rect {
     }
 }
 
-#[cfg(any(feature = "metal", feature = "clipboard"))]
+#[cfg(any(feature = "metal", feature = "clipboard", feature = "metal-host"))]
 pub(super) fn utf8(value: Id) -> Option<String> {
     with_text(value, str::to_owned)
 }
 
+#[cfg(all(target_os = "macos", feature = "window"))]
 pub(super) fn window_class() -> DrawResult<Id> {
     extern "C" fn allow(_: Id, _: Sel) -> i8 {
         1
@@ -215,6 +223,7 @@ pub(super) fn window_class() -> DrawResult<Id> {
     }
 }
 
+#[cfg(all(target_os = "macos", feature = "window"))]
 pub(super) fn bool_signature() -> *const c_char {
     if cfg!(target_arch = "aarch64") {
         c"B@:".as_ptr()
@@ -222,3 +231,15 @@ pub(super) fn bool_signature() -> *const c_char {
         c"c@:".as_ptr()
     }
 }
+
+#[cfg(target_os = "macos")]
+pub(super) fn message_address() -> *const () {
+    objc_msgSend as *const ()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) use super::dispatch::message_address;
+#[cfg(not(target_os = "macos"))]
+use super::dispatch::{
+    objc_autoreleasePoolPop, objc_autoreleasePoolPush, objc_getClass, sel_registerName,
+};

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Image, Texture};
+use crate::{Image, ImageRect, Texture, texture::UploadPlan};
 
 #[repr(C)]
 struct Region {
@@ -22,9 +22,9 @@ enum Source {
 impl Source {
     fn unchanged(self, old: u64, new: u64) -> bool {
         match self {
-            Self::Image(_) => old == new,
+            Self::Image(_) => old == new && old != u64::MAX,
             #[cfg(feature = "vector-font")]
-            Self::Dynamic(_) => old == new,
+            Self::Dynamic(_) => old == new && old != u64::MAX,
             #[cfg(feature = "vector-font")]
             Self::Font => false,
             #[cfg(feature = "font-atlas")]
@@ -100,6 +100,35 @@ impl<'a> Pixels<'a> {
             atlas.revision,
         ))
     }
+    fn write(&self, texture: Id, rect: ImageRect) {
+        let texel = if self.format == 10 { 1 } else { 4 };
+        let x = rect.x as usize;
+        let y = rect.y as usize;
+        let width = rect.width as usize;
+        let height = rect.height as usize;
+        let offset = y * self.stride + x * texel;
+        // External rows may have odd padding. Metal needs whole texels in
+        // bytesPerRow, so submit individual rows without a repacking buffer.
+        let rows = if self.stride.is_multiple_of(texel) {
+            height
+        } else {
+            1
+        };
+        for line in (0..height).step_by(rows) {
+            let bytes = &self.bytes[offset + line * self.stride..];
+            let pitch = if rows == 1 {
+                width * texel
+            } else {
+                self.stride
+            };
+            let region = Region {
+                origin: [x, y + line, 0],
+                size: [width, rows, 1],
+            };
+            send!(texture,c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:",Region=>region,usize=>0,*const u8=>bytes.as_ptr(),usize=>pitch);
+        }
+    }
+
     fn upload(&self, device: Id) -> DrawResult<Resource> {
         let _pool = Pool::new();
         let w = self.width as usize;
@@ -107,6 +136,10 @@ impl<'a> Pixels<'a> {
         let row = w
             .checked_mul(if self.format == 10 { 1 } else { 4 })
             .ok_or(Error::CapacityOverflow)?;
+        // Baseline Mac GPU family limit for macOS 12.
+        if w > 16384 || h > 16384 {
+            return Err(Error::InvalidImage);
+        }
         if w == 0
             || h == 0
             || row > self.stride
@@ -123,7 +156,7 @@ impl<'a> Pixels<'a> {
         let desc = send!(get(c"MTLTextureDescriptor"),c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:",usize=>self.format,usize=>w,usize=>h,i8=>0;Id);
         send!(desc,c"setUsage:",usize=>1);
         let tex = Owned::new(send!(device,c"newTextureWithDescriptor:",Id=>desc;Id))?;
-        send!(tex.0,c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:",Region=>Region{origin:[0;3],size:[w,h,1]},usize=>0,*const u8=>self.bytes.as_ptr(),usize=>self.stride);
+        self.write(tex.0, ImageRect::new(0, 0, self.width, self.height));
         Ok(Resource {
             source: self.source,
             revision: self.revision,
@@ -199,7 +232,12 @@ impl<const N: usize> Gpu<'_, N> {
             slots[index].generation,
         ))
     }
-    fn replace(&mut self, texture: Texture, pixels: Pixels<'_>) -> DrawResult {
+    fn replace(
+        &mut self,
+        texture: Texture,
+        pixels: Pixels<'_>,
+        plan: impl FnOnce(u64) -> UploadPlan,
+    ) -> DrawResult {
         let index = self.textures.index(texture)?;
         let slot = self.textures.entries[index].resource.as_mut().unwrap();
         if slot.source != pixels.source || slot.size != [pixels.width, pixels.height] {
@@ -214,7 +252,31 @@ impl<const N: usize> Gpu<'_, N> {
         if slot.source.unchanged(slot.revision, pixels.revision) {
             return Ok(());
         }
-        *slot = pixels.upload(self.device.0)?;
+        let rect = match plan(slot.revision) {
+            UploadPlan::Unchanged => return Ok(()),
+            UploadPlan::Full => ImageRect::new(0, 0, pixels.width, pixels.height),
+            UploadPlan::Partial(rect) => rect,
+        };
+        // A partial write needs the previous texels. Wait only when the
+        // allocation is reused. A complete replacement may proceed while
+        // earlier submissions retain the old immutable texture.
+        let partial = rect.width != pixels.width || rect.height != pixels.height;
+        let ready = self.slots.iter().all(|s| {
+            s.pending
+                .as_ref()
+                .is_none_or(|cmd| send!(cmd.0,c"status";usize) == 4)
+        });
+        if (ready || partial) && send!(slot.tex.0,c"pixelFormat";usize) == pixels.format {
+            if !ready {
+                for submission in &mut self.slots {
+                    submission.retire()?;
+                }
+            }
+            pixels.write(slot.tex.0, rect);
+            slot.revision = pixels.revision;
+        } else {
+            *slot = pixels.upload(self.device.0)?;
+        }
         Ok(())
     }
     pub fn destroy_texture(&mut self, texture: Texture) -> DrawResult {
@@ -226,7 +288,7 @@ impl<const N: usize> Gpu<'_, N> {
         self.install(Pixels::image(image))
     }
     pub fn update_texture(&mut self, texture: Texture, image: &Image) -> DrawResult {
-        self.replace(texture, Pixels::image(image))
+        self.replace(texture, Pixels::image(image), |rev| image.upload_plan(rev))
     }
     #[cfg(feature = "external-image")]
     pub fn create_external_texture<R: FnOnce()>(
@@ -241,7 +303,7 @@ impl<const N: usize> Gpu<'_, N> {
         t: Texture,
         lease: &crate::ImageLease<'_, R>,
     ) -> DrawResult {
-        self.replace(t, Pixels::external(lease.image()))
+        self.replace(t, Pixels::external(lease.image()), |_| UploadPlan::Full)
     }
     #[cfg(feature = "vector-font")]
     pub fn create_font_texture(&mut self, font: &crate::FontCoverage) -> DrawResult<Texture> {
@@ -266,7 +328,15 @@ impl<const N: usize> Gpu<'_, N> {
         t: Texture,
         font: &crate::DynamicFont,
     ) -> DrawResult {
-        self.replace(t, Pixels::dynamic(font))
+        self.replace(t, Pixels::dynamic(font), |rev| {
+            match font.atlas_upload_since(rev) {
+                crate::vector_font::AtlasUpload::Full => UploadPlan::Full,
+                crate::vector_font::AtlasUpload::Unchanged => UploadPlan::Unchanged,
+                crate::vector_font::AtlasUpload::Rect(x, y, w, h) => {
+                    UploadPlan::Partial(ImageRect::new(x, y, w, h))
+                }
+            }
+        })
     }
     #[cfg(feature = "font-atlas")]
     pub fn create_provider_texture(&mut self, atlas: crate::FontAtlas<'_>) -> DrawResult<Texture> {
@@ -278,7 +348,7 @@ impl<const N: usize> Gpu<'_, N> {
         t: Texture,
         atlas: crate::FontAtlas<'_>,
     ) -> DrawResult {
-        self.replace(t, Pixels::atlas(atlas)?)
+        self.replace(t, Pixels::atlas(atlas)?, |_| UploadPlan::Full)
     }
 }
 

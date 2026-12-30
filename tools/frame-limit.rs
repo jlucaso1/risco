@@ -20,24 +20,24 @@ pub(super) fn run(
     let start = Instant::now();
     let mut first = None;
     let mut presented = 0;
+    let mut report = None;
     super::run_with_options(options, |frame, scene| {
         let first = first.get_or_insert_with(Instant::now);
         if presented == count {
-            println!(
+            report = Some(format!(
                 "smoke ok frames={presented} renderer={:?} pixels={:?} startup_ms={:.2} fps={:.2}",
                 frame.renderer,
                 frame.size,
                 first.duration_since(start).as_secs_f64() * 1000.,
                 f64::from(count) / first.elapsed().as_secs_f64()
-            );
+            ));
             return Ok(Control::Exit);
         }
         paint(frame, scene)?;
         presented += 1;
         Ok(Control::Animate)
     })?;
-    if presented != count {
-        return Err(crate::Error::Disconnected);
-    }
+    let message = report.ok_or(crate::Error::Disconnected)?;
+    println!("{message}");
     Ok(())
 }

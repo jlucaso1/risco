@@ -72,11 +72,16 @@ pub use platform::{Gesture, GesturePhase};
 ))]
 pub use platform::{with_cpu_window, with_cpu_window_options};
 
-#[cfg(all(feature = "vulkan-host", not(feature = "window")))]
+#[cfg(all(
+    any(feature = "metal-host", feature = "vulkan-host"),
+    not(feature = "window")
+))]
 #[path = "platform/portable.rs"]
 mod platform;
 #[cfg(feature = "vulkan-host")]
 pub use platform::{CallingConvention, VulkanRenderer, VulkanTarget};
+#[cfg(feature = "metal-host")]
+pub use platform::{MetalRenderer, MetalTarget};
 
 use alloc::vec::Vec;
 use core::{
@@ -957,22 +962,47 @@ impl Camera {
 }
 
 /// Near plane of the shared camera projection.
-#[cfg(any(feature = "vulkan-host", feature = "window", feature = "soft"))]
+#[cfg(any(
+    feature = "metal-host",
+    feature = "vulkan-host",
+    feature = "window",
+    feature = "soft"
+))]
 pub(crate) const NEAR: f64 = 1.;
 /// Far plane of the shared camera projection.
-#[cfg(any(feature = "vulkan-host", feature = "window", feature = "soft"))]
+#[cfg(any(
+    feature = "metal-host",
+    feature = "vulkan-host",
+    feature = "window",
+    feature = "soft"
+))]
 pub(crate) const FAR: f64 = 64.;
 /// Half-height of the shared camera projection at unit distance.
-#[cfg(any(feature = "vulkan-host", feature = "window", feature = "soft"))]
+#[cfg(any(
+    feature = "metal-host",
+    feature = "vulkan-host",
+    feature = "window",
+    feature = "soft"
+))]
 pub(crate) const HALF_HEIGHT: f64 = 0.5;
 /// Backdrop depth test value shared by the Vulkan pipelines and
 /// the soft CPU renderer. One D16 step below the depth clear
 /// value, so it passes where nothing wrote depth and fails
 /// behind any world fragment closer than the far plane.
-#[cfg(any(feature = "vulkan-host", feature = "window", feature = "soft"))]
+#[cfg(any(
+    feature = "metal-host",
+    feature = "vulkan-host",
+    feature = "window",
+    feature = "soft"
+))]
 pub(crate) const BACKDROP_DEPTH: f32 = 65534. / 65535.;
 
-#[cfg(any(feature = "vulkan-host", feature = "window", feature = "soft"))]
+#[cfg(any(
+    feature = "metal-host",
+    feature = "vulkan-host",
+    feature = "window",
+    feature = "soft"
+))]
 fn half_width(width: u32, height: u32) -> f64 {
     HALF_HEIGHT * f64::from(width) / f64::from(height)
 }
@@ -981,7 +1011,12 @@ fn half_width(width: u32, height: u32) -> f64 {
 /// and the soft CPU renderer, so both targets project with the
 /// same math. Near 1 and far 64. The Y axis flips for the Vulkan
 /// framebuffer convention the pipelines use.
-#[cfg(any(feature = "vulkan-host", feature = "window", feature = "soft"))]
+#[cfg(any(
+    feature = "metal-host",
+    feature = "vulkan-host",
+    feature = "window",
+    feature = "soft"
+))]
 pub(crate) fn perspective_matrix(width: u32, height: u32, camera: Camera) -> [[f32; 4]; 4] {
     let (s, c) = camera.pitch_degrees.to_radians().sin_cos();
     let d = camera.distance;
@@ -1000,7 +1035,12 @@ pub(crate) fn perspective_matrix(width: u32, height: u32, camera: Camera) -> [[f
 /// `camera.view()`, which the Vulkan tests pin.
 #[cfg(all(
     feature = "mesh3d",
-    any(feature = "vulkan-host", feature = "window", feature = "soft")
+    any(
+        feature = "metal-host",
+        feature = "vulkan-host",
+        feature = "window",
+        feature = "soft"
+    )
 ))]
 pub(crate) fn projected_matrix(width: u32, height: u32, view: &Transform3D) -> [[f32; 4]; 4] {
     let z = (FAR / (FAR - NEAR)) as f32;
@@ -1017,7 +1057,12 @@ pub(crate) fn projected_matrix(width: u32, height: u32, view: &Transform3D) -> [
 /// Column-major matrix product `a * b`, shared as above.
 #[cfg(all(
     feature = "mesh3d",
-    any(feature = "vulkan-host", feature = "window", feature = "soft")
+    any(
+        feature = "metal-host",
+        feature = "vulkan-host",
+        feature = "window",
+        feature = "soft"
+    )
 ))]
 #[inline]
 pub(crate) fn multiply_matrix(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
@@ -1085,7 +1130,12 @@ pub enum Layer<'a> {
     IndexedWorld(&'a Mesh, &'a [Transform3D], Option<&'a Transform3D>),
 }
 
-#[cfg(any(feature = "vulkan-host", feature = "window", feature = "soft"))]
+#[cfg(any(
+    feature = "metal-host",
+    feature = "vulkan-host",
+    feature = "window",
+    feature = "soft"
+))]
 impl<'a> Layer<'a> {
     fn batch(self) -> Option<&'a Batch> {
         match self {
@@ -1106,6 +1156,7 @@ impl<'a> Layer<'a> {
 #[cfg(any(
     feature = "vulkan-host",
     all(target_os = "macos", feature = "metal"),
+    feature = "metal-host",
     all(any(target_os = "linux", target_os = "windows"), feature = "window")
 ))]
 impl<'a> Layer<'a> {
@@ -1615,7 +1666,11 @@ mod tests {
 
 // Keep the guide examples under rustdoc without duplicating the full
 // reference manual on the crate landing page.
-#[cfg(doctest)]
+#[cfg(all(
+    doctest,
+    feature = "window",
+    any(target_os = "linux", windows, target_os = "macos")
+))]
 #[doc = include_str!("../docs/drawing.md")]
 #[doc = include_str!("../docs/windows.md")]
 #[doc = include_str!("../docs/text.md")]

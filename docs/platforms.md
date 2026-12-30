@@ -121,3 +121,21 @@ To compare drivers on hybrid Linux systems, limit enumeration to one driver for 
 ```sh
 env VK_DRIVER_FILES=/usr/share/vulkan/icd.d/intel_icd.json cargo run --locked --release --example prism
 ```
+
+## Metal in an external host
+
+Enable `metal-host` without the default features when an application
+already controls a CAMetalLayer. The host owns the event loop and keeps
+the layer attached. Construct a `MetalTarget` on the main thread, then
+lend it exclusively to `MetalRenderer::open`. Pass the backing size,
+scale and borrowed composition to each `present`. Call `finish` before
+ending the session to catch asynchronous failures.
+
+A native Apple build links Metal directly. For a portable executable,
+the host loads AppKit, QuartzCore, Metal and libobjc, then supplies
+process-lifetime addresses for `objc_getClass`, `sel_registerName`,
+`objc_msgSend`, `objc_autoreleasePoolPush`, `objc_autoreleasePoolPop` and
+`MTLCreateSystemDefaultDevice`. The resolver must use the Apple C ABI.
+The first complete table remains installed for the process. Call this
+path only when running on macOS. A host can enable `vulkan-host` in the
+same binary for Windows and Linux.

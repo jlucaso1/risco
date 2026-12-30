@@ -2583,7 +2583,10 @@ pub fn with_window_options<const N: usize, T>(
             gpu: Gpu::open(connection)?,
             failed: false,
         };
-        body(&mut Window(connection), &mut renderer)
+        let result = body(&mut Window(connection), &mut renderer)?;
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        renderer.gpu.finish()?;
+        Ok(result)
     })
 }
 
@@ -3425,3 +3428,12 @@ mod tests {
 #[cfg(risco_smoke)]
 #[path = "../../tools/frame-limit.rs"]
 mod frame_limit;
+
+#[cfg(all(
+    feature = "metal-host",
+    not(all(feature = "window", target_os = "macos"))
+))]
+#[path = "macos/host_only.rs"]
+mod macos;
+#[cfg(feature = "metal-host")]
+pub use macos::{MetalRenderer, MetalTarget};
