@@ -137,6 +137,8 @@ mkdir -p "$work"
 # Both sides build at this one path, sequentially, with a clean tree
 # each time. Build paths and leftover target state must not be able
 # to move sizes or instruction counts between base and candidate.
+# Extract with fresh mtimes on both sides. With a persistent Cargo cache,
+# archived timestamps can make the previous side's output appear current.
 scratch="$root/target/budget-scratch"
 cleanup() {
     rm -rf -- "$scratch"
@@ -147,14 +149,14 @@ populate_candidate() {
     rm -rf -- "$scratch"
     mkdir -p "$scratch"
     tar -c --exclude=./.git --exclude=./target --exclude=./budget-artifact \
-        -C "$root" . | tar -x -C "$scratch" ||
+        -C "$root" . | tar -xm -C "$scratch" ||
         die "could not copy candidate tree"
 }
 
 populate_base() {
     rm -rf -- "$scratch"
     mkdir -p "$scratch"
-    git -C "$root" archive "$base_commit" | tar -x -C "$scratch" ||
+    git -C "$root" archive "$base_commit" | tar -xm -C "$scratch" ||
         die "could not extract base tree at $base_commit"
 }
 
