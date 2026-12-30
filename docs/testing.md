@@ -22,7 +22,7 @@ This optional executable needs the system Vulkan loader. It samples memory befor
 
 ## Test
 
-The [AppKit workflow](../.github/workflows/macos.yml) checks the Intel build and exercises native windows, CPU rendering and ad-hoc signing on macOS. Metal needs a device. The workflow reports a missing device separately. Only instrumented builds use the bounded example driver in [frame-limit.rs](../tools/frame-limit.rs). A runner result describes that machine and driver.
+The [AppKit workflow](../.github/workflows/macos.yml) checks the Intel build and runs native examples and a signed bundle on macOS. The [window check](../tools/appkit-check.rs) reads back a 2× CPU image, hides and restores the application, and invokes menu actions without clipboard support. It checks scaling even on a 1× display. Metal runs when the runner has a device. The [portable host workflow](../.github/workflows/portable-host.yml) separately tests CPU and Metal in a universal executable on Apple silicon.
 
 [CI](../.github/workflows/ci.yml) checks Ubuntu 26.04 and Windows with the pinned nightly from [rust-toolchain.toml](../rust-toolchain.toml) (`nightly-2026-11-13`). The pin replaces the numeric MSRV that `Cargo.toml` used to carry. The CI jobs install it through rustup with the `clippy` and `rustfmt` components. Build with that toolchain. Install `libwayland-dev` and `libvulkan-dev` for graphics builds, plus `libfreetype-dev` for `vector-font`. The Wayland keymap translation used for text input loads the system `libxkbcommon.so.0` at runtime only when present, so it adds no build dependency. CPU-only builds need none of them. CI installs `fonts-dejavu-core`, and local font tests skip when no supported system font is present. Run the package check from a clean checkout.
 

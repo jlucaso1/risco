@@ -13,6 +13,8 @@ result = subprocess.run([sys.argv[1]], stdout=subprocess.PIPE, text=True, timeou
 print(result.stdout, end="")
 if "smoke ok frames=" + os.environ["RISCO_SMOKE_FRAMES"] + " " not in result.stdout:
     sys.exit("missing frame count")
+if os.environ.get("RISCO_VERIFY_WINDOW") and "AppKit scaling, visibility and menu checks passed" not in result.stdout:
+    sys.exit("missing AppKit window checks")
 PY
 }
 for mode in soft metal; do

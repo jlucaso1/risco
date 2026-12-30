@@ -9,7 +9,7 @@ description = "Portable 2D and 3D drawing with native windows, CPU, Vulkan and M
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/jlucaso1/risco"
-keywords = ["graphics", "graphics", "vulkan", "metal"]
+keywords = ["graphics", "rasterization", "vulkan", "metal"]
 categories = ["graphics", "rendering"]
 include = ["/src/**", "/examples/**", "/bench/**", "/tools/**", "/README.md", "/docs/**", "/LICENSE", "/rust-toolchain.toml"]
 
