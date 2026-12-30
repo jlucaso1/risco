@@ -47,6 +47,12 @@ pub use platform::{Damage, DamageRect};
 ))]
 pub use platform::{with_cpu_window, with_cpu_window_options};
 
+#[cfg(all(feature = "vulkan-host", not(feature = "window")))]
+#[path = "platform/portable.rs"]
+mod platform;
+#[cfg(feature = "vulkan-host")]
+pub use platform::{CallingConvention, VulkanRenderer, VulkanTarget};
+
 use alloc::vec::Vec;
 use core::{
     num::{NonZeroU32, NonZeroUsize},
@@ -205,7 +211,10 @@ pub type DrawResult<T = ()> = Result<T, Error>;
 pub type Color = [u8; 4];
 
 /// Premultiply one straight color into unit float channels.
-#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+#[cfg(any(
+    feature = "vulkan-host",
+    all(any(target_os = "linux", target_os = "windows"), feature = "window")
+))]
 pub(crate) fn premultiplied(color: Color) -> [f32; 4] {
     let alpha = f32::from(color[3]) / 255.;
     [
@@ -244,7 +253,7 @@ pub(crate) fn color01(color: Color) -> [f64; 4] {
 
 /// Every vertex alpha is 255. Interpolated fragment alpha is then
 /// exactly one, where source-over writes the source unchanged.
-#[cfg(feature = "window")]
+#[cfg(any(feature = "vulkan-host", feature = "window"))]
 #[inline]
 pub(crate) fn vertices_opaque(vertices: &[Vertex]) -> bool {
     vertices.iter().all(|vertex| vertex.color[3] == 255)
@@ -276,9 +285,12 @@ pub struct Vertex {
 const _: () = {
     assert!(size_of::<Vertex>() == 16);
     assert!(core::mem::offset_of!(Vertex, color) == 12);
-    let journal = if cfg!(all(
-        any(target_os = "linux", target_os = "windows"),
-        feature = "window"
+    let journal = if cfg!(any(
+        feature = "vulkan-host",
+        all(
+            any(target_os = "linux", target_os = "windows"),
+            feature = "window"
+        )
     )) {
         32
     } else {
@@ -400,7 +412,10 @@ pub struct Batch {
     #[cfg(feature = "mesh3d")]
     scratch: Vec<Vertex>,
     retained: Option<NonZeroU32>,
-    #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+    #[cfg(any(
+        feature = "vulkan-host",
+        all(any(target_os = "linux", target_os = "windows"), feature = "window")
+    ))]
     upload: platform::RetainedUpload,
     key: Option<NonZeroUsize>,
     tracked: u32,
@@ -447,7 +462,10 @@ pub(crate) fn checked_rgba_bytes(width: u32, height: u32) -> Option<usize> {
 
 #[cfg(any(
     feature = "textures",
-    all(feature = "mesh3d", any(feature = "window", test))
+    all(
+        feature = "mesh3d",
+        any(feature = "vulkan-host", feature = "window", test)
+    )
 ))]
 pub(crate) fn mint_id(counter: &core::sync::atomic::AtomicU64) -> DrawResult<u64> {
     use core::sync::atomic::Ordering;
@@ -615,9 +633,15 @@ impl Batch {
             && self.retained != Some(len)
         {
             let previous = self.retained.replace(len);
-            #[cfg(not(all(any(target_os = "linux", target_os = "windows"), feature = "window")))]
+            #[cfg(not(any(
+                feature = "vulkan-host",
+                all(any(target_os = "linux", target_os = "windows"), feature = "window")
+            )))]
             let _ = previous;
-            #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+            #[cfg(any(
+                feature = "vulkan-host",
+                all(any(target_os = "linux", target_os = "windows"), feature = "window")
+            ))]
             match previous {
                 Some(old) if self.key.is_some() => {
                     // Truncation already journaled its suffix. Journaling
@@ -642,7 +666,10 @@ impl Batch {
     /// retained length, when every content change has journaled a
     /// version bump. At the version ceiling the stamp disappears so
     /// callers rescan instead of trusting a saturated counter.
-    #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+    #[cfg(any(
+        feature = "vulkan-host",
+        all(any(target_os = "linux", target_os = "windows"), feature = "window")
+    ))]
     pub(crate) fn retain_stamp(&self) -> Option<(NonZeroUsize, u32, u32)> {
         let version = self.upload.version_now();
         if self.retained() && version != u32::MAX {
@@ -794,7 +821,10 @@ impl Batch {
     #[inline]
     pub fn edit(&mut self, range: Range<usize>) -> Option<&mut [Vertex]> {
         let slice = self.vertices.get_mut(range.clone())?;
-        #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+        #[cfg(any(
+            feature = "vulkan-host",
+            all(any(target_os = "linux", target_os = "windows"), feature = "window")
+        ))]
         if self.retained.is_some() {
             self.upload.mark(range);
         }
@@ -823,11 +853,14 @@ impl Batch {
                 // Journal the discarded suffix now, while its start is
                 // known. The range may run past a shorter refill; the
                 // upload copy clamps it to the retained length.
-                #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+                #[cfg(any(
+                    feature = "vulkan-host",
+                    all(any(target_os = "linux", target_os = "windows"), feature = "window")
+                ))]
                 self.upload.mark(len..old.get() as usize);
-                #[cfg(not(all(
-                    any(target_os = "linux", target_os = "windows"),
-                    feature = "window"
+                #[cfg(not(any(
+                    feature = "vulkan-host",
+                    all(any(target_os = "linux", target_os = "windows"), feature = "window")
                 )))]
                 let _ = old;
             }
@@ -899,22 +932,22 @@ impl Camera {
 }
 
 /// Near plane of the shared camera projection.
-#[cfg(any(feature = "window", feature = "soft"))]
+#[cfg(any(feature = "vulkan-host", feature = "window", feature = "soft"))]
 pub(crate) const NEAR: f64 = 1.;
 /// Far plane of the shared camera projection.
-#[cfg(any(feature = "window", feature = "soft"))]
+#[cfg(any(feature = "vulkan-host", feature = "window", feature = "soft"))]
 pub(crate) const FAR: f64 = 64.;
 /// Half-height of the shared camera projection at unit distance.
-#[cfg(any(feature = "window", feature = "soft"))]
+#[cfg(any(feature = "vulkan-host", feature = "window", feature = "soft"))]
 pub(crate) const HALF_HEIGHT: f64 = 0.5;
 /// Backdrop depth test value shared by the Vulkan pipelines and
 /// the soft CPU renderer. One D16 step below the depth clear
 /// value, so it passes where nothing wrote depth and fails
 /// behind any world fragment closer than the far plane.
-#[cfg(any(feature = "window", feature = "soft"))]
+#[cfg(any(feature = "vulkan-host", feature = "window", feature = "soft"))]
 pub(crate) const BACKDROP_DEPTH: f32 = 65534. / 65535.;
 
-#[cfg(any(feature = "window", feature = "soft"))]
+#[cfg(any(feature = "vulkan-host", feature = "window", feature = "soft"))]
 fn half_width(width: u32, height: u32) -> f64 {
     HALF_HEIGHT * f64::from(width) / f64::from(height)
 }
@@ -923,7 +956,7 @@ fn half_width(width: u32, height: u32) -> f64 {
 /// and the soft CPU renderer, so both targets project with the
 /// same math. Near 1 and far 64. The Y axis flips for the Vulkan
 /// framebuffer convention the pipelines use.
-#[cfg(any(feature = "window", feature = "soft"))]
+#[cfg(any(feature = "vulkan-host", feature = "window", feature = "soft"))]
 pub(crate) fn perspective_matrix(width: u32, height: u32, camera: Camera) -> [[f32; 4]; 4] {
     let (s, c) = camera.pitch_degrees.to_radians().sin_cos();
     let d = camera.distance;
@@ -940,7 +973,10 @@ pub(crate) fn perspective_matrix(width: u32, height: u32, camera: Camera) -> [[f
 /// Projection times an explicit view transform, shared as above.
 /// Under `mesh3d` this equals `perspective_matrix` for
 /// `camera.view()`, which the Vulkan tests pin.
-#[cfg(all(feature = "mesh3d", any(feature = "window", feature = "soft")))]
+#[cfg(all(
+    feature = "mesh3d",
+    any(feature = "vulkan-host", feature = "window", feature = "soft")
+))]
 pub(crate) fn projected_matrix(width: u32, height: u32, view: &Transform3D) -> [[f32; 4]; 4] {
     let z = (FAR / (FAR - NEAR)) as f32;
     let y = (NEAR / HALF_HEIGHT) as f32;
@@ -954,7 +990,10 @@ pub(crate) fn projected_matrix(width: u32, height: u32, view: &Transform3D) -> [
 }
 
 /// Column-major matrix product `a * b`, shared as above.
-#[cfg(all(feature = "mesh3d", any(feature = "window", feature = "soft")))]
+#[cfg(all(
+    feature = "mesh3d",
+    any(feature = "vulkan-host", feature = "window", feature = "soft")
+))]
 #[inline]
 pub(crate) fn multiply_matrix(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
     core::array::from_fn(|col| {
@@ -1021,7 +1060,7 @@ pub enum Layer<'a> {
     IndexedWorld(&'a Mesh, &'a [Transform3D], Option<&'a Transform3D>),
 }
 
-#[cfg(any(feature = "window", feature = "soft"))]
+#[cfg(any(feature = "vulkan-host", feature = "window", feature = "soft"))]
 impl<'a> Layer<'a> {
     fn batch(self) -> Option<&'a Batch> {
         match self {
@@ -1039,7 +1078,10 @@ impl<'a> Layer<'a> {
     }
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+#[cfg(any(
+    feature = "vulkan-host",
+    all(any(target_os = "linux", target_os = "windows"), feature = "window")
+))]
 impl<'a> Layer<'a> {
     #[cfg(feature = "textures")]
     fn textured(self) -> Option<&'a TexturedBatch> {

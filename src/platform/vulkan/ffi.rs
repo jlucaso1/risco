@@ -2,7 +2,11 @@
 // assertions come from libclang. Every field admits zero. Defaults also set sType.
 use std::ffi::{c_char, c_void};
 
-#[cfg(any(feature = "textures", feature = "mesh3d", test))]
+#[cfg(any(
+    feature = "textures",
+    feature = "mesh3d",
+    all(test, feature = "window")
+))]
 macro_rules! consts {
     ($($name:ident: $ty:ty = $value:expr),* $(,)?) => {$(
         pub const $name: $ty = $value;
@@ -77,7 +81,7 @@ consts! {
     INDEX_TYPE_UINT32: u32 = 1,
     VERTEX_INPUT_RATE_INSTANCE: u32 = 1,
 }
-#[cfg(test)]
+#[cfg(all(test, feature = "window"))]
 consts! {
     IMAGE_USAGE_TRANSFER_SRC_BIT: u32 = 1,
     IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: u32 = 6,
@@ -105,12 +109,12 @@ pub const PIPELINE_BIND_POINT_GRAPHICS: u32 = 0;
 pub const PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT: u32 = 1024;
 pub const PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT: u32 = 256;
 pub const PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT: u32 = 512;
-#[cfg(any(test, feature = "textures"))]
+#[cfg(any(all(test, feature = "window"), feature = "textures"))]
 pub const PIPELINE_STAGE_TRANSFER_BIT: u32 = 4096;
 pub const ACCESS_COLOR_ATTACHMENT_WRITE_BIT: u32 = 256;
 pub const ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT: u32 = 1024;
 pub const ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT: u32 = 512;
-#[cfg(any(test, feature = "textures"))]
+#[cfg(any(all(test, feature = "window"), feature = "textures"))]
 pub const ACCESS_TRANSFER_WRITE_BIT: u32 = 4096;
 pub const SHADER_STAGE_VERTEX_BIT: u32 = 1;
 pub const SHADER_STAGE_FRAGMENT_BIT: u32 = 16;
@@ -182,15 +186,110 @@ macro_rules! info {
     };
 }
 
+#[cfg(feature = "vulkan-host")]
+#[derive(Clone, Copy)]
+/// ABI used by every entry point supplied by the host.
+pub enum CallingConvention {
+    /// Target C calling convention.
+    C,
+    #[cfg(target_arch = "x86_64")]
+    /// Microsoft x64 calling convention.
+    Win64,
+}
+
+#[cfg(feature = "vulkan-host")]
+std::thread_local! {
+    static ACTIVE: std::cell::RefCell<Option<std::rc::Rc<Dispatch>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "vulkan-host")]
+pub fn scoped<T>(api: &std::rc::Rc<Dispatch>, action: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::rc::Rc<Dispatch>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ACTIVE.set(self.0.take());
+        }
+    }
+    let _restore = Restore(ACTIVE.replace(Some(api.clone())));
+    action()
+}
+
+#[cfg(feature = "vulkan-host")]
 macro_rules! vk_fns {
     ($($( #[$attr:meta])* $name:ident = $link:literal
         ($($param:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?,)*) => {
+        linked! {
+        mod linked {
+            use super::*;
+            #[cfg_attr(target_os="linux",link(name="vulkan"))]
+            #[cfg_attr(target_os="windows",link(name="vulkan-1",kind="raw-dylib"))]
+            unsafe extern "C" {
+                $($(#[$attr])* #[link_name=$link] pub fn $name($($param:$ty),*) $(->$ret)?;)*
+            }
+        }
+
+        }
+        pub struct Dispatch {
+            abi: CallingConvention,
+            $($(#[$attr])* $name: std::ptr::NonNull<c_void>,)*
+        }
+
+        impl Dispatch {
+            pub fn load(abi: CallingConvention, mut resolve: impl FnMut(&std::ffi::CStr) -> *mut c_void) -> Option<Self> {
+                Some(Self {
+                    abi,
+                    $($(#[$attr])* $name: std::ptr::NonNull::new(resolve(
+                        std::ffi::CStr::from_bytes_with_nul(concat!($link, "\0").as_bytes()).ok()?
+                    ))?,)*
+                })
+            }
+        }
+
         $(
             $(#[$attr])*
-            #[link_name = $link]
-            pub fn $name($($param: $ty),*) $(-> $ret)?;
+            pub unsafe extern "C" fn $name($($param: $ty),*) $(-> $ret)? {
+                let command = ACTIVE.with_borrow(|active| {
+                    active.as_ref().map(|api| (api.abi, api.$name.as_ptr()))
+                });
+                let Some((abi,address))=command else {
+                    // SAFETY: A native renderer uses the linked declaration with the same signature.
+                    linked!(@fallback unsafe { linked::$name($($param),*) })
+                };
+                // SAFETY: The host supplies instance-specific addresses with this
+                // ABI. The signatures come from the same list as native imports.
+                unsafe {
+                    match abi {
+                        CallingConvention::C =>
+                            std::mem::transmute::<*mut c_void, unsafe extern "C" fn($($ty),*) $(-> $ret)?>(address)($($param),*),
+                        #[cfg(target_arch = "x86_64")]
+                        CallingConvention::Win64 =>
+                            std::mem::transmute::<*mut c_void, unsafe extern "win64" fn($($ty),*) $(-> $ret)?>(address)($($param),*),
+                    }
+                }
+            }
         )*
     };
+}
+
+#[cfg(not(feature = "vulkan-host"))]
+macro_rules! vk_fns { ($($tokens:tt)*) => {native_fns!{$($tokens)*}}; }
+
+linked! {
+macro_rules! native_fns {
+    ($($( #[$attr:meta])* $name:ident = $link:literal
+        ($($param:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?,)*) => {
+        #[cfg_attr(target_os = "linux", link(name = "vulkan"))]
+        #[cfg_attr(target_os = "windows", link(name = "vulkan-1", kind = "raw-dylib"))]
+        unsafe extern "C" {
+            $(
+                $(#[$attr])*
+                #[link_name = $link]
+                pub fn $name($($param: $ty),*) $(-> $ret)?;
+            )*
+        }
+    };
+}
+
 }
 
 macro_rules! plain {
@@ -229,7 +328,7 @@ handles!(
 );
 #[cfg(feature = "textures")]
 handles!(DescriptorPool, DescriptorSet, Sampler);
-#[cfg(test)]
+#[cfg(all(test, feature = "window"))]
 handles!(QueryPool);
 info! { InstanceCreateInfo, size = 64, align = 8, s_type = 1;
     flags: u32,
@@ -931,7 +1030,7 @@ info! { SamplerCreateInfo, size = 80, align = 8, s_type = 31;
     unnormalized_coordinates: u32,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "window"))]
 info! { QueryPoolCreateInfo, size = 32, align = 8, s_type = 11;
     flags: u32,
     query_type: u32,
@@ -939,12 +1038,12 @@ info! { QueryPoolCreateInfo, size = 32, align = 8, s_type = 11;
     pipeline_statistics: u32,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "window"))]
 info! { PhysicalDeviceMemoryProperties2, size = 536, align = 8, s_type = 1000059006;
     memory_properties: PhysicalDeviceMemoryProperties,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "window"))]
 info! { PhysicalDeviceMemoryBudgetPropertiesEXT, size = 272, align = 8, s_type = 1000237000;
     heap_budget: [u64; 16],
     heap_usage: [u64; 16],
@@ -980,16 +1079,33 @@ info! { PhysicalDeviceBlendOperationAdvancedPropertiesEXT, size = 40, align = 8,
     advanced_blend_all_operations: u32,
 }
 
-#[cfg_attr(target_os = "linux", link(name = "vulkan"))]
-#[cfg_attr(target_os = "windows", link(name = "vulkan-1", kind = "raw-dylib"))]
-unsafe extern "C" {
-    vk_fns! {
+linked! {
+native_fns! {
         create_instance = "vkCreateInstance"(
             p_create_info: *const InstanceCreateInfo,
             p_allocator: *const c_void,
             p_instance: *mut Instance,
         ) -> i32,
         destroy_instance = "vkDestroyInstance"(instance: Instance, p_allocator: *const c_void),
+    #[cfg(target_os = "linux")]
+        create_wayland_surface = "vkCreateWaylandSurfaceKHR"(
+            instance: Instance,
+            p_create_info: *const WaylandSurfaceCreateInfo,
+            p_allocator: *const c_void,
+            p_surface: *mut Surface,
+        ) -> i32,
+    #[cfg(target_os = "windows")]
+        create_win32_surface = "vkCreateWin32SurfaceKHR"(
+            instance: Instance,
+            p_create_info: *const Win32SurfaceCreateInfo,
+            p_allocator: *const c_void,
+            p_surface: *mut Surface,
+        ) -> i32,
+        destroy_surface = "vkDestroySurfaceKHR"(instance: Instance, surface: Surface, p_allocator: *const c_void),
+}
+}
+
+vk_fns! {
         enumerate_physical_devices = "vkEnumeratePhysicalDevices"(
             instance: Instance,
             p_physical_device_count: *mut u32,
@@ -1022,21 +1138,6 @@ unsafe extern "C" {
             p_queue: *mut Queue,
         ),
         device_wait_idle = "vkDeviceWaitIdle"(device: Device) -> i32,
-    #[cfg(target_os = "linux")]
-        create_wayland_surface = "vkCreateWaylandSurfaceKHR"(
-            instance: Instance,
-            p_create_info: *const WaylandSurfaceCreateInfo,
-            p_allocator: *const c_void,
-            p_surface: *mut Surface,
-        ) -> i32,
-    #[cfg(target_os = "windows")]
-        create_win32_surface = "vkCreateWin32SurfaceKHR"(
-            instance: Instance,
-            p_create_info: *const Win32SurfaceCreateInfo,
-            p_allocator: *const c_void,
-            p_surface: *mut Surface,
-        ) -> i32,
-        destroy_surface = "vkDestroySurfaceKHR"(instance: Instance, surface: Surface, p_allocator: *const c_void),
         get_physical_device_surface_support = "vkGetPhysicalDeviceSurfaceSupportKHR"(
             physical_device: PhysicalDevice,
             queue_family_index: u32,
@@ -1309,7 +1410,7 @@ unsafe extern "C" {
             p_submits: *const SubmitInfo,
             fence: Fence,
         ) -> i32,
-    #[cfg(test)]
+    #[cfg(all(test, feature="window"))]
         cmd_copy_image_to_buffer = "vkCmdCopyImageToBuffer"(
             command_buffer: CommandBuffer,
             src_image: Image,
@@ -1318,7 +1419,7 @@ unsafe extern "C" {
             region_count: u32,
             p_regions: *const BufferImageCopy,
         ),
-    #[cfg(any(test, feature = "textures"))]
+    #[cfg(any(all(test,feature="window"), feature = "textures"))]
         cmd_pipeline_barrier = "vkCmdPipelineBarrier"(
             command_buffer: CommandBuffer,
             src_stage_mask: u32,
@@ -1406,16 +1507,16 @@ unsafe extern "C" {
             format: u32,
             p_format_properties: *mut PhysicalDeviceFormatProperties,
         ),
-    #[cfg(test)]
+    #[cfg(all(test, feature="window"))]
         create_query_pool = "vkCreateQueryPool"(
             device: Device,
             p_create_info: *const QueryPoolCreateInfo,
             p_allocator: *const c_void,
             p_query_pool: *mut QueryPool,
         ) -> i32,
-    #[cfg(test)]
+    #[cfg(all(test, feature="window"))]
         destroy_query_pool = "vkDestroyQueryPool"(device: Device, query_pool: QueryPool, p_allocator: *const c_void),
-    #[cfg(test)]
+    #[cfg(all(test, feature="window"))]
         get_query_pool_results = "vkGetQueryPoolResults"(
             device: Device,
             query_pool: QueryPool,
@@ -1426,35 +1527,34 @@ unsafe extern "C" {
             stride: u64,
             flags: u32,
         ) -> i32,
-    #[cfg(test)]
+    #[cfg(all(test, feature="window"))]
         cmd_reset_query_pool = "vkCmdResetQueryPool"(
             command_buffer: CommandBuffer,
             query_pool: QueryPool,
             first_query: u32,
             query_count: u32,
         ),
-    #[cfg(test)]
+    #[cfg(all(test, feature="window"))]
         cmd_write_timestamp = "vkCmdWriteTimestamp"(
             command_buffer: CommandBuffer,
             pipeline_stage: u32,
             query_pool: QueryPool,
             query: u32,
         ),
-    #[cfg(any(test, feature = "blend-gpu"))]
+    #[cfg(any(all(test,feature="window"), feature = "blend-gpu"))]
         enumerate_instance_extension_properties = "vkEnumerateInstanceExtensionProperties"(
             p_layer_name: *const c_char,
             p_property_count: *mut u32,
             p_properties: *mut ExtensionProperties,
         ) -> i32,
-    #[cfg(any(test, feature = "blend-gpu"))]
+    #[cfg(any(all(test,feature="window"), feature = "blend-gpu"))]
         get_instance_proc_addr = "vkGetInstanceProcAddr"(
             instance: Instance,
             p_name: *const c_char,
         ) -> Option<unsafe extern "C" fn()>,
-        }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "window"))]
 pub type GetMemoryProperties2Khr =
     unsafe extern "C" fn(PhysicalDevice, *mut PhysicalDeviceMemoryProperties2);
 

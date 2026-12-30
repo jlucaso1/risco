@@ -1,13 +1,14 @@
 use super::ffi as vk;
 use crate::Error;
-#[cfg(target_os = "linux")]
-use std::sync::Mutex;
+
 use std::{
     alloc::{Layout, alloc, dealloc},
     ffi::CStr,
     ptr::{null, null_mut},
 };
 
+#[cfg(all(target_os = "linux", feature = "window"))]
+use std::sync::Mutex;
 // One shared instance for overlapping Linux Wayland sessions with the
 // same extension configuration. Destroying a sibling instance that
 // created a Wayland surface crashes the next vkAcquireNextImageKHR on
@@ -15,7 +16,7 @@ use std::{
 // sessions share an instance and the last owner destroys it after its
 // own device and surface are gone. Creation and last-owner destruction
 // both run under this lock, so they cannot race each other.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "window"))]
 struct SharedInstance {
     instance: vk::Instance,
     properties2: bool,
@@ -24,9 +25,9 @@ struct SharedInstance {
 // SAFETY: SharedInstance values are only created, read, and destroyed
 // while holding the SHARED_INSTANCE lock, so the instance handle never
 // crosses threads outside that synchronization.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "window"))]
 unsafe impl Send for SharedInstance {}
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "window"))]
 static SHARED_INSTANCE: Mutex<Option<SharedInstance>> = Mutex::new(None);
 
 pub(super) type Result<T> = std::result::Result<T, Error>;
@@ -235,7 +236,9 @@ pub(super) fn enumerate<T: Default + Copy>(
 enum Ownership {
     #[default]
     Owned,
-    #[cfg(target_os = "linux")]
+    #[cfg(feature = "vulkan-host")]
+    Host,
+    #[cfg(all(target_os = "linux", feature = "window"))]
     Shared,
     #[cfg(feature = "embed")]
     Borrowed,
@@ -259,11 +262,11 @@ pub(super) struct Context {
     /// chains there.
     #[cfg(feature = "vulkan-damage")]
     pub incremental_present: bool,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "window"))]
     pub timestamp_valid_bits: u32,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "window"))]
     pub memory_budget_enabled: bool,
-    #[cfg(any(test, feature = "blend-gpu"))]
+    #[cfg(any(all(test, feature = "window"), feature = "blend-gpu"))]
     pub properties2_enabled: bool,
     // The device was created with VK_EXT_blend_operation_advanced
     // and its coherent-operations feature enabled, so advanced
@@ -271,10 +274,26 @@ pub(super) struct Context {
     // set this: enablement cannot be queried from host handles.
     #[cfg(feature = "blend-gpu")]
     pub advanced_blend: bool,
+    #[cfg_attr(
+        all(feature = "vulkan-host", not(feature = "window")),
+        allow(dead_code)
+    )]
     ownership: Ownership,
 }
 
 impl Context {
+    #[cfg(feature = "vulkan-host")]
+    #[allow(dead_code)] // The standalone device probe never borrows a host surface.
+    pub fn host(instance: vk::Instance, surface: vk::Surface) -> Self {
+        Self {
+            instance,
+            surface,
+            ownership: Ownership::Host,
+            ..Self::default()
+        }
+    }
+
+    linked! {
     pub fn new<const N: usize>(extensions: [&CStr; N]) -> Result<Self> {
         let ptrs = extensions.map(CStr::as_ptr);
         let app = vk::ApplicationInfo {
@@ -282,11 +301,11 @@ impl Context {
             api_version: 1 << 22,
             ..Default::default()
         };
-        #[cfg(any(test, feature = "blend-gpu"))]
+        #[cfg(any(all(test,feature="window"), feature = "blend-gpu"))]
         let mut names: Vec<*const std::ffi::c_char> = ptrs.to_vec();
-        #[cfg(any(test, feature = "blend-gpu"))]
+        #[cfg(any(all(test,feature="window"), feature = "blend-gpu"))]
         let mut properties2_enabled = false;
-        #[cfg(any(test, feature = "blend-gpu"))]
+        #[cfg(any(all(test,feature="window"), feature = "blend-gpu"))]
         if let Ok(props) =
             enumerate(|n, p| unsafe { vk::enumerate_instance_extension_properties(null(), n, p) })
             && props.iter().any(|ext| {
@@ -296,9 +315,9 @@ impl Context {
             properties2_enabled = true;
             names.push(c"VK_KHR_get_physical_device_properties2".as_ptr());
         }
-        #[cfg(any(test, feature = "blend-gpu"))]
+        #[cfg(any(all(test,feature="window"), feature = "blend-gpu"))]
         let (extension_count, extension_names) = (names.len() as u32, names.as_ptr());
-        #[cfg(not(any(test, feature = "blend-gpu")))]
+        #[cfg(not(any(all(test,feature="window"), feature = "blend-gpu")))]
         let (extension_count, extension_names) = (ptrs.len() as u32, ptrs.as_ptr());
         let info = vk::InstanceCreateInfo {
             p_application_info: &app,
@@ -307,11 +326,11 @@ impl Context {
             ..Default::default()
         };
         let make_instance = || create(|out| unsafe { vk::create_instance(&info, null(), out) });
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux",feature="window"))]
         {
-            #[cfg(any(test, feature = "blend-gpu"))]
+            #[cfg(any(all(test,feature="window"), feature = "blend-gpu"))]
             let key_properties2 = properties2_enabled;
-            #[cfg(not(any(test, feature = "blend-gpu")))]
+            #[cfg(not(any(all(test,feature="window"), feature = "blend-gpu")))]
             let key_properties2 = false;
             // Eligible only for the exact surface configuration the
             // window path requests. Anything else keeps its own
@@ -351,7 +370,7 @@ impl Context {
                 return Ok(Self {
                     instance,
                     ownership: Ownership::Shared,
-                    #[cfg(any(test, feature = "blend-gpu"))]
+                    #[cfg(any(all(test,feature="window"), feature = "blend-gpu"))]
                     properties2_enabled,
                     ..Self::default()
                 });
@@ -360,10 +379,12 @@ impl Context {
         let instance = make_instance()?;
         Ok(Self {
             instance,
-            #[cfg(any(test, feature = "blend-gpu"))]
+            #[cfg(any(all(test,feature="window"), feature = "blend-gpu"))]
             properties2_enabled,
             ..Self::default()
         })
+    }
+
     }
 
     pub fn devices(&self) -> Result<Vec<vk::PhysicalDevice>> {
@@ -374,14 +395,16 @@ impl Context {
         let present = !self.surface.0.is_null();
         let swapchain = c"VK_KHR_swapchain";
         unsafe {
-            #[cfg(test)]
+            #[cfg(all(test, feature = "window"))]
             let mut budget_enabled = false;
-            #[cfg(not(test))]
+            #[cfg(not(all(test, feature = "window")))]
             let budget_enabled = false;
             #[cfg(feature = "blend-gpu")]
             let mut blend_enabled = false;
             #[cfg(feature = "vulkan-damage")]
             let mut incremental_enabled = false;
+            #[cfg(feature = "vulkan-host")]
+            let mut portability = false;
             if present {
                 let extensions = enumerate(|n, p| {
                     vk::enumerate_device_extension_properties(physical, null(), n, p)
@@ -392,13 +415,19 @@ impl Context {
                 {
                     return Ok(false);
                 }
+                #[cfg(feature = "vulkan-host")]
+                {
+                    portability = extensions.iter().any(|ext| {
+                        vulkan_cstr(&ext.extension_name) == c"VK_KHR_portability_subset"
+                    });
+                }
                 #[cfg(feature = "vulkan-damage")]
                 {
                     incremental_enabled = extensions.iter().any(|ext| {
                         vulkan_cstr(&ext.extension_name) == c"VK_KHR_incremental_present"
                     });
                 }
-                #[cfg(test)]
+                #[cfg(all(test, feature = "window"))]
                 if self.properties2_enabled
                     && extensions
                         .iter()
@@ -441,17 +470,26 @@ impl Context {
                 };
                 // The count alone decides how many entries the driver
                 // reads, so the disabled budget entry stays unread.
-                #[cfg(not(any(feature = "blend-gpu", feature = "vulkan-damage")))]
+                #[cfg(not(any(
+                    feature = "vulkan-host",
+                    feature = "blend-gpu",
+                    feature = "vulkan-damage"
+                )))]
                 let (names, extension_count) = (
                     [swapchain.as_ptr(), c"VK_EXT_memory_budget".as_ptr()],
                     present as u32 + budget_enabled as u32,
                 );
                 // With an optional extension, entries pack in
                 // enablement order, because any subset can be on.
-                #[cfg(any(feature = "blend-gpu", feature = "vulkan-damage"))]
+                #[cfg(any(
+                    feature = "vulkan-host",
+                    feature = "blend-gpu",
+                    feature = "vulkan-damage"
+                ))]
                 let (names, extension_count) = {
                     let mut names = [swapchain.as_ptr();
-                        2 + cfg!(feature = "blend-gpu") as usize
+                        2 + cfg!(feature = "vulkan-host") as usize
+                            + cfg!(feature = "blend-gpu") as usize
                             + cfg!(feature = "vulkan-damage") as usize];
                     let mut count = 0;
                     if present {
@@ -461,6 +499,11 @@ impl Context {
                     #[cfg(feature = "vulkan-damage")]
                     if incremental_enabled {
                         names[count] = c"VK_KHR_incremental_present".as_ptr();
+                        count += 1;
+                    }
+                    #[cfg(feature = "vulkan-host")]
+                    if portability {
+                        names[count] = c"VK_KHR_portability_subset".as_ptr();
                         count += 1;
                     }
                     if budget_enabled {
@@ -499,7 +542,7 @@ impl Context {
                 {
                     self.advanced_blend = blend_enabled;
                 }
-                #[cfg(test)]
+                #[cfg(all(test, feature = "window"))]
                 {
                     self.timestamp_valid_bits = q.timestamp_valid_bits;
                     self.memory_budget_enabled = budget_enabled;
@@ -611,13 +654,18 @@ impl Drop for Context {
             if !self.device.0.is_null() {
                 vk::destroy_device(self.device, null());
             }
+            linked! {
+            #[cfg(feature="vulkan-host")]
+            if self.ownership == Ownership::Host {return;}
             if !self.surface.0.is_null() {
                 vk::destroy_surface(self.instance, self.surface, null());
             }
             match self.ownership {
+                #[cfg(feature="vulkan-host")]
+                Ownership::Host=>{},
                 #[cfg(feature = "embed")]
                 Ownership::Borrowed => {}
-                #[cfg(target_os = "linux")]
+                #[cfg(all(target_os = "linux",feature="window"))]
                 Ownership::Shared => {
                     if !self.instance.0.is_null() {
                         // Destroy under the lock so a concurrent creation
@@ -642,6 +690,7 @@ impl Drop for Context {
                         vk::destroy_instance(self.instance, null());
                     }
                 }
+            }
             }
         }
     }

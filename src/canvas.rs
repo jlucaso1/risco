@@ -397,11 +397,17 @@ impl Batch {
     }
 
     fn mark_upload(&mut self, range: core::ops::Range<usize>) {
-        #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+        #[cfg(any(
+            feature = "vulkan-host",
+            all(any(target_os = "linux", target_os = "windows"), feature = "window")
+        ))]
         if self.retained.is_some() {
             self.upload.mark(range);
         }
-        #[cfg(not(all(any(target_os = "linux", target_os = "windows"), feature = "window")))]
+        #[cfg(not(any(
+            feature = "vulkan-host",
+            all(any(target_os = "linux", target_os = "windows"), feature = "window")
+        )))]
         let _ = range;
     }
 
@@ -1262,7 +1268,10 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "window"))]
+    #[cfg(any(
+        feature = "vulkan-host",
+        all(any(target_os = "linux", target_os = "windows"), feature = "window")
+    ))]
     #[test]
     fn vulkan_journal_skips_noops_and_failed_edits() -> DrawResult {
         let mut batch = Batch::default();

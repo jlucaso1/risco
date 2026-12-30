@@ -23,6 +23,7 @@ drawing = ["vector", "paint", "mesh3d", "image", "text"]
 # Core capabilities, for callers who want less than a preset.
 std = []
 window = ["std"]
+vulkan-host = ["std"]
 input = ["window"]
 textures = ["image"]
 image = []
