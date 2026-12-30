@@ -27,3 +27,18 @@ jobs:
           cargo test --locked --release --lib --features soft,input
       - name: Exercise CPU, Metal and the signed bundle
         run: tools/macos-check.sh
+  clipboard:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    timeout-minutes: 10
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      RUSTUP_TOOLCHAIN: nightly-2026-11-13
+      RISCO_ISOLATED_DESKTOP: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install nightly-2026-11-13 --profile minimal
+      - run: cargo run --locked --release --example desktop-check --features clipboard-image,soft-present

@@ -50,6 +50,7 @@ color-space = []
 tiles = []
 pixel = []
 clipboard = ["input"]
+clipboard-image = ["clipboard", "image-decode"]
 external-image = ["textures"]
 image-decode = ["image"]
 
@@ -167,3 +168,8 @@ required-features = ["std"]
 [profile.release]
 panic = "abort"
 strip = true
+
+[[example]]
+name = "desktop-check"
+path = "tools/desktop-check.rs"
+required-features = ["clipboard-image", "soft-present"]

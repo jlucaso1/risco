@@ -12,6 +12,65 @@
 
 use crate::{DrawResult, Error};
 
+#[cfg(all(feature = "clipboard-image", any(target_os = "linux", windows, test)))]
+pub(super) mod bitmap;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Default)]
+pub(super) struct Formats {
+    pub text: Option<u8>,
+    #[cfg(feature = "clipboard-image")]
+    pub bitmap: bool,
+}
+#[cfg(target_os = "linux")]
+impl Formats {
+    pub fn add(mut self, mime: &[u8]) -> Self {
+        self.text = better_mime(self.text, mime);
+        #[cfg(feature = "clipboard-image")]
+        {
+            self.bitmap |= mime == b"image/bmp";
+        }
+        self
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) enum Payload {
+    Text(String),
+    #[cfg(feature = "clipboard-image")]
+    Bitmap(Vec<u8>),
+}
+#[cfg(target_os = "linux")]
+impl Default for Payload {
+    fn default() -> Self {
+        Self::Text(String::new())
+    }
+}
+#[cfg(target_os = "linux")]
+impl Payload {
+    pub fn clear(&mut self) {
+        match self {
+            Self::Text(text) => text.clear(),
+            #[cfg(feature = "clipboard-image")]
+            Self::Bitmap(_) => *self = Self::default(),
+        }
+    }
+    pub fn mimes(&self) -> &'static [&'static std::ffi::CStr] {
+        match self {
+            Self::Text(_) => &OFFERED_MIMES,
+            #[cfg(feature = "clipboard-image")]
+            Self::Bitmap(_) => &[c"image/bmp"],
+        }
+    }
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Text(s) => s.as_bytes(),
+            #[cfg(feature = "clipboard-image")]
+            Self::Bitmap(b) => b,
+        }
+    }
+}
+
 /// Largest clipboard payload, in UTF-8 bytes, either direction.
 pub(super) const MAX_PAYLOAD: usize = 4 * 1024 * 1024;
 

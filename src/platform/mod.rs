@@ -1203,6 +1203,19 @@ impl Window<'_> {
         self.0.set_close_on_escape(enabled);
     }
 
+    /// Publish straight RGBA pixels on the system clipboard. The encoded
+    /// payload must fit in four MiB. Wayland requires an input serial.
+    #[cfg(feature = "clipboard-image")]
+    pub fn set_clipboard_image(&mut self, image: &crate::Image) -> DrawResult {
+        self.0.set_clipboard_image(image)
+    }
+
+    /// Read a supported image selection, or None when no image is offered.
+    #[cfg(feature = "clipboard-image")]
+    pub fn clipboard_image(&mut self) -> DrawResult<Option<crate::Image>> {
+        self.0.clipboard_image()
+    }
+
     /// Publish `text` as the clipboard selection, replacing any
     /// previous one. Call it while handling the press that asked
     /// for the copy, such as Ctrl+C, Ctrl+X or a copy button:

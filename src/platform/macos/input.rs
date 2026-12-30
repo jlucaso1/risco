@@ -180,3 +180,77 @@ impl Connection {
         Ok(true)
     }
 }
+
+#[cfg(feature = "clipboard-image")]
+impl Connection {
+    pub fn set_clipboard_image(&self, image: &crate::Image) -> DrawResult {
+        use crate::platform::clipboard::check_payload;
+        check_payload(image.pixels().len())?;
+        let _pool = Pool::new();
+        let rep = bitmap_rep(image.width(), image.height(), true)?;
+        let ptr = send!(rep.0,c"bitmapData";*mut u8);
+        if ptr.is_null() {
+            return Err(Error::Clipboard);
+        }
+        // SAFETY: The owned four-channel representation has the same
+        // checked row stride as the packed image and no other writers.
+        unsafe { std::ptr::copy_nonoverlapping(image.pixels().as_ptr(), ptr, image.pixels().len()) }
+        let props = send!(get(c"NSDictionary"),c"dictionary";Id);
+        let png = send!(rep.0,c"representationUsingType:properties:",usize=>4,Id=>props;Id);
+        if png == NIL {
+            return Err(Error::Clipboard);
+        }
+        check_payload(send!(png,c"length";usize))?;
+        let board = send!(get(c"NSPasteboard"),c"generalPasteboard";Id);
+        send!(board,c"clearContents";isize);
+        if send!(board,c"setData:forType:",Id=>png,Id=>string(c"public.png");i8) == 0 {
+            return Err(Error::Clipboard);
+        }
+        Ok(())
+    }
+    pub fn clipboard_image(&self) -> DrawResult<Option<crate::Image>> {
+        let _pool = Pool::new();
+        let board = send!(get(c"NSPasteboard"),c"generalPasteboard";Id);
+        for mime in [c"public.png", c"public.tiff"] {
+            let data = send!(board,c"dataForType:",Id=>string(mime);Id);
+            if data == NIL {
+                continue;
+            }
+            let len = send!(data,c"length";usize);
+            super::super::clipboard::check_payload(len)?;
+            let rep = send!(get(c"NSBitmapImageRep"),c"imageRepWithData:",Id=>data;Id);
+            if rep == NIL {
+                return Err(Error::Clipboard);
+            }
+            let w = u32::try_from(send!(rep,c"pixelsWide";isize)).map_err(|_| Error::Clipboard)?;
+            let h = u32::try_from(send!(rep,c"pixelsHigh";isize)).map_err(|_| Error::Clipboard)?;
+            let total = crate::checked_rgba_bytes(w, h)
+                .filter(|&n| n != 0)
+                .ok_or(Error::Clipboard)?;
+            super::super::clipboard::check_payload(total)?;
+            let samples = send!(rep,c"samplesPerPixel";isize);
+            if !matches!(samples, 3 | 4) || send!(rep,c"bitsPerSample";isize) != 8 {
+                return Err(Error::Clipboard);
+            }
+            let flags = send!(rep,c"bitmapFormat";usize);
+            let alpha = yes(rep, c"hasAlpha");
+            if (samples == 4) != alpha {
+                return Err(Error::Clipboard);
+            }
+            let mut pixels = crate::try_vec_filled(total, 0u8)?;
+            for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let mut channels = [255usize; 4];
+                send!(rep,c"getPixel:atX:y:",*mut usize=>channels.as_mut_ptr(),isize=>(i%w as usize) as isize,isize=>(i/w as usize) as isize);
+                *p = channels.map(|c| c as u8);
+                if alpha && flags & 1 != 0 {
+                    p.rotate_left(1);
+                }
+                if alpha && flags & 2 == 0 {
+                    *p = crate::straight_bytes(*p);
+                }
+            }
+            return crate::Image::from_vec(w, h, pixels).map(Some);
+        }
+        Ok(None)
+    }
+}

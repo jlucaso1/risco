@@ -758,11 +758,11 @@ struct State {
     #[cfg(feature = "clipboard")]
     drag_offer: Cell<Ptr>,
     #[cfg(feature = "clipboard")]
-    offer_mime: Cell<Option<u8>>,
+    offer_mime: Cell<super::clipboard::Formats>,
     #[cfg(feature = "clipboard")]
-    pending_mime: Cell<Option<u8>>,
+    pending_mime: Cell<super::clipboard::Formats>,
     #[cfg(feature = "clipboard")]
-    clipboard_payload: RefCell<String>,
+    clipboard_payload: RefCell<super::clipboard::Payload>,
     // The previous source and its payload, retained while a
     // newer submission is unconfirmed. The protocol has no
     // acceptance reply, so a submission the compositor
@@ -777,7 +777,7 @@ struct State {
     #[cfg(feature = "clipboard")]
     retired_source: Cell<Ptr>,
     #[cfg(feature = "clipboard")]
-    retired_payload: RefCell<String>,
+    retired_payload: RefCell<super::clipboard::Payload>,
     // Incomplete delivery of the transfer a paste is reading,
     // keyed to that transfer's pipe so another client's short
     // read of the same source cannot reject a complete paste.
@@ -2025,7 +2025,7 @@ unsafe fn maybe_create_data_device(s: &State) {
 /// The offer proxy, when present, belongs to this connection.
 #[cfg(feature = "clipboard")]
 unsafe fn clear_data_offer(s: &State) {
-    s.offer_mime.set(None);
+    s.offer_mime.set(Default::default());
     // SAFETY: The caller contract covers the offer proxy.
     unsafe {
         destroy_data_proxy(
@@ -2052,8 +2052,8 @@ unsafe fn clear_data_device(s: &State, keep_manager: bool) {
     let version = s.data_manager_version.get();
     s.clipboard_payload.borrow_mut().clear();
     s.retired_payload.borrow_mut().clear();
-    s.offer_mime.set(None);
-    s.pending_mime.set(None);
+    s.offer_mime.set(Default::default());
+    s.pending_mime.set(Default::default());
     // SAFETY: The caller contract covers every proxy below.
     // Slots clear before destruction, so an event already
     // queued for a dying proxy matches no slot and is ignored,
@@ -2098,7 +2098,7 @@ unsafe fn data_event(s: &State, object: Ptr, op: u32, args: *const Argument) {
                 0 => {
                     let offer = (*args).object;
                     let stale = s.pending_offer.replace(null_mut());
-                    s.pending_mime.set(None);
+                    s.pending_mime.set(Default::default());
                     if stale != s.data_offer.get() && stale != s.drag_offer.get() {
                         destroy_data_proxy(stale, 2, s.data_manager_version.get(), 1);
                     }
@@ -2116,7 +2116,7 @@ unsafe fn data_event(s: &State, object: Ptr, op: u32, args: *const Argument) {
                     let drag = s.drag_offer.replace(null_mut());
                     if s.pending_offer.get() == drag {
                         s.pending_offer.set(null_mut());
-                        s.pending_mime.set(None);
+                        s.pending_mime.set(Default::default());
                     }
                     if drag != s.data_offer.get() {
                         destroy_data_proxy(drag, 2, s.data_manager_version.get(), 1);
@@ -2136,9 +2136,9 @@ unsafe fn data_event(s: &State, object: Ptr, op: u32, args: *const Argument) {
                     } else if offered != s.data_offer.get() {
                         let rank = if offered == s.pending_offer.get() {
                             s.pending_offer.set(null_mut());
-                            s.pending_mime.replace(None)
+                            s.pending_mime.take()
                         } else {
-                            None
+                            Default::default()
                         };
                         clear_data_offer(s);
                         s.data_offer.set(offered);
@@ -2162,23 +2162,18 @@ unsafe fn data_event(s: &State, object: Ptr, op: u32, args: *const Argument) {
                 1 => {
                     let mime = (*args).string;
                     let fd = (*args.add(1)).fd;
-                    let accepted = !mime.is_null()
-                        && super::clipboard::mime_rank(CStr::from_ptr(mime).to_bytes())
-                            .is_some_and(|rank| rank < 2);
-                    if accepted {
-                        let payload = if retired {
-                            s.retired_payload.borrow()
-                        } else {
-                            s.clipboard_payload.borrow()
-                        };
-                        super::clipboard::serve(
-                            fd,
-                            payload.as_bytes(),
-                            &s.clipboard_serve_failures,
-                        );
+                    let payload = if retired {
+                        s.retired_payload.borrow()
                     } else {
-                        super::clipboard::serve(fd, &[], &s.clipboard_serve_failures);
-                    }
+                        s.clipboard_payload.borrow()
+                    };
+                    let accepted =
+                        !mime.is_null() && payload.mimes().contains(&CStr::from_ptr(mime));
+                    super::clipboard::serve(
+                        fd,
+                        if accepted { payload.bytes() } else { &[] },
+                        &s.clipboard_serve_failures,
+                    );
                 }
                 // cancelled: another selection replaced this
                 // source, whether it was the current submission
@@ -2216,15 +2211,9 @@ unsafe fn data_event(s: &State, object: Ptr, op: u32, args: *const Argument) {
                 if !mime.is_null() {
                     let advertised = CStr::from_ptr(mime).to_bytes();
                     if object == s.pending_offer.get() {
-                        s.pending_mime.set(super::clipboard::better_mime(
-                            s.pending_mime.get(),
-                            advertised,
-                        ));
+                        s.pending_mime.set(s.pending_mime.get().add(advertised));
                     } else if object == s.data_offer.get() {
-                        s.offer_mime.set(super::clipboard::better_mime(
-                            s.offer_mime.get(),
-                            advertised,
-                        ));
+                        s.offer_mime.set(s.offer_mime.get().add(advertised));
                     }
                 }
             }
@@ -3185,8 +3174,19 @@ impl Connection {
     /// next redraw.
     #[cfg(feature = "clipboard")]
     pub fn set_clipboard_text(&self, text: &str) -> DrawResult {
-        use super::clipboard::{OFFERED_MIMES, check_set_text};
-        check_set_text(text)?;
+        super::clipboard::check_set_text(text)?;
+        self.publish(super::clipboard::Payload::Text(text.to_owned()))
+    }
+
+    #[cfg(feature = "clipboard-image")]
+    pub fn set_clipboard_image(&self, image: &crate::Image) -> DrawResult {
+        self.publish(super::clipboard::Payload::Bitmap(
+            super::clipboard::bitmap::encode(image)?,
+        ))
+    }
+
+    #[cfg(feature = "clipboard")]
+    fn publish(&self, value: super::clipboard::Payload) -> DrawResult {
         let s = &self.state;
         let serial = match s.drag_serial.get() {
             0 => s.pointer_serial.get(),
@@ -3223,7 +3223,7 @@ impl Connection {
             // drag-and-drop sources, and this source owns the
             // selection. Offer and set_selection construct
             // nothing, so their interface stays null.
-            for mime in OFFERED_MIMES {
+            for mime in value.mimes() {
                 wl_proxy_marshal_flags(source, 0, null(), version, 0, mime.as_ptr());
             }
             // Decide what the new submission displaces. A
@@ -3245,15 +3245,13 @@ impl Connection {
                 let mut retired = s.retired_payload.borrow_mut();
                 let mut payload = s.clipboard_payload.borrow_mut();
                 std::mem::swap(&mut *retired, &mut *payload);
-                payload.clear();
-                payload.push_str(text);
+                *payload = value;
                 s.retired_source.set(previous);
                 null_mut()
             } else {
                 let previous = s.data_source.replace(source);
                 let mut payload = s.clipboard_payload.borrow_mut();
-                payload.clear();
-                payload.push_str(text);
+                *payload = value;
                 previous
             };
             wl_proxy_marshal_flags(s.data_device.get(), 1, null(), version, 0, source, serial);
@@ -3295,24 +3293,45 @@ impl Connection {
     /// reject a complete reply.
     #[cfg(feature = "clipboard")]
     pub fn clipboard_text(&self, out: &mut String) -> DrawResult<bool> {
-        use super::clipboard::{
-            decode_utf8_into, make_pipe, mime_for_rank, read_reply, transfer_token,
-        };
+        let value = self.receive(
+            |formats| formats.text.map(super::clipboard::mime_for_rank),
+            c"text/plain",
+            |bytes| super::clipboard::decode_utf8_into(out, bytes),
+        )?;
+        Ok(value.is_some())
+    }
+
+    #[cfg(feature = "clipboard-image")]
+    pub fn clipboard_image(&self) -> DrawResult<Option<crate::Image>> {
+        self.receive(
+            |formats| formats.bitmap.then_some(c"image/bmp"),
+            c"image/bmp",
+            super::clipboard::bitmap::decode,
+        )
+    }
+
+    #[cfg(feature = "clipboard")]
+    fn receive<T>(
+        &self,
+        select: impl FnOnce(super::clipboard::Formats) -> Option<&'static CStr>,
+        local: &CStr,
+        decode: impl FnOnce(&[u8]) -> DrawResult<T>,
+    ) -> DrawResult<Option<T>> {
+        use super::clipboard::{make_pipe, read_reply, transfer_token};
         use std::os::fd::AsRawFd;
         let s = &self.state;
         self.dispatch_timed(Some(Duration::ZERO), None)
             .map_err(|_| Error::Clipboard)?;
-        let (offer, rank) = (s.data_offer.get(), s.offer_mime.get());
-        if offer.is_null() || rank.is_none() {
-            if !s.data_source.get().is_null() && offer.is_null() {
-                let payload = s.clipboard_payload.borrow();
-                decode_utf8_into(out, payload.as_bytes())?;
-                return Ok(true);
+        let offer = s.data_offer.get();
+        if offer.is_null() {
+            let payload = s.clipboard_payload.borrow();
+            if !s.data_source.get().is_null() && payload.mimes().contains(&local) {
+                return decode(payload.bytes()).map(Some);
             }
-            return Ok(false);
+            return Ok(None);
         }
-        let Some(rank) = rank else {
-            return Ok(false);
+        let Some(mime) = select(s.offer_mime.get()) else {
+            return Ok(None);
         };
         let (read_end, write_end) = make_pipe().ok_or(Error::Clipboard)?;
         // Watch this transfer's pipe before requesting it, so
@@ -3334,7 +3353,7 @@ impl Connection {
                 null(),
                 version,
                 0,
-                mime_for_rank(rank).as_ptr(),
+                mime.as_ptr(),
                 write_end.as_raw_fd(),
             );
         }
@@ -3359,8 +3378,7 @@ impl Connection {
         if short_delivery {
             return Err(Error::Clipboard);
         }
-        decode_utf8_into(out, &bytes)?;
-        Ok(true)
+        decode(&bytes).map(Some)
     }
 
     pub fn decorations(&self) -> Option<Decorations> {

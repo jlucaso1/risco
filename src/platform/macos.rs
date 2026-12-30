@@ -419,13 +419,7 @@ struct Bitmap {
 impl Bitmap {
     fn new([w, h]: [u32; 2]) -> DrawResult<Self> {
         let len = super::present_len(w, h)?;
-        let rep = Owned::new(
-            send!(alloc(c"NSBitmapImageRep"),c"initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bitmapFormat:bytesPerRow:bitsPerPixel:",
-            *mut *mut u8=>std::ptr::null_mut(),isize=>w as isize,isize=>h as isize,isize=>8,isize=>4,i8=>1,i8=>0,Id=>string(c"NSDeviceRGBColorSpace"),usize=>0,isize=>w as isize*4,isize=>32;Id),
-        )?;
-        if send!(rep.0,c"bytesPerRow";isize) != w as isize * 4 {
-            return Err(Error::Presentation);
-        }
+        let rep = bitmap_rep(w, h, false)?;
         let image = Owned::new(
             send!(alloc(c"NSImage"),c"initWithSize:",Size=>dimensions([w as i32,h as i32]);Id),
         )?;
@@ -532,4 +526,20 @@ impl Signal {
     pub fn reset(&self) -> DrawResult {
         Ok(())
     }
+}
+
+#[cfg(any(
+    not(feature = "metal"),
+    feature = "soft-present",
+    feature = "clipboard-image"
+))]
+fn bitmap_rep(w: u32, h: u32, straight: bool) -> DrawResult<Owned> {
+    let rep = Owned::new(
+        send!(alloc(c"NSBitmapImageRep"),c"initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bitmapFormat:bytesPerRow:bitsPerPixel:",
+            *mut *mut u8=>std::ptr::null_mut(),isize=>w as isize,isize=>h as isize,isize=>8,isize=>4,i8=>1,i8=>0,Id=>string(c"NSDeviceRGBColorSpace"),usize=>if straight{2}else{0},isize=>w as isize*4,isize=>32;Id),
+    )?;
+    if send!(rep.0,c"bytesPerRow";isize) != w as isize * 4 {
+        return Err(Error::Presentation);
+    }
+    Ok(rep)
 }
