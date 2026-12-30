@@ -1,6 +1,6 @@
 //! A single-line editor. The native title shows Unicode text, and the bar
 //! marks the composition span without requiring a font file.
-use risco::{Batch, Composition, DrawResult, Event, InputEvent, Key, with_window};
+use risco::{Batch, Composition, DrawResult, EditCommand, Event, InputEvent, Key, with_window};
 use std::ffi::CStr;
 
 fn main() -> DrawResult {
@@ -10,9 +10,28 @@ fn main() -> DrawResult {
         let mut title = String::new();
         let mut batch = Batch::default();
         let mut continuing = false;
+        let mut selected = false;
+        let mut paste = String::new();
         while let Event::Redraw { size, .. } = window.wait()? {
             while let Some(event) = window.next_input() {
                 match event {
+                    InputEvent::Edit(EditCommand::SelectAll) => selected = true,
+                    InputEvent::Edit(EditCommand::Copy | EditCommand::Cut) if selected => {
+                        window.set_clipboard_text(&text)?;
+                        if matches!(event, InputEvent::Edit(EditCommand::Cut)) {
+                            text.clear();
+                            selected = false;
+                        }
+                    }
+                    InputEvent::Edit(EditCommand::Paste) => {
+                        if window.clipboard_text(&mut paste)? {
+                            if selected {
+                                text.clear();
+                                selected = false;
+                            }
+                            text.push_str(&paste);
+                        }
+                    }
                     InputEvent::TextPreedit { text: part, .. } => {
                         if !continuing {
                             preview.clear();
@@ -23,6 +42,10 @@ fn main() -> DrawResult {
                     InputEvent::TextCommit { text: part } => {
                         preview.clear();
                         continuing = false;
+                        if selected {
+                            text.clear();
+                            selected = false;
+                        }
                         text.push_str(part.as_str());
                     }
                     InputEvent::Text(ch) => text.push(ch),
@@ -30,7 +53,12 @@ fn main() -> DrawResult {
                         key: Key::BACKSPACE,
                         pressed: true,
                     } if preview.is_empty() => {
-                        text.pop();
+                        if selected {
+                            text.clear();
+                            selected = false;
+                        } else {
+                            text.pop();
+                        }
                     }
                     InputEvent::KeyboardLeave | InputEvent::Reset => {
                         continuing = false;
@@ -50,6 +78,9 @@ fn main() -> DrawResult {
             let x = (12 + 8 * text.chars().count()).min(size[0] as usize) as i32;
             window.set_ime_cursor(Some([x, 12, 2, 24]))?;
             batch.clear();
+            if selected {
+                batch.rect(12., 12., (x - 12).max(0) as f32, 24., [40, 90, 120, 255])?;
+            }
             batch.rect(x as f32, 12., 2., 24., [250, 235, 192, 255])?;
             if !preview.is_empty() {
                 batch.rect(

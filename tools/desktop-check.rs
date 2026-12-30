@@ -12,6 +12,24 @@ fn main() -> DrawResult {
     options.resizable = false;
     with_cpu_window_options(options, |window| {
         window.poll()?;
+        window.set_title(c"Desktop checks")?;
+        #[cfg(feature = "ime")]
+        {
+            window.set_ime_cursor(Some([12, 12, 1, 18]))?;
+            window.set_ime_cursor(None)?;
+        }
+        #[cfg(feature = "wake")]
+        {
+            let signal = window.redraw_handle()?;
+            std::thread::spawn(move || signal.request_redraw())
+                .join()
+                .unwrap()?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            assert!(matches!(
+                window.wait_until(deadline)?,
+                risco::Event::Redraw { .. }
+            ));
+        }
         window.present_pixels(&[0; 4], 1, 1)?;
         let [width, height] = window.size().map(|v| v as u32);
         window.present_pixels(
@@ -19,6 +37,15 @@ fn main() -> DrawResult {
             width,
             height,
         )?;
+        if let Some(mut frame) = window.begin_cpu_frame(width, height)? {
+            assert_eq!(frame.stride(), width as usize * 4);
+            frame.pixels().fill(0);
+            assert!(window.begin_cpu_frame(width, height).is_err());
+            drop(frame);
+            let mut replacement = window.begin_cpu_frame(width, height)?.unwrap();
+            replacement.pixels().fill(255);
+            replacement.present()?;
+        }
         let text = "Ação, pão e coração 🦀";
         window.set_clipboard_text(text)?;
         let mut copy = String::new();

@@ -260,6 +260,10 @@ cargo run --locked --release --features embed --example embed
 
 With `ime`, call `window.set_ime_cursor(Some([x, y, width, height]))?` with a caret in buffer pixels. Collect each `TextPreedit` preview separately from `TextCommit`. Concatenate the inline UTF-8 chunks while `more()` is true. Selection offsets refer to the complete preview in bytes. An empty preview, lost focus or a reset clears the composition. Pass `None` to restore scalar delivery. Wayland uses text-input-v3 when advertised, Windows uses IMM and AppKit uses NSTextInputClient.
 
+With a focused caret, `InputEvent::Edit` reports Cut, Copy, Paste and Select All. Use `clipboard` to transfer the selected text. The application owns the selection and chooses when to delete it. On AppKit these commands come from the responder chain. The Linux and Windows backends recognize Control shortcuts.
+
+On macOS, the application owns process lifetime. Closing the last window returns control to the caller. Return from `main` to exit, or open another session on the main thread. Hiding or minimizing a window suspends presentation without closing it. The application menu routes Quit through the window close action so GPU resources can finish before the application returns.
+
 The optional `gestures` feature adds `InputEvent::Gesture` with a phase and a swipe, transform or scroll. Multiply successive scale ratios and add clockwise radians. A Wayland seat needs the pointer gestures protocol. Device and system gesture settings determine which events the application receives.
 
 Enable `input` for pointer motion, buttons, scrolling, physical keys and focus events. [Editor](../examples/editor.rs) reads `frame.events` on each redraw. A manual loop can call `window.next_input()` until it returns `None`, or use `window.drain_input(&mut events)` for a whole slice. Both can drain remaining events after `Close`. See the [composition example](../examples/composition.rs).

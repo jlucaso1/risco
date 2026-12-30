@@ -23,7 +23,7 @@ jobs:
       - name: Check Intel and Apple silicon
         run: |
           cargo check --locked --target x86_64-apple-darwin --all-targets --all-features
-          cargo check --locked --all-targets --all-features
+          cargo clippy --locked --all-targets --all-features -- -D warnings
           cargo test --locked --release --lib --features soft,input,ime,gestures
       - name: Exercise CPU, Metal and the signed bundle
         run: tools/macos-check.sh
@@ -41,4 +41,4 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: rustup toolchain install nightly-2026-11-13 --profile minimal
-      - run: cargo run --locked --release --example desktop-check --features clipboard-image,soft-present
+      - run: cargo run --locked --release --example desktop-check --features clipboard-image,soft-present,ime,gestures,wake

@@ -49,7 +49,7 @@ libraries, feature presets, external hosts and packaging.
 | Task | Source | Extra features |
 |---|---|---|
 | Handle pointer and keyboard input | [Editor](examples/editor.rs) | `input` |
-| Edit text with a composition preview | [Composition](examples/composition.rs) | `ime` |
+| Edit text with a composition preview | [Composition](examples/composition.rs) | `ime,clipboard` |
 | Animate a retained 3D scene | [Prism](examples/prism.rs) | On macOS, `metal` or `soft` |
 | Draw into caller-owned memory | [Surface](examples/surface.rs) | None |
 | Use the clipboard and wake a window | [External](examples/external.rs) | `clipboard,wake` |
