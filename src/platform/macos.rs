@@ -80,6 +80,7 @@ pub(super) struct Connection {
     app: Id,
     mode: Owned,
     native_timers: bool,
+    menu: menu::Window,
     window: Owned,
     view: Owned,
     state: State,
@@ -110,7 +111,6 @@ impl Drop for Connection {
         ime::detach(self.view.0);
         send!(self.window.0,c"orderOut:",Id=>NIL);
         send!(self.window.0, c"close");
-        menu::take_close();
     }
 }
 
@@ -182,6 +182,7 @@ impl Connection {
             app,
             mode: Owned::new(send!(string(c"kCFRunLoopDefaultMode"),c"retain";Id))?,
             native_timers: responds(window.0, c"backingScaleFactor"),
+            menu: menu::Window::attach(window.0)?,
             window,
             view,
             state: State {
@@ -255,7 +256,7 @@ impl Connection {
     }
 
     fn refresh(&self) -> DrawResult {
-        if menu::take_close() {
+        if self.menu.take_close() {
             self.state.close.set(true);
             return Ok(());
         }

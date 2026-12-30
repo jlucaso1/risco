@@ -13,10 +13,7 @@ pub fn verify() -> DrawResult {
         let mut options = WindowOptions::new(c"AppKit checks", [160, 100]);
         options.decorations = decorations;
         Connection::with_window_options(&options, |window| {
-            wait_for(window, "initial focus", || {
-                window.status.get().is_activated()
-                    && send!(window.app,c"keyWindow";Id) == window.window.0
-            })?;
+            wait_for_focus(window)?;
             let now = Instant::now();
             window.request_frame()?;
             let due = window.next.get().unwrap();
@@ -49,6 +46,7 @@ pub fn verify() -> DrawResult {
             }
             check_scaling(window)?;
             if decorations == Decorations::ServerSide {
+                check_nested_close(window)?;
                 window.set_decorations(Decorations::ClientSide)?;
             }
             invoke(window.app, key);
@@ -58,6 +56,23 @@ pub fn verify() -> DrawResult {
     }
     println!("AppKit scaling, visibility and menu checks passed");
     Ok(())
+}
+
+fn wait_for_focus(window: &Connection) -> DrawResult {
+    wait_for(window, "initial focus", || {
+        window.status.get().is_activated() && send!(window.app,c"keyWindow";Id) == window.window.0
+    })
+}
+
+fn check_nested_close(outer: &Connection) -> DrawResult {
+    let options = WindowOptions::new(c"Nested window", [160, 100]);
+    Connection::with_window_options(&options, |inner| {
+        wait_for_focus(inner)?;
+        invoke(inner.app, "w");
+        assert!(!matches!(outer.poll()?, Event::Close));
+        assert!(matches!(inner.poll()?, Event::Close));
+        Ok(())
+    })
 }
 
 fn check_restore(window: &Connection) -> DrawResult {
