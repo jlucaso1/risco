@@ -237,6 +237,11 @@ mod tests {
     }
 
     #[cfg(target_arch = "x86_64")]
+    unsafe extern "C" fn other(_: ffi::Device) -> i32 {
+        31
+    }
+
+    #[cfg(target_arch = "x86_64")]
     unsafe extern "win64" fn second(_: ffi::Device) -> i32 {
         23
     }
@@ -264,7 +269,16 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn nested_calls_restore_the_outer_table_and_abi() {
-        let a = Rc::new(Dispatch::load(CallingConvention::C, |_| first as *mut c_void).unwrap());
+        let a = Rc::new(
+            Dispatch::load(CallingConvention::C, |name| {
+                if name == c"vkDeviceWaitIdle" {
+                    first as *mut c_void
+                } else {
+                    other as *mut c_void
+                }
+            })
+            .unwrap(),
+        );
         let b =
             Rc::new(Dispatch::load(CallingConvention::Win64, |_| second as *mut c_void).unwrap());
         // SAFETY: Only device_wait_idle is called. Both test entries match

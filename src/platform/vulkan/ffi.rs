@@ -229,29 +229,48 @@ macro_rules! vk_fns {
         }
 
         }
+        // Keep the indices and names in declaration order under the same
+        // feature gates. One lookup loop serves every command signature.
+        #[allow(non_camel_case_types)]
+        enum Command {
+            $($(#[$attr])* $name,)*
+        }
+        const fn command_name(bytes: &'static [u8]) -> &'static std::ffi::CStr {
+            match std::ffi::CStr::from_bytes_with_nul(bytes) {
+                Ok(name) => name,
+                Err(_) => panic!("invalid Vulkan command name"),
+            }
+        }
+
+        const COMMANDS: &[&std::ffi::CStr] = &[
+            $($(#[$attr])* command_name(concat!($link, "\0").as_bytes()),)*
+        ];
+
         pub struct Dispatch {
             abi: CallingConvention,
-            $($(#[$attr])* $name: std::ptr::NonNull<c_void>,)*
+            commands: [std::ptr::NonNull<c_void>; COMMANDS.len()],
         }
 
         impl Dispatch {
             pub fn load(abi: CallingConvention, mut resolve: impl FnMut(&std::ffi::CStr) -> *mut c_void) -> Option<Self> {
-                Some(Self {
-                    abi,
-                    $($(#[$attr])* $name: std::ptr::NonNull::new(resolve(
-                        std::ffi::CStr::from_bytes_with_nul(concat!($link, "\0").as_bytes()).ok()?
-                    ))?,)*
-                })
+                let mut commands = [std::ptr::NonNull::dangling(); COMMANDS.len()];
+                for (slot, name) in commands.iter_mut().zip(COMMANDS) {
+                    *slot = std::ptr::NonNull::new(resolve(name))?;
+                }
+                Some(Self { abi, commands })
             }
+        }
+
+        fn active(command: Command) -> Option<(CallingConvention, *mut c_void)> {
+            ACTIVE.with_borrow(|active| {
+                active.as_ref().map(|api| (api.abi, api.commands[command as usize].as_ptr()))
+            })
         }
 
         $(
             $(#[$attr])*
             pub unsafe extern "C" fn $name($($param: $ty),*) $(-> $ret)? {
-                let command = ACTIVE.with_borrow(|active| {
-                    active.as_ref().map(|api| (api.abi, api.$name.as_ptr()))
-                });
-                let Some((abi,address))=command else {
+                let Some((abi, address)) = active(Command::$name) else {
                     // SAFETY: A native renderer uses the linked declaration with the same signature.
                     linked!(@fallback unsafe { linked::$name($($param),*) })
                 };
