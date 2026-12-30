@@ -34,6 +34,8 @@ pub(super) fn install(app: Id, target: Id) -> DrawResult {
     }
     let main = Owned::new(send!(alloc(c"NSMenu"),c"initWithTitle:",Id=>string(c"");Id))?;
     let application = submenu(main.0, c"Application")?;
+    let hide = command(application.0, c"Hide", c"hide:", c"h");
+    send!(hide,c"setTarget:",Id=>app);
     let quit = command(application.0, c"Quit", CLOSE_ACTION, c"q");
     send!(quit,c"setTarget:",Id=>target);
     #[cfg(feature = "ime")]

@@ -31,7 +31,7 @@ pub fn verify() -> DrawResult {
                     .iter()
                     .any(|event| matches!(event, InputEvent::Edit(crate::EditCommand::SelectAll)))
             );
-            send!(window.app,c"hide:",Id=>NIL);
+            invoke(window.app, "h");
             window.refresh()?;
             assert!(window.status.get().is_suspended() && !window.state.close.get());
             send!(window.app,c"unhide:",Id=>NIL);
