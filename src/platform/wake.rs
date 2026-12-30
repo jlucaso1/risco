@@ -92,9 +92,14 @@ impl Wake {
             return Ok(false);
         };
         // A sender in progress leaves the signal armed for the next poll or wait.
+        #[cfg(not(target_os = "macos"))]
         let Ok(mut status) = shared.status.try_lock() else {
             return Ok(false);
         };
+        // AppKit dequeues its one-shot event before the next poll. Wait
+        // for a posting sender to publish Pending before going back to sleep.
+        #[cfg(target_os = "macos")]
+        let mut status = shared.status.lock().unwrap();
         shared.consume(&mut status)
     }
 

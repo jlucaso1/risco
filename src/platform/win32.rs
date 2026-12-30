@@ -2864,6 +2864,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "input")]
     fn wm_char_combines_surrogates_and_drops_lone_units() {
         let state = focused_state();
         state.queue_wm_char(0xd83d);

@@ -280,7 +280,7 @@ impl SoftState {
     pub fn update_texture(&mut self, texture: crate::Texture, image: &crate::Image) -> DrawResult {
         let index = self.texture_index(texture)?;
         let slot = &mut self.textures[index];
-        if slot.image_id != image.id {
+        if slot.kind != crate::soft::SoftTextureKind::Image || slot.image_id != image.id {
             return Err(Error::InvalidImage);
         }
         if slot.pixels.len() != image.pixels().len() {
@@ -4265,6 +4265,27 @@ fn crossing(previous: Node, current: Node, dp: f64, dc: f64) -> Node {
 mod tests {
     use super::*;
     use crate::{Camera, Scene, TestRng, Vertex};
+
+    #[cfg(all(feature = "soft", feature = "textures"))]
+    #[test]
+    fn coverage_identity_cannot_alias_an_image_with_the_same_byte_count() {
+        let mut state = SoftState::new();
+        let image = crate::Image::new(1, 1, &[1, 2, 3, 255]).unwrap();
+        let handle = state
+            .install_texture(
+                image.id,
+                0,
+                2,
+                2,
+                crate::soft::SoftTextureKind::Coverage,
+                vec![0; 4],
+            )
+            .unwrap();
+        assert_eq!(
+            state.update_texture(handle, &image),
+            Err(Error::InvalidImage)
+        );
+    }
 
     #[test]
     fn pixel_bounds_saturate_before_rounding_can_overflow() {

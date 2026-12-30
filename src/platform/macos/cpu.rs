@@ -102,10 +102,18 @@ impl<const N: usize> Gpu<'_, N> {
         {
             return Err(Error::InvalidFont);
         }
-        if slot.revision != f.atlas_revision() {
-            slot.pixels.copy_from_slice(f.atlas_pixels());
-            slot.revision = f.atlas_revision();
+        match f.atlas_upload_since(slot.revision) {
+            crate::vector_font::AtlasUpload::Unchanged => return Ok(()),
+            crate::vector_font::AtlasUpload::Full => slot.pixels.copy_from_slice(f.atlas_pixels()),
+            crate::vector_font::AtlasUpload::Rect(x, y, w, h) => {
+                for row in y..y + h {
+                    let start = row as usize * slot.width as usize + x as usize;
+                    let range = start..start + w as usize;
+                    slot.pixels[range.clone()].copy_from_slice(&f.atlas_pixels()[range]);
+                }
+            }
         }
+        slot.revision = f.atlas_revision();
         Ok(())
     }
     #[cfg(feature = "external-image")]

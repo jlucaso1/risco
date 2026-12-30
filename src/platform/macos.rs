@@ -21,8 +21,12 @@ use std::{
 mod cpu;
 #[cfg(not(feature = "metal"))]
 pub(super) use cpu::Gpu;
-#[cfg(feature = "metal")]
+#[cfg(feature = "metal-host")]
+mod host;
+#[cfg(any(feature = "metal", feature = "metal-host"))]
 mod metal;
+#[cfg(feature = "metal-host")]
+pub use host::{MetalRenderer, MetalTarget};
 #[cfg(feature = "metal")]
 pub(super) use metal::Gpu;
 
@@ -195,7 +199,7 @@ impl Connection {
     }
     fn refresh(&self) -> DrawResult {
         let win = self.window.0;
-        let minimized = yes(win, c"isMiniaturized");
+        let minimized = yes(win, c"isMiniaturized") || yes(self.app, c"isHidden");
         if !minimized && !yes(win, c"isVisible") {
             self.state.close.set(true);
             return Ok(());
@@ -225,8 +229,11 @@ impl Connection {
             if state.is_activated() != input.keyboard_focused() {
                 if state.is_activated() {
                     let flags = send!(get(c"NSEvent"),c"modifierFlags";usize);
-                    input.seed_keyboard(super::apple_keys::held_modifiers(flags));
+                    input.seed_keyboard(
+                        super::apple_keys::held_modifiers(flags).chain(input::held_positions()),
+                    );
                 } else {
+                    self.drag.borrow_mut().take();
                     input.lose_keyboard();
                     input.lose_pointer();
                     input.queue_reset();
@@ -378,7 +385,7 @@ impl Connection {
             let suspended = self.status.get().is_suspended();
             let now = Instant::now();
             let frame = self.next.get().filter(|_| !suspended);
-            let redraw = !suspended && (s.dirty.get() || frame.is_some_and(|t| t <= now));
+            let redraw = !suspended && frame.map_or_else(|| s.dirty.get(), |t| t <= now);
             let until = if redraw {
                 Some(now)
             } else {

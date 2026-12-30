@@ -1,6 +1,18 @@
 use super::*;
 use crate::platform::{PointerAxis, apple_keys::evdev};
 
+pub(super) fn held_positions() -> impl Iterator<Item = u32> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceKeyState(source: i32, code: u16) -> bool;
+    }
+    // SAFETY: Query each non-modifier position once when the window
+    // becomes key. Device flags supply modifier sides separately.
+    (0..128u16)
+        .filter(|k| !(54..=63).contains(k) && unsafe { CGEventSourceKeyState(0, *k) })
+        .map(evdev)
+}
+
 impl Connection {
     pub(super) fn track(&self) -> DrawResult {
         let tracking = Owned::new(
@@ -95,6 +107,20 @@ impl Connection {
                 } else {
                     rect(self.view.0, c"bounds").size.height - p.y
                 };
+                let [width, height] = self.logical_size().map(f64::from);
+                if !(0.0..width).contains(&p.x) || !(0.0..height).contains(&y) {
+                    if matches!(kind, 2 | 4 | 26) {
+                        let number = send!(event,c"buttonNumber";isize);
+                        if (0..=31).contains(&number) {
+                            input.release_button(0x110 + number as u32);
+                        }
+                        self.drag.borrow_mut().take();
+                    }
+                    if !matches!(kind, 6 | 7 | 27) {
+                        input.lose_pointer();
+                        return;
+                    }
+                }
                 let position = [p.x as f32 * scale, y as f32 * scale];
                 if !input.pointer_focused() {
                     input.enter_pointer(position);
@@ -166,13 +192,13 @@ impl Connection {
         send!(cursor, c"set");
     }
     pub fn start_drag(&self) -> DrawResult {
-        let event = self
-            .drag
-            .borrow()
-            .as_ref()
-            .map(|ev| ev.0)
-            .ok_or(Error::InvalidWindow)?;
-        send!(self.window.0,c"performWindowDragWithEvent:",Id=>event);
+        let event = self.drag.borrow_mut().take().ok_or(Error::InvalidWindow)?;
+        let button = send!(event.0,c"buttonNumber";isize);
+        send!(self.window.0,c"performWindowDragWithEvent:",Id=>event.0);
+        self.state
+            .input
+            .borrow_mut()
+            .release_button(0x110 + button as u32);
         Ok(())
     }
     pub fn start_resize(&self, _edge: ResizeEdge) -> DrawResult {

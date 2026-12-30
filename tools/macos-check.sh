@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export RISCO_SMOKE_FRAMES=60
 target=$(cargo metadata --no-deps --format-version=1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+mkdir -p "$target"
 tmp=$(mktemp -d "$target/macos.XXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 run() {
