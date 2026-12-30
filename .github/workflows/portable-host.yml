@@ -71,7 +71,7 @@ jobs:
           }
   macos:
     needs: build
-    runs-on: macos-15-intel
+    runs-on: macos-latest
     timeout-minutes: 10
     env:
       COSMO_GUI_SMOKE: '30'
@@ -79,8 +79,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: portable
-      - name: Check CPU and native Metal on the x86-64 host
+      - name: Check CPU and native Metal on Apple silicon
         run: |
+          test "$(uname -m)" = arm64
           chmod +x *.com
           python3 - <<'PY'
           import subprocess

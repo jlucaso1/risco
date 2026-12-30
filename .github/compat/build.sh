@@ -20,10 +20,23 @@ main.write_text(src[:i] + '''    #[cfg(feature="portable")]
 ''' + src[i:] + '\n#[cfg(feature="portable")]\nmod metal;\n')
 PY
 mkdir -p binaries
-for variant in cpu gpu portable; do
+# The pinned tool emits the old LLVM data layout and x86 pre-link
+# arguments for both architectures. Match the current Rust target and
+# reserve the host platform register and the runtime TLS register.
+spec=targets/aarch64-unknown-linux-cosmo.json
+layout=$(rustc -Zunstable-options --target aarch64-unknown-linux-musl --print target-spec-json | jq -er '."data-layout"')
+jq --arg layout "$layout" '."data-layout"=$layout |
+    .features="+v8a,+neon,+reserve-x18,+reserve-x28" |
+    ."pre-link-args".gcc=["-static"]' "$spec" > "$spec.tmp"
+mv "$spec.tmp" "$spec"
+tools=$HOME/.cache/cosmo-rs/cosmocc-4.0.2/bin
+for variant in cpu portable; do
     args=()
-    if [[ $variant != cpu ]]; then args=(--features "$variant"); fi
-    cargo cosmo build "${args[@]}"
-    cp target/cosmo/cosmo-gui-example.com "binaries/$variant.com"
+    if [[ $variant == portable ]]; then args=(--features portable); fi
+    cargo cosmo build --fat "${args[@]}"
+    # The Apple silicon loader supplies the native dynamic library calls.
+    sh "$tools/apelink" -l "$tools/ape-x86_64.elf" -l "$tools/ape-aarch64.elf" \
+        -M "$tools/ape-m1.c" -o "binaries/$variant.com" \
+        target/{x86_64,aarch64}-unknown-linux-cosmo/release/cosmo-gui-example.com.dbg
 done
 wc -c binaries/*.com
