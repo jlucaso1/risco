@@ -12,19 +12,18 @@ fn main() -> DrawResult {
         let mut continuing = false;
         let mut selected = false;
         let mut paste = String::new();
+        let mut events = [InputEvent::Reset; risco::INPUT_QUEUE_CAPACITY];
         while let Event::Redraw { size, .. } = window.wait()? {
-            while let Some(event) = window.next_input() {
+            for &event in window.drain_input(&mut events) {
                 match event {
                     InputEvent::Edit(EditCommand::SelectAll) => selected = true,
                     InputEvent::Edit(EditCommand::Copy | EditCommand::Cut) if selected => {
-                        window.set_clipboard_text(&text)?;
-                        if matches!(event, InputEvent::Edit(EditCommand::Cut)) {
-                            text.clear();
-                            selected = false;
-                        }
+                        // Submission alone cannot confirm ownership. Leave deletion
+                        // to Backspace after the user verifies the copy.
+                        let _ = window.set_clipboard_text(&text);
                     }
                     InputEvent::Edit(EditCommand::Paste) => {
-                        if window.clipboard_text(&mut paste)? {
+                        if window.clipboard_text(&mut paste) == Ok(true) {
                             if selected {
                                 text.clear();
                                 selected = false;

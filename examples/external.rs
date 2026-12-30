@@ -102,6 +102,7 @@ fn main() -> DrawResult {
         });
         let mut scene = Scene::default();
         let mut pointer = [0.; 2];
+        let mut events = [InputEvent::Reset; risco::INPUT_QUEUE_CAPACITY];
         loop {
             match window.wait()? {
                 Event::Close => break,
@@ -113,7 +114,7 @@ fn main() -> DrawResult {
                     let size = window.size().map(|n| n as f32);
                     let scale = window.buffer_scale();
                     let view = layout(size, scale);
-                    while let Some(event) = window.next_input() {
+                    for &event in window.drain_input(&mut events) {
                         match event {
                             InputEvent::PointerEnter { position }
                             | InputEvent::PointerMotion { position } => {
@@ -142,23 +143,8 @@ fn main() -> DrawResult {
                             InputEvent::Key { key, pressed } => match key {
                                 Key::LEFT_CONTROL => app.left_control = pressed,
                                 Key::RIGHT_CONTROL => app.right_control = pressed,
-                                Key::C if app.control() && pressed => {
-                                    let _ = window.set_clipboard_text(&app.text);
-                                }
-                                Key::X if app.control() && pressed => {
-                                    // A cut submits the text but
-                                    // keeps it in the field:
-                                    // success on Wayland means
-                                    // submitted with no
-                                    // cancellation observed, not
-                                    // confirmed ownership, so
-                                    // clearing here could destroy
-                                    // the only copy when a
-                                    // compositor silently ignores
-                                    // the request. Delete the
-                                    // text only once the paste is
-                                    // confirmed outside this
-                                    // window.
+                                Key::C | Key::X if app.control() && pressed => {
+                                    // Clipboard submission cannot confirm ownership on Wayland.
                                     let _ = window.set_clipboard_text(&app.text);
                                 }
                                 Key::V if app.control() && pressed => {
