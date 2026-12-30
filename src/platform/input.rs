@@ -498,6 +498,22 @@ pub(crate) struct InputTracker {
 }
 
 impl InputTracker {
+    #[cfg(feature = "ime")]
+    pub(super) fn admit_text(&mut self, needed: usize) -> bool {
+        let free = INPUT_QUEUE_CAPACITY - self.queue.len;
+        if needed <= free {
+            return true;
+        }
+        let disposable = (0..self.queue.len)
+            .filter(|&i| self.queue.at(i).is_some_and(InputEvent::is_expendable))
+            .count();
+        if needed <= free + disposable {
+            return true;
+        }
+        self.queue.dropped = self.queue.dropped.saturating_add(1);
+        false
+    }
+
     pub(crate) fn queue(&mut self, event: InputEvent) -> bool {
         let queued = self.queue.push(event);
         self.dirty |= queued;
@@ -561,7 +577,7 @@ impl InputTracker {
         &self.held_keys
     }
 
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(target_os = "windows", all(test, not(target_os = "macos"))))]
     pub(crate) fn held_buttons(&self) -> &HeldCodes {
         &self.held_buttons
     }

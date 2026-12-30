@@ -112,7 +112,7 @@ macro_rules! connection_methods {
             self.$apply(self.state.min_size.get(), maximum)
         }
 
-        #[cfg(test)]
+        #[cfg(all(test, not(target_os = "macos")))]
         pub fn with_window<T>(
             title: &CStr,
             size: [u16; 2],
@@ -628,6 +628,7 @@ pub enum ResizeEdge {
 /// Zero is not a usable size, so the renderer rejects it with
 /// `InvalidWindow` before allocating, rather than presenting a
 /// buffer whose size is not the logical size times the scale.
+#[cfg(not(target_os = "macos"))]
 fn pixel_dimension(logical: i32, numerator: u64, denominator: u64) -> i32 {
     if logical <= 0 || numerator == 0 || denominator == 0 {
         return logical;
@@ -1156,6 +1157,15 @@ impl Window<'_> {
         self.0.redraw_handle()
     }
 
+    /// Remove the oldest pending input event without polling the OS.
+    /// Use this when handling one event at a time. The returned event
+    /// owns its data, so its handler can call window methods immediately.
+    #[cfg(feature = "input")]
+    pub fn next_input(&mut self) -> Option<InputEvent> {
+        let mut slot = [InputEvent::Reset];
+        self.drain_input(&mut slot).first().copied()
+    }
+
     /// Remove queued input events in arrival order and return the
     /// drained slice of `out`. Events beyond `out` stay queued. Call
     /// this after `wait` or `poll` reports a redraw, and also after
@@ -1580,6 +1590,7 @@ pub(crate) trait DamageArg<'a>: Copy {
     /// Whether this argument can narrow the damage. Constant
     /// per type, so the plain path folds every damage branch
     /// away.
+    #[cfg(not(target_os = "macos"))]
     const DAMAGED: bool;
     /// The named rectangles, or `None` for the whole frame.
     fn rects(self) -> Option<&'a [DamageRect]>;
@@ -1593,6 +1604,7 @@ pub(crate) struct FullDamage;
 
 #[cfg(feature = "soft-present")]
 impl<'a> DamageArg<'a> for FullDamage {
+    #[cfg(not(target_os = "macos"))]
     const DAMAGED: bool = false;
 
     fn rects(self) -> Option<&'a [DamageRect]> {
@@ -1602,6 +1614,7 @@ impl<'a> DamageArg<'a> for FullDamage {
 
 #[cfg(feature = "soft-present")]
 impl<'a> DamageArg<'a> for Damage<'a> {
+    #[cfg(not(target_os = "macos"))]
     const DAMAGED: bool = true;
 
     fn rects(self) -> Option<&'a [DamageRect]> {
@@ -2722,6 +2735,34 @@ pub fn run_with_options(
     })
 }
 
+#[cfg(risco_smoke)]
+#[path = "../../tools/frame-limit.rs"]
+mod frame_limit;
+
+#[cfg(all(
+    feature = "metal-host",
+    not(all(feature = "window", target_os = "macos"))
+))]
+#[path = "macos/host_only.rs"]
+mod macos;
+#[cfg(feature = "metal-host")]
+pub use macos::{MetalRenderer, MetalTarget};
+
+#[cfg(any(
+    all(
+        risco_smoke,
+        target_os = "macos",
+        feature = "metal",
+        all(feature = "soft", feature = "mesh3d", feature = "font-atlas")
+    ),
+    all(
+        test,
+        not(target_os = "macos"),
+        all(feature = "soft", feature = "mesh3d", feature = "font-atlas")
+    )
+))]
+mod check_pixels;
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3424,31 +3465,3 @@ mod tests {
         }
     }
 }
-
-#[cfg(risco_smoke)]
-#[path = "../../tools/frame-limit.rs"]
-mod frame_limit;
-
-#[cfg(all(
-    feature = "metal-host",
-    not(all(feature = "window", target_os = "macos"))
-))]
-#[path = "macos/host_only.rs"]
-mod macos;
-#[cfg(feature = "metal-host")]
-pub use macos::{MetalRenderer, MetalTarget};
-
-#[cfg(any(
-    all(
-        risco_smoke,
-        target_os = "macos",
-        feature = "metal",
-        all(feature = "soft", feature = "mesh3d", feature = "font-atlas")
-    ),
-    all(
-        test,
-        not(target_os = "macos"),
-        all(feature = "soft", feature = "mesh3d", feature = "font-atlas")
-    )
-))]
-mod check_pixels;

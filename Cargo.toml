@@ -67,6 +67,10 @@ name = "panel"
 required-features = ["window"]
 
 [[example]]
+name = "composition"
+required-features = ["ime"]
+
+[[example]]
 name = "editor"
 required-features = ["window", "input"]
 

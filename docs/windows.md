@@ -262,7 +262,7 @@ With `ime`, call `window.set_ime_cursor(Some([x, y, width, height]))?` with a ca
 
 The optional `gestures` feature adds `InputEvent::Gesture` with a phase and a swipe, transform or scroll. Multiply successive scale ratios and add clockwise radians. A Wayland seat needs the pointer gestures protocol. Device and system gesture settings determine which events the application receives.
 
-Enable `input` for pointer motion, buttons, scrolling, physical keys and focus events. [Editor](../examples/editor.rs) reads `frame.events` on each redraw. The manual loop calls `window.drain_input(&mut events)` until the queue is empty, and can drain remaining events after `Close`.
+Enable `input` for pointer motion, buttons, scrolling, physical keys and focus events. [Editor](../examples/editor.rs) reads `frame.events` on each redraw. A manual loop can call `window.next_input()` until it returns `None`, or use `window.drain_input(&mut events)` for a whole slice. Both can drain remaining events after `Close`. See the [composition example](../examples/composition.rs).
 
 Coordinates are buffer pixels with positive Y down, matching flat layers and `Frame::size`. Wayland reports surface-local logical coordinates, and Risco scales them to buffer pixels. `Key` holds Linux evdev codes on all three systems, and physical keys from each platform translate to those values. Use text events for characters. Command maps to `LEFT_META` or `RIGHT_META`.
 

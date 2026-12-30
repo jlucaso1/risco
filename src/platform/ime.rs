@@ -18,6 +18,17 @@ impl TextChunk {
     pub fn more(&self) -> bool {
         self.more
     }
+    fn count(mut text: &str) -> usize {
+        let mut count = 1;
+        while text.len() > 24 {
+            text = &text[text.floor_char_boundary(24)..];
+            count += 1;
+            if count > super::INPUT_QUEUE_CAPACITY {
+                break;
+            }
+        }
+        count
+    }
     fn take(text: &mut &str) -> Self {
         let mut bytes = [0; 24];
         let n = text.floor_char_boundary(bytes.len());
@@ -39,6 +50,9 @@ impl InputTracker {
             }
             return;
         }
+        if !self.admit_text(TextChunk::count(text)) {
+            return;
+        }
         while !text.is_empty() {
             let text = TextChunk::take(&mut text);
             if !self.queue(InputEvent::TextCommit { text }) {
@@ -49,6 +63,9 @@ impl InputTracker {
 
     pub(super) fn preedit(&mut self, mut text: &str, selection: Option<[usize; 2]>) {
         if self.ime.is_none() {
+            return;
+        }
+        if !self.admit_text(TextChunk::count(text)) {
             return;
         }
         let selection = selection
@@ -76,6 +93,24 @@ pub(super) fn utf16_byte(text: &str, units: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pressure_never_exposes_a_partial_commit() {
+        let mut input = InputTracker::default();
+        input.ime = Some([0, 0, 1, 1]);
+        for _ in 1..super::super::INPUT_QUEUE_CAPACITY {
+            input.queue(InputEvent::KeyboardEnter);
+        }
+        input.commit_text("ã".repeat(24).as_str());
+        let mut out = [InputEvent::Reset; super::super::INPUT_QUEUE_CAPACITY];
+        let n = input.drain_into(&mut out);
+        assert_eq!(input.dropped(), 1);
+        assert_eq!(n, out.len() - 1);
+        assert!(
+            out[..n]
+                .iter()
+                .all(|e| matches!(e, InputEvent::KeyboardEnter))
+        );
+    }
     #[test]
     fn portuguese_composition_keeps_utf8_boundaries_and_selection() {
         let mut input = InputTracker::default();

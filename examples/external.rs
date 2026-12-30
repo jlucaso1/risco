@@ -8,10 +8,7 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use risco::{
-    Color, CursorShape, DrawResult, Event, INPUT_QUEUE_CAPACITY, InputEvent, Key, Scene,
-    with_window,
-};
+use risco::{Color, CursorShape, DrawResult, Event, InputEvent, Key, Scene, with_window};
 use std::time::Duration;
 
 const CLEAR: Color = [12, 18, 30, 255];
@@ -104,7 +101,6 @@ fn main() -> DrawResult {
             let _ = wake.request_redraw();
         });
         let mut scene = Scene::default();
-        let mut events = [InputEvent::PointerLeave; INPUT_QUEUE_CAPACITY];
         let mut pointer = [0.; 2];
         loop {
             match window.wait()? {
@@ -117,7 +113,7 @@ fn main() -> DrawResult {
                     let size = window.size().map(|n| n as f32);
                     let scale = window.buffer_scale();
                     let view = layout(size, scale);
-                    for &event in window.drain_input(&mut events) {
+                    while let Some(event) = window.next_input() {
                         match event {
                             InputEvent::PointerEnter { position }
                             | InputEvent::PointerMotion { position } => {

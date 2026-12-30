@@ -723,6 +723,8 @@ struct State {
     text_input_manager: Cell<Ptr>,
     #[cfg(feature = "input")]
     text_input: Cell<Ptr>,
+    #[cfg(feature = "ime")]
+    composition: RefCell<composition::Pending>,
     #[cfg(feature = "input")]
     text_input_version: Cell<u32>,
     #[cfg(feature = "input")]
@@ -1662,6 +1664,10 @@ mod keymap {
     /// text for this focus or the press is a chord. The scalars stay
     /// recorded so a matching `commit_string` is dropped, not doubled.
     pub(super) fn synthesize_key_text(s: &State, evdev: u32, repeat: bool) {
+        #[cfg(feature = "ime")]
+        if s.composition.borrow().active() {
+            return;
+        }
         let text = {
             let mut keys = s.keys.borrow_mut();
             let Some(keys) = keys.as_mut() else {
@@ -1686,6 +1692,8 @@ mod keymap {
     /// Forget per-focus translation state at a keyboard enter or
     /// leave boundary.
     pub(super) fn reset_key_session(s: &State) {
+        #[cfg(feature = "ime")]
+        s.composition.borrow_mut().cancel(&mut s.input.borrow_mut());
         if let Some(keys) = s.keys.borrow_mut().as_mut() {
             keys.pending_dead = None;
             keys.dead_held = None;
@@ -2367,7 +2375,11 @@ unsafe extern "C" fn event(
                         (Ok(a), Ok(b)) => Some([a, b]),
                         _ => None,
                     };
-                    s.input.borrow_mut().preedit(text, selection);
+                    s.composition.borrow_mut().preview(text, selection);
+                }
+                #[cfg(feature = "ime")]
+                5 if s.input.borrow().keyboard_focused() && s.input.borrow().ime.is_some() => {
+                    s.composition.borrow_mut().done(&mut s.input.borrow_mut());
                 }
                 3 if s.input.borrow().keyboard_focused() => {
                     let text = (*args).string;
@@ -2384,7 +2396,11 @@ unsafe extern "C" fn event(
                             return 0;
                         }
                         #[cfg(feature = "ime")]
-                        s.input.borrow_mut().commit_text(committed);
+                        if s.input.borrow().ime.is_some() {
+                            s.composition.borrow_mut().commit(committed);
+                        } else {
+                            s.input.borrow_mut().commit_text(committed);
+                        }
                         #[cfg(not(feature = "ime"))]
                         for scalar in committed.chars() {
                             s.input.borrow_mut().queue_text(scalar);
@@ -3184,7 +3200,7 @@ impl Connection {
             return Ok(());
         }
         if old.is_some() && rect.is_none() {
-            s.input.borrow_mut().preedit("", None);
+            s.composition.borrow_mut().cancel(&mut s.input.borrow_mut());
         }
         s.input.borrow_mut().ime = rect;
         let proxy = s.text_input.get();
@@ -3244,7 +3260,19 @@ impl Connection {
     #[cfg(feature = "clipboard")]
     pub fn set_clipboard_text(&self, text: &str) -> DrawResult {
         super::clipboard::check_set_text(text)?;
-        self.publish(super::clipboard::Payload::Text(text.to_owned()))
+        use super::clipboard::Payload;
+        let mut bytes = String::new();
+        if self.state.retired_source.get().is_null()
+            && let Payload::Text(old) = &mut *self.state.retired_payload.borrow_mut()
+        {
+            std::mem::swap(old, &mut bytes);
+            bytes.clear();
+        }
+        bytes
+            .try_reserve(text.len())
+            .map_err(|_| Error::OutOfMemory)?;
+        bytes.push_str(text);
+        self.publish(Payload::Text(bytes))
     }
 
     #[cfg(feature = "clipboard-image")]
@@ -4730,6 +4758,35 @@ impl Drop for Connection {
     }
 }
 
+#[cfg(feature = "ime")]
+unsafe fn set_caret(s: &State, [x, y, w, h]: [i32; 4]) {
+    let [pw, ph] = s.pixels.get();
+    let [lw, lh] = s.logical.get();
+    let map = |v: i32, p: i32, l: i32| {
+        (i64::from(v) * i64::from(l) / i64::from(p.max(1)))
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    };
+    // SAFETY: The caller owns the proxy. The request uses surface-local units.
+    unsafe {
+        wl_proxy_marshal_flags(
+            s.text_input.get(),
+            6,
+            null(),
+            s.text_input_version.get().clamp(1, 2),
+            0,
+            map(x, pw, lw),
+            map(y, ph, lh),
+            map(w, pw, lw).max(1),
+            map(h, ph, lh).max(1),
+        );
+    }
+}
+
+#[cfg(feature = "ime")]
+mod composition;
+#[cfg(feature = "gestures")]
+mod gestures;
+
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "input")]
@@ -5209,6 +5266,8 @@ mod tests {
                         int(2),
                     ],
                 );
+                assert!(queued(&s).is_empty());
+                send(&s, input, 5, &[uint(1)]);
                 send(
                     &s,
                     input,
@@ -5217,12 +5276,13 @@ mod tests {
                         string: c"ação".as_ptr(),
                     }],
                 );
+                send(&s, input, 5, &[uint(2)]);
             }
             let events = queued(&s);
             assert!(
                 matches!(events[0],InputEvent::TextPreedit{text,selection:Some([0,2])} if text.as_str()=="ã")
             );
-            assert!(matches!(events[1],InputEvent::TextCommit{text} if text.as_str()=="ação"));
+            assert!(matches!(events[2],InputEvent::TextCommit{text} if text.as_str()=="ação"));
         }
 
         #[cfg(feature = "clipboard-image")]
@@ -6647,30 +6707,3 @@ xkb_compat "complete" {
         assert_eq!(capped_bind_version(1, 9), 1);
     }
 }
-
-#[cfg(feature = "ime")]
-unsafe fn set_caret(s: &State, [x, y, w, h]: [i32; 4]) {
-    let [pw, ph] = s.pixels.get();
-    let [lw, lh] = s.logical.get();
-    let map = |v: i32, p: i32, l: i32| {
-        (i64::from(v) * i64::from(l) / i64::from(p.max(1)))
-            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
-    };
-    // SAFETY: The caller owns the proxy. The request uses surface-local units.
-    unsafe {
-        wl_proxy_marshal_flags(
-            s.text_input.get(),
-            6,
-            null(),
-            s.text_input_version.get().clamp(1, 2),
-            0,
-            map(x, pw, lw),
-            map(y, ph, lh),
-            map(w, pw, lw).max(1),
-            map(h, ph, lh).max(1),
-        );
-    }
-}
-
-#[cfg(feature = "gestures")]
-mod gestures;
