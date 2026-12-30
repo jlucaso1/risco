@@ -50,6 +50,11 @@ jobs:
       - name: Add portable check targets (Linux)
         if: runner.os == 'Linux'
         run: rustup target add wasm32-unknown-unknown thumbv7em-none-eabihf
+      - name: Check the host Vulkan dispatch table
+        if: runner.os == 'Linux'
+        env:
+          RUSTFLAGS: --cfg cosmo
+        run: cargo clippy --locked --lib --no-default-features --features window -- -D warnings
       - name: Run checks with cargo
         run: ./tools/ci.sh
 

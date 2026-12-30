@@ -21,6 +21,22 @@ The default is `std` plus `window`: a window and the Vulkan renderer, no input. 
 
 Windowed builds migrated from a release with the OpenGL backend now need the system Vulkan loader. The `Error` variants `EglUnavailable`, `UnsupportedProfile`, `ContextCreation` and `DrawFailed` were removed, and `tools/compact.sh` takes no backend argument.
 
+## Host Vulkan in an APE
+
+With `cfg(cosmo)` and `window`, the host supplies a live Vulkan instance,
+surface and function resolver. `VulkanTarget::new` takes those handles and
+the calling convention. Use `CallingConvention::Win64` for Windows x64
+exports and `CallingConvention::C` for C ABI entry points. The host must
+provide callable pointers, including any host libc TLS adapters.
+
+Open a `VulkanRenderer` with a mutable borrow of the target. Pass the
+current drawable size and a `Composition` to each `present`. The renderer
+owns its device, swapchain and drawing resources. Drop it before the target,
+then destroy the surface and instance. The host handles input, resize
+events and pacing. This route supports plain batches and uses the same
+Vulkan pipelines as native builds. The native window loop and texture
+upload APIs remain native-only.
+
 ## Windows x64
 
 Build with the Rust MSVC or GNU toolchain and install a Vulkan driver. The renderer links `vulkan-1.dll` as an import, so a windowed binary does not start without the loader. Risco uses the Windows 10 per-monitor DPI APIs. CPU-only builds and tests need neither the loader nor FreeType.
