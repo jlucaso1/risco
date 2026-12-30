@@ -79,6 +79,7 @@ use ffi as vk;
 pub(crate) use frame::RetainedUpload;
 use frame::{Frame, FrameBuffers};
 use memory::Depth;
+pub(super) use pipeline::Attachments;
 use pipeline::Pipelines;
 use std::{ffi::CStr, ptr::null};
 
@@ -125,11 +126,11 @@ fn create_surface(ctx: &Context, window: &Connection) -> Result<vk::Surface> {
 
 impl<'a, const N: usize> Gpu<'a, N> {
     #[cfg(feature = "vulkan-host")]
-    pub fn open_host(window: &'a super::VulkanTarget) -> Result<Self> {
+    pub fn open_host(window: &'a super::VulkanTarget, attachments: Attachments) -> Result<Self> {
         let mut ctx = Context::host(vk::Instance(window.instance), vk::Surface(window.surface));
         for physical in ctx.devices()? {
             if ctx.connect(physical)? {
-                return Self::finish(Target::Host(window), ctx, true);
+                return Self::finish(Target::Host(window), ctx, true, attachments);
             }
         }
         Err(Error::NoDevice)
@@ -149,6 +150,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
                     Target::Native(window),
                     ctx,
                     window.pacing() == super::Pacing::Unlocked,
+                    Attachments::ColorDepth,
                 );
             }
         }
@@ -171,13 +173,18 @@ impl<'a, const N: usize> Gpu<'a, N> {
             vulkan.queue_family,
             vk::Queue(vulkan.queue),
         )?;
-        Self::finish(Target::Native(window), ctx, false)
+        Self::finish(Target::Native(window), ctx, false, Attachments::ColorDepth)
     }
 
-    fn finish(window: Target<'a>, ctx: Context, unlocked: bool) -> Result<Self> {
+    fn finish(
+        window: Target<'a>,
+        ctx: Context,
+        unlocked: bool,
+        attachments: Attachments,
+    ) -> Result<Self> {
         #[cfg(feature = "textures")]
         let textures = texture::TextureStore::new(&ctx)?;
-        let mut pipes = Pipelines::default();
+        let mut pipes = Pipelines::empty(attachments);
         let chain = Chain::new(
             &ctx,
             window.size(),
@@ -201,6 +208,11 @@ impl<'a, const N: usize> Gpu<'a, N> {
             #[cfg(all(test, feature = "window"))]
             fail_next: None,
         })
+    }
+
+    #[cfg(feature = "vulkan-host")]
+    pub(super) fn attachments(&self) -> Attachments {
+        self.pipes.attachments
     }
 
     pub fn renderer(&self) -> &CStr {
@@ -696,12 +708,15 @@ impl<const N: usize> Chain<N> {
         if pipes.format != info.image_format {
             *pipes = Pipelines::new(
                 device,
+                pipes.attachments,
                 info.image_format,
                 #[cfg(feature = "textures")]
                 set_layout,
             )?;
         }
-        chain.depth = Depth::new(ctx, extent)?;
+        if pipes.attachments.depth() {
+            chain.depth = Depth::new(ctx, extent)?;
+        }
         let pool = vk::CommandPoolCreateInfo {
             queue_family_index: ctx.family,
             flags: vk::COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,

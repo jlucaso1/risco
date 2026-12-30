@@ -1,6 +1,6 @@
 pub use super::vulkan::ffi::CallingConvention;
 use super::vulkan::{
-    Gpu,
+    Attachments, Gpu,
     ffi::{Dispatch, scoped},
 };
 use crate::{Composition, DrawResult, Error};
@@ -48,6 +48,15 @@ impl VulkanTarget {
     }
 }
 
+fn flat(layer: &crate::Layer<'_>) -> bool {
+    match layer {
+        crate::Layer::Empty | crate::Layer::Flat(_) => true,
+        #[cfg(feature = "textures")]
+        crate::Layer::TexturedFlat(_) => true,
+        _ => false,
+    }
+}
+
 /// A Vulkan renderer borrowing a host surface on this thread.
 pub struct VulkanRenderer<'a, const N: usize> {
     target: &'a VulkanTarget,
@@ -57,11 +66,26 @@ pub struct VulkanRenderer<'a, const N: usize> {
 impl<'a, const N: usize> VulkanRenderer<'a, N> {
     /// Create a swapchain at the supplied size in pixels.
     pub fn open(target: &'a mut VulkanTarget, size: [i32; 2]) -> DrawResult<Self> {
+        Self::open_with(target, size, Attachments::ColorDepth)
+    }
+
+    /// Create a color-only swapchain for flat layers. World and backdrop
+    /// layers return `InvalidGeometry` before acquisition. Use `open` for
+    /// compositions that can switch between flat and depth-tested layers.
+    pub fn open_flat(target: &'a mut VulkanTarget, size: [i32; 2]) -> DrawResult<Self> {
+        Self::open_with(target, size, Attachments::Color)
+    }
+
+    fn open_with(
+        target: &'a mut VulkanTarget,
+        size: [i32; 2],
+        attachments: Attachments,
+    ) -> DrawResult<Self> {
         if size.iter().any(|&v| v <= 0) {
             return Err(Error::InvalidWindow);
         }
         target.size.set(size);
-        let gpu = scoped(&target.api, || Gpu::open_host(target))?;
+        let gpu = scoped(&target.api, || Gpu::open_host(target, attachments))?;
         Ok(Self {
             target,
             gpu: Some(gpu),
@@ -178,6 +202,9 @@ impl<'a, const N: usize> VulkanRenderer<'a, N> {
         self.target.size.set(size);
         scoped(&self.target.api, || {
             let gpu = self.gpu.as_mut().ok_or(Error::Presentation)?;
+            if gpu.attachments() == Attachments::Color && !scene.layers.iter().all(flat) {
+                return Err(Error::InvalidGeometry);
+            }
             #[cfg(feature = "blend")]
             super::shared::validate_blend_layers(scene, gpu.advanced_blend())?;
             let result = gpu.render(
@@ -212,6 +239,21 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     unsafe extern "win64" fn second(_: ffi::Device) -> i32 {
         23
+    }
+
+    #[test]
+    fn flat_swapchain_excludes_every_depth_test() {
+        let batch = crate::Batch::default();
+        assert!(flat(&crate::Layer::Flat(&batch)));
+        assert!(flat(&crate::Layer::Empty));
+        assert!(!flat(&crate::Layer::World(&batch)));
+        assert!(!flat(&crate::Layer::Backdrop(&batch)));
+        #[cfg(feature = "textures")]
+        {
+            let tex = crate::TexturedBatch::default();
+            assert!(flat(&crate::Layer::TexturedFlat(&tex)));
+            assert!(!flat(&crate::Layer::TexturedWorld(&tex)));
+        }
     }
 
     #[test]

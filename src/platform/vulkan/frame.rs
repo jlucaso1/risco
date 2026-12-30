@@ -869,7 +869,7 @@ impl<const N: usize> Frame<N> {
         let views = [frame.color, depth];
         let fb = vk::FramebufferCreateInfo {
             render_pass: pass,
-            attachment_count: 2,
+            attachment_count: if depth.0.is_null() { 1 } else { 2 },
             p_attachments: views.as_ptr(),
             width: extent.width,
             height: extent.height,
@@ -1364,7 +1364,7 @@ impl<const N: usize> Frame<N> {
                 extent,
                 ..Default::default()
             },
-            clear_value_count: 2,
+            clear_value_count: pipes.attachments.count(),
             p_clear_values: clear.as_ptr(),
             ..Default::default()
         };

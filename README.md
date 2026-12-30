@@ -29,6 +29,12 @@ the calling convention. Use `CallingConvention::Win64` for Windows x64
 exports and `CallingConvention::C` for C ABI entry points. The host must
 provide callable pointers, including any host libc TLS adapters.
 
+Use `VulkanRenderer::open_flat` for compositions containing only empty,
+flat or textured flat layers. It omits the depth allocation and world
+pipelines, including after a resize. A world or backdrop layer returns
+`InvalidGeometry` before acquiring an image and leaves the renderer usable.
+Use `VulkanRenderer::open` when a scene can switch to depth-tested layers.
+
 Open a `VulkanRenderer` with a mutable borrow of the target. Pass the
 current drawable size and a `Composition` to each `present`. The renderer
 owns its device, swapchain and drawing resources. Drop it before the target,

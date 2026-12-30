@@ -182,8 +182,35 @@ fn attribute(
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) enum Attachments {
+    #[default]
+    ColorDepth,
+    #[cfg(feature = "vulkan-host")]
+    Color,
+}
+
+impl Attachments {
+    pub(super) fn depth(self) -> bool {
+        self == Self::ColorDepth
+    }
+
+    pub(super) fn count(self) -> u32 {
+        1 + u32::from(self.depth())
+    }
+
+    fn slot(self, plan: ClearPlan) -> PassSlot {
+        if !self.depth() && plan == ClearPlan::ColorOnly {
+            PassSlot::Main
+        } else {
+            plan.slot()
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Pipelines {
+    pub attachments: Attachments,
     device: vk::Device,
     pub format: u32,
     pub pass: vk::RenderPass,
@@ -252,17 +279,31 @@ macro_rules! ensure_pipeline {
 }
 
 impl Pipelines {
+    pub(super) fn empty(attachments: Attachments) -> Self {
+        Self {
+            attachments,
+            ..Self::default()
+        }
+    }
+
     pub fn new(
         device: vk::Device,
+        attachments: Attachments,
         format: u32,
         #[cfg(feature = "textures")] set_layout: vk::DescriptorSetLayout,
     ) -> Result<Self> {
         let mut pipelines = Self {
+            attachments,
             device,
             format,
             ..Default::default()
         };
-        pipelines.pass = render_pass(device, format, ClearPlan::ColorAndDepth)?;
+        pipelines.pass = render_pass(
+            device,
+            format,
+            attachments,
+            ClearPlan::new(true, attachments.depth()),
+        )?;
         let range = vk::PushConstantRange {
             stage_flags: vk::SHADER_STAGE_VERTEX_BIT,
             size: size_of::<Matrix>() as u32,
@@ -276,7 +317,9 @@ impl Pipelines {
         pipelines.layout =
             create(|out| unsafe { vk::create_pipeline_layout(device, &info, null(), out) })?;
         pipelines.flat = pipelines.scene_pipeline(State::Flat)?;
-        pipelines.world = pipelines.scene_pipeline(State::World)?;
+        if attachments.depth() {
+            pipelines.world = pipelines.scene_pipeline(State::World)?;
+        }
         #[cfg(feature = "textures")]
         {
             // The descriptor set layout lives in the texture store, not
@@ -325,13 +368,15 @@ impl Pipelines {
                 &binding,
                 &attributes,
             )?;
-            pipelines.tex_world = pipelines.build(
-                &stages,
-                State::World,
-                pipelines.tex_layout,
-                &binding,
-                &attributes,
-            )?;
+            if attachments.depth() {
+                pipelines.tex_world = pipelines.build(
+                    &stages,
+                    State::World,
+                    pipelines.tex_layout,
+                    &binding,
+                    &attributes,
+                )?;
+            }
         }
         Ok(pipelines)
     }
@@ -345,17 +390,18 @@ impl Pipelines {
     );
 
     pub(super) fn ensure_pass(&mut self, plan: ClearPlan) -> Result<vk::RenderPass> {
-        let PassSlot::Variant(slot) = plan.slot() else {
+        let PassSlot::Variant(slot) = self.attachments.slot(plan) else {
             return Ok(self.pass);
         };
         if self.pass_variants[slot].0.is_null() {
-            self.pass_variants[slot] = render_pass(self.device, self.format, plan)?;
+            self.pass_variants[slot] =
+                render_pass(self.device, self.format, self.attachments, plan)?;
         }
         Ok(self.pass_variants[slot])
     }
 
     pub(super) fn pass_for(&self, plan: ClearPlan) -> vk::RenderPass {
-        match plan.slot() {
+        match self.attachments.slot(plan) {
             PassSlot::Main => self.pass,
             PassSlot::Variant(slot) => self.pass_variants[slot],
         }
@@ -620,11 +666,11 @@ impl Drop for Pipelines {
         destroy_if_present(self.device, self.backdrop_opaque, vk::destroy_pipeline);
         destroy_if_present(self.device, self.flat_opaque, vk::destroy_pipeline);
         destroy_if_present(self.device, self.backdrop, vk::destroy_pipeline);
-        vk::destroy_pipeline(self.device, self.world, null());
+        destroy_if_present(self.device, self.world, vk::destroy_pipeline);
         vk::destroy_pipeline(self.device, self.flat, null());
         #[cfg(feature = "textures")]
         {
-            vk::destroy_pipeline(self.device, self.tex_world, null());
+            destroy_if_present(self.device, self.tex_world, vk::destroy_pipeline);
             vk::destroy_pipeline(self.device, self.tex_flat, null());
             vk::destroy_pipeline_layout(self.device, self.tex_layout, null());
         }
@@ -670,7 +716,12 @@ impl Drop for Shader {
     }
 }
 
-fn render_pass(device: vk::Device, format: u32, plan: ClearPlan) -> Result<vk::RenderPass> {
+fn render_pass(
+    device: vk::Device,
+    format: u32,
+    layout: Attachments,
+    plan: ClearPlan,
+) -> Result<vk::RenderPass> {
     let load_op = |clear: bool| {
         if clear {
             vk::ATTACHMENT_LOAD_OP_CLEAR
@@ -711,7 +762,7 @@ fn render_pass(device: vk::Device, format: u32, plan: ClearPlan) -> Result<vk::R
         pipeline_bind_point: vk::PIPELINE_BIND_POINT_GRAPHICS,
         color_attachment_count: 1,
         p_color_attachments: &color_ref,
-        p_depth_stencil_attachment: &depth_ref,
+        p_depth_stencil_attachment: if layout.depth() { &depth_ref } else { null() },
         ..Default::default()
     };
     // All images share one transient depth attachment on the same graphics queue.
@@ -729,11 +780,11 @@ fn render_pass(device: vk::Device, format: u32, plan: ClearPlan) -> Result<vk::R
         ..Default::default()
     };
     let info = vk::RenderPassCreateInfo {
-        attachment_count: 2,
+        attachment_count: layout.count(),
         p_attachments: attachments.as_ptr(),
         subpass_count: 1,
         p_subpasses: &subpass,
-        dependency_count: 1,
+        dependency_count: u32::from(layout.depth()),
         p_dependencies: &dependency,
         ..Default::default()
     };
