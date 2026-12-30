@@ -83,6 +83,7 @@ impl Wake {
         Ok(RedrawHandle(Arc::downgrade(shared)))
     }
 
+    #[cfg(any(test, not(target_os = "macos")))]
     pub fn signal(&self) -> Option<&Signal> {
         self.0.get().map(|s| &s.signal)
     }
@@ -103,6 +104,7 @@ impl Wake {
         shared.consume(&mut status)
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn acknowledge(&self) -> DrawResult {
         if let Some(shared) = self.0.get() {
             shared.consume(&mut shared.status.lock().unwrap())?;

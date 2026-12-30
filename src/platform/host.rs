@@ -148,6 +148,7 @@ impl<const N: usize> Drop for VulkanRenderer<'_, N> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_arch = "x86_64")]
     use super::super::vulkan::ffi;
     use super::*;
 

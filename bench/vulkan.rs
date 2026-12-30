@@ -1,19 +1,24 @@
+#[cfg(not(target_os = "macos"))]
 macro_rules! linked {
     (@fallback $call:expr) => { return $call };
     ($($tokens:tt)*) => { $($tokens)* };
 }
+#[cfg(not(target_os = "macos"))]
 use risco::Error;
+#[cfg(not(target_os = "macos"))]
 #[path = "../src/platform/vulkan/device.rs"]
 mod device;
+#[cfg(not(target_os = "macos"))]
 #[allow(dead_code)]
 #[path = "../src/platform/vulkan/ffi.rs"]
 mod ffi;
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 mod memory;
 
+#[cfg(not(target_os = "macos"))]
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn memory(tag: &str) -> Result<()> {
     let text = std::fs::read_to_string("/proc/self/smaps_rollup")?;
     let [rss, pss, uss] = memory::kib(&text)?;
@@ -60,6 +65,7 @@ fn memory(tag: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn main() -> Result<()> {
     memory("start")?;
     let mut context = device::Context::new([])?;
@@ -72,4 +78,10 @@ fn main() -> Result<()> {
     }
     eprintln!("Vulkan {:?}", context.name());
     memory("device")
+}
+
+#[cfg(target_os = "macos")]
+fn main() -> std::process::ExitCode {
+    eprintln!("The native Vulkan device probe requires Linux or Windows.");
+    std::process::ExitCode::FAILURE
 }

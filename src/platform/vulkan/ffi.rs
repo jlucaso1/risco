@@ -1566,7 +1566,7 @@ vk_fns! {
             query_pool: QueryPool,
             query: u32,
         ),
-    #[cfg(any(all(test,feature="window",not(target_os="macos")), feature = "blend-gpu"))]
+    #[cfg(all(not(target_os="macos"),any(all(test,feature="window"),feature="blend-gpu")))]
         enumerate_instance_extension_properties = "vkEnumerateInstanceExtensionProperties"(
             p_layer_name: *const c_char,
             p_property_count: *mut u32,

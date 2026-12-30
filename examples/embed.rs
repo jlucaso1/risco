@@ -8,16 +8,22 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+use risco::DrawResult;
 #[cfg(not(target_os = "macos"))]
 use risco::ExternalRenderer;
-use risco::{DrawResult, Scene};
+#[cfg(not(target_os = "macos"))]
+use risco::Scene;
 
+#[cfg(not(target_os = "macos"))]
 const CLEAR: [u8; 4] = [16, 24, 40, 255];
+#[cfg(not(target_os = "macos"))]
 const PANEL: [u8; 4] = [87, 248, 206, 255];
+#[cfg(not(target_os = "macos"))]
 const SMALLER: [i32; 2] = [320, 240];
 
 /// What the host loop did on one turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(not(target_os = "macos"), test))]
 enum Action {
     Present,
     Wait,
@@ -30,6 +36,7 @@ enum Action {
 /// a display. Idle turns never present. Three quiet turns are
 /// the host damage schedule firing, and one resize follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(not(target_os = "macos"), test))]
 enum Phase {
     First,
     Idle,
@@ -38,12 +45,14 @@ enum Phase {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(any(not(target_os = "macos"), test))]
 struct HostScript {
     phase: Phase,
     idle_turns: u32,
     presents: u32,
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 impl HostScript {
     fn new() -> Self {
         Self {
@@ -88,6 +97,7 @@ impl HostScript {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn draw(scene: &mut Scene, size: [i32; 2]) -> DrawResult {
     scene.clear = CLEAR;
     let [w, h] = size.map(|n| n.max(0) as f32);

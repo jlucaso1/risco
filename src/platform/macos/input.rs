@@ -13,6 +13,20 @@ pub(super) fn held_positions() -> impl Iterator<Item = u32> {
         .map(evdev)
 }
 
+pub(super) enum Drag {
+    Pressed(Owned),
+    Resize {
+        frame: Rect,
+        origin: Point,
+        edge: ResizeEdge,
+    },
+}
+
+fn screen_point(window: Id, event: Id) -> Point {
+    let point = send!(event,c"locationInWindow";Point);
+    send!(window,c"convertPointToScreen:",Point=>point;Point)
+}
+
 impl Connection {
     pub(super) fn track(&self) -> DrawResult {
         let tracking = Owned::new(
@@ -23,6 +37,9 @@ impl Connection {
     }
 
     pub(super) fn input(&self, event: Id, kind: usize) {
+        if matches!(kind, 6 | 7 | 27) && self.resize_motion(event) {
+            return;
+        }
         let mut input = self.state.input.borrow_mut();
         #[cfg(feature = "gestures")]
         if matches!(kind, 18 | 22 | 30 | 31) {
@@ -135,7 +152,9 @@ impl Connection {
                         }
                         let code = 0x110 + number as u32;
                         if matches!(kind, 1 | 3 | 25) {
-                            *self.drag.borrow_mut() = Owned::new(send!(event,c"retain";Id)).ok();
+                            *self.drag.borrow_mut() = Owned::new(send!(event,c"retain";Id))
+                                .ok()
+                                .map(Drag::Pressed);
                             input.press_button_event(code);
                         } else {
                             self.drag.borrow_mut().take();
@@ -192,7 +211,9 @@ impl Connection {
         send!(cursor, c"set");
     }
     pub fn start_drag(&self) -> DrawResult {
-        let event = self.drag.borrow_mut().take().ok_or(Error::InvalidWindow)?;
+        let Some(Drag::Pressed(event)) = self.drag.borrow_mut().take() else {
+            return Err(Error::InvalidWindow);
+        };
         let button = send!(event.0,c"buttonNumber";isize);
         send!(self.window.0,c"performWindowDragWithEvent:",Id=>event.0);
         self.state
@@ -201,11 +222,91 @@ impl Connection {
             .release_button(0x110 + button as u32);
         Ok(())
     }
-    pub fn start_resize(&self, _edge: ResizeEdge) -> DrawResult {
-        Err(Error::InvalidWindow)
+    pub fn start_resize(&self, edge: ResizeEdge) -> DrawResult {
+        if self.fullscreen() || send!(self.window.0,c"styleMask";usize) & 8 == 0 {
+            return Err(Error::InvalidWindow);
+        }
+        let Some(Drag::Pressed(event)) = self.drag.borrow_mut().take() else {
+            return Err(Error::InvalidWindow);
+        };
+        let frame = rect(self.window.0, c"frame");
+        let origin = screen_point(self.window.0, event.0);
+        self.drag.replace(Some(Drag::Resize {
+            frame,
+            origin,
+            edge,
+        }));
+        Ok(())
     }
-    pub fn show_window_menu(&self, _position: [f32; 2]) -> DrawResult {
-        Err(Error::InvalidWindow)
+    fn resize_motion(&self, event: Id) -> bool {
+        use ResizeEdge::*;
+        let Some(Drag::Resize {
+            mut frame,
+            origin,
+            edge,
+        }) = *self.drag.borrow()
+        else {
+            return false;
+        };
+        let current = screen_point(self.window.0, event);
+        let actual = rect(self.window.0, c"frame");
+        let content = rect(self.view.0, c"bounds").size;
+        let chrome = [
+            actual.size.width - content.width,
+            actual.size.height - content.height,
+        ];
+        let clamp = |axis: usize, value: f64| {
+            let minimum = self.state.min_size.get()[axis].max(1);
+            let maximum = self.state.max_size.get()[axis];
+            (value - chrome[axis]).clamp(
+                f64::from(minimum),
+                if maximum == 0 {
+                    f64::INFINITY
+                } else {
+                    f64::from(maximum)
+                },
+            ) + chrome[axis]
+        };
+        let dx = current.x - origin.x;
+        let dy = current.y - origin.y;
+        let left = matches!(edge, Left | TopLeft | BottomLeft);
+        if left || matches!(edge, Right | TopRight | BottomRight) {
+            let width = clamp(0, frame.size.width + if left { -dx } else { dx });
+            if left {
+                frame.origin.x += frame.size.width - width;
+            }
+            frame.size.width = width;
+        }
+        let bottom = matches!(edge, Bottom | BottomLeft | BottomRight);
+        if bottom || matches!(edge, Top | TopLeft | TopRight) {
+            let height = clamp(1, frame.size.height + if bottom { -dy } else { dy });
+            if bottom {
+                frame.origin.y += frame.size.height - height;
+            }
+            frame.size.height = height;
+        }
+        send!(self.window.0,c"setFrame:display:",Rect=>frame,i8=>1);
+        true
+    }
+    pub fn show_window_menu(&self, position: [f32; 2]) -> DrawResult {
+        if !position.iter().all(|n| n.is_finite()) {
+            return Err(Error::InvalidWindow);
+        }
+        let menu = send!(self.app,c"windowsMenu";Id);
+        if menu == NIL {
+            return Err(Error::InvalidWindow);
+        }
+        let [x, y] = position.map(|v| f64::from(v / self.buffer_scale()));
+        let point = Point {
+            x,
+            y: if yes(self.view.0, c"isFlipped") {
+                y
+            } else {
+                rect(self.view.0, c"bounds").size.height - y
+            },
+        };
+        send!(menu,c"popUpMenuPositioningItem:atLocation:inView:",Id=>NIL,Point=>point,Id=>self.view.0;i8);
+        Ok(())
     }
 }
 

@@ -75,7 +75,7 @@ pub(super) struct Connection {
     #[cfg(feature = "input")]
     hidden: Cell<bool>,
     #[cfg(feature = "input")]
-    drag: RefCell<Option<Owned>>,
+    drag: RefCell<Option<input::Drag>>,
     #[cfg(any(not(feature = "metal"), feature = "soft-present"))]
     bitmap: RefCell<Option<Bitmap>>,
 }
@@ -214,6 +214,10 @@ impl Connection {
         if yes(win, c"isZoomed") {
             state |= WindowState::MAXIMIZED;
         }
+        #[cfg(feature = "input")]
+        if matches!(*self.drag.borrow(), Some(input::Drag::Resize { .. })) {
+            state |= WindowState::RESIZING;
+        }
         if yes(self.view.0, c"inLiveResize") {
             state |= WindowState::RESIZING;
         }
@@ -338,7 +342,8 @@ impl Connection {
     }
     pub fn capabilities(&self) -> Option<WindowCapabilities> {
         Some(
-            WindowCapabilities::MAXIMIZE
+            WindowCapabilities::WINDOW_MENU
+                | WindowCapabilities::MAXIMIZE
                 | WindowCapabilities::MINIMIZE
                 | WindowCapabilities::FULLSCREEN,
         )

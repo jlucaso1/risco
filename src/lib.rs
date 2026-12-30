@@ -283,7 +283,10 @@ pub(crate) fn color01(color: Color) -> [f64; 4] {
 
 /// Every vertex alpha is 255. Interpolated fragment alpha is then
 /// exactly one, where source-over writes the source unchanged.
-#[cfg(any(feature = "vulkan-host", feature = "window"))]
+#[cfg(any(
+    feature = "vulkan-host",
+    all(feature = "window", not(target_os = "macos"))
+))]
 #[inline]
 pub(crate) fn vertices_opaque(vertices: &[Vertex]) -> bool {
     vertices.iter().all(|vertex| vertex.color[3] == 255)
@@ -494,7 +497,11 @@ pub(crate) fn checked_rgba_bytes(width: u32, height: u32) -> Option<usize> {
     feature = "textures",
     all(
         feature = "mesh3d",
-        any(feature = "vulkan-host", feature = "window", test)
+        any(
+            feature = "vulkan-host",
+            all(feature = "window", not(target_os = "macos")),
+            test
+        )
     )
 ))]
 pub(crate) fn mint_id(counter: &core::sync::atomic::AtomicU64) -> DrawResult<u64> {
