@@ -217,7 +217,10 @@ impl core::fmt::Display for Error {
             }
             #[cfg(feature = "metal-host")]
             Self::DrawableUnavailable => "no drawable available. Retry the frame",
-            Self::NoDevice => "no compatible GPU found",
+            Self::NoDevice if cfg!(any(feature = "metal", feature = "metal-host")) => {
+                "no compatible GPU found"
+            }
+            Self::NoDevice => "no Vulkan device met the requirements",
             Self::OutOfDate => {
                 "the swapchain stayed out of date. Reopen at the current window size"
             }
@@ -263,6 +266,12 @@ mod tests {
 
     #[test]
     fn key_displays_name_valid_causes() {
+        let device = Error::NoDevice.to_string();
+        if cfg!(any(feature = "metal", feature = "metal-host")) {
+            assert!(!device.contains("Vulkan"), "{device}");
+        } else {
+            assert_eq!(device, "no Vulkan device met the requirements");
+        }
         let camera = Error::InvalidCamera.to_string();
         assert!(camera.contains("camera or view"), "{camera}");
         let size = Error::InvalidSize.to_string();
