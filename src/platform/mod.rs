@@ -2596,10 +2596,12 @@ pub fn with_window_options<const N: usize, T>(
             gpu: Gpu::open(connection)?,
             failed: false,
         };
-        let result = body(&mut Window(connection), &mut renderer)?;
+        let result = body(&mut Window(connection), &mut renderer);
         #[cfg(all(target_os = "macos", feature = "metal"))]
-        renderer.gpu.finish()?;
-        Ok(result)
+        if result.is_ok() {
+            renderer.gpu.finish()?;
+        }
+        result
     })
 }
 
