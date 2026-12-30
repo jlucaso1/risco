@@ -47,6 +47,7 @@ impl std::ops::Deref for State {
     }
 }
 
+#[derive(Default)]
 struct State {
     pixels: Cell<[i32; 2]>,
     logical: Cell<[i32; 2]>,
@@ -66,6 +67,21 @@ impl State {
     escape_pressed_method!();
     #[cfg(feature = "input")]
     sync_input_dirty_method!();
+
+    fn key_down(&self, key: u16, repeat: bool) {
+        if !repeat {
+            match key {
+                53 => self.escape_pressed(),
+                49 => self.space.set(true),
+                _ => {}
+            }
+            self.dirty.set(true);
+        }
+        #[cfg(feature = "input")]
+        self.input
+            .borrow_mut()
+            .press_key_event(super::apple_keys::evdev(key));
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -188,17 +204,8 @@ impl Connection {
             state: State {
                 pixels: Cell::new(size),
                 logical: Cell::new(size),
-                min_size: Cell::default(),
-                max_size: Cell::default(),
-                close: Cell::default(),
                 dirty: Cell::new(true),
-                space: Cell::default(),
-                #[cfg(all(feature = "input", not(feature = "ime")))]
-                input: RefCell::default(),
-                #[cfg(feature = "ime")]
-                client: Default::default(),
-                #[cfg(feature = "wake")]
-                wake: super::wake::Wake::default(),
+                ..State::default()
             },
             scale: Cell::new(1.),
             driver: Cell::new(match options.pacing {
@@ -522,13 +529,9 @@ impl Connection {
     fn dispatch(&self, event: Id) {
         if send!(event,c"window";Id) == self.window.0 {
             let kind = send!(event,c"type";usize);
-            if kind == 10 && !yes(event, c"isARepeat") {
-                match send!(event,c"keyCode";u16) {
-                    53 => self.state.escape_pressed(),
-                    49 => self.state.space.set(true),
-                    _ => {}
-                }
-                self.state.dirty.set(true);
+            if kind == 10 {
+                self.state
+                    .key_down(send!(event,c"keyCode";u16), yes(event, c"isARepeat"));
             }
             #[cfg(feature = "input")]
             self.input(event, kind);
@@ -768,4 +771,38 @@ fn bitmap_rep(w: u32, h: u32, straight: bool) -> DrawResult<Owned> {
         return Err(Error::Presentation);
     }
     Ok(rep)
+}
+
+#[cfg(feature = "input")]
+#[test]
+fn key_repeats_reach_the_queue_without_repeating_window_actions() {
+    use crate::Key;
+    let state = State::default();
+    state.input.borrow_mut().set_keyboard_focused(true);
+    #[cfg(feature = "ime")]
+    {
+        state.input.borrow_mut().ime = Some([0, 0, 1, 16]);
+    }
+    state.key_down(51, false);
+    state.key_down(51, true);
+    state.input.borrow_mut().release_key(Key::BACKSPACE.0);
+    state.key_down(53, true);
+    state.key_down(49, true);
+    assert!(!state.close.get() && !state.space.get());
+    let mut events = [InputEvent::Reset; 6];
+    let n = state.input.borrow_mut().drain_into(&mut events);
+    let pressed = |key| InputEvent::Key { key, pressed: true };
+    assert_eq!(
+        events[..n],
+        [
+            pressed(Key::BACKSPACE),
+            pressed(Key::BACKSPACE),
+            InputEvent::Key {
+                key: Key::BACKSPACE,
+                pressed: false
+            },
+            pressed(Key::ESCAPE),
+            pressed(Key::SPACE),
+        ]
+    );
 }

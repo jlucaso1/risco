@@ -1197,9 +1197,9 @@ impl Window<'_> {
     /// like any other key, including `HeldKey` when Escape is
     /// already down as focus arrives, a synthesized release when
     /// focus leaves, and `Reset` under queue pressure. Repeat
-    /// delivery follows each platform's rule for every key, so
-    /// Wayland queues repeats as further presses and Windows
-    /// suppresses them.
+    /// delivery follows the platform. AppKit and Wayland queue
+    /// repeats as further presses. Windows suppresses repeated
+    /// physical key events.
     ///
     /// The policy is per window, never global, and applies to
     /// Escape presses dispatched after the call. Call it before the

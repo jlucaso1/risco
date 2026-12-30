@@ -113,25 +113,20 @@ impl Connection {
             input.queue(InputEvent::Gesture { phase, gesture });
         }
         match kind {
-            10 => {
-                if !yes(event, c"isARepeat") {
-                    input.press_key_event(apple_keys::evdev(send!(event,c"keyCode";u16)));
+            10 if send!(event,c"modifierFlags";usize) & ((1 << 20) | (1 << 18)) == 0 => {
+                #[cfg(feature = "ime")]
+                if input.ime.is_some() {
+                    return;
                 }
-                if send!(event,c"modifierFlags";usize) & ((1 << 20) | (1 << 18)) == 0 {
-                    #[cfg(feature = "ime")]
-                    if input.ime.is_some() {
-                        return;
+                let text = send!(event,c"characters";Id);
+                with_text(text, |chars| {
+                    for ch in chars
+                        .chars()
+                        .filter(|c| !('\u{f700}'..='\u{f8ff}').contains(c))
+                    {
+                        input.queue_text(ch);
                     }
-                    let text = send!(event,c"characters";Id);
-                    with_text(text, |chars| {
-                        for ch in chars
-                            .chars()
-                            .filter(|c| !('\u{f700}'..='\u{f8ff}').contains(c))
-                        {
-                            input.queue_text(ch);
-                        }
-                    });
-                }
+                });
             }
             11 => {
                 input.release_key(apple_keys::evdev(send!(event,c"keyCode";u16)));
