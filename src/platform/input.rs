@@ -13,9 +13,9 @@
 /// Fixed number of events the input queue can hold.
 pub const INPUT_QUEUE_CAPACITY: usize = 64;
 
-/// A key by its Linux evdev code from `linux/input-event-codes.h`. Both
+/// A key by its Linux evdev code from `linux/input-event-codes.h`. The
 /// platform dispatchers translate physical keys to these values, so the
-/// constants mean the same key on Linux and Windows. Codes without a
+/// constants mean the same key on Linux, Windows and macOS. Codes without a
 /// named constant stay usable as `Key(code)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Key(pub u32);
@@ -182,7 +182,7 @@ pub enum InputEvent {
         axis: PointerAxis,
         /// Scroll delta in buffer pixels, the same unit as pointer
         /// positions. Positive vertical means down and positive
-        /// horizontal means right on both platforms. Each event keeps
+        /// horizontal means right on all platforms. Each event keeps
         /// its own delta, fractional values included.
         ///
         /// On Wayland the protocol value is already in surface-local
@@ -223,8 +223,8 @@ pub enum InputEvent {
     /// input method commit is accepted for the focus, so typing
     /// works without one; a commit repeating a translated press
     /// is dropped, and without the system keymap library only
-    /// commits deliver text. Windows uses `WM_CHAR`. Composition
-    /// previews are not delivered. Control scalars other than
+    /// commits deliver text. Windows uses `WM_CHAR`. AppKit uses the active keyboard layout.
+    /// A configured IME cursor switches to composition events. Control scalars other than
     /// `'\r'`, `'\n'` and `'\t'` drop, the physical `Key` still
     /// arrives (handle one or the other, not both), and excess
     /// scalars under queue pressure drop counted, without reset.

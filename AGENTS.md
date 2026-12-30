@@ -1,12 +1,12 @@
 # Working on Risco
 
-Risco is a Linux-first Rust drawing library for games and applications. Prioritize correct pixels, low CPU and GPU cost, minimal RAM use and small release binaries. Keep the core small. Callers should pay only for the capabilities they use. Verify that claim with measurements.
+Risco is a portable Rust drawing library for games and applications. Prioritize correct pixels, low CPU and GPU cost, minimal RAM use and small release binaries. Keep the core small. Callers should pay only for the capabilities they use. Verify that claim with measurements.
 
 ## Design rules
 
 - Keep the crate free of third-party Rust dependencies. Isolate native calls in the platform backends. Keep the geometry API usable with `--no-default-features`.
 - Trace the existing call path and ownership before changing it. Start with a concrete caller. [Panel](examples/panel.rs) exercises idle drawing and [Prism](examples/prism.rs) exercises animation, retention and partial edits. Check both when changing shared code. Add a workload when neither represents the problem.
-- The only GPU backend is Vulkan, selected by the `window` feature with no separate backend choice. Keep native Win32 and Wayland window code around the direct Vulkan surfaces. Presets (`app`, `cpu`, `drawing`) are the entry points; advanced features stay opt-in and pay only when named.
+- Keep the drawing core independent of the host and renderer. Use Vulkan for Wayland and Win32 windows. On macOS, use AppKit with CPU presentation by default and opt into Metal with `metal`. Keep system APIs behind target gates and optional capabilities behind features. Test the same portable examples on each backend.
 - Prefer borrowed data, reusable storage and bounded metadata. Account for the cost of a new field across many batches and every swapchain image. Keep steady drawing allocation-free after warmup. Keep test counters and pixel readback out of shipping builds.
 - Reproduce bugs with a focused test before fixing them. Use typed errors for recoverable failures. Validate sizes before allocation and preserve the previous batch on failure. For API changes, update callers, tests and the [public guide](README.md) together.
 
@@ -32,8 +32,8 @@ cargo test --locked --release --all-targets
 cargo test --locked --release --all-targets --all-features
 ```
 
-- For rendering changes, run the [GPU checks](README.md#gpu-checks) through [tools/graphics.sh](tools/graphics.sh). Ordinary tests skip them. After changing GLSL, run [tools/shaders.sh](tools/shaders.sh) and include the matching SPIR-V.
-- For performance changes, run the [instruction and allocation checks](README.md#drawing-budgets). For rotation changes, also run the [independent LLVM comparison](README.md#compare-cpu-rotation). Report any checks you could not run and why.
+- For rendering changes, run the [GPU checks](docs/testing.md#gpu-checks) through [tools/graphics.sh](tools/graphics.sh). Ordinary tests skip them. After changing GLSL, run [tools/shaders.sh](tools/shaders.sh) and include the matching SPIR-V.
+- For performance changes, run the [instruction and allocation checks](docs/testing.md#drawing-budgets). For rotation changes, also run the [independent LLVM comparison](docs/testing.md#compare-cpu-rotation). Report any checks you could not run and why.
 - For any change that can move cost, pixels, sizes or uploads, run the deterministic [budget gate](bench/budgets.md) with `./tools/budget-check.sh --base main` on Linux. It blocks only on exact hashes, allocation counts, Callgrind instructions, binary sizes and upload bytes. Never gate on wall time, FPS or RSS. `tools/budget-check-test.sh` covers the comparison and history logic on fixtures.
 - Compare identical inputs and outputs before measuring speed. Use the same build profile, device, driver, frame count and warmup. Alternate the order of runs. Report native CPU time alongside instructions, allocation counts, memory and release bytes. Distinguish submission throughput from display FPS.
 - On Windows machines without the Vulkan loader DLL, run the CPU-safe tests and build all targets so the full Windows code still compiles and links. Do not silently drop that coverage. CI also runs the ignored Win32 window tests through [tools/windows-window-tests.sh](tools/windows-window-tests.sh), which supplies an aborting stub `vulkan-1.dll` so the test process can start; that proves the Win32 window/event code on a real window station, never Vulkan presentation. Do not describe Windows CI as GPU coverage: all-features there is compile-and-link only, and the GPU readback suite runs on Linux through `tools/graphics.sh`, outside CI.

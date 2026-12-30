@@ -5,13 +5,13 @@ edition = "2024"
 # No rust-version field. The pinned nightly in rust-toolchain.toml
 # (nightly-2026-11-13) replaces the numeric MSRV, and the README
 # Test section documents the pin.
-description = "Retained 2D and 3D drawing with native windows, Vulkan and CPU rasterization"
+description = "Portable 2D and 3D drawing with native windows, CPU, Vulkan and Metal"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/jlucaso1/risco"
-keywords = ["graphics", "wayland", "windows", "vulkan"]
+keywords = ["graphics", "graphics", "vulkan", "metal"]
 categories = ["graphics", "rendering"]
-include = ["/src/**", "/examples/**", "/bench/**", "/tools/**", "/README.md", "/LICENSE", "/rust-toolchain.toml"]
+include = ["/src/**", "/examples/**", "/bench/**", "/tools/**", "/README.md", "/docs/**", "/LICENSE", "/rust-toolchain.toml"]
 
 [features]
 # Presets: start here. `app` is a windowed game or app, `cpu` is the

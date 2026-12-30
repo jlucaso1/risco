@@ -172,7 +172,7 @@ pub(crate) use vulkan::RetainedUpload;
 #[cfg(target_os = "windows")]
 use win32::Connection;
 
-/// Title and initial size checks shared by both window backends.
+/// Title and initial size checks shared by window backends.
 /// An empty dimension, an overlong title, or a title that is not
 /// valid UTF-8 fails before any native connection is attempted.
 pub(super) fn check_window(title: &CStr, [w, h]: [u16; 2]) -> DrawResult {
@@ -346,7 +346,7 @@ impl<'a> WindowOptions<'a> {
 
 /// Effective size bounds for validated options, as signed logical
 /// dimensions. A zero dimension means unconstrained, which is how
-/// both backends store the pair. A fixed window bounds itself.
+/// the backends store the pair. A fixed window bounds itself.
 pub(super) fn options_bounds(options: &WindowOptions<'_>) -> ([i32; 2], [i32; 2]) {
     if !options.resizable {
         let size = [i32::from(options.size[0]), i32::from(options.size[1])];
@@ -760,7 +760,7 @@ pub struct Frame<'a> {
     /// fullscreen or activated. Query it to adapt drawing or to
     /// pause work the compositor suspended.
     pub window_state: WindowState,
-    /// Name of the Vulkan device presenting this frame.
+    /// Name of the active renderer or graphics device.
     pub renderer: &'a CStr,
     /// Pointer and keyboard events dispatched before this redraw, in
     /// arrival order. The slice is drained from the window queue, so each
@@ -1249,7 +1249,7 @@ impl Window<'_> {
     /// selection replaces it or the window closes, so later
     /// edits to the caller's string do not change what pastes.
     ///
-    /// Success is not the same proof on both platforms. On
+    /// Transfer completion depends on the desktop. AppKit publishes to the general pasteboard. On
     /// Windows the system takes ownership of the published
     /// block. The Wayland protocol has no acceptance reply and
     /// no event names the source a selection came from, so
@@ -1350,7 +1350,7 @@ impl Window<'_> {
     /// previous frame on screen.
     ///
     /// This is the presentation route for the `soft` CPU renderer.
-    /// It needs no Vulkan device. Get the window from
+    /// It needs no GPU device. Get the window from
     /// [`with_cpu_window`].
     ///
     /// If the window size changed since the caller rendered
@@ -1882,7 +1882,7 @@ pub(crate) fn damage_to_logical(rect: DamageRect, buffer: [u32; 2], logical: [i3
     [x, y, width, height]
 }
 
-/// GPU renderer bound to one window session. Get one from the
+/// Renderer bound to one window session. Get one from the
 /// `with_window` callback. Dropping it ends the session and releases
 /// every texture it owns.
 pub struct Renderer<'a, const N: usize = 3> {
@@ -2589,7 +2589,7 @@ pub fn with_window_options<const N: usize, T>(
 
 /// Open a window for CPU presentation with `title` and logical
 /// `size`, decorated and resizable like [`with_window`], but never
-/// create a Vulkan device. The body presents frames with
+/// create a GPU device. The body presents frames with
 /// [`Window::present_pixels`] instead of a [`Renderer`]. Input,
 /// wait and frame-request semantics match `with_window`. On
 /// Wayland a compositor without `wl_shm` fails the open with

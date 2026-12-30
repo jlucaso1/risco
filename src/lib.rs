@@ -10,7 +10,7 @@
         feature = "window"
     )),
     doc = "Retained 2D and 3D drawing batches, with optional native windows \
-           and a Vulkan renderer."
+           and CPU, Vulkan and Metal renderers."
 )]
 #![cfg_attr(all(not(feature = "std"), not(test)), no_std)]
 
@@ -1612,3 +1612,12 @@ mod tests {
         assert_eq!(ptr, scene.overlay.vertices().as_ptr());
     }
 }
+
+// Keep the guide examples under rustdoc without duplicating the full
+// reference manual on the crate landing page.
+#[cfg(doctest)]
+#[doc = include_str!("../docs/drawing.md")]
+#[doc = include_str!("../docs/windows.md")]
+#[doc = include_str!("../docs/text.md")]
+#[doc = include_str!("../docs/platforms.md")]
+mod guide_examples {}
