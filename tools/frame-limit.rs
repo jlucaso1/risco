@@ -1,7 +1,7 @@
-use risco::{Control, DrawResult, Frame, Pacing, Scene, WindowOptions};
+use crate::{Control, DrawResult, Frame, Pacing, Scene, WindowOptions};
 use std::{ffi::CStr, time::Instant};
 
-pub fn run(
+pub(super) fn run(
     title: &CStr,
     size: [u16; 2],
     mut paint: impl FnMut(Frame<'_>, &mut Scene) -> DrawResult<Control>,
@@ -11,7 +11,7 @@ pub fn run(
         .and_then(|s| s.parse::<u32>().ok())
         .filter(|n| *n > 0)
     else {
-        return risco::run(title, size, paint);
+        return super::run_with_options(WindowOptions::new(title, size), paint);
     };
     let mut options = WindowOptions::new(title, size);
     if std::env::var_os("RISCO_UNLOCKED").is_some() {
@@ -20,7 +20,7 @@ pub fn run(
     let start = Instant::now();
     let mut first = None;
     let mut presented = 0;
-    risco::run_with_options(options, |frame, scene| {
+    super::run_with_options(options, |frame, scene| {
         let first = first.get_or_insert_with(Instant::now);
         if presented == count {
             println!(
@@ -37,7 +37,7 @@ pub fn run(
         Ok(Control::Animate)
     })?;
     if presented != count {
-        return Err(risco::Error::Disconnected);
+        return Err(crate::Error::Disconnected);
     }
     Ok(())
 }

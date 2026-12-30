@@ -26,6 +26,8 @@ window = ["std"]
 metal = ["window"]
 vulkan-host = ["std"]
 input = ["window"]
+ime = ["input"]
+gestures = ["input"]
 textures = ["image"]
 image = []
 text = []
@@ -173,3 +175,6 @@ strip = true
 name = "desktop-check"
 path = "tools/desktop-check.rs"
 required-features = ["clipboard-image", "soft-present"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(risco_smoke)"] }

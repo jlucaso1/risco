@@ -4,10 +4,18 @@ mod apple_keys;
 mod checks;
 #[cfg(feature = "clipboard")]
 mod clipboard;
+#[cfg(feature = "gestures")]
+mod gestures;
 #[cfg(feature = "vulkan-host")]
 mod host;
 #[cfg(feature = "input")]
 mod input;
+#[cfg(feature = "gestures")]
+pub use gestures::{Gesture, GesturePhase};
+#[cfg(feature = "ime")]
+mod ime;
+#[cfg(feature = "ime")]
+pub use ime::TextChunk;
 #[cfg(any(not(target_os = "macos"), feature = "vulkan-host"))]
 mod vulkan;
 #[cfg(feature = "vulkan-host")]
@@ -650,7 +658,7 @@ fn remaining(deadline: Instant, now: Instant) -> Option<Duration> {
 /// backends whose timeout takes a duration. The caller recomputes
 /// the remainder after a capped wait, so the cap is invisible
 /// except as an extra wakeup every 24.8 days.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn capped_wait(left: Duration) -> Duration {
     left.min(Duration::from_millis(u64::from(MAX_WAIT_MS)))
 }
@@ -1201,6 +1209,19 @@ impl Window<'_> {
     #[cfg(feature = "input")]
     pub fn set_close_on_escape(&mut self, enabled: bool) {
         self.0.set_close_on_escape(enabled);
+    }
+
+    /// Enable composition at a caret in buffer pixels (x, y, width, height).
+    /// Pass None to restore scalar Text events. Updates then use
+    /// TextPreedit and TextCommit. Calling this with an unchanged caret is free.
+    #[cfg(feature = "ime")]
+    pub fn set_ime_cursor(&mut self, rect: Option<[i32; 4]>) -> DrawResult {
+        if let Some([x, y, w, h]) = rect
+            && (w < 0 || h < 0 || x.checked_add(w).is_none() || y.checked_add(h).is_none())
+        {
+            return Err(crate::Error::InvalidGeometry);
+        }
+        self.0.set_ime_cursor(rect)
     }
 
     /// Publish straight RGBA pixels on the system clipboard. The encoded
@@ -2632,6 +2653,9 @@ pub fn run(
     size: [u16; 2],
     paint: impl FnMut(Frame<'_>, &mut Scene) -> DrawResult<Control>,
 ) -> DrawResult {
+    #[cfg(risco_smoke)]
+    return frame_limit::run(title, size, paint);
+    #[cfg(not(risco_smoke))]
     run_with_options(WindowOptions::new(title, size), paint)
 }
 
@@ -3397,3 +3421,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(risco_smoke)]
+#[path = "../../tools/frame-limit.rs"]
+mod frame_limit;

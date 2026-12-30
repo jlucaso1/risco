@@ -665,6 +665,8 @@ impl Outputs {
 
 #[derive(Default)]
 struct State {
+    #[cfg(feature = "gestures")]
+    gestures: gestures::Devices,
     #[cfg(feature = "wake")]
     wake: super::wake::Wake,
     registry: Cell<Ptr>,
@@ -1198,9 +1200,13 @@ unsafe fn seat_capabilities(s: &State, object: Ptr, capabilities: u32) {
                         None,
                     );
                     maybe_create_cursor_device(s);
+                    #[cfg(feature = "gestures")]
+                    s.gestures.bind(s);
                 }
             } else if !s.pointer.get().is_null() {
                 s.input.borrow_mut().lose_pointer();
+                #[cfg(feature = "gestures")]
+                s.gestures.clear();
                 let device = s.cursor_device.replace(null_mut());
                 if !device.is_null() {
                     wl_proxy_destroy(device);
@@ -1932,6 +1938,10 @@ unsafe fn set_text_input_enabled(s: &State, enabled: bool) {
     // SAFETY: The caller contract covers the text input proxy.
     unsafe {
         wl_proxy_marshal_flags(text_input, if enabled { 1 } else { 2 }, null(), version, 0);
+        #[cfg(feature = "ime")]
+        if enabled && let Some(rect) = s.input.borrow().ime {
+            set_caret(s, rect);
+        }
         wl_proxy_marshal_flags(text_input, 7, null(), version, 0);
     }
 }
@@ -2247,6 +2257,8 @@ unsafe fn seat_global_removed(s: &State, name: u32) {
             return;
         }
         s.seat_name.set(0);
+        #[cfg(feature = "gestures")]
+        s.gestures.clear();
         s.input.borrow_mut().lose_pointer();
         s.input.borrow_mut().lose_keyboard();
         // The data device belongs to the seat, so it and its
@@ -2306,6 +2318,10 @@ unsafe extern "C" fn event(
 ) -> i32 {
     unsafe {
         let s = &*data.cast::<State>();
+        #[cfg(feature = "gestures")]
+        if s.gestures.dispatch(s, object, op, args) {
+            return 0;
+        }
         #[cfg(feature = "input")]
         if object == s.pointer.get() {
             pointer_event(s, op, args);
@@ -2336,6 +2352,23 @@ unsafe extern "C" fn event(
                     set_text_input_enabled(s, false);
                     reset_key_session(s);
                 }
+                #[cfg(feature = "ime")]
+                2 if s.input.borrow().keyboard_focused() && s.input.borrow().ime.is_some() => {
+                    let raw = (*args).string;
+                    let text = if raw.is_null() {
+                        ""
+                    } else {
+                        CStr::from_ptr(raw).to_str().unwrap_or_default()
+                    };
+                    let selection = match (
+                        usize::try_from((*args.add(1)).int),
+                        usize::try_from((*args.add(2)).int),
+                    ) {
+                        (Ok(a), Ok(b)) => Some([a, b]),
+                        _ => None,
+                    };
+                    s.input.borrow_mut().preedit(text, selection);
+                }
                 3 if s.input.borrow().keyboard_focused() => {
                     let text = (*args).string;
                     if !text.is_null() {
@@ -2350,6 +2383,9 @@ unsafe extern "C" fn event(
                         if duplicate {
                             return 0;
                         }
+                        #[cfg(feature = "ime")]
+                        s.input.borrow_mut().commit_text(committed);
+                        #[cfg(not(feature = "ime"))]
                         for scalar in committed.chars() {
                             s.input.borrow_mut().queue_text(scalar);
                         }
@@ -2437,6 +2473,8 @@ unsafe extern "C" fn event(
                 // keyboard focus here, before any later event can arrive.
                 #[cfg(feature = "input")]
                 seat_global_removed(s, (*args).uint);
+                #[cfg(feature = "gestures")]
+                s.gestures.remove((*args).uint);
                 // Losing the data device manager ends the
                 // clipboard with it, manager included.
                 #[cfg(feature = "clipboard")]
@@ -2510,6 +2548,8 @@ unsafe extern "C" fn event(
                     ),
                     #[cfg(feature = "input")]
                     b"wp_cursor_shape_manager_v1" => (&s.cursor_manager, &CURSOR_MANAGER, 1),
+                    #[cfg(feature = "gestures")]
+                    b"zwp_pointer_gestures_v1" => (&s.gestures.manager, &gestures::MANAGER, 1),
                     #[cfg(feature = "clipboard")]
                     b"wl_data_device_manager" => {
                         (&s.data_manager, &DATA_MANAGER, advertised.clamp(1, 3))
@@ -2561,6 +2601,11 @@ unsafe extern "C" fn event(
                         is_cursor_manager,
                         bind_version,
                     );
+                    #[cfg(feature = "gestures")]
+                    if name.to_bytes() == b"zwp_pointer_gestures_v1" {
+                        s.gestures.global.set((*args).uint);
+                        s.gestures.bind(s);
+                    }
                     // The manager and the seat can arrive in
                     // either order. Creating after each bind
                     // covers the last arrival, as above.
@@ -3129,6 +3174,30 @@ impl Connection {
             return self.state.wake.signal().map(|signal| signal.fd());
         }
         None
+    }
+
+    #[cfg(feature = "ime")]
+    pub fn set_ime_cursor(&self, rect: Option<[i32; 4]>) -> DrawResult {
+        let s = &self.state;
+        let old = s.input.borrow().ime;
+        if old == rect {
+            return Ok(());
+        }
+        if old.is_some() && rect.is_none() {
+            s.input.borrow_mut().preedit("", None);
+        }
+        s.input.borrow_mut().ime = rect;
+        let proxy = s.text_input.get();
+        if !proxy.is_null()
+            && let Some(rect) = rect
+        {
+            // SAFETY: This connection owns the live text input proxy.
+            unsafe {
+                set_caret(s, rect);
+                wl_proxy_marshal_flags(proxy, 7, null(), s.text_input_version.get().clamp(1, 2), 0);
+            }
+        }
+        Ok(())
     }
 
     connection_methods!(apply_bounds);
@@ -4600,6 +4669,12 @@ impl Drop for Connection {
                 }
             }
             for proxy in [
+                #[cfg(feature = "gestures")]
+                s.gestures.swipe.get(),
+                #[cfg(feature = "gestures")]
+                s.gestures.pinch.get(),
+                #[cfg(feature = "gestures")]
+                s.gestures.manager.get(),
                 s.callback.get(),
                 // The decoration object must die before its toplevel.
                 s.decoration.get(),
@@ -5064,6 +5139,124 @@ mod tests {
                 assert!(!s.close.get(), "enabled={enabled}");
                 assert!(queued(&s).is_empty(), "enabled={enabled}");
             }
+        }
+
+        #[cfg(feature = "gestures")]
+        #[test]
+        fn pinch_is_relative_and_scoped_to_the_surface() {
+            use crate::{Gesture, GesturePhase};
+            let s = State::default();
+            let (_, surface) = keyboard_and_surface(&s);
+            let pinch = fake(&s, 32);
+            s.gestures.pinch.set(pinch);
+            let update = [uint(3), fixed(0.), fixed(0.), fixed(1.5), fixed(90.)];
+            // SAFETY: Each argument array follows the v1 pinch descriptor.
+            unsafe {
+                send(&s, pinch, 1, &update);
+                assert!(queued(&s).is_empty());
+                send(&s, pinch, 0, &[uint(1), uint(2), object(surface), uint(2)]);
+                send(&s, pinch, 1, &update);
+                send(&s, pinch, 1, &update);
+                send(&s, pinch, 2, &[uint(4), uint(5), int(1)]);
+            }
+            let events = queued(&s);
+            assert_eq!(events.len(), 4);
+            assert!(matches!(
+                events[0],
+                InputEvent::Gesture {
+                    phase: GesturePhase::Begin,
+                    ..
+                }
+            ));
+            assert!(
+                matches!(events[1],InputEvent::Gesture{gesture:Gesture::Pinch{scale:1.5,rotation,..},..} if rotation==std::f32::consts::FRAC_PI_2)
+            );
+            assert!(matches!(
+                events[2],
+                InputEvent::Gesture {
+                    gesture: Gesture::Pinch { scale: 1., .. },
+                    ..
+                }
+            ));
+            assert!(matches!(
+                events[3],
+                InputEvent::Gesture {
+                    phase: GesturePhase::Cancel,
+                    ..
+                }
+            ));
+        }
+
+        #[cfg(feature = "ime")]
+        #[test]
+        fn portuguese_ime_commit_follows_preedit() {
+            let s = State::default();
+            focused_keyboard(&s);
+            s.input.borrow_mut().ime = Some([0, 0, 1, 20]);
+            let input = fake(&s, 24);
+            s.text_input.set(input);
+            // SAFETY: Text input v3 strings are live C strings for the dispatch.
+            unsafe {
+                send(
+                    &s,
+                    input,
+                    2,
+                    &[
+                        Argument {
+                            string: c"ã".as_ptr(),
+                        },
+                        int(0),
+                        int(2),
+                    ],
+                );
+                send(
+                    &s,
+                    input,
+                    3,
+                    &[Argument {
+                        string: c"ação".as_ptr(),
+                    }],
+                );
+            }
+            let events = queued(&s);
+            assert!(
+                matches!(events[0],InputEvent::TextPreedit{text,selection:Some([0,2])} if text.as_str()=="ã")
+            );
+            assert!(matches!(events[1],InputEvent::TextCommit{text} if text.as_str()=="ação"));
+        }
+
+        #[cfg(feature = "clipboard-image")]
+        #[test]
+        fn data_source_serves_bitmap_through_a_real_pipe() {
+            use crate::platform::clipboard::{Payload, bitmap, make_pipe};
+            use std::io::Read;
+            use std::os::fd::IntoRawFd;
+            let s = State::default();
+            let source = fake(&s, 24);
+            s.data_source.set(source);
+            let image = crate::Image::new(1, 1, &[8, 32, 115, 42]).unwrap();
+            s.clipboard_payload
+                .replace(Payload::Bitmap(bitmap::encode(&image).unwrap()));
+            let (rd, wr) = make_pipe().unwrap();
+            // SAFETY: send consumes the write descriptor just as a compositor does.
+            unsafe {
+                send(
+                    &s,
+                    source,
+                    1,
+                    &[
+                        Argument {
+                            string: c"image/bmp".as_ptr(),
+                        },
+                        Argument {
+                            fd: wr.into_raw_fd(),
+                        },
+                    ],
+                );
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::from(rd).read_to_end(&mut bytes).unwrap();
+            assert_eq!(bitmap::decode(&bytes).unwrap().pixels(), image.pixels());
         }
 
         #[test]
@@ -6454,3 +6647,30 @@ xkb_compat "complete" {
         assert_eq!(capped_bind_version(1, 9), 1);
     }
 }
+
+#[cfg(feature = "ime")]
+unsafe fn set_caret(s: &State, [x, y, w, h]: [i32; 4]) {
+    let [pw, ph] = s.pixels.get();
+    let [lw, lh] = s.logical.get();
+    let map = |v: i32, p: i32, l: i32| {
+        (i64::from(v) * i64::from(l) / i64::from(p.max(1)))
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    };
+    // SAFETY: The caller owns the proxy. The request uses surface-local units.
+    unsafe {
+        wl_proxy_marshal_flags(
+            s.text_input.get(),
+            6,
+            null(),
+            s.text_input_version.get().clamp(1, 2),
+            0,
+            map(x, pw, lw),
+            map(y, ph, lh),
+            map(w, pw, lw).max(1),
+            map(h, ph, lh).max(1),
+        );
+    }
+}
+
+#[cfg(feature = "gestures")]
+mod gestures;

@@ -12,6 +12,43 @@ impl Connection {
 
     pub(super) fn input(&self, event: Id, kind: usize) {
         let mut input = self.state.input.borrow_mut();
+        #[cfg(feature = "gestures")]
+        if matches!(kind, 18 | 22 | 30 | 31) {
+            use crate::platform::{Gesture, GesturePhase};
+            let phase = send!(event,c"phase";usize);
+            let momentum = kind == 22 && send!(event,c"momentumPhase";usize) != 0;
+            let phase = if momentum {
+                GesturePhase::Momentum
+            } else if phase & 16 != 0 {
+                GesturePhase::Cancel
+            } else if phase & 8 != 0 {
+                GesturePhase::End
+            } else if phase & 1 != 0 {
+                GesturePhase::Begin
+            } else {
+                GesturePhase::Update
+            };
+            let gesture = match kind {
+                18 => Gesture::Pinch {
+                    scale: 1.,
+                    rotation: -send!(event,c"rotation";f32).to_radians(),
+                    delta: [0.; 2],
+                },
+                30 => Gesture::Pinch {
+                    scale: 1. + send!(event,c"magnification";f64) as f32,
+                    rotation: 0.,
+                    delta: [0.; 2],
+                },
+                31 => Gesture::Swipe {
+                    delta: [
+                        send!(event,c"deltaX";f64) as f32,
+                        -send!(event,c"deltaY";f64) as f32,
+                    ],
+                },
+                _ => Gesture::Scroll,
+            };
+            input.queue(InputEvent::Gesture { phase, gesture });
+        }
         match kind {
             10..=12 => {
                 let key = send!(event,c"keyCode";u16);
@@ -31,15 +68,19 @@ impl Connection {
                         input.press_key_event(code);
                     }
                     if kind == 10 && flags & ((1 << 20) | (1 << 18)) == 0 {
+                        #[cfg(feature = "ime")]
+                        if input.ime.is_some() {
+                            return;
+                        }
                         let text = send!(event,c"characters";Id);
-                        if let Some(chars) = utf8(text) {
+                        with_text(text, |chars| {
                             for ch in chars
                                 .chars()
                                 .filter(|c| !('\u{f700}'..='\u{f8ff}').contains(c))
                             {
                                 input.queue_text(ch);
                             }
-                        }
+                        });
                     }
                 } else {
                     input.release_key(code);

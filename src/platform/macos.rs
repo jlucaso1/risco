@@ -1,5 +1,6 @@
 //! AppKit runs on the calling main thread. The application owns its
 //! process-wide event queue. A window session owns only its own objects.
+mod menu;
 mod objc;
 #[cfg(feature = "input")]
 use super::{CursorShape, InputEvent, ResizeEdge, input::InputTracker};
@@ -25,6 +26,16 @@ mod metal;
 #[cfg(feature = "metal")]
 pub(super) use metal::Gpu;
 
+#[cfg(feature = "ime")]
+mod ime;
+#[cfg(feature = "ime")]
+impl std::ops::Deref for State {
+    type Target = ime::Client;
+    fn deref(&self) -> &Self::Target {
+        &self.client
+    }
+}
+
 struct State {
     pixels: Cell<[i32; 2]>,
     logical: Cell<[i32; 2]>,
@@ -33,8 +44,10 @@ struct State {
     close: Cell<bool>,
     dirty: Cell<bool>,
     space: Cell<bool>,
-    #[cfg(feature = "input")]
+    #[cfg(all(feature = "input", not(feature = "ime")))]
     input: RefCell<InputTracker>,
+    #[cfg(feature = "ime")]
+    client: std::rc::Rc<ime::Client>,
     #[cfg(feature = "wake")]
     wake: super::wake::Wake,
 }
@@ -46,6 +59,8 @@ impl State {
 
 pub(super) struct Connection {
     app: Id,
+    mode: Owned,
+    native_timers: bool,
     window: Owned,
     view: Owned,
     state: State,
@@ -66,6 +81,8 @@ impl Drop for Connection {
         let _pool = Pool::new();
         #[cfg(feature = "input")]
         self.set_cursor(CursorShape::Default);
+        #[cfg(feature = "ime")]
+        ime::detach(self.view.0);
         send!(self.window.0,c"orderOut:",Id=>NIL);
         send!(self.window.0, c"close");
     }
@@ -104,6 +121,7 @@ impl Connection {
             send!(app,c"setActivationPolicy:",isize=>0;i8);
             send!(app, c"finishLaunching");
         }
+        menu::install(app)?;
         let size = options.size.map(i32::from);
         let bounds = Rect {
             origin: Point::default(),
@@ -114,12 +132,18 @@ impl Connection {
         )?;
         flag(window.0, c"setReleasedWhenClosed:", false);
         flag(window.0, c"setAcceptsMouseMovedEvents:", true);
-        let view = Owned::new(send!(alloc(c"NSImageView"),c"initWithFrame:",Rect=>bounds;Id))?;
+        #[cfg(feature = "ime")]
+        let allocated = send!(ime::view_class()?,c"alloc";Id);
+        #[cfg(not(feature = "ime"))]
+        let allocated = alloc(c"NSImageView");
+        let view = Owned::new(send!(allocated,c"initWithFrame:",Rect=>bounds;Id))?;
         send!(view.0,c"setImageScaling:",usize=>2);
         send!(view.0,c"setAutoresizingMask:",usize=>18);
         send!(window.0,c"setContentView:",Id=>view.0);
         let connection = Self {
             app,
+            mode: Owned::new(send!(string(c"kCFRunLoopDefaultMode"),c"retain";Id))?,
+            native_timers: responds(window.0, c"backingScaleFactor"),
             window,
             view,
             state: State {
@@ -130,8 +154,10 @@ impl Connection {
                 close: Cell::default(),
                 dirty: Cell::new(true),
                 space: Cell::default(),
-                #[cfg(feature = "input")]
+                #[cfg(all(feature = "input", not(feature = "ime")))]
                 input: RefCell::default(),
+                #[cfg(feature = "ime")]
+                client: Default::default(),
                 #[cfg(feature = "wake")]
                 wake: super::wake::Wake::default(),
             },
@@ -151,6 +177,8 @@ impl Connection {
         connection.set_title(options.title)?;
         #[cfg(feature = "input")]
         connection.track()?;
+        #[cfg(feature = "ime")]
+        ime::attach(connection.view.0, &connection.state.client);
         let win = connection.window.0;
         send!(win, c"center");
         send!(win,c"makeKeyAndOrderFront:",Id=>NIL);
@@ -204,7 +232,7 @@ impl Connection {
             }
         }
         let bounds = rect(self.view.0, c"bounds").size;
-        let scale = if responds(win, c"backingScaleFactor") {
+        let scale = if self.native_timers {
             send!(win,c"backingScaleFactor";f64)
         } else {
             1.
@@ -315,7 +343,7 @@ impl Connection {
         }
         if self.next.get().is_none() {
             let mut now = Instant::now();
-            if self.pacing == Pacing::Compositor {
+            if self.pacing == Pacing::Compositor && !cfg!(feature = "metal") {
                 let screen = send!(self.window.0,c"screen";Id);
                 let hz = if responds(screen, c"maximumFramesPerSecond") {
                     send!(screen,c"maximumFramesPerSecond";isize)
@@ -329,6 +357,7 @@ impl Connection {
         Ok(())
     }
     fn pump(&self, deadline: Option<Instant>) -> DrawResult<Event> {
+        let mut budget = 256;
         loop {
             let _pool = Pool::new();
             let s = &self.state;
@@ -353,16 +382,29 @@ impl Connection {
             } else {
                 deadline.into_iter().chain(frame).min()
             };
-            let date = match until {
-                None => send!(get(c"NSDate"),c"distantFuture";Id),
-                Some(t) => {
-                    send!(get(c"NSDate"),c"dateWithTimeIntervalSinceNow:",f64=>t.saturating_duration_since(now).as_secs_f64();Id)
+            let left = until.and_then(|at| super::remaining(at, now));
+            let date = match (until, left) {
+                (None, _) => send!(get(c"NSDate"),c"distantFuture";Id),
+                (_, Some(left)) if self.native_timers => {
+                    let seconds = super::capped_wait(left).as_secs_f64();
+                    send!(get(c"NSDate"),c"dateWithTimeIntervalSinceNow:",f64=>seconds;Id)
                 }
+                _ => NIL,
             };
-            let event = send!(self.app,c"nextEventMatchingMask:untilDate:inMode:dequeue:",usize=>usize::MAX,Id=>date,Id=>string(c"kCFRunLoopDefaultMode"),i8=>1;Id);
-            if event != NIL {
-                self.dispatch(event);
-                continue;
+            if budget > 0 {
+                let event = send!(self.app,c"nextEventMatchingMask:untilDate:inMode:dequeue:",usize=>usize::MAX,Id=>date,Id=>self.mode.0,i8=>1;Id);
+                if event != NIL {
+                    budget -= 1;
+                    self.dispatch(event);
+                    continue;
+                }
+            }
+            if !self.native_timers
+                && let Some(left) = left
+            {
+                // Cocotron may wait indefinitely for a positive NSDate.
+                // Bound a pending frame wait without polling idle windows.
+                std::thread::sleep(left.min(Duration::from_millis(16)));
             }
             if redraw {
                 s.dirty.set(false);
@@ -375,6 +417,7 @@ impl Connection {
             if deadline.is_some_and(|t| Instant::now() >= t) {
                 return Ok(Event::Idle);
             }
+            budget = 256;
         }
     }
     pub fn wait(&self) -> DrawResult<Event> {
@@ -399,6 +442,15 @@ impl Connection {
             }
             #[cfg(feature = "input")]
             self.input(event, kind);
+            #[cfg(feature = "ime")]
+            if kind == 10
+                && self.state.input.borrow().ime.is_some()
+                && send!(event,c"modifierFlags";usize) & (1 << 20) == 0
+            {
+                let events = send!(get(c"NSArray"),c"arrayWithObject:",Id=>event;Id);
+                send!(self.view.0,c"interpretKeyEvents:",Id=>events);
+                return;
+            }
         }
         send!(self.app,c"sendEvent:",Id=>event);
         send!(self.app, c"updateWindows");

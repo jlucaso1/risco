@@ -32,6 +32,11 @@ pub use platform::CpuFrame;
     feature = "wake"
 ))]
 pub use platform::RedrawHandle;
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", windows),
+    feature = "ime"
+))]
+pub use platform::TextChunk;
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "embed"))]
 pub use platform::{BorrowedVulkan, ExternalRenderer, ExternalWindow};
 #[cfg(all(
@@ -55,6 +60,11 @@ pub use platform::{
     any(feature = "soft-present", feature = "vulkan-damage")
 ))]
 pub use platform::{Damage, DamageRect};
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", windows),
+    feature = "gestures"
+))]
+pub use platform::{Gesture, GesturePhase};
 #[cfg(all(
     any(target_os = "linux", target_os = "windows", target_os = "macos"),
     feature = "window",

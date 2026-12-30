@@ -2,7 +2,7 @@
 
 use risco::{
     Color, DrawResult, Error, InputEvent, Key, Point, PointerAxis, PointerButton, Rect, RectRun,
-    Scene,
+    Scene, run,
 };
 
 const CLEAR: Color = [9, 16, 33, 255];
@@ -674,11 +674,3 @@ mod tests {
         assert!(!editor.shift_held());
     }
 }
-
-#[cfg(target_os = "macos")]
-#[path = "support/apple.rs"]
-mod apple;
-#[cfg(target_os = "macos")]
-use apple::run;
-#[cfg(not(target_os = "macos"))]
-use risco::run;

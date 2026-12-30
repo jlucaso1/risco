@@ -229,6 +229,28 @@ pub enum InputEvent {
     /// arrives (handle one or the other, not both), and excess
     /// scalars under queue pressure drop counted, without reset.
     Text(char),
+    /// Trackpad or touch input from the native gesture recognizer.
+    #[cfg(feature = "gestures")]
+    Gesture {
+        /// Movement or transform.
+        gesture: super::Gesture,
+        /// Boundary, update or inertial motion.
+        phase: super::GesturePhase,
+    },
+    /// Confirmed text for a window with an active IME cursor.
+    #[cfg(feature = "ime")]
+    TextCommit {
+        /// One part of the committed string.
+        text: super::TextChunk,
+    },
+    /// Replace composition text. An empty string removes the preview.
+    #[cfg(feature = "ime")]
+    TextPreedit {
+        /// One part of the preview.
+        text: super::TextChunk,
+        /// Anchor and cursor in UTF-8 bytes of the whole preview.
+        selection: Option<[u32; 2]>,
+    },
     /// Input state became unknowable, through queue overflow or a held set
     /// overflow. Clear drags, held keys and pressed buttons on receipt.
     Reset,
@@ -240,6 +262,16 @@ impl InputEvent {
     }
 
     fn is_expendable(self) -> bool {
+        #[cfg(feature = "gestures")]
+        if matches!(
+            self,
+            Self::Gesture {
+                phase: super::GesturePhase::Update | super::GesturePhase::Momentum,
+                ..
+            }
+        ) {
+            return true;
+        }
         matches!(self, Self::PointerMotion { .. } | Self::PointerAxis { .. })
     }
 }
@@ -460,6 +492,8 @@ pub(crate) struct InputTracker {
     pointer_focused: bool,
     keyboard_focused: bool,
     dirty: bool,
+    #[cfg(feature = "ime")]
+    pub(super) ime: Option<[i32; 4]>,
     escape_policy: EscapePolicy,
 }
 
@@ -579,6 +613,11 @@ impl InputTracker {
     pub(crate) fn queue_text(&mut self, text: char) -> bool {
         if text.is_control() && !matches!(text, '\r' | '\n' | '\t') {
             return false;
+        }
+        #[cfg(feature = "ime")]
+        if self.ime.is_some() {
+            self.commit_text(text.encode_utf8(&mut [0; 4]));
+            return true;
         }
         self.queue(InputEvent::Text(text))
     }

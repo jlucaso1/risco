@@ -730,6 +730,8 @@ enum FramePhase {
 
 #[derive(Default)]
 struct State {
+    #[cfg(feature = "gestures")]
+    gestures: gestures::Tracker,
     #[cfg(feature = "wake")]
     wake: super::wake::Wake,
     logical: Cell<[i32; 2]>,
@@ -1102,6 +1104,8 @@ impl Connection {
         // These are plain visibility calls on our own live window.
         // SAFETY: The window exists and its proc read the same pointer.
         unsafe {
+            #[cfg(feature = "gestures")]
+            gestures::enable(hwnd);
             this.state.dpi.set(GetDpiForWindow(hwnd).max(1));
             this.fit_client([i32::from(w), i32::from(h)]);
             if options.fullscreen {
@@ -2418,6 +2422,8 @@ unsafe extern "system" fn window_proc(
         }
         let state: &State = &*(raw as *const State);
         match msg {
+            #[cfg(feature = "gestures")]
+            0x0119 if gestures::dispatch(state, l_param) => 0,
             WM_GETMINMAXINFO => {
                 let result = DefWindowProcW(hwnd, msg, w_param, l_param);
                 let info = &mut *(l_param as *mut MinMaxInfo);
@@ -2544,6 +2550,19 @@ unsafe extern "system" fn window_proc(
                 } else {
                     DefWindowProcW(hwnd, msg, w_param, l_param)
                 }
+            }
+            #[cfg(feature = "ime")]
+            0x010d..=0x010f if state.input.borrow().ime.is_some() => {
+                if msg == 0x010d {
+                    let rect = state.input.borrow().ime;
+                    ime::apply(hwnd, rect);
+                } else if msg == 0x010e {
+                    state.input.borrow_mut().preedit("", None);
+                } else if l_param & (8 | 0x80) != 0 {
+                    ime::composition(hwnd, state);
+                }
+                // DefWindowProc delivers committed text through WM_CHAR.
+                DefWindowProcW(hwnd, msg, w_param, l_param)
             }
             #[cfg(feature = "input")]
             WM_CHAR => {
@@ -2825,6 +2844,25 @@ mod tests {
     }
 
     #[cfg(feature = "input")]
+    #[cfg(feature = "ime")]
+    #[test]
+    fn portuguese_wm_char_commits_in_ime_mode() {
+        let s = focused_state();
+        s.input.borrow_mut().ime = Some([1, 2, 1, 16]);
+        for unit in "ação".encode_utf16() {
+            s.queue_wm_char(unit);
+        }
+        let mut out = [InputEvent::Reset; 8];
+        let n = s.input.borrow_mut().drain_into(&mut out);
+        let mut result = String::new();
+        for event in &out[..n] {
+            if let InputEvent::TextCommit { text } = event {
+                result.push_str(text.as_str());
+            }
+        }
+        assert_eq!(result, "ação");
+    }
+
     #[test]
     fn wm_char_combines_surrogates_and_drops_lone_units() {
         let state = focused_state();
@@ -3616,3 +3654,9 @@ mod tests {
         assert_eq!(point_from_lparam(packed), [-5., 300.]);
     }
 }
+
+#[cfg(feature = "ime")]
+mod ime;
+
+#[cfg(feature = "gestures")]
+mod gestures;

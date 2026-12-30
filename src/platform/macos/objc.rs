@@ -42,8 +42,11 @@ unsafe extern "C" {
     fn objc_msgSend_stret();
     fn objc_autoreleasePoolPush() -> *mut c_void;
     fn objc_autoreleasePoolPop(pool: *mut c_void);
+    #[cfg(feature = "ime")]
     pub(super) fn objc_allocateClassPair(base: Class, name: *const c_char, extra: usize) -> Class;
+    #[cfg(feature = "ime")]
     pub(super) fn objc_registerClassPair(class: Class);
+    #[cfg(feature = "ime")]
     pub(super) fn class_addMethod(
         class: Class,
         sel: Sel,
@@ -140,7 +143,7 @@ pub(super) fn flag(id: Id, name: &CStr, value: bool) {
 }
 
 #[cfg(any(feature = "input", feature = "metal"))]
-pub(super) fn utf8(value: Id) -> Option<String> {
+pub(super) fn with_text<T>(value: Id, visit: impl FnOnce(&str) -> T) -> Option<T> {
     if value == NIL {
         return None;
     }
@@ -153,9 +156,29 @@ pub(super) fn utf8(value: Id) -> Option<String> {
     // the exact byte count so a zero scalar cannot hide a suffix.
     std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len) })
         .ok()
-        .map(str::to_owned)
+        .map(visit)
 }
 
 pub(super) fn responds(id: Id, name: &CStr) -> bool {
     send!(id,c"respondsToSelector:",Sel=>sel(name);i8) != 0
+}
+
+#[cfg(feature = "ime")]
+pub(super) fn screen_rect(window: Id, bounds: Rect) -> Rect {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: convertRectToScreen: returns a CGRect indirectly on Intel.
+        let call: extern "C" fn(Id, Sel, Rect) -> Rect =
+            unsafe { std::mem::transmute(objc_msgSend_stret as *const ()) };
+        call(window, sel(c"convertRectToScreen:"), bounds)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        send!(window,c"convertRectToScreen:",Rect=>bounds;Rect)
+    }
+}
+
+#[cfg(any(feature = "metal", feature = "clipboard"))]
+pub(super) fn utf8(value: Id) -> Option<String> {
+    with_text(value, str::to_owned)
 }

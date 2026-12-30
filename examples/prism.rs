@@ -1,6 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use risco::{Batch, Color, Control, DrawResult, Mark, Rect, RectId, RotationY, Scene, Vertex};
+use risco::{Batch, Color, Control, DrawResult, Mark, Rect, RectId, RotationY, Scene, Vertex, run};
 use std::{f32::consts::TAU, time::Instant};
 
 const MINT: Color = [87, 248, 206, 255];
@@ -19,7 +19,7 @@ fn main() -> risco::DrawResult {
                 angle = (angle + now.duration_since(previous).as_secs_f32() * 0.7) % TAU;
             }
         } else {
-            eprintln!("Vulkan {:?}", frame.renderer);
+            eprintln!("Device {:?}", frame.renderer);
         }
         paused ^= frame.space_pressed;
         draw(scene, frame.size, angle, paused, &mut dial)?;
@@ -292,11 +292,3 @@ mod tests {
 #[cfg(test)]
 #[path = "../bench/budgets.rs"]
 mod budgets;
-
-#[cfg(target_os = "macos")]
-#[path = "support/apple.rs"]
-mod apple;
-#[cfg(target_os = "macos")]
-use apple::run;
-#[cfg(not(target_os = "macos"))]
-use risco::run;

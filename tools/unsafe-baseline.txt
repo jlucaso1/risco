@@ -7,9 +7,10 @@ src/platform/checks.rs 1 0
 src/platform/clipboard.rs 12 0
 src/platform/host.rs 1 1
 src/platform/macos.rs 1 0
+src/platform/macos/ime.rs 2 0
 src/platform/macos/input.rs 1 0
 src/platform/macos/metal.rs 2 0
-src/platform/macos/objc.rs 7 0
+src/platform/macos/objc.rs 8 0
 src/platform/mod.rs 3 3
 src/platform/vulkan/device.rs 19 2
 src/platform/vulkan/evidence.rs 4 0
@@ -21,9 +22,12 @@ src/platform/vulkan/mod.rs 10 0
 src/platform/vulkan/pipeline.rs 6 0
 src/platform/vulkan/readback.rs 2 1
 src/platform/vulkan/texture.rs 12 0
-src/platform/wayland.rs 123 28
+src/platform/wayland.rs 128 29
+src/platform/wayland/gestures.rs 5 1
 src/platform/wayland/wake.rs 3 0
 src/platform/win32.rs 63 4
+src/platform/win32/gestures.rs 2 0
+src/platform/win32/ime.rs 2 0
 src/soft/kernel.rs 29 4
 src/soft/pool.rs 4 2
 src/soft/target.rs 41 3

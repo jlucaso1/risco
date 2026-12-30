@@ -17,6 +17,7 @@ PY
 for mode in soft metal; do
     cargo build --locked --release --features "$mode,input" --example panel --example prism --example editor
     wc -c "$target"/release/examples/{panel,prism,editor}
+    RUSTFLAGS="${RUSTFLAGS:-} --cfg risco_smoke" cargo build --locked --release --features "$mode,input" --example panel --example prism --example editor
     if [[ $mode == metal ]]; then
         status=0
         swift -e 'import Metal; import Darwin; exit(MTLCreateSystemDefaultDevice() == nil ? 2 : 0)' || status=$?
