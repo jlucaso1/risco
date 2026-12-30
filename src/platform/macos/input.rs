@@ -55,11 +55,7 @@ impl Connection {
                 let code = evdev(key);
                 let flags = send!(event,c"modifierFlags";usize);
                 let pressed = match kind {
-                    12 => match key {
-                        57 => flags & (1 << 16) != 0,
-                        63 => flags & (1 << 23) != 0,
-                        _ => !input.key_down(code),
-                    },
+                    12 => crate::platform::apple_keys::modifier(key, flags, input.key_down(code)),
                     10 => true,
                     _ => false,
                 };

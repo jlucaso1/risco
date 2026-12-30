@@ -19,6 +19,21 @@ enum Source {
     #[cfg(feature = "external-image")]
     External,
 }
+impl Source {
+    fn unchanged(self, old: u64, new: u64) -> bool {
+        match self {
+            Self::Image(_) => old == new,
+            #[cfg(feature = "vector-font")]
+            Self::Dynamic(_) => old == new,
+            #[cfg(feature = "vector-font")]
+            Self::Font => false,
+            #[cfg(feature = "font-atlas")]
+            Self::Atlas => false,
+            #[cfg(feature = "external-image")]
+            Self::External => false,
+        }
+    }
+}
 struct Pixels<'a> {
     source: Source,
     revision: u64,
@@ -196,7 +211,7 @@ impl<const N: usize> Gpu<'_, N> {
                 _ => Error::InvalidImage,
             });
         }
-        if matches!(slot.source, Source::Image(_)) && pixels.revision == slot.revision {
+        if slot.source.unchanged(slot.revision, pixels.revision) {
             return Ok(());
         }
         *slot = pixels.upload(self.device.0)?;
@@ -265,4 +280,13 @@ impl<const N: usize> Gpu<'_, N> {
     ) -> DrawResult {
         self.replace(t, Pixels::atlas(atlas)?)
     }
+}
+
+#[cfg(all(test, feature = "vector-font"))]
+#[test]
+fn cached_font_revision_needs_no_texture_upload() {
+    assert!(Source::Dynamic(7).unchanged(12, 12));
+    assert!(!Source::Dynamic(7).unchanged(12, 13));
+    #[cfg(feature = "external-image")]
+    assert!(!Source::External.unchanged(0, 0));
 }

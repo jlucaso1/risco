@@ -1,14 +1,24 @@
 //! A bounded cross-platform smoke test. Run only on an isolated desktop.
 //! The clipboard check replaces that desktop's current selection.
-use risco::{DrawResult, Image, with_cpu_window};
+use risco::{Decorations, DrawResult, Image, WindowOptions, with_cpu_window_options};
 
 fn main() -> DrawResult {
     if std::env::var_os("RISCO_ISOLATED_DESKTOP").is_none() {
         eprintln!("Set RISCO_ISOLATED_DESKTOP on a disposable desktop.");
         std::process::exit(2);
     }
-    with_cpu_window(c"Desktop integration", [320, 200], |window| {
+    let mut options = WindowOptions::new(c"Desktop integration", [320, 200]);
+    options.decorations = Decorations::ClientSide;
+    options.resizable = false;
+    with_cpu_window_options(options, |window| {
         window.poll()?;
+        window.present_pixels(&[0; 4], 1, 1)?;
+        let [width, height] = window.size().map(|v| v as u32);
+        window.present_pixels(
+            &vec![255; width as usize * height as usize * 4],
+            width,
+            height,
+        )?;
         let text = "Ação, pão e coração 🦀";
         window.set_clipboard_text(text)?;
         let mut copy = String::new();

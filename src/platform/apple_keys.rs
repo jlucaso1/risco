@@ -15,9 +15,59 @@ pub(super) fn evdev(key: u16) -> u32 {
     }
 }
 
+// IOLLEvent.h defines separate device bits for left and right modifiers.
+// Some event sources expose only the device-independent aggregate.
+const MODIFIERS: [(u16, usize, usize, usize); 10] = [
+    (56, 1 << 17, 2, 4),
+    (60, 1 << 17, 4, 2),
+    (59, 1 << 18, 1, 0x2000),
+    (62, 1 << 18, 0x2000, 1),
+    (58, 1 << 19, 32, 64),
+    (61, 1 << 19, 64, 32),
+    (55, 1 << 20, 8, 16),
+    (54, 1 << 20, 16, 8),
+    (57, 1 << 16, 0, 0),
+    (63, 1 << 23, 0, 0),
+];
+
+pub(super) fn modifier(key: u16, flags: usize, held: bool) -> bool {
+    let Some(&(_, aggregate, side, other)) = MODIFIERS.iter().find(|&&(code, ..)| code == key)
+    else {
+        return false;
+    };
+    if flags & aggregate == 0 {
+        return false;
+    }
+    if side == 0 {
+        return true;
+    }
+    if flags & (side | other) != 0 {
+        return flags & side != 0;
+    }
+    !held
+}
+
+pub(super) fn held_modifiers(flags: usize) -> impl Iterator<Item = u32> {
+    MODIFIERS
+        .into_iter()
+        .filter(move |&(_, aggregate, side, _)| {
+            flags & aggregate != 0 && (side == 0 || flags & side != 0)
+        })
+        .map(|(key, ..)| evdev(key))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn releasing_a_modifier_held_before_focus_does_not_press_it() {
+        let shift = 1 << 17;
+        assert_eq!(held_modifiers(shift | 2).collect::<Vec<_>>(), [42]);
+        assert!(!modifier(56, 0, false));
+        assert!(!modifier(56, shift | 4, true));
+        assert!(modifier(60, shift | 4, false));
+        assert_eq!(held_modifiers((1 << 18) | 0x2000).collect::<Vec<_>>(), [97]);
+    }
     #[test]
     fn positions_do_not_alias_modifiers_or_keypad() {
         assert_eq!(

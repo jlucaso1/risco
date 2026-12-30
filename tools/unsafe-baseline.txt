@@ -10,7 +10,7 @@ src/platform/macos.rs 1 0
 src/platform/macos/ime.rs 2 0
 src/platform/macos/input.rs 1 0
 src/platform/macos/metal.rs 2 0
-src/platform/macos/objc.rs 8 0
+src/platform/macos/objc.rs 9 0
 src/platform/mod.rs 3 3
 src/platform/vulkan/device.rs 19 2
 src/platform/vulkan/evidence.rs 4 0

@@ -128,7 +128,7 @@ impl Connection {
             size: dimensions(size),
         };
         let window = Owned::new(
-            send!(alloc(c"NSWindow"),c"initWithContentRect:styleMask:backing:defer:",Rect=>bounds,usize=>style(options.decorations,options.resizable),usize=>2,i8=>0;Id),
+            send!(send!(window_class()?,c"alloc";Id),c"initWithContentRect:styleMask:backing:defer:",Rect=>bounds,usize=>style(options.decorations,options.resizable),usize=>2,i8=>0;Id),
         )?;
         flag(window.0, c"setReleasedWhenClosed:", false);
         flag(window.0, c"setAcceptsMouseMovedEvents:", true);
@@ -137,7 +137,8 @@ impl Connection {
         #[cfg(not(feature = "ime"))]
         let allocated = alloc(c"NSImageView");
         let view = Owned::new(send!(allocated,c"initWithFrame:",Rect=>bounds;Id))?;
-        send!(view.0,c"setImageScaling:",usize=>2);
+        // NSImageScaleAxesIndependently fits backing pixels to the logical view.
+        send!(view.0,c"setImageScaling:",usize=>1);
         send!(view.0,c"setAutoresizingMask:",usize=>18);
         send!(window.0,c"setContentView:",Id=>view.0);
         let connection = Self {
@@ -223,7 +224,8 @@ impl Connection {
             let mut input = self.state.input.borrow_mut();
             if state.is_activated() != input.keyboard_focused() {
                 if state.is_activated() {
-                    input.seed_keyboard([]);
+                    let flags = send!(get(c"NSEvent"),c"modifierFlags";usize);
+                    input.seed_keyboard(super::apple_keys::held_modifiers(flags));
                 } else {
                     input.lose_keyboard();
                     input.lose_pointer();
@@ -528,6 +530,9 @@ impl Connection {
         format: crate::PixelFormat,
         damage: D,
     ) -> DrawResult {
+        if self.size().map(|n| n as u32) != [width, height] {
+            return Ok(());
+        }
         let _ = damage.rects();
         self.paint([width, height], |dst| {
             super::copy_present_pixels(dst, pixels, format, false);

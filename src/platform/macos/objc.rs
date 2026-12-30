@@ -32,7 +32,10 @@ pub(super) struct Rect {
 }
 
 #[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {}
+#[cfg(feature = "metal")]
 #[link(name = "QuartzCore", kind = "framework")]
+unsafe extern "C" {}
 #[link(name = "objc")]
 unsafe extern "C" {
     fn objc_getClass(name: *const c_char) -> Class;
@@ -42,11 +45,8 @@ unsafe extern "C" {
     fn objc_msgSend_stret();
     fn objc_autoreleasePoolPush() -> *mut c_void;
     fn objc_autoreleasePoolPop(pool: *mut c_void);
-    #[cfg(feature = "ime")]
     pub(super) fn objc_allocateClassPair(base: Class, name: *const c_char, extra: usize) -> Class;
-    #[cfg(feature = "ime")]
     pub(super) fn objc_registerClassPair(class: Class);
-    #[cfg(feature = "ime")]
     pub(super) fn class_addMethod(
         class: Class,
         sel: Sel,
@@ -181,4 +181,44 @@ pub(super) fn screen_rect(window: Id, bounds: Rect) -> Rect {
 #[cfg(any(feature = "metal", feature = "clipboard"))]
 pub(super) fn utf8(value: Id) -> Option<String> {
     with_text(value, str::to_owned)
+}
+
+pub(super) fn window_class() -> DrawResult<Id> {
+    extern "C" fn allow(_: Id, _: Sel) -> i8 {
+        1
+    }
+    let name = c"RiscoApplicationWindow";
+    let known = get(name);
+    if known != NIL {
+        return Ok(known);
+    }
+    // SAFETY: Registration is serialized on the AppKit thread. Both BOOL
+    // methods take only self and _cmd. Borderless windows otherwise refuse focus.
+    unsafe {
+        let cls = objc_allocateClassPair(class(c"NSWindow"), name.as_ptr(), 0);
+        if cls.0.is_null() {
+            return Err(Error::InvalidWindow);
+        }
+        for method in [c"canBecomeKeyWindow", c"canBecomeMainWindow"] {
+            if class_addMethod(
+                cls,
+                sel(method),
+                (allow as *const ()).cast(),
+                bool_signature(),
+            ) == 0
+            {
+                return Err(Error::InvalidWindow);
+            }
+        }
+        objc_registerClassPair(cls);
+        Ok(Id(cls.0))
+    }
+}
+
+pub(super) fn bool_signature() -> *const c_char {
+    if cfg!(target_arch = "aarch64") {
+        c"B@:".as_ptr()
+    } else {
+        c"c@:".as_ptr()
+    }
 }

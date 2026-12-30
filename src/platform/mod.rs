@@ -1,4 +1,4 @@
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(all(target_os = "macos", feature = "input"), test))]
 mod apple_keys;
 #[cfg(all(test, not(target_os = "macos")))]
 mod checks;
