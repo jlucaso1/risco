@@ -1123,6 +1123,17 @@ pub struct Composition<'a, const N: usize> {
     pub layers: [Layer<'a>; N],
 }
 
+impl<'a> Composition<'a, 1> {
+    /// Borrow one batch as a single pixel-space layer over a clear color.
+    pub fn flat(batch: &'a Batch, clear: Color) -> Self {
+        Self {
+            clear,
+            camera: Camera::default(),
+            layers: [Layer::Flat(batch)],
+        }
+    }
+}
+
 #[derive(Default)]
 /// Reusable batches presented as a flat, world and flat layer stack.
 pub struct Scene {
@@ -1172,6 +1183,15 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flat_composition_borrows_the_batch_and_keeps_the_clear_color() {
+        let batch = Batch::default();
+        let clear = [9, 37, 60, 190];
+        let frame = Composition::flat(&batch, clear);
+        assert_eq!(frame.clear, clear);
+        assert!(matches!(frame.layers, [Layer::Flat(b)] if core::ptr::eq(b, &batch)));
+    }
 
     #[test]
     fn quarter_turn_preserves_height_and_color() {

@@ -36,7 +36,9 @@ pipelines, including after a resize. A world or backdrop layer returns
 Use `VulkanRenderer::open` when a scene can switch to depth-tested layers.
 
 Open a `VulkanRenderer` with a mutable borrow of the target. Pass the
-current drawable size and a `Composition` to each `present`. The renderer
+current drawable size and a `Composition` to each `present`. For a single
+pixel-space batch, use `Composition::flat(&batch, clear)`. It borrows the
+batch without copying its vertices. The renderer
 owns its device, swapchain and drawing resources. Drop it before the target,
 then destroy the surface and instance. The host handles input, resize
 events and pacing. This route supports batches and optional texture uploads with the same
