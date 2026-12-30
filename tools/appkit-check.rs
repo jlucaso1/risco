@@ -46,7 +46,7 @@ pub fn verify() -> DrawResult {
             }
             check_scaling(window)?;
             if decorations == Decorations::ServerSide {
-                check_nested_close(window)?;
+                check_nested_window(window)?;
                 window.set_decorations(Decorations::ClientSide)?;
             }
             invoke(window.app, key);
@@ -64,15 +64,20 @@ fn wait_for_focus(window: &Connection) -> DrawResult {
     })
 }
 
-fn check_nested_close(outer: &Connection) -> DrawResult {
+fn check_nested_window(outer: &Connection) -> DrawResult {
     let options = WindowOptions::new(c"Nested window", [160, 100]);
-    Connection::with_window_options(&options, |inner| {
+    let closed = Connection::with_window_options(&options, |inner| {
         wait_for_focus(inner)?;
+        assert!(outer.route(inner.window.0, |owner| std::ptr::eq(owner, inner)));
+        assert!(inner.route(outer.window.0, |owner| std::ptr::eq(owner, outer)));
+        assert!(!outer.route(NIL, |_| panic!("windowless event reached a session")));
         invoke(inner.app, "w");
         assert!(!matches!(outer.poll()?, Event::Close));
         assert!(matches!(inner.poll()?, Event::Close));
-        Ok(())
-    })
+        Ok(inner.window.0)
+    })?;
+    assert!(!outer.route(closed, |_| panic!("closed session retained")));
+    Ok(())
 }
 
 fn check_restore(window: &Connection) -> DrawResult {

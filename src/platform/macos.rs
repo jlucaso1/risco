@@ -21,6 +21,7 @@ use std::{
     cell::{Cell, RefCell},
     ffi::CStr,
     marker::PhantomData,
+    rc::{Rc, Weak},
     time::{Duration, Instant},
 };
 
@@ -92,11 +93,17 @@ enum FrameDriver {
     Unlocked,
 }
 
+// AppKit has one event queue. Nested window callbacks unwind in reverse
+// order, so a weak chain can find the owner without retaining any session.
+thread_local! {
+    static CURRENT: RefCell<Weak<Connection>> = const { RefCell::new(Weak::new()) };
+}
+
 pub(super) struct Connection {
+    parent: Weak<Connection>,
     app: Id,
     mode: Owned,
     native_timers: bool,
-    menu: menu::Window,
     window: Owned,
     view: Owned,
     state: State,
@@ -116,6 +123,7 @@ pub(super) struct Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        CURRENT.replace(std::mem::take(&mut self.parent));
         let _pool = Pool::new();
         let center = send!(get(c"NSNotificationCenter"),c"defaultCenter";Id);
         for (name, source) in self.restore_notifications() {
@@ -194,11 +202,11 @@ impl Connection {
         send!(view.0,c"setImageScaling:",usize=>1);
         send!(view.0,c"setAutoresizingMask:",usize=>18);
         send!(window.0,c"setContentView:",Id=>view.0);
-        let connection = Self {
+        let connection = Rc::new(Self {
+            parent: CURRENT.with_borrow(Weak::clone),
             app,
             mode: Owned::new(send!(string(c"kCFRunLoopDefaultMode"),c"retain";Id))?,
             native_timers: responds(window.0, c"backingScaleFactor"),
-            menu: menu::Window::attach(window.0)?,
             window,
             view,
             state: State {
@@ -222,7 +230,8 @@ impl Connection {
             bitmap: RefCell::default(),
             #[cfg(feature = "soft-present")]
             back: RefCell::default(),
-        };
+        });
+        CURRENT.replace(Rc::downgrade(&connection));
         let center = send!(get(c"NSNotificationCenter"),c"defaultCenter";Id);
         let restored = sel(RESTORED);
         for (name, source) in connection.restore_notifications() {
@@ -263,8 +272,7 @@ impl Connection {
     }
 
     fn refresh(&self) -> DrawResult {
-        if self.menu.take_close() {
-            self.state.close.set(true);
+        if self.state.close.get() {
             return Ok(());
         }
         let win = self.window.0;
@@ -297,23 +305,7 @@ impl Connection {
             self.state.dirty.set(true);
         }
         #[cfg(feature = "input")]
-        {
-            let mut input = self.state.input.borrow_mut();
-            if state.is_activated() != input.keyboard_focused() {
-                if state.is_activated() {
-                    let flags = send!(get(c"NSEvent"),c"modifierFlags";usize);
-                    input.seed_keyboard(super::apple_keys::held_positions(
-                        flags,
-                        input::session_key,
-                    ));
-                } else {
-                    self.drag.borrow_mut().take();
-                    input.lose_keyboard();
-                    input.lose_pointer();
-                    input.queue_reset();
-                }
-            }
-        }
+        self.sync_focus(state.is_activated());
         let bounds = rect(self.view.0, c"bounds").size;
         let scale = if self.native_timers {
             send!(win,c"backingScaleFactor";f64)
@@ -526,27 +518,71 @@ impl Connection {
     pub fn poll(&self) -> DrawResult<Event> {
         self.pump(Some(Instant::now()))
     }
-    fn dispatch(&self, event: Id) {
-        if send!(event,c"window";Id) == self.window.0 {
-            let kind = send!(event,c"type";usize);
-            if kind == 10 {
-                self.state
-                    .key_down(send!(event,c"keyCode";u16), yes(event, c"isARepeat"));
+    #[cfg(feature = "input")]
+    fn sync_focus(&self, active: bool) {
+        let mut input = self.state.input.borrow_mut();
+        if active != input.keyboard_focused() {
+            if active {
+                let flags = send!(get(c"NSEvent"),c"modifierFlags";usize);
+                input.seed_keyboard(super::apple_keys::held_positions(flags, input::session_key));
+            } else {
+                self.drag.borrow_mut().take();
+                input.lose_keyboard();
+                input.lose_pointer();
+                input.queue_reset();
             }
+        }
+    }
+
+    fn owner(window: Id) -> Option<Rc<Self>> {
+        let mut owner = CURRENT.with_borrow(Weak::upgrade)?;
+        while window != NIL && owner.window.0 != window {
+            owner = owner.parent.upgrade()?;
+        }
+        Some(owner)
+    }
+
+    fn route(&self, window: Id, deliver: impl FnOnce(&Self) -> bool) -> bool {
+        if window == self.window.0 {
+            return deliver(self);
+        }
+        if window == NIL {
+            return false;
+        }
+        Self::owner(window).is_some_and(|owner| {
             #[cfg(feature = "input")]
-            self.input(event, kind);
-            #[cfg(feature = "ime")]
-            if kind == 10
-                && self.state.input.borrow().ime.is_some()
-                && send!(event,c"modifierFlags";usize) & (1 << 20) == 0
-            {
-                let events = send!(get(c"NSArray"),c"arrayWithObject:",Id=>event;Id);
-                send!(self.view.0,c"interpretKeyEvents:",Id=>events);
-                return;
-            }
+            owner.sync_focus(yes(window, c"isKeyWindow"));
+            deliver(&owner)
+        })
+    }
+
+    fn dispatch(&self, event: Id) {
+        let window = send!(event,c"window";Id);
+        if self.route(window, |owner| owner.handle_event(event)) {
+            return;
         }
         send!(self.app,c"sendEvent:",Id=>event);
         send!(self.app, c"updateWindows");
+    }
+
+    fn handle_event(&self, event: Id) -> bool {
+        let kind = send!(event,c"type";usize);
+        if kind == 10 {
+            self.state
+                .key_down(send!(event,c"keyCode";u16), yes(event, c"isARepeat"));
+        }
+        #[cfg(feature = "input")]
+        self.input(event, kind);
+        #[cfg(feature = "ime")]
+        if kind == 10
+            && self.state.input.borrow().ime.is_some()
+            && send!(event,c"modifierFlags";usize) & (1 << 20) == 0
+        {
+            let events = send!(get(c"NSArray"),c"arrayWithObject:",Id=>event;Id);
+            send!(self.view.0,c"interpretKeyEvents:",Id=>events);
+            return true;
+        }
+        false
     }
 }
 

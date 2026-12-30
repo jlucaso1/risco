@@ -12,52 +12,13 @@ fn command(menu: Id, title: &CStr, action: &CStr, key: &CStr) -> Id {
     send!(menu,c"addItemWithTitle:action:keyEquivalent:",Id=>string(title),Sel=>sel(action),Id=>string(key);Id)
 }
 
-// Scoped window sessions unwind in reverse order. The class action stores
-// only native identities, never references to a caller's stack.
-thread_local! {
-    static WINDOWS: RefCell<Vec<(Id, bool)>> = const { RefCell::new(Vec::new()) };
-}
-
-pub(super) struct Window(usize);
-
-impl Window {
-    pub fn attach(window: Id) -> DrawResult<Self> {
-        WINDOWS.with_borrow_mut(|windows| {
-            windows.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
-            let slot = Self(windows.len());
-            windows.push((window, false));
-            Ok(slot)
-        })
-    }
-
-    pub fn take_close(&self) -> bool {
-        WINDOWS.with_borrow_mut(|windows| std::mem::take(&mut windows[self.0].1))
-    }
-}
-
-impl Drop for Window {
-    fn drop(&mut self) {
-        WINDOWS.with_borrow_mut(|windows| {
-            windows.pop();
-            debug_assert_eq!(windows.len(), self.0);
-        });
-    }
-}
-
 pub(super) extern "C" fn request_close(_: Id, _: Sel, _: Id) {
     let app = send!(get(c"NSApplication"),c"sharedApplication";Id);
     let key = send!(app,c"keyWindow";Id);
-    WINDOWS.with_borrow_mut(|windows| {
-        let target = if key == NIL {
-            // A minimized application can have no key window.
-            windows.last_mut()
-        } else {
-            windows.iter_mut().rev().find(|(id, _)| *id == key)
-        };
-        if let Some((_, pending)) = target {
-            *pending = true;
-        }
-    });
+    // A minimized application may have no key window.
+    if let Some(owner) = Connection::owner(key) {
+        owner.state.close.set(true);
+    }
 }
 
 pub(super) const CLOSE_ACTION: &CStr = c"riscoRequestClose:";
