@@ -139,7 +139,7 @@ pub(super) fn flag(id: Id, name: &CStr, value: bool) {
     send!(id,name,i8=>i8::from(value));
 }
 
-#[cfg(feature = "input")]
+#[cfg(any(feature = "input", feature = "metal"))]
 pub(super) fn utf8(value: Id) -> Option<String> {
     if value == NIL {
         return None;

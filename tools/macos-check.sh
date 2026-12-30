@@ -27,6 +27,7 @@ for mode in soft metal; do
             exit "$status"
         fi
     fi
+    if [[ $mode == metal ]]; then export MTL_DEBUG_LAYER=1; fi
     for example in panel prism editor; do
         run "$target/release/examples/$example"
     done

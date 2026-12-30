@@ -34,9 +34,9 @@ fn pipeline(device: Id, lib: Id, vert: &CStr, frag: &CStr) -> DrawResult<Owned> 
     let state = send!(device,c"newRenderPipelineStateWithDescriptor:error:",Id=>desc.0,*mut Id=>std::ptr::null_mut();Id);
     Owned::new(state).map_err(|_| Error::Presentation)
 }
-fn depth_state(device: Id, write: bool) -> DrawResult<Owned> {
+fn depth_state(device: Id, test: bool, write: bool) -> DrawResult<Owned> {
     let desc = Owned::new(send!(alloc(c"MTLDepthStencilDescriptor"),c"init";Id))?;
-    send!(desc.0,c"setDepthCompareFunction:",usize=>1);
+    send!(desc.0,c"setDepthCompareFunction:",usize=>if test {1}else{7});
     flag(desc.0, c"setDepthWriteEnabled:", write);
     Owned::new(send!(device,c"newDepthStencilStateWithDescriptor:",Id=>desc.0;Id))
 }
@@ -52,6 +52,11 @@ impl Slot {
         if let Some(command) = self.pending.take() {
             send!(command.0, c"waitUntilCompleted");
             if send!(command.0,c"status";usize) != 4 {
+                let error = send!(command.0,c"error";Id);
+                let description = send!(error,c"description";Id);
+                if let Some(message) = utf8(description) {
+                    eprintln!("Metal submission failed ({message})");
+                }
                 return Err(Error::DeviceLost);
             }
         }
@@ -112,6 +117,7 @@ pub(in crate::platform) struct Gpu<'a, const N: usize> {
     device: Owned,
     queue: Owned,
     plain: Owned,
+    flat: Owned,
     world: Owned,
     backdrop: Owned,
     depth: Option<Owned>,
@@ -153,8 +159,9 @@ impl<'a, const N: usize> Gpu<'a, N> {
             queue,
             layer,
             plain: pipeline(d, lib.0, c"plain", c"solid")?,
-            world: depth_state(d, true)?,
-            backdrop: depth_state(d, false)?,
+            flat: depth_state(d, false, false)?,
+            world: depth_state(d, true, true)?,
+            backdrop: depth_state(d, true, false)?,
             depth: None,
             extent: [0; 2],
             slots: Default::default(),
@@ -295,7 +302,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
                             continue;
                         }
                         let (clip, depth) = match *layer {
-                            Layer::Flat(_) => (screen, NIL),
+                            Layer::Flat(_) => (screen, self.flat.0),
                             Layer::Backdrop(_) => {
                                 let mut clip = screen;
                                 clip[2] = [0.; 4];
@@ -321,7 +328,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
                             continue;
                         }
                         let (clip, depth) = match *layer {
-                            Layer::TexturedFlat(_) => (screen, NIL),
+                            Layer::TexturedFlat(_) => (screen, self.flat.0),
                             Layer::TexturedWorld(_) => (world()?, self.world.0),
                             #[cfg(feature = "mesh3d")]
                             Layer::TexturedWorldView(_, view) => {
