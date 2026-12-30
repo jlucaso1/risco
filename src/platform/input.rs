@@ -385,7 +385,7 @@ impl InputQueue {
         event
     }
 
-    /// Multiply queued pointer positions and scroll deltas by a
+    /// Multiply queued positions and pixel deltas by a
     /// per-axis factor, so events queued at the old buffer scale
     /// still mean the same logical point at the new scale.
     #[cfg(any(not(windows), test))]
@@ -396,6 +396,15 @@ impl InputQueue {
                 Some(
                     InputEvent::PointerEnter { position } | InputEvent::PointerMotion { position },
                 ) => *position = [position[0] * factor[0], position[1] * factor[1]],
+                #[cfg(feature = "gestures")]
+                Some(InputEvent::Gesture { gesture, .. }) => {
+                    let delta = match gesture {
+                        super::Gesture::Pinch { delta, .. } => delta,
+                        super::Gesture::Swipe { delta } if !cfg!(target_os = "macos") => delta,
+                        _ => continue,
+                    };
+                    *delta = [delta[0] * factor[0], delta[1] * factor[1]];
+                }
                 Some(InputEvent::PointerAxis { axis, value }) => {
                     *value *= factor[usize::from(*axis != PointerAxis::HORIZONTAL)];
                 }
@@ -1251,6 +1260,39 @@ mod tests {
         assert!(held.contains(129));
         assert!(!held.contains(130));
         assert!(!held.press(200));
+    }
+
+    #[cfg(feature = "gestures")]
+    #[test]
+    fn queued_gesture_units_follow_the_backend() {
+        use crate::{Gesture, GesturePhase};
+        let mut queue = InputQueue::default();
+        let events = |pinch, swipe| {
+            [
+                Gesture::Pinch {
+                    scale: 1.5,
+                    rotation: 0.5,
+                    delta: pinch,
+                },
+                Gesture::Swipe { delta: swipe },
+            ]
+            .map(|gesture| InputEvent::Gesture {
+                gesture,
+                phase: GesturePhase::Update,
+            })
+        };
+        for e in events([3., 4.], [1., -1.]) {
+            queue.push(e);
+        }
+        queue.rescale_positions([2., 0.5]);
+        let mut out = [InputEvent::Reset; 2];
+        assert_eq!(queue.drain_into(&mut out), 2);
+        let swipe = if cfg!(target_os = "macos") {
+            [1., -1.]
+        } else {
+            [2., -0.5]
+        };
+        assert_eq!(out, events([6., 2.], swipe));
     }
 
     #[test]

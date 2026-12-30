@@ -9,7 +9,7 @@ const BEGIN: Message = Message {
     ..msg(c"begin", c"uuou")
 };
 const END: Message = msg(c"end", c"uui");
-static SWIPE: Interface = interface(
+pub(super) static SWIPE: Interface = interface(
     c"zwp_pointer_gesture_swipe_v1",
     &[DESTROY],
     &[BEGIN, msg(c"update", c"uff"), END],
@@ -63,8 +63,14 @@ impl Devices {
             }
         }
     }
-    pub fn clear(&self) {
-        self.active.set(null_mut());
+    pub fn clear(&self, state: &State) {
+        let active = self.active.replace(null_mut());
+        if !active.is_null() {
+            state.input.borrow_mut().queue(InputEvent::Gesture {
+                phase: GesturePhase::Cancel,
+                gesture: self.gesture(active, [0.; 2], 1., 0.),
+            });
+        }
         for slot in [&self.swipe, &self.pinch] {
             let proxy = slot.replace(null_mut());
             if !proxy.is_null() {
@@ -75,9 +81,9 @@ impl Devices {
             }
         }
     }
-    pub fn remove(&self, id: u32) {
+    pub fn remove(&self, state: &State, id: u32) {
         if self.global.get() == id && id != 0 {
-            self.clear();
+            self.clear(state);
             self.global.set(0);
             let manager = self.manager.replace(null_mut());
             if !manager.is_null() {
@@ -127,7 +133,15 @@ impl Devices {
                 _ => return true,
             }
         };
-        let gesture = if object == self.pinch.get() {
+        let gesture = self.gesture(object, delta, scale, rotation);
+        state
+            .input
+            .borrow_mut()
+            .queue(InputEvent::Gesture { phase, gesture });
+        true
+    }
+    fn gesture(&self, object: Ptr, delta: [f32; 2], scale: f32, rotation: f32) -> Gesture {
+        if object == self.pinch.get() {
             Gesture::Pinch {
                 scale,
                 rotation,
@@ -135,11 +149,6 @@ impl Devices {
             }
         } else {
             Gesture::Swipe { delta }
-        };
-        state
-            .input
-            .borrow_mut()
-            .queue(InputEvent::Gesture { phase, gesture });
-        true
+        }
     }
 }

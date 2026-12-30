@@ -2556,7 +2556,7 @@ unsafe extern "system" fn window_proc(
                 if msg == 0x010d {
                     let rect = state.input.borrow().ime;
                     ime::apply(hwnd, rect);
-                } else if msg == 0x010e {
+                } else if msg == 0x010e || ime::cancelled(l_param) {
                     state.input.borrow_mut().preedit("", None);
                 } else if l_param & (8 | 0x80) != 0 {
                     ime::composition(hwnd, state);

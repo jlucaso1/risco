@@ -68,6 +68,20 @@ pub(super) fn apply(hwnd: Hwnd, rect: Option<[i32; 4]>) {
         ImmReleaseContext(hwnd, ctx);
     }
 }
+// GCS_* occupies bits 0..=5 and 7..=12. CS_* alone carries no composition.
+pub(super) fn cancelled(flags: isize) -> bool {
+    flags & 0x1fbf == 0
+}
+
+#[test]
+fn cancellation_excludes_results_and_cursor_changes() {
+    assert!(cancelled(0));
+    assert!(cancelled(0x2000));
+    for flags in [8, 0x80, 0x800, 0x1000] {
+        assert!(!cancelled(flags));
+    }
+}
+
 pub(super) fn composition(hwnd: Hwnd, state: &State) {
     let mut units = [0u16; 2048];
     // SAFETY: IMM counts bytes for GCS_COMPSTR and UTF-16 code units for

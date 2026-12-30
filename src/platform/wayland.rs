@@ -855,8 +855,18 @@ impl State {
     }
 
     fn set_logical(&self, logical: [i32; 2]) {
-        self.logical.set(logical);
-        self.pixels.set(pixel_size(logical, self.scale120.get().0));
+        if self.logical.replace(logical) != logical {
+            self.pixels.set(pixel_size(logical, self.scale120.get().0));
+            #[cfg(feature = "ime")]
+            self.refresh_caret();
+        }
+    }
+
+    #[cfg(feature = "ime")]
+    fn refresh_caret(&self) {
+        if self.text_input_focused.get() && self.input.borrow().ime.is_some() {
+            update_text_input(self, TextInputUpdate::MoveCaret);
+        }
     }
 
     /// Take effect the state from the latest toplevel configure.
@@ -891,6 +901,8 @@ impl State {
             ];
             if factor != [1., 1.] {
                 self.input.borrow_mut().rescale_queued(factor);
+                #[cfg(feature = "ime")]
+                self.refresh_caret();
             }
         }
         // The scale itself is observable in a frame even when rounding
@@ -1208,9 +1220,9 @@ unsafe fn seat_capabilities(s: &State, object: Ptr, capabilities: u32) {
                     s.gestures.bind(s);
                 }
             } else if !s.pointer.get().is_null() {
-                s.input.borrow_mut().lose_pointer();
                 #[cfg(feature = "gestures")]
-                s.gestures.clear();
+                s.gestures.clear(s);
+                s.input.borrow_mut().lose_pointer();
                 let device = s.cursor_device.replace(null_mut());
                 if !device.is_null() {
                     wl_proxy_destroy(device);
@@ -2284,7 +2296,7 @@ unsafe fn seat_global_removed(s: &State, name: u32) {
         #[cfg(feature = "ime")]
         s.text_input_focused.set(false);
         #[cfg(feature = "gestures")]
-        s.gestures.clear();
+        s.gestures.clear(s);
         s.input.borrow_mut().lose_pointer();
         s.input.borrow_mut().lose_keyboard();
         // The data device belongs to the seat, so it and its
@@ -2508,7 +2520,7 @@ unsafe extern "C" fn event(
                 #[cfg(feature = "input")]
                 seat_global_removed(s, (*args).uint);
                 #[cfg(feature = "gestures")]
-                s.gestures.remove((*args).uint);
+                s.gestures.remove(s, (*args).uint);
                 // Losing the data device manager ends the
                 // clipboard with it, manager included.
                 #[cfg(feature = "clipboard")]
@@ -5025,9 +5037,8 @@ mod tests {
         (keyboard, surface)
     }
 
-    #[cfg(feature = "ime")]
-    #[test]
-    fn first_caret_joins_enable_and_motion_preserves_composition() {
+    #[cfg(any(feature = "ime", feature = "gestures"))]
+    fn private_wire(interface: &'static Interface, run: impl FnOnce(&Connection, Ptr)) -> Vec<u8> {
         use std::{io::Read, os::fd::IntoRawFd, os::unix::net::UnixStream};
         unsafe extern "C" {
             fn wl_display_connect_to_fd(fd: i32) -> Ptr;
@@ -5042,31 +5053,85 @@ mod tests {
             assert!(!display.is_null());
             let mut connection = fake_connection();
             connection.display = display;
-            let s = &connection.state;
-            let proxy = wl_proxy_create(display, &TEXT_INPUT);
+            let proxy = wl_proxy_create(display, interface);
             assert!(!proxy.is_null());
+            run(&connection, proxy);
+            assert!(wl_display_flush(display) >= 0);
+        }
+        peer.read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[cfg(feature = "gestures")]
+    #[test]
+    fn removing_gesture_manager_cancels_active_swipe_once() {
+        use crate::{Gesture, GesturePhase};
+        private_wire(&gestures::SWIPE, |connection, swipe| {
+            let s = &connection.state;
+            s.gestures.swipe.set(swipe);
+            s.gestures.global.set(17);
+            s.registry.set(fake(s, 8));
+            s.surface.set(fake(s, 16));
+            // SAFETY: The begin and registry removal payloads match their wire layouts.
+            unsafe {
+                send(
+                    s,
+                    swipe,
+                    0,
+                    &[uint(1), uint(2), object(s.surface.get()), uint(3)],
+                );
+                send(s, s.registry.get(), 1, &[uint(17)]);
+                send(s, s.registry.get(), 1, &[uint(17)]);
+            }
+            s.registry.set(null_mut());
+            assert_eq!(
+                queued(s),
+                [GesturePhase::Begin, GesturePhase::Cancel].map(|phase| InputEvent::Gesture {
+                    phase,
+                    gesture: Gesture::Swipe { delta: [0.; 2] }
+                })
+            );
+        });
+    }
+
+    #[cfg(feature = "ime")]
+    #[test]
+    fn first_caret_joins_enable_and_motion_preserves_composition() {
+        // SAFETY: Enter and leave each carry one opaque surface argument.
+        let bytes = private_wire(&TEXT_INPUT, |connection, proxy| unsafe {
+            let s = &connection.state;
             s.text_input.set(proxy);
             s.set_logical([100, 100]);
             send(s, proxy, 0, &[object(fake(s, 16))]);
             connection.set_ime_cursor(Some([3, 4, 1, 16])).unwrap();
             connection.set_ime_cursor(Some([5, 4, 1, 16])).unwrap();
+            s.set_scale120(240);
+            connection.set_ime_cursor(Some([5, 4, 1, 16])).unwrap();
             connection.set_ime_cursor(None).unwrap();
             send(s, proxy, 1, &[object(fake(s, 16))]);
             connection.set_ime_cursor(Some([7, 4, 1, 16])).unwrap();
             send(s, proxy, 0, &[object(fake(s, 16))]);
-            assert!(wl_display_flush(display) >= 0);
-        }
-        peer.read_to_end(&mut bytes).unwrap();
+        });
         let mut wire = bytes.as_slice();
         let mut ops = Vec::new();
         while !wire.is_empty() {
             let header = u32::from_ne_bytes(wire[4..8].try_into().unwrap());
+            if ops.len() == 7 {
+                assert_eq!(header as u16, 6);
+                let coords = wire[8..24]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(i32::from_ne_bytes);
+                assert!(coords.eq([2, 2, 1, 8]));
+            }
             ops.push(header as u16);
             let len = (header >> 16) as usize;
             assert!(len >= 8);
             wire = &wire[len..];
         }
-        assert_eq!(ops, [1, 7, 1, 6, 7, 6, 7, 1, 7, 2, 7, 1, 6, 7]);
+        assert_eq!(ops, [1, 7, 1, 6, 7, 6, 7, 6, 7, 1, 7, 2, 7, 1, 6, 7]);
     }
 
     fn fake_connection() -> Connection {

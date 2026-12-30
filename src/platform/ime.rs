@@ -58,6 +58,9 @@ impl TextChunk {
 
 impl InputTracker {
     pub(super) fn commit_text(&mut self, mut text: &str) {
+        if text.is_empty() {
+            return;
+        }
         if self.ime.is_none() {
             for ch in text.chars() {
                 self.queue_text(ch);
@@ -107,6 +110,22 @@ pub(super) fn utf16_byte(text: &str, units: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_commit_never_consumes_queue_capacity() {
+        let mut input = InputTracker::default();
+        input.ime = Some([0, 0, 1, 16]);
+        for _ in 0..super::super::INPUT_QUEUE_CAPACITY {
+            input.queue(InputEvent::KeyboardEnter);
+        }
+        input.commit_text("");
+        assert_eq!(input.dropped(), 0);
+        input.drain_into(&mut [InputEvent::Reset; super::super::INPUT_QUEUE_CAPACITY]);
+        input.preedit("", None);
+        let mut out = [InputEvent::Reset];
+        assert_eq!(input.drain_into(&mut out), 1);
+        assert!(matches!(out[0], InputEvent::TextPreedit { text, .. } if text.as_str().is_empty()));
+    }
+
     #[test]
     fn pressure_never_exposes_a_partial_commit() {
         let mut input = InputTracker::default();
