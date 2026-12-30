@@ -725,6 +725,8 @@ struct State {
     text_input: Cell<Ptr>,
     #[cfg(feature = "ime")]
     composition: RefCell<composition::Pending>,
+    #[cfg(feature = "ime")]
+    text_input_focused: Cell<bool>,
     #[cfg(feature = "input")]
     text_input_version: Cell<u32>,
     #[cfg(feature = "input")]
@@ -1070,7 +1072,7 @@ impl State {
             match (wayland_cursor_shape(shape), device.is_null()) {
                 (Some(value), false) => {
                     // Null interface for the same reason as in
-                    // set_text_input_enabled. This request
+                    // update_text_input. This request
                     // constructs nothing.
                     wl_proxy_marshal_flags(device, 1, null(), 1, 0, serial, value);
                 }
@@ -1929,28 +1931,42 @@ unsafe fn maybe_create_cursor_device(s: &State) {
     }
 }
 
-/// Send `zwp_text_input_v3.enable` or `disable`, then `commit`:
-/// both are double-buffered and apply only on the commit. Neither
-/// constructs an object, so the interface argument stays null;
-/// passing one makes libwayland drop the request unsent.
-///
-/// # Safety
-/// The text input proxy, when present, belongs to this connection.
 #[cfg(feature = "input")]
-unsafe fn set_text_input_enabled(s: &State, enabled: bool) {
-    let text_input = s.text_input.get();
-    if text_input.is_null() {
+enum TextInputUpdate {
+    Enable,
+    Disable,
+    #[cfg(feature = "ime")]
+    MoveCaret,
+}
+
+#[cfg(feature = "input")]
+fn update_text_input(s: &State, update: TextInputUpdate) {
+    let proxy = s.text_input.get();
+    if proxy.is_null() {
         return;
     }
     let version = s.text_input_version.get().clamp(1, 2);
-    // SAFETY: The caller contract covers the text input proxy.
+    // SAFETY: The connection owns this proxy. These requests create no
+    // objects and apply together on commit.
     unsafe {
-        wl_proxy_marshal_flags(text_input, if enabled { 1 } else { 2 }, null(), version, 0);
-        #[cfg(feature = "ime")]
-        if enabled && let Some(rect) = s.input.borrow().ime {
-            set_caret(s, rect);
+        match update {
+            TextInputUpdate::Enable => {
+                wl_proxy_marshal_flags(proxy, 1, null(), version, 0);
+            }
+            TextInputUpdate::Disable => {
+                wl_proxy_marshal_flags(proxy, 2, null(), version, 0);
+            }
+            #[cfg(feature = "ime")]
+            TextInputUpdate::MoveCaret => {}
         }
-        wl_proxy_marshal_flags(text_input, 7, null(), version, 0);
+        #[cfg(feature = "ime")]
+        if !matches!(update, TextInputUpdate::Disable)
+            && let Some(rect) = s.input.borrow().ime
+        {
+            let [x, y, w, h] = logical_caret(s, rect);
+            wl_proxy_marshal_flags(proxy, 6, null(), version, 0, x, y, w, h);
+        }
+        wl_proxy_marshal_flags(proxy, 7, null(), version, 0);
     }
 }
 
@@ -2265,6 +2281,8 @@ unsafe fn seat_global_removed(s: &State, name: u32) {
             return;
         }
         s.seat_name.set(0);
+        #[cfg(feature = "ime")]
+        s.text_input_focused.set(false);
         #[cfg(feature = "gestures")]
         s.gestures.clear();
         s.input.borrow_mut().lose_pointer();
@@ -2348,16 +2366,16 @@ unsafe extern "C" fn event(
         }
         #[cfg(feature = "input")]
         if !s.text_input.get().is_null() && object == s.text_input.get() {
-            // Enter and leave drive enable and disable, each
-            // followed by commit. commit_string reaches the queue
-            // unless it repeats the text the matching key press
-            // already synthesized from the keymap. Preedit previews
-            // and surrounding-text edits stay with the compositor
-            // and the input method, by design.
             match op {
-                0 => set_text_input_enabled(s, true),
+                0 => {
+                    #[cfg(feature = "ime")]
+                    s.text_input_focused.set(true);
+                    update_text_input(s, TextInputUpdate::Enable);
+                }
                 1 => {
-                    set_text_input_enabled(s, false);
+                    #[cfg(feature = "ime")]
+                    s.text_input_focused.set(false);
+                    update_text_input(s, TextInputUpdate::Disable);
                     reset_key_session(s);
                 }
                 #[cfg(feature = "ime")]
@@ -3203,15 +3221,15 @@ impl Connection {
             s.composition.borrow_mut().cancel(&mut s.input.borrow_mut());
         }
         s.input.borrow_mut().ime = rect;
-        let proxy = s.text_input.get();
-        if !proxy.is_null()
-            && let Some(rect) = rect
-        {
-            // SAFETY: This connection owns the live text input proxy.
-            unsafe {
-                set_caret(s, rect);
-                wl_proxy_marshal_flags(proxy, 7, null(), s.text_input_version.get().clamp(1, 2), 0);
-            }
+        if s.text_input_focused.get() {
+            // The first commit after enable determines whether the compositor
+            // accepts cursor rectangles. Moving a live caret must not reset IME.
+            let update = if old.is_some() && rect.is_some() {
+                TextInputUpdate::MoveCaret
+            } else {
+                TextInputUpdate::Enable
+            };
+            update_text_input(s, update);
         }
         Ok(())
     }
@@ -4759,27 +4777,19 @@ impl Drop for Connection {
 }
 
 #[cfg(feature = "ime")]
-unsafe fn set_caret(s: &State, [x, y, w, h]: [i32; 4]) {
+fn logical_caret(s: &State, [x, y, w, h]: [i32; 4]) -> [i32; 4] {
     let [pw, ph] = s.pixels.get();
     let [lw, lh] = s.logical.get();
     let map = |v: i32, p: i32, l: i32| {
         (i64::from(v) * i64::from(l) / i64::from(p.max(1)))
             .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
     };
-    // SAFETY: The caller owns the proxy. The request uses surface-local units.
-    unsafe {
-        wl_proxy_marshal_flags(
-            s.text_input.get(),
-            6,
-            null(),
-            s.text_input_version.get().clamp(1, 2),
-            0,
-            map(x, pw, lw),
-            map(y, ph, lh),
-            map(w, pw, lw).max(1),
-            map(h, ph, lh).max(1),
-        );
-    }
+    [
+        map(x, pw, lw),
+        map(y, ph, lh),
+        map(w, pw, lw).max(1),
+        map(h, ph, lh).max(1),
+    ]
 }
 
 #[cfg(feature = "ime")]
@@ -5013,6 +5023,50 @@ mod tests {
         s.keyboard.set(keyboard);
         s.surface.set(surface);
         (keyboard, surface)
+    }
+
+    #[cfg(feature = "ime")]
+    #[test]
+    fn first_caret_joins_enable_and_motion_preserves_composition() {
+        use std::{io::Read, os::fd::IntoRawFd, os::unix::net::UnixStream};
+        unsafe extern "C" {
+            fn wl_display_connect_to_fd(fd: i32) -> Ptr;
+            fn wl_proxy_create(factory: Ptr, interface: *const Interface) -> Ptr;
+        }
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let mut bytes = Vec::new();
+        // SAFETY: The private socket transfers to libwayland. The connection
+        // owns the display and its proxy until all requests have been flushed.
+        unsafe {
+            let display = wl_display_connect_to_fd(client.into_raw_fd());
+            assert!(!display.is_null());
+            let mut connection = fake_connection();
+            connection.display = display;
+            let s = &connection.state;
+            let proxy = wl_proxy_create(display, &TEXT_INPUT);
+            assert!(!proxy.is_null());
+            s.text_input.set(proxy);
+            s.set_logical([100, 100]);
+            send(s, proxy, 0, &[object(fake(s, 16))]);
+            connection.set_ime_cursor(Some([3, 4, 1, 16])).unwrap();
+            connection.set_ime_cursor(Some([5, 4, 1, 16])).unwrap();
+            connection.set_ime_cursor(None).unwrap();
+            send(s, proxy, 1, &[object(fake(s, 16))]);
+            connection.set_ime_cursor(Some([7, 4, 1, 16])).unwrap();
+            send(s, proxy, 0, &[object(fake(s, 16))]);
+            assert!(wl_display_flush(display) >= 0);
+        }
+        peer.read_to_end(&mut bytes).unwrap();
+        let mut wire = bytes.as_slice();
+        let mut ops = Vec::new();
+        while !wire.is_empty() {
+            let header = u32::from_ne_bytes(wire[4..8].try_into().unwrap());
+            ops.push(header as u16);
+            let len = (header >> 16) as usize;
+            assert!(len >= 8);
+            wire = &wire[len..];
+        }
+        assert_eq!(ops, [1, 7, 1, 6, 7, 6, 7, 1, 7, 2, 7, 1, 6, 7]);
     }
 
     fn fake_connection() -> Connection {
