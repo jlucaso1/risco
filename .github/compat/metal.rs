@@ -58,8 +58,19 @@ pub fn run() {
         release(layer, sel(c"release".as_ptr()));
         target
     };
-    let mut renderer = MetalRenderer::<1>::open(&mut target, false).expect("open Metal renderer");
+    let mut renderer = MetalRenderer::<1>::open_flat(&mut target, false).expect("open Metal renderer");
     let mut batch = Batch::default();
+    for layer in [risco::Layer::World(&batch), risco::Layer::Backdrop(&batch)] {
+        let frame = Composition {
+            camera: Default::default(),
+            clear: [0; 4],
+            layers: [layer],
+        };
+        assert_eq!(
+            renderer.present([320, 240], 1., &frame),
+            Err(risco::Error::InvalidGeometry)
+        );
+    }
     for i in 0..30 {
         window.poll(&mut |_| {}).unwrap();
         let (w, h) = window.size();

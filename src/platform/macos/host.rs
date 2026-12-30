@@ -1,5 +1,5 @@
 use super::*;
-use crate::platform::shared::device_op;
+use crate::platform::shared::{Attachments, device_op, flat};
 use std::{cell::Cell, ffi::c_void};
 
 /// A host-owned CAMetalLayer. The host drives its event loop and supplies
@@ -55,8 +55,25 @@ impl<'a, const N: usize> MetalRenderer<'a, N> {
     /// Set up the layer and its draw pipelines. Request synchronization
     /// when the display should pace the frame loop.
     pub fn open(target: &'a mut MetalTarget, synchronized: bool) -> DrawResult<Self> {
+        Self::open_with(target, synchronized, Attachments::ColorDepth)
+    }
+    /// Create a color-only renderer. Depth-tested layers return
+    /// `InvalidGeometry` before acquiring a drawable.
+    pub fn open_flat(target: &'a mut MetalTarget, synchronized: bool) -> DrawResult<Self> {
+        Self::open_with(target, synchronized, Attachments::Color)
+    }
+    fn open_with(
+        target: &'a mut MetalTarget,
+        synchronized: bool,
+        attachments: Attachments,
+    ) -> DrawResult<Self> {
         let layer = Owned::new(send!(target.layer.0,c"retain";Id))?;
-        let gpu = metal::Gpu::create(metal::Target::Host(target), layer, synchronized)?;
+        let gpu = metal::Gpu::create(
+            metal::Target::Host(target),
+            layer,
+            synchronized,
+            attachments,
+        )?;
         Ok(Self {
             gpu: Some(gpu),
             target,
@@ -81,6 +98,9 @@ impl<'a, const N: usize> MetalRenderer<'a, N> {
         let gpu = self.gpu.as_mut().ok_or(Error::Presentation)?;
         if !scale.is_finite() || scale <= 0. || size.iter().any(|&d| d <= 0) {
             return Err(Error::InvalidWindow);
+        }
+        if !gpu.has_depth() && !frame.layers.iter().all(flat) {
+            return Err(Error::InvalidGeometry);
         }
         #[cfg(feature = "blend")]
         super::super::shared::validate_blend_layers(frame, false)?;

@@ -1,3 +1,58 @@
+#[cfg(any(
+    not(target_os = "macos"),
+    feature = "metal",
+    feature = "vulkan-host",
+    feature = "metal-host"
+))]
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) enum Attachments {
+    #[default]
+    ColorDepth,
+    #[cfg(any(feature = "vulkan-host", feature = "metal-host"))]
+    Color,
+}
+
+#[cfg(any(
+    not(target_os = "macos"),
+    feature = "metal",
+    feature = "vulkan-host",
+    feature = "metal-host"
+))]
+impl Attachments {
+    pub(crate) fn depth(self) -> bool {
+        self == Self::ColorDepth
+    }
+}
+
+#[cfg(any(feature = "metal-host", feature = "vulkan-host"))]
+pub(super) fn flat(layer: &crate::Layer<'_>) -> bool {
+    match layer {
+        crate::Layer::Empty | crate::Layer::Flat(_) => true,
+        #[cfg(feature = "textures")]
+        crate::Layer::TexturedFlat(_) => true,
+        _ => false,
+    }
+}
+
+#[cfg(all(test, any(feature = "metal-host", feature = "vulkan-host")))]
+mod flat_tests {
+    use super::flat;
+    #[test]
+    fn flat_target_excludes_every_depth_test() {
+        let batch = crate::Batch::default();
+        assert!(flat(&crate::Layer::Flat(&batch)));
+        assert!(flat(&crate::Layer::Empty));
+        assert!(!flat(&crate::Layer::World(&batch)));
+        assert!(!flat(&crate::Layer::Backdrop(&batch)));
+        #[cfg(feature = "textures")]
+        {
+            let tex = crate::TexturedBatch::default();
+            assert!(flat(&crate::Layer::TexturedFlat(&tex)));
+            assert!(!flat(&crate::Layer::TexturedWorld(&tex)));
+        }
+    }
+}
+
 /// One damaged rectangle of a presented frame, in buffer
 /// pixels with the first row at the top, like the frame itself.
 /// `DamageRect::new` only stores the values. The present calls

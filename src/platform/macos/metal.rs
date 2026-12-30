@@ -1,4 +1,5 @@
 use super::*;
+use crate::platform::shared::Attachments;
 use crate::{Composition, Layer};
 #[cfg(feature = "textures")]
 #[path = "metal/texture.rs"]
@@ -19,7 +20,13 @@ fn attachment(desc: Id) -> Id {
     let colors = send!(desc,c"colorAttachments";Id);
     send!(colors,c"objectAtIndexedSubscript:",usize=>0;Id)
 }
-fn pipeline(device: Id, lib: Id, vert: &CStr, frag: &CStr) -> DrawResult<Owned> {
+fn pipeline(
+    device: Id,
+    lib: Id,
+    vert: &CStr,
+    frag: &CStr,
+    attachments: Attachments,
+) -> DrawResult<Owned> {
     let desc = Owned::new(send!(alloc(c"MTLRenderPipelineDescriptor"),c"init";Id))?;
     let vs = Owned::new(send!(lib,c"newFunctionWithName:",Id=>string(vert);Id))?;
     let fs = Owned::new(send!(lib,c"newFunctionWithName:",Id=>string(frag);Id))?;
@@ -32,7 +39,9 @@ fn pipeline(device: Id, lib: Id, vert: &CStr, frag: &CStr) -> DrawResult<Owned> 
     send!(color,c"setDestinationRGBBlendFactor:",usize=>5);
     send!(color,c"setSourceAlphaBlendFactor:",usize=>1);
     send!(color,c"setDestinationAlphaBlendFactor:",usize=>5);
-    send!(desc.0,c"setDepthAttachmentPixelFormat:",usize=>DEPTH);
+    if attachments.depth() {
+        send!(desc.0,c"setDepthAttachmentPixelFormat:",usize=>DEPTH);
+    }
     let state = send!(device,c"newRenderPipelineStateWithDescriptor:error:",Id=>desc.0,*mut Id=>std::ptr::null_mut();Id);
     Owned::new(state).map_err(|_| Error::Presentation)
 }
@@ -144,16 +153,22 @@ pub(in crate::platform) enum Submission {
     Deferred,
 }
 
+struct Depth {
+    flat: Owned,
+    world: Owned,
+    backdrop: Owned,
+    texture: Option<Owned>,
+    #[cfg(feature = "mesh3d")]
+    mesh: Owned,
+}
+
 pub(in crate::platform) struct Gpu<'a, const N: usize> {
     window: Target<'a>,
     layer: Owned,
     device: Owned,
     queue: Owned,
     plain: Owned,
-    flat: Owned,
-    world: Owned,
-    backdrop: Owned,
-    depth: Option<Owned>,
+    depth: Option<Depth>,
     extent: [i32; 2],
     slots: [Slot; IN_FLIGHT],
     #[cfg(all(
@@ -164,8 +179,6 @@ pub(in crate::platform) struct Gpu<'a, const N: usize> {
     ))]
     capture: Option<readback::Capture>,
     current: usize,
-    #[cfg(feature = "mesh3d")]
-    mesh: Owned,
     #[cfg(feature = "textures")]
     sampled: Owned,
     #[cfg(feature = "textures")]
@@ -181,6 +194,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
             Target::Window(window),
             layer,
             window.driver.get() == FrameDriver::Timer,
+            Attachments::ColorDepth,
         )?;
         send!(window.view.0,c"setLayer:",Id=>gpu.layer.0);
         flag(window.view.0, c"setWantsLayer:", true);
@@ -190,7 +204,12 @@ impl<'a, const N: usize> Gpu<'a, N> {
         Ok(gpu)
     }
 
-    pub(super) fn create(window: Target<'a>, layer: Owned, synchronized: bool) -> DrawResult<Self> {
+    pub(super) fn create(
+        window: Target<'a>,
+        layer: Owned,
+        synchronized: bool,
+        attachments: Attachments,
+    ) -> DrawResult<Self> {
         let _pool = Pool::new();
         // SAFETY: Metal returns a retained default device or nil.
         let device =
@@ -211,11 +230,19 @@ impl<'a, const N: usize> Gpu<'a, N> {
             window,
             queue,
             layer,
-            plain: pipeline(d, lib.0, c"plain", c"solid")?,
-            flat: depth_state(d, false, false)?,
-            world: depth_state(d, true, true)?,
-            backdrop: depth_state(d, true, false)?,
-            depth: None,
+            plain: pipeline(d, lib.0, c"plain", c"solid", attachments)?,
+            depth: if attachments.depth() {
+                Some(Depth {
+                    flat: depth_state(d, false, false)?,
+                    world: depth_state(d, true, true)?,
+                    backdrop: depth_state(d, true, false)?,
+                    texture: None,
+                    #[cfg(feature = "mesh3d")]
+                    mesh: pipeline(d, lib.0, c"mesh_vertex", c"solid", attachments)?,
+                })
+            } else {
+                None
+            },
             extent: [0; 2],
             slots: Default::default(),
             #[cfg(all(
@@ -226,10 +253,8 @@ impl<'a, const N: usize> Gpu<'a, N> {
             ))]
             capture: None,
             current: 0,
-            #[cfg(feature = "mesh3d")]
-            mesh: pipeline(d, lib.0, c"mesh_vertex", c"solid")?,
             #[cfg(feature = "textures")]
-            sampled: pipeline(d, lib.0, c"textured", c"sample_image")?,
+            sampled: pipeline(d, lib.0, c"textured", c"sample_image", attachments)?,
             #[cfg(feature = "textures")]
             textures: texture::Store::new()?,
             device,
@@ -251,17 +276,24 @@ impl<'a, const N: usize> Gpu<'a, N> {
         false
     }
 
+    #[cfg(feature = "metal-host")]
+    pub(super) fn has_depth(&self) -> bool {
+        self.depth.is_some()
+    }
+
     fn resize(&mut self, size: [i32; 2]) -> DrawResult {
         send!(self.layer.0,c"setContentsScale:",f64=>self.window.scale());
         if self.extent == size {
             return Ok(());
         }
-        let desc = send!(get(c"MTLTextureDescriptor"),c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:",usize=>DEPTH,usize=>size[0] as usize,usize=>size[1] as usize,ObjBool=>NO;Id);
-        send!(desc,c"setStorageMode:",usize=>2);
-        send!(desc,c"setUsage:",usize=>4);
-        self.depth = Some(Owned::new(
-            send!(self.device.0,c"newTextureWithDescriptor:",Id=>desc;Id),
-        )?);
+        if let Some(depth) = &mut self.depth {
+            let desc = send!(get(c"MTLTextureDescriptor"),c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:",usize=>DEPTH,usize=>size[0] as usize,usize=>size[1] as usize,ObjBool=>NO;Id);
+            send!(desc,c"setStorageMode:",usize=>2);
+            send!(desc,c"setUsage:",usize=>4);
+            depth.texture = Some(Owned::new(
+                send!(self.device.0,c"newTextureWithDescriptor:",Id=>desc;Id),
+            )?);
+        }
         send!(self.layer.0,c"setDrawableSize:",Size=>dimensions(size));
         self.extent = size;
         Ok(())
@@ -313,11 +345,13 @@ impl<'a, const N: usize> Gpu<'a, N> {
         #[repr(C)]
         struct Clear(f64, f64, f64, f64);
         send!(color,c"setClearColor:",Clear=>Clear(r*a,g*a,b*a,a));
-        let depth = send!(pass,c"depthAttachment";Id);
-        send!(depth,c"setTexture:",Id=>self.depth.as_ref().unwrap().0);
-        send!(depth,c"setLoadAction:",usize=>2);
-        send!(depth,c"setStoreAction:",usize=>0);
-        send!(depth,c"setClearDepth:",f64=>1.);
+        if let Some(state) = &self.depth {
+            let depth = send!(pass,c"depthAttachment";Id);
+            send!(depth,c"setTexture:",Id=>state.texture.as_ref().unwrap().0);
+            send!(depth,c"setLoadAction:",usize=>2);
+            send!(depth,c"setStoreAction:",usize=>0);
+            send!(depth,c"setClearDepth:",f64=>1.);
+        }
         let command = send!(self.queue.0,c"commandBuffer";Id);
         let encoder = send!(command,c"renderCommandEncoderWithDescriptor:",Id=>pass;Id);
         if encoder == NIL {
@@ -356,10 +390,14 @@ impl<'a, const N: usize> Gpu<'a, N> {
                 .validate()
                 .map(|_| crate::perspective_matrix(w, h, frame.camera))
         };
+        let states = || self.depth.as_ref().ok_or(Error::InvalidGeometry);
+        let flat = self.depth.as_ref().map_or(NIL, |d| d.flat.0);
         for layer in &frame.layers {
             let bind = |pipeline: Id, depth: Id, matrix: Matrix, offset: usize, buffer: Id| {
                 send!(encoder,c"setRenderPipelineState:",Id=>pipeline);
-                send!(encoder,c"setDepthStencilState:",Id=>depth);
+                if depth != NIL {
+                    send!(encoder,c"setDepthStencilState:",Id=>depth);
+                }
                 send!(encoder,c"setVertexBuffer:offset:atIndex:",Id=>buffer,usize=>offset,usize=>0);
                 send!(encoder,c"setVertexBytes:length:atIndex:",*const Matrix=>&matrix,usize=>64,usize=>1);
             };
@@ -379,7 +417,8 @@ impl<'a, const N: usize> Gpu<'a, N> {
                     let indices = upload.push(mesh.indices())?;
                     let models = upload.push(instances)?;
                     if encoder != NIL {
-                        bind(self.mesh.0, self.world.0, clip, vertices, upload.buffer);
+                        let state = states()?;
+                        bind(state.mesh.0, state.world.0, clip, vertices, upload.buffer);
                         send!(encoder,c"setVertexBuffer:offset:atIndex:",Id=>upload.buffer,usize=>models,usize=>2);
                         send!(encoder,c"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:",usize=>3,usize=>mesh.indices().len(),usize=>1,Id=>upload.buffer,usize=>indices,usize=>instances.len());
                     }
@@ -390,17 +429,17 @@ impl<'a, const N: usize> Gpu<'a, N> {
                             continue;
                         }
                         let (clip, depth) = match *layer {
-                            Layer::Flat(_) => (screen, self.flat.0),
+                            Layer::Flat(_) => (screen, flat),
                             Layer::Backdrop(_) => {
                                 let mut clip = screen;
                                 clip[2] = [0.; 4];
                                 clip[3][2] = crate::BACKDROP_DEPTH;
-                                (clip, self.backdrop.0)
+                                (clip, states()?.backdrop.0)
                             }
-                            Layer::World(_) => (world()?, self.world.0),
+                            Layer::World(_) => (world()?, states()?.world.0),
                             #[cfg(feature = "mesh3d")]
                             Layer::WorldView(_, view) => {
-                                (crate::projected_matrix(w, h, view), self.world.0)
+                                (crate::projected_matrix(w, h, view), states()?.world.0)
                             }
                             _ => unreachable!(),
                         };
@@ -416,11 +455,11 @@ impl<'a, const N: usize> Gpu<'a, N> {
                             continue;
                         }
                         let (clip, depth) = match *layer {
-                            Layer::TexturedFlat(_) => (screen, self.flat.0),
-                            Layer::TexturedWorld(_) => (world()?, self.world.0),
+                            Layer::TexturedFlat(_) => (screen, flat),
+                            Layer::TexturedWorld(_) => (world()?, states()?.world.0),
                             #[cfg(feature = "mesh3d")]
                             Layer::TexturedWorldView(_, view) => {
-                                (crate::projected_matrix(w, h, view), self.world.0)
+                                (crate::projected_matrix(w, h, view), states()?.world.0)
                             }
                             _ => unreachable!(),
                         };

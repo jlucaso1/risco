@@ -182,19 +182,9 @@ fn attribute(
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
-pub(crate) enum Attachments {
-    #[default]
-    ColorDepth,
-    #[cfg(feature = "vulkan-host")]
-    Color,
-}
+pub(crate) use crate::platform::shared::Attachments;
 
 impl Attachments {
-    pub(super) fn depth(self) -> bool {
-        self == Self::ColorDepth
-    }
-
     pub(super) fn count(self) -> u32 {
         1 + u32::from(self.depth())
     }

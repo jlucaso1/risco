@@ -127,7 +127,12 @@ env VK_DRIVER_FILES=/usr/share/vulkan/icd.d/intel_icd.json cargo run --locked --
 Enable `metal-host` without the default features when an application
 already controls a CAMetalLayer. The host owns the event loop and keeps
 the layer attached. Construct a `MetalTarget` on the main thread, then
-lend it exclusively to `MetalRenderer::open`. Pass the backing size,
+lend it exclusively to `MetalRenderer::open`. For empty, flat and textured
+flat layers, `MetalRenderer::open_flat` skips the depth texture, depth
+states and mesh pipeline. A depth-tested layer returns `InvalidGeometry`
+before drawable acquisition and leaves the renderer usable.
+
+Pass the backing size,
 scale and borrowed composition to each `present`. If the layer has no
 drawable, `present` returns `Error::DrawableUnavailable`. Keep the frame
 pending and retry on the next display update. Call `finish` before ending

@@ -1,3 +1,4 @@
+use super::shared::flat;
 pub use super::vulkan::ffi::CallingConvention;
 use super::vulkan::{
     Attachments, Gpu,
@@ -45,15 +46,6 @@ impl VulkanTarget {
 
     pub(super) fn size(&self) -> [i32; 2] {
         self.size.get()
-    }
-}
-
-fn flat(layer: &crate::Layer<'_>) -> bool {
-    match layer {
-        crate::Layer::Empty | crate::Layer::Flat(_) => true,
-        #[cfg(feature = "textures")]
-        crate::Layer::TexturedFlat(_) => true,
-        _ => false,
     }
 }
 
@@ -161,21 +153,6 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     unsafe extern "win64" fn second(_: ffi::Device) -> i32 {
         23
-    }
-
-    #[test]
-    fn flat_swapchain_excludes_every_depth_test() {
-        let batch = crate::Batch::default();
-        assert!(flat(&crate::Layer::Flat(&batch)));
-        assert!(flat(&crate::Layer::Empty));
-        assert!(!flat(&crate::Layer::World(&batch)));
-        assert!(!flat(&crate::Layer::Backdrop(&batch)));
-        #[cfg(feature = "textures")]
-        {
-            let tex = crate::TexturedBatch::default();
-            assert!(flat(&crate::Layer::TexturedFlat(&tex)));
-            assert!(!flat(&crate::Layer::TexturedWorld(&tex)));
-        }
     }
 
     #[test]
