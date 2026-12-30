@@ -22,7 +22,11 @@ pub(super) fn run(
     if std::env::var_os("RISCO_COMPARE_PIXELS").is_some() {
         super::check_pixels::verify()?;
     }
-    #[cfg(all(target_os = "macos", feature = "ime", not(feature = "metal")))]
+    #[cfg(all(
+        target_os = "macos",
+        feature = "ime",
+        any(not(feature = "metal"), feature = "soft-present")
+    ))]
     if std::env::var_os("RISCO_VERIFY_WINDOW").is_some() {
         super::macos::check_window::verify()?;
     }

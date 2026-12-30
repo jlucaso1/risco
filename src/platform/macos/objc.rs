@@ -59,6 +59,8 @@ unsafe extern "C" {}
 #[cfg(target_os = "macos")]
 #[link(name = "objc")]
 unsafe extern "C" {
+    #[cfg(feature = "window")]
+    fn object_getClass(object: Id) -> Class;
     fn objc_getClass(name: *const c_char) -> Class;
     fn sel_registerName(name: *const c_char) -> Sel;
     pub(super) fn objc_msgSend();
@@ -218,7 +220,8 @@ pub(super) fn window_class() -> DrawResult<Id> {
         return Ok(known);
     }
     // SAFETY: Registration is serialized on the AppKit thread. Both BOOL
-    // methods take only self and _cmd. Borderless windows otherwise refuse focus.
+    // methods take only self and _cmd. The class action takes one sender
+    // and returns void. Its target outlives all instances of this class.
     unsafe {
         let cls = objc_allocateClassPair(class(c"NSWindow"), name.as_ptr(), 0);
         if cls.0.is_null() {
@@ -234,6 +237,15 @@ pub(super) fn window_class() -> DrawResult<Id> {
             {
                 return Err(Error::InvalidWindow);
             }
+        }
+        if class_addMethod(
+            object_getClass(Id(cls.0)),
+            sel(super::menu::CLOSE_ACTION),
+            (super::menu::request_close as *const ()).cast(),
+            c"v@:@".as_ptr(),
+        ) == NO
+        {
+            return Err(Error::InvalidWindow);
         }
         objc_registerClassPair(cls);
         Ok(Id(cls.0))

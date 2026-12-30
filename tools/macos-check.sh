@@ -37,8 +37,8 @@ for mode in soft metal; do
     done
     RISCO_UNLOCKED=1 run "$target/release/examples/prism"
     if [[ $mode == metal ]]; then
-        RUSTFLAGS="${RUSTFLAGS:-} --cfg risco_smoke" cargo build --locked --release --features metal,soft,mesh3d,font-atlas,input --example panel
-        RISCO_COMPARE_PIXELS=1 run "$target/release/examples/panel"
+        RUSTFLAGS="${RUSTFLAGS:-} --cfg risco_smoke" cargo build --locked --release --features metal,soft,mesh3d,font-atlas,ime,soft-present --example panel
+        RISCO_VERIFY_WINDOW=1 RISCO_COMPARE_PIXELS=1 run "$target/release/examples/panel"
     fi
     if [[ $mode == soft ]]; then
         tools/macos-bundle.sh "$target/release/examples/panel" "$tmp/Panel.app" org.risco.panel 1.0.0

@@ -11,15 +11,30 @@ fn submenu(main: Id, title: &CStr) -> DrawResult<Owned> {
 fn command(menu: Id, title: &CStr, action: &CStr, key: &CStr) -> Id {
     send!(menu,c"addItemWithTitle:action:keyEquivalent:",Id=>string(title),Sel=>sel(action),Id=>string(key);Id)
 }
-pub(super) fn install(app: Id) -> DrawResult {
+// A minimized window may have no key responder. The class action belongs
+// to the main thread's event loop and never borrows a window across callbacks.
+thread_local! {
+    static CLOSE: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) extern "C" fn request_close(_: Id, _: Sel, _: Id) {
+    CLOSE.set(true);
+}
+
+pub(super) fn take_close() -> bool {
+    CLOSE.replace(false)
+}
+
+pub(super) const CLOSE_ACTION: &CStr = c"riscoRequestClose:";
+
+pub(super) fn install(app: Id, target: Id) -> DrawResult {
     if send!(app,c"mainMenu";Id) != NIL {
         return Ok(());
     }
     let main = Owned::new(send!(alloc(c"NSMenu"),c"initWithTitle:",Id=>string(c"");Id))?;
     let application = submenu(main.0, c"Application")?;
-    // performClose: requires a native close button. Ordering the window
-    // out lets the event pump report Close and the owner release it.
-    command(application.0, c"Quit", c"orderOut:", c"q");
+    let quit = command(application.0, c"Quit", CLOSE_ACTION, c"q");
+    send!(quit,c"setTarget:",Id=>target);
     #[cfg(feature = "ime")]
     {
         let edit = submenu(main.0, c"Edit")?;
@@ -33,7 +48,8 @@ pub(super) fn install(app: Id) -> DrawResult {
         }
     }
     let window = submenu(main.0, c"Window")?;
-    command(window.0, c"Close", c"orderOut:", c"w");
+    let close = command(window.0, c"Close", CLOSE_ACTION, c"w");
+    send!(close,c"setTarget:",Id=>target);
     command(window.0, c"Minimize", c"performMiniaturize:", c"m");
     command(window.0, c"Zoom", c"performZoom:", c"");
     let fullscreen = command(window.0, c"Enter Full Screen", c"toggleFullScreen:", c"f");

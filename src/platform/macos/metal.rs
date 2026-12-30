@@ -174,10 +174,13 @@ impl<'a, const N: usize> Gpu<'a, N> {
         let gpu = Self::create(
             Target::Window(window),
             layer,
-            window.pacing == Pacing::Compositor,
+            window.driver.get() == FrameDriver::Timer,
         )?;
         send!(window.view.0,c"setLayer:",Id=>gpu.layer.0);
         flag(window.view.0, c"setWantsLayer:", true);
+        if window.driver.get() == FrameDriver::Timer {
+            window.driver.set(FrameDriver::Layer);
+        }
         Ok(gpu)
     }
 
@@ -439,7 +442,12 @@ impl<const N: usize> Drop for Gpu<'_, N> {
         }
         #[cfg(all(target_os = "macos", feature = "metal"))]
         match self.window {
-            Target::Window(window) => send!(window.view.0,c"setLayer:",Id=>NIL),
+            Target::Window(window) => {
+                send!(window.view.0,c"setLayer:",Id=>NIL);
+                if window.driver.get() == FrameDriver::Layer {
+                    window.driver.set(FrameDriver::Timer);
+                }
+            }
             #[cfg(feature = "metal-host")]
             Target::Host(_) => {}
         }

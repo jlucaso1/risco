@@ -1,6 +1,10 @@
 //! AppKit runs on the calling main thread. The application owns its
 //! process-wide event queue. A window session owns only its own objects.
-#[cfg(all(risco_smoke, feature = "ime", not(feature = "metal")))]
+#[cfg(all(
+    risco_smoke,
+    feature = "ime",
+    any(not(feature = "metal"), feature = "soft-present")
+))]
 #[path = "../../tools/appkit-check.rs"]
 pub(super) mod check_window;
 mod menu;
@@ -64,6 +68,14 @@ impl State {
     sync_input_dirty_method!();
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameDriver {
+    Timer,
+    #[cfg(feature = "metal")]
+    Layer,
+    Unlocked,
+}
+
 pub(super) struct Connection {
     app: Id,
     mode: Owned,
@@ -72,7 +84,7 @@ pub(super) struct Connection {
     view: Owned,
     state: State,
     scale: Cell<f32>,
-    pacing: Pacing,
+    driver: Cell<FrameDriver>,
     next: Cell<Option<Instant>>,
     status: Cell<WindowState>,
     #[cfg(feature = "input")]
@@ -94,6 +106,7 @@ impl Drop for Connection {
         ime::detach(self.view.0);
         send!(self.window.0,c"orderOut:",Id=>NIL);
         send!(self.window.0, c"close");
+        menu::take_close();
     }
 }
 
@@ -130,14 +143,15 @@ impl Connection {
             send!(app,c"setActivationPolicy:",isize=>0;ObjBool);
             send!(app, c"finishLaunching");
         }
-        menu::install(app)?;
+        let class = window_class()?;
+        menu::install(app, class)?;
         let size = options.size.map(i32::from);
         let bounds = Rect {
             origin: Point::default(),
             size: dimensions(size),
         };
         let window = Owned::new(
-            send!(send!(window_class()?,c"alloc";Id),c"initWithContentRect:styleMask:backing:defer:",Rect=>bounds,usize=>style(options.decorations,options.resizable),usize=>2,ObjBool=>NO;Id),
+            send!(send!(class,c"alloc";Id),c"initWithContentRect:styleMask:backing:defer:",Rect=>bounds,usize=>style(options.decorations,options.resizable),usize=>2,ObjBool=>NO;Id),
         )?;
         flag(window.0, c"setReleasedWhenClosed:", false);
         flag(window.0, c"setAcceptsMouseMovedEvents:", true);
@@ -172,7 +186,10 @@ impl Connection {
                 wake: super::wake::Wake::default(),
             },
             scale: Cell::new(1.),
-            pacing: options.pacing,
+            driver: Cell::new(match options.pacing {
+                Pacing::Compositor => FrameDriver::Timer,
+                Pacing::Unlocked => FrameDriver::Unlocked,
+            }),
             next: Cell::default(),
             status: Cell::default(),
             #[cfg(feature = "input")]
@@ -205,6 +222,10 @@ impl Connection {
         body(&connection)
     }
     fn refresh(&self) -> DrawResult {
+        if menu::take_close() {
+            self.state.close.set(true);
+            return Ok(());
+        }
         let win = self.window.0;
         let minimized = yes(win, c"isMiniaturized") || yes(self.app, c"isHidden");
         if !minimized && !yes(win, c"isVisible") {
@@ -363,19 +384,21 @@ impl Connection {
             return Err(Error::Disconnected);
         }
         if self.next.get().is_none() {
-            let mut now = Instant::now();
-            if self.pacing == Pacing::Compositor && !cfg!(feature = "metal") {
-                let screen = send!(self.window.0,c"screen";Id);
-                let hz = if responds(screen, c"maximumFramesPerSecond") {
-                    send!(screen,c"maximumFramesPerSecond";isize)
-                } else {
-                    0
-                };
-                now += Duration::from_secs_f64(1. / if hz > 0 { hz as f64 } else { 60. });
-            }
-            self.next.set(Some(now));
+            self.next.set(Some(self.frame_deadline(Instant::now())));
         }
         Ok(())
+    }
+    fn frame_deadline(&self, now: Instant) -> Instant {
+        if self.driver.get() != FrameDriver::Timer {
+            return now;
+        }
+        let screen = send!(self.window.0,c"screen";Id);
+        let hz = if responds(screen, c"maximumFramesPerSecond") {
+            send!(screen,c"maximumFramesPerSecond";isize)
+        } else {
+            0
+        };
+        now + Duration::from_secs_f64(1. / if hz > 0 { hz as f64 } else { 60. })
     }
     fn pump(&self, deadline: Option<Instant>) -> DrawResult<Event> {
         let mut budget = 256;

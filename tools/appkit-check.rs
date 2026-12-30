@@ -1,14 +1,26 @@
 use super::*;
 
 pub fn verify() -> DrawResult {
-    for (key, decorations) in [
-        ("w", Decorations::ClientSide),
-        ("q", Decorations::ServerSide),
+    for (key, decorations, minimize) in [
+        ("w", Decorations::ClientSide, false),
+        ("q", Decorations::ServerSide, false),
+        ("w", Decorations::ServerSide, true),
+        ("q", Decorations::ServerSide, true),
     ] {
         let mut options = WindowOptions::new(c"AppKit checks", [160, 100]);
         options.decorations = decorations;
         Connection::with_window_options(&options, |window| {
             window.poll()?;
+            let now = Instant::now();
+            assert!(window.frame_deadline(now) > now);
+            if minimize {
+                window.minimize()?;
+                window.refresh()?;
+                assert!(window.status.get().is_suspended());
+                invoke(window.app, key);
+                assert!(matches!(window.poll()?, Event::Close));
+                return Ok(());
+            }
             check_scaling(window)?;
             window.set_ime_cursor(Some([12, 12, 1, 16]))?;
             invoke(window.app, "a");
@@ -45,8 +57,10 @@ fn invoke(app: Id, key: &str) {
             let entry = send!(menu,c"itemAtIndex:",isize=>j;Id);
             if with_text(send!(entry,c"keyEquivalent";Id), |s| s == key) == Some(true) {
                 let action = send!(entry,c"action";Sel);
+                let target = send!(entry,c"target";Id);
                 assert!(
-                    send!(app,c"sendAction:to:from:",Sel=>action,Id=>NIL,Id=>entry;ObjBool) != NO
+                    send!(app,c"sendAction:to:from:",Sel=>action,Id=>target,Id=>entry;ObjBool)
+                        != NO
                 );
                 return;
             }
