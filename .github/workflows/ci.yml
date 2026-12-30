@@ -52,9 +52,9 @@ jobs:
         run: rustup target add wasm32-unknown-unknown thumbv7em-none-eabihf
       - name: Check the host Vulkan dispatch table
         if: runner.os == 'Linux'
-        env:
-          RUSTFLAGS: --cfg cosmo
-        run: cargo clippy --locked --lib --no-default-features --features window -- -D warnings
+        run: |
+          cargo clippy --locked --all-targets --no-default-features --features vulkan-host -- -D warnings
+          cargo test --locked --lib --no-default-features --features vulkan-host
       - name: Run checks with cargo
         run: ./tools/ci.sh
 

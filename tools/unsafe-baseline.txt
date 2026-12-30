@@ -5,11 +5,11 @@ src/offscreen/pixel.rs 1 0
 src/offscreen/pixel/scene.rs 3 0
 src/platform/checks.rs 1 0
 src/platform/clipboard.rs 12 0
+src/platform/host.rs 1 1
 src/platform/mod.rs 3 3
-src/platform/portable.rs 0 1
 src/platform/vulkan/device.rs 19 2
 src/platform/vulkan/evidence.rs 4 0
-src/platform/vulkan/ffi.rs 1 0
+src/platform/vulkan/ffi.rs 2 0
 src/platform/vulkan/frame.rs 31 1
 src/platform/vulkan/frame/scale.rs 3 4
 src/platform/vulkan/memory.rs 5 1

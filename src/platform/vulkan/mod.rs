@@ -16,20 +16,62 @@ macro_rules! drop_on_device {
     };
 }
 
+// The standalone probe also includes device.rs and ffi.rs, but always
+// uses the system loader. Only the host-only library omits these imports.
+#[cfg(feature = "window")]
+macro_rules! linked {
+    (@fallback $call:expr) => { return $call };
+    ($($tokens:tt)*) => { $($tokens)* };
+}
+#[cfg(not(feature = "window"))]
+macro_rules! linked {
+    (@fallback $call:expr) => {
+        unreachable!("missing host dispatch scope")
+    };
+    ($($tokens:tt)*) => {};
+}
+
 mod device;
-#[cfg(test)]
+#[cfg(all(test, feature = "window"))]
 mod evidence;
 pub(super) mod ffi;
 mod frame;
 mod memory;
 mod pipeline;
-#[cfg(test)]
+#[cfg(all(test, feature = "window"))]
 mod readback;
 #[cfg(feature = "textures")]
 mod texture;
 
+#[cfg(feature = "window")]
 use super::Connection;
-#[cfg(test)]
+
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    #[cfg(feature = "window")]
+    Native(&'a Connection),
+    #[cfg(feature = "vulkan-host")]
+    Host(&'a super::VulkanTarget),
+}
+impl Target<'_> {
+    fn size(self) -> [i32; 2] {
+        match self {
+            #[cfg(feature = "window")]
+            Self::Native(window) => window.size(),
+            #[cfg(feature = "vulkan-host")]
+            Self::Host(window) => window.size(),
+        }
+    }
+    fn note_presented(self) {
+        #[cfg(feature = "window")]
+        match self {
+            Self::Native(window) => window.note_presented(),
+            #[cfg(feature = "vulkan-host")]
+            Self::Host(_) => {}
+        }
+    }
+}
+#[cfg(all(test, feature = "window"))]
 use crate::platform::checks::profile::Phase;
 use crate::{Composition, Error};
 use device::{Context, Result, check, create, enumerate};
@@ -54,12 +96,12 @@ pub(super) struct Gpu<'a, const N: usize = 3> {
     /// Bounded by the rectangle cap in `present_rects`.
     #[cfg(feature = "vulkan-damage")]
     damage_rects: Vec<vk::RectLayer>,
-    window: &'a Connection,
-    #[cfg(test)]
+    window: Target<'a>,
+    #[cfg(all(test, feature = "window"))]
     fail_next: Option<Error>,
 }
 
-#[cfg(not(cosmo))]
+#[cfg(feature = "window")]
 fn create_surface(ctx: &Context, window: &Connection) -> Result<vk::Surface> {
     #[cfg(target_os = "linux")]
     {
@@ -82,18 +124,18 @@ fn create_surface(ctx: &Context, window: &Connection) -> Result<vk::Surface> {
 }
 
 impl<'a, const N: usize> Gpu<'a, N> {
-    #[cfg(cosmo)]
-    pub fn open(window: &'a Connection) -> Result<Self> {
+    #[cfg(feature = "vulkan-host")]
+    pub fn open_host(window: &'a super::VulkanTarget) -> Result<Self> {
         let mut ctx = Context::host(vk::Instance(window.instance), vk::Surface(window.surface));
         for physical in ctx.devices()? {
             if ctx.connect(physical)? {
-                return Self::finish(window, ctx, true);
+                return Self::finish(Target::Host(window), ctx, true);
             }
         }
         Err(Error::NoDevice)
     }
 
-    #[cfg(not(cosmo))]
+    #[cfg(feature = "window")]
     pub fn open(window: &'a Connection) -> Result<Self> {
         #[cfg(target_os = "windows")]
         let surface_ext = c"VK_KHR_win32_surface";
@@ -103,7 +145,11 @@ impl<'a, const N: usize> Gpu<'a, N> {
         ctx.surface = create_surface(&ctx, window)?;
         for physical in ctx.devices()? {
             if ctx.connect(physical)? {
-                return Self::finish(window, ctx, window.pacing() == super::Pacing::Unlocked);
+                return Self::finish(
+                    Target::Native(window),
+                    ctx,
+                    window.pacing() == super::Pacing::Unlocked,
+                );
             }
         }
         Err(Error::NoDevice)
@@ -112,7 +158,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
     /// Renderer over host-owned Vulkan handles on a host window. The
     /// swapchain, pipelines and buffers stay owned here and drop
     /// before the borrowed context releases nothing.
-    #[cfg(all(feature = "embed", not(cosmo)))]
+    #[cfg(feature = "embed")]
     pub fn open_borrowed(
         window: &'a Connection,
         vulkan: &super::BorrowedVulkan<'_>,
@@ -125,10 +171,10 @@ impl<'a, const N: usize> Gpu<'a, N> {
             vulkan.queue_family,
             vk::Queue(vulkan.queue),
         )?;
-        Self::finish(window, ctx, false)
+        Self::finish(Target::Native(window), ctx, false)
     }
 
-    fn finish(window: &'a Connection, ctx: Context, unlocked: bool) -> Result<Self> {
+    fn finish(window: Target<'a>, ctx: Context, unlocked: bool) -> Result<Self> {
         #[cfg(feature = "textures")]
         let textures = texture::TextureStore::new(&ctx)?;
         let mut pipes = Pipelines::default();
@@ -152,7 +198,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
             #[cfg(feature = "vulkan-damage")]
             damage_rects: Vec::new(),
             window,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "window"))]
             fail_next: None,
         })
     }
@@ -180,7 +226,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "window"))]
     pub(super) fn fail_next(&mut self, error: Error) {
         self.fail_next = Some(error);
     }
@@ -190,7 +236,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
         scene: &Composition<'_, N>,
         #[cfg(feature = "vulkan-damage")] damage: Option<&[super::DamageRect]>,
     ) -> Result<()> {
-        #[cfg(test)]
+        #[cfg(all(test, feature = "window"))]
         if let Some(error) = self.fail_next.take() {
             return Err(error);
         }
@@ -229,7 +275,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
                 )?;
             }
             let mut index = 0;
-            #[cfg(test)]
+            #[cfg(all(test, feature = "window"))]
             crate::platform::checks::profile::profile_begin(Phase::Acquire);
             let acquired = unsafe {
                 vk::acquire_next_image(
@@ -241,7 +287,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
                     &mut index,
                 )
             };
-            #[cfg(test)]
+            #[cfg(all(test, feature = "window"))]
             crate::platform::checks::profile::profile_end(Phase::Acquire);
             match acquired {
                 vk::ERROR_OUT_OF_DATE => {
@@ -260,7 +306,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
                 #[cfg(feature = "textures")]
                 &self.textures,
             )?;
-            #[cfg(test)]
+            #[cfg(all(test, feature = "window"))]
             crate::platform::checks::profile::profile_begin(Phase::Present);
             let result = self.chain.present(
                 self.ctx.queue,
@@ -272,7 +318,7 @@ impl<'a, const N: usize> Gpu<'a, N> {
                 #[cfg(feature = "vulkan-damage")]
                 self.ctx.incremental_present,
             );
-            #[cfg(test)]
+            #[cfg(all(test, feature = "window"))]
             crate::platform::checks::profile::profile_end(Phase::Present);
             match result {
                 vk::ERROR_OUT_OF_DATE => self.chain.stale = true,
@@ -477,7 +523,7 @@ fn config(
     .find(|bit| caps.supported_composite_alpha & bit != 0)
     .ok_or(Error::UnsupportedFormat)?;
     let image_usage = vk::IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    #[cfg(test)]
+    #[cfg(all(test, feature = "window"))]
     let image_usage = image_usage | vk::IMAGE_USAGE_TRANSFER_SRC_BIT;
     if caps.supported_usage_flags & image_usage != image_usage {
         return Err(Error::UnsupportedFormat);
@@ -597,9 +643,9 @@ struct Chain<const N: usize> {
     /// pixel readback cannot see.
     #[cfg(all(test, feature = "vulkan-damage"))]
     last_region: Option<usize>,
-    #[cfg(any(test, feature = "blend-gpu"))]
+    #[cfg(any(all(test, feature = "window"), feature = "blend-gpu"))]
     format: u32,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "window"))]
     last: usize,
 }
 
@@ -630,9 +676,9 @@ impl<const N: usize> Chain<N> {
             presented: false,
             #[cfg(all(test, feature = "vulkan-damage"))]
             last_region: None,
-            #[cfg(any(test, feature = "blend-gpu"))]
+            #[cfg(any(all(test, feature = "window"), feature = "blend-gpu"))]
             format: info.image_format,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "window"))]
             last: 0,
         };
         let images;
@@ -722,17 +768,17 @@ impl<const N: usize> Chain<N> {
             p_signal_semaphores: &frame.rendered,
             ..Default::default()
         };
-        #[cfg(test)]
+        #[cfg(all(test, feature = "window"))]
         {
             self.last = index as usize;
         }
-        #[cfg(test)]
+        #[cfg(all(test, feature = "window"))]
         crate::platform::checks::profile::profile_begin(Phase::Submit);
         let submitted = unsafe {
             check(vk::reset_fences(ctx.device, 1, &frame.fence))?;
             check(vk::queue_submit(ctx.queue, 1, &info, frame.fence))
         };
-        #[cfg(test)]
+        #[cfg(all(test, feature = "window"))]
         crate::platform::checks::profile::profile_end(Phase::Submit);
         submitted
     }
@@ -783,7 +829,7 @@ impl<const N: usize> Chain<N> {
                 ..Default::default()
             };
             info.p_next = (&regions as *const vk::PresentRegions).cast();
-            #[cfg(test)]
+            #[cfg(all(test, feature = "window"))]
             {
                 self.last_region = Some(scratch.len());
             }
@@ -811,7 +857,7 @@ impl<const N: usize> Drop for Chain<N> {
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "window"))]
 impl<const N: usize> Gpu<'_, N> {
     pub(super) fn invalidate(&mut self) {
         self.chain.stale = true;
@@ -862,7 +908,7 @@ impl<const N: usize> Gpu<'_, N> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "window"))]
 mod tests {
     use super::*;
 

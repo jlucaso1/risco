@@ -21,9 +21,9 @@ The default is `std` plus `window`: a window and the Vulkan renderer, no input. 
 
 Windowed builds migrated from a release with the OpenGL backend now need the system Vulkan loader. The `Error` variants `EglUnavailable`, `UnsupportedProfile`, `ContextCreation` and `DrawFailed` were removed, and `tools/compact.sh` takes no backend argument.
 
-## Host Vulkan in an APE
+## Vulkan in an external host
 
-With `cfg(cosmo)` and `window`, the host supplies a live Vulkan instance,
+With `default-features = false` and `features = ["vulkan-host"]`, the host supplies a live Vulkan instance,
 surface and function resolver. `VulkanTarget::new` takes those handles and
 the calling convention. Use `CallingConvention::Win64` for Windows x64
 exports and `CallingConvention::C` for C ABI entry points. The host must
@@ -34,8 +34,7 @@ current drawable size and a `Composition` to each `present`. The renderer
 owns its device, swapchain and drawing resources. Drop it before the target,
 then destroy the surface and instance. The host handles input, resize
 events and pacing. This route supports plain batches and uses the same
-Vulkan pipelines as native builds. The native window loop and texture
-upload APIs remain native-only.
+Vulkan pipelines as native builds. Enable `window` as well to retain the native window API and its loader imports.
 
 ## Windows x64
 

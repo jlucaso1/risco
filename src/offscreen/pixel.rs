@@ -47,11 +47,11 @@ use super::{clamp_ceil_u32, clamp_floor_u32, src_from_weights};
 use super::AlphaMask;
 /// Backdrop far-plane depth test value, mirroring
 /// `crate::BACKDROP_DEPTH` where that constant compiles.
-#[cfg(any(feature = "window", feature = "soft"))]
+#[cfg(any(feature = "vulkan-host", feature = "window", feature = "soft"))]
 use crate::BACKDROP_DEPTH;
 #[cfg(all(not(feature = "std"), not(test)))]
 use crate::float::Float as _;
-#[cfg(not(any(feature = "window", feature = "soft")))]
+#[cfg(not(any(feature = "vulkan-host", feature = "window", feature = "soft")))]
 const BACKDROP_DEPTH: f32 = 65534. / 65535.;
 #[cfg(feature = "soft")]
 use super::SoftState;

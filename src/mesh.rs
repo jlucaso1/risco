@@ -4,7 +4,7 @@
 use crate::float::Float as _;
 use crate::{DrawResult, Error, Vertex, try_vec_from_slice};
 use alloc::vec::Vec;
-#[cfg(any(feature = "window", test))]
+#[cfg(any(feature = "vulkan-host", feature = "window", test))]
 use core::sync::atomic::AtomicU64;
 
 /// A 4 by 4 affine transform stored in column-major order.
@@ -211,7 +211,7 @@ pub(crate) fn checked_expansion(instances: usize, indices: usize) -> DrawResult<
 
 // Zero stays reserved for "no mesh". Minting never wraps, so mesh
 // ids cannot repeat or become zero.
-#[cfg(any(feature = "window", test))]
+#[cfg(any(feature = "vulkan-host", feature = "window", test))]
 static NEXT_MESH: AtomicU64 = AtomicU64::new(1);
 
 /// A reusable indexed mesh. Vertices are packed [`Vertex`] values and
@@ -221,12 +221,12 @@ static NEXT_MESH: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug)]
 pub struct Mesh {
     // Cached GPU buffers use identity rather than the address of a movable mesh.
-    #[cfg(any(feature = "window", test))]
+    #[cfg(any(feature = "vulkan-host", feature = "window", test))]
     pub(crate) id: u64,
     // Every vertex alpha is 255, checked once here because a mesh
     // never changes after construction. The renderer draws such a
     // mesh without blending, where source-over is the identity.
-    #[cfg(feature = "window")]
+    #[cfg(any(feature = "vulkan-host", feature = "window"))]
     pub(crate) opaque: bool,
     vertices: Vec<Vertex>,
     indices: Vec<u32>,
@@ -251,14 +251,14 @@ impl Mesh {
         if vertices.len() > u32::MAX as usize || indices.len() > i32::MAX as usize {
             return Err(Error::CapacityOverflow);
         }
-        #[cfg(any(feature = "window", test))]
+        #[cfg(any(feature = "vulkan-host", feature = "window", test))]
         let id = crate::mint_id(&NEXT_MESH)?;
         let owned_vertices = try_vec_from_slice(vertices)?;
         let owned_indices = try_vec_from_slice(indices)?;
         Ok(Self {
-            #[cfg(any(feature = "window", test))]
+            #[cfg(any(feature = "vulkan-host", feature = "window", test))]
             id,
-            #[cfg(feature = "window")]
+            #[cfg(any(feature = "vulkan-host", feature = "window"))]
             opaque: crate::vertices_opaque(vertices),
             vertices: owned_vertices,
             indices: owned_indices,

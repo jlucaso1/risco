@@ -180,7 +180,10 @@ impl TexturedBatch {
     /// Returns None when the journal no longer covers every change
     /// after `since` and the consumer must copy the whole batch.
     #[cfg(any(
-        all(any(target_os = "linux", target_os = "windows"), feature = "window"),
+        any(
+            feature = "vulkan-host",
+            all(any(target_os = "linux", target_os = "windows"), feature = "window")
+        ),
         test
     ))]
     pub(crate) fn upload_plan(&self, since: u64) -> Option<[(u32, u32); 2]> {

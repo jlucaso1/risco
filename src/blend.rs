@@ -523,14 +523,19 @@ mod tests {
         #[cfg(all(
             target_pointer_width = "64",
             not(feature = "mesh3d"),
-            not(all(any(target_os = "linux", target_os = "windows"), feature = "window"))
+            not(any(
+                feature = "vulkan-host",
+                all(any(target_os = "linux", target_os = "windows"), feature = "window")
+            ))
         ))]
         assert_eq!(size_of::<Batch>(), 48);
         #[cfg(all(
             target_pointer_width = "64",
             not(feature = "mesh3d"),
-            any(target_os = "linux", target_os = "windows"),
-            feature = "window"
+            any(
+                feature = "vulkan-host",
+                all(any(target_os = "linux", target_os = "windows"), feature = "window")
+            )
         ))]
         assert_eq!(size_of::<Batch>(), 80);
     }

@@ -1,3 +1,7 @@
+macro_rules! linked {
+    (@fallback $call:expr) => { return $call };
+    ($($tokens:tt)*) => { $($tokens)* };
+}
 use risco::Error;
 #[path = "../src/platform/vulkan/device.rs"]
 mod device;

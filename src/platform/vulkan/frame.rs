@@ -1,4 +1,4 @@
-#[cfg(test)]
+#[cfg(all(test, feature = "window"))]
 use super::device::destroy_if_present;
 #[cfg(feature = "textures")]
 use super::texture::TextureStore;
@@ -10,7 +10,7 @@ use super::{
 };
 #[cfg(feature = "textures")]
 use crate::TexturedVertex;
-#[cfg(test)]
+#[cfg(all(test, feature = "window"))]
 use crate::platform::checks::profile::Phase;
 use crate::{Batch, Color, Composition, Error, Layer, Vertex};
 #[cfg(any(feature = "textures", feature = "mesh3d"))]
@@ -406,7 +406,7 @@ impl Binder {
             unsafe {
                 vk::cmd_bind_vertex_buffers(self.cmd, 0, 1, &buffer, &0);
             }
-            #[cfg(test)]
+            #[cfg(all(test, feature = "window"))]
             crate::platform::checks::bind_vertex();
             self.buffer = buffer;
         }
@@ -425,7 +425,7 @@ impl Binder {
                 std::ptr::from_ref(matrix).cast(),
             );
         }
-        #[cfg(test)]
+        #[cfg(all(test, feature = "window"))]
         crate::platform::checks::push_matrix();
     }
 
@@ -434,7 +434,7 @@ impl Binder {
         unsafe {
             vk::cmd_bind_pipeline(self.cmd, vk::PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         }
-        #[cfg(test)]
+        #[cfg(all(test, feature = "window"))]
         crate::platform::checks::bind_pipeline();
     }
 
@@ -509,7 +509,7 @@ impl Binder {
             unsafe {
                 vk::cmd_bind_vertex_buffers(self.cmd, 0, 2, buffers.as_ptr(), offsets.as_ptr());
             }
-            #[cfg(test)]
+            #[cfg(all(test, feature = "window"))]
             crate::platform::checks::bind_vertex();
             self.buffer = mesh_buffer;
             self.instance_buffer = instance_buffer;
@@ -610,7 +610,7 @@ impl Binder {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "window"))]
     fn reset_queries(&self, pool: vk::QueryPool) {
         if !pool.0.is_null() {
             // SAFETY: Recording into `cmd` before the render pass. The
@@ -622,7 +622,7 @@ impl Binder {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "window"))]
     fn end_queries(&self, pool: vk::QueryPool) {
         if !pool.0.is_null() {
             // SAFETY: Recording into `cmd` after the render pass, so
@@ -633,7 +633,7 @@ impl Binder {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "window"))]
     fn readback(&self, image: vk::Image, extent: vk::Extent2D, buffer: vk::Buffer) {
         // SAFETY: Recording the copy after the render pass into the
         // frame's readback buffer, as the readback module requires.
@@ -651,7 +651,7 @@ impl Upload {
             // A journaled suffix can run past a shorter refill. Vertices
             // beyond the retained length are never drawn.
             let range = range.start.min(vertices.len())..range.end.min(vertices.len());
-            #[cfg(test)]
+            #[cfg(all(test, feature = "window"))]
             crate::platform::checks::upload(range.len());
             dst[offset + range.start..offset + range.end].write_copy_of_slice(&vertices[range]);
         };
@@ -743,7 +743,7 @@ fn grow(buffer: &mut Buffer, ctx: &Context, bytes: usize, kind: BufferKind) -> R
         return Ok(false);
     }
     let capacity = buffer_capacity(bytes)?;
-    #[cfg(test)]
+    #[cfg(all(test, feature = "window"))]
     crate::platform::checks::allocated(capacity);
     let replacement = match kind {
         BufferKind::Vertex => Buffer::new(ctx, capacity, vk::BUFFER_USAGE_VERTEX_BUFFER_BIT)?,
@@ -784,7 +784,7 @@ pub(super) struct FrameBuffers<const N: usize> {
     tex_upload: Buffer,
     #[cfg(feature = "textures")]
     tex_uploaded: [Option<TexSlot>; N],
-    #[cfg(test)]
+    #[cfg(all(test, feature = "window"))]
     readback: Buffer,
 }
 
@@ -806,7 +806,7 @@ impl<const N: usize> Default for FrameBuffers<N> {
             tex_upload: Default::default(),
             #[cfg(feature = "textures")]
             tex_uploaded: [None; N],
-            #[cfg(test)]
+            #[cfg(all(test, feature = "window"))]
             readback: Default::default(),
         }
     }
@@ -822,9 +822,9 @@ pub(super) struct Frame<const N: usize> {
     framebuffer: vk::Framebuffer,
     buffers: FrameBuffers<N>,
     recorded: Option<DrawKey<N>>,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "window"))]
     image: vk::Image,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "window"))]
     pub queries: vk::QueryPool,
 }
 
@@ -833,7 +833,7 @@ impl<const N: usize> Frame<N> {
         std::mem::take(&mut self.buffers)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "window"))]
     pub(crate) fn readback(&self) -> &Buffer {
         &self.buffers.readback
     }
@@ -860,9 +860,9 @@ impl<const N: usize> Frame<N> {
             framebuffer: Default::default(),
             buffers,
             recorded: None,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "window"))]
             image,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "window"))]
             queries: Default::default(),
         };
         frame.color = memory::view(device, image, format, vk::IMAGE_ASPECT_COLOR_BIT)?;
@@ -895,7 +895,7 @@ impl<const N: usize> Frame<N> {
             frame.rendered =
                 create(|out| vk::create_semaphore(device, &Default::default(), null(), out))?;
         }
-        #[cfg(test)]
+        #[cfg(all(test, feature = "window"))]
         {
             frame.buffers.readback = Buffer::new(
                 ctx,
@@ -1012,7 +1012,7 @@ impl<const N: usize> Frame<N> {
                         if want.is_none() || *slot != want {
                             // Immutable mesh ids also identify the vertex and index counts.
                             self.recorded = None;
-                            #[cfg(test)]
+                            #[cfg(all(test, feature = "window"))]
                             crate::platform::checks::upload(mesh.vertices().len());
                             vertex_dst[voff..voff + mesh.vertices().len()]
                                 .write_copy_of_slice(mesh.vertices());
@@ -1097,12 +1097,12 @@ impl<const N: usize> Frame<N> {
         uses_camera: bool,
         #[cfg(feature = "textures")] textures: &TextureStore,
     ) -> Result<()> {
-        #[cfg(test)]
+        #[cfg(all(test, feature = "window"))]
         crate::platform::checks::profile::profile_begin(Phase::Fence);
         self.wait()?;
-        #[cfg(test)]
+        #[cfg(all(test, feature = "window"))]
         crate::platform::checks::profile::profile_end(Phase::Fence);
-        #[cfg(test)]
+        #[cfg(all(test, feature = "window"))]
         crate::platform::checks::profile::profile_begin(Phase::Prepare);
         let counts = scene
             .layers
@@ -1323,9 +1323,9 @@ impl<const N: usize> Frame<N> {
         let custom = false;
         let record_needed = record_needed || custom;
         if record_needed {
-            #[cfg(test)]
+            #[cfg(all(test, feature = "window"))]
             crate::platform::checks::profile::profile_end(Phase::Prepare);
-            #[cfg(test)]
+            #[cfg(all(test, feature = "window"))]
             crate::platform::checks::profile::profile_begin(Phase::Record);
             self.record(
                 pipes,
@@ -1335,11 +1335,11 @@ impl<const N: usize> Frame<N> {
                 #[cfg(feature = "textures")]
                 textures,
             )?;
-            #[cfg(test)]
+            #[cfg(all(test, feature = "window"))]
             crate::platform::checks::profile::profile_end(Phase::Record);
             self.recorded = (!custom).then_some(key);
         }
-        #[cfg(test)]
+        #[cfg(all(test, feature = "window"))]
         if !record_needed {
             crate::platform::checks::profile::profile_end(Phase::Prepare);
         }
@@ -1378,7 +1378,7 @@ impl<const N: usize> Frame<N> {
         unsafe {
             check(vk::begin_command_buffer(cmd, &Default::default()))?;
         }
-        #[cfg(test)]
+        #[cfg(all(test, feature = "window"))]
         binder.reset_queries(self.queries);
         binder.begin_render_pass(&begin);
         binder.set_viewport_scissor(extent);
@@ -1412,7 +1412,7 @@ impl<const N: usize> Frame<N> {
                     for chunk in &batch.chunks {
                         let slot = textures.slot(chunk.texture)?;
                         binder.bind_descriptor_set(pipes.tex_layout, slot.set);
-                        #[cfg(test)]
+                        #[cfg(all(test, feature = "window"))]
                         crate::platform::checks::draw(chunk.count as usize);
                         binder.draw(chunk.count, tex_first + chunk.first);
                     }
@@ -1429,7 +1429,7 @@ impl<const N: usize> Frame<N> {
                     mesh_ioff += mesh.indices().len() as u32;
                     let run = key.instance_counts[i];
                     if run != 0 {
-                        #[cfg(test)]
+                        #[cfg(all(test, feature = "window"))]
                         if key.opaque[i] {
                             crate::platform::checks::opaque_draw(1);
                         }
@@ -1442,7 +1442,7 @@ impl<const N: usize> Frame<N> {
                             self.buffers.mesh_upload.handle,
                             self.buffers.instance_upload.handle,
                         );
-                        #[cfg(test)]
+                        #[cfg(all(test, feature = "window"))]
                         crate::platform::checks::draw(
                             mesh.indices().len().saturating_mul(run as usize),
                         );
@@ -1462,7 +1462,7 @@ impl<const N: usize> Frame<N> {
                         Some(view) => pipeline::projected(size, view),
                         None => world,
                     };
-                    #[cfg(test)]
+                    #[cfg(all(test, feature = "window"))]
                     if key.opaque[i] {
                         crate::platform::checks::opaque_draw(instances.len());
                     }
@@ -1478,7 +1478,7 @@ impl<const N: usize> Frame<N> {
                             &matrix,
                             self.buffers.mesh_upload.handle,
                         );
-                        #[cfg(test)]
+                        #[cfg(all(test, feature = "window"))]
                         crate::platform::checks::draw(mesh.indices().len());
                         binder.draw_indexed(mesh.indices().len() as u32, 1, ioff, voff as i32, 0);
                     }
@@ -1488,7 +1488,7 @@ impl<const N: usize> Frame<N> {
             if count == 0 {
                 continue;
             }
-            #[cfg(test)]
+            #[cfg(all(test, feature = "window"))]
             if key.opaque[i] {
                 crate::platform::checks::opaque_draw(1);
             }
@@ -1518,15 +1518,15 @@ impl<const N: usize> Frame<N> {
                 &scene.layers[i],
                 size,
             );
-            #[cfg(test)]
+            #[cfg(all(test, feature = "window"))]
             crate::platform::checks::draw(count as usize);
             binder.draw(count, first);
             first += count;
         }
         binder.end_render_pass();
-        #[cfg(test)]
+        #[cfg(all(test, feature = "window"))]
         binder.end_queries(self.queries);
-        #[cfg(test)]
+        #[cfg(all(test, feature = "window"))]
         binder.readback(self.image, extent, self.buffers.readback.handle);
         // SAFETY: Recording is complete and cmd stays valid until it ends.
         unsafe { check(vk::end_command_buffer(cmd)) }
@@ -1535,7 +1535,7 @@ impl<const N: usize> Frame<N> {
 
 impl<const N: usize> Drop for Frame<N> {
     drop_on_device!(self, device, {
-        #[cfg(test)]
+        #[cfg(all(test, feature = "window"))]
         destroy_if_present(self.device, self.queries, vk::destroy_query_pool);
         vk::destroy_semaphore(self.device, self.acquired, null());
         vk::destroy_semaphore(self.device, self.rendered, null());
@@ -1545,10 +1545,10 @@ impl<const N: usize> Drop for Frame<N> {
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "window"))]
 mod scale;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "window"))]
 mod tests {
     use super::*;
 

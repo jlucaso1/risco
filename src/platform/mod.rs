@@ -2,9 +2,13 @@
 mod checks;
 #[cfg(feature = "clipboard")]
 mod clipboard;
+#[cfg(feature = "vulkan-host")]
+mod host;
 #[cfg(feature = "input")]
 mod input;
 mod vulkan;
+#[cfg(feature = "vulkan-host")]
+pub use host::{CallingConvention, VulkanRenderer, VulkanTarget};
 #[cfg(feature = "wake")]
 mod wake;
 #[cfg(feature = "wake")]
