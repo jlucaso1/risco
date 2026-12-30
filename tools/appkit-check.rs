@@ -10,19 +10,28 @@ pub fn verify() -> DrawResult {
         let mut options = WindowOptions::new(c"AppKit checks", [160, 100]);
         options.decorations = decorations;
         Connection::with_window_options(&options, |window| {
-            window.poll()?;
+            let key_window = || {
+                window.status.get().is_activated()
+                    && send!(window.app,c"keyWindow";Id) == window.window.0
+            };
+            wait_for(window, "initial focus", key_window)?;
             let now = Instant::now();
             assert!(window.frame_deadline(now) > now);
             if minimize {
                 window.minimize()?;
-                window.refresh()?;
-                assert!(window.status.get().is_suspended());
+                wait_for(window, "minimization", || {
+                    yes(window.window.0, c"isMiniaturized") && window.status.get().is_suspended()
+                })?;
                 invoke(window.app, key);
                 assert!(matches!(window.poll()?, Event::Close));
                 return Ok(());
             }
             check_scaling(window)?;
             window.set_ime_cursor(Some([12, 12, 1, 16]))?;
+            assert!(
+                send!(window.window.0,c"firstResponder";Id) == window.view.0,
+                "the IME view did not become first responder"
+            );
             invoke(window.app, "a");
             let mut events = [InputEvent::Reset; 32];
             assert!(
@@ -32,12 +41,14 @@ pub fn verify() -> DrawResult {
                     .any(|event| matches!(event, InputEvent::Edit(crate::EditCommand::SelectAll)))
             );
             invoke(window.app, "h");
-            window.refresh()?;
-            assert!(window.status.get().is_suspended() && !window.state.close.get());
+            wait_for(window, "application hiding", || {
+                yes(window.app, c"isHidden") && window.status.get().is_suspended()
+            })?;
             send!(window.app,c"unhide:",Id=>NIL);
             send!(window.window.0,c"makeKeyAndOrderFront:",Id=>NIL);
-            window.refresh()?;
-            assert!(!window.status.get().is_suspended() && !window.state.close.get());
+            wait_for(window, "focus after unhide", || {
+                key_window() && !window.status.get().is_suspended()
+            })?;
             window.set_decorations(Decorations::ClientSide)?;
             invoke(window.app, key);
             assert!(matches!(window.poll()?, Event::Close));
@@ -48,6 +59,21 @@ pub fn verify() -> DrawResult {
     Ok(())
 }
 
+// AppKit can finish activation after makeKeyAndOrderFront: returns.
+// Dispatch events until the requested state is observable on this window.
+fn wait_for(window: &Connection, state: &str, ready: impl Fn() -> bool) -> DrawResult {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        window.refresh()?;
+        assert!(!window.state.close.get(), "window closed during {state}");
+        if ready() {
+            return Ok(());
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {state}");
+        window.wait_until(deadline)?;
+    }
+}
+
 fn invoke(app: Id, key: &str) {
     let main = send!(app,c"mainMenu";Id);
     for i in 0..send!(main,c"numberOfItems";isize) {
@@ -55,12 +81,18 @@ fn invoke(app: Id, key: &str) {
         let menu = send!(item,c"submenu";Id);
         for j in 0..send!(menu,c"numberOfItems";isize) {
             let entry = send!(menu,c"itemAtIndex:",isize=>j;Id);
-            if with_text(send!(entry,c"keyEquivalent";Id), |s| s == key) == Some(true) {
+            if send!(entry,c"keyEquivalentModifierMask";usize) == 1 << 20
+                && with_text(send!(entry,c"keyEquivalent";Id), |s| s == key) == Some(true)
+            {
                 let action = send!(entry,c"action";Sel);
                 let target = send!(entry,c"target";Id);
                 assert!(
                     send!(app,c"sendAction:to:from:",Sel=>action,Id=>target,Id=>entry;ObjBool)
-                        != NO
+                        != NO,
+                    "AppKit rejected Command+{key}, active={}, key window={}, explicit target={}",
+                    yes(app, c"isActive"),
+                    send!(app,c"keyWindow";Id) != NIL,
+                    target != NIL
                 );
                 return;
             }
