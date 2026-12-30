@@ -855,11 +855,8 @@ impl State {
     }
 
     fn set_logical(&self, logical: [i32; 2]) {
-        if self.logical.replace(logical) != logical {
-            self.pixels.set(pixel_size(logical, self.scale120.get().0));
-            #[cfg(feature = "ime")]
-            self.refresh_caret();
-        }
+        self.logical.set(logical);
+        self.pixels.set(pixel_size(logical, self.scale120.get().0));
     }
 
     #[cfg(feature = "ime")]
@@ -2706,6 +2703,10 @@ unsafe extern "C" fn event(
                 }
             }
             s.set_logical(logical);
+            #[cfg(feature = "ime")]
+            if logical != before {
+                s.refresh_caret();
+            }
             // The viewport destination is the logical size. Sending a
             // zero or negative pair raises a protocol error, and the
             // initial destination was set when the viewport was created.
